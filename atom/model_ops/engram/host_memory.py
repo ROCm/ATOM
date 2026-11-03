@@ -88,6 +88,7 @@ def _libc():
     libc = ctypes.CDLL(None, use_errno=True)
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.mlock2.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     libc.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
     libc.mmap.restype = ctypes.c_void_p
@@ -1090,8 +1091,11 @@ def _fault_and_lock(lo: int, hi: int) -> None:
     locked as registration faults it (the shared copy's pages are all
     resident already: its ranks filled them). A refused lock warns once per
     process."""
-    if _libc().mlock2(lo, hi - lo, _MLOCK_ONFAULT) != 0:
-        _warn_unlocked(ctypes.get_errno(), hi - lo)
+    libc = _libc()
+    if libc.mlock2(lo, hi - lo, _MLOCK_ONFAULT) != 0:
+        # Preserve the opt-in fallback within the registration lease lifecycle.
+        if os.environ.get("ATOM_ENGRAM_MLOCK", "0") != "1" or libc.mlock(lo, hi - lo) != 0:
+            _warn_unlocked(ctypes.get_errno(), hi - lo)
 
 
 def _warn_unlocked(err: int, nbytes: int) -> None:
