@@ -48,6 +48,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     mxfp4_k_pad_align,
+    splitk_consumer_reduce_supported,
 )
 from atom.model_ops.minimax_m3 import tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -66,6 +67,7 @@ from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_supported,
     swiglu_oai_split,
     swiglu_oai_split_mxfp8,
+    swiglu_oai_split_reducing,
 )
 from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3 import sp_prefill
@@ -277,6 +279,19 @@ def _tp_small_norm_ok(layer: nn.Module) -> bool:
     that also quantizes to MXFP8; not the per-token FP8 one."""
     quant = _fused_ar_rms_quant(layer.self_attn.qkv_proj, layer.input_ar_mxfp8)
     return quant is None or quant == _MXFP8_QUANT
+def _rope_cache_claims_splitk_partials(attn: nn.Module) -> bool:
+    """Whether ``attn``'s impl claims a deferred QKV's split-K partials in its
+    rope_cache (`PagedAttentionImpl.claims_splitk_partials`)."""
+    return getattr(type(getattr(attn, "impl", None)), "claims_splitk_partials", False)
+
+
+def _defer_splitk_reduce(linear: nn.Module, consumer_claims: bool) -> None:
+    """Let ``linear``'s per-token FP8 GEMM leave its split-K reduction to the one
+    kernel that reads its output, which sums the partials as it reads them (the
+    result is bit-identical), when that consumer claims them. The GEMM decides per
+    call whether it splits K (aiter.gemm_a8w8_bpreshuffle_splitk_deferred)."""
+    if consumer_claims and splitk_consumer_reduce_supported():
+        linear.splitk_consumer_max_m = envs.ATOM_SPLITK_CONSUMER_REDUCE_MAX_M
 
 
 def _minimax_m3_cos_sin_cache(
@@ -393,12 +408,22 @@ class MiniMaxM3MLP(nn.Module):
         # Resolved once here: the arch probe stays out of the graph, and
         # LinearBase.__init__ fixes every down_proj attribute the gate reads.
         self.fuse_swiglu_mxfp8 = swiglu_oai_mxfp8_fusable(self.down_proj)
+        # gate_up's only reader is the activation (its op takes a set limit).
+        _defer_splitk_reduce(self.gate_up_proj, self.swiglu_limit is not None)
 
     # `tp1_prefill.mlp_forward` mirrors this on TP1 layers: change both.
     def forward(
         self, x: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
         gate_up = self.gate_up_proj(x, x_scale=x_scale)
+        if self.gate_up_proj.splitk_consumer_max_m > 0 and (
+            _linear_consumes_per_token_fp8(self.gate_up_proj)
+        ):
+            # split-K partials deferred to this activation (bf16 out)
+            x = swiglu_oai_split_reducing(
+                gate_up, self.swiglu_alpha, self.swiglu_beta, self.swiglu_limit
+            )
+            return self.down_proj(x)
         if self.fuse_swiglu_mxfp8 and swiglu_oai_mxfp8_supported(gate_up):
             activated, activated_scale = swiglu_oai_split_mxfp8(
                 gate_up,
@@ -814,6 +839,11 @@ class MiniMaxM3Attention(nn.Module):
             == (QuantType.per_Token, dtypes.fp8),
             impl_cls=MiniMaxM3DenseAttentionImpl,
         )
+        # qkv's only reader is attn's rope_cache (q/k/v below are views for shapes).
+        _defer_splitk_reduce(
+            self.qkv_proj,
+            _rope_cache_claims_splitk_partials(self.attn),
+        )
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -1080,6 +1110,12 @@ class MiniMaxM3SparseAttention(nn.Module):
                     (m, self.qkv_width), dtype=torch.bfloat16
                 )
         return self._qkv_linear(hidden_states, x_scale=x_scale)
+        # A layer reusing cached top-k never reads the index columns, so its
+        # rope_cache would reduce the partials with the standalone kernel anyway.
+        _defer_splitk_reduce(
+            self.qkv_proj,
+            not self.skip_index_topk and _rope_cache_claims_splitk_partials(self.attn),
+        )
 
     def forward(
         self,
