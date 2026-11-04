@@ -44,6 +44,24 @@ from atom.model_ops.minimax_m3.index_topk import (
 TOPK = 16
 
 
+@pytest.mark.parametrize(
+    "arch,batch,max_block,want",
+    [
+        ("gfx950", 128, 2000, 4),
+        ("gfx1250", 1, 2000, 4),
+        ("gfx1250", 2, 2000, 4),
+        ("gfx1250", 4, 512, 4),
+        ("gfx1250", 4, 513, 2),
+        ("gfx1250", 128, 2000, 2),
+    ],
+)
+def test_decode_score_num_warps(monkeypatch, arch, batch, max_block, want):
+    monkeypatch.setattr(m, "get_gfx_runtime", lambda: arch)
+    assert m._decode_score_num_warps(batch, max_block) == want
+
+
+
+
 class TestPrefillTileWidth:
     """clamp(next_pow2(max_block), MIN, MAX), and the two ends of the clamp."""
 
@@ -1102,7 +1120,7 @@ def _previous_decode_score_chunks(batch, max_block):
 def test_decode_chunk_architecture_and_boundaries(monkeypatch, arch, batch):
     import triton
 
-    monkeypatch.setattr(m, "get_gfx", lambda: arch)
+    monkeypatch.setattr(m, "get_gfx_runtime", lambda: arch)
     for width in (
         0,
         1,
@@ -1157,7 +1175,7 @@ def test_decode_chunk_policy_scores_selection_and_replay(
     """Launch policy only: exact previous scores and complete emitted outputs."""
     import triton
 
-    if m.get_gfx() != "gfx1250":
+    if m.get_gfx_runtime() != "gfx1250":
         pytest.skip("gfx1250 decode chunk policy")
     device = "cuda"
     torch.manual_seed(730)
@@ -1281,7 +1299,7 @@ def test_decode_chunk_policy_scores_selection_and_replay(
 def test_cp_retains_shared_chunk_policy(monkeypatch, arch, batch):
     from atom.model_ops.minimax_m3 import indexer_context_parallel as cp
 
-    monkeypatch.setattr(m, "get_gfx", lambda: arch)
+    monkeypatch.setattr(m, "get_gfx_runtime", lambda: arch)
     assert cp._decode_score_chunks is m._decode_score_chunks
     for local_pages in (1, 8, 16, 64, 128, 256, 257, 512, 823, 1024):
         assert cp._decode_score_chunks(batch, local_pages) == (
@@ -1295,7 +1313,7 @@ def test_cp_retains_shared_chunk_policy(monkeypatch, arch, batch):
 def test_cp_actual_launch_grid_and_replay_unchanged(monkeypatch, batch, pages):
     from atom.model_ops.minimax_m3 import indexer_context_parallel as cp
 
-    if m.get_gfx() != "gfx1250":
+    if m.get_gfx_runtime() != "gfx1250":
         pytest.skip("CP exclusion from gfx1250 native launch tuning")
     qrows, heads, world, rank = 4, 4, 4, 1
     context = pages * 128 - 3
