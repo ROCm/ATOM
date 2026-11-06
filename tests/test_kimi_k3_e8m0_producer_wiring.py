@@ -8,6 +8,7 @@ import ast
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 with atom_under_stubs() as load:
     gate_quant = load("atom.model_ops.triton_fused_sigmoid_mul_quant")
     quantization = load("atom.model_ops.blockscale_kernels.quantization")
+    activations = load("atom.model_ops.kimi_k3.activations")
 
 
 def _method(cls_name, name):
@@ -143,3 +145,68 @@ def test_out_gate_launch_passes_inf_as_nan(monkeypatch, e8m0_scale, saturates):
     )
     (launch,) = kernel.launches
     assert launch["INF_AS_NAN"] == (e8m0_scale and saturates)
+
+
+@pytest.mark.parametrize("preshuffle", ["1", "0"])
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_kda_o_norm_e8m0_takes_gluon_in_decode_else_norm_then_quant(
+    monkeypatch, is_prefill, preshuffle
+):
+    monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", preshuffle)
+    calls = []
+    gluon = SimpleNamespace(
+        rmsnorm_gated_e8m0=lambda x, w, g, eps, dtype, col_major: calls.append(
+            ("gluon", col_major)
+        )
+    )
+    monkeypatch.setattr(activations, "_onorm_gluon_module", lambda: gluon)
+    norm = activations.rmsnorm_gated
+    # the unfused fallback: the bf16 norm, then o_proj's own quant
+    monkeypatch.setattr(
+        activations, "rmsnorm_gated", lambda *a, **kw: torch.zeros(2, 3, 128)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.linear",
+        SimpleNamespace(
+            per_1x128_e8m0_quant=lambda y, dtype, col_major: calls.append(
+                ("quant", col_major)
+            )
+        ),
+    )
+    x = torch.zeros(2, 3, 128)
+    norm(
+        x,
+        torch.ones(128),
+        x,
+        1e-6,
+        quant_type=activations.QuantType.per_1x128,
+        quant_dtype=activations.dtypes.fp8,
+        is_prefill=is_prefill,
+        e8m0_scale=True,
+    )
+    assert calls == [("quant" if is_prefill else "gluon", preshuffle == "1")]
+
+
+def test_kda_o_norm_gets_the_o_proj_e8m0_switch():
+    init = _method("KimiKDAAttention", "__init__")
+    (norm,) = _calls(init, "KimiRMSNormGated")
+    switch = _keyword(norm, "e8m0_scale")
+    assert isinstance(switch, ast.Name)
+    assert any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == switch.id for t in n.targets)
+        and _calls(n.value, "_is_e8m0_blockscale")
+        for n in ast.walk(init)
+    )
+    sets = {
+        t.attr: n.value
+        for n in ast.walk(_method("KimiRMSNormGated", "__init__"))
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Attribute)
+    }
+    assert isinstance(sets["e8m0_scale"], ast.Name)
+    assert sets["e8m0_scale"].id == "e8m0_scale"
+    (call,) = _calls(_method("KimiRMSNormGated", "forward"), "rmsnorm_gated")
+    assert _is_self_attr(_keyword(call, "e8m0_scale"), "e8m0_scale")
