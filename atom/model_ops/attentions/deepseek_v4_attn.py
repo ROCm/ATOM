@@ -459,6 +459,11 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     `config.kv_cache_block_size` (config.py forces the same value for V4).
     """
 
+    # TBO's comm stream runs at high priority, as V4.1's does, so a ubatch's
+    # gather / reduce-scatter is scheduled while the other ubatch computes
+    # instead of waiting for the compute queue to drain.
+    tbo_comm_stream_priority = -1
+
     block_size = 256
 
     # Set by a subclass that rotates an index key at its compression group's
@@ -526,25 +531,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # rope pool is always bf16.
         self._kv_fp8 = model_runner.kv_cache_dtype == "fp8"
         # aiter prefill (op4) / decode (op5) implement the fp8 (2buff) path only
-        # on gfx950 / gfx1250. On any other arch, transparently fall back to a
-        # bf16 KV cache instead of hard-failing. Flipping self._kv_fp8 here (before
-        # the *_dtype attrs are read) keeps the whole V4 path consistent: pool
-        # sizing (sub_pool_specs / swa_block_bytes_per_layer), quant_mode,
-        # and module.kv_fp8 (build_kv_cache_tensor) all key off self._kv_fp8 /
-        # these dtype attrs. Sync model_runner.kv_cache_dtype (and the shared
-        # config) so any generic reader / log line agrees.
-        if self._kv_fp8 and get_gfx() not in ("gfx950", "gfx1250"):
-            logger.warning(
-                "DeepSeek-V4 --kv_cache_dtype fp8 (2buff) is only supported on "
-                "gfx950 / gfx1250 (aiter op4/op5); got %r. Falling back to a "
-                "bf16 KV cache.",
-                get_gfx(),
-            )
-            self._kv_fp8 = False
-            model_runner.kv_cache_dtype = "bf16"
-            cfg = getattr(model_runner, "config", None)
-            if cfg is not None and getattr(cfg, "kv_cache_dtype", None) == "fp8":
-                cfg.kv_cache_dtype = "bf16"
+        # on gfx950 / gfx1250; elsewhere `Config` has already made the KV bf16
+        # (`Config.__post_init__`), so this reads the settled dtype.
         if self._kv_fp8:
             self._swa_dtype = dtypes.fp8
             self._classical_dtype = dtypes.fp8
@@ -2357,7 +2345,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     ):
         """Per-draft-step V4 region metadata rebuild for 1-token-per-seq shape.
 
-        Called by EagleProposer.propose at mid-step iters. Eagle has already
+        Called by EagleProposer._propose at mid-step iters. Eagle has already
         updated GPU state before this call:
           - ``attn_metadata.context_lens`` (GPU view of
             ``var["context_lens"].gpu``): rolled-back by ``prepare_decode``
@@ -2398,7 +2386,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             AttentionMetaData_DSV4, get_forward_context().attn_metadata
         )
         # Pre-populated by the verify-forward `prepare_decode` and kept alive
-        # across eagle.propose; assert for the static checker.
+        # across EagleProposer._propose; assert for the static checker.
         assert attn_metadata.context_lens is not None
         assert attn_metadata.state_slot_out is not None
         win = self.window_size  # SWA prefix max per token

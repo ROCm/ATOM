@@ -34,6 +34,7 @@ def _drafter_double(online):
                 quantization_config=None,
             ),
             model=DRAFT_PATH,
+            draft_kv_dtype="bf16",
         ),
         config=SimpleNamespace(
             hf_config=SimpleNamespace(name="target"),
