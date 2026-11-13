@@ -542,18 +542,33 @@ def _spec_of(cfg):
     return spec.quant_type, spec.quant_dtype
 
 
-def test_a_draft_ignores_the_targets_quantization():
-    """The draft atom config is a copy of the target's; its quant config, and
-    the online re-quantization it carries, must not reach the draft. Only the
-    draft's own `quantization_config` counts, and only a pair it accepts."""
-    from atom.models.dspark_draft import draft_quant_config
+def test_a_draft_accepts_only_the_schemes_it_runs():
+    """`check_draft_quant` reads the draft's own quantization (the config
+    `Drafter._standalone_draft_config` built from the draft checkpoint): BF16,
+    or a pair the draft accepts."""
+    from atom.config import QuantizationConfig
+    from atom.models.dspark_draft import check_draft_quant
 
     bf16 = types.SimpleNamespace(quantization_config=None)
-    qc = draft_quant_config(bf16, draft="test")
-    assert qc.quant_method == "" and qc.online_quant is False
+    check_draft_quant(QuantizationConfig(bf16), draft="test")
 
     fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
     with pytest.raises(ValueError, match="test draft does not support"):
-        draft_quant_config(fp8, draft="test")
-    accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
-    assert accepted.quant_method == "fp8"
+        check_draft_quant(QuantizationConfig(fp8), draft="test")
+    check_draft_quant(QuantizationConfig(fp8), draft="test", accepted={_spec_of(fp8)})
+
+
+def test_the_drafts_that_skip_the_runs_online_quant():
+    """The online exclude list names the target's layers, so a draft that must
+    run as shipped (MiniMax-M3's MXFP8, Kimi-K3 GQA's BF16) opts out; the
+    default, and the MLA Kimi-K3 draft, keep it."""
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    k3 = gpu_stack_import("atom.models.kimi_k3_dspark")
+    k3_gqa = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    m3 = gpu_stack_import("atom.models.minimax_m3.dspark")
+
+    assert DSparkDraftModel.draft_skips_online_quant is False
+    assert k3.KimiK3DSpark.draft_skips_online_quant is False
+    assert k3_gqa.KimiK3DSparkGQA.draft_skips_online_quant is True
+    assert m3.MiniMaxM3DSpark.draft_skips_online_quant is True

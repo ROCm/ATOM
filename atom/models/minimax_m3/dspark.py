@@ -78,7 +78,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
-    draft_quant_config,
+    check_draft_quant,
     linear_out,
 )
 from atom.models.minimax_m3.model import MiniMaxM3MLP
@@ -396,9 +396,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         ".gate_proj": (".gate_up_proj", 0),
         ".up_proj": (".gate_up_proj", 1),
     }
-    # The shipped MXFP8 linears run as shipped; the run's --online_quant_config
-    # targets the backbone, and its exclude list does not name these layers.
-    draft_skips_online_quant: ClassVar[bool] = True
+    # The shipped MXFP8 linears run as shipped.
+    draft_skips_online_quant = True
 
     def __init__(self, atom_config: "Config", layer_offset: int = 0) -> None:
         super().__init__()
@@ -411,8 +410,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # The draft checkpoint is MXFP8 (``[1, 32]`` blocks) whatever the
         # target is -- the M3.1 targets come as MXFP8 + NVFP4 experts, Quark
         # MXFP4, or BF16.
-        quant_config = draft_quant_config(
-            config,
+        quant_config = atom_config.quant_config
+        check_draft_quant(
+            quant_config,
             draft="MiniMax-M3 DSpark",
             accepted={(QuantType.per_1x32, dtypes.fp8)},
         )

@@ -56,7 +56,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
-    draft_quant_config,
+    check_draft_quant,
     draft_rope_kwargs,
     linear_out,
 )
@@ -227,7 +227,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
         """Project the target-derived context and cache it as this layer's K/V.
 
         Only the k and v rows of the fused QKV weight run: the context rows
-        never need a query. The draft is BF16 (`draft_quant_config`), whose
+        never need a query. The draft is BF16 (`check_draft_quant`), whose
         merged weight is the shards' rows laid end to end, so the row slice is a
         contiguous view of exactly the k and v shards.
         """
@@ -297,6 +297,9 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
+    # BF16 only: `--online_quant_config` would otherwise re-quantize every
+    # draft linear its exclude list misses.
+    draft_skips_online_quant = True
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -323,9 +326,8 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     def __init__(self, atom_config, layer_offset: int = 0):
         super().__init__()
         config = atom_config.hf_config
-        # BF16 only: `--online_quant_config` would otherwise re-quantize every
-        # draft linear its exclude list misses.
-        quant_config = draft_quant_config(config, draft="Kimi-K3 DSpark GQA")
+        quant_config = atom_config.quant_config
+        check_draft_quant(quant_config, draft="Kimi-K3 DSpark GQA")
 
         self.config = config
         self.vocab_size = int(config.vocab_size)

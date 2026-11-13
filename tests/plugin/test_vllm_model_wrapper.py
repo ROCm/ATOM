@@ -6,7 +6,7 @@ built with under vLLM takes its static quant spec from the draft's own
 checkpoint, not the target's."""
 
 
-def _standalone_draft_case(monkeypatch, online_raw):
+def _standalone_draft_case(monkeypatch, online_raw, skip_online_quant=False):
     from types import SimpleNamespace
 
     import torch
@@ -39,7 +39,10 @@ def _standalone_draft_case(monkeypatch, online_raw):
     )
     vllm_draft_hf = SimpleNamespace(name="vllm's un-normalized copy")
     cfg = model_wrapper._standalone_draft_atom_config(
-        object(), vllm_draft_hf, is_dspark_draft=True
+        object(),
+        vllm_draft_hf,
+        is_dspark_draft=True,
+        skip_online_quant=skip_online_quant,
     )
     return cfg, draft_hf, QuantType
 
@@ -58,3 +61,11 @@ def test_vllm_standalone_draft_keeps_the_online_override(monkeypatch):
     cfg, _, _ = _standalone_draft_case(monkeypatch, online)
     assert cfg.quant_config.online_quant
     assert cfg.quant_config.online_quant_config_raw == online
+
+
+def test_vllm_standalone_draft_honours_the_drafts_online_opt_out(monkeypatch):
+    """Same rule as the native builder: a draft that skips the run's online
+    quant gets none under vLLM either."""
+    online = {"global_quant_config": "ptpc_fp8"}
+    cfg, _, _ = _standalone_draft_case(monkeypatch, online, skip_online_quant=True)
+    assert not cfg.quant_config.online_quant

@@ -399,7 +399,11 @@ def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
     import atom.spec_decode.eagle_proposer as mod
     from atom.config import CompilationConfig, resolve_draft_kv_dtype
 
-    spec = SimpleNamespace(method="eagle3", draft_model_hf_config=SimpleNamespace())
+    spec = SimpleNamespace(
+        method="eagle3",
+        draft_model_hf_config=SimpleNamespace(model_type="eagle3"),
+        model=None,
+    )
     spec.draft_kv_dtype = resolve_draft_kv_dtype(target, own_pool=True)
     assert spec.draft_kv_dtype == pool_dtype
     p = mod.EagleProposer.__new__(mod.EagleProposer)
@@ -408,6 +412,7 @@ def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
         kv_cache_dtype=target,
         hf_config=SimpleNamespace(num_hidden_layers=3),
         compilation_config=CompilationConfig(),
+        online_quant_config=None,
     )
     seen = {}
 
@@ -415,11 +420,14 @@ def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
         seen["dtype"] = cfg.kv_cache_dtype
         return object()
 
-    orig, mod.draft_kv_builder = mod.draft_kv_builder, lambda runner, hf, model: None
+    from atom.spec_decode import draft_kv
+
+    orig = draft_kv.draft_kv_builder
+    draft_kv.draft_kv_builder = lambda runner, hf, model: None
     try:
         p._build_draft_model(model_class)
     finally:
-        mod.draft_kv_builder = orig
+        draft_kv.draft_kv_builder = orig
 
     assert seen == {"dtype": pool_dtype} and p.config.kv_cache_dtype == target
 

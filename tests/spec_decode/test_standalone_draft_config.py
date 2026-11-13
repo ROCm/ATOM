@@ -17,6 +17,7 @@ pytest.importorskip("aiter")  # atom.spec_decode.drafter imports aiter at module
 
 from aiter import QuantType
 
+from atom.spec_decode import draft_kv
 from atom.spec_decode.drafter import Drafter
 
 DRAFT_PATH = "/ckpt/draft"
@@ -65,10 +66,19 @@ def test_standalone_draft_gets_the_runs_online_override():
     assert cfg.quant_config.online_quant_config_raw == ONLINE
 
 
-def test_a_draft_class_can_keep_its_weights_out_of_the_online_override():
-    draft_class = SimpleNamespace(draft_skips_online_quant=True)
-    cfg = Drafter._standalone_draft_config(_drafter_double(ONLINE), draft_class)
+def test_a_draft_can_keep_its_weights_out_of_the_online_override():
+    cfg = Drafter._standalone_draft_config(
+        _drafter_double(ONLINE), object, skip_online_quant=True
+    )
     assert not cfg.quant_config.online_quant
+
+
+def test_the_draft_attention_and_its_pool_share_the_draft_kv_dtype():
+    drafter = _drafter_double(None)
+    drafter.config.kv_cache_dtype = "fp8"
+    cfg = Drafter._standalone_draft_config(drafter, object)
+    assert cfg.kv_cache_dtype == "bf16"
+    assert drafter.config.kv_cache_dtype == "fp8"
 
 
 def test_standalone_draft_quant_config_probes_the_draft_checkpoint(monkeypatch):
@@ -94,3 +104,53 @@ def test_standalone_draft_quant_config_is_remapped_to_the_draft_modules():
     online = {**ONLINE, "exclude_layer": ["model.layers.0.mlp.gate_proj"]}
     cfg = Drafter._standalone_draft_config(_drafter_double(online), draft_class)
     assert cfg.quant_config.online_exclude_layers == ["model.layers.0.mlp.gate_up_proj"]
+
+
+class _FakeDraft:
+    """A draft model class: records the config and layer offset it is built with."""
+
+    def __init__(self, atom_config, layer_offset=0):
+        self.atom_config = atom_config
+        self.layer_offset = layer_offset
+
+
+def _builder_drafter(monkeypatch, builder):
+    drafter = _drafter_double(ONLINE)
+    drafter.config.hf_config.num_hidden_layers = 61
+    drafter.runner = SimpleNamespace()
+    drafter._standalone_draft_config = lambda model_class, skip=False: (
+        Drafter._standalone_draft_config(drafter, model_class, skip)
+    )
+    seen = []
+    monkeypatch.setattr(
+        draft_kv,
+        "draft_kv_builder",
+        lambda runner, draft_hf, model: seen.append((runner, draft_hf, model))
+        or builder,
+    )
+    return drafter, seen
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_the_shared_builder_builds_after_the_target_and_hands_the_model_to_the_pool(
+    monkeypatch, skip
+):
+    builder = object()
+    drafter, seen = _builder_drafter(monkeypatch, builder)
+
+    model = Drafter._build_standalone_draft(drafter, _FakeDraft, skip_online_quant=skip)
+
+    assert isinstance(model, _FakeDraft)
+    assert model.layer_offset == 61  # continues after the target's layers
+    assert model.atom_config.kv_cache_dtype == "bf16"
+    assert model.atom_config.quant_config.online_quant is not skip
+    assert seen == [
+        (drafter.runner, drafter.speculative_config.draft_model_hf_config, model)
+    ]
+    assert drafter.runner.draft_kv_builder is builder
+
+
+def test_a_draft_without_a_pool_of_its_own_sets_no_builder(monkeypatch):
+    drafter, _ = _builder_drafter(monkeypatch, None)
+    Drafter._build_standalone_draft(drafter, _FakeDraft)
+    assert not hasattr(drafter.runner, "draft_kv_builder")

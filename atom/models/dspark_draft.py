@@ -121,23 +121,20 @@ def draft_rope_kwargs(config, *, is_neox_style: bool, rope_type=None) -> dict:
     }
 
 
-def draft_quant_config(config, *, draft: str, accepted=()) -> QuantizationConfig:
-    """A standalone draft's own quantization, independent of the target's.
+def check_draft_quant(draft_qc: QuantizationConfig, *, draft: str, accepted=()) -> None:
+    """Refuse a standalone draft checkpoint's static scheme that ``draft`` can't run.
 
-    The atom config copied onto the draft carries the TARGET's offline and
-    online quantization, which does not describe the draft checkpoint, so the
-    draft's own block goes through the registered parser here; a draft config
-    without one is BF16. ``accepted`` holds the ``(quant_type, quant_dtype)``
-    pairs the ``draft`` runs besides BF16; anything else is refused.
+    ``Drafter._standalone_draft_config`` builds ``draft_qc`` from the draft's
+    own checkpoint, not the target's; a draft config without a quantization
+    block is BF16. ``accepted`` holds the ``(quant_type, quant_dtype)`` pairs
+    the ``draft`` runs besides BF16.
     """
-    draft_qc = QuantizationConfig(config)
     spec = draft_qc.global_spec
     if draft_qc.quant_method and (spec.quant_type, spec.quant_dtype) not in accepted:
         raise ValueError(
             f"the {draft} draft does not support quant_method="
             f"{draft_qc.quant_method!r} ({spec.quant_type}, {spec.quant_dtype})"
         )
-    return draft_qc
 
 
 class DSparkMarkovHead(nn.Module):
@@ -469,6 +466,9 @@ class DSparkDraftModel(nn.Module):
     # A pool of the draft's own, outside the target's DCP group. None is the
     # generic pool, inside the group.
     kv_pool_spec: ClassVar[DraftKvPoolSpec | None] = None
+    # Keep the run's --online_quant_config off this draft's linears: its
+    # exclude list names the target's layers, not the draft's.
+    draft_skips_online_quant: ClassVar[bool] = False
 
     #: Does this flavor's block sampler hand ``draft_sampling`` to
     #: ``DSparkMarkovHead.sample_block``, so it draws from, and publishes, a

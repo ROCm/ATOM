@@ -428,7 +428,9 @@ class DSparkProposer(Drafter):
                 logger.info("DSpark draft: torch.compile disabled by env.")
             return model
 
-        return self._build_standalone_draft(model_class)
+        return self._build_standalone_draft(
+            model_class, skip_online_quant=model_class.draft_skips_online_quant
+        )
 
     @property
     def draft_tokens_per_seq(self) -> int:

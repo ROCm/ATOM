@@ -128,8 +128,8 @@ def test_a_missing_per_token_scale_is_reported_by_the_guard():
 
 class _ForeignQuantType:
     """A QuantType member as a differently identified aiter import yields it in
-    a plugin process: same value, but unequal (and unhashable-equal) to this
-    import's members -- and to each other."""
+    a plugin process: same value, but unequal to this import's members -- and to
+    each other."""
 
     def __init__(self, member):
         self.value = member.value
