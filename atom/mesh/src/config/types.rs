@@ -106,6 +106,8 @@ pub struct RouterConfig {
     pub prepare_pool: PreparePoolConfig,
     #[serde(default)]
     pub fastokens: FastokensConfig,
+    #[serde(default)]
+    pub rl: crate::rl::RlConfig,
     pub mode: RoutingMode,
     #[serde(default)]
     pub backend: BackendType,
@@ -692,6 +694,7 @@ impl Default for RouterConfig {
             ext_proc: Default::default(),
             prepare_pool: PreparePoolConfig::default(),
             fastokens: FastokensConfig::default(),
+            rl: Default::default(),
             mode: RoutingMode::Regular {
                 worker_urls: vec![],
             },
