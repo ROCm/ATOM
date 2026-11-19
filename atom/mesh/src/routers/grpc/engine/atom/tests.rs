@@ -350,7 +350,7 @@ async fn what_atom_cannot_serve_fails_before_the_call() {
     let result = GrpcEngine::new()
         .dispatch(
             &plan,
-            PlanLoads::reserve(&plan, None),
+            PlanLoads::reserve(&mut plan, None),
             &mut request,
             context(),
         )
@@ -623,11 +623,12 @@ async fn an_atom_pair_is_refused_before_any_call() {
         prefill_policy: "random",
         decode_policy: "random",
         prefill_tokens: 0,
+        decode_load: None,
     };
     let result = GrpcEngine::new()
         .dispatch(
             &plan,
-            PlanLoads::reserve(&plan, None),
+            PlanLoads::reserve(&mut plan, None),
             &mut payload(true),
             context(),
         )
@@ -648,7 +649,7 @@ async fn dropping_the_handle_cancels_the_call() {
     let mut handle = GrpcEngine::new()
         .dispatch(
             &plan,
-            PlanLoads::reserve(&plan, None),
+            PlanLoads::reserve(&mut plan, None),
             &mut payload(true),
             context(),
         )
@@ -1062,7 +1063,7 @@ mod pairs {
             let refused = engine
                 .dispatch(
                     &plan,
-                    PlanLoads::reserve(&plan, None),
+                    PlanLoads::reserve(&mut plan, None),
                     &mut payload(false),
                     context(),
                 )
@@ -1128,7 +1129,7 @@ mod pairs {
         let dual = engine
             .dispatch(
                 &sglang,
-                PlanLoads::reserve(&sglang, None),
+                PlanLoads::reserve(&mut sglang, None),
                 &mut payload(false),
                 context(),
             )
@@ -1146,7 +1147,7 @@ mod pairs {
             let handle = engine
                 .dispatch(
                     &plan,
-                    PlanLoads::reserve(&plan, None),
+                    PlanLoads::reserve(&mut plan, None),
                     &mut payload(false),
                     context(),
                 )
