@@ -222,11 +222,11 @@ impl Pipeline {
             Err(e) => return self.record_chat_err(&model, start, e),
         };
         self.read_as_atom(&mut resp_ctx);
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let loads = PlanLoads::reserve(&placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(
@@ -286,11 +286,11 @@ impl Pipeline {
                 Err(e) => return self.record_generate_err(&model_for_metric, start, e),
             };
         self.read_as_atom(&mut resp_ctx);
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let loads = PlanLoads::reserve(&placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(
@@ -338,8 +338,8 @@ impl Pipeline {
         }
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
-        let placement = self.plan_for(&payload, &resp_ctx).await?;
-        let loads = PlanLoads::reserve(&placement, resp_ctx.headers.as_ref());
+        let mut placement = self.plan_for(&payload, &resp_ctx).await?;
+        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
             .dispatch(

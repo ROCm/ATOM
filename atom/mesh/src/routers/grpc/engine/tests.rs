@@ -841,7 +841,7 @@ mod e_engine_dispatch {
         match Dispatcher::dispatch(
             &e,
             &plan,
-            PlanLoads::reserve(&plan, None),
+            PlanLoads::reserve(&mut plan, None),
             &mut basic_payload(),
             context(),
         )
@@ -861,11 +861,13 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            prefill_load: None,
+            decode_load: None,
         };
         match Dispatcher::dispatch(
             &e,
             &plan,
-            PlanLoads::reserve(&plan, None),
+            PlanLoads::reserve(&mut plan, None),
             &mut basic_payload(),
             context(),
         )
@@ -888,7 +890,7 @@ mod e_engine_dispatch {
         let _s = mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&plan, None),
+                PlanLoads::reserve(&mut plan, None),
                 &mut basic_payload(),
                 context(),
             )
@@ -915,11 +917,13 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
+            prefill_load: None,
+            decode_load: None,
         };
         let _s = mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&plan, None),
+                PlanLoads::reserve(&mut plan, None),
                 &mut basic_payload(),
                 context(),
             )
@@ -942,7 +946,7 @@ mod e_engine_dispatch {
         match mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&plan, None),
+                PlanLoads::reserve(&mut plan, None),
                 &mut basic_payload(),
                 context(),
             )
