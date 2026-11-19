@@ -53,6 +53,7 @@ pub struct MockWorker {
     kv_event_sources: Arc<RwLock<serde_json::Value>>,
     dp_size: Arc<RwLock<Option<usize>>>,
     model_path: Arc<RwLock<Option<String>>>,
+    tp_size: Arc<RwLock<Option<usize>>>,
     shutdown_handle: Option<tokio::task::JoinHandle<()>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -64,6 +65,7 @@ impl MockWorker {
             kv_event_sources: Arc::new(RwLock::new(json!({}))),
             dp_size: Arc::new(RwLock::new(None)),
             model_path: Arc::new(RwLock::new(None)),
+            tp_size: Arc::new(RwLock::new(None)),
             shutdown_handle: None,
             shutdown_tx: None,
         }
@@ -86,6 +88,11 @@ impl MockWorker {
         *self.model_path.write().await = Some(model_path.to_string());
     }
 
+    /// The TP size served at `/server_info`, as ATOM serves it, not served until set.
+    pub async fn set_tp_size(&self, tp_size: usize) {
+        *self.tp_size.write().await = Some(tp_size);
+    }
+
     /// Start the mock worker server
     pub async fn start(&mut self) -> Result<String, Box<dyn std::error::Error>> {
         let config = self.config.clone();
@@ -99,6 +106,7 @@ impl MockWorker {
         let model_path = self.model_path.clone();
         let model_info_path = self.model_path.clone();
         let models_root = self.model_path.clone();
+        let tp_size = self.tp_size.clone();
         let app = Router::new()
             .route(
                 "/kv_event_sources",
@@ -110,12 +118,15 @@ impl MockWorker {
             .route(
                 "/server_info",
                 get(move || {
-                    let dp_size = dp_size.clone();
+                    let (dp_size, tp_size) = (dp_size.clone(), tp_size.clone());
                     let model_path = model_path.clone();
                     async move {
                         let mut info = serde_json::Map::new();
                         if let Some(dp_size) = *dp_size.read().await {
                             info.insert("dp_size".to_string(), json!(dp_size));
+                        }
+                        if let Some(tp_size) = *tp_size.read().await {
+                            info.insert("tp_size".to_string(), json!(tp_size));
                         }
                         if let Some(model_path) = model_path.read().await.clone() {
                             info.insert("model_path".to_string(), json!(model_path));
