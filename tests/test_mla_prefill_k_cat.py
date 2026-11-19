@@ -69,7 +69,7 @@ _load_methods(
     ROOT / "atom/model_ops/attention_mla.py",
     "MLAAttention",
     [
-        "_check_flydsl_fp8_mha",
+        "_check_fp8_prefill_mha",
         "_prepare_prefill_k",
         "_drop_rope_pad",
         "_flash_attn_prefill",
@@ -286,7 +286,7 @@ def test_layers_decide_the_kernel_arch_once():
         )
         if isinstance(n, ast.FunctionDef)
         and n.name == "__init__"
-        and "self._flydsl_fp8_mha_ok" in ast.unparse(n)
+        and "self._fp8_mha_ok" in ast.unparse(n)
     )
     assert "self._prefill_k_cat_arch = kernel_arch()" in ast.unparse(init)
     if not torch.cuda.is_available():
@@ -308,8 +308,10 @@ class _KvB:
 
 def _impl(fp8_ok, heads, kv=None):
     impl = SimpleNamespace(
-        _flydsl_fp8_mha_ok=fp8_ok,
+        _fp8_mha_ok=fp8_ok,
+        _fp8_mha_backend=None,
         _prefill_k_cat_arch=False,
+        use_asm_fp8_prefill_attn=False,
         use_flydsl_fp8_prefill_attn=False,
         num_heads=heads,
         qk_nope_head_dim=128,
@@ -321,7 +323,7 @@ def _impl(fp8_ok, heads, kv=None):
         o_proj=lambda x: x,
     )
     for name in (
-        "_check_flydsl_fp8_mha",
+        "_check_fp8_prefill_mha",
         "_prepare_prefill_k",
         "_drop_rope_pad",
         "_flash_attn_prefill",

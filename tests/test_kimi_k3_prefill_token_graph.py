@@ -416,8 +416,10 @@ def _dense_impl(prefix_k, prefix_v):
         use_seg_mla=False,
         is_sparse_mla=False,
         rope_is_zero_pad=False,
+        use_asm_fp8_prefill_attn=False,
         use_flydsl_fp8_prefill_attn=False,
-        _flydsl_fp8_mha_ok=None,
+        _fp8_mha_ok=None,
+        _fp8_mha_backend=None,
         _prefill_k_cat_arch=False,
         split_prefill_recording=True,
         _gather_cached_kv_b_proj=gather,
@@ -435,7 +437,7 @@ def _dense_impl(prefix_k, prefix_v):
         "_forward_prefill_cached_chunked",
         "_forward_prefill_cached_single_pass",
         "_forward_prefill_mha",
-        "_check_flydsl_fp8_mha",
+        "_check_fp8_prefill_mha",
         "_prepare_prefill_k",
         "_drop_rope_pad",
         "_flash_attn_prefill",
@@ -597,7 +599,7 @@ def test_an_fp8_split_needs_the_steps_row_count(monkeypatch, kernels):
     impl = _dense_impl(
         torch.zeros(10, HEADS, NOPE + ROPE), torch.zeros(10, HEADS, V_DIM)
     )
-    impl._flydsl_fp8_mha_ok = True
+    impl._fp8_mha_ok = True
     _run(monkeypatch, impl, _metadata("new_only", 8), 5, bucket=8)  # no live count
     with pytest.raises(AssertionError, match="row count"):
         impl.forward_prefill_split(*_split_inputs(8))
@@ -614,7 +616,7 @@ def test_an_fp8_split_quantizes_the_steps_rows_and_attends_on_them(
     impl = _dense_impl(
         torch.randn(10, HEADS, NOPE + ROPE), torch.randn(10, HEADS, V_DIM)
     )
-    impl._flydsl_fp8_mha_ok = True
+    impl._fp8_mha_ok = True
     live = torch.tensor([5], dtype=torch.int32)
     _run(monkeypatch, impl, _metadata(path, 8), 5, bucket=8, live=live)
     # q, k, v, then a cached chunk's gathered K and V.

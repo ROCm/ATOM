@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
 import logging
 from dataclasses import dataclass
 from functools import partial as functools_partial
@@ -32,8 +33,8 @@ except ImportError:
     concat_and_cache_mla_seg = None
     fused_qk_rope_concat_and_cache_mla_seg = None
 from aiter.dist.parallel_state import get_dp_group, get_tensor_model_parallel_rank
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.mla import mla_decode_fwd
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.mla import mla_decode_fwd, mla_prefill_fwd
 from aiter.ops.attention import (
     MLA_DECODE_KERNEL_HEAD_COUNTS,
     get_mla_decode_num_heads,
@@ -915,6 +916,58 @@ try:
 except Exception:  # noqa: BLE001 -- optional kernel; absence is the whole answer
     _FLYDSL_FP8_MHA_AVAILABLE = False
 
+# The gfx1250 counterpart: the a8w8 FMHA. Builds whose entry takes no Q/K/V
+# descales cannot serve prequantized inputs, so they count as unavailable.
+try:
+    from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_fwd_prefill_a8w8_m32x8 import (
+        flash_attn_a8w8_m32x8_supported,
+        flash_attn_varlen_a8w8_m32x8,
+    )
+
+    _FLYDSL_FP8_MHA_GFX1250_AVAILABLE = (
+        "q_descale" in inspect.signature(flash_attn_varlen_a8w8_m32x8).parameters
+    )
+except Exception:  # noqa: BLE001 -- optional kernel; absence is the whole answer
+    _FLYDSL_FP8_MHA_GFX1250_AVAILABLE = False
+
+
+def _flydsl_fp8_mha_gfx1250_supported(
+    num_heads: int, num_kv_heads: int, head_dim: int, head_dim_v: int
+) -> bool:
+    # The predicate reads only shapes and dtypes, so meta tensors stand in for Q/K/V.
+    def probe(heads: int, dim: int) -> torch.Tensor:
+        return torch.empty((1, heads, dim), dtype=torch.float8_e4m3fn, device="meta")
+
+    return flash_attn_a8w8_m32x8_supported(
+        "varlen",
+        probe(num_heads, head_dim),
+        probe(num_kv_heads, head_dim),
+        probe(num_kv_heads, head_dim_v),
+    )
+
+
+# gfx1250 ASM FP8 FMHA (D192x128, per-tensor Q/K/V descales), gated by
+# ATOM_USE_ASM_FP8_PREFILL_ATTN.
+try:
+    from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
+    from aiter.ops.mha import fmha_fwd_fp8_varlen_asm
+
+    _ASM_FP8_MHA_AVAILABLE = True
+except Exception:  # noqa: BLE001 -- optional kernel; absence is the whole answer
+    _ASM_FP8_MHA_AVAILABLE = False
+
+
+def _asm_fp8_mha_supported(
+    num_heads: int, num_kv_heads: int, head_dim: int, head_dim_v: int
+) -> bool:
+    return (
+        head_dim == 192
+        and head_dim_v == 128
+        and num_kv_heads > 0
+        and num_heads % num_kv_heads == 0
+        and is_gfx1250_asm_supported()
+    )
+
 
 # MLA Specific Arguments
 @dataclass
@@ -1071,8 +1124,11 @@ class MLAAttention(nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
-        self.use_flydsl_fp8_prefill_attn = bool(envs.ATOM_USE_FLYDSL_FP8_PREFILL_ATTN)
-        self._flydsl_fp8_mha_ok: bool | None = None
+        self.use_asm_fp8_prefill_attn, self.use_flydsl_fp8_prefill_attn = (
+            self._fp8_prefill_attn_flags()
+        )
+        self._fp8_mha_ok: bool | None = None
+        self._fp8_mha_backend: str | None = None
         # Prefill K by `cat_prefill_k` on gfx1250 layers; elsewhere each site keeps
         # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
         self._prefill_k_cat_arch = kernel_arch()
@@ -1640,39 +1696,77 @@ class MLAAttention(nn.Module):
         out = tuple(t[..., : self.qk_nope_head_dim] for t in tensors)
         return out if len(out) > 1 else out[0]
 
-    def _check_flydsl_fp8_mha(self, q: torch.Tensor) -> None:
-        """Resolve fixed device/model support before any FP8 preparation.
+    @staticmethod
+    def _fp8_prefill_attn_flags() -> tuple[bool, bool]:
+        """The (ASM, FlyDSL) FP8 prefill attention flags. They are exclusive:
+        with both set, ASM is used and the FlyDSL flag is ignored."""
+        asm = bool(envs.ATOM_USE_ASM_FP8_PREFILL_ATTN)
+        flydsl = bool(envs.ATOM_USE_FLYDSL_FP8_PREFILL_ATTN)
+        if asm and flydsl:
+            if not getattr(MLAAttention, "_fp8_prefill_both_flags_logged", False):
+                MLAAttention._fp8_prefill_both_flags_logged = True
+                logger.warning(
+                    "ATOM_USE_ASM_FP8_PREFILL_ATTN=1 and "
+                    "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN=1 are both set; set only one. "
+                    "Using ASM FP8 prefill attention and ignoring "
+                    "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN."
+                )
+            flydsl = False
+        return asm, flydsl
 
+    def _check_fp8_prefill_mha(self, q: torch.Tensor) -> None:
+        """Resolve the selected FP8 kernel's support before any FP8 preparation.
+
+        ATOM_USE_ASM_FP8_PREFILL_ATTN selects the ASM kernel (gfx1250
+        D192x128), ATOM_USE_FLYDSL_FP8_PREFILL_ATTN the FlyDSL one (gfx1250
+        a8w8, or gfx950); a layer the selected kernel cannot serve uses BF16.
         Like `_flydsl_gather_ok`, this is cached per layer: projected Q's
         device, dtype and head layout do not change with sequence lengths.
         Choosing BF16 here also prevents cached gather from overwriting BF16
         workspaces with FP8, so the fallback retains the original Q/K/V.
         """
-        if self._flydsl_fp8_mha_ok is not None:
+        if self._fp8_mha_ok is not None:
             return
-        if not self.use_flydsl_fp8_prefill_attn:
-            self._flydsl_fp8_mha_ok = False
+        if not (self.use_asm_fp8_prefill_attn or self.use_flydsl_fp8_prefill_attn):
+            self._fp8_mha_ok = False
             return
         head_dim = self.qk_nope_head_dim if self.rope_is_zero_pad else q.shape[-1]
-        self._flydsl_fp8_mha_ok = (
-            _FLYDSL_FP8_MHA_AVAILABLE
+        if self.use_asm_fp8_prefill_attn:
+            kernel, backend = "ASM", "asm"
+            supported = (
+                _asm_fp8_mha_supported
+                if _ASM_FP8_MHA_AVAILABLE and get_gfx_runtime() == "gfx1250"
+                else None
+            )
+        elif _FLYDSL_FP8_MHA_GFX1250_AVAILABLE and get_gfx_runtime() == "gfx1250":
+            kernel, backend = "FlyDSL", "flydsl_gfx1250"
+            supported = _flydsl_fp8_mha_gfx1250_supported
+        else:
+            kernel, backend = "FlyDSL", "flydsl_gfx950"
+            supported = (
+                functools_partial(flydsl_flash_attn_fp8_supported, q.device)
+                if _FLYDSL_FP8_MHA_AVAILABLE
+                else None
+            )
+        self._fp8_mha_ok = (
+            supported is not None
             and q.dtype == torch.bfloat16
             # Cached FP8 gather currently retains the synthetic RoPE padding.
             # Until that tuple is trimmed too, NoPE models use the BF16 path.
             and not self.rope_is_zero_pad
-            and flydsl_flash_attn_fp8_supported(
-                q.device, q.shape[-2], self.num_heads, head_dim, self.v_head_dim
-            )
+            and supported(q.shape[-2], self.num_heads, head_dim, self.v_head_dim)
         )
-        if not self._flydsl_fp8_mha_ok and not getattr(
+        self._fp8_mha_backend = backend if self._fp8_mha_ok else None
+        if not self._fp8_mha_ok and not getattr(
             MLAAttention, "_fp8_prefill_fallback_logged", False
         ):
             MLAAttention._fp8_prefill_fallback_logged = True
             logger.warning(
-                "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN=1 requested, but FlyDSL FP8 "
-                "prefill attention is unavailable or unsupported for device=%s, "
-                "dtype=%s, heads=%d, qk_dim=%d, v_dim=%d. "
-                "Falling back to BF16 attention.",
+                "ATOM_USE_%s_FP8_PREFILL_ATTN=1 requested, but %s FP8 prefill "
+                "attention is unavailable or unsupported for device=%s, dtype=%s, "
+                "heads=%d, qk_dim=%d, v_dim=%d. Falling back to BF16 attention.",
+                kernel.upper(),
+                kernel,
                 q.device,
                 q.dtype,
                 q.shape[-2],
@@ -1687,7 +1781,7 @@ class MLAAttention(nn.Module):
         K is the kv_b_proj split view itself (row pitch ``qk_nope_head_dim +
         v_head_dim``, like V); `_drop_rope_pad` is then a no-op on it.
         """
-        if self._flydsl_fp8_mha_ok:
+        if self._fp8_mha_ok:
             return k_nope, None if self.rope_is_zero_pad else k_rope
         if not self._prefill_k_cat_arch:
             return (
@@ -1718,10 +1812,10 @@ class MLAAttention(nn.Module):
         ) = None,
         k_rope: torch.Tensor | None = None,
     ):
-        """Dispatch MLA prefill to FP8 FlyDSL or AITER varlen attention.
+        """Dispatch MLA prefill to the FP8 backend or AITER varlen attention.
 
-        FlyDSL uses bottom-right causal masking and returns natural-log FP32
-        LSE in [heads, total_q] layout. Unsupported device/model configurations
+        Every FP8 backend uses bottom-right causal masking and returns
+        natural-log FP32 LSE in [heads, total_q] layout. Unsupported device/model configurations
         select BF16 before quantization. Per-call validation and kernel
         execution failures still propagate; there is no retry after launch.
 
@@ -1731,10 +1825,10 @@ class MLAAttention(nn.Module):
         ``k_rope`` supplies the separate RoPE columns when K has not been
         concatenated yet; the fused QKV quantizer joins them directly in FP8.
         """
-        if self._flydsl_fp8_mha_ok:
-            # The direct AITER FP8 API has no dropout argument.
+        if self._fp8_mha_ok:
+            # The direct AITER FP8 APIs have no dropout argument.
             if dropout_p != 0.0:
-                raise ValueError("FlyDSL FP8 prefill attention requires dropout_p=0")
+                raise ValueError("FP8 prefill attention requires dropout_p=0")
             if q_fp8 is None and kv_fp8 is None:
                 q8, k8, v8, qs, ks, vs, _, _ = fused_qkv_per_tensor_quant(
                     q, k, v, k_rope=k_rope
@@ -1751,6 +1845,42 @@ class MLAAttention(nn.Module):
                 k8, v8, k_descale, v_descale = kv_fp8
             # Empty per-sequence cached chunks require the FMHA kernel's
             # masked-row handling: zero output and -inf LSE for the merge.
+            if self._fp8_mha_backend == "asm":
+                out, lse = fmha_fwd_fp8_varlen_asm(
+                    q8,
+                    k8,
+                    v8,
+                    q_descale,
+                    k_descale,
+                    v_descale,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    softmax_scale=self.scale,
+                    is_causal=causal,
+                    return_lse=return_lse,
+                )
+                if not return_lse:
+                    return out
+                # The kernel writes LSE as [total_q, heads, 1].
+                return out, lse.squeeze(-1).transpose(0, 1).contiguous()
+            if self._fp8_mha_backend == "flydsl_gfx1250":
+                return flash_attn_varlen_a8w8_m32x8(
+                    q8,
+                    k8,
+                    v8,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    softmax_scale=self.scale,
+                    causal=causal,
+                    return_lse=return_lse,
+                    q_descale=q_descale,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                )
             return flydsl_flash_attn_fp8_func(
                 q8,
                 k8,
@@ -1771,7 +1901,7 @@ class MLAAttention(nn.Module):
             )
 
         if kv_fp8 is not None:
-            raise ValueError("FP8 K/V require a supported FlyDSL FP8 prefill backend")
+            raise ValueError("FP8 K/V require a supported FP8 prefill backend")
         return flash_attn_varlen_func(
             q=q,
             k=k,
@@ -2413,7 +2543,7 @@ class MLAAttention(nn.Module):
 
         ``q_fp8``: the prefill split's ``(q8, q_descale)``, quantized over the
         step's rows (`forward_prefill_split`); None quantizes Q here."""
-        self._check_flydsl_fp8_mha(prefill_q)
+        self._check_fp8_prefill_mha(prefill_q)
         k_full = torch.empty(
             (
                 attn_metadata.total_kv,
@@ -2634,7 +2764,7 @@ class MLAAttention(nn.Module):
         )
         # Quantize Q once and reuse it across the new tokens and cached chunks.
         q_fp8 = new_kv_fp8 = kv_out_scales = None
-        if self._flydsl_fp8_mha_ok:
+        if self._fp8_mha_ok:
             q_fp8, new_kv_fp8, kv_out_scales = self._quantize_new_tokens(
                 prefill_q, k_new, v_new, quant_k_rope
             )
@@ -2660,7 +2790,7 @@ class MLAAttention(nn.Module):
         k_rope_new: torch.Tensor,
     ):
         """``(prefill_q, k_new, v_new, quant_k_rope)`` for the new tokens."""
-        self._check_flydsl_fp8_mha(prefill_q)
+        self._check_fp8_prefill_mha(prefill_q)
         if k_rope_new.dim() == 2:
             k_rope_new = k_rope_new.unsqueeze(1)
         kv_nope_new = self.kv_b_proj(kv_c_normed_new).view(
@@ -2682,7 +2812,7 @@ class MLAAttention(nn.Module):
         num_rows: torch.Tensor | None = None,
     ):
         """``(q_fp8, new_kv_fp8, kv_out_scales)``, or Nones on the BF16 path."""
-        if not self._flydsl_fp8_mha_ok:
+        if not self._fp8_mha_ok:
             return None, None, None
         q8, k8, v8, qs, ks, vs, gather_ks, gather_vs = fused_qkv_per_tensor_quant(
             prefill_q, k_new, v_new, k_rope=quant_k_rope, num_rows=num_rows
@@ -3065,7 +3195,7 @@ class MLAAttention(nn.Module):
         attn_metadata: AttentionMetaData,
     ) -> torch.Tensor:
         assert attn_metadata is not None
-        self._check_flydsl_fp8_mha(q)
+        self._check_fp8_prefill_mha(q)
 
         if k_rope.dim() == 2:
             k_rope = k_rope.unsqueeze(1)
@@ -3980,7 +4110,7 @@ class MLAAttention(nn.Module):
         # these, the cached prefix's too.
         num_rows = pass_scheduled_tokens_gpu(prefill_q.shape[0])
         assert (
-            num_rows is not None or not self._flydsl_fp8_mha_ok
+            num_rows is not None or not self._fp8_mha_ok
         ), "a recorded FP8 prefill needs the step's row count"
         q_fp8, new_kv_fp8, kv_out_scales = self._quantize_new_tokens(
             prefill_q, k_new, v_new, quant_k_rope, num_rows=num_rows
