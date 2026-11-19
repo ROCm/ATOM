@@ -292,6 +292,8 @@ def test_prefill_row_count_selects_projection_and_transport_together(
     transport = {
         "torch": torch,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+        # cp_lse_a2a asks the group for its fused DCP merge outside decode TBO.
+        "get_current_atom_config": lambda: SimpleNamespace(enable_tbo_decode=False),
     }
     exec(  # noqa: S102 - real transport wrapper, with collectives/kernels stubbed
         compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"),
@@ -316,7 +318,10 @@ def test_prefill_row_count_selects_projection_and_transport_together(
         _dcp_a2a_combine_kernel=Kernel(2),
     )
     monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
-    cp_group = SimpleNamespace(world_size=2, device_group=object())
+    # No fused DCP merge on this group: the pack / all-to-all path runs.
+    cp_group = SimpleNamespace(
+        world_size=2, device_group=object(), dcp_lse_merge=lambda *a, **k: None
+    )
 
     def merge(out, lse, **kwargs):
         return transport["cp_lse_a2a"](out, lse, cp_group)
