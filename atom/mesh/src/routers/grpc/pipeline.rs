@@ -203,11 +203,11 @@ impl Pipeline {
             Err(e) => return self.record_chat_err(&model, start, e),
         };
         self.read_as_atom(&mut resp_ctx);
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
@@ -263,11 +263,11 @@ impl Pipeline {
                 Err(e) => return self.record_generate_err(&model_for_metric, start, e),
             };
         self.read_as_atom(&mut resp_ctx);
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
@@ -311,8 +311,8 @@ impl Pipeline {
         }
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
-        let placement = self.plan_for(&payload, &resp_ctx).await?;
-        let _guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let mut placement = self.plan_for(&payload, &resp_ctx).await?;
+        let _guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
             .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
@@ -374,17 +374,28 @@ impl Pipeline {
     }
 }
 
-fn make_load_guards(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Vec<WorkerLoadGuard> {
+fn make_load_guards(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Vec<WorkerLoadGuard> {
     match plan {
         PlacementPlan::Single { worker, .. } => {
             vec![WorkerLoadGuard::new(worker.clone(), headers)]
         }
         PlacementPlan::Pair {
-            prefill, decode, ..
-        } => vec![
-            WorkerLoadGuard::new(prefill.clone(), headers),
-            WorkerLoadGuard::new(decode.clone(), headers),
-        ],
+            prefill,
+            decode,
+            prefill_load,
+            decode_load,
+            ..
+        } => {
+            let prefill_guard = match prefill_load.take() {
+                Some(reservation) => WorkerLoadGuard::adopt(reservation),
+                None => WorkerLoadGuard::new(prefill.clone(), headers),
+            };
+            let decode_guard = match decode_load.take() {
+                Some(reservation) => WorkerLoadGuard::adopt(reservation),
+                None => WorkerLoadGuard::new(decode.clone(), headers),
+            };
+            vec![prefill_guard, decode_guard]
+        }
     }
 }
 
