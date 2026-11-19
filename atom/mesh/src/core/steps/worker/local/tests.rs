@@ -715,7 +715,7 @@ async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
         tokenizer: &tokenizer,
         headers: None,
     };
-    let loads = PlanLoads::reserve(&plan, None);
+    let loads = PlanLoads::reserve(&mut plan, None);
     assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
     let engine = GrpcEngine::new();
     let dispatching = engine.dispatch(&plan, loads, &mut payload, dispatch);
@@ -773,7 +773,7 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         GrpcEngine::new()
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&plan, None),
+                PlanLoads::reserve(&mut plan, None),
                 &mut payload,
                 dispatch,
             )

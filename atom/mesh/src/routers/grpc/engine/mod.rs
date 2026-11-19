@@ -18,7 +18,7 @@ use futures::Stream;
 use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
-use crate::core::{Worker, WorkerLoadGuard};
+use crate::core::{LoadReservation, Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -62,22 +62,28 @@ pub(crate) enum PlanLoads {
 }
 
 impl PlanLoads {
-    pub(crate) fn reserve(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Self {
-        let load = |worker: &Arc<dyn Worker>| WorkerLoadGuard::new(worker.clone(), headers);
+    /// Adopts a reservation the policy took at selection instead of charging again.
+    pub(crate) fn reserve(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+        let load = |worker: &Arc<dyn Worker>, taken: Option<LoadReservation>| match taken {
+            Some(reservation) => WorkerLoadGuard::adopt(reservation),
+            None => WorkerLoadGuard::new(worker.clone(), headers),
+        };
         match plan {
             PlacementPlan::Single {
                 worker,
                 prefill_tokens,
                 ..
-            } => Self::Single(load(worker).with_prefill_tokens(*prefill_tokens)),
+            } => Self::Single(load(worker, None).with_prefill_tokens(*prefill_tokens)),
             PlacementPlan::Pair {
                 prefill,
                 decode,
                 prefill_tokens,
+                prefill_load,
+                decode_load,
                 ..
             } => Self::Pair {
-                prefill: load(prefill).with_prefill_tokens(*prefill_tokens),
-                decode: load(decode),
+                prefill: load(prefill, prefill_load.take()).with_prefill_tokens(*prefill_tokens),
+                decode: load(decode, decode_load.take()),
             },
         }
     }
