@@ -735,6 +735,7 @@ def _kda_layer(model, calls, fused=False):
         num_local_heads=KDA_HEADS,
         local_proj_size=width,
         fuse_f_a_quant=fused,
+        quant_f_a_strided=False,
         conv_weight=None,
         in_proj=_scaled(w_in),
         f_b_proj=_scaled(w_f),
