@@ -155,6 +155,8 @@ def mla_builder_cls():
             "atom.model_ops.attention_mla",
             _MLA_SPLIT_BUDGET_AUTO=-1,
             MLAAttention=type("MLAAttention", (), {}),
+            mla_dcp_decode_query_len=noop,
+            mla_dcp_decode_query_lens=lambda *args, **kwargs: (1,),
             mla_dcp_kernel_num_heads=noop,
             mla_dcp_persistent_width=lambda *args, **kwargs: None,
             mla_dcp_sparse_prefill_num_heads=noop,

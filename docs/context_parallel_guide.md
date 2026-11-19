@@ -282,9 +282,11 @@ existing TP ranks, so `world = tp` and `tp` must be divisible by `dcp`.
   add any). E.g. `-tp 8 -dcp 8` or `-tp 8 -dcp 2` on 8 GPUs.
 - **Composes with**: prefix caching and chunked prefill (both supported under
   DCP); `--kv-cache-dtype fp8` (per-tensor scale); **speculative decode** —
-  **MTP** (`--method mtp`, `num_speculative_tokens` 1–3; **gfx950 only**) on
-  both dense MLA and sparse / DSA, and **DSpark** (`--method dspark`) on
-  Kimi-K3.
+  **MTP** (`--method mtp`, `num_speculative_tokens` 1–3) on both dense MLA
+  and sparse / DSA, and **DSpark** (`--method dspark`) on Kimi-K3. Dense MLA
+  and DSpark need a persistent decode aiter serves at every query length the
+  layer runs (gfx950, or gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1`, where
+  128 gathered heads is refused); sparse / DSA is gfx950-only.
 - **Little benefit / avoid**: short-context, KV-memory-plentiful workloads —
   DCP adds per-step decode communication (Q all-gather + output reduce-scatter)
   that isn't worth it when KV memory isn't the constraint.
@@ -557,9 +559,14 @@ Tips:
 - `-tp 8 -dcp 1` (or omitting `-dcp`) disables DCP and serves as the baseline.
 - `--kv_cache_dtype fp8` further lowers KV memory; DCP uses a per-tensor scale
   (per-token / per-group fp8 layouts are not yet supported).
-- **MTP under DCP is gfx950-only** and works with both bf16 and fp8 KV cache for
-  `num_speculative_tokens` 1–3 — see
-  [DCP + Speculative Decode](#dcp--speculative-decode-mtp--dspark).
+- **MTP under DCP needs a persistent decode aiter serves at every query length
+  the layer runs** (the verify's k + 1 and the one-row draft steps; every length
+  from 1 to k + 1 under the vLLM plugin or DSpark's `confidence_schedule`): gfx950, or
+  gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` below 128 gathered heads (PS1
+  takes 128 heads at one query row only, so e.g. DeepSeek-R1 at `-tp 8 -dcp 8`
+  is refused there). Sparse / DSA layers with MTP under DCP are gfx950-only.
+  Dense MLA works with both bf16 and fp8 KV cache for `num_speculative_tokens`
+  1–3 — see [DCP + Speculative Decode](#dcp--speculative-decode-mtp--dspark).
 
 ## How it works
 
@@ -602,7 +609,12 @@ up to 128: 24 becomes 32, while 48 and 96 are retained. AITER selects a native
 kernel or a head fold based on the architecture and dtypes. A fold rebuilds
 query/KV indptrs to preserve the round-robin position mapping.
 Non-persistent decode uses its dtype-specific table (16/32/128 for bf16,
-16/128 for fp8), so its gathered 96 is padded to 128.
+16/128 for fp8), so its gathered 96 is padded to 128. Under speculative
+decode a layer decodes every query length from 1 to k + 1 and instead pads to
+one width that runs at all of them: the widest aiter names for those calls
+(`get_mla_decode_num_heads`, 96 included), or else the next kernel head count
+that runs at every length; where there is none, speculative decode + DCP
+refuses at model construction.
 
 Sparse prefill selects its width separately. The eligible persistent path
 queries AITER for native support at candidate multiples of 16. BF16 keeps the
@@ -711,7 +723,7 @@ sharded index cache, so there is no intra-block mask to place.
 
 | | Supported |
 |---|---|
-| GPU arch | **gfx950 only** (the `cprr` kernel is persistent-only and ships for gfx950; gfx942 has no such kernel) |
+| GPU arch | Dense MLA: gfx950 (`cprr` kernel), or gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` (PS1 kernel, which takes `g_kv_indptr`); both persistent-only, and gfx942 has no such kernel. The width must run at every query length the layer decodes (the verify's k + 1 and the one-row draft steps; every length from 1 to k + 1 under the vLLM plugin or DSpark's `confidence_schedule`), so on gfx1250, where PS1 takes 128 heads at one row only, 128 gathered heads (e.g. DeepSeek-R1 at `-tp 8 -dcp 8`) is refused. On gfx950, `AITER_MLA_USE_OPUS=1` refuses it too: the one-row decode then routes to opus, which ATOM does not count as a persistent decode with the merge's LSE. Needs `ATOM_MLA_PAGE_SIZE <= 1`. Sparse / DSA: gfx950 only |
 | Method | `--method mtp` (dense MLA: `num_speculative_tokens` 1, 2, or 3 validated above; sparse / DSA has no runtime bound and the [GLM-5.2 recipe](../recipes/Agentic-GLM-5.2.md) runs it at 4 and 5 — see the Model row) |
 | KV cache dtype | **bf16 and fp8** both work for all of `num_speculative_tokens` 1/2/3 (dense MLA) |
 | DCP size | dcp2 / dcp4 / dcp8 all validated (`tp8`, dense MLA) |
@@ -728,10 +740,17 @@ python -m atom.entrypoints.openai_server \
 
 Plugin path (`vllm serve`): add `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`.
 
-> **Not on gfx942.** Speculative decode + DCP raises at startup on non-gfx950
-> GPUs (`atom/config.py`). On gfx942 the non-persistent decode fallback ignores
-> the `cprr` masking and would silently produce wrong output, so it is rejected
-> rather than run — disable either DCP or speculative decode there.
+> **Not on gfx942.** Speculative decode + DCP raises at model construction
+> wherever aiter has no persistent decode for the layer's gathered head width at
+> every query length it runs — the verify's k + 1 and the one-row draft steps
+> (`MLAAttention._configure_dcp_decode_head_padding`). On gfx942 the
+> non-persistent decode fallback ignores the `cprr` masking and would silently
+> produce wrong output, so it is rejected rather than run; on gfx1250 the same
+> refusal covers 128 gathered heads, and on gfx950 it covers
+> `AITER_MLA_USE_OPUS=1` (the one-row decode routes to opus, which ATOM does not
+> count as persistent). Sparse / DSA layers never take `cprr` and
+> are refused off gfx950, where this path is not validated. Disable either DCP
+> or speculative decode there.
 
 Accuracy: gsm8k (DeepSeek-R1, tp8, 5-shot) matches the non-speculative DCP
 baseline (≈0.95) across bf16/fp8 and `num_speculative_tokens` 1/2/3.
@@ -759,7 +778,7 @@ pass instead of `k` serial passes. Two properties decide how it meets DCP:
 | | Supported |
 |---|---|
 | Target model | **Kimi-K3** (`--draft-model Inferact/Kimi-K3-DSpark` or `RadixArk/Kimi-K3-DSpark`) |
-| GPU arch | gfx950 |
+| GPU arch | gfx950; gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` (with ROCm/aiter#7913 the 64-head draft runs unpadded). Every arch needs ROCm/aiter#8181, whose `get_mla_decode_num_heads` ATOM imports |
 | DCP size | dcp8 validated (`tp8`) |
 | KV cache dtype | fp8 (per-tensor scale) |
 
@@ -786,11 +805,11 @@ MLA rows; see the [recipe](../recipes/DSpark.md)).
 | fp8 KV cache | Supported, **per-tensor scale only** (per-token / per-group not supported) |
 | prefix caching / chunked prefill | Supported (dense and sparse / DSA). On **Kimi-K3** the validated configuration has prefix caching **off**, per its recipe |
 | Kimi-K3 KDA layers | Not sharded — the KDA recurrent state is per-request, not paged, so DCP frees only the MLA share of attention memory |
-| Kimi-K3 gathered head width | On the `q` transport, TP8/DCP8 gathers 96 real heads. Native FP8 prefill may retain 96; BF16 prefill pads to 128. Decode and folded routes follow their own tables and AITER support. Widths above 128 are unverified. The `kv` transport attends only local heads. |
+| Kimi-K3 gathered head width | On the `q` transport, TP8/DCP8 gathers 96 real heads. Native FP8 prefill may retain 96; BF16 prefill pads to 128. Decode and folded routes follow their own tables and AITER support. Widths above 128 are unverified. Speculative decode: one width that runs at every query length the layer decodes (the target 1 to k + 1, the DSpark draft block its width T): the widest aiter names (96 included), or else the next kernel head count that runs at all of them; where there is none, speculative decode + DCP refuses at model construction. The `kv` transport attends only local heads. |
 | gathered head width 64 | Eligible decode rebuilds persistent metadata per full IndexShare layer. Native persistent `q` prefill patches whole-row plans; folded plans and small BF16 head groups rebuild. Eligible FP8 non-persistent `q` prefill needs no plan. The `kv` transport uses the dcp=1 plan. See [Sparse DCP persistent attention and gqa=64](#sparse-dcp-persistent-attention-and-gqa64). |
-| speculative decode (MTP), dense MLA | Supported on **gfx950 only** (bf16/fp8, `num_speculative_tokens` 1–3); raises at startup on gfx942 |
-| speculative decode (DSpark), Kimi-K3 | Supported on gfx950; validated at `tp8 -dcp 8` with `num_speculative_tokens 2` (Inferact MLA draft) and 5 (RadixArk DSpark GQA draft, which runs outside the DCP group) |
-| speculative decode (MTP), sparse / DSA | Supported on **gfx950 only**; validated on GLM-5.2-FP8 at fp8 KV, `num_speculative_tokens=3`, dcp8 |
+| speculative decode (MTP), dense MLA | Supported on gfx950 (bf16/fp8, `num_speculative_tokens` 1–3); gfx1250 takes the same persistent PS1 path with `AITER_MLA_DECODE_PS1_FLYDSL=1` but is not validated; raises at model construction where aiter has no persistent kernel at every query length the layer runs (gfx942; gfx1250 at 128 gathered heads, e.g. DeepSeek-R1 `-tp 8 -dcp 8`) |
+| speculative decode (DSpark), Kimi-K3 | Supported on gfx950, and on gfx1250 with `AITER_MLA_DECODE_PS1_FLYDSL=1` (TP8 + DCP8 on two MI455X nodes; with ROCm/aiter#7913 the 64-head draft runs unpadded); needs ROCm/aiter#8181 on every arch; validated at `tp8 -dcp 8` with `num_speculative_tokens 2` (Inferact MLA draft) and 5 (RadixArk DSpark GQA draft, which runs outside the DCP group); on gfx1250 validated at `tp8 -dcp 8` with `num_speculative_tokens 4` |
+| speculative decode (MTP), sparse / DSA | gfx950 only: refused at model construction on other archs, where it is not validated; validated on GLM-5.2-FP8 at fp8 KV, `num_speculative_tokens=3`, dcp8 |
 | vllm-atom plugin | Validated for dense MLA only; the sparse / DSA and Kimi-K3 plugin paths are not yet verified |
 | DCP + PCP | Independent dimensions (different phases); combined use not validated here |
 
@@ -799,11 +818,11 @@ MLA rows; see the [recipe](../recipes/DSpark.md)).
 | File | Description |
 |------|-------------|
 | `atom/model_engine/arg_utils.py` | `--decode-context-parallel-size` / `-dcp` CLI |
-| `atom/config.py` | `DCPConfig` (the four `--dcp-config` knobs) + their validation; `qrep_unsupported_reason` auto-gating; DCP validation (`tp % dcp == 0`); spec-decode + DCP arch gate (gfx950); per-layer QREP eligibility -- `q_proj_is_qrep_widened`, `q_proj_has_row_sliceable_scale`, `qrep_enabled_for_layer` |
+| `atom/config.py` | `DCPConfig` (the four `--dcp-config` knobs) + their validation; `qrep_unsupported_reason` auto-gating; DCP validation (`tp % dcp == 0`); per-layer QREP eligibility -- `q_proj_is_qrep_widened`, `q_proj_has_row_sliceable_scale`, `qrep_enabled_for_layer` |
 | `atom/model_engine/block_manager.py` | Interleaved block allocation; prefix-cache virtual-block accounting |
 | `atom/distributed/dcp_utils.py` | DCP distributed-access layer: `get_dcp_world_size` / `dcp_is_enabled` / `get_dcp_group` / `get_dcp_rank`; `dcp_persistent_supported` (asks aiter whether a persistent decode runs at a head width) / `dcp_prefill_merge_bf16_ok`; `mla_dcp_decode_is_persistent` / `mla_dcp_sparse_prefill_is_persistent` |
 | `atom/model_ops/dcp_ops.py` | Both merge backends -- `cp_lse_ag_out_rs` (AG+RS LSE-combine) and `cp_lse_a2a` (all-to-all pack / unpack-combine kernels); `reorg_kvcache`, local compressed-KV gather, `dcp_all_gather` / `dcp_all_gather_query_heads` (custom-collective AllGather) |
-| `atom/model_ops/attention_mla.py` | Server-mode DCP decode + prefix-cache / chunked-prefill context; `mla_dcp_kernel_num_heads` gathered-head-width padding; `qrep_tp_override`; the per-layer QREP decision at `MLAAttention.__init__` |
+| `atom/model_ops/attention_mla.py` | Server-mode DCP decode + prefix-cache / chunked-prefill context; `mla_dcp_kernel_num_heads` gathered-head-width padding; the speculative decode + DCP refusal (`_configure_dcp_decode_head_padding`); `qrep_tp_override`; the per-layer QREP decision at `MLAAttention.__init__` |
 | `atom/model_ops/attentions/aiter_mla.py`, `attentions/backends.py` | DCP decode / prefill metadata (interleaved slot_mapping, local seq lens) |
 | `atom/plugin/vllm/attention/layer_mla.py`, `attention/metadata.py` | vllm-atom plugin DCP decode + prefill context; persistent-metadata head sizing |
 | `atom/models/kimi_k3.py` | Kimi-K3 hybrid backbone (KDA + MLA) served under DCP |

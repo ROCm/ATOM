@@ -74,6 +74,8 @@ def production(monkeypatch):
         "PERSISTENT_WORK_BUFFERS": WORK,
         "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1),
         "NONPS_MAX_Q_ROWS": 32768,
+        # The sparse spec-decode + DCP refusal asks for the arch.
+        "get_gfx": lambda: "gfx950",
         "_dcp_sparse_prefill_width_warned": False,
         "logger": logging.getLogger(__name__),
         "get_forward_context": lambda: SimpleNamespace(
@@ -353,12 +355,15 @@ def test_plan_support_is_bound_to_the_final_width_and_reset(
         mla_dcp_sparse_prefill_uses_nonps=lambda *a: nonps,
         mla_dcp_sparse_prefill_mode=lambda n, p, h: (False, 64) if n else (p, h),
         get_current_atom_config=lambda: SimpleNamespace(max_num_batched_tokens=16384),
+        # Sparse / DSA layers decode and verify as q_len=1 rows.
+        _layer_dcp_decode_query_lens=lambda layer: (1,),
     )
     layer = SimpleNamespace(
         num_heads=8,
         min_query_heads=16,
         is_sparse_mla=True,
         sparse_dcp_metadata_rebuild=True,
+        causal_decode=True,
     )
     production["initialize_dtypes"](layer, cache_dtype, activation_dtype)
     assert layer.kv_cache_dtype == ("fp8" if cache_dtype == "fp8" else "auto")
