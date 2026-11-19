@@ -439,6 +439,12 @@ def _dense_impl(prefix_k, prefix_v):
         "_prepare_prefill_k",
         "_drop_rope_pad",
         "_flash_attn_prefill",
+        # The DCP prefix-gather prefetch (ATOM_DCP_PREFILL_KV_AG_OVERLAP) the
+        # prefill paths consult; inert without DCP.
+        "_dcp_take_prefetched",
+        "_dcp_prefetch_ready",
+        "_dcp_start_context_gathers",
+        "_dcp_prefetch_next",
     )
 
 
