@@ -741,7 +741,8 @@ def select_exchanged_candidates(
 ):
     """``local_candidate_keys``, the exchange and ``merge_candidate_keys`` in one
     launch, through ``mailbox`` (an ``indexer_cp.CandidateMailbox`` that
-    ``fits`` this call). Returns what ``merge_candidate_keys`` returns, bit for bit.
+    ``fits`` this call). Returns what ``merge_candidate_keys`` returns (with the
+    same ``pages_per_block``), bit for bit.
 
     Every rank of the group must make the same calls in the same order, as for
     any collective.

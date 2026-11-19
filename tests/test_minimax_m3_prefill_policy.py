@@ -224,3 +224,37 @@ def test_prefill_score_config_cache_is_bounded():
         "maxsize": 128,
         "typed": False,
     }
+
+
+@pytest.mark.parametrize(
+    "q_len, blocks, batch, heads",
+    [
+        (2517, 823, 1, 1),  # Q64 grouped
+        (8193, 640, 1, 4),  # multi-plane
+        (131072, 2048, 1, 1),  # Q256
+        (1024, 640, 1, 1),  # default
+        (96, 640, 1, 4),  # default
+    ],
+)
+def test_fp4_takes_the_fp8_buckets_at_one_stage(q_len, blocks, batch, heads):
+    """The FP4 index cache: the FP8 bucket for the shape, every tuned
+    specialization at FP4_PREFILL_SCORE_NUM_STAGES (its rows are dequantized in
+    registers), the multi-plane tile at four warps and the untuned one at eight."""
+    from atom.model_ops.minimax_m3.prefill_policy import FP4_PREFILL_SCORE_NUM_STAGES
+
+    from atom.model_ops.minimax_m3.prefill_policy import (
+        _default_prefill_score_config,
+    )
+
+    fp8 = prefill_score_config("gfx1250", True, q_len, blocks, batch, heads, 256)
+    fp4 = prefill_score_config(
+        "gfx1250", False, q_len, blocks, batch, heads, 256, fp4=True
+    )
+    want = fp8._replace(num_stages=FP4_PREFILL_SCORE_NUM_STAGES)
+    if fp8 == _default_prefill_score_config(
+        "gfx1250", True, q_len, blocks, batch, heads, 256
+    ):
+        want = want._replace(num_warps=8)  # the untuned tile: 261 VGPRs at 8
+    elif fp8 == MULTI_PLANE:
+        want = want._replace(num_warps=4)  # two warps: 694 VGPRs on FP4
+    assert fp4 == want

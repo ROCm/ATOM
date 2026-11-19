@@ -174,6 +174,53 @@ class ShuffleLayout:
         return None
 
 
+@dataclass(frozen=True)
+class TokenNvfp4Layout:
+    """MiniMax-M3's gfx1250 NVFP4 sparse K/V (``ATOM_M3_SPARSE_KV_NVFP4``, under
+    ``--kv-cache-dtype fp8``): per (kv head, token) a D/2-byte e2m1 payload and
+    D/16 E4M3 block scales, head-major then token-major in an entry
+    (``minimax_m3/sparse_attn_nvfp4.py``), instead of SHUFFLE values plus one fp32
+    scale per token. Not ``Nvfp4KvLayout``, the ``--kv-cache-dtype nvfp4`` page."""
+
+    head_dim: int
+    tag = ""
+
+    def check(self, block_size: int, head_dim: int, blocks_per_entry: int) -> None:
+        if head_dim % 16:
+            raise ValueError(f"NVFP4 scales 16 elements; head_dim is {head_dim}")
+
+    def cache_fields(self, layers, entry_tokens, num_kv_heads, head_dim):
+        payload = num_kv_heads * entry_tokens * (head_dim // 2)
+        return [
+            EntryField("k", layers, (payload,), torch.uint8),
+            EntryField("v", layers, (payload,), torch.uint8),
+        ]
+
+    def scale_fields(self, layers, entry_tokens, num_kv_heads):
+        scales = num_kv_heads * entry_tokens * (self.head_dim // 16)
+        return [
+            EntryField("k_scale", layers, (scales,), torch.uint8),
+            EntryField("v_scale", layers, (scales,), torch.uint8),
+        ]
+
+    def kv_views(self, pool, layer):
+        shape = (-1, pool.num_kv_heads, pool.block_size, pool.head_dim // 2)
+        return (
+            pool.field_view("k", layer, torch.uint8, shape),
+            pool.field_view("v", layer, torch.uint8, shape),
+        )
+
+    def scale_views(self, pool, layer):
+        shape = (-1, pool.num_kv_heads, pool.block_size, pool.head_dim // 16)
+        return (
+            pool.field_view("k_scale", layer, torch.uint8, shape),
+            pool.field_view("v_scale", layer, torch.uint8, shape),
+        )
+
+    def head_runs(self, field, num_kv_heads):
+        return None
+
+
 class MhaKvPool:
     """`layers` MHA layers' worth of paged KV, sized and addressed.
 
@@ -200,6 +247,7 @@ class MhaKvPool:
         flash_layout: bool = False,
         extra_fields: Sequence[EntryField] = (),
         layout: KvLayout | None = None,
+        kv_format: str = "",
     ):
         if blocks_per_entry < 1:
             raise ValueError(
@@ -211,6 +259,14 @@ class MhaKvPool:
         # Explicit, not inferred from `blocks_per_entry`: at one block an entry
         # the shapes match while the element orders still differ.
         self.flash_layout = bool(flash_layout)
+        # "nvfp4": MiniMax-M3's gfx1250 NVFP4 sparse K/V (ATOM_M3_SPARSE_KV_NVFP4,
+        # `TokenNvfp4Layout`), not the `--kv-cache-dtype nvfp4` page layout a
+        # backend passes as `layout`.
+        self.kv_format = kv_format
+        if kv_format == "nvfp4":
+            if layout is not None:
+                raise ValueError("kv_format nvfp4 brings its own layout")
+            layout = TokenNvfp4Layout(head_dim)
         self.layout = layout if layout is not None else ShuffleLayout(kv_dtype)
         if not self.flash_layout:
             self.layout.check(block_size, head_dim, blocks_per_entry)
@@ -376,6 +432,8 @@ class MhaKvPool:
         A SHUFFLE fp8 cache only, the only kind that declares them: a
         `KeyError` here is a binder asking for a scale this pool never needed.
         """
+        if self.kv_format == "nvfp4":
+            return self.layout.scale_views(self, layer)
         shape = (-1, self.num_kv_heads, self.block_size)
         return (
             self.field_view("k_scale", layer, torch.float32, shape),

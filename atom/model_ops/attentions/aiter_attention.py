@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
+from atom.config import M3_V4G_INDEX_DTYPE, _is_minimax_m3_config, kv_cache_torch_dtype
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
@@ -77,6 +77,10 @@ class _IndexCacheSpec(NamedTuple):
     field_shape: tuple[int, ...]  # bytes of one entry's row (uint8)
     view_dtype: torch.dtype
     view_shape: tuple[int, ...]
+    # The gfx1250 NVFP4 index (`--index-cache-dtype v4g_fp4`, index_fp4): a
+    # second uint8 plane of E4M3 scales beside the payload above.
+    scale_field_shape: tuple[int, ...] | None = None
+    scale_view_shape: tuple[int, ...] | None = None
 
 
 # The indexer keys' row space: a second numbering over the same modules, not a
@@ -451,7 +455,18 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             and not module.use_mla
         ):
             kinds.append(
-                KvGeometry(module.num_kv_heads, module.head_dim, module.impl.kv_layout)
+                KvGeometry(
+                    module.num_kv_heads,
+                    module.head_dim,
+                    module.impl.kv_layout,
+                    # The gfx1250 NVFP4 sparse K/V pool (`TokenNvfp4Layout`).
+                    (
+                        "nvfp4"
+                        if envs.ATOM_M3_SPARSE_KV_NVFP4
+                        and _is_indexed_sparse_attention(module)
+                        else ""
+                    ),
+                )
             )
         return tuple(kinds)
 
@@ -494,6 +509,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 kv_dtype=kv_cache_torch_dtype(runner.config.kv_cache_dtype),
                 extra_fields=extra_fields,
                 layout=geometry.layout,
+                kv_format=geometry.kv_format,
             )
             extra_fields = ()
         return pools
@@ -542,9 +558,22 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             return _IndexCacheSpec(
                 rows, (INDEX_PAGE_BYTES,), torch.uint8, (-1, INDEX_PAGE_BYTES)
             )
+        if index_dtype == M3_V4G_INDEX_DTYPE:
+            from atom.model_ops.minimax_m3.index_fp4 import fp4_index_row_bytes
+
+            payload_bytes, scale_bytes = fp4_index_row_bytes(dim)
+            return _IndexCacheSpec(
+                rows,
+                (entry_tokens * payload_bytes,),
+                torch.uint8,
+                (-1, self.block_size, payload_bytes),
+                (entry_tokens * scale_bytes,),
+                (-1, self.block_size, scale_bytes),
+            )
         if index_dtype not in ("bf16", "fp8"):
             raise ValueError(
-                "index_cache_dtype must be 'bf16', 'fp8', 'fp4' or 'nvfp4', got "
+                "index_cache_dtype must be 'bf16', 'fp8', 'fp4', 'nvfp4' or "
+                f"'{M3_V4G_INDEX_DTYPE}', got "
                 f"{index_dtype!r}"
             )
         dtype = kv_cache_torch_dtype(index_dtype)
@@ -566,7 +595,45 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         spec = self._index_cache_spec(entry_tokens)
         if spec is None:
             return ()
-        return (EntryField("index", spec.rows, spec.field_shape, torch.uint8),)
+        fields = (EntryField("index", spec.rows, spec.field_shape, torch.uint8),)
+        if spec.scale_field_shape is not None:
+            fields += (
+                EntryField(
+                    "index_scale", spec.rows, spec.scale_field_shape, torch.uint8
+                ),
+            )
+        return fields
+
+    def _quant_stage(
+        self, name: str, inner: tuple
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A step's rows, in the model dtype the fused qk-norm/rope/cache writer
+        emits, before FP4/NVFP4 quantization. Shared by every sparse layer (each
+        quantizes its rows out before the next layer writes):
+        token-major page-128 ``[rows // 128, *inner]`` with the identity slot
+        mapping beside it. Sized for the largest step any forward can run:
+        ``max_num_batched_tokens`` rows. Prefill chunks and decode steps are
+        scheduled under it, warmup stays within it, and CUDA graph capture drops
+        decode buckets above ``max_schedulable_decode_bs`` (which charges every
+        sequence ``mtp_k + 1`` rows). One buffer per ``name``: the index-key
+        stage of an FP4 index (NVFP4 K/V is written into its pool directly)."""
+        stages = getattr(self, "_quant_stages", None)
+        if stages is None:
+            stages = self._quant_stages = {}
+        if name not in stages:
+            config = self.model_runner.config
+            tokens = int(config.max_num_batched_tokens)
+            rows = -(-tokens // self.block_size) * self.block_size
+            device = torch.device("cuda", torch.cuda.current_device())
+            stages[name] = (
+                torch.zeros(
+                    (rows // self.block_size, *inner),
+                    dtype=config.torch_dtype,
+                    device=device,
+                ),
+                torch.arange(rows, dtype=torch.int64, device=device),
+            )
+        return stages[name]
 
     def release_kv_pools(self) -> None:
         for pool in self.kv_pools.values():
@@ -640,6 +707,26 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             module.impl.index_cache = pool.field_view(
                 "index", row, spec.view_dtype, spec.view_shape
             )
+            if spec.scale_view_shape is not None:
+                module.impl.index_scale = pool.field_view(
+                    "index_scale", row, torch.uint8, spec.scale_view_shape
+                )
+                # With NVFP4 K/V the fused qk-norm/rope/cache write quantizes the
+                # index key into these planes too; only an FP8/BF16 K/V layer
+                # stages it for index_fp4_store.
+                kv_nvfp4 = any(
+                    isinstance(k, KvGeometry) and k.kv_format == "nvfp4"
+                    for k in self._module_kinds(module)
+                )
+                if not kv_nvfp4:
+                    text_config = getattr(
+                        runner.config.hf_config, "text_config", runner.config.hf_config
+                    )
+                    dim = text_config.sparse_attention_config["sparse_index_dim"]
+                    (
+                        module.impl.index_stage,
+                        module.impl.index_stage_slots,
+                    ) = self._quant_stage("index", (self.block_size, dim))
             module.impl.max_model_len = runner.config.max_model_len
             module.impl.index_topk_cache_state = getattr(
                 runner, "_sparse_attention_topk_cache_state", None
@@ -660,10 +747,15 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
+        if pool.kv_format == "nvfp4":
+            # The gfx1250 NVFP4 pool: the fused qk-norm/rope/cache write quantizes
+            # K/V straight into these planes, no staging buffer.
+            module.k_scale, module.v_scale = pool.scale_views(row)
+            module.impl.kv_nvfp4 = True
         # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
         # none, its pages carry their own (the sparse impl takes the (data, scale)
         # views of them, mxfp4_pages.page_views).
-        if pool.scale_fields:
+        elif pool.scale_fields:
             module.k_scale, module.v_scale = pool.scale_views(row)
 
         if config.kv_cache_dtype == "nvfp4" and _is_indexed_sparse_attention(module):

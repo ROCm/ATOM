@@ -40,13 +40,17 @@ class KvGeometry(NamedTuple):
     # way (MiniMax-M3's sparse layers under --kv-cache-dtype fp4) -- a separate
     # pool beside any dense layers' one. Hashable, with a `tag` naming it.
     layout: _Tagged | None = None
+    # "" for the dtype-wide cache; "nvfp4" for MiniMax-M3 sparse layers under
+    # ATOM_M3_SPARSE_KV_NVFP4 (gfx1250, --kv-cache-dtype fp8) -- a separate pool
+    # beside the dense layers' fp8 one.
+    kv_format: str = ""
 
     def __str__(self) -> str:
         """What this row space is called, wherever one is named -- the startup
         log, and the `semantic_role` its transfer regions carry. Both are for a
         person: the default repr would print the class and field names."""
         tag = self.layout.tag if self.layout is not None else ""
-        return f"h{self.num_kv_heads}d{self.head_dim}{tag}"
+        return f"h{self.num_kv_heads}d{self.head_dim}{tag}{self.kv_format}"
 
 
 class PoolRowsMixin:

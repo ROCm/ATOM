@@ -370,14 +370,16 @@ class EngineArgs:
         parser.add_argument(
             "--index-cache-dtype",
             "--index_cache_dtype",
-            choices=["bf16", "fp8", "fp4", "nvfp4"],
+            choices=["bf16", "fp8", "fp4", "nvfp4", "v4g_fp4"],
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
             "'fp4' except on gfx942, which defaults to 'fp8'; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
             "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
-            "cache (e2m1 + e4m3 per 16); see the configuration guide.",
+            "cache (e2m1 + e4m3 per 16); 'v4g_fp4' is MiniMax-M3's gfx1250 NVFP4 "
+            "index of two planes (payload + E4M3 scales), the one "
+            "ATOM_M3_SPARSE_KV_NVFP4 pairs with; see the configuration guide.",
         )
         parser.add_argument(
             "--index-cache-layout",

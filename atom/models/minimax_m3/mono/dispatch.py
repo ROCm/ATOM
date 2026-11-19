@@ -56,6 +56,8 @@ def _config_refusal(atom_config) -> str | None:
     checks = common_refusals(
         atom_config, Dims, SUPPORTED_TP, refuse_prefill_tbo=False
     ) + [
+        # The gfx1250 NVFP4 sparse KV (ATOM_M3_SPARSE_KV_NVFP4) has no mono kernels.
+        (not envs.ATOM_M3_SPARSE_KV_NVFP4, "sparse KV is the gfx1250 NVFP4 pool"),
         # fp8 K/V + fp8 index, or NVFP4 K/V + NVFP4 index (single-buffer pages), not mixed
         (
             atom_config.kv_cache_dtype in ("fp8", "nvfp4"),

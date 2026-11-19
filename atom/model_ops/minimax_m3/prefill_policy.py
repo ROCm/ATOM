@@ -127,8 +127,49 @@ def prefill_score_config(
     batch: int,
     heads: int,
     compute_units: int,
+    fp4: bool = False,
 ) -> PrefillScoreConfig:
-    """Choose the complete scorer launch without live device-side lengths."""
+    """Choose the complete scorer launch without live device-side lengths.
+
+    ``fp4``: the gfx1250 NVFP4 (v4g) index cache (``index_fp4``). It takes the
+    FP8 buckets -- the same page traffic pattern at 72 B a row instead of 128 --
+    with every specialization at one stage: its rows are dequantized in
+    registers (``nvfp4_load_rows``), which deeper pipelining only multiplies
+    (gfx1250 offline build at one stage: Q64 grouped 368 VGPRs, Q256 340, the
+    Q128 multi-plane tile 338 at four warps -- 694 at its FP8 two -- none
+    spilled).
+    """
+    config = _fp8_prefill_score_config(
+        arch, is_fp8 or fp4, max_query_len, max_block, batch, heads, compute_units
+    )
+    if fp4 and arch == "gfx1250":
+        if config == _default_prefill_score_config(
+            arch, True, max_query_len, max_block, batch, heads, compute_units
+        ):
+            # The untuned FP4 Q128 tile at eight warps: 261 VGPRs at one stage
+            # (offline gfx1250 build, none spilled); four warps, 356.
+            config = config._replace(num_warps=8)
+        config = config._replace(num_stages=FP4_PREFILL_SCORE_NUM_STAGES)
+        if config.block_size_q == SCORE_BLOCK_SIZE_Q and config.num_warps == 2:
+            # The multi-plane Q128 tile: at two warps the FP4 build needs 694
+            # VGPRs and spills SGPRs, at four 338.
+            config = config._replace(num_warps=4)
+    return config
+
+
+# Stages of every tuned FP4 prefill specialization (see `prefill_score_config`).
+FP4_PREFILL_SCORE_NUM_STAGES = 1
+
+
+def _fp8_prefill_score_config(
+    arch: str,
+    is_fp8: bool,
+    max_query_len: int,
+    max_block: int,
+    batch: int,
+    heads: int,
+    compute_units: int,
+) -> PrefillScoreConfig:
     fallback = _default_prefill_score_config(
         arch,
         is_fp8,
@@ -245,7 +286,8 @@ def prefill_score_config(
     return PrefillScoreConfig(
         block_size_q=tile_q,
         chunk_blocks=_cdiv(max_block, chunks),
-        num_warps=4,
+        # The 4-warp build (505 VGPRs, SGPRs spilled to VGPR lanes) hangs the GPU at long prefill.
+        num_warps=8,
         num_stages=1,
         store_group=1,
         prefetch_pages=False,
