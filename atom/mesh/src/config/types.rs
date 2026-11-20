@@ -61,6 +61,17 @@ impl std::str::FromStr for VllmKvConnector {
     }
 }
 
+impl BackendType {
+    /// The backend's name as `--backend` and the config spell it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sglang => "sglang",
+            Self::Vllm => "vllm",
+            Self::Atom => "atom",
+        }
+    }
+}
+
 /// How the ATOM PD router pairs prefill and decode DP ranks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AtomPdRankMappingPolicy {
