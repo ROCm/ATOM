@@ -455,6 +455,7 @@ class MiniMaxM3MoE(nn.Module):
         quant_config: QuantizationConfig | None = None,
         params_dtype: torch.dtype | None = None,
         prefix: str = "",
+        alt_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
@@ -537,6 +538,25 @@ class MiniMaxM3MoE(nn.Module):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+
+        # The shared MLP is independent of the routed branch: overlap the two
+        # on ``alt_stream`` (`maybe_dual_stream_forward`'s contract). Not under
+        # TP MegaMoE (its op takes the shared expert itself) nor TBO.
+        self.alt_stream = alt_stream
+        self.prefix = prefix
+        self._use_dual_stream = False
+        self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
+        self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
+        if (
+            self.shared_experts is not None
+            and alt_stream is not None
+            and not self.tp_mega
+            and self._dual_stream_token_threshold > 0
+            and not _enable_tbo()
+        ):
+            self._use_dual_stream = True
+            context = get_current_atom_config().compilation_config
+            context.static_forward_context[prefix] = self
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert. The loader processes a
@@ -745,14 +765,44 @@ class MiniMaxM3MoE(nn.Module):
             routed_output.add_(shared_output)
         return routed_output
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def single_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
+        return self._forward(hidden_states).view(orig_shape)
+
+    def dual_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Overlap the independent shared MLP with the routed MoE branch."""
+        orig_shape = hidden_states.shape
+        hidden_states = hidden_states.view(-1, orig_shape[-1])
+        current_stream = torch.cuda.current_stream()
+        alt_stream = self.alt_stream
+
+        alt_stream.wait_stream(current_stream)
+        with torch.cuda.stream(alt_stream):
+            shared_output = self.shared_experts(hidden_states)
+
+        routed_output = self.routed_expert_forward(hidden_states)
+        current_stream.wait_stream(alt_stream)
+        shared_output.record_stream(current_stream)
+        return (routed_output + shared_output).view(orig_shape)
+
+    def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The routed branch alone, scaled: the overlap's main-stream half."""
+        router_logits = self.gate(hidden_states)
+        routed_output = self.experts(
+            hidden_states=hidden_states, router_logits=router_logits
+        )
+        return self.combine(routed_output, None)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.tp_mega:
+            orig_shape = hidden_states.shape
+            hidden_states = hidden_states.view(-1, orig_shape[-1])
             output = tp_mega_moe_forward_op(hidden_states, self.layer_name)
-        else:
-            output = self._forward(hidden_states)
-        return output.view(orig_shape)
+            return output.view(orig_shape)
+        if self._use_dual_stream:
+            return torch.ops.aiter.maybe_dual_stream_forward(hidden_states, self.prefix)
+        return self.single_stream_moe_forward(hidden_states)
 
 
 def _enable_tbo() -> bool:
@@ -1201,6 +1251,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         params_dtype: torch.dtype | None = None,
         layer_num: int = 0,
+        alt_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
         attn_cls = (
@@ -1225,6 +1276,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 params_dtype=params_dtype,
                 prefix=f"{prefix}.block_sparse_moe",
+                alt_stream=alt_stream,
             )
         else:
             self.mlp = MiniMaxM3MLP(
@@ -1495,6 +1547,13 @@ class MiniMaxM3Model(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        # The shared / routed MoE overlap's side stream (`MiniMaxM3MoE`).
+        self.alt_stream = (
+            torch.cuda.Stream()
+            if torch.cuda.is_available() and getattr(config, "n_shared_experts", 0)
+            else None
+        )
+        alt_stream = self.alt_stream
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix, layer_num=None: layer_type(
@@ -1505,6 +1564,7 @@ class MiniMaxM3Model(nn.Module):
                 quant_config=quant_config,
                 layer_num=layer_num,
                 params_dtype=atom_config.torch_dtype,
+                alt_stream=alt_stream,
             ),
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
