@@ -231,7 +231,9 @@ def test_prefill_score_config_cache_is_bounded():
     [
         (2517, 823, 1, 1),  # Q64 grouped
         (8193, 640, 1, 4),  # multi-plane
-        (131072, 2048, 1, 1),  # Q256
+        (131072, 2048, 1, 1),  # Q256, grouped stores from 2048 blocks
+        (8192, 1024, 1, 1),  # Q256 on a short row: one store a block
+        (5979, 4015, 1, 1),  # Q256, the c4 AgentX prefill (514K context)
         (1024, 640, 1, 1),  # default
         (96, 640, 1, 4),  # default
     ],
@@ -239,8 +241,14 @@ def test_prefill_score_config_cache_is_bounded():
 def test_fp4_takes_the_fp8_buckets_at_one_stage(q_len, blocks, batch, heads):
     """The FP4 index cache: the FP8 bucket for the shape, every tuned
     specialization at FP4_PREFILL_SCORE_NUM_STAGES (its rows are dequantized in
-    registers), the multi-plane tile at four warps and the untuned one at eight."""
-    from atom.model_ops.minimax_m3.prefill_policy import FP4_PREFILL_SCORE_NUM_STAGES
+    registers), the multi-plane tile at four warps, the untuned one at eight
+    and the wide tile's stores grouped on a long row."""
+    from atom.model_ops.minimax_m3.prefill_policy import (
+        FP4_PREFILL_SCORE_NUM_STAGES,
+        FP4_WIDE_SCORE_BLOCK_SIZE_Q,
+        FP4_WIDE_STORE_GROUP,
+        FP4_WIDE_STORE_GROUP_MIN_BLOCKS,
+    )
 
     from atom.model_ops.minimax_m3.prefill_policy import (
         _default_prefill_score_config,
@@ -257,4 +265,21 @@ def test_fp4_takes_the_fp8_buckets_at_one_stage(q_len, blocks, batch, heads):
         want = want._replace(num_warps=8)  # the untuned tile: 261 VGPRs at 8
     elif fp8 == MULTI_PLANE:
         want = want._replace(num_warps=4)  # two warps: 694 VGPRs on FP4
+    if (
+        fp8.block_size_q == FP4_WIDE_SCORE_BLOCK_SIZE_Q
+        and blocks >= FP4_WIDE_STORE_GROUP_MIN_BLOCKS
+    ):
+        want = want._replace(store_group=FP4_WIDE_STORE_GROUP)
     assert fp4 == want
+
+
+@pytest.mark.parametrize(
+    "q_len, blocks, want_group",
+    [(5979, 4015, 4), (16384, 2344, 4), (8192, 1024, 1), (131072, 2047, 1)],
+)
+def test_fp4_wide_tile_groups_its_stores_on_a_long_row(q_len, blocks, want_group):
+    config = prefill_score_config("gfx1250", False, q_len, blocks, 1, 1, 256, fp4=True)
+    assert config.block_size_q == 256
+    assert config.store_group == want_group
+    # The grouped loop reads its pages one at a time, as the tile was tuned.
+    assert not config.prefetch_pages
