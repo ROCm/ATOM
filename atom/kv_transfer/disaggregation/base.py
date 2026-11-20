@@ -168,6 +168,14 @@ class KVConnectorSchedulerBase(ABC):
         """Release threads or sockets the connector holds at engine shutdown."""
 
     supports_pd_admission = False
+    # Whether any receive can skip the local prefix and bring the state whole;
+    # only then is `receives_suffix_and_state` asked.
+    may_receive_suffix_and_state = False
+
+    def receives_suffix_and_state(self, seq: Any) -> bool:
+        """Whether `seq`'s remote prefill receives only the blocks past its local
+        hit, and its per-request state whole (`Sequence.state_from_peer`)."""
+        return False
 
     def stage_state_for_send(self, seq: Any, src_slot: int, dst_slot: int) -> None:
         """Have the workers copy a finished request's state into its transfer

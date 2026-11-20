@@ -37,6 +37,7 @@ from atom.kv_transfer.disaggregation.types import (
 class FakeSchedSub:
     """Scheduler-side sub-connector mock."""
 
+    may_receive_suffix_and_state = False
     cancels_undispatched_loads = False
 
     def make_block_pool(self, config, num_blocks, **kwargs):
