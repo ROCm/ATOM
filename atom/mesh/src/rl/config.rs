@@ -24,6 +24,13 @@ pub struct RlConfig {
         default_value_t = DEFAULT_RL_CONTROL_TIMEOUT_SECS
     )]
     pub control_timeout_secs: u64,
+    /// Engine control calls in flight at once during a fan-out.
+    #[arg(
+        id = "rl_fanout_concurrency",
+        long = "rl-fanout-concurrency",
+        default_value_t = 32
+    )]
+    pub fanout_concurrency: usize,
 }
 
 impl Default for RlConfig {
@@ -32,6 +39,7 @@ impl Default for RlConfig {
             enabled: false,
             api_key: None,
             control_timeout_secs: DEFAULT_RL_CONTROL_TIMEOUT_SECS,
+            fanout_concurrency: 32,
         }
     }
 }
