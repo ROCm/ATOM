@@ -61,6 +61,9 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
+from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+    reads_page_table as nvfp4_reads_page_table,
+)
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
@@ -244,6 +247,23 @@ def _tp_small_norm_ok(layer: nn.Module) -> bool:
     that also quantizes to MXFP8; not the per-token FP8 one."""
     quant = _fused_ar_rms_quant(layer.self_attn.qkv_proj, layer.input_ar_mxfp8)
     return quant is None or quant == _MXFP8_QUANT
+
+
+def _sparse_pa_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
+    """Whether the sparse attention writes o_proj's MXFP8 input: its K/V are our
+    gfx1250 NVFP4 pool (``kv_nvfp4``), which attends through aiter's paged
+    decode (the caller checks the arch), and o_proj is a native group-32 A8
+    GEMM, whose own input quant (``quantize_fp8``) it replaces bit for bit.
+    ``kv_nvfp4`` is bound with the KV cache, after construction, so forward
+    checks it."""
+    return (
+        attn.impl.kv_nvfp4
+        and getattr(o_proj, "native_a8_group_rows", None) is not None
+        # A BF16-fallback o_proj asserts ``x_scale is None``.
+        and not getattr(o_proj, "runs_bf16", False)
+    )
+
+
 def _rope_cache_claims_splitk_partials(attn: nn.Module) -> bool:
     """Whether ``attn``'s impl claims a deferred QKV's split-K partials in its
     rope_cache (`PagedAttentionImpl.claims_splitk_partials`)."""
@@ -1100,6 +1120,11 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.qkv_proj,
             not self.skip_index_topk and _rope_cache_claims_splitk_partials(self.attn),
         )
+        # Opt-in: our gfx1250 NVFP4 sparse attention writes o_proj's MXFP8
+        # input (ATOM_MINIMAX_M3_PA_MXFP8_OUT; aiter's paged decode).
+        self.sparse_pa_mxfp8_out = bool(
+            envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT and nvfp4_reads_page_table()
+        )
 
     def forward(
         self,
@@ -1133,6 +1158,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
+        if self.sparse_pa_mxfp8_out and _sparse_pa_writes_mxfp8(self.attn, self.o_proj):
+            return self.attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:

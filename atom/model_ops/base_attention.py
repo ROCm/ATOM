@@ -1165,6 +1165,15 @@ def _attention(
 _attention_region = eager_region()(_attention)
 
 
+def fill_unit_scale(scale: torch.Tensor) -> None:
+    """Fill a quantized output's scales with 1.0: FP32 per-token descales, or
+    E8M0 MXFP8 scales (byte 127)."""
+    if scale.dtype == torch.float8_e8m0fnu:
+        scale.view(torch.uint8).fill_(127)
+    else:
+        scale.fill_(1.0)
+
+
 @mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])
 @eager_region()
 def unified_attention_fp8(
