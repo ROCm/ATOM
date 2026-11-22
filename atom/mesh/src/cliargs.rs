@@ -263,8 +263,8 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic and dp_sticky (prefill) policies charge per in-flight
-    /// request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    /// Tokens the agentic, dp_sticky (prefill) and least_load policies charge per
+    /// in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
 
