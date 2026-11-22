@@ -875,6 +875,7 @@ mod tests {
                     decode_urls: vec!["http://decode1:8000".to_string()],
                     prefill_policy: prefill,
                     decode_policy: decode,
+                    encode: Default::default(),
                 },
                 main,
             ))
