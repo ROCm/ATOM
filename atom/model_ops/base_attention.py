@@ -1204,6 +1204,52 @@ def unified_attention_fp8(
     return output
 
 
+def attention_mxfp8_fake(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    layer_name: str,
+    qkv: torch.Tensor | None,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty(q.shape, device=q.device, dtype=dtypes.fp8)
+
+
+@mark_spliting_op(is_custom=True, gen_fake=attention_mxfp8_fake, mutates_args=["scale"])
+@eager_region()
+def unified_attention_mxfp8(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    layer_name: str,
+    qkv: torch.Tensor | None,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """`unified_attention_fp8` with E8M0 ``scale`` [tokens, heads * head_dim //
+    32] (o_proj's MXFP8 input, the gfx1250 NVFP4 attention's epilogue:
+    ATOM_MINIMAX_M3_PA_MXFP8_OUT), and ``q_scale`` passed through (an MXFP8
+    ``qkv`` input's scales under ATOM_M3_FUSED_QKV_CHAIN)."""
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    output = torch.empty(q.shape, device=q.device, dtype=dtypes.fp8)
+    self.impl.forward_impl(
+        q=q,
+        k=k,
+        v=v,
+        position=positions,
+        q_scale=q_scale,
+        qkv=qkv,
+        quantized_output=output,
+        output_scale=scale,
+    )
+    return output
+
+
 def linear_attention_with_output_base_fake(
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,

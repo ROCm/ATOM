@@ -454,18 +454,19 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             and hasattr(module, "use_mla")
             and not module.use_mla
         ):
+            # The format the sparse impl declared at construction
+            # (`SparseMHAPagedAttentionImpl.kv_format`: "nvfp4" is the gfx1250
+            # NVFP4 pool, `TokenNvfp4Layout`): the model's traced forward
+            # branches on that same declaration.
+            kv_format = (
+                module.impl.kv_format if _is_indexed_sparse_attention(module) else ""
+            )
             kinds.append(
                 KvGeometry(
                     module.num_kv_heads,
                     module.head_dim,
                     module.impl.kv_layout,
-                    # The gfx1250 NVFP4 sparse K/V pool (`TokenNvfp4Layout`).
-                    (
-                        "nvfp4"
-                        if envs.ATOM_M3_SPARSE_KV_NVFP4
-                        and _is_indexed_sparse_attention(module)
-                        else ""
-                    ),
+                    kv_format,
                 )
             )
         return tuple(kinds)

@@ -177,6 +177,7 @@ class Attention(BaseAttention):
         key: torch.Tensor,
         value: torch.Tensor,
         positions: torch.Tensor = None,
+        q_scale: torch.Tensor | None = None,
         qkv: torch.Tensor = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """o_proj's MXFP8 input from an impl that writes it (the gfx1250 NVFP4
@@ -187,7 +188,7 @@ class Attention(BaseAttention):
         scale = query.new_empty(
             (query.shape[0], query.shape[-1] // 32), dtype=torch.float8_e8m0fnu
         )
-        output = torch.ops.aiter.unified_attention_fp8(
-            query, key, value, positions, self.layer_name, qkv, scale
+        output = torch.ops.aiter.unified_attention_mxfp8(
+            query, q_scale, key, value, positions, self.layer_name, qkv, scale
         )
         return output, scale
