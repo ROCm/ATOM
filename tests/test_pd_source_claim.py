@@ -73,6 +73,8 @@ def _mooncake(is_producer=True):
         pp_size=1,
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
+        # No block lacks draft rows: no V.
+        _block_manager=SimpleNamespace(draft_rows_from=lambda seq: 0),
     )
 
 

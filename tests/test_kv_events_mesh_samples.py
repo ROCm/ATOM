@@ -90,6 +90,7 @@ def _published() -> tuple[dict[str, bytes], str]:
         state_rebuild=None,
         state_transfer_slots=0,
         kv_events_config=SimpleNamespace(enable=True),
+        speculative_config=None,
     )
 
     def seq(tokens, **kwargs):
