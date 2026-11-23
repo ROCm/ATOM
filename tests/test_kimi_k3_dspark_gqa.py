@@ -1095,7 +1095,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
         seen.append(kwargs)
         return kwargs["head_size"] == 64
 
-    monkeypatch.setattr(dba.ua, "gfx950_gluon_supported", gate)
+    monkeypatch.setattr(dba.ua, "unified_attention_gluon_supported", gate)
     fp8 = torch.float8_e4m3fn
 
     def build(head_size, kv_dtype):

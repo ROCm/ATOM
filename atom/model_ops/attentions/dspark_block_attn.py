@@ -21,12 +21,11 @@ by one program. The block rows come back out of the pool with the prefix, so
 over an fp8 pool they are read quantized.
 
 Over an fp8 pool the query is cast to the pool's dtype only where aiter's own
-gfx950 Gluon gate accepts this read with q in that dtype, because Gluon needs q
-and KV in one dtype; anywhere else the cast would quantize q for nothing. The
-read asks the gate once, when it is built. The cast is clamped to the fp8
-range first, since a plain cast turns an out-of-range value into NaN. On
-gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``, which this FLASH-layout
-pool is not, so q stays bf16 there, as everywhere else.
+Gluon gate (``unified_attention_gluon_supported``) accepts this read with q in
+that dtype, because Gluon needs q and KV in one dtype; anywhere else the cast
+would quantize q for nothing. aiter decides that per architecture. The read
+asks the gate once, when it is built. The cast is clamped to the fp8 range
+first, since a plain cast turns an out-of-range value into NaN.
 """
 
 from __future__ import annotations
@@ -100,8 +99,8 @@ class DSparkGQABlockAttention:
         self.kv_dtype = kv_dtype
         self.softmax_scale = softmax_scale
         # Whether a read casts q to the pool's dtype: over an fp8 pool, where
-        # aiter's gfx950 Gluon gate takes this read with q in that dtype.
-        self.casts_q = kv_dtype.itemsize == 1 and ua.gfx950_gluon_supported(
+        # aiter's Gluon gate takes this read with q in that dtype.
+        self.casts_q = kv_dtype.itemsize == 1 and ua.unified_attention_gluon_supported(
             q_dtype=kv_dtype,
             kv_cache_dtype=kv_dtype,
             head_size=head_size,
