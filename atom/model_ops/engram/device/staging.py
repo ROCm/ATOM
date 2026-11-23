@@ -3,14 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Graph-replayable Engram lookup and TP reassembly beside early layers.
 
-A private collective instance isolates side-stream synchronization/scratch
-from model collectives. Storage and IPC registration precede graph capture.
+The side stream does the hash and UVA gather; the TP reassembly runs on the
+compute stream with the model's collectives. Storage precedes graph capture.
 Every forward (including warmup) records the same kernels, fork and joins on
 fixed addresses (`EngramStep`): a replay reads its own step.
 """
 
 import logging
-import os
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -109,55 +108,14 @@ class EngramStaging:
         )
 
     def _init_collective(self):
-        host = self.host
-        group = host._tp_group
-        if group is None:
-            return
-        # The last-dimension kernel supports these TP sizes and 16-byte packs;
-        # its output is a layer's rows in place only when the ranks' heads
-        # tile the embedding exactly. Keep the original main-stream path for
-        # other configurations.
-        itemsize = self.lookup.element_size()
-        if (
-            group.world_size not in (2, 4, 8)
-            or self.local_width * itemsize % 16
-            or self.local_width * group.world_size != host.embed_width
-        ):
-            logger.warning(
-                "engram: side-stream TP gather unsupported; using main stream"
-            )
-            return
-        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
-
-        # Sharing TP GPU state would race barrier flags and scratch against
-        # main-stream all-reduce. Only reuse the CPU bootstrap group. Its input
-        # is `lookup`, registered once (peers read it in place: no copy into
-        # the communicator's own pool, which stays at its smallest).
-        collective = CustomAllreduce(group.cpu_group, host.device, max_size=1 << 20)
-        if collective.disabled:
-            logger.warning("engram: private TP gather unavailable; using main stream")
-            return
-        # only IPC registers a buffer peers read in place: VMM registers a
-        # copy made now, symm_mem registers nothing; and IPC exports no
-        # expandable-segment allocation (ROCm/aiter#4921), which every rank's
-        # environment says alike (an export failing on one rank alone would
-        # leave the others waiting in the handle exchange)
-        if collective._use_vmm or collective._use_symm_mem or _expandable_segments():
-            logger.warning(
-                "engram: private TP gather needs the IPC transport and a "
-                "non-expandable allocation; using main stream"
-            )
-            return
-        collective.register_input_buffer(self.lookup)
-        self.collective = collective
-        self.gathered = torch.empty(
-            len(host.layer_ids) * host.max_num_tokens * host.embed_width,
-            dtype=self.lookup.dtype,
-            device=host.device,
-        )
-        logger.info(
-            "engram: hash/UVA/TP gather on one side stream with private IPC state"
-        )
+        # The TP reassembly stays on the compute stream (`consume`: the TP
+        # group's all_gather), ordered with the model's other collectives; the
+        # side stream keeps the hash and the UVA gather. A private side-stream
+        # all_gather (its own CustomAllreduce) ran concurrently with the main
+        # stream's collectives and deadlocked TP4 prefill: one rank waited in a
+        # layer's all-reduce while its peers' side-stream gathers spun on it
+        # and starved their compute (c1 replay, 2026-11-23).
+        return
 
     def _rows(self, width):
         """Every layer's looked-up rows of a ``width``-row step, [layer, row,
