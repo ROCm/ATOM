@@ -32,6 +32,7 @@ def test_warmup_batch_is_a_prefill(
         max_num_seqs=256,
         max_num_batched_tokens=warmup_tokens,
         enable_dp_attention=True,
+        pipeline_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size = 16
@@ -83,6 +84,7 @@ def test_dp_decode_warmup_independent_of_mixed(
 ):
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(
+        pipeline_parallel_size=1,
         max_model_len=128,
         max_num_seqs=4,
         enable_dp_attention=dp_attention,
@@ -149,6 +151,7 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
     for drafter in (None, SimpleNamespace(is_block_drafter=True)):
         runner = object.__new__(runner_module.ModelRunner)
         runner.config = SimpleNamespace(
+            pipeline_parallel_size=1,
             max_model_len=5000,
             max_num_seqs=8,
             max_num_batched_tokens=8192,
@@ -183,6 +186,7 @@ def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
     )
     runner = object.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(
+        pipeline_parallel_size=1,
         max_model_len=1 << 20,
         max_num_seqs=1,
         max_num_batched_tokens=16384,
@@ -361,6 +365,7 @@ def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
     # timed out on is agreed and reset right after it, not at the first request.
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(
+        pipeline_parallel_size=1,
         max_model_len=4096,
         max_num_seqs=8,
         max_num_batched_tokens=4096,
