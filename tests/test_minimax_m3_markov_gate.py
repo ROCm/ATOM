@@ -127,10 +127,13 @@ def _model(m, *, emit_confidence=False, tp_size=4, bias=None, fused=True):
         ({"fused": False}, False),
         ({"unsupported": "markov weights are float32"}, False),
         ({"no_head": True}, False),
+        ({"env_off": True}, False),  # ATOM_DSPARK_SHARDED_MARKOV=0
     ],
 )
 def test_sharded_markov_sample_truth_table(monkeypatch, m, change, want):
     change = dict(change)
+    if change.pop("env_off", False):
+        monkeypatch.setenv("ATOM_DSPARK_SHARDED_MARKOV", "0")
     sp = change.pop("sp", False)
     unsupported = change.pop("unsupported", None)
     no_head = change.pop("no_head", False)

@@ -1053,10 +1053,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
         (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
         confidence head on, which reads each position's ``W1[prev]`` row: that
-        block keeps the all-gathered path."""
+        block keeps the all-gathered path. ``ATOM_DSPARK_SHARDED_MARKOV=0``
+        keeps it too."""
         head, markov = self.lm_head, self.markov_head
         return (
-            head is not None
+            envs.ATOM_DSPARK_SHARDED_MARKOV
+            and head is not None
             and not self.emit_confidence
             and head.tp_size > 1
             and head.bias is None

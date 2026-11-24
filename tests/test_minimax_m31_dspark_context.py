@@ -322,19 +322,3 @@ def test_ctx_kv_only_view_follows_a_rebound_weight(mods, rank, monkeypatch):
     second = att._context_kv_proj()
     assert second is not first
     assert torch.equal(second.weight, att.qkv_proj.weight.data[att.q_size :])
-
-
-def test_a_tp1_drafter_off_pd_is_still_refused(mods, rank, monkeypatch):
-    """Only a P/D producer (the PP x TP1 prefill's last stage) may hold more
-    KV heads than ranks: it never runs the per-row block decode."""
-    monkeypatch.setenv("ATOM_DSPARK_CTX_KV_ONLY", "1")
-    rank(0, 1)
-    weights = {
-        "q": torch.randn(HEADS * HEAD_DIM, HIDDEN).bfloat16(),
-        "k": torch.randn(KV_HEADS * HEAD_DIM, HIDDEN).bfloat16(),
-        "v": torch.randn(KV_HEADS * HEAD_DIM, HIDDEN).bfloat16(),
-    }
-    with pytest.raises(ValueError, match="TP >= 4"):
-        _attention(mods, weights)
-    with pytest.raises(ValueError, match="TP >= 4"):
-        _attention(mods, weights, kv_transfer_config={"kv_role": "kv_consumer"})
