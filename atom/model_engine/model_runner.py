@@ -903,6 +903,9 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # ATOM_MORIIO_DIAG_POST_READY and ATOM_DRAFT_SLOT_CHECK, set in __init__.
+    _diag_post_ready: ClassVar[bool] = False
+    _draft_slot_check: Any = None
 
     def __init__(self, rank: int, config: Config):
         self.config = config
@@ -996,6 +999,17 @@ class ModelRunner:
         self.num_spec_tokens = (
             self.config.speculative_config.num_speculative_tokens if use_spec else 0
         )
+        self._diag_post_ready = envs.ATOM_MORIIO_DIAG_POST_READY
+        if use_spec and envs.ATOM_DRAFT_SLOT_CHECK:
+            from atom.spec_decode.slot_check import DraftSlotCheck
+
+            def describe(blocks: list[int]) -> str:
+                describe_blocks = getattr(get_kvconnector(), "describe_blocks", None)
+                return describe_blocks(blocks) if callable(describe_blocks) else "-"
+
+            self._draft_slot_check = DraftSlotCheck(
+                self.block_size, self.device, describe
+            )
 
         self._pp_pending_send: list = []
         self.tokenID_processor = tokenIDProcessor(
@@ -2481,14 +2495,24 @@ class ModelRunner:
                 )
         offsets, total = plan_regions(sizes)
         if buf is None:
+            # A connector whose peer maps this rank's KV pool (MoRIIO's fabric
+            # backend) allocates it in exportable memory, outside the torch
+            # allocator.
+            shared = (
+                KVConnectorFactory.allocate_kv_pool(self.config, total, self.device)
+                if total and self.config.kv_transfer_config
+                else None
+            )
+            self._kv_pool_outside_torch_bytes = 0 if shared is None else total
             # Nothing to carve when every builder allocates its own (V4.1):
             # its arena comes from the same provider later, and asking for
             # zero bytes here would claim the provider's one pool for nothing.
-            buf = (
-                self._kv_pool_memory().allocate(total, self.device)
-                if total
-                else torch.zeros(0, dtype=torch.uint8, device=self.device)
-            )
+            if shared is not None:
+                buf = shared
+            elif total:
+                buf = self._kv_pool_memory().allocate(total, self.device)
+            else:
+                buf = torch.zeros(0, dtype=torch.uint8, device=self.device)
         elif buf.numel() < total:
             raise ValueError(
                 f"the imported paged pool holds {buf.numel()} B but this side's "
@@ -2650,7 +2674,9 @@ class ModelRunner:
         # check must mirror that — otherwise it spuriously fires for any
         # backend that declares a per-request state pool (V4, GDN).
         post_alloc = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        actual_kv_bytes = post_alloc - pre_alloc
+        actual_kv_bytes = (
+            post_alloc - pre_alloc + getattr(self, "_kv_pool_outside_torch_bytes", 0)
+        )
         # Each sub-pool contributes `entry_bytes × entries`. The counts come
         # straight from the sizing plan — which already absorbed the pipeline-
         # parallel reconciliation — so this mirrors the budget by construction
@@ -4082,6 +4108,12 @@ class ModelRunner:
         # race the dummy's still-pending H2D copies.
         self._advance_forward_vars()
         self._gate_staging_reuse()
+        if self._diag_post_ready:
+            note = getattr(get_kvconnector(), "note_forward", None)
+            if callable(note):
+                note(batch, self.block_size, self.num_spec_tokens)
+        if self._draft_slot_check is not None:
+            self._draft_slot_check.begin_forward(batch)
         (
             input_ids,
             temperatures,
