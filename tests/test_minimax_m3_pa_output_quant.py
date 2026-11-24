@@ -26,6 +26,11 @@ def m():
         )
 
 
+def test_mxfp8_out_takes_several_local_kv_heads(monkeypatch):
+    """PP4 x TP1: four KV heads a GPU (sparse_attn_nvfp4 splits the output)."""
+    assert all(_mx_conditions(monkeypatch, kv_heads=4).values())
+
+
 @pytest.mark.parametrize(
     "kv, kv_heads, gluon, want",
     [
