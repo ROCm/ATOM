@@ -80,7 +80,6 @@ export SGLANG_PLUGINS=atom_sglang
 export SGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models
 export SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=atom.plugin.sglang.models
 export SGLANG_USE_AITER=1
-export ATOM_QSA_FLYDSL_ATTN=1
 export MOONCAKE_PROTOCOL=tcp
 export MC_FORCE_TCP=1
 export OMP_NUM_THREADS=4
