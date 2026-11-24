@@ -2230,6 +2230,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
                 replay_flush_wait=(
                     self.replayssm_flush_wait if self.replayssm else None
                 ),
+                replay_write_pos=(
+                    runner.replayssm_write_pos if self.replayssm else None
+                ),
                 # Slot-addressed recurrent state, not paged KV. It has to be
                 # registered (the linear-attention forward reads its state out
                 # of `kv_cache_data`), but no block-addressed mover may touch it.

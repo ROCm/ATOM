@@ -710,6 +710,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 replay_flush_wait=(
                     self.replayssm_flush_wait if self.replayssm else None
                 ),
+                replay_write_pos=(
+                    runner.replayssm_write_pos if self.replayssm else None
+                ),
                 # KDA recurrent state: slot-addressed, not paged. Registered
                 # because the forward reads it from `kv_cache_data`, but
                 # excluded from every block-addressed transfer.

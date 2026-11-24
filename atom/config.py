@@ -92,6 +92,9 @@ class KVCacheTensor:
     # Flush scratch is local to this layer's pool, not transferred with state.
     replay_flush_arrivals: torch.Tensor = None
     replay_flush_wait: str | None = None
+    # ReplaySSM's per-slot record cursor `[num_slots]`, shared by every
+    # linear-attention layer; set beside the records, None without them.
+    replay_write_pos: torch.Tensor = None
     # True when the tensors above are a hybrid's PER-REQUEST state (GDN/KDA
     # recurrent state) rather than paged KV. Only the GDN and KDA linear-attn
     # forwards set it (`gdn_attn.py`, `kimi_mla_gdn_attn.py`, and the rtpllm/
