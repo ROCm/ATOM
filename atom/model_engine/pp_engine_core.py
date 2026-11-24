@@ -60,6 +60,8 @@ class PPEngineCoreProc(EngineCore):
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
         super().__init__(config, input_address, output_address)
+        # Every stage's manager has a rank 0, so its stall warnings name the stage.
+        self.runner_mgr.label = f"{self.runner_mgr.label}[PP{self.pp_rank}]"
         self.pp_transport = PPStageTransport(
             self.pp_rank,
             self.pp_size,
