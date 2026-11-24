@@ -14,7 +14,7 @@ import queue
 import threading
 import time
 import types
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from unittest import mock
 
@@ -325,6 +325,9 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
             data_parallel_size=1, data_parallel_rank=0
         ),
         state_transfer_slots=slots,
+        # The reused-prefix unit (k3-455-dev #3656: blocks x DCP).
+        kv_cache_block_size=16,
+        decode_context_parallel_size=1,
     )
     return moriio.MoRIIOConnectorScheduler(config)
 
@@ -395,6 +398,20 @@ def producer(*, live: int = 4, transfer: int = 2):
     conn._verify_kv = False
     conn._pop_done_transfers = lambda: (set(), set())
     conn._write_target_ready = lambda request: True
+    # k3-455-dev #3656 / #3513 write path: one stage, no DCP, the prefill done.
+    conn._source_ready = lambda transfer_id: True
+    conn.pp_rank, conn.pp_size = 0, 1
+    conn.dcp_size, conn.dcp_rank, conn.dcp_interleave = 1, 0, 1
+    conn._pushes_done, conn._release_ranks = {}, {}
+    conn._released_transfers = OrderedDict()
+    conn._write_reports_expected, conn._write_report_counts = {}, {}
+    conn._stage_digests, conn._state_tp_split = {}, {}
+    conn._page_consumer_indices = None
+    conn._kv_ready_events, conn._kv_ready_expired = {}, {}
+    conn._kv_ready_batches, conn._gated_writes = deque(), deque()
+    conn._kv_ready_lock = threading.Lock()
+    conn._diag_post_ready, conn._post_ready_forwards = False, {}
+    conn._transfer_stats = False
     conn.pushed, conn.reports = [], []
 
     def write_blocks(request, engine_id):
@@ -446,6 +463,7 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         kv_transfer_config={"kv_role": "kv_producer", "moriio_mode": "write"},
         kv_cache_block_size=2,
         state_transfer_slots=transfer_slots,
+        parallel_config=types.SimpleNamespace(pipeline_parallel_rank=0),
     )
     with mock.patch.multiple(
         moriio,
@@ -506,7 +524,7 @@ def test_a_live_slot_is_pushed_without_staging():
     queue_push(conn, 9, src_slot=2)
     conn._service_write_requests()
     assert conn.pushed == [9]
-    assert conn.reports == [{"decode_req_id": "d9", "ok": True}]
+    assert conn.reports == [{"decode_req_id": "d9", "ok": True, "pp_rank": 0}]
 
 
 def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
@@ -521,7 +539,7 @@ def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
     conn._staged_sources[9].done = True
     conn._service_write_requests()
     assert (conn.pushed, conn._pending_writes) == ([9], [])
-    assert conn.reports == [{"decode_req_id": "d9", "ok": True}]
+    assert conn.reports == [{"decode_req_id": "d9", "ok": True, "pp_rank": 0}]
 
 
 def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
@@ -532,7 +550,7 @@ def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
         conn._service_write_requests()
     assert "its state never reached transfer slot 5" in caplog.text
     assert (conn.pushed, conn.done_sending) == ([], {9})
-    assert conn.reports == [{"decode_req_id": "d9", "ok": False}]
+    assert conn.reports == [{"decode_req_id": "d9", "ok": False, "pp_rank": 0}]
 
 
 def test_a_released_transfer_forgets_its_copy():
