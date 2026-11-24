@@ -18,7 +18,12 @@ import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 from torch import nn
 
-from atom.config import Config, local_device_index, set_current_atom_config
+from atom.config import (
+    Config,
+    local_device_index,
+    set_current_atom_config,
+    worker_global_rank,
+)
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.distributed.simulated_tp import apply_simulated_tp, reject_simulated_tp
 from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
@@ -29,7 +34,7 @@ from atom.spec_decode.factory import build_drafter
 from atom.utils import resolve_obj_by_qualname
 from atom.utils.distributed.utils import (
     raise_timeout_if_dp_spans_nodes,
-    raise_timeout_if_tp_spans_nodes,
+    raise_timeout_if_model_spans_nodes,
 )
 
 if TYPE_CHECKING:
@@ -85,19 +90,25 @@ def init_model_env(
     )
     dp_size = config.parallel_config.data_parallel_size
     world_size = dp_size * pp_size * stage_span
-    dp_rank = config.parallel_config.data_parallel_rank
-    global_rank = (dp_rank * pp_size + pp_rank) * stage_span + rank
+    global_rank = worker_global_rank(config, rank)
     raise_timeout_if_dp_spans_nodes(config.parallel_config)
-    raise_timeout_if_tp_spans_nodes(config)
+    raise_timeout_if_model_spans_nodes(config)
     if (
         config.parallel_config._managed_distributed_store
         and not torch.distributed.is_initialized()
     ):
         # Preserve AITER's environment setup when preinitializing its group:
         # init_distributed_environment, which this bypasses, sets the device
-        # list through update_environment_variables when it is unset.
+        # list through update_environment_variables when it is unset: the GPUs
+        # this node runs, which is fewer than the world when the TP group or
+        # the pipeline spans nodes.
         if "HIP_VISIBLE_DEVICES" not in os.environ:
-            visible = config.tp_size_local if config.is_multinode_tp else world_size
+            if config.is_multinode_tp:
+                visible = config.tp_size_local
+            elif config.is_multinode_pp:
+                visible = config.pp_size_local * stage_span
+            else:
+                visible = world_size
             update_environment_variables(
                 {"HIP_VISIBLE_DEVICES": ",".join(map(str, range(visible)))}
             )
