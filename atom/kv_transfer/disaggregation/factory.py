@@ -632,6 +632,24 @@ class KVConnectorFactory:
         return getattr(importlib.import_module(module), attr)(config)
 
     @classmethod
+    def allocate_kv_pool(cls, config: Any, nbytes: int, device: Any) -> Any:
+        """The paged KV pool from the first connector that allocates it, else None.
+
+        A transport that lets a peer map this rank's KV cache needs the pool
+        in memory it can export (`KVConnectorBase.allocate_kv_pool`); None
+        leaves the model runner to allocate it. Walks a `multi`'s subs like
+        `kv_budget_reserve_bytes`.
+        """
+
+        for name, leaf_config in cls.leaf_connectors(config) or ():
+            pool = cls._worker_class(name, leaf_config).allocate_kv_pool(
+                leaf_config, nbytes, device
+            )
+            if pool is not None:
+                return pool
+        return None
+
+    @classmethod
     def create_connector(
         cls, config: Any, role: str = "worker"
     ) -> KVConnectorBase | KVConnectorSchedulerBase:
