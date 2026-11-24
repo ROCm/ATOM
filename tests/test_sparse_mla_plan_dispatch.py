@@ -76,6 +76,8 @@ def production(monkeypatch):
         "NONPS_MAX_Q_ROWS": 32768,
         # The sparse spec-decode + DCP refusal asks for the arch.
         "get_gfx": lambda: "gfx950",
+        # Imported from atom.model_ops.mla_query_heads, not assigned here.
+        "_MLA_MIN_HEADS": 16,
         "_dcp_sparse_prefill_width_warned": False,
         "logger": logging.getLogger(__name__),
         "get_forward_context": lambda: SimpleNamespace(

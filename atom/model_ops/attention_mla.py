@@ -92,6 +92,7 @@ from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
+from atom.model_ops.mla_query_heads import _MLA_MIN_HEADS
 from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
@@ -269,7 +270,8 @@ triton_fused_qk_rope_cat_and_cache_mla = mark_trace(
 
 logger = logging.getLogger("atom")
 
-_MLA_MIN_HEADS = 16  # MLA decode query-head floor; see mla_dense_min_query_heads
+# _MLA_MIN_HEADS (16, from mla_query_heads): the MLA decode query-head floor;
+# see mla_dense_min_query_heads.
 # The one verify width at which ATOM decodes Kimi-K3's 12 heads a rank unpadded
 # (mla_dense_min_query_heads). A measured choice, not a kernel rule: aiter
 # mla_decode_fwd on MI355X (aiter 0dd2716), fp8 KV, 12- vs 16-head time,
@@ -393,26 +395,6 @@ def check_sparse_mla_page_size(*, mla_page_size: int, is_sparse_mla: bool) -> No
             "Sparse MLA requires ATOM_MLA_PAGE_SIZE=1: its top-k indices are "
             f"token slots, not pages (got {mla_page_size})."
         )
-
-
-def mla_min_query_heads(kv_cache_dtype: str, block_width: int) -> int:
-    """Query-head padding that lets aiter dispatch a NON-causal MLA decode.
-
-    aiter picks its .co from (gqa, block width, causality), and on an fp8 cache
-    a 2-wide non-causal block has no kernel at gqa=16: the asm dispatch hits
-    AITER_CHECK and aborts the whole process. Padding to 32 instead reaches the
-    4-wide non-causal kernel through aiter's own (gqa=32, width 2) remap.
-
-    Only width 2 needs this. Widths 1, 3 and 4 have gqa=16 kernels, and aiter
-    remaps anything wider onto gqa=32 itself. Padding rather than remapping
-    width 2 to the 4-wide kernel at gqa=16 is deliberate: the persistent work
-    descriptors are sized from the block width, so a 2-wide plan driving a
-    4-wide kernel writes its partials past the reduce buffers (illegal access
-    at some batch sizes, a non-terminating kernel at others).
-    """
-    if block_width == 2 and kv_cache_dtype.startswith("fp8"):
-        return 32
-    return _MLA_MIN_HEADS
 
 
 def mla_kernel_num_heads(num_heads: int, min_heads: int = _MLA_MIN_HEADS) -> int:
