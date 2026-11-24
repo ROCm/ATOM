@@ -30,6 +30,7 @@ from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
 from atom.model_engine.tp_multinode import managed_store_client
 from atom.model_loader.loader import load_model
 from atom.models.registry import support_model_arch_dict
+from atom.models.utils import agree_pp_layer_partition
 from atom.spec_decode.factory import build_drafter
 from atom.utils import resolve_obj_by_qualname
 from atom.utils.distributed.utils import (
@@ -132,7 +133,10 @@ def init_model_env(
         disable_custom_all_reduce=config.disable_custom_all_reduce,
         device_communicators=device_communicators,
     )
-    if config.pipeline_parallel_size == 1:
+    if config.pipeline_parallel_size > 1:
+        # Before anything is built from the split.
+        agree_pp_layer_partition(config.hf_config.num_hidden_layers)
+    else:
         # The group spans the devices that exist; apply_simulated_tp then
         # makes it *report* the logical width so layers shard that many ways.
         apply_simulated_tp(config)

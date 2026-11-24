@@ -94,6 +94,8 @@ def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
             + rank
         ),
         "apply_simulated_tp": lambda config: None,
+        # Collective over the PP group, which this process does not have.
+        "agree_pp_layer_partition": lambda num_hidden_layers: None,
     }
     init = _source_function(
         "atom/model_engine/model_setup.py", "init_model_env", namespace
@@ -119,6 +121,7 @@ def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
         ),
         is_multinode_tp=False,
         is_multinode_pp=False,
+        hf_config=SimpleNamespace(num_hidden_layers=8),
     )
     init(config, rank=0)
     return calls
