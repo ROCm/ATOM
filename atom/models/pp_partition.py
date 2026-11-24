@@ -202,9 +202,14 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     an e2m1 payload and an E4M3 scale per 16 elements; MXFP4: an E8M0 scale per
     32; fp8: an fp32 scale per head and token), its index key in
     ``index_cache_dtype`` alike, the drafter's layers in its own KV dtype with
-    all their KV heads on a TP1 producer (`M3DSparkAttention`).
+    all their KV heads on a TP1 producer (`M3DSparkAttention`). The gfx1250
+    NVFP4 stack is read too: under ``--kv-cache-dtype fp8`` with
+    ``ATOM_M3_SPARSE_KV_NVFP4`` the sparse layers hold NVFP4 K/V
+    (`TokenNvfp4Layout`) and the dense ones FP8, and a ``v4g_fp4`` index key
+    is an e2m1 payload and an E4M3 scale per 16 elements (`index_fp4`).
     """
-    from atom.config import _is_minimax_m3_config
+    from atom.config import M3_V4G_INDEX_DTYPE, _is_minimax_m3_config
+    from atom.utils import envs
 
     hf_config = config.hf_config
     if not _is_minimax_m3_config(hf_config):
@@ -216,7 +221,7 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
         return max(1, total // tp)
 
     def row_bytes(dim: int, dtype: str) -> int:
-        if dtype == "nvfp4":
+        if dtype in ("nvfp4", M3_V4G_INDEX_DTYPE):
             return dim // 2 + dim // 16
         if dtype == "fp4":
             return dim // 2 + dim // 32
@@ -241,8 +246,13 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
     index_dim = int(sparse_cfg.get("sparse_index_dim", 0) or 0)
     index_dtype = str(getattr(config, "index_cache_dtype", None) or kv_dtype)
     index_bytes = row_bytes(index_dim, index_dtype)
+    sparse_kv_dtype = (
+        "nvfp4" if kv_dtype == "fp8" and envs.ATOM_M3_SPARSE_KV_NVFP4 else kv_dtype
+    )
     layers = [
-        heads * kv_bytes(head_dim, kv_dtype) + (index_bytes if i in sparse else 0)
+        heads * kv_bytes(head_dim, sparse_kv_dtype) + index_bytes
+        if i in sparse
+        else heads * kv_bytes(head_dim, kv_dtype)
         for i in range(int(text.num_hidden_layers))
     ]
     draft = 0

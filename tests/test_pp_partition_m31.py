@@ -111,6 +111,19 @@ class TestKvBalanced:
         )
         layers, extra = pp_partition.minimax_m3_stage_kv_costs(config)
         assert layers == [M31_LAYER] * M31_LAYERS and extra == M31_DRAFT
+        # The gfx1250 stack's layout: FP8 pools with NVFP4 sparse K/V and the
+        # v4g_fp4 index charge a sparse layer the same bytes; a dense layer FP8.
+        monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+        config.kv_cache_dtype, config.index_cache_dtype = "fp8", "v4g_fp4"
+        text.sparse_attention_config["sparse_attention_freq"] = [0] + [1] * (
+            M31_LAYERS - 1
+        )
+        layers, _ = pp_partition.minimax_m3_stage_kv_costs(config)
+        dense = M31_KV_HEADS * 2 * (M31_HEAD_DIM + 4)
+        assert layers == [dense] + [M31_LAYER] * (M31_LAYERS - 1)
+        monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
+        config.kv_cache_dtype, config.index_cache_dtype = "nvfp4", "nvfp4"
+        text.sparse_attention_config["sparse_attention_freq"] = [1] * M31_LAYERS
         # At TP4 a rank holds one head: the decode's 14,280 B/token.
         config.tensor_parallel_size = 4
         layers, extra = pp_partition.minimax_m3_stage_kv_costs(config)
