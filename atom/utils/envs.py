@@ -1323,6 +1323,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_TP1_NORM_BACKEND": lambda: _choice_env(
         "ATOM_M3_TP1_NORM_BACKEND", "triton", ("triton", "aiter")
     ),
+    # Under it and PP: MoE route rows from aiter's ragged-tile GEMM2, which reads
+    # a second w2 copy (+1.28 GB a MoE layer). 0 keeps the v2 GEMM2 (same bits).
+    "ATOM_M3_TP1_MOE_G2_P6": lambda: _flag_env("ATOM_M3_TP1_MOE_G2_P6", "1"),
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
