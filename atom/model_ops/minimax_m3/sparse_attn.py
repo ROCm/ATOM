@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_fwd_asm_supports_arch
+from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers
@@ -31,6 +32,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
@@ -1516,7 +1518,7 @@ def sparse_pa_per_row(
     """
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
-    from atom.model_ops.base_attention import run_pa_decode
+    from atom.model_ops.base_attention import flydsl_row_chunks, run_pa_decode
 
     assert q.shape[-1] == 128, "Paged attention here requires head_dim == 128."
     # Collapse (token, kv_head) -> row so PA decode sees num_kv_heads_view == 1.
@@ -1524,6 +1526,31 @@ def sparse_pa_per_row(
     # kvh), matching the collapsed cache view. Zero-copy; Hkv == 1 is identity.
     assert q.is_contiguous(), "contiguous q required for the kv-head view"
     T, num_q_heads_total, head_size = q.shape
+    chunks = (
+        flydsl_row_chunks(T, num_kv_heads)
+        if envs.ATOM_PA_FLYDSL and not pa_decode_gluon_supports_arch()
+        else [(0, T)]
+    )
+    if len(chunks) > 1:
+        # Past one FlyDSL plan's sequences, whole-token chunks, each one plan.
+        # Equal chunks share a plan key, so none keeps a step-scoped plan.
+        for start, end in chunks:
+            seq_slice = slice(start * num_kv_heads, end * num_kv_heads)
+            sparse_pa_per_row(
+                q[start:end],
+                k_cache,
+                v_cache,
+                sparse_bt[seq_slice],
+                sparse_ctx[seq_slice],
+                num_kv_heads,
+                sm_scale,
+                output[start:end],
+                k_scale,
+                v_scale,
+                plan_cache_owner=plan_cache_owner,
+                max_context_length=max_context_length,
+            )
+        return
     g = num_q_heads_total // num_kv_heads
     q_view = q.view(T * num_kv_heads, g, head_size)
     out_view = output.view(T * num_kv_heads, g, head_size)
