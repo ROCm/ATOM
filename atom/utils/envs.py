@@ -916,6 +916,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # until ROCm/aiter#7967), any other keeps ATOM's mono path; "1": on, or an
     # error naming why not; "0": off.
     "ATOM_DSV41_MONO_HI": lambda: os.getenv("ATOM_DSV41_MONO_HI", "auto"),
+    # Experimental: CUDA graphs under pipeline parallelism. Each PP in-flight
+    # slot (the forward_vars ring) records its own prefill token graphs, so a
+    # replay reads its own slot's staging buffers; decode runs eagerly. Off,
+    # pipeline_parallel_size > 1 still requires --enforce-eager.
+    "ATOM_PP_CUDAGRAPH": lambda: _flag_env("ATOM_PP_CUDAGRAPH"),
     # MiniMax-M3, prefill sizes (an all-reduce input of at least aiter's ar2s floor, 32 MiB): keep the
     # residual stream sequence-parallel -- each TP rank holds only the rows it owns in aiter's two-shot
     # AR + RMSNorm -- so the owner normalizes (and MXFP8-quantizes) its rows and the all-gather carries

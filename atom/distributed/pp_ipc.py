@@ -35,8 +35,13 @@ _sends: list = []
 def pp_ipc_enabled(config) -> bool:
     """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
     stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
-    PP4 is the only measured size (the ring and the doubled in-flight cap)."""
-    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
+    PP4 is the only measured size (the ring and the doubled in-flight cap).
+    Not with ATOM_PP_CUDAGRAPH: the sender's uncloned outputs are eager-only."""
+    if (
+        not envs.ATOM_PP_IPC
+        or envs.ATOM_PP_CUDAGRAPH
+        or config.pipeline_parallel_size != 4
+    ):
         return False
     sizes = (
         config.tensor_parallel_size,
