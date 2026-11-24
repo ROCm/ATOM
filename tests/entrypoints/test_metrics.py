@@ -377,3 +377,26 @@ def test_prefix_index_counters_are_exported_only_with_the_prefix_router():
         key = ("atom:dp_prefix_index_evicted_tokens_total", (("kind", kind),))
         assert samples[key] == value
     assert samples[("atom:dp_prefix_index_tokens", ())] == 4096
+
+
+def test_lazy_tier_and_lookup_pin_counters_are_exported():
+    exporter = AtomMetricsExporter()
+    exporter.update(
+        {
+            "enabled": True,
+            "offload": {
+                "lazy_evicted_unsaved": 5,
+                "lazy_demotions_failed": 2,
+                "lazy_held_blocks": 7,
+                "lookup_pinned_tokens": 384,
+            },
+        }
+    )
+    samples = _samples(exporter.render())
+    for name, value in (
+        ("atom:lmcache_lazy_evicted_unsaved_blocks_total", 5),
+        ("atom:lmcache_lazy_demotions_failed_total", 2),
+        ("atom:lmcache_lazy_held_blocks", 7),
+        ("atom:lmcache_lookup_pinned_tokens", 384),
+    ):
+        assert samples[(name, ())] == value
