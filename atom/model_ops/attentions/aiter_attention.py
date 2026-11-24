@@ -844,16 +844,23 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         pages = []
         for geometry, pool in self.kv_pools.items():
             # Each unit names its layer, so a PP stage's match the unsplit
-            # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
+            # model's. M3's sparse layers view an FP8/BF16 cache in page-16
+            # SHUFFLE (`rope_cache`), and an NVFP4 one in the pool's own
+            # 128-token page (`sparse_attn_nvfp4`: "sparse block == cache page").
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
             extra = {}
             if pool.extra_fields:
-                layers = sorted(index_rows, key=index_rows.get)
-                extra["index"] = (
-                    [m.layer_num for m in layers],
-                    index.view_shape[-1],
-                    index.view_dtype,
-                )
+                layers = [m.layer_num for m in sorted(index_rows, key=index_rows.get)]
+                if index.scale_view_shape is not None:
+                    # the v4g_fp4 index: an e2m1 payload plane and an E4M3
+                    # scale plane, one scale per FP4_GROUP elements
+                    from atom.model_ops.minimax_m3.index_fp4 import FP4_GROUP
+
+                    dim = index.scale_view_shape[-1] * FP4_GROUP
+                    extra["index"] = (layers, dim, "fp4")
+                    extra["index_scale"] = (layers, dim // FP4_GROUP, "e4m3")
+                else:
+                    extra["index"] = (layers, index.view_shape[-1], index.view_dtype)
             pages += pool.transfer_pages(
                 "mha",
                 f"mha.{geometry}",
@@ -861,7 +868,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 [
                     (
                         ASM_PAGE_SIZE
-                        if _is_indexed_sparse_attention(m)
+                        if _is_indexed_sparse_attention(m) and pool.kv_format != "nvfp4"
                         else pool.block_size
                     )
                     for m in modules
