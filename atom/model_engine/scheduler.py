@@ -4095,13 +4095,23 @@ class Scheduler:
         and whether its lookup may be left unanswered. `(None, (0, 0), False)`
         when detaching is off, for the admission to probe once it has the
         connector's answer (`_reprobe_after_tier_answer`)."""
-        if not self._lookup_detach_enabled(seq):
+        detach = self._lookup_detach_enabled(seq)
+        # A tier that holds what HBM evicted (the lazy save policy) is asked
+        # only past the HBM hit (`needs_hbm_probe_before_lookup`), so that is
+        # probed first too and recorded on the sequence.
+        hbm_first = bool(
+            getattr(self.kv_connector, "needs_hbm_probe_before_lookup", False)
+        )
+        if not detach and not hbm_first:
             return None, (0, 0), False
         probe = self._probe_hbm_prefix(seq)
+        seq.offload_hbm_probe_tokens = (
+            max(0, probe.num_cached_blocks) * self.block_manager.hash_block_size
+        )
         return (
             probe,
             self._tier_hit(seq),
-            self._can_detach_tier_lookup(seq, probe.num_cached_blocks),
+            detach and self._can_detach_tier_lookup(seq, probe.num_cached_blocks),
         )
 
     def _reprobe_after_tier_answer(

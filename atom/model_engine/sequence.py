@@ -520,6 +520,10 @@ class Sequence:
         # Prefix tokens `share_cache` routing credited this request when it
         # placed it, until its rank reports what it really reused.
         self.dp_est_cached_tokens = 0
+        # The HBM prefix hit, in tokens, as admission probed it before the tier
+        # lookup: where a lookup starts for a tier that holds what HBM evicted
+        # (`needs_hbm_probe_before_lookup`).
+        self.offload_hbm_probe_tokens = 0
         self.temperature = sampling_params.temperature
         self.top_k = sampling_params.top_k
         self.top_p = sampling_params.top_p

@@ -136,6 +136,10 @@ class KVConnectorSchedulerBase(ABC):
     # skips the call for an aborted in-flight load unless this is True.
     cancels_undispatched_loads = False
     is_producer: bool
+    # A tier holding what HBM evicted rather than a copy of it is asked only
+    # past the HBM hit, which the scheduler then probes before every lookup
+    # (`Sequence.offload_hbm_probe_tokens`).
+    needs_hbm_probe_before_lookup: bool = False
 
     # Offload-tier hooks the scheduler reads from any connector; one without a
     # tier keeps these defaults.
