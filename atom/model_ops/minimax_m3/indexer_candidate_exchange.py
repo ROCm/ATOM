@@ -48,6 +48,30 @@ def _topk_tiles(topk: int, launch_blocks: int) -> tuple[int, int, int]:
     return block_k, max(block_k, min(width, LOCAL_TOPK_WIDE_TILE)), block_t
 
 
+def _exchange_tiles(local, topk):
+    """``_select_exchange_merge``'s tile constexprs for ``local`` blocks a
+    shard (`_topk_tiles`)."""
+    block_k, block_w, block_t = _topk_tiles(topk, local)
+    return {
+        "BLOCK_SIZE_K": block_k,
+        "BLOCK_SIZE_W": block_w,
+        "WIDE_LOOP": local > block_w,
+        "BLOCK_SIZE_T": block_t,
+    }
+
+
+def exchange_variants(max_local, topk):
+    """One ``LOCAL_BLOCKS`` per ``_select_exchange_merge`` build a decode with up
+    to ``max_local`` local blocks reaches: its tiles (`_exchange_tiles`), and
+    the class Triton specializes the integer on (1, a multiple of 16, any
+    other)."""
+    picked = {}
+    for local in range(1, max_local + 1):
+        cls = 1 if local == 1 else 16 if local % 16 == 0 else 0
+        picked.setdefault((*_exchange_tiles(local, topk).values(), cls), local)
+    return list(picked.values())
+
+
 @triton.jit
 def _force(score, block, valid, local_start, INIT_BLOCKS: tl.constexpr):
     """Lift the always-selected blocks above every scored one.
@@ -724,6 +748,48 @@ def _select_exchange_merge(
         )
 
 
+_prewarmed = set()
+
+
+def _prewarm_exchange(args, kw, max_local):
+    """Build and load every ``_select_exchange_merge`` this call's geometry can
+    reach, the first time it is seen outside a graph capture (the capture
+    warmup, at startup).
+
+    The kernel specializes on the query length and on the context through
+    its tiles and ``LOCAL_BLOCKS``, so an eager decode -- every decode of
+    a P/D producer, which runs q=1 against graphs recorded at q=mtp_k+1, and a
+    batch past the capture ladder -- otherwise JIT-builds and loads a new code
+    object mid-serving: with the KV pool and a long prefill's buffers holding
+    the device, and the peers polling the mailbox (a load that failed there
+    took a producer rank down, "device kernel image is invalid"). q=1 is built
+    whatever this call's query length: it is the producer's decode, which
+    capture never runs. Rank-local (``warmup`` launches nothing), so no peer
+    waits on it.
+    """
+    key = tuple(
+        (k, v)
+        for k, v in kw.items()
+        if k not in ("QUERY_LEN", "LOCAL_BLOCKS", "GLOBAL_BLOCKS")
+        and k not in _exchange_tiles(1, kw["TOPK"])
+    ) + (args[0].device, max_local)
+    for query_len in dict.fromkeys((kw["QUERY_LEN"], 1)):
+        if (key, query_len) in _prewarmed:
+            continue
+        for local in exchange_variants(max_local, kw["TOPK"]):
+            _select_exchange_merge.warmup(
+                *args,
+                grid=(1,),
+                **{
+                    **kw,
+                    "QUERY_LEN": query_len,
+                    "LOCAL_BLOCKS": local,
+                    **_exchange_tiles(local, kw["TOPK"]),
+                },
+            )._init_handles()
+        _prewarmed.add((key, query_len))
+
+
 def select_exchanged_candidates(
     scores,
     seq_lens,
@@ -786,39 +852,40 @@ def select_exchanged_candidates(
         scores.device,
         pages_per_block,
     )
+    args = (
+        scores,
+        seq_lens,
+        mailbox.peers,
+        mailbox.send_calls,
+        mailbox.recv_calls,
+        indices,
+        block_table,
+        emit[0],
+        emit[1],
+    )
+    kw = {
+        "QUERY_LEN": max_query_len,
+        "LOCAL_BLOCKS": local,
+        "GLOBAL_BLOCKS": global_blocks,
+        "RANK": rank,
+        "WORLD": world_size,
+        "BANKS": mailbox.BANKS,
+        "TOPK": topk,
+        "INIT_BLOCKS": init_blocks,
+        "LOCAL_KEEP": local_blocks,
+        **_exchange_tiles(local, topk),
+        "CANDIDATES": triton.next_power_of_2(world_size * topk),
+        "MAX_ROWS": mailbox.max_rows,
+        "SLOT_KEYS": mailbox.MAX_TOPK,
+        "TABLE_STRIDE": block_table.stride(0),
+        "SBT_STRIDE": emit[3],
+        "PAGES_PER_BLOCK": pages_per_block,
+        "BLOCK_PAGE_STRIDE": block_page_stride,
+        "EMIT": emit_sparse_block_table,
+        "num_warps": DECODE_TOPK_NUM_WARPS,
+    }
+    if not torch.cuda.is_current_stream_capturing():
+        _prewarm_exchange(args, kw, triton.cdiv(global_blocks, world_size))
     if tokens:
-        block_k, block_w, block_t = _topk_tiles(topk, local)
-        _select_exchange_merge[(tokens * heads,)](
-            scores,
-            seq_lens,
-            mailbox.peers,
-            mailbox.send_calls,
-            mailbox.recv_calls,
-            indices,
-            block_table,
-            emit[0],
-            emit[1],
-            QUERY_LEN=max_query_len,
-            LOCAL_BLOCKS=local,
-            GLOBAL_BLOCKS=global_blocks,
-            RANK=rank,
-            WORLD=world_size,
-            BANKS=mailbox.BANKS,
-            TOPK=topk,
-            INIT_BLOCKS=init_blocks,
-            LOCAL_KEEP=local_blocks,
-            BLOCK_SIZE_K=block_k,
-            BLOCK_SIZE_W=block_w,
-            WIDE_LOOP=local > block_w,
-            BLOCK_SIZE_T=block_t,
-            CANDIDATES=triton.next_power_of_2(world_size * topk),
-            MAX_ROWS=mailbox.max_rows,
-            SLOT_KEYS=mailbox.MAX_TOPK,
-            TABLE_STRIDE=block_table.stride(0),
-            SBT_STRIDE=emit[3],
-            PAGES_PER_BLOCK=pages_per_block,
-            BLOCK_PAGE_STRIDE=block_page_stride,
-            EMIT=emit_sparse_block_table,
-            num_warps=DECODE_TOPK_NUM_WARPS,
-        )
+        _select_exchange_merge[(tokens * heads,)](*args, **kw)
     return indices if output is None else (indices, *output)
