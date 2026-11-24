@@ -63,6 +63,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -81,7 +82,12 @@ from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm_mxfp8_served,
 )
-from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from atom.model_ops.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -389,6 +395,22 @@ class M3DSparkAttention(nn.Module):
         self.kv = KVCacheBinding(layer_num, page_tokens=ASM_PAGE_SIZE)
         # 0: every block row attends the whole context (see `_window_rows`).
         self.sliding_window = int(getattr(config, "sliding_window", 0) or 0)
+        # ATOM_DSPARK_CTX_KV_ONLY, read once: the context write runs every step.
+        self.context_kv_only = envs.ATOM_DSPARK_CTX_KV_ONLY
+
+    def _context_kv_proj(self):
+        """``qkv_proj`` narrowed to its K/V rows: a row view of the same weight
+        and scales, built on first use (after the weights are loaded and laid
+        out) and again if the weight's storage is ever rebound."""
+        weight_ptr = self.qkv_proj.weight.data_ptr()
+        cached = self.__dict__.get("_kv_rows")
+        if cached is None or cached[0] != weight_ptr:
+            # Kept out of the module tree: the view is not a parameter owner.
+            cached = self.__dict__["_kv_rows"] = (
+                weight_ptr,
+                self.qkv_proj.make_row_view(self.q_size, 2 * self.kv_size),
+            )
+        return cached[1]
 
     def _bound_cache(self):
         """This layer's KV cache in the layout every access of it uses.
@@ -434,14 +456,19 @@ class M3DSparkAttention(nn.Module):
     ) -> None:
         """K/V rows for the target context: k_norm + RoPE on K, V as is.
 
-        The q third of the fused projection is computed and dropped; the kernel
-        writes K/V only when told it has zero query heads.
+        Only the K/V rows of the fused projection are computed under
+        ATOM_DSPARK_CTX_KV_ONLY; otherwise the q third is computed and dropped.
+        Either way the kernel writes K/V only when told it has zero query heads.
         """
         cache = self._bound_cache()
         if cache is None:
             return
-        qkv = linear_out(self.qkv_proj(ctx_hidden))
-        _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.context_kv_only:
+            kv = linear_out(self._context_kv_proj()(ctx_hidden))
+            k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+        else:
+            qkv = linear_out(self.qkv_proj(ctx_hidden))
+            _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         self._norm_rope_write(k, k, v, 0, positions, slot_mapping, cache)
 
     def forward(
@@ -656,8 +683,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.vocab_size = int(config.vocab_size)
 
         # Replicated: the aux hidden states arrive replicated, and the
-        # checkpoint keeps this projection BF16 (an ignored layer).
-        self.fc = ReplicatedLinear(
+        # checkpoint keeps this projection BF16 (an ignored layer). Under
+        # ATOM_DSPARK_FC_TP each rank computes 1/TP of the output columns and
+        # `_fc_rows` all-gathers them.
+        self.fc_column_parallel = envs.ATOM_DSPARK_FC_TP
+        fc_kind = ColumnParallelLinear if self.fc_column_parallel else ReplicatedLinear
+        self.fc = fc_kind(
             self.hidden_size * len(config.dspark_target_layer_ids),
             self.hidden_size,
             bias=False,
@@ -777,7 +808,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         weight, scale, group_rows, _ = kv_weight
         norm = self.hidden_norm
         xq, xs, _ = gemma_rmsnorm_mxfp8(
-            linear_out(self.fc(self.concat_taps(taps))),
+            self._fc_rows(taps),
             norm.weight,
             norm.variance_epsilon,
         )
@@ -798,6 +829,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             )
 
     # ---- drafting entry points (called by the proposer) --------------------
+
+    def _fc_rows(self, taps) -> torch.Tensor:
+        """``fc(concat(taps))``, every output column. Under ATOM_DSPARK_FC_TP
+        ``fc`` is column-parallel: this rank's columns -> the whole row, in rank
+        order (the loader gives rank r rows r * hidden / TP on of the weight).
+        RCCL: a prefill chunk's rows exceed the custom all-gather's buffer, and
+        this runs eagerly after the target forward, never under capture."""
+        ctx = linear_out(self.fc(self.concat_taps(taps)))
+        if self.fc_column_parallel:
+            ctx = tensor_model_parallel_all_gather(ctx, use_custom=False, dim=-1)
+        return ctx
+
+    def project_context(self, taps) -> torch.Tensor:
+        return self.hidden_norm(self._fc_rows(taps))
 
     def _alloc_block_rows(self, P: int, T: int, device) -> None:
         """The first call is the warmup, ahead of any capture: these addresses
