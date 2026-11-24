@@ -277,6 +277,10 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         Store's)."""
         self._impl.close()
 
+    def tier_probe(self, seq, num_hbm_tokens: int) -> int:
+        callback = getattr(self._impl, "tier_probe", None)
+        return int(callback(seq, num_hbm_tokens)) if callable(callback) else 0
+
     @property
     def needs_hbm_probe_before_lookup(self) -> bool:
         return self._impl.needs_hbm_probe_before_lookup
