@@ -29,10 +29,26 @@ def _gather_rows(shard: torch.Tensor, group) -> torch.Tensor:
 
 
 def _tile_head(w: torch.Tensor) -> torch.Tensor:
-    """``[V/tp][H]`` bf16 -> the head kernel's ``[V/16][H/32][2][16][16]`` (head: a 16-row vocab tile, its K in
-    32-col groups of two 16-col halves, each 16 rows x 16 cols)."""
+    """(h8) ``[V/tp][H]`` bf16 -> the MXFP8 head's uint8 ``[V/16][H/128 x 2112]``: per (16-row tile, 128-col step) 32 lanes x
+    64 B FP8 E4M3 (lane l: row l % 16, the 16-col chunks (l // 16) * 16 + c * 32, c = 0..3) then 16 rows x 4 E8M0 codes
+    (byte q: 32-col block q of the step). Codes as the device's e8m0_of: ceil(log2(max(amax, 1e-10) / 448)) + 127 in
+    [1, 254]; values w * 2^(127 - code) clamped to +-448, round-to-nearest-even E4M3."""
     v, h = w.shape
-    return w.view(v // 16, 16, h // 32, 2, 16).permute(0, 2, 3, 1, 4).contiguous()
+    nt, ns = v // 16, h // 128
+    out = torch.empty(nt, ns, 2112, dtype=torch.uint8, device=w.device)
+    for t0 in range(0, nt, 256):   # (in tile chunks: the fp32 copy of a 331 MB shard at once is 662 MB)
+        t1 = min(nt, t0 + 256)
+        x = w[t0 * 16:t1 * 16].float().view(t1 - t0, 16, ns, 4, 32)       # [tile][row][step][block][32]
+        am = x.abs().amax(-1).clamp_min(1e-10) / 448.0                       # [tile][row][step][block]
+        m, e = torch.frexp(am)                                               # am = m 2^e, m in [0.5, 1)
+        code = (e - (m == 0.5).to(e.dtype) + 127).clamp(1, 254)              # ceil(log2 am) + 127
+        q = (x * torch.exp2((127 - code).float()).unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        q = q.view(torch.uint8).view(t1 - t0, 16, ns, 128)                   # [tile][row][step][col]
+        # lane l = hh * 16 + r: cols hh * 16 + c * 32 + (0..15), c = 0..3
+        d = q.view(t1 - t0, 16, ns, 4, 2, 16).permute(0, 2, 4, 1, 3, 5)     # [tile][step][hh][row][c][16]
+        out[t0:t1, :, :2048] = d.reshape(t1 - t0, ns, 2048)
+        out[t0:t1, :, 2048:] = code.to(torch.uint8).permute(0, 2, 1, 3).reshape(t1 - t0, ns, 64)
+    return out.view(nt, ns * 2112)
 
 
 def _kv_rows(attn, q_rank: int, head_dim: int):

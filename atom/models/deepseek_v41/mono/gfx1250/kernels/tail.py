@@ -45,7 +45,7 @@ SOFF2 = SOFF + 4 * 4 * 48 * SF.UNITS * 16
 # UNITS units), before the Markov words
 assert CX.CX_OFF >= SOFF + 4 * 4 * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF + CX.TPR * CX.CX_SRC <= SOFF2
 CX_TAG_LAYER = hx.LAYER_SLOTS - 1   # (ctx TP) the exchange's tag slot: past every layer's (target + draft + entries)
-HEAD_LDS = 2 * HF.geom(2, 4)[3]      # LDS the head needs (launch smem >= this)
+HEAD_LDS = max(HF.LDS8, 2 * 2 * 32 * 32 * 4)   # (h8) LDS the MXFP8 head needs (launch smem >= this)
 
 
 def i64(x):
@@ -76,7 +76,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         if b % TAIL_L2_ONE_IN == 0:
             hx.code_prefetch_near(t, b, codeend, TAIL_L2_KB, pc=pc0)
     handoff(tc, t, False)   # LY.HEAD (offset 0)
-    HF.head_once_r(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, head_d, 2, 4)
+    HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     handoff(tc + i64(LY.HEAD_DONE), t, False)
     # sampling + verification (outtok / verdict / anc written by CTA 0 after its last handoff) on the ROWS x CPR sampling
     # CTAs; the draft context KV on the others meanwhile (it sat inside the sampling's exchanges, on its critical path:
@@ -100,7 +100,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
 @ASTRewriter.transform
 def draft(tp, t, b, sm, tc, recv, rank, head_d=4):
     P = {k: tptr(tp, k) for k in ('hw', 'anc', 'dh', 'dlog', 'mw1', 'mw2', 'mids', 'memb', 'mbest')}
-    HF.head_once_r(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, head_d, 2, 4)
+    HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     MPF.head_local(t)   # (no DRAFT_HEAD_DONE all-CTA handoff: Markov CTA b reads only head CTA b's tiles)
     MPF.markov_once(P['dlog'], P['anc'], P['mw1'], P['mw2'], P['mids'], P['memb'], P['mbest'], tc + i64(LY.MARKOV),
                     [r + i64(SOFF2) for r in recv], rank, 101, t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),
