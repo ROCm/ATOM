@@ -472,6 +472,33 @@ def target_layer(E, Ly):
             if wv == 0:
                 hx.nb_wake(E["HWOFF"], Ly - E["L0"] + 1)
     else:
+        if fx.const_expr(not DRS):   # (hpp2) helper wave 8 of a D CTA, a plain layer: C's flags for D's wave 0 (cold block)
+            bh = hx.opaque_s(fx.block_idx.x)
+            if hx.unlikely((wv == 8) & (bh < ((TR + AS.smem_layout(TR)["RPC"] - 1) // AS.smem_layout(TR)["RPC"]) * AS.CL)):
+                fp, tep = E["fp"], E["tep"]
+                if (hx.gload(fp + (i64(len(FPTRS) + len(ATAB)) + i64(Ly) * len(LKEYS) + i64(LKEYS.index("lflags"))) * 8,
+                             fx.Int64) & fx.Int64(8)) == fx.Int64(0):
+                    lh = hx.opaque_v(fx.thread_idx.x) % 32
+                    ctg = hx.epoch32(tep, Ly, F_C[1])
+                    # (no clock read on the helper path: block G's hbsw faults with LDS / s_sleep / clock polls on the
+                    # helpers) the 256 flags, 8 a lane, peeked together and re-polled, bounded by rounds (~20 s)
+                    cb = fptr(fp, "plog") + i64(V3F0 + F_C[0]) + i64(Ly % 2) * 4096
+                    ad = [cb + i64(lh + 32 * kk) * 8 for kk in range(D.CTAS // 32)]
+                    pg = [hx.peek(a_) for a_ in ad]
+                    bad = fx.Int32(0)
+                    for kk in range_constexpr(D.CTAS // 32):
+                        bad = bad | (pg[kk][1] != ctg).select(fx.Int32(1), fx.Int32(0))
+                    hn = fx.Int32(0)
+                    while (bad != 0) & (hn < fx.Int32(1 << 25)):
+                        hx.s_sleep(1)
+                        hn = hn + 1
+                        pg = [hx.peek(a_) for a_ in ad]
+                        bad = fx.Int32(0)
+                        for kk in range_constexpr(D.CTAS // 32):
+                            bad = bad | (pg[kk][1] != ctg).select(fx.Int32(1), fx.Int32(0))
+                    hx.fence_release("workgroup")
+                    if lh == 0:
+                        hx.lstore(hx.lds_base() + AS.hpp_word(TR), ctg, scope="workgroup")
         hx.nb_park(E["HWOFF"], Ly - E["L0"] + 1)
     layer_part(E, Ly, 1)
     if wv < 8:

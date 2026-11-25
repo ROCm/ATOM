@@ -861,7 +861,11 @@ def stage_D(c):
                 hx.bar()
             else:
                 if hx.likely(dwv):
-                    hx.wait_flags(c["cflag"], CTAS, c["ctag"], w, l, 8)
+                    # (hpp2) helper wave 8 polled C's flags from the layer's entry (step.target_layer): its LDS tag
+                    if w == 0:
+                        h0 = hx.clock()
+                        while (hx.lload(sm + hpp_word(TR), I32, scope="workgroup") != c["ctag"]) & (hx.clock() - h0 < fx.Int64(hx.POLL_TICKS)):
+                            hx.s_sleep(1)
                     hx.bar()
         for it in range(QV * HD // 8 // THREADS):
             i = t + it * THREADS
@@ -1417,6 +1421,11 @@ def tp3(c, region, tag):
 
 
 E4_CTA0 = 192   # wo_a CTAs 192..255 (D runs on 0..95)
+
+
+def hpp_word(TR):
+    """(hpp2) the LDS word (D's layout, base 0) the helper posts C's flags seen to: kvl's slot + 8 (c1 uses its first word)."""
+    return smem_layout(TR)["o"]["kvl"] + 8
 
 
 @ASTRewriter.transform
