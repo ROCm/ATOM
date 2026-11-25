@@ -575,6 +575,10 @@ def stage_C_pre(c):
     stage_kv, so the kv CTAs' (224 ..) weights are in flight during their kv rows (issued after them, their C ended
     ~1 us after every other CTA's: the last cflag, which D waits for)."""
     t, b, w, l, MT = c["t"], c["b"], c["w"], c["l"], c["MT"]
+    if fx.const_expr(C_EPI8(MT)):   # (c1) the 8-wave epilogue's rows' positions first: the wqb loads below do not hold
+        # the cos / sin loads behind them (the in-order load counter)
+        wv_ = hx.opaque_v(w)
+        rp_ = [hx.gload(c["rpos"] + i64((l // 16) * 8 + 2 * (wv_ % 4) + i) * 8, fx.Int64) for i in range(2)]
     preQ = None
     if MT == 1 and C_WIDE:   # (contract 6.5) this wave's wqb K steps issued before the wait
         n0p = (b + (w // 4) * CTAS) * 16
@@ -584,11 +588,26 @@ def stage_C_pre(c):
                 for i in range(CQ_STEPS)]
     # the epilogue's RoPE cos / sin (position -> table row: two dependent loads a row) before the wait: they do not
     # depend on A2, and after it they were the epilogue's critical path (two serial round trips behind the GEMV)
+    if fx.const_expr(C_EPI8(MT)):   # (c1) the epilogue on 8 waves: wave w tile w // 4, rows 2 (w % 4), + 1 of its 8
+        n0_p = (b + (wv_ // 4) * CTAS) * 16
+        fi_p = fx.max((n0_p % HD + l % 16 - (HD - 64)) // 2, I32(0))
+        rcs = [(hx.gload(c["rcos"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32),
+                hx.gload(c["rsin"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32)) for i in range(2)]   # (rope_cs's loads)
+        return preQ, rcs
     mi_p = fx.min(w % 3, I32(MT - 1))
     n0_p = (b + (w // 3) * CTAS) * 16
     fi_p = fx.max((n0_p % HD + l % 16 - (HD - 64)) // 2, I32(0))
     rcs = [rope_cs(c, mi_p * 16 + (l // 16) * 8 + i, fi_p) for i in range(8)]
     return preQ, rcs
+
+
+C_PAD = 1280   # (layout) bytes: the code saved, skipped over (the 81bfed6ca addresses past stage C, within ~64 B)
+
+
+def C_EPI8(MT):
+    """(c1) stage C's epilogue (the 4 quarter partials' sum, the row rstd, RoPE, the q stores) on all 8 waves: wave w
+    tile w // 4, rows 2 (w % 4), + 1 of the lane's 8 -- not waves 0 / 3 each 8 rows in series (the same arithmetic)."""
+    return MT == 1 and C_WIDE and THREADS == 256
 
 
 @ASTRewriter.transform
@@ -603,7 +622,10 @@ def stage_C(c):
         hx.wait_flags(c["a2flag"], QL // 32, c["a2tag"], w, l, 8)
         hx.bar()
     # the rows' sums of squares (complete once every A2 flag is in): issued before the GEMV, used after it
-    ssv = [hx.gload(c["ss"] + i64(mi_p * 16 + (l // 16) * 8 + i) * 4, F32) for i in range(8)]
+    if fx.const_expr(C_EPI8(MT)):
+        ssv = [hx.gload(c["ss"] + i64((l // 16) * 8 + 2 * (w % 4) + i) * 4, F32) for i in range(2)]
+    else:
+        ssv = [hx.gload(c["ss"] + i64(mi_p * 16 + (l // 16) * 8 + i) * 4, F32) for i in range(8)]
     if fx.const_expr(MT == 1 and C_WIDE):
         # (v2) the CTA's 2 tiles x 4 K quarters on the 8 waves (operands in flight), partials summed in LDS by waves 0 / 4
         jq = w // 4
@@ -622,46 +644,69 @@ def stage_C(c):
         accq = mx_loop(CQ_STEPS, faq, lambda i: preQ[i])
         hx.lstore(c["sm"] + ((w * 32 + l) * 8) * 4, accq)
         hx.bar()
-    if (w < 6) & (w % 3 < MT):
-        j = w // 3
-        mi = w % 3
+    if fx.const_expr(C_EPI8(MT)):
+        wv = hx.opaque_v(w)   # (in a VGPR: the row / address arithmetic not in SGPRs)
+        j = wv // 4
         n0 = (b + j * CTAS) * 16
-        arow = c["qr8"] + i64(mi * 16 + l % 16) * QL
-        brow = c["wqb"] + i64(n0 + l % 16) * QL
-
-        def fa(i):
-            kb = i * 128
-            return ld_op(arow, kb, l), hx.gload(c["qrs"] + i64((mi * 16 + l % 16) * (QL // 32) + kb // 32), I32, align=4)
-
-        def fb(i):
-            kb = i * 128
-            return ld_op(brow, kb, l), hx.gload(c["wqb_s"] + i64(((n0 + l % 16) // 32) * (QL // 32) + kb // 32), I32, align=4)
-
-        if fx.const_expr(MT == 1 and C_WIDE):   # tile j's 4 quarter partials (waves 4 j .. 4 j + 3), in order
-            acc = hx.lload(c["sm"] + (((4 * j) * 32 + l) * 8) * 4, F32, 8)
-            for qq in range_constexpr(1, 4):
-                rv = hx.lload(c["sm"] + (((4 * j + qq) * 32 + l) * 8) * 4, F32, 8)
-                acc = fx.Vector.from_elements([acc[i] + rv[i] for i in range(8)], F32)
-        else:
-            acc = mx_loop(QL // 128, fa, fb)
-        cv = [acc[i] * rsq(ssv[i] / F32(QL) + F32(NORM_EPS)) for i in range(8)]
+        i0 = 2 * (wv % 4)
         is_rope = n0 % HD >= HD - 64
-        fi = fx.max((n0 % HD + l % 16 - (HD - 64)) // 2, I32(0))
         odd = (l & 1) == 1
-        res = []
-        for i in range_constexpr(8):
-            r = mi * 16 + (l // 16) * 8 + i
-            x = cv[i].to(BF16).to(F32)
-            y = cv[i].shuffle_xor(1, 32).to(BF16).to(F32)
-            cs, sn = rcs[i]
-            res.append(is_rope.select(odd.select(y * sn + x * cs, x * cs - y * sn), cv[i]))
-        for i in range_constexpr(8):
-            c["stx"](c["q"] + i64((mi * 16 + (l // 16) * 8 + i) * NQ + n0 + l % 16) * 2, res[i].to(BF16))
+        for k in range(hx.opaque_s(I32(2))):   # (a runtime loop: one row's code; rows i0, i0 + 1)
+            a_ = hx.lload(c["sm"] + (((4 * j) * 32 + l) * 8 + i0 + k) * 4, F32)
+            for qq in range_constexpr(1, 4):
+                a_ = a_ + hx.lload(c["sm"] + (((4 * j + qq) * 32 + l) * 8 + i0 + k) * 4, F32)
+            ssk = (k == 0).select(ssv[0], ssv[1])
+            csk = (k == 0).select(rcs[0][0], rcs[1][0])
+            snk = (k == 0).select(rcs[0][1], rcs[1][1])
+            cvk = a_ * rsq(ssk / F32(QL) + F32(NORM_EPS))
+            x = cvk.to(BF16).to(F32)
+            y = cvk.shuffle_xor(1, 32).to(BF16).to(F32)
+            rv_ = is_rope.select(odd.select(y * snk + x * csk, x * csk - y * snk), cvk)
+            c["stx"](c["q"] + i64(((l // 16) * 8 + i0 + k) * NQ + n0 + l % 16) * 2, rv_.to(BF16))
+    else:
+        if (w < 6) & (w % 3 < MT):
+            j = w // 3
+            mi = w % 3
+            n0 = (b + j * CTAS) * 16
+            arow = c["qr8"] + i64(mi * 16 + l % 16) * QL
+            brow = c["wqb"] + i64(n0 + l % 16) * QL
+
+            def fa(i):
+                kb = i * 128
+                return ld_op(arow, kb, l), hx.gload(c["qrs"] + i64((mi * 16 + l % 16) * (QL // 32) + kb // 32), I32, align=4)
+
+            def fb(i):
+                kb = i * 128
+                return ld_op(brow, kb, l), hx.gload(c["wqb_s"] + i64(((n0 + l % 16) // 32) * (QL // 32) + kb // 32), I32, align=4)
+
+            if fx.const_expr(MT == 1 and C_WIDE):   # tile j's 4 quarter partials (waves 4 j .. 4 j + 3), in order
+                acc = hx.lload(c["sm"] + (((4 * j) * 32 + l) * 8) * 4, F32, 8)
+                for qq in range_constexpr(1, 4):
+                    rv = hx.lload(c["sm"] + (((4 * j + qq) * 32 + l) * 8) * 4, F32, 8)
+                    acc = fx.Vector.from_elements([acc[i] + rv[i] for i in range(8)], F32)
+            else:
+                acc = mx_loop(QL // 128, fa, fb)
+            cv = [acc[i] * rsq(ssv[i] / F32(QL) + F32(NORM_EPS)) for i in range(8)]
+            is_rope = n0 % HD >= HD - 64
+            fi = fx.max((n0 % HD + l % 16 - (HD - 64)) // 2, I32(0))
+            odd = (l & 1) == 1
+            res = []
+            for i in range_constexpr(8):
+                r = mi * 16 + (l // 16) * 8 + i
+                x = cv[i].to(BF16).to(F32)
+                y = cv[i].shuffle_xor(1, 32).to(BF16).to(F32)
+                cs, sn = rcs[i]
+                res.append(is_rope.select(odd.select(y * sn + x * cs, x * cs - y * sn), cv[i]))
+            for i in range_constexpr(8):
+                c["stx"](c["q"] + i64((mi * 16 + (l // 16) * 8 + i) * NQ + n0 + l % 16) * 2, res[i].to(BF16))
     if fx.const_expr("a2flag" in c):   # (v3 e4) this CTA's two q tiles out
         hx.wait_storecnt0()
         hx.bar()
         if t == 0:
             hx.put(c["cflag"] + i64(b) * 8, I32(0), c["ctag"])
+    if fx.const_expr(C_EPI8(MT) and C_PAD > 0):   # (layout) the code the 8-wave A sums / C epilogue saved, skipped over:
+        # every later stage at its former address (a branch over it, never executed)
+        llvm.inline_asm(None, [], f"s_branch {C_PAD // 4 - 1}\n" + "s_nop 0\n" * (C_PAD // 4 - 1), "", has_side_effects=True)
 
 
 # ------------------------------------------------------------------ D: attention (gathered keys), o as MXFP8
