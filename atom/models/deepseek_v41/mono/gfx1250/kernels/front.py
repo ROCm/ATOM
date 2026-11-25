@@ -1095,6 +1095,9 @@ def _demb_col(c, r, cc):
     return hx.gload(src + i64(cc) * 2, BF16).to(F32)
 
 
+PQPS_PADW, PQPS_PADW_X8 = 40, 41   # (pqps, layout) ffn_post_owner's jumped-over pad, dwords
+
+
 @ASTRewriter.transform
 def ffn_post_owner(c, TR):
     """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
@@ -1203,16 +1206,28 @@ def ffn_post_owner(c, TR):
                 hx.stx_dev(c["xsa"] + i64(r * (H // 32) + b) * 4, acode)   # (i32 codes, as stage_Apub wrote them)
         hx.lstore(sm + 4096 + t * 8, srs)
         hx.lstore(sm + 4096 + t * 8 + 4, x1f * x1f)
-    hx.bar_lds()   # (nsw2) LDS only: the Rout / x1g / x8a / xsa stores' readers are past pflag (drained there)
-    # per-row sums of the two squares (rows r < TR: 20 entries each)
-    if t < TR:
+    # (pqps) per-row sums of the two squares, by the row's own wave: row r's 32 entries were written just above by wave r's
+    # 32 lanes (t = r * OC + col), so wave r's lane 0 reads them back with no CTA barrier -- LDS ops of one wave complete
+    # in order; s_wait_dscnt + a compiler memory clobber keeps the reads after the stores. Wide reads (b128: entries 2kk,
+    # 2kk + 1 as a, z, a, z), the same k = 0..31 left-to-right f32 sums: bit for bit the former wave-0 sums. part2's
+    # readers are past pflag (wait_storecnt0 + bar below), as before.
+    assert OC == 32
+    llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+    wq = t // OC
+    if (wq < TR) & (t % OC == 0):
         a = F32(0.0)
         z = F32(0.0)
-        for k in range_constexpr(OC):
-            a = a + hx.lload(sm + 4096 + (t * OC + k) * 8, F32)
-            z = z + hx.lload(sm + 4096 + (t * OC + k) * 8 + 4, F32)
-        hx.stx_dev(c["part2"] + i64((b * 8 + t) * 32 + 24) * 4, a)
-        hx.stx_dev(c["part2"] + i64((b * 8 + t) * 32 + 25) * 4, z)
+        for kk in range_constexpr(OC // 2):
+            v4 = hx.lload(sm + 4096 + (wq * OC + 2 * kk) * 8, F32, 4, align=16)
+            a = a + v4[0]
+            z = z + v4[1]
+            a = a + v4[2]
+            z = z + v4[3]
+        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 24) * 4, a)
+        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 25) * 4, z)
+    # (layout) a jumped-over pad: the bytes the same-wave sums saved in this instance, so the code past it keeps its addresses
+    PQPS_W = PQPS_PADW_X8 if "x8a" in c else PQPS_PADW
+    llvm.inline_asm(None, [], "s_branch %d\n" % PQPS_W + "s_nop 0\n" * PQPS_W, "", has_side_effects=True)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
