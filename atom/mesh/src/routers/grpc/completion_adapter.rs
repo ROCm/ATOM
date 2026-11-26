@@ -22,7 +22,10 @@ use crate::{
         generate::{GenerateFinishReason, GenerateRequest, GenerateResponse},
         sampling_params::SamplingParams,
     },
-    routers::comm::error,
+    routers::{
+        comm::error,
+        render::atom_usage::{self, AtomUsage},
+    },
 };
 
 /// Build a synthetic SGLang `GenerateRequest` from an OpenAI `CompletionRequest`.
@@ -181,7 +184,8 @@ pub(crate) async fn wrap_generate_response_as_completion(
         return upstream;
     }
 
-    let (parts, body) = upstream.into_parts();
+    let (mut parts, body) = upstream.into_parts();
+    let atom = parts.extensions.remove::<AtomUsage>();
 
     // 16 MB cap; completion responses are small.
     let bytes: Bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
@@ -205,7 +209,14 @@ pub(crate) async fn wrap_generate_response_as_completion(
     };
 
     let completion = build_completion_response(gens, model);
-    let json = match serde_json::to_vec(&completion) {
+    // ATOM's usage additions, where the generate's render timed them.
+    let json = match &atom {
+        Some(atom) => atom
+            .extend_response(&completion, atom_usage::COMPLETION)
+            .and_then(|value| serde_json::to_vec(&value)),
+        None => serde_json::to_vec(&completion),
+    };
+    let json = match json {
         Ok(v) => v,
         Err(e) => {
             return error::internal_error(

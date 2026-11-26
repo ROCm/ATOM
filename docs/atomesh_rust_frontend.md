@@ -214,7 +214,11 @@ mesh's gRPC routing already runs.
 * Usage with `cached_tokens` (the engine's prefix-cache hit); a chat's also
   with `prompt_tokens_details.cached_tokens` and, not streamed, `ttft_s` /
   `tpot_s` / `latency_s` (`num_choices` past one), timed as `api_server.py`
-  times them (`render/atom_usage.rs`).
+  times them (`render/atom_usage.rs`); a completion's, not streamed, with
+  `ttft_s` / `tpot_s` / `latency_s` (`num_choices` past one) as
+  `serving_completion.py` writes them. A completion is rendered as a generate
+  and re-wrapped, so its timing rides the generate's response as an
+  extension, leaving `/generate`'s own body as it was.
 * Client disconnect aborts the request.
 
 Refused with a 400 until they are built: image, video or audio content
@@ -249,7 +253,7 @@ Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
 affinity, the K3 tool-call refusal, the engine routes, the per-request
 series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
-engine route against a Python bridge); `events.rs` (a request's steps as its
+engine route against a Python bridge); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
 submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
 Python's); `reasoning/kimi_k3.rs` (the K3 channels);
@@ -259,7 +263,7 @@ Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 
 | Phase | Work |
 |---|---|
-| P1 | `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
+| P1 | ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
 | P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |

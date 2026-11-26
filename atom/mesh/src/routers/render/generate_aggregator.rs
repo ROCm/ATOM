@@ -10,7 +10,10 @@ use crate::{
     routers::{
         comm::error,
         prepare::response_context::{ProtocolRequest, ResponseContext},
-        render::logprob_conversion::{input_logprobs_to_generate, output_logprobs_to_generate},
+        render::{
+            atom_usage::AtomUsage,
+            logprob_conversion::{input_logprobs_to_generate, output_logprobs_to_generate},
+        },
         token_handle::{
             token_chunk::{FinishReason, MatchedStop, TokenChunk},
             token_handle::TokenHandle,
@@ -131,7 +134,13 @@ pub async fn process(stream: TokenHandle, ctx: ResponseContext) -> Response {
         });
     }
 
-    axum::Json(result_array).into_response()
+    let mut response = axum::Json(result_array).into_response();
+    // For a completion's usage (`completion_adapter`); the generate's own
+    // body is left as it is.
+    if let Some(atom) = AtomUsage::of_completes(&completes) {
+        response.extensions_mut().insert(atom);
+    }
+    response
 }
 
 async fn collect_completes(mut stream: TokenHandle) -> Result<Vec<TokenChunk>, Response> {

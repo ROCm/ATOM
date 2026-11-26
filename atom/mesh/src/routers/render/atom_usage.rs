@@ -1,8 +1,9 @@
 //! ATOM's additions to an OpenAI `usage`, as `serving_chat.py` and
 //! `serving_completion.py` write them: the prefix-cache hit
 //! (`prompt_tokens_details.cached_tokens`, the first sibling's), the slowest
-//! sibling's `ttft_s` / `tpot_s` / `latency_s`, and `num_choices` past one,
-//! on a chat; a completion's are not carried yet.
+//! sibling's `ttft_s` / `tpot_s` / `latency_s`, and `num_choices` past one.
+//! A completion is rendered as a generate and re-wrapped, so its
+//! `AtomUsage` rides the generate's response as an extension.
 //! Only ATOM workers, the standalone backend and gRPC workers, set
 //! `WorkerMeta.timing`; for any other the usage is left as it is.
 
@@ -22,12 +23,18 @@ pub(crate) const CHAT: Fields = Fields {
     cached_tokens: true,
     timing: true,
 };
+/// A completion, not streamed: no `prompt_tokens_details`.
+pub(crate) const COMPLETION: Fields = Fields {
+    cached_tokens: false,
+    timing: true,
+};
 /// A streamed chat's usage chunk.
 pub(crate) const CHAT_STREAM: Fields = Fields {
     cached_tokens: true,
     timing: false,
 };
 
+#[derive(Debug, Clone)]
 pub(crate) struct AtomUsage {
     /// The prompt the siblings share, which a chat counts once.
     prompt_tokens: Option<u32>,
