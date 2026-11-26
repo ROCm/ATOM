@@ -540,8 +540,11 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
                 br = (valid & (wv > F32(0.0))).select(fx.max(br, pkey(ln(wv) + g, gid)), br)
                 bp = (valid & (p > F32(0.0))).select(fx.max(bp, pkey(ln(p) + g, gid)), bp)
         hx.latomic_add_f32(sm + 4096 + (t % 32) * 4, rm)
-        latomic_max64(sm + 2048, br)
-        latomic_max64(sm + 2056, bp)
+        br = _bf_max64(br)   # (p5ar) the two maxima reduced in the wave first: one LDS atomic a wave, not a thread (max: exact)
+        bp = _bf_max64(bp)
+        if t % 32 == 0:
+            latomic_max64(sm + 2048, br)
+            latomic_max64(sm + 2056, bp)
         hx.bar()
         r5 = rec1 + i64(row * CPR + c) * 32
         if act & (t == 0):
