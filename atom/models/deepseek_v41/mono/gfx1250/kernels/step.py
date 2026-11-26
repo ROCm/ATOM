@@ -379,6 +379,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     if fx.const_expr(part == "all"):   # (dfront) one launch: the step's ST.target above wrote the ctx KV / verdict
                         handoff(TCNT + i64(LY.DRAFT_FRONT), t, False)   # that L40 reads -- keep the device-wide handoff
                     else:
+                        # (mdripD) draft layer 0's code -> I$ while the metadata count waits (MODE[24] is set at the draft
+                        # segment's entry)
+                        iprefetch(32)
                         hx.wait_storecnt0()   # (dfront) this CTA's stores out (as handoff's release), then the metadata's count only
                         hx.bar()
                         if t == 0:
