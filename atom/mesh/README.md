@@ -229,6 +229,20 @@ ACK: vLLM handles consumer abort notifications and producer deferred release.
 Size producer `defer_timeout` to cover decoder admission plus transfer under load.
 Real RDMA, KV layout, offload and speculative decoding require GPU validation.
 
+For MoRI-IO WRITE, select `--vllm-kv-connector moriio-write`, configure both
+workers with `read_mode: false` (still with an empty `proxy_ip`), and give the
+router every worker's side channel with one
+`--vllm-moriio-peer URL HANDSHAKE_PORT NOTIFY_PORT` per prefill and decode
+worker; the ports are the worker's `handshake_port` and `notify_port`, and the
+host is the URL's host, so use routable worker URLs. WRITE sends both legs at
+once, as Mooncake does: the prefill gets the decode's side channel and pushes
+its KV into the blocks the decode allocates; the decode gets the prefill's and
+notifies it of those blocks. Both legs carry the peer as explicit
+`remote_host` / `remote_handshake_port` / `remote_notify_port`, the fields vLLM
+reads when the request ID embeds no address. The client sees the decode's
+response; the prefill's is drained. The READ limits above apply: static URLs,
+equal TP, DP=1, one prompt and one completion per request.
+
 Messages and Responses have no PD adapter: in PD mode `/v1/messages` and
 `/v1/responses` return `501 unsupported_api_topology`. Serve them from regular
 HTTP workers.

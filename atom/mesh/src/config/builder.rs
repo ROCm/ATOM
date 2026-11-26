@@ -1,7 +1,7 @@
 use super::{
     AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, FastokensConfig,
-    HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig, RetryConfig, RouterConfig,
-    RoutingMode, TokenizerCacheConfig, VllmKvConnector,
+    HealthCheckConfig, MetricsConfig, MoriioPeerAddr, PolicyConfig, PreparePoolConfig, RetryConfig,
+    RouterConfig, RoutingMode, TokenizerCacheConfig, VllmKvConnector,
 };
 use crate::core::ConnectionMode;
 
@@ -50,6 +50,14 @@ impl RouterConfigBuilder {
 
     pub fn vllm_kv_connector(mut self, connector: VllmKvConnector) -> Self {
         self.config.vllm_kv_connector = connector;
+        self
+    }
+
+    pub fn vllm_moriio_peers(
+        mut self,
+        peers: std::collections::BTreeMap<String, MoriioPeerAddr>,
+    ) -> Self {
+        self.config.vllm_moriio_peers = peers;
         self
     }
 

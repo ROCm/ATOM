@@ -76,45 +76,64 @@ impl VllmMoriioAdapter {
     }
 }
 
+/// MoRI-IO pairs one prefill rank with one decode rank.
+pub(super) fn require_single_rank(
+    prefill: &dyn Worker,
+    decode: &dyn Worker,
+    mode: &str,
+) -> Result<(), AdapterError> {
+    if [prefill, decode]
+        .iter()
+        .any(|w| w.dp_rank().unwrap_or(0) != 0 || w.dp_size().unwrap_or(1) != 1)
+    {
+        return Err(AdapterError::UnsupportedTopology(format!(
+            "MoRI-IO {mode} requires DP=1"
+        )));
+    }
+    Ok(())
+}
+
+/// The prefill leg of either MoRI-IO mode: one token, owned request ID.
+pub(super) fn inject_moriio_prefill(
+    body: &mut Value,
+    transfer_id: &str,
+    mode: &str,
+) -> Result<(), AdapterError> {
+    if ["n", "best_of"].iter().any(|key| {
+        body.get(key)
+            .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
+    }) || body["prompt"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()))
+    {
+        return Err(AdapterError::UnsupportedTopology(format!(
+            "MoRI-IO {mode} requires one prompt and one completion per request"
+        )));
+    }
+    inject_prefill(body, transfer_id)?;
+    body["request_id"] = transfer_id.into();
+    // The producer sends KV only on FINISHED_LENGTH_CAPPED.
+    body["min_tokens"] = 1.into();
+    body["ignore_eos"] = true.into();
+    body.as_object_mut().unwrap().remove("stop");
+    body.as_object_mut().unwrap().remove("stop_token_ids");
+    Ok(())
+}
+
 impl BackendAdapter for VllmMoriioAdapter {
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
         decode: &dyn Worker,
     ) -> Result<PairCtx, AdapterError> {
-        if [prefill, decode]
-            .iter()
-            .any(|w| w.dp_rank().unwrap_or(0) != 0 || w.dp_size().unwrap_or(1) != 1)
-        {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires DP=1".into(),
-            ));
-        }
+        require_single_rank(prefill, decode, "READ")?;
         Ok(Box::new(MoriioPairCtx {
             transfer_id: format!("xfer-{}", Uuid::new_v4()),
         }))
     }
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
-        if ["n", "best_of"].iter().any(|key| {
-            body.get(key)
-                .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
-        }) || body["prompt"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()))
-        {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires one prompt and one completion per request".into(),
-            ));
-        }
-        inject_prefill(body, &downcast(ctx)?.transfer_id)?;
-        body["request_id"] = downcast(ctx)?.transfer_id.clone().into();
-        // The producer returns transferable blocks only on FINISHED_LENGTH_CAPPED.
-        body["min_tokens"] = 1.into();
-        body["ignore_eos"] = true.into();
-        body.as_object_mut().unwrap().remove("stop");
-        body.as_object_mut().unwrap().remove("stop_token_ids");
-        Ok(())
+        inject_moriio_prefill(body, &downcast(ctx)?.transfer_id, "READ")
     }
 
     fn inject_decode_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {

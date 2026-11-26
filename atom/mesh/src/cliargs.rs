@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
+
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
-        TokenizerCacheConfig,
+        HealthCheckConfig, MetricsConfig, MoriioPeerAddr, PolicyConfig, RetryConfig, RouterConfig,
+        RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -99,6 +101,44 @@ pub fn filter_decode_args_from(raw_args: &[String]) -> Vec<String> {
     }
 
     filtered_args
+}
+
+/// Groups `--vllm-moriio-peer URL HANDSHAKE_PORT NOTIFY_PORT` values by worker URL.
+fn parse_moriio_peers(values: &[String]) -> ConfigResult<BTreeMap<String, MoriioPeerAddr>> {
+    let invalid = |value: &str, reason: String| ConfigError::InvalidValue {
+        field: "vllm_moriio_peer".to_string(),
+        value: value.to_string(),
+        reason,
+    };
+    let mut peers = BTreeMap::new();
+    for entry in values.chunks(3) {
+        let [url, handshake, notify] = entry else {
+            return Err(invalid(
+                &entry.join(" "),
+                "expected URL HANDSHAKE_PORT NOTIFY_PORT".into(),
+            ));
+        };
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .ok_or_else(|| invalid(url, "not a URL with a host".into()))?;
+        let port = |value: &String| {
+            value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| invalid(value, "not a port number".into()))
+        };
+        let peer = MoriioPeerAddr {
+            host,
+            handshake_port: port(handshake)?,
+            notify_port: port(notify)?,
+        };
+        if peers.insert(url.clone(), peer).is_some() {
+            return Err(invalid(url, "listed more than once".into()));
+        }
+    }
+    Ok(peers)
 }
 
 fn parse_fraction(value: &str) -> Result<f64, String> {
@@ -496,9 +536,15 @@ pub struct CliArgs {
     #[arg(long, value_enum, default_value_t = Backend::Sglang, alias = "runtime", help_heading = "Backend")]
     pub backend: Backend,
 
-    /// Native vLLM HTTP P/D connector; MoRI-IO currently supports READ with static workers.
-    #[arg(long, default_value = "mooncake", value_parser = ["mooncake", "moriio-read"], help_heading = "Backend")]
+    /// Native vLLM HTTP P/D connector; MoRI-IO supports READ and WRITE with static workers.
+    #[arg(long, default_value = "mooncake", value_parser = ["mooncake", "moriio-read", "moriio-write"], help_heading = "Backend")]
     pub vllm_kv_connector: String,
+
+    /// MoRI-IO WRITE side channel of one worker: URL HANDSHAKE_PORT NOTIFY_PORT, the
+    /// handshake_port and notify_port of its MoRIIOConnector config. Repeat for every
+    /// prefill and decode worker; the host is the URL's host.
+    #[arg(long = "vllm-moriio-peer", num_args = 3, value_names = ["URL", "HANDSHAKE_PORT", "NOTIFY_PORT"], action = ArgAction::Append, help_heading = "Backend")]
+    pub vllm_moriio_peer: Vec<String>,
 
     // ==================== Control Plane Authentication ====================
     /// API key for worker connections
@@ -648,6 +694,7 @@ impl CliArgs {
                     reason,
                 }
             })?)
+            .vllm_moriio_peers(parse_moriio_peers(&self.vllm_moriio_peer)?)
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .policy(policy)
             .connection_mode(connection_mode)
@@ -1006,6 +1053,7 @@ impl Default for CliArgs {
             tool_call_parser: None,
             backend: Backend::Sglang,
             vllm_kv_connector: "mooncake".to_string(),
+            vllm_moriio_peer: vec![],
             api_key: None,
             tls_cert_path: None,
             tls_key_path: None,

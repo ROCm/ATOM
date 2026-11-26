@@ -53,6 +53,48 @@ mod moriio_tests {
             VllmKvConnector::Mooncake
         );
     }
+
+    fn write_config(peer_urls: &[&str]) -> RouterConfig {
+        RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: VllmKvConnector::MoriioWrite,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            vllm_moriio_peers: peer_urls
+                .iter()
+                .map(|url| {
+                    (
+                        url.to_string(),
+                        MoriioPeerAddr {
+                            host: "10.0.0.1".into(),
+                            handshake_port: 7000,
+                            notify_port: 7100,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn moriio_write_requires_a_peer_for_every_worker() {
+        let valid = write_config(&["http://p:8000", "http://d:8000"]);
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        assert!(
+            ConfigValidator::validate_compatibility(&write_config(&["http://p:8000"])).is_err()
+        );
+        let mut dp = valid.clone();
+        dp.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&dp).is_err());
+        let mut read_with_peers = valid;
+        read_with_peers.vllm_kv_connector = VllmKvConnector::MoriioRead;
+        assert!(ConfigValidator::validate_compatibility(&read_with_peers).is_err());
+    }
 }
 
 impl ConfigValidator {
@@ -380,7 +422,7 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
-        if config.vllm_kv_connector == VllmKvConnector::MoriioRead {
+        if config.vllm_kv_connector.is_moriio() {
             let valid_mode = matches!(
                 &config.mode,
                 RoutingMode::PrefillDecode { prefill_urls, decode_urls, .. }
@@ -393,9 +435,39 @@ impl ConfigValidator {
                 || !valid_mode
             {
                 return Err(ConfigError::IncompatibleConfig {
-                    reason: "MoRI-IO READ requires native vLLM HTTP P/D, DP=1, and prefill URLs without Mooncake bootstrap ports".to_string(),
+                    reason: "MoRI-IO requires native vLLM HTTP P/D, DP=1, and prefill URLs without Mooncake bootstrap ports".to_string(),
                 });
             }
+        }
+        if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
+            // Each leg tells its peer where to send: P writes into D's
+            // handshake channel, D notifies P's notify channel.
+            if let RoutingMode::PrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } = &config.mode
+            {
+                let missing: Vec<&str> = prefill_urls
+                    .iter()
+                    .map(|(url, _)| url.as_str())
+                    .chain(decode_urls.iter().map(String::as_str))
+                    .filter(|url| !config.vllm_moriio_peers.contains_key(*url))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: format!(
+                            "MoRI-IO WRITE needs --vllm-moriio-peer for every worker; missing {}",
+                            missing.join(", ")
+                        ),
+                    });
+                }
+            }
+        } else if !config.vllm_moriio_peers.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--vllm-moriio-peer is only used with --vllm-kv-connector moriio-write"
+                    .to_string(),
+            });
         }
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {

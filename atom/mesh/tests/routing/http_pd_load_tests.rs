@@ -444,6 +444,125 @@ async fn moriio_relays_chat_completions_sse_and_tools_after_prefill() {
     }
 }
 
+fn dispatch_moriio_write(
+    p: &IngressBackend,
+    d: &IngressBackend,
+    body: Value,
+    route: &'static str,
+) -> JoinHandle<Response> {
+    let mut router = tests::create_test_pd_router();
+    router.backend = BackendType::Vllm;
+    router.vllm_kv_connector = VllmKvConnector::MoriioWrite;
+    let peer = |host: &str, handshake_port, notify_port| crate::config::MoriioPeerAddr {
+        host: host.into(),
+        handshake_port,
+        notify_port,
+    };
+    router.adapter = Arc::new(VllmMoriioWriteAdapter::new(
+        [
+            (p.worker.url().to_string(), peer("10.0.0.1", 6301, 6501)),
+            (d.worker.url().to_string(), peer("10.0.0.2", 7301, 7501)),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let placement = router
+        .reserve_pair(
+            PlacementPlan::Pair {
+                prefill: p.worker.clone(),
+                decode: d.worker.clone(),
+                prefill_policy: "random",
+                decode_policy: "random",
+            },
+            None,
+        )
+        .unwrap();
+    tokio::spawn(async move {
+        let context = PDRequestContext {
+            route,
+            is_stream: body["stream"] == true,
+            batch_size: None,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            carries_media: false,
+            model_id: None,
+            headers: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_static("caller-legacy-mori-address"),
+        );
+        router
+            .execute_reserved(Some(&headers), body, context, placement)
+            .await
+    })
+}
+
+#[tokio::test]
+async fn moriio_write_sends_both_legs_at_once_with_each_peers_side_channel() {
+    for stream in [false, true] {
+        let route = "/v1/completions";
+        let mut p = IngressBackend::start_route(
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            route,
+        )
+        .await;
+        let mut d = IngressBackend::start_route(WorkerType::Decode, route).await;
+        let original = json!({"model":"test", "prompt":"hello", "stream":stream, "max_tokens":20});
+        let task = dispatch_moriio_write(&p, &d, original.clone(), route);
+        // The prefill has not answered, yet the decode leg is already out: in
+        // WRITE the decode allocates and notifies while the prefill computes.
+        let (prefill, prefill_reply) = p.next_request().await;
+        let (decode, decode_reply) = d.next_request().await;
+        let id = prefill["kv_transfer_params"]["transfer_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(prefill["max_tokens"], 1);
+        assert_eq!(prefill["stream"], false);
+        assert_eq!(
+            prefill["kv_transfer_params"],
+            json!({"do_remote_decode": true, "do_remote_prefill": false,
+                "transfer_id": id, "remote_engine_id": null, "remote_block_ids": null,
+                "remote_host": "10.0.0.2", "remote_handshake_port": 7301,
+                "remote_notify_port": 7501, "remote_dp_size": 1})
+        );
+        let mut expected = original.clone();
+        expected["request_id"] = json!(id);
+        expected["kv_transfer_params"] = json!({"do_remote_decode": false,
+            "do_remote_prefill": true, "transfer_id": id, "remote_engine_id": null,
+            "remote_block_ids": null, "remote_host": "10.0.0.1",
+            "remote_handshake_port": 6301, "remote_notify_port": 6501, "remote_dp_size": 1});
+        assert_eq!(decode, expected);
+        for server in [&p, &d] {
+            assert_eq!(server.headers.lock()[0]["x-request-id"], id.as_str());
+        }
+        prefill_reply
+            .send(axum::Json(json!({"choices": []})).into_response())
+            .unwrap();
+        let payload = if stream {
+            "data: {\"choices\":[]}\n\ndata: [DONE]\n\n"
+        } else {
+            "{\"choices\":[]}"
+        };
+        decode_reply
+            .send(Response::builder().body(Body::from(payload)).unwrap())
+            .unwrap();
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            payload
+        );
+        wait_load(&p.worker, 0).await;
+        wait_load(&d.worker, 0).await;
+    }
+}
+
 #[tokio::test]
 async fn moriio_prefill_error_or_invalid_metadata_never_dispatches_decode() {
     for status in [StatusCode::BAD_REQUEST, StatusCode::OK] {
