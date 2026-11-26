@@ -133,7 +133,8 @@ class KVConnectorFactory:
     _reads_page_images: ClassVar[dict[str, bool]] = {}
     _min_load_tokens: ClassVar[dict[str, int | None]] = {}
     # Whether a backend's tier is one store every DP rank reads (an LMCache MP
-    # server, Mooncake Store), not one per rank. Absent means per rank.
+    # server, Mooncake Store, a node's UMBP standalone server), not one per
+    # rank. Absent means per rank.
     _shared_tier: ClassVar[dict[str, bool]] = {}
     # A backend's transfer granularity, read off its connector config alone:
     # "module:function" taking the leaf's `kv_transfer_config`. Absent means 1.
@@ -358,6 +359,14 @@ class KVConnectorFactory:
                                 "Mooncake Store pool; mooncake_store.pools addresses "
                                 "distinct master/metadata pairs"
                             )
+                if name == "umbp_store" and config.parallel_config.is_multinode_dp:
+                    # Each node's ranks reach only that node's UMBP server: a
+                    # prefix held on another node would be credited and miss.
+                    raise ValueError(
+                        "Shared-prefix DP routing with umbp_store is single-node "
+                        "only: each node's DP ranks reach only that node's UMBP "
+                        "standalone server"
+                    )
                 tier = True
                 loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
