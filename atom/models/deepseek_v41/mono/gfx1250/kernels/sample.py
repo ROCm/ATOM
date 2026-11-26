@@ -154,12 +154,21 @@ def _dp(k, rr):   # (plain python) LDS slot k of request rr
     return DPOFF + (k * NREQ + rr) * 4
 
 
+def _dg(k, rr):   # (dpre3, plain python) byte offset of word k of request rr in the global pre-verdict buffer
+    return (k * NREQ + rr) * 4
+
+
 @ASTRewriter.transform
-def _dpre(b, t, sm, sp, dids, qids, prow, ids):
-    """(dpre, part 1 of 2: all but the block test's P_n chain, _dpre_pn) D's part that needs only P4's outputs (ids, prow p / q, written before P4's handoff) and the launch's
-    inputs, on CTA 0's threads < NREQ while the last handoffs wait: the same values D computed, kept in LDS (each thread
-    its own slots) for D after the last handoff (``sample_once_p``); bit-identical."""
-    if (b == 0) & (t < NREQ):
+def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True):
+    """(dpre3) D's part that needs only P4's outputs (ids, prow p / q, written before P4's handoff) and the launch's inputs,
+    on one CTA outside the sampling (tail.target: a draft-context CTA after its ctx_split) once P4's handoff count is
+    full: the same values D computed (the same ops: bit-identical) -> the global buffer ``buf`` ([DPW][NREQ] words; rec2,
+    unused since p2a0), released with a count at cnt + 28 that D (CTA 0, after the last handoff) waits on. wait False:
+    the caller already passed P4's handoff (the standalone sample kernel: CTA 0 itself, before D)."""
+    if fx.const_expr(wait):
+        if t == 0:
+            hx.wait_count(cnt + i64(16), I32(ROWS * CPR), 2)
+    if t < NREQ:
         rr = t
         r0 = rr * (ND + 1)
         sb = sp + i64(r0) * (SPW * 4)
@@ -180,7 +189,7 @@ def _dpre(b, t, sm, sp, dids, qids, prow, ids):
         for p in range_constexpr(ND - 1, -1, -1):
             fg = (xs[p] != tid[p]).select(I32(p), fg)
         for p in range_constexpr(ND):
-            hx.lstore(sm + _dp(4 + ND + p, rr), unif(r0 + p, I32(U_IDX), sacc))
+            hx.gstore(buf + i64(_dg(4 + ND + p, rr)), unif(r0 + p, I32(U_IDX), sacc))
         fo = I32(ND)
         for p in range_constexpr(ND - 1, -1, -1):
             pxp = hx.gload(prow + i64(r0 + p) * 32, F32)
@@ -195,29 +204,27 @@ def _dpre(b, t, sm, sp, dids, qids, prow, ids):
             cp = (I32(p) < snf).select(F32(1.0), (I32(p) == snf).select(sfr, F32(0.0)))
             uk = unif(r0 + p, I32(U_IDX), sacc)
             fs = (uk < cp).select(fs, I32(p))
-        hx.lstore(sm + _dp(0, rr), gq.select(I32(1), I32(0)) | hq.select(I32(2), I32(0)) | sim.select(I32(4), I32(0)))
-        hx.lstore(sm + _dp(1, rr), fg)
-        hx.lstore(sm + _dp(2, rr), fo)
-        hx.lstore(sm + _dp(3, rr), fs)
+        hx.gstore(buf + i64(_dg(0, rr)), gq.select(I32(1), I32(0)) | hq.select(I32(2), I32(0)) | sim.select(I32(4), I32(0)))
+        hx.gstore(buf + i64(_dg(1, rr)), fg)
+        hx.gstore(buf + i64(_dg(2, rr)), fo)
+        hx.gstore(buf + i64(_dg(3, rr)), fs)
         for p in range_constexpr(ND + 1):
-            hx.lstore(sm + _dp(4 + 2 * ND + p, rr), tid[p])
+            hx.gstore(buf + i64(_dg(4 + 2 * ND + p, rr)), tid[p])
         for p in range_constexpr(ND):
-            hx.lstore(sm + _dp(5 + 3 * ND + p, rr), xs[p])
-
-
-@ASTRewriter.transform
-def _dpre_pn(b, t, sm, prow):
-    """(dpre, part 2 of 2) the block test's P_n = exp(min(sum log p / q, 0)) chain of D (the same ops, kept in LDS)."""
-    if (b == 0) & (t < NREQ):
-        rr = t
-        r0 = rr * (ND + 1)
+            hx.gstore(buf + i64(_dg(5 + 3 * ND + p, rr)), xs[p])
         lpd = F32(0.0)
         for p in range_constexpr(ND):
             pxp = hx.gload(prow + i64(r0 + p) * 32, F32)
             qxp = hx.gload(prow + i64(r0 + p) * 32 + i64(4), F32)
             lrp = (pxp > F32(0.0)).select(ln(pxp) - ln(qxp), F32(NEG))
             lpd = fx.min(lpd + lrp, F32(0.0))
-            hx.lstore(sm + _dp(4 + p, rr), expf(lpd))
+            hx.gstore(buf + i64(_dg(4 + p, rr)), expf(lpd))
+
+
+    if fx.const_expr(wait):
+        hx.wait_storecnt0()
+        if t == 0:
+            hx.atomic_add(cnt + i64(28), 1)
 
 
 @ASTRewriter.transform
@@ -256,7 +263,7 @@ def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
 
 @ASTRewriter.transform
 def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank, tag0, sp, qlog, dids, prow, outtok,
-                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None):
+                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None, dpg=None):
     t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     row = b // CPR
@@ -588,15 +595,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(r5, rmc)
             hx.gstore(r5 + i64(8), hx.lload(sm + 2048, fx.Int64))
             hx.gstore(r5 + i64(16), hx.lload(sm + 2056, fx.Int64))
-        # (dpre) P5's handoff (device.handoff, split): D's pre-verdict part 1 on CTA 0 while thread 0's count wait runs
-        hx.wait_storecnt0()
-        hx.bar()
-        if t == 0:
-            hx.atomic_add(cnt + i64(20), 1)
-        _dpre(b, t, sm, sp, dids, qids, prow, ids)
-        if t == 0:
-            hx.wait_count(cnt + i64(20), NCT, 2)
-        hx.bar()
+        handoff(cnt + i64(20), t, NCT)
         rq = rec1 + i64(row * CPR + lq) * 32
         rmr = _bf_sum(hx.gload(rq, F32))
         brr = _bf_max64(hx.gload(rq + i64(8), fx.Int64))
@@ -614,24 +613,18 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(prow + i64(row) * 32 + i64(8), RM)
             tok = (BR > I64MIN()).select(kid(BR), kid(BP))   # all-zero residual -> p's own draw
             hx.gstore(prow + i64(row) * 32 + i64(12), tok)
-        # (dpre) the last handoff (device.handoff, split): release and count, D's pre-verdict part on CTA 0 while
-        # thread 0's count wait runs, then the wait (its acquire) and the barrier
-        hx.wait_storecnt0()
-        hx.bar()
-        if t == 0:
-            hx.atomic_add(cnt + i64(24), 1)
-        _dpre_pn(b, t, sm, prow)
-        if t == 0:
-            hx.wait_count(cnt + i64(24), NCT, 2)
-        hx.bar()
-    else:
-        _dpre(b, t, sm, sp, dids, qids, prow, ids)   # (dpre) no P5: after P4's handoff
-        _dpre_pn(b, t, sm, prow)
-    # D: per request on CTA 0 (every rank identically); its pre-verdict part ran before the last handoff (_dpre)
+        handoff(cnt + i64(24), t, NCT)
+    # D: per request on CTA 0 (every rank identically); its pre-verdict part (dpre_global) ran on a draft-context CTA
+    # (tail.target, dpg: its count at cnt + 28), or here first (the standalone kernel: dpg None)
     if (b == 0) & (t < NREQ):
+        if fx.const_expr(dpg is None):
+            dpre_global(cnt, t, sp, dids, qids, prow, ids, rec2, False)
+        else:
+            if t == 0:
+                hx.wait_count(cnt + i64(28), I32(1), 2)
         rr = t
         r0 = rr * (ND + 1)
-        fl = hx.lload(sm + _dp(0, rr), I32)
+        fl = hx.gload(rec2 + i64(_dg(0, rr)), I32)
         gq = (fl & I32(1)) != I32(0)
         hq = (fl & I32(2)) != I32(0)
         sim = (fl & I32(4)) != I32(0)
@@ -641,22 +634,22 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         rtv = [hx.gload(prow + i64(r0 + p) * 32 + i64(12), I32) for p in range(ND)]
         for p_ in range_constexpr(ND):
             hq = hq & (rmv[p_] == rmv[p_]) & (abs(rmv[p_]) < F32(3e38))
-        tid = [hx.lload(sm + _dp(4 + 2 * ND + p, rr), I32) for p in range(ND + 1)]
-        xs = [hx.lload(sm + _dp(5 + 3 * ND + p, rr), I32) for p in range(ND)]
-        fg = hx.lload(sm + _dp(1, rr), I32)
+        tid = [hx.gload(rec2 + i64(_dg(4 + 2 * ND + p, rr)), I32) for p in range(ND + 1)]
+        xs = [hx.gload(rec2 + i64(_dg(5 + 3 * ND + p, rr)), I32) for p in range(ND)]
+        fg = hx.gload(rec2 + i64(_dg(1, rr)), I32)
         # T > 0 with q: block test
         tau = I32(0)
         for p in range_constexpr(ND):
-            Pn = hx.lload(sm + _dp(4 + p, rr), F32)
+            Pn = hx.gload(rec2 + i64(_dg(4 + p, rr)), F32)
             h = Pn
             if fx.const_expr(p < ND - 1):
                 rmn = rmv[p + 1]
                 den = rmn + F32(1.0) - Pn
                 h = (den > F32(0.0)).select(rmn / den, F32(1.0))
-            uk = hx.lload(sm + _dp(4 + ND + p, rr), F32)
+            uk = hx.gload(rec2 + i64(_dg(4 + ND + p, rr)), F32)
             tau = (uk <= h).select(I32(p + 1), tau)
-        fo = hx.lload(sm + _dp(2, rr), I32)
-        fs = hx.lload(sm + _dp(3, rr), I32)
+        fo = hx.gload(rec2 + i64(_dg(2, rr)), I32)
+        fs = hx.gload(rec2 + i64(_dg(3, rr)), I32)
         f = sim.select(fs, gq.select(fg, hq.select(tau, fo)))
         gt = gq | sim
         # the token at f: greedy -> the target id; T > 0 -> the residual winner of row f, or the bonus sample at f = ND

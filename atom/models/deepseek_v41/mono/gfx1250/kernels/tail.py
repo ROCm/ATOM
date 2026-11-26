@@ -85,12 +85,17 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
                           [r + i64(SOFF) for r in recv], rank, 1, tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
                           tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
-                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'))
+                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'])
     else:
         if fx.const_expr(ctx is not None):
             # (ctx TP, with the step epoch) main_proj split over the ranks, its columns exchanged in the receive halves
             CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), SF.ROWS * SF.CPR, CX.CTAS - SF.ROWS * SF.CPR, kv_fp4,
                          **({} if tep is None else dict(recv=recv, rank=rank, tag=hx.epoch32(tep, fx.Int32(CX_TAG_LAYER), 0))))
+        # (dpre3) D's pre-verdict part on the first draft-context CTA after its ctx_split (it finishes ~10 us before the
+        # sampling's last handoff): P4's handoff count -> the global buffer (rec2) + a count CTA 0's D waits on
+        if b == SF.ROWS * SF.CPR:
+            SPF.dpre_global(tc + i64(LY.SAMPLE), t, tptr(tp, 'sparam'), P['dids'], tptr(tp, 'qids'), tptr(tp, 'prow'),
+                            P['sids'], P['s2'])
     # done: the verify's outputs reach the rest of this launch (one launch: the draft entry reads them); a launch that
     # ends here leaves them to stream order (the draft launch, the host's copies after its end event)
     if fx.const_expr(done):
