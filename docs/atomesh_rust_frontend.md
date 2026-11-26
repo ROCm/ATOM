@@ -83,9 +83,15 @@ the bottleneck.
   whichever side of the submit that happens on: dropped after the submit, it
   calls `TokenBridge.abort`; dropped while the submit is still running, the
   submit aborts it as it returns. A request that finished is never aborted.
-* **Errors keep their meaning.** A `ValueError` from Python (sampling values,
-  `max_tokens` over the deployment cap, a context or KV pool overflow) is a
-  400; anything else is a 503.
+* **Errors as the OpenAI server writes them.** A `ValueError` from Python
+  (sampling values, `max_tokens` over the deployment cap) is a 400, a
+  `ContextLengthError` (a context or KV pool overflow) a 400 with OpenAI's
+  `context_length_exceeded` code; anything else is a 500. On
+  `/v1/chat/completions` and `/v1/completions` every error the router answers
+  itself is written in the OpenAI server's envelope, `{"error": {"message",
+  "type": "invalid_request_error" | "internal_server_error", "code": <status>
+  | "context_length_exceeded"}}` (`RouterTrait::format_local_error`); other
+  routes keep the mesh's.
 * **Admission as the OpenAI server's.** `TokenBridge` builds `SamplingParams`
   with the same defaults (`protocol.py`), caps `max_tokens` by
   `deployment_metadata`, shrinks a defaulted `max_tokens` to the context left
@@ -304,7 +310,7 @@ submit, the finish-reason mapping, an engine end that fails the request);
 
 | Phase | Work |
 |---|---|
-| P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice); OpenAI error bodies as the OpenAI server writes them |
+| P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice) |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
@@ -334,6 +340,11 @@ every endpoint, GSM8K, and a concurrency sweep.
   handed `response_format` among its kwargs, as ATOM's server hands it.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
+* A body the typed request cannot read is a 400, with serde's message; the
+  OpenAI server's is a 422 naming each field pydantic refused. An error
+  after a stream has started is written as the mesh's renders write it
+  (`{"error": {"message", "type"}}`, then `[DONE]`); the OpenAI server writes
+  a `logprob_error` frame, and ends the stream on any other.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.

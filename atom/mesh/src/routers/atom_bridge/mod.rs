@@ -54,7 +54,7 @@ use crate::{
         generate::GenerateRequest,
     },
     routers::{
-        comm::error::{self, IngressError},
+        comm::error::{self, IngressError, MeshLocalError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
@@ -739,6 +739,40 @@ impl AtomBridgeRouter {
     }
 }
 
+/// The routes this router serves whose errors the OpenAI server writes in
+/// the OpenAI envelope (`_OPENAI_ERROR_ROUTES`).
+const OPENAI_ERROR_ROUTES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+
+/// A mesh-local error on an OpenAI route, written as the OpenAI server's
+/// handlers write theirs (`openai_http_error_handler`, `value_error_handler`):
+/// `type` by the status' class, `code` the status itself or OpenAI's
+/// `context_length_exceeded`. Other routes keep the mesh's envelope.
+fn as_openai_server_error(path: &str, response: Response) -> Response {
+    let route = path.split('?').next().unwrap_or(path);
+    let error = response.extensions().get::<MeshLocalError>().cloned();
+    let Some(error) = error.filter(|_| OPENAI_ERROR_ROUTES.contains(&route)) else {
+        return MeshLocalError::format_response(path, response);
+    };
+    let (mut parts, _) = response.into_parts();
+    let status = parts.status;
+    let code = match error.code() {
+        code @ "context_length_exceeded" => json!(code),
+        _ => json!(status.as_u16()),
+    };
+    let kind = if status.is_server_error() {
+        "internal_server_error"
+    } else {
+        "invalid_request_error"
+    };
+    let body = json!({"error": {"message": error.message(), "type": kind, "code": code}});
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(body.to_string()))
+}
+
 /// The engine holds output to a JSON Schema only: a regex or EBNF grammar
 /// would be answered unconstrained without a word.
 fn grammar_refused() -> Response {
@@ -1041,6 +1075,10 @@ impl RouterTrait for AtomBridgeRouter {
 
     fn router_type(&self) -> &'static str {
         "atom_bridge"
+    }
+
+    fn format_local_error(&self, path: &str, response: Response) -> Response {
+        as_openai_server_error(path, response)
     }
 
     fn is_pd_mode(&self) -> bool {
@@ -1374,6 +1412,44 @@ class Bridge:
             read.chat_body.unwrap()["response_format"]["type"],
             "json_object"
         );
+    }
+
+    #[tokio::test]
+    async fn errors_on_openai_routes_are_written_as_the_openai_server_writes_them() {
+        let body = |response: Response| async {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let chat = "/v1/chat/completions";
+        for (response, code, kind) in [
+            (
+                error::bad_request("x", "bad"),
+                json!(400),
+                "invalid_request_error",
+            ),
+            (
+                error::bad_request("context_length_exceeded", "bad"),
+                json!("context_length_exceeded"),
+                "invalid_request_error",
+            ),
+            (
+                error::internal_error("y", "bad"),
+                json!(500),
+                "internal_server_error",
+            ),
+        ] {
+            let error = body(as_openai_server_error(chat, response)).await["error"].clone();
+            assert_eq!(error, json!({"message": "bad", "type": kind, "code": code}));
+        }
+        // `/generate` is not one of the OpenAI server's: the mesh's envelope.
+        let error = body(as_openai_server_error(
+            "/generate",
+            error::bad_request("x", "bad"),
+        ))
+        .await;
+        assert_eq!(error["error"]["code"], "x");
     }
 
     #[test]

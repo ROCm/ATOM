@@ -20,6 +20,12 @@ pub enum EngineError {
         status: http::StatusCode,
         message: String,
     },
+    /// The request does not fit the model's context (or KV pool): a 400
+    /// with OpenAI's `context_length_exceeded` code.
+    ContextLengthExceeded(String),
+    /// The backend failed the request for a reason of its own, not the
+    /// request's: a 500 with the backend's message.
+    Internal(String),
 }
 
 impl fmt::Display for EngineError {
@@ -33,6 +39,8 @@ impl fmt::Display for EngineError {
             Self::ConnectionAcquireFailed(r) => write!(f, "connection acquire failed: {}", r),
             Self::RequestBuildFailed(r) => write!(f, "request build failed: {}", r),
             Self::Http { status, message } => write!(f, "engine error ({status}): {message}"),
+            Self::ContextLengthExceeded(m) => write!(f, "context length exceeded: {}", m),
+            Self::Internal(m) => write!(f, "internal error: {}", m),
         }
     }
 }
@@ -78,6 +86,10 @@ impl From<EngineError> for axum::response::Response {
             EngineError::Http { status, message } => {
                 error::create_error(status, "engine_error", message)
             }
+            EngineError::ContextLengthExceeded(m) => {
+                error::bad_request("context_length_exceeded", m)
+            }
+            EngineError::Internal(m) => error::internal_error("engine_internal_error", m),
         }
     }
 }

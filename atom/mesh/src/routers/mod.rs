@@ -296,6 +296,12 @@ pub trait RouterTrait: Send + Sync + Debug {
     /// Get router type name
     fn router_type(&self) -> &'static str;
 
+    /// An error the mesh answered itself on an inference route, in this
+    /// router's API: the mesh's envelope unless the router writes its own.
+    fn format_local_error(&self, path: &str, response: Response) -> Response {
+        comm::error::MeshLocalError::format_response(path, response)
+    }
+
     /// Check if this is a PD router
     fn is_pd_mode(&self) -> bool {
         self.router_type() == "pd"

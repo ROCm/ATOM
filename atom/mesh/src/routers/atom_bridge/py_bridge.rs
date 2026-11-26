@@ -556,14 +556,22 @@ fn prompt_block_hashes(token_ids: &[u32], block_size: usize) -> Vec<u8> {
     hashes
 }
 
-/// A `ValueError` is the request's fault (400); anything else, the server's.
+/// As the OpenAI server answers an exception: a `ValueError` is the
+/// request's fault (400), a `ContextLengthError` with OpenAI's
+/// `context_length_exceeded` code; anything else, the server's (500).
 /// Called holding the GIL.
 fn py_err_to_engine(py: Python<'_>, error: &PyErr) -> EngineError {
     let message = error.value(py).to_string();
-    if error.is_instance_of::<PyValueError>(py) {
+    let context_length = py
+        .import("atom.entrypoints.openai.api_server")
+        .and_then(|module| module.getattr("ContextLengthError"))
+        .is_ok_and(|class| error.value(py).is_instance(&class).unwrap_or(false));
+    if context_length {
+        EngineError::ContextLengthExceeded(message)
+    } else if error.is_instance_of::<PyValueError>(py) {
         EngineError::RequestBuildFailed(message)
     } else {
-        EngineError::Transport(tonic::Status::unavailable(message))
+        EngineError::Internal(message)
     }
 }
 

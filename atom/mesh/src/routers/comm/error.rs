@@ -56,6 +56,14 @@ impl MeshLocalError {
         }
     }
 
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
     pub fn response(path: &str, status: StatusCode, code: &str, message: &str) -> Response {
         Self::format_response(path, create_error(status, code, message))
     }

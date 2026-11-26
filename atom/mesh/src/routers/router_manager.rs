@@ -193,6 +193,13 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    fn format_local_error(&self, path: &str, response: Response) -> Response {
+        match self.select_router_for_request(None, None) {
+            Some(router) => router.format_local_error(path, response),
+            None => super::comm::error::MeshLocalError::format_response(path, response),
+        }
+    }
+
     async fn health_generate(&self, req: Request<Body>) -> Response {
         if let Some(router) = self.atom_standalone_router() {
             return router.health_generate(req).await;
