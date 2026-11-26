@@ -53,6 +53,7 @@ from atom.entrypoints.openai.chat_encoders import (
     load_custom_message_encoder,
     render_probe_prompt,
     resolve_reasoning_toggle,
+    template_takes_mid_system,
 )
 from atom.entrypoints.openai.logprobs import TokenBytes, special_token_ids
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
@@ -107,8 +108,9 @@ class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
     the OpenAI server reads it: its message encoder (the output cap
     `deployment_metadata` takes), its tool-call format, the reasoning
-    channel a structured reply is held after, and the template's reasoning
-    switch. Rust renders the chats themselves."""
+    channel a structured reply is held after, and what `/v1/messages` and a
+    Jinja chat ask of the template (its reasoning switch, whether it takes a
+    system message mid-conversation). Rust renders the chats themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -119,11 +121,10 @@ class ChatFormat:
             tool_call_parser, tokenizer, self.encoder, model=model
         )
         self.checks_tool_call_grammar = self.holds_tool_calls(self.tool_parser_cls)
-        # The kwarg that switches a Jinja template's reasoning
-        # (`resolve_reasoning_toggle`); Rust knows each encoder's own.
-        self.reasoning_toggle = (
-            None if self.encoder is not None else resolve_reasoning_toggle(tokenizer)
-        )
+        # The kwarg that switches the template's reasoning, as the OpenAI
+        # server finds it (`resolve_reasoning_toggle`, the encoder's included).
+        self.reasoning_toggle = resolve_reasoning_toggle(tokenizer, self.encoder)
+        self.takes_mid_system = template_takes_mid_system(tokenizer, self.encoder)
         if not structured_output.available():
             return  # nothing is held: `channel` is never asked
         source = chat_template_source(tokenizer, self.encoder)
@@ -247,8 +248,9 @@ class TokenBridge:
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
         # Read by Rust: `thinking` / `reasoning_effort` go to a Jinja template
         # under this kwarg, as `_chat_completions` passes them; JSON
-        # `[name, off, on]`, or None where the template has no switch.
-        toggle = self._format.reasoning_toggle
+        # `[name, off, on]`, or None where the template has no switch. Rust
+        # knows each message encoder's own.
+        toggle = None if self._format.encoder else self._format.reasoning_toggle
         self.reasoning_toggle = json.dumps(list(toggle)) if toggle else None
         # What `tool_choice: "required"` holds a chat's output to: the
         # tool-call channel of the model's format, where it defines one (K3's).
@@ -271,6 +273,8 @@ class TokenBridge:
         # Built on the first chat that asks for logprobs: whether the
         # tokenizer is one `TokenBytes` reads, as the OpenAI server checks it.
         self._token_bytes = None
+        # Read by Rust: what `/v1/messages` takes of the model.
+        self.messages_defaults = messages_defaults(config, self._format)
         self._max_model_len = getattr(config, "max_model_len", None)
         # The OpenAI server's cap, its message encoder's included (V4.1's).
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
@@ -737,6 +741,25 @@ def _schema_of_generate(json_schema: str | None) -> str | None:
         {
             "type": "json_schema",
             "json_schema": {"name": "json_schema", "schema": json.loads(json_schema)},
+        }
+    )
+
+
+def messages_defaults(config: Any, chat_format: ChatFormat) -> str:
+    """What the OpenAI server's `/v1/messages` reads of the model, as JSON:
+    the template's reasoning switch, whether it takes a system message inside
+    the conversation (else such messages fold into user turns), and the
+    `generation_config` sampling a message falls back on."""
+    generation = getattr(config, "generation_config", None)
+    sampling = {
+        name: getattr(generation, name, None)
+        for name in ("temperature", "top_p", "top_k")
+    }
+    return json.dumps(
+        {
+            "reasoning_toggle": chat_format.reasoning_toggle,
+            "takes_mid_system": chat_format.takes_mid_system,
+            **{name: value for name, value in sampling.items() if value is not None},
         }
     )
 

@@ -180,6 +180,20 @@ def test_a_prompt_larger_than_the_kv_pool_is_refused():
         bridge._fit_context(seq, bridge._sampling_params({"max_tokens": 1}))
 
 
+def test_messages_take_the_templates_switch_and_the_models_sampling():
+    config = types.SimpleNamespace(
+        generation_config=types.SimpleNamespace(temperature=0.6, top_p=None)
+    )
+    chat_format = types.SimpleNamespace(
+        reasoning_toggle=("enable_thinking", False, True), takes_mid_system=False
+    )
+    assert json.loads(token_bridge.messages_defaults(config, chat_format)) == {
+        "reasoning_toggle": ["enable_thinking", False, True],
+        "takes_mid_system": False,
+        "temperature": 0.6,
+    }
+
+
 # ── submit, outputs, abort ────────────────────────────────────────────────
 
 

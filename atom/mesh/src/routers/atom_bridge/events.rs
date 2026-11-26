@@ -59,7 +59,15 @@ pub(crate) struct Returned {
     return_token_ids: bool,
     /// The prompt submitted, kept only where the request asked for it.
     pub prompt_token_ids: OnceLock<Vec<u32>>,
+    /// How many tokens the prompt submitted has (a streamed message's
+    /// `message_start` names them before the reply's usage does).
+    pub prompt_tokens: OnceLock<usize>,
     pub kv_transfer_params: OnceLock<String>,
+    /// The engine's own reason the first sibling ended with (`eos`,
+    /// `stop_sequence`, `aborted`, ...), which an API converted to a chat
+    /// reads where OpenAI's `finish_reason` folds it away
+    /// (`anthropic_stop_reason`).
+    pub leave_reason: Arc<OnceLock<String>>,
 }
 
 impl Returned {
@@ -330,6 +338,9 @@ impl SeqEventSource {
         if let Some(mut finish) = finish {
             if let (Some(returned), Some(handoff)) = (&self.returned, finish.handoff.take()) {
                 let _ = returned.kv_transfer_params.set(handoff);
+            }
+            if let (Some(returned), Some(reason), 0) = (&self.returned, &finish.reason, index) {
+                let _ = returned.leave_reason.set(reason.clone());
             }
             sibling.finish = Some(finish);
             sibling.finished_at = Some(now);

@@ -17,6 +17,7 @@
 //! router's registration.
 
 pub(crate) mod events;
+pub(crate) mod messages;
 pub mod py_bridge;
 
 use std::{sync::Arc, time::Instant};
@@ -35,6 +36,7 @@ use serde_json::{json, Map, Value};
 
 use self::{
     events::{EventRegistry, Returned},
+    messages::{MessagesChat, MessagesModel},
     py_bridge::BridgeDispatcher,
 };
 use crate::{
@@ -52,6 +54,7 @@ use crate::{
         common::{ResponseFormat, ToolChoice, ToolChoiceValue},
         completion::CompletionRequest,
         generate::GenerateRequest,
+        validated::Normalizable,
     },
     routers::{
         comm::error::{self, IngressError, MeshLocalError},
@@ -64,7 +67,7 @@ use crate::{
         },
         ingress::InferenceEnvelope,
         prepare::{
-            chat_render::{apply_template_controls, ReasoningToggle},
+            chat_render::{apply_template_controls, ChatControls, ReasoningToggle},
             generation_payload::GenerationPayload,
             inference::ParsedInference,
         },
@@ -97,6 +100,8 @@ pub struct AtomBridgeRuntime {
     pub(crate) reasoning_toggle: Option<ReasoningToggle>,
     /// The ids a chat's logprobs leave out (`TokenBridge.special_token_ids`).
     pub(crate) special_token_ids: Vec<u32>,
+    /// What `/v1/messages` reads of the model (`TokenBridge.messages_defaults`).
+    pub(crate) messages_model: MessagesModel,
 }
 
 impl AtomBridgeRuntime {
@@ -134,6 +139,10 @@ impl AtomBridgeRuntime {
             })
             .transpose()?;
         let special_token_ids = bridge.getattr("special_token_ids")?.extract::<Vec<u32>>()?;
+        let messages_model = bridge.getattr("messages_defaults")?.extract::<String>()?;
+        let messages_model = MessagesModel::from_json(&messages_model).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("messages_defaults: {e}"))
+        })?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -153,6 +162,7 @@ impl AtomBridgeRuntime {
             metrics_content_type,
             reasoning_toggle,
             special_token_ids,
+            messages_model,
         })
     }
 
@@ -737,6 +747,70 @@ impl AtomBridgeRouter {
     fn keeps_chat_body(&self) -> bool {
         self.renders_with_encoder() || self.runtime.checks_tool_call_grammar
     }
+
+    /// `/v1/messages`: the message as a chat (`messages::to_chat`), served by
+    /// `route_chat`, its reply as Anthropic's (`to_message`, `MessageStream`).
+    /// An error keeps its status and reaches the client in Anthropic's shape.
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &Value,
+        model: Option<&str>,
+    ) -> Response {
+        let controls = self
+            .app_context
+            .chat_controls_of(&self.runtime.served_model_name);
+        let renderer = messages::Renderer {
+            encoder: controls.is_some(),
+            output_effort: controls == Some(ChatControls::DeepseekV41),
+        };
+        let MessagesChat { chat, mut reply } = match messages::to_chat(
+            body,
+            &self.runtime.messages_model,
+            renderer,
+            &self.runtime.served_model_name,
+        ) {
+            Ok(converted) => converted,
+            Err(e) => return error::bad_request("invalid_request", e),
+        };
+        let mut typed: ChatCompletionRequest =
+            match serde_json::from_value(Value::Object(chat.clone())) {
+                Ok(typed) => typed,
+                Err(e) => return error::bad_request("invalid_request", e.to_string()),
+            };
+        typed.normalize();
+        if let Err(e) = validator::Validate::validate(&typed) {
+            return error::bad_request("invalid_request", e.to_string());
+        }
+        let mut extras = RequestExtras::current();
+        extras.chat_body = Some(Arc::new(chat));
+        let returned = Arc::clone(
+            extras
+                .returned
+                .get_or_insert_with(|| Arc::new(Returned::new(false))),
+        );
+        reply.leave_reason = Arc::clone(&returned.leave_reason);
+        let response = REQUEST_EXTRAS
+            .scope(extras, self.route_chat(headers, &typed, model))
+            .await;
+        if !response.status().is_success() {
+            return response;
+        }
+        if typed.stream {
+            let prompt_tokens = returned.prompt_tokens.get().copied().unwrap_or(0) as u64;
+            return messages::stream_response(
+                response,
+                messages::MessageStream::new(reply, prompt_tokens),
+            );
+        }
+        match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(chat) => Json(messages::to_message(&chat, &reply)).into_response(),
+                Err(e) => error::internal_error("invalid_chat_response", e.to_string()),
+            },
+            Err(e) => error::internal_error("response_read_failed", e.to_string()),
+        }
+    }
 }
 
 /// The routes this router serves whose errors the OpenAI server writes in
@@ -863,14 +937,15 @@ impl RouterTrait for AtomBridgeRouter {
                     ParsedInference::Generate(body) => {
                         self.route_generate(headers, &body, model).await
                     }
-                    ParsedInference::Messages(_) | ParsedInference::Responses(_) => {
-                        IngressError::new(
-                            StatusCode::NOT_IMPLEMENTED,
-                            "unsupported_api",
-                            "not served by the ATOM Rust frontend yet",
-                        )
-                        .response(uri.path())
+                    ParsedInference::Messages(body) => {
+                        self.route_messages(headers, &body, model).await
                     }
+                    ParsedInference::Responses(_) => IngressError::new(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "unsupported_api",
+                        "not served by the ATOM Rust frontend yet",
+                    )
+                    .response(uri.path()),
                 }
             })
             .await;
@@ -1139,6 +1214,7 @@ class Bridge:
     end_token_ids = []
     special_token_ids = []
     prompt_hash_block_size = 0
+    messages_defaults = '{}'
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
     reasoning_toggle = '[\"enable_thinking\", false, true]'
     healthy = True

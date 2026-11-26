@@ -149,6 +149,7 @@ the bottleneck.
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
 | `atom/mesh/src/routers/atom_bridge/events.rs` | backend-neutral: `EventRegistry`, `SeqEventSource` (events -> `TokenChunk`), `Admission` |
+| `atom/mesh/src/routers/atom_bridge/messages.rs` | `/v1/messages`: a message as the chat the bridge serves, the chat's reply as Anthropic's message or event stream |
 | `atom/mesh/src/routers/atom_bridge/py_bridge.rs` | `StepSink` (PyO3), `BridgeDispatcher`, what a request may carry (`BridgeRequest`) |
 | `atom/mesh/src/python.rs` | `launch_mesh(token_bridge=..., served_model_name=..., default_chat_template_kwargs=...)`, exports `StepSink` |
 | `atom/mesh/src/reasoning/` | reasoning parsers the `reasoning-parser` crate lacks (`kimi_k3`) |
@@ -162,6 +163,23 @@ mesh's gRPC routing already runs.
 ### Implemented
 
 * `/v1/chat/completions`, `/v1/completions`, `/generate`, streaming and not.
+* `/v1/messages` (Anthropic), streaming and not, as `serving_anthropic.py`
+  and the OpenAI server's route serve it: the message becomes a chat
+  (system blocks, text / thinking / tool_use / tool_result blocks, tool
+  results ahead of the text sent with them, mid-conversation system messages
+  folded into user turns where the template cannot take them
+  (`template_takes_mid_system`), tools, `tool_choice: none`, `stop_sequences`,
+  sampling falling back on the model's `generation_config`), `thinking`
+  answered in the prompt (the template's switch, `resolve_reasoning_toggle`,
+  or the encoder's `thinking`; V4.1's `output_config.effort`) and reasoning
+  withheld unless asked for; the reply as thinking, text and tool_use blocks
+  (a tool_use block opened when its arguments arrive, a final text block
+  where no tool was called), `stop_reason` (`max_tokens` over `tool_use` over
+  `stop_sequence` / `end_turn`, read off the engine's own reason, which the
+  chat's `stop` folds away: `Returned::leave_reason`), usage with
+  `cache_read_input_tokens`, pings in place of withheld reasoning, errors in
+  Anthropic's shape. What the chat route refuses (images; regex and EBNF
+  grammars) is refused here too.
 * `/v1/models`, `/get_model_info`, `/get_server_info`; `/health_generate`
   reports `CoreManager.is_healthy()`.
 * `/health` and `/readiness` as the OpenAI server's `/health`: `{"status":
@@ -311,7 +329,7 @@ submit, the finish-reason mapping, an engine end that fails the request);
 | Phase | Work |
 |---|---|
 | P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice) |
-| P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
+| P3 | `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
 Each model served this way is checked against the OpenAI server: the prompt
@@ -369,6 +387,15 @@ every endpoint, GSM8K, and a concurrency sweep.
   text it inserts, or a delta whose text the reply does not hold as bytes (a
   replacement character), claims nothing here. A streamed delta's logprobs
   go out with it, not held back while the tool parser holds earlier text.
+* `/v1/messages`: a reply's blocks come in the order thinking, text, tool_use
+  (the chat's fields), not the order the model wrote them; `message_start`
+  names the prompt's tokens without the prefix-cache hit, which
+  `message_delta`'s usage then adds (with `input_tokens` and
+  `cache_read_input_tokens`); `tool_choice: none` leaves a call the model
+  writes anyway in the text, where the OpenAI server's parser drops it; a
+  message without `max_tokens` takes the bridge's default (8192, fitted to
+  the context) rather than 4096; an over-long prompt is refused in the
+  bridge's words, not Anthropic's `prompt is too long`.
 
 ## Metrics
 

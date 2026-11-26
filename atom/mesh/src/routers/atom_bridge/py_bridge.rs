@@ -358,8 +358,11 @@ impl Dispatcher for BridgeDispatcher {
         let returned = request.extras.returned.clone();
         let top_logprobs = request.top_logprobs as usize;
         let streamed = payload.stream;
-        if let Some(returned) = returned.as_ref().filter(|r| r.wants_prompt_token_ids()) {
-            let _ = returned.prompt_token_ids.set(request.token_ids.clone());
+        if let Some(returned) = returned.as_ref() {
+            let _ = returned.prompt_tokens.set(request.token_ids.len());
+            if returned.wants_prompt_token_ids() {
+                let _ = returned.prompt_token_ids.set(request.token_ids.clone());
+            }
         }
         let block_hashes = (self.prompt_hash_block_size > 0)
             .then(|| prompt_block_hashes(&request.token_ids, self.prompt_hash_block_size));
