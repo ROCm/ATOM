@@ -975,6 +975,10 @@ def stage_D(c):
             for g in range_constexpr(5):
                 s5 = s5 + hx.lload(sm + o["red2"] + (t * 5 + g) * 4, F32)
             hx.lstore(sm + o["l"] + t * 4, s5)
+            if fx.const_expr("a1flag" not in c):   # (dmo) this segment's m / l out now (m in LDS past the barrier above),
+                # before the PV tiles: no CTA barrier after them only to read m / l back
+                hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2) * 4, hx.lload(sm + o["m"] + t * 4, F32))
+                hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2 + 1) * 4, s5)
         hh = l // 16
         for rr in range(hx.opaque_s(I32(RPC))):   # runtime loops over the rows and the 4 N tiles (code size; opaque trip
             # counts: LLVM would unroll constant ones back)
@@ -1006,11 +1010,11 @@ def stage_D(c):
                 else:
                     hx.gstore(pp + i64((nd * 16 + l % 16) * QV + rr * H + (l // 16) * 8) * 2,
                               fx.Vector.from_elements([acc[i].to(BF16) for i in range(8)], BF16))
-        hx.bar()
-        if t < QV:
-            hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2) * 4, hx.lload(sm + o["m"] + t * 4, F32))
-            hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2 + 1) * 4, hx.lload(sm + o["l"] + t * 4, F32))
         if fx.const_expr("a1flag" in c):   # (design 8: A1) the partials out: one LL flag; the merge runs on the A2 CTAs
+            hx.bar()
+            if t < QV:
+                hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2) * 4, hx.lload(sm + o["m"] + t * 4, F32))
+                hx.gstore(c["aml"] + i64(b * QV * 2 + t * 2 + 1) * 4, hx.lload(sm + o["l"] + t * 4, F32))
             hx.wait_storecnt0()
             hx.bar()
             if t == 0:
