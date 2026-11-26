@@ -63,6 +63,7 @@ fn chat_ctx() -> ResponseContext {
         configured_tool_parser: None,
         configured_reasoning_parser: None,
         prompt_opener: None,
+        token_bytes: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn generate_ctx() -> ResponseContext {
         configured_tool_parser: None,
         configured_reasoning_parser: None,
         prompt_opener: None,
+        token_bytes: None,
     }
 }
 

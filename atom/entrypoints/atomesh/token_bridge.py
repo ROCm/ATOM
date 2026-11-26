@@ -15,7 +15,8 @@ from Python is this, and only this:
   prefill's handoff (``kv_transfer_params_output``) comes back with its
   finish, for the Atomesh router to hand to decode; ``kv_transfer_info`` is
   what the router reads of this worker at registration (``pd_handoff``).
-* Each engine step's tokens go back to Rust in one ``StepSink.push`` from
+* Each engine step's tokens, and their logprobs where a request asked for
+  them, go back to Rust in one ``StepSink.push`` from
   CoreManager's output thread, the way the frontend workers' hub flushes a
   step per worker (``frontend_workers.py``).
 
@@ -53,6 +54,7 @@ from atom.entrypoints.openai.chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
 )
+from atom.entrypoints.openai.logprobs import TokenBytes, special_token_ids
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
 from atom.entrypoints.openai.pd_handoff import (
     chunked_receive_refusal,
@@ -209,6 +211,11 @@ class TokenBridge:
             if envs.ATOM_FRONTEND_PREFIX_HASH
             else 0
         )
+        # Read by Rust: the ids a chat's logprobs leave out, as `TokenBytes`.
+        self.special_token_ids = sorted(special_token_ids(tokenizer))
+        # Built on the first chat that asks for logprobs: whether the
+        # tokenizer is one `TokenBytes` reads, as the OpenAI server checks it.
+        self._token_bytes = None
         self._max_model_len = getattr(config, "max_model_len", None)
         # The OpenAI server's cap, its message encoder's included (V4.1's).
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
@@ -383,6 +390,7 @@ class TokenBridge:
                     request_output.finish_reason,
                     request_output.num_cached_tokens or 0,
                     _handoff(request_output),
+                    request_output.logprobs,
                 )
             )
             if request_output.finished:
@@ -452,6 +460,8 @@ class TokenBridge:
             # names one handoff: the others' KV would wait for a decode that
             # never comes.
             raise ValueError(PD_SIBLINGS_REFUSAL)
+        if sampling.logprobs:
+            self._check_logprobs(sampling, kv_transfer_params, params)
         prompt = token_ids
         if block_hashes is not None:
             # Shipped as it is where it fits the sequence (block size, seed,
@@ -563,10 +573,28 @@ class TokenBridge:
             max_tokens_is_default=max_tokens_is_default,
             stop_strings=params.get("stop") or None,
             ignore_eos=bool(params.get("ignore_eos", False)),
+            logprobs=bool(params.get("logprobs")),
+            top_logprobs=params.get("top_logprobs") or 0,
             required_channel=(
                 self._required_channel if params.get("tool_choice_required") else None
             ),
         )
+
+    def _check_logprobs(
+        self,
+        sampling: SamplingParams,
+        kv_transfer_params: dict[str, Any] | None,
+        params: dict[str, Any],
+    ) -> None:
+        """Refuse logprobs as the OpenAI server refuses them: on a deployment
+        or P/D leg that cannot compute them, and on a chat whose tokenizer
+        `TokenBytes` cannot read (Rust writes a chat's logprobs from each
+        token's bytes, as `logprobs.py` does)."""
+        sampling.validate_logprob_options(
+            getattr(self.engine, "config", None), kv_transfer=kv_transfer_params
+        )
+        if params.get("chat_logprobs") and self._token_bytes is None:
+            self._token_bytes = TokenBytes(self._format.tokenizer)
 
     def _fit_context(self, seq: Any, sampling: SamplingParams) -> None:
         """As the OpenAI server's ``_validate_sequence_context_length``."""

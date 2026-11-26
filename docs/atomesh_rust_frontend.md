@@ -220,6 +220,15 @@ mesh's gRPC routing already runs.
   template kwarg (`chat_render::apply_template_controls`). The request's
   `reasoning_effort` no longer reaches the template as it is, as on the
   OpenAI server.
+* Logprobs: a chat's `logprobs` / `top_logprobs` reach `SamplingParams` and
+  are refused where the OpenAI server refuses them (`validate_logprob_options`:
+  P/D, RapidServe, forced acceptance; a tokenizer `TokenBytes` cannot read).
+  The engine's records come back with each step and are written as
+  `logprobs.py` writes them (`render/atom_logprobs.rs`): per visible field
+  (`content`, `reasoning_content`), each token's own bytes, special tokens
+  left out, a token past rank 20 at -9999. `/generate`'s `return_logprob`
+  returns `output_token_logprobs`; a completion's `logprobs` is ignored, as
+  the OpenAI server's completion request ignores it.
 * Usage with `cached_tokens` (the engine's prefix-cache hit); a chat's also
   with `prompt_tokens_details.cached_tokens` and, not streamed, `ttft_s` /
   `tpot_s` / `latency_s` (`num_choices` past one), timed as `api_server.py`
@@ -236,7 +245,8 @@ P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields), a chat who
 tool calls the OpenAI server would hold to their schemas (Kimi-K3's
 tool-call grammar, with `ATOM_TOOL_CALL_GRAMMAR` and the structured-output
 backend; unconstrained, K3 can copy an empty call out of its history),
-streaming with `n > 1`, logprobs,
+streaming with `n > 1`, prompt logprobs (`logprob_start_len`,
+`token_ids_logprob`) and `/generate`'s `top_logprobs_num`,
 `stop_token_ids`, structured output (`response_format` `json_object` /
 `json_schema`, `regex`, `ebnf`, `json_schema`), `return_hidden_states`, and
 an empty prompt. The structured-output refusal sits in the router, not the
@@ -260,20 +270,21 @@ a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
 Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
-affinity, the K3 tool-call refusal, the engine routes, the per-request
+affinity, the K3 tool-call refusal, logprob refusals, the engine routes, the per-request
 series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
 engine route against a Python bridge); `chat_render.rs` (a Jinja chat's
 controls); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
-submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
-Python's); `reasoning/kimi_k3.rs` (the K3 channels);
+submit, the finish-reason mapping, an engine end that fails the request);
+`py_bridge.rs` (the prompt hash chain is Python's);
+`render/atom_logprobs.rs` (a chat's logprobs per field); `reasoning/kimi_k3.rs` (the K3 channels);
 `render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
 
 ### Not yet
 
 | Phase | Work |
 |---|---|
-| P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
+| P2 | streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
@@ -312,6 +323,13 @@ every endpoint, GSM8K, and a concurrency sweep.
   reasoning with no content; a literal `<|open|>think<|sep|>` inside the
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
+* A chat's logprobs: the OpenAI server follows each byte through its
+  parsers; the mesh's parsers do not say where their text came from, so a
+  field's text claims the tokens it is found in, searching on from the last
+  claim. Text a parser rewrites (a tool call) claims nothing on either side;
+  text it inserts, or a delta whose text the reply does not hold as bytes (a
+  replacement character), claims nothing here. A streamed delta's logprobs
+  go out with it, not held back while the tool parser holds earlier text.
 
 ## Metrics
 

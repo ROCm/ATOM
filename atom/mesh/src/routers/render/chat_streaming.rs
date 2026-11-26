@@ -26,6 +26,7 @@ use crate::{
             tool_constraints::{generate_tool_call_id, get_history_tool_calls_count},
         },
         render::{
+            atom_logprobs::LogprobClaims,
             atom_usage::{self, AtomUsage},
             logprob_conversion::token_logprobs_to_chat,
         },
@@ -140,6 +141,7 @@ async fn run_chat_stream(
     let mut has_tool_call = false;
 
     let mut stop_decoder = ctx.stop_decoder;
+    let mut claims = ctx.token_bytes.clone().map(LogprobClaims::new);
 
     let mut reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>> = None;
     let mut tool_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>> = None;
@@ -156,6 +158,9 @@ async fn run_chat_stream(
                     first_token_time = Some(Instant::now());
                 }
                 completion_tokens += token_ids.len() as u32;
+                if let (Some(claims), Some(logprobs)) = (&mut claims, &logprobs) {
+                    claims.feed(logprobs);
+                }
 
                 let (chunk_text, _stopped) = process_chunk_tokens(&mut stop_decoder, &token_ids);
                 if chunk_text.is_empty() {
@@ -188,7 +193,8 @@ async fn run_chat_stream(
                         system_fingerprint.as_deref(),
                     )
                     .await;
-                    if let Some(c) = reasoning_chunk {
+                    if let Some(mut c) = reasoning_chunk {
+                        claim_logprobs(&mut c, claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &c);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
@@ -234,7 +240,8 @@ async fn run_chat_stream(
                         .await
                     };
 
-                    for c in tool_chunks {
+                    for mut c in tool_chunks {
+                        claim_logprobs(&mut c, claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &c);
                         send_bytes(tx, &sse_buffer, "tool call chunk")?;
                     }
@@ -244,12 +251,20 @@ async fn run_chat_stream(
                 if !delta.is_empty() {
                     let chat_logprobs = logprobs
                         .as_ref()
+                        .filter(|_| claims.is_none())
                         .map(|lp| token_logprobs_to_chat(lp, &ctx.tokenizer));
-                    let content_chunk = ChatCompletionStreamResponse::builder(request_id, model)
-                        .created(created)
-                        .add_choice_content_with_logprobs(INDEX, "assistant", delta, chat_logprobs)
-                        .maybe_system_fingerprint(system_fingerprint.clone())
-                        .build();
+                    let mut content_chunk =
+                        ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content_with_logprobs(
+                                INDEX,
+                                "assistant",
+                                delta,
+                                chat_logprobs,
+                            )
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build();
+                    claim_logprobs(&mut content_chunk, claims.as_mut());
                     format_sse_chunk_into(&mut sse_buffer, &content_chunk);
                     send_bytes(tx, &sse_buffer, "content chunk")?;
                 }
@@ -263,11 +278,12 @@ async fn run_chat_stream(
             } => {
                 if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
                     if !text.is_empty() {
-                        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                        let mut chunk = ChatCompletionStreamResponse::builder(request_id, model)
                             .created(created)
                             .add_choice_content(INDEX, "assistant", text)
                             .maybe_system_fingerprint(system_fingerprint.clone())
                             .build();
+                        claim_logprobs(&mut chunk, claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &chunk);
                         send_bytes(tx, &sse_buffer, "flushed content")?;
                     }
@@ -373,6 +389,20 @@ async fn run_chat_stream(
     });
 
     Ok(())
+}
+
+/// A chunk's logprobs as ATOM's Python server writes them, where the request
+/// has them written so (`ResponseContext::token_bytes`): the tokens its
+/// delta's text claims.
+fn claim_logprobs(chunk: &mut ChatCompletionStreamResponse, claims: Option<&mut LogprobClaims>) {
+    let Some(claims) = claims else {
+        return;
+    };
+    for choice in &mut chunk.choices {
+        let delta = &choice.delta;
+        choice.logprobs =
+            claims.fields(delta.reasoning_content.as_deref(), delta.content.as_deref());
+    }
 }
 
 pub(super) fn process_chunk_tokens(

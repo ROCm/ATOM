@@ -170,6 +170,15 @@ class _LogprobStore:
         self.cursor = 0
 
 
+def special_token_ids(tokenizer):
+    """The ids chat logprobs leave out: the tokenizer's special tokens."""
+    return frozenset(tokenizer.all_special_ids) | {
+        token_id
+        for token_id, token in getattr(tokenizer, "added_tokens_decoder", {}).items()
+        if token.special
+    }
+
+
 class TokenBytes:
     def __init__(self, tokenizer):
         backend = getattr(tokenizer, "backend_tokenizer", None)
@@ -183,13 +192,7 @@ class TokenBytes:
                 "the tokenizer's decoding policy is not changed by this request"
             )
         self.tokenizer = tokenizer
-        self.special = frozenset(tokenizer.all_special_ids) | {
-            token_id
-            for token_id, token in getattr(
-                tokenizer, "added_tokens_decoder", {}
-            ).items()
-            if token.special
-        }
+        self.special = special_token_ids(tokenizer)
         inverse = {char: byte for byte, char in bytes_to_unicode().items()}
         self.byte_table = {}
         for token, token_id in tokenizer.get_vocab().items():

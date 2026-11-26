@@ -1103,6 +1103,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
         }
     }
 
@@ -1152,6 +1153,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
         };
         assert_eq!(ctx.headers.as_ref().unwrap().get("x-trace").unwrap(), "abc");
     }
@@ -1176,6 +1178,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            token_bytes: None,
         };
         assert!(ctx.processed_messages.is_none());
     }

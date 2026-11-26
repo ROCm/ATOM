@@ -101,6 +101,7 @@ def _bridge(engine=None, *, max_model_len=None, output_limit=None, channel=None)
     bridge._lock = threading.Lock()
     bridge._engine_lock = threading.Lock()
     bridge._seq_ids = {}
+    bridge._token_bytes = None
     bridge._local = threading.local()
     bridge._format = types.SimpleNamespace(
         refuse_unheld_tool_calls=lambda chat, token_ids: None
@@ -140,6 +141,24 @@ def test_greedy_sampling_collapses_n_and_the_channel_follows_the_flag():
     assert held.required_channel == "CHANNEL"
 
 
+def test_logprobs_are_refused_where_the_openai_server_refuses_them():
+    bridge = _bridge()
+    sp = bridge._sampling_params({"logprobs": True, "top_logprobs": 2})
+    assert sp.logprobs and sp.top_logprobs == 2
+    with pytest.raises(ValueError, match="top_logprobs must be"):
+        bridge._sampling_params({"logprobs": True, "top_logprobs": 21})
+    with pytest.raises(ValueError, match="P/D transfer"):
+        pd = json.dumps({"do_remote_decode": True})
+        bridge.submit(7, [1], {"logprobs": True, "kv_transfer_params": pd})
+    # A chat's are written from each token's bytes: its tokenizer must have them.
+    bridge._format = types.SimpleNamespace(tokenizer=object())
+    with pytest.raises(ValueError, match="ByteLevel"):
+        bridge.submit(8, [1], {"logprobs": True, "chat_logprobs": True})
+    assert bridge.engine.added == []
+    bridge.submit(9, [1], {"logprobs": True})  # /generate's need no bytes
+    assert bridge.engine.added[0][0].callback
+
+
 def test_context_fit_shrinks_a_default_and_refuses_an_overflow():
     bridge = _bridge(max_model_len=100)
     seq = types.SimpleNamespace(num_prompt_tokens=60, max_tokens=8192)
@@ -166,13 +185,14 @@ def test_a_prompt_larger_than_the_kv_pool_is_refused():
 # ── submit, outputs, abort ────────────────────────────────────────────────
 
 
-def _output(seq, tokens, finished=False, reason=None, cached=0):
+def _output(seq, tokens, finished=False, reason=None, cached=0, logprobs=None):
     return RequestOutput(
         request_id=seq.id,
         output_tokens=tokens,
         finished=finished,
         finish_reason=reason,
         num_cached_tokens=cached,
+        logprobs=logprobs,
     )
 
 
@@ -275,12 +295,15 @@ def test_a_steps_outputs_reach_rust_in_one_push_and_a_finish_cleans_up():
     bridge = _bridge()
     bridge.submit(7, [1, 2, 3], {"n": 2, "temperature": 0.5})
     a, b = bridge.engine.added[0]
-    a.callback(_output(a, [11]))
+    a.callback(_output(a, [11], logprobs=[(-0.5, 1)]))
     b.callback(_output(b, [21], finished=True, reason="eos", cached=3))
     assert bridge.sink.pushes == []  # buffered until the step's flush
     bridge.engine.core_mgr._flush_stream_batch_fn()
     assert bridge.sink.pushes == [
-        [(7, 0, [11], False, None, 0, None), (7, 1, [21], True, "eos", 3, None)]
+        [
+            (7, 0, [11], False, None, 0, None, [(-0.5, 1)]),
+            (7, 1, [21], True, "eos", 3, None, None),
+        ]
     ]
     assert bridge._seq_ids[7] == [a.id]
     assert b.id not in bridge.engine.io_processor.requests
