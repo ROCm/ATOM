@@ -289,6 +289,7 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
     obr = ob + (l % 16) * BRS + (l // 16) * 16
     NK = EK // 128
     TPL = ENT // 8                      # CTA-tasks a slot
+    RAL = TR if MT == 1 else RA         # (eks2) A rows copied from eng8 (the rest: zeros written in LDS)
     bb = b - e0
     if (bb >= 0) & (bb < NSLOT * TPL) & (bb < ncta):
         sl = bb // TPL
@@ -318,11 +319,19 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
             hx.bar()
             a8 = c["eng8"] + i64(sl * RA * EK)
             as_ = c["engs"] + i64(sl * RA * EG)
-            for it in range_constexpr((RA * EK // 16 + 255) // 256):   # the codes: 16 B chunks, each row padded to RSF in LDS
+            for it in range_constexpr((RAL * EK // 16 + 255) // 256):   # the codes: 16 B chunks, each row padded to RSF in LDS
                 u = t + it * 256
-                if u < RA * EK // 16:
+                if u < RAL * EK // 16:
                     hx.async_to_lds_b128(a8 + i64(u) * 16, oa + (u // (EK // 16)) * RSF + (u % (EK // 16)) * 16)
-            if t < RA * EG // 16:
+            if fx.const_expr(RAL < RA):   # (eks2) the dead rows (>= TR: eng8's zeros) written as zeros, not copied
+                zq = fx.Vector.from_elements([I32(0)] * 4, I32)
+                for it in range_constexpr(((RA - RAL) * (RSF // 16) + 255) // 256):
+                    u = t + it * 256
+                    if u < (RA - RAL) * (RSF // 16):
+                        hx.lstore(oa + RAL * RSF + u * 16, zq)
+                if t < (RA - RAL) * EG // 16:
+                    hx.lstore(osc + RAL * EG + t * 16, zq)
+            if t < RAL * EG // 16:
                 hx.async_to_lds_b128(as_ + i64(t) * 16, osc + t * 16)
             hx.wait_asynccnt0()   # (the first EDL B steps' copies as well: the K loop's counts start from zero)
             hx.bar()
