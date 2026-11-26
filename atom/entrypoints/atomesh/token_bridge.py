@@ -69,7 +69,11 @@ from atom.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     check_media_handoff,
 )
-from atom.entrypoints.openai.reasoning import template_opens_reasoning_implicitly
+from atom.entrypoints.openai.reasoning import (
+    NO_REASONING,
+    ReasoningChannel,
+    template_opens_reasoning_implicitly,
+)
 from atom.entrypoints.openai.reasoning_dialects import resolve_dialect
 from atom.entrypoints.openai.serving_chat import normalize_chat_tools, request_tools
 from atom.entrypoints.openai.streaming_dispatch import StreamDeliveryTiming
@@ -79,7 +83,12 @@ from atom.entrypoints.openai.tool_parser.registry import (
 )
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.segment_tokenizer import PrefixEncoding
-from atom.structured_output.validation import tool_call_grammar_format
+from atom.structured_output import is_structured
+from atom.structured_output.validation import (
+    apply_structured_output,
+    apply_tool_call_grammar,
+    schema_from_format,
+)
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -98,8 +107,8 @@ class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
     the OpenAI server reads it: its message encoder (the output cap
     `deployment_metadata` takes), its tool-call format, the reasoning
-    opener a prompt can end on, and the template's reasoning switch. Rust
-    renders the chats themselves."""
+    channel a structured reply is held after, and the template's reasoning
+    switch. Rust renders the chats themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -115,8 +124,8 @@ class ChatFormat:
         self.reasoning_toggle = (
             None if self.encoder is not None else resolve_reasoning_toggle(tokenizer)
         )
-        if not self.checks_tool_call_grammar:
-            return
+        if not structured_output.available():
+            return  # nothing is held: `channel` is never asked
         source = chat_template_source(tokenizer, self.encoder)
         self.dialect, _ = resolve_dialect(
             source, render_probe_prompt(tokenizer, self.encoder, tools=False) or ""
@@ -134,42 +143,87 @@ class ChatFormat:
             and structured_output.available()
         )
 
-    def refuse_unheld_tool_calls(self, chat: dict[str, Any], token_ids: Sequence[int]):
-        """Refuse a chat whose tool calls the OpenAI server would hold to their
-        schemas, decided as `configure_tool_call_grammar` decides it (Kimi-K3,
-        with ATOM_TOOL_CALL_GRAMMAR and the structured-output backend): the
-        bridge carries no grammar yet, and unconstrained K3 can copy an empty
-        call out of its history. Whether the reply starts inside reasoning is
-        read off the prompt's tail, as `_chat_completions` reads a prompt given
-        as token ids."""
-        if not self.checks_tool_call_grammar:
-            return
-        request = ChatCompletionRequest(
-            **{
-                key: chat[key]
-                for key in ("messages", "tools", "tool_choice")
-                if chat.get(key) is not None
-            }
-        )
-        request.tools = normalize_chat_tools(request.tools)
-        tools = request_tools(request)
-        if not tools:
-            return
+    def channel(
+        self, token_ids: Sequence[int], thinking_switched_off: bool = False
+    ) -> ReasoningChannel:
+        """How the reply reads its reasoning, as `reasoning_channel` reads it:
+        whether it starts inside the channel is read off the prompt's tail,
+        as `_chat_completions` reads a prompt given as token ids, or is the
+        template's own unless the render switched reasoning off (Rust reads
+        the merged template kwargs, `thinking_switched_off`)."""
         tail = self.tokenizer.decode(list(token_ids[-32:])).rstrip()
         marker = self.dialect.prompt_open_marker
         starts_open = bool(marker and tail.endswith(marker))
-        starts_open = starts_open or self.model_starts_in_reasoning
-        try:
-            fmt = tool_call_grammar_format(
-                self.tool_parser_cls, tools, chat.get("tool_choice"), starts_open
+        implicit = self.model_starts_in_reasoning and not thinking_switched_off
+        return ReasoningChannel(
+            dialect=self.dialect,
+            starts_open=starts_open or implicit,
+        )
+
+    def hold_output(
+        self,
+        engine: Any,
+        sampling: SamplingParams,
+        chat: dict[str, Any] | None,
+        json_schema: str | None,
+        token_ids: Sequence[int],
+        kv_transfer_params: dict[str, Any] | None,
+        thinking_switched_off: bool = False,
+    ) -> None:
+        """Hold the output to what the OpenAI server holds it to, as
+        `_chat_completions` decides it: a chat's `response_format`, or a
+        `/generate`'s `json_schema`, to its JSON Schema (`configure_request`);
+        failing that, a chat's tool calls to their schemas
+        (`configure_tool_call_grammar`; Kimi-K3, with ATOM_TOOL_CALL_GRAMMAR
+        and the structured-output backend). Blocks while the workers prepare
+        the grammar."""
+        request = None
+        if chat is not None:
+            request = ChatCompletionRequest(
+                **{
+                    key: chat[key]
+                    for key in ("messages", "tools", "tool_choice", "response_format")
+                    if chat.get(key) is not None
+                }
             )
-        except ValueError:  # a schema the server leaves unconstrained
-            return
-        if fmt is not None:
-            raise ValueError(
-                "tool calls held to their schemas (ATOM_TOOL_CALL_GRAMMAR) are not "
-                "supported by the ATOM Rust frontend yet; use the OpenAI server "
-                "(USE_ATOMESH_ENTRYPOINTS=0)"
+            request.tools = normalize_chat_tools(request.tools)
+            schema = schema_from_format(request.response_format)
+        else:
+            schema = _schema_of_generate(json_schema)
+        config = getattr(engine, "config", None)
+        options = {
+            "kv_transfer": kv_transfer_params,
+            "relaxed_mtp": envs.ATOM_ENABLE_RELAXED_MTP,
+        }
+        if schema is not None:
+            # A raw prompt has no chat template to open a reasoning channel.
+            channel = (
+                self.channel(token_ids, thinking_switched_off)
+                if request
+                else NO_REASONING
+            )
+            apply_structured_output(
+                engine,
+                self.tokenizer,
+                config,
+                sampling,
+                schema,
+                channel,
+                parser_cls=self.tool_parser_cls,
+                tools=request.tools if request else None,
+                tool_choice=request.tool_choice if request else None,
+                **options,
+            )
+        elif request is not None and self.checks_tool_call_grammar:
+            apply_tool_call_grammar(
+                engine,
+                config,
+                sampling,
+                self.channel(token_ids, thinking_switched_off),
+                parser_cls=self.tool_parser_cls,
+                tools=request_tools(request),
+                tool_choice=request.tool_choice,
+                **options,
             )
 
 
@@ -188,7 +242,8 @@ class TokenBridge:
         # Read by Rust (`AtomBridgeRuntime::from_bridge`) to find its sink.
         self.sink = sink
         self._format = ChatFormat(tokenizer, model, tool_call_parser)
-        # Read by Rust: hand `submit_batch` a chat's body to check its tool calls.
+        # Read by Rust: hand `submit_batch` every chat's body, whose tool calls
+        # may be held to their schemas.
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
         # Read by Rust: `thinking` / `reasoning_effort` go to a Jinja template
         # under this kwarg, as `_chat_completions` passes them; JSON
@@ -447,8 +502,6 @@ class TokenBridge:
         if isinstance(token_ids, bytes):
             packed, token_ids = token_ids, array.array("i")
             token_ids.frombytes(packed)
-        if params.get("chat"):
-            self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
         series = _RequestSeries(
             called_at - (params.get("seconds_since_arrival") or 0.0),
             bool(params.get("stream")),
@@ -462,6 +515,17 @@ class TokenBridge:
             raise ValueError(PD_SIBLINGS_REFUSAL)
         if sampling.logprobs:
             self._check_logprobs(sampling, kv_transfer_params, params)
+        chat = json.loads(params["chat"]) if params.get("chat") else None
+        if chat is not None or params.get("json_schema") is not None:
+            self._format.hold_output(
+                self.engine,
+                sampling,
+                chat,
+                params.get("json_schema"),
+                token_ids,
+                kv_transfer_params,
+                bool(params.get("thinking_switched_off")),
+            )
         prompt = token_ids
         if block_hashes is not None:
             # Shipped as it is where it fits the sequence (block size, seed,
@@ -510,13 +574,23 @@ class TokenBridge:
         rolls back only the DP ranks it had not sent to yet): it fails them
         all, as it failed the one request a call used to carry, and aborts
         them, so none that reached an engine keeps generating and holding its
-        KV for a client that was told it failed."""
+        KV for a client that was told it failed.
+
+        A structured sequence is bound to its grammar on the workers first
+        (``bind_structured``, an RPC), outside ``_engine_lock``, so neither
+        another thread's submits nor an abort wait on it; Rust submits a
+        request that may be held alone, on a thread of its own."""
         failure = None
         try:
-            with self._engine_lock:
-                self.engine.core_mgr.add_request(
-                    [seq for _, _, seqs in admitted for seq in seqs]
-                )
+            core_mgr = self.engine.core_mgr
+            batch = [seq for _, _, seqs in admitted for seq in seqs]
+            if any(is_structured(seq) for seq in batch):
+                structured = core_mgr.bind_structured(batch)
+                with self._engine_lock:
+                    core_mgr.add_bound_request(batch, structured)
+            else:
+                with self._engine_lock:
+                    core_mgr.add_request(batch)
             return
         except ValueError as exc:
             if len(admitted) == 1:
@@ -652,6 +726,19 @@ class _RequestSeries:
             self.delivery.record(
                 num_new_tokens, _stream_metrics.observe_inter_token_latency
             )
+
+
+def _schema_of_generate(json_schema: str | None) -> str | None:
+    """A `/generate`'s `sampling_params.json_schema` (a JSON Schema as text),
+    checked as a response format's."""
+    if json_schema is None:
+        return None
+    return schema_from_format(
+        {
+            "type": "json_schema",
+            "json_schema": {"name": "json_schema", "schema": json.loads(json_schema)},
+        }
+    )
 
 
 def _or(value: Any, default: Any) -> Any:

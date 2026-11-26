@@ -1172,18 +1172,34 @@ class CoreManager:
             )
 
     def add_request(self, seqs: list[Sequence]):
+        self.add_bound_request(seqs, self.bind_structured(seqs))
+
+    def bind_structured(self, seqs: list[Sequence]) -> list[Sequence]:
+        """Bind ``seqs``' structured sequences to their grammars on every
+        worker, and return them for ``add_bound_request``. An RPC to the
+        workers that touches no routing state: a caller that serializes
+        ``add_request`` under a lock of its own (the Rust frontend's
+        ``TokenBridge``) runs it outside that lock."""
         structured = [seq for seq in seqs if is_structured(seq)]
         if structured:
             try:
                 if self.structured_request_prepare is None:
                     raise ValueError("Structured output requires engine admission")
                 self.structured_request_prepare(structured)
-                self._add_prepared_requests(seqs)
             except BaseException:
                 self._release_constraints(structured)
                 raise
-        else:
+        return structured
+
+    def add_bound_request(self, seqs: list[Sequence], structured: list[Sequence]):
+        """Route and send ``seqs``, whose structured sequences
+        (``structured``) ``bind_structured`` bound."""
+        try:
             self._add_prepared_requests(seqs)
+        except BaseException:
+            if structured:
+                self._release_constraints(structured)
+            raise
 
     def _release_constraints(self, seqs):
         # The submitted/finished sequences own the cleanup information. There
@@ -2877,6 +2893,10 @@ class DisaggCoreManager(CoreManager):
                 raise RuntimeError(
                     f"{self.label}: process {idx} sent SHUTDOWN during initialization"
                 )
+
+    def add_bound_request(self, seqs: list[Sequence], structured: list[Sequence]):
+        """Its own fan-out (``add_request``), not the DP route."""
+        self.add_request(seqs)
 
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""

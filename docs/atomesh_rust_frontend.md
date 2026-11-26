@@ -25,14 +25,14 @@ event loop and one GIL (`frontend_workers.py` exists because of it). Moving
 that work to Rust removes the bulk of the frontend's cost while keeping
 everything below the frontend -- DP routing, back-pressure, the schedulers --
 as it is. What a request carries to it that the bridge does not pass yet
-(grammars, media) is refused, not dropped (see Status).
+(media) is refused, not dropped (see Status).
 
 Two ways to do it were weighed:
 
 | | A: Rust -> LLMEngine / CoreManager (this page) | B: Rust -> EngineCore (`engine_v1`) |
 |---|---|---|
 | Python on the data path | one admission per request (`Sequence`, pickle), one output pass per step | none |
-| CoreManager's features (DP router, prefix_spread / share_cache, session affinity, back-pressure, PP, multi-node, metrics) | all of them, unchanged, P/D's `kv_transfer_params` included; structured output is not carried yet (P2) | re-implemented in Rust, or refused |
+| CoreManager's features (DP router, prefix_spread / share_cache, session affinity, back-pressure, PP, multi-node, metrics) | all of them, unchanged, P/D's `kv_transfer_params` and structured output included | re-implemented in Rust, or refused |
 | Python changes | a ~200-line adapter | the Core / CoreManager protocol (pickle -> `engine_v1`) |
 | Effect on the OpenAI server | none | it shares the new protocol |
 | Ceiling | the frontend-workers hub's: Python admission and output threads | the EngineCores' |
@@ -138,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `metrics`, `engine_route`, the step flush and the per-request series; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check, a Jinja template's reasoning switch) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `metrics`, `engine_route`, the step flush and the per-request series; `ChatFormat` (the encoder's output cap, the tool-call format, the output's grammar: `hold_output`, a Jinja template's reasoning switch) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -240,21 +240,37 @@ mesh's gRPC routing already runs.
   `serving_completion.py` writes them. A completion is rendered as a generate
   and re-wrapped, so its timing rides the generate's response as an
   extension, leaving `/generate`'s own body as it was.
+* Structured output as `_chat_completions` holds it (`ChatFormat.hold_output`,
+  over `apply_structured_output` / `apply_tool_call_grammar`, the blocking
+  halves of `configure_request` / `configure_tool_call_grammar`): a chat's
+  `response_format` (`json_object`, `json_schema`) to its schema after the
+  reasoning the prompt opened, its refusals included (no backend, PP, P/D,
+  stop strings, a framed reasoning channel; a template that begins inside
+  reasoning does not where the merged kwargs switch it off, as
+  `reasoning_channel` reads them); a `/generate`'s `json_schema` from the
+  first token (a completion's `json_schema`, `regex` and `ebnf` are ignored,
+  as the OpenAI server's completion request ignores them); otherwise
+  Kimi-K3's tool calls to their
+  schemas (`SamplingParams.structured_tool_format`, with
+  `ATOM_TOOL_CALL_GRAMMAR` and the backend). The router carries the fields
+  the shared prepare step drops in `RequestExtras` (a chat's body, a
+  `json_schema`); the encoder templates get `response_format` as ATOM's
+  server gives it. An engine `structured_output_error` fails the request.
+  Preparing a grammar and binding it wait on the workers, which the OpenAI
+  server runs off its event loop: here a request that may be held (a chat
+  `TokenBridge` reads, a `json_schema`) is submitted alone on a thread of
+  its own rather than on the batched submit thread, and its sequences are
+  bound (`CoreManager.bind_structured`) outside the bridge's engine lock,
+  so neither other requests' submits nor aborts wait on them.
 * Client disconnect aborts the request.
 
 Refused with a 400 until they are built: image, video or audio content
 (the engine is handed token ids only, so it would be dropped silently),
-P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields), a chat whose
-tool calls the OpenAI server would hold to their schemas (Kimi-K3's
-tool-call grammar, with `ATOM_TOOL_CALL_GRAMMAR` and the structured-output
-backend; unconstrained, K3 can copy an empty call out of its history),
+P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields),
 streaming a completion or `/generate` with `n > 1`, prompt logprobs (`logprob_start_len`,
 `token_ids_logprob`) and `/generate`'s `top_logprobs_num`,
-`stop_token_ids`, structured output (`response_format` `json_object` /
-`json_schema`, `regex`, `ebnf`, `json_schema`), `return_hidden_states`, and
-an empty prompt. The structured-output refusal sits in the router, not the
-bridge: the shared prepare step drops those fields before a payload exists,
-so passing them through would answer unconstrained without saying so.
+`stop_token_ids`, `regex` and `ebnf` (the engine holds output to a JSON
+Schema only), `return_hidden_states`, and an empty prompt.
 
 Checked: GSM8K (3-shot, `local-completions`) on Qwen3-30B-A3B, TP 1, against
 the Python standalone service on the same build: 0.6876 / 0.8901
@@ -273,7 +289,7 @@ a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
 Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
-affinity, the K3 tool-call refusal, logprob refusals, the engine routes, the per-request
+affinity, the output held to a grammar, logprob refusals, the engine routes, the per-request
 series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
 engine route against a Python bridge); `chat_render.rs` (a Jinja chat's
 controls); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
@@ -288,7 +304,7 @@ submit, the finish-reason mapping, an engine end that fails the request);
 
 | Phase | Work |
 |---|---|
-| P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
+| P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice); OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
@@ -309,9 +325,13 @@ every endpoint, GSM8K, and a concurrency sweep.
   only that sibling with an error frame and streams the others on.
 * P/D legs are served as the OpenAI server serves them; the Python service
   served them as plain requests.
-* With `ATOM_TOOL_CALL_GRAMMAR`, a Kimi-K3 chat with tools is refused (P2):
-  the OpenAI server holds its calls to their schemas, the Python service did
-  not.
+* Structured output: the OpenAI server also checks a finished reply against
+  its schema (`validate_output`) and fails one that does not match; here the
+  grammar alone holds it. Its reasoning parser reads a held answer literally
+  (`structured_response_channel`); the mesh's does not. Its chat and
+  completion requests ignore `regex` / `ebnf` (and a completion's
+  `json_schema`); here those are refused, or held. A Jinja template is not
+  handed `response_format` among its kwargs, as ATOM's server hands it.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON

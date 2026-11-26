@@ -96,7 +96,8 @@ impl ChatControls {
     }
 
     /// The template kwargs ATOM renders the chat with: `_chat_completions`'
-    /// (the request's, a string `tool_choice`, the reasoning controls under
+    /// (the request's, its `response_format`, a string `tool_choice`, the
+    /// reasoning controls under
     /// the toggle `resolve_reasoning_toggle` finds), then the encoder
     /// adapter's defaults, `prepare_kwargs` and signature filter.
     fn kwargs(
@@ -352,7 +353,8 @@ impl ReasoningToggle {
 }
 
 /// `_chat_completions`' controls over the template `kwargs` (the request's,
-/// over the deployment's defaults): a string `tool_choice` as `sent`, then
+/// over the deployment's defaults): its `response_format` and a string
+/// `tool_choice` as `sent`, then
 /// `thinking` / `reasoning_effort` resolved and written under the template's
 /// `toggle`, if it has one, and as `thinking_effort`; V4.1's rules with `v41`.
 fn apply_chat_controls(
@@ -361,6 +363,9 @@ fn apply_chat_controls(
     toggle: Option<&ReasoningToggle>,
     v41: bool,
 ) -> Result<(), String> {
+    if let Some(format) = field(sent, "response_format") {
+        kwargs.insert("response_format".into(), format.clone());
+    }
     if let Some(choice @ Value::String(_)) = field(sent, "tool_choice") {
         kwargs.insert("tool_choice".into(), choice.clone());
     }
@@ -646,6 +651,8 @@ mod tests {
             ["kimi_k3", {"reasoning_effort": "medium"}, {"thinking": true}],
             ["kimi_k3", {"thinking": {"type": "disabled"}, "tool_choice": "none"}, {"thinking": false, "tool_choice": "none"}],
             ["kimi_k3", {"thinking": {"type": "enabled", "effort": 0}}, null],
+            ["kimi_k3", {"response_format": {"type": "json_object"}}, {"thinking": true, "response_format": {"type": "json_object"}}],
+            ["deepseek_v41", {"response_format": {"type": "json_object"}}, {"thinking_mode": "thinking", "thinking": true}],
             ["deepseek_v4", {"reasoning_effort": "max"}, {"thinking_mode": "thinking"}],
             ["deepseek_v4", {"chat_template_kwargs": {"reasoning_effort": "max"}}, {"thinking_mode": "thinking", "reasoning_effort": "max"}],
             ["deepseek_v4", {"chat_template_kwargs": {"thinking_mode": "auto"}}, null],

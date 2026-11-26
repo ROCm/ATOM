@@ -103,9 +103,7 @@ def _bridge(engine=None, *, max_model_len=None, output_limit=None, channel=None)
     bridge._seq_ids = {}
     bridge._token_bytes = None
     bridge._local = threading.local()
-    bridge._format = types.SimpleNamespace(
-        refuse_unheld_tool_calls=lambda chat, token_ids: None
-    )
+    bridge._format = types.SimpleNamespace(hold_output=lambda *args: None)
     bridge.engine.core_mgr._flush_stream_batch_fn = bridge._flush
     return bridge
 
@@ -432,15 +430,60 @@ def test_the_prompt_reaches_preprocessing_as_the_ids_rust_rendered():
     assert not hasattr(bridge, "render_chat")
 
 
-def test_a_chat_body_is_checked_against_the_tool_call_grammar():
+def test_a_chat_body_or_a_json_schema_goes_to_the_output_hold():
     bridge = _bridge()
-    checked = []
+    held = []
     bridge._format = types.SimpleNamespace(
-        refuse_unheld_tool_calls=lambda chat, ids: checked.append((chat, ids))
+        hold_output=lambda engine, sp, chat, schema, ids, kv, off: held.append(
+            (chat, schema, ids, off)
+        )
     )
     bridge.submit(7, [1, 2], {"chat": '{"messages": []}'})
-    bridge.submit(8, [3], {})
-    assert checked == [({"messages": []}, [1, 2])]
+    bridge.submit(8, [3], {"json_schema": '{"type": "object"}'})
+    bridge.submit(9, [4], {})
+    bridge.submit(10, [5], {"chat": "{}", "thinking_switched_off": True})
+    assert held == [
+        ({"messages": []}, None, [1, 2], False),
+        (None, '{"type": "object"}', [3], False),
+        ({}, None, [5], True),
+    ]
+
+
+class _StructuredEngine(_Engine):
+    """CoreManager's binding split, every sequence held to a schema."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.core_mgr.bind_structured = self._bind
+        self.core_mgr.add_bound_request = self._add_bound
+
+    def _fanout(self, prompt, sampling, stream_callbacks, **kwargs):
+        seqs = super()._fanout(prompt, sampling, stream_callbacks, **kwargs)
+        for seq in seqs:
+            seq.json_schema = '{"type": "object"}'
+        return seqs
+
+    def _bind(self, seqs):
+        self.calls.append(("bind", self.bridge._engine_lock.locked()))
+        return list(seqs)
+
+    def _add_bound(self, seqs, structured):
+        self.calls.append(("add", self.bridge._engine_lock.locked(), len(structured)))
+        self.added.append(seqs)
+
+
+def test_a_structured_request_is_bound_outside_the_engine_lock():
+    """Binding a grammar is a worker RPC: other submits and aborts, which
+    take the engine lock, do not wait on it; the route and send do."""
+    engine = _StructuredEngine()
+    engine.bridge = bridge = _bridge(engine)
+    bridge.submit(7, [1, 2], {})
+    assert engine.calls == [("bind", False), ("add", True, 1)]
+    # Nothing structured: one add_request, as before.
+    plain = _bridge()
+    plain.submit(8, [3], {})
+    assert len(plain.engine.added) == 1
 
 
 # ── a lost step ───────────────────────────────────────────────────────────
@@ -463,7 +506,7 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
     assert bridge._seq_ids == {}
 
 
-# ── tool calls the OpenAI server holds to a grammar ───────────────────────
+# ── output held to a grammar, as the OpenAI server holds it ─────────────
 
 _TOOLS = [
     {
@@ -479,51 +522,97 @@ _TOOLS = [
 ]
 
 
-def _refusal(monkeypatch, parser_cls, grammar_on):
-    """`ChatFormat`'s check, for a K3 prompt that opens its think channel."""
+def _hold(monkeypatch, parser_cls=None, *, k3=True, grammar_on=True, available=True):
+    """`ChatFormat.hold_output` on a prompt that opens its think channel, K3's
+    or `<think>`; what it holds the output to, and what the workers were asked
+    to prepare."""
     from atom.entrypoints.openai import kimi_k3_tokens
+    from atom.entrypoints.openai.reasoning_dialects import DIALECTS, FALLBACK_DIALECT
+    from atom.structured_output import validation
 
     monkeypatch.setenv("ATOM_TOOL_CALL_GRAMMAR", "1" if grammar_on else "0")
-    monkeypatch.setattr(token_bridge.structured_output, "available", lambda: True)
+    monkeypatch.setattr(token_bridge.structured_output, "available", lambda: available)
+    monkeypatch.setattr(
+        validation, "validate_execution_options", lambda *args, **kwargs: None
+    )
     chat_format = token_bridge.ChatFormat.__new__(token_bridge.ChatFormat)
     chat_format.tool_parser_cls = parser_cls
     chat_format.checks_tool_call_grammar = token_bridge.ChatFormat.holds_tool_calls(
         parser_cls
     )
-    think = kimi_k3_tokens.THINK_START
+    think = kimi_k3_tokens.THINK_START if k3 else FALLBACK_DIALECT.prompt_open_marker
     chat_format.tokenizer = types.SimpleNamespace(decode=lambda ids: "prompt" + think)
-    chat_format.dialect = types.SimpleNamespace(prompt_open_marker=think)
+    chat_format.dialect = next(d for d in DIALECTS if d.prompt_open_marker == think)
     chat_format.model_starts_in_reasoning = False
+    prepared = []
+    engine = types.SimpleNamespace(
+        prepare_structured_request=lambda sp, *rest: prepared.append(sp)
+    )
 
-    def refuse(tools, tool_choice=None):
-        chat = {"messages": [{"role": "user", "content": "hi"}], "tools": tools}
-        if tool_choice is not None:
-            chat["tool_choice"] = tool_choice
-        chat_format.refuse_unheld_tool_calls(chat, [1, 2])
+    def hold(chat=None, json_schema=None):
+        sampling = token_bridge.SamplingParams()
+        if chat is not None:
+            chat = {"messages": [{"role": "user", "content": "hi"}], **chat}
+        chat_format.hold_output(engine, sampling, chat, json_schema, [1, 2], None)
+        return sampling, prepared
 
-    return refuse
+    return hold
 
 
-def test_a_k3_chat_with_tools_the_server_would_hold_is_refused(monkeypatch):
+def test_a_k3_chat_with_tools_has_its_calls_held_to_their_schemas(monkeypatch):
     from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
+    from atom.structured_output.validation import TOOL_CALL_GRAMMAR_SCHEMA
 
-    refuse = _refusal(monkeypatch, KimiK3Parser, grammar_on=True)
-    with pytest.raises(ValueError, match="ATOM_TOOL_CALL_GRAMMAR"):
-        refuse(_TOOLS)
-    # tool_choice "none" or no tools: nothing to hold, nothing refused.
-    refuse(_TOOLS, "none")
-    refuse([])
+    hold = _hold(monkeypatch, KimiK3Parser)
+    sampling, prepared = hold({"tools": _TOOLS})
+    assert sampling.json_schema == TOOL_CALL_GRAMMAR_SCHEMA
+    assert json.loads(sampling.structured_tool_format)["kind"] == "lark"
+    assert prepared == [sampling]
+    # tool_choice "none" or no tools: nothing to hold.
+    for chat in ({"tools": _TOOLS, "tool_choice": "none"}, {}):
+        assert hold(chat)[0].json_schema is None
+    # The server's default, ATOM_TOOL_CALL_GRAMMAR off, holds nothing either.
+    hold = _hold(monkeypatch, KimiK3Parser, grammar_on=False)
+    assert hold({"tools": _TOOLS})[0].json_schema is None
 
 
-@pytest.mark.parametrize("parser", ["k3_grammar_off", "dsml"])
-def test_tool_calls_the_server_leaves_unconstrained_are_served(monkeypatch, parser):
-    from atom.entrypoints.openai.tool_parser.deepseekv4_tool_parser import DsmlParser
-    from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
+def test_a_template_beginning_in_reasoning_does_not_where_the_render_switched_it_off():
+    """As `reasoning_channel`: the template's implicit start counts unless
+    the merged kwargs carried its off-switch."""
+    from atom.entrypoints.openai.reasoning_dialects import FALLBACK_DIALECT
 
-    if parser == "dsml":  # a format that declares no grammar
-        _refusal(monkeypatch, DsmlParser, grammar_on=True)(_TOOLS)
-    else:  # the server's default: ATOM_TOOL_CALL_GRAMMAR off
-        _refusal(monkeypatch, KimiK3Parser, grammar_on=False)(_TOOLS)
+    chat_format = token_bridge.ChatFormat.__new__(token_bridge.ChatFormat)
+    chat_format.tokenizer = types.SimpleNamespace(decode=lambda ids: "prompt")
+    chat_format.dialect = FALLBACK_DIALECT
+    chat_format.model_starts_in_reasoning = True
+    assert chat_format.channel([1, 2]).starts_open
+    assert not chat_format.channel([1, 2], thinking_switched_off=True).starts_open
+
+
+def test_a_response_format_holds_the_answer_after_the_reasoning(monkeypatch):
+    hold = _hold(monkeypatch, k3=False)
+    sampling, prepared = hold({"response_format": {"type": "json_object"}})
+    assert json.loads(sampling.json_schema) == {"type": "object"}
+    # The prompt opened the think channel: the grammar waits for its end.
+    assert sampling.structured_reasoning_end == "</think>"
+    assert prepared == [sampling]
+    # K3's framed channels are refused, as the OpenAI server refuses them.
+    with pytest.raises(ValueError, match="framed reasoning"):
+        _hold(monkeypatch)({"response_format": {"type": "json_object"}})
+    # A /generate's schema, on a raw prompt, holds from the first token.
+    sampling, _ = hold(json_schema='{"type": "array"}')
+    assert json.loads(sampling.json_schema) == {"type": "array"}
+    assert sampling.structured_reasoning_end == ""
+    with pytest.raises(ValueError):
+        hold(json_schema="not json")
+
+
+def test_a_response_format_without_the_backend_is_refused(monkeypatch):
+    hold = _hold(monkeypatch, available=False)
+    with pytest.raises(ValueError, match="llguidance"):
+        hold({"response_format": {"type": "json_object"}})
+    # A text format asks for nothing.
+    assert hold({"response_format": {"type": "text"}})[0].json_schema is None
 
 
 # ── the engine's routes and series ─────────────────────────────────────────

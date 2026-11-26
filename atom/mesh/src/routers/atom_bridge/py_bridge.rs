@@ -236,6 +236,13 @@ impl BridgeRequest {
         })
     }
 
+    /// Whether `TokenBridge` may hold its output to a grammar, which waits
+    /// on the workers: a chat it reads (`chat_json`: one with a response
+    /// format, or any chat where tool calls may be held) or a `json_schema`.
+    fn may_be_held(&self) -> bool {
+        self.extras.chat_json.is_some() || self.extras.json_schema.is_some()
+    }
+
     fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let params = PyDict::new(py);
         let extras = &self.extras;
@@ -260,6 +267,8 @@ impl BridgeRequest {
         params.set_item("dp_session_id", &extras.dp_session_id)?;
         params.set_item("dp_parent_session_id", &extras.dp_parent_session_id)?;
         params.set_item("chat", &extras.chat_json)?;
+        params.set_item("json_schema", &extras.json_schema)?;
+        params.set_item("thinking_switched_off", extras.thinking_switched_off)?;
         params.set_item("kv_transfer_params", &extras.kv_transfer_params)?;
         Ok(params)
     }
@@ -356,19 +365,27 @@ impl Dispatcher for BridgeDispatcher {
             .then(|| prompt_block_hashes(&request.token_ids, self.prompt_hash_block_size));
 
         let (done, outcome) = oneshot::channel();
-        self.submits
-            .send(Submission {
-                key,
-                request,
-                block_hashes,
-                stage: admission.stage(),
-                done,
-            })
-            .map_err(|_| {
+        let held = request.may_be_held();
+        let submission = Submission {
+            key,
+            request,
+            block_hashes,
+            stage: admission.stage(),
+            done,
+        };
+        if held {
+            // Holding it to a grammar waits on the workers (preparing the
+            // grammar, binding it): on a thread of its own, not the one
+            // every other request is submitted from.
+            let bridge = Arc::clone(&self.bridge);
+            tokio::task::spawn_blocking(move || submit_batch(&bridge, vec![submission]));
+        } else {
+            self.submits.send(submission).map_err(|_| {
                 EngineError::Transport(tonic::Status::unavailable(
                     "the token bridge's submit thread has stopped",
                 ))
             })?;
+        }
         let siblings = outcome.await.map_err(|_| {
             EngineError::Transport(tonic::Status::internal(
                 "the token bridge's submit thread dropped the request",

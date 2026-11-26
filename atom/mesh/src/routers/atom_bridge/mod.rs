@@ -345,9 +345,17 @@ pub(crate) struct RequestExtras {
     /// encoder reads (`thinking`, a system message's `tools`, a tool message's
     /// `name`) and normalizes others (`tool_choice`).
     pub chat_body: Option<Arc<Map<String, Value>>>,
-    /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
-    /// calls against the grammar (`checks_tool_call_grammar`).
+    /// The chat's body as JSON, for `TokenBridge.submit` to hold its output
+    /// as the OpenAI server does: to its `response_format`'s schema, or its
+    /// tool calls to theirs (`checks_tool_call_grammar`).
     pub chat_json: Option<String>,
+    /// A `/generate`'s (or completion's) `json_schema`, which the engine
+    /// holds its output to.
+    pub json_schema: Option<String>,
+    /// A Jinja chat's merged template kwargs carry its template's reasoning
+    /// switch at off (`thinking_switched_off`): a template that begins
+    /// inside reasoning does not, for the grammar's reasoning channel.
+    pub thinking_switched_off: bool,
     /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
@@ -445,7 +453,10 @@ impl RequestExtras {
             }
             extras.data_parallel_rank = body.data_parallel_rank.map(i64::from);
         }
-        let keeps_chat_body = keeps_chat_body && matches!(request.parsed, ParsedInference::Chat(_));
+        let keeps_chat_body = match &request.parsed {
+            ParsedInference::Chat(body) => keeps_chat_body || holds_to_response_format(body),
+            _ => false,
+        };
         if !keeps_chat_body && !names_any(&request.body, &RAW_KEYS) {
             return Ok(extras);
         }
@@ -728,23 +739,22 @@ impl AtomBridgeRouter {
     }
 }
 
-/// Constrained output is the OpenAI server's to serve for now: the shared
-/// prepare step does not carry a grammar to the engine, so serving these here
-/// would answer unconstrained without saying so.
-fn structured_output_refused() -> Response {
+/// The engine holds output to a JSON Schema only: a regex or EBNF grammar
+/// would be answered unconstrained without a word.
+fn grammar_refused() -> Response {
     error::bad_request(
         "structured_output_unsupported",
-        "response_format, json_schema, regex and ebnf are not supported by the ATOM Rust \
-         frontend yet; use the OpenAI server (USE_ATOMESH_ENTRYPOINTS=0)",
+        "regex and ebnf are not supported by the ATOM engine; use response_format \
+         (json_object, json_schema) or json_schema",
     )
 }
 
-fn chat_wants_structured_output(body: &ChatCompletionRequest) -> bool {
+/// A chat whose `response_format` the engine holds its reply to.
+fn holds_to_response_format(body: &ChatCompletionRequest) -> bool {
     matches!(
         body.response_format,
         Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-    ) || body.regex.is_some()
-        || body.ebnf.is_some()
+    )
 }
 
 /// The kind of the first non-text part in a chat's messages: the engine is
@@ -762,10 +772,10 @@ fn media_in(body: &ChatCompletionRequest) -> Option<String> {
     })
 }
 
-fn generate_wants_structured_output(body: &GenerateRequest) -> bool {
+fn generate_wants_grammar(body: &GenerateRequest) -> bool {
     body.sampling_params
         .as_ref()
-        .is_some_and(|p| p.json_schema.is_some() || p.regex.is_some() || p.ebnf.is_some())
+        .is_some_and(|p| p.regex.is_some() || p.ebnf.is_some())
 }
 
 impl std::fmt::Debug for AtomBridgeRouter {
@@ -874,8 +884,8 @@ impl RouterTrait for AtomBridgeRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        if chat_wants_structured_output(body) {
-            return structured_output_refused();
+        if body.regex.is_some() || body.ebnf.is_some() {
+            return grammar_refused();
         }
         if let Some(kind) = media_in(body) {
             return error::bad_request(
@@ -911,16 +921,18 @@ impl RouterTrait for AtomBridgeRouter {
         // client sent one kept its body in `route_inference`.
         let names_template_controls =
             !self.renders_with_encoder() && body.reasoning_effort.is_some();
+        let holds_output = holds_to_response_format(&body);
         let chat_body = extras.chat_body.take().or_else(|| {
-            if !self.keeps_chat_body() && !names_template_controls {
+            if !self.keeps_chat_body() && !names_template_controls && !holds_output {
                 return None;
             }
             let typed = serde_json::to_value(&body).ok()?;
             typed.as_object().cloned().map(Arc::new)
         });
-        // Every chat goes to `submit`'s check, whose `request_tools` also reads
-        // the tools a message declares (K3's dynamic tools).
-        if self.runtime.checks_tool_call_grammar {
+        // A chat with a response format goes to `submit`, and every chat
+        // where tool calls may be held, whose `request_tools` also reads the
+        // tools a message declares (K3's dynamic tools).
+        if self.runtime.checks_tool_call_grammar || holds_output {
             extras.chat_json = chat_body
                 .as_deref()
                 .map(|chat| Value::Object(chat.clone()).to_string());
@@ -940,6 +952,13 @@ impl RouterTrait for AtomBridgeRouter {
                 }
             }
             body.reasoning_effort = None;
+            extras.thinking_switched_off = match (
+                self.runtime.reasoning_toggle.as_ref(),
+                body.chat_template_kwargs.as_ref(),
+            ) {
+                (Some(toggle), Some(kwargs)) => kwargs.get(&toggle.name) == Some(&toggle.off),
+                _ => false,
+            };
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
         extras.is_chat = true;
@@ -974,17 +993,21 @@ impl RouterTrait for AtomBridgeRouter {
         _model_id: Option<&str>,
     ) -> Response {
         // Completions arrive here too, converted to a generate.
-        if generate_wants_structured_output(body) {
-            return structured_output_refused();
+        if generate_wants_grammar(body) {
+            return grammar_refused();
         }
-        self.pipeline
-            .execute_generate(
-                Arc::new(body.clone()),
-                headers.cloned(),
-                self.model_id(),
-                Arc::clone(&self.app_context),
-            )
-            .await
+        let mut extras = RequestExtras::current();
+        extras.json_schema = body
+            .sampling_params
+            .as_ref()
+            .and_then(|p| p.json_schema.clone());
+        let pipeline = self.pipeline.execute_generate(
+            Arc::new(body.clone()),
+            headers.cloned(),
+            self.model_id(),
+            Arc::clone(&self.app_context),
+        );
+        REQUEST_EXTRAS.scope(extras, pipeline).await
     }
 
     async fn route_completion(
@@ -1001,6 +1024,12 @@ impl RouterTrait for AtomBridgeRouter {
         // ignores the field) and answers `logprobs: null`, as the wrapper does.
         synthetic.return_logprob = None;
         synthetic.top_logprobs_num = None;
+        // Nor `json_schema`, `regex` or `ebnf`: its output is not held.
+        if let Some(sampling) = synthetic.sampling_params.as_mut() {
+            sampling.json_schema = None;
+            sampling.regex = None;
+            sampling.ebnf = None;
+        }
         let upstream = self.route_generate(headers, &synthetic, model_id).await;
         let model = self.runtime.served_model_name.clone();
         if body.stream {
@@ -1336,6 +1365,15 @@ class Bridge:
         assert_eq!(kept["messages"][1]["name"], "f");
         // As sent: an empty tool list is not read as `tool_choice: "none"`.
         assert!(kept.get("tool_choice").is_none());
+
+        // A response format's chat goes to `submit` whatever renders it.
+        let held = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}});
+        let read = extras(&app, "/v1/chat/completions", held).await.unwrap();
+        assert_eq!(
+            read.chat_body.unwrap()["response_format"]["type"],
+            "json_object"
+        );
     }
 
     #[test]

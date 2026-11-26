@@ -415,6 +415,8 @@ fn engine_failure(reason: Option<&str>) -> Option<&'static str> {
     match reason {
         // `LogprobError`, from `_build_chat_choice` or the stream.
         Some("logprob_error") => Some("Engine returned missing or misaligned token logprobs"),
+        // `raise_for_structured_error`.
+        Some("structured_output_error") => Some("Structured decoding failed for this request"),
         _ => None,
     }
 }
@@ -711,32 +713,34 @@ mod tests {
 
     #[tokio::test]
     async fn an_engine_end_the_server_reads_as_an_error_fails_the_request() {
-        let registry = Arc::new(EventRegistry::default());
-        let (key, events) = registry.register();
-        let admission = Admission::new(
-            key,
-            Arc::clone(&registry),
-            Arc::new(CountingAborter::default()),
-        );
-        let mut source =
-            SeqEventSource::new(events, admission, "req-e".into(), 4, 1, Instant::now());
-        registry.deliver(
-            key,
-            SeqEvent::Step {
-                index: 0,
-                token_ids: vec![],
-                logprobs: None,
-                finish: Some(SeqFinish {
-                    reason: Some("logprob_error".into()),
-                    ..SeqFinish::default()
-                }),
-            },
-        );
-        assert!(matches!(
-            source.next().await,
-            Some(Err(EngineError::DecodeError(_)))
-        ));
-        assert!(source.next().await.is_none());
+        for reason in ["logprob_error", "structured_output_error"] {
+            let registry = Arc::new(EventRegistry::default());
+            let (key, events) = registry.register();
+            let admission = Admission::new(
+                key,
+                Arc::clone(&registry),
+                Arc::new(CountingAborter::default()),
+            );
+            let mut source =
+                SeqEventSource::new(events, admission, "req-e".into(), 4, 1, Instant::now());
+            registry.deliver(
+                key,
+                SeqEvent::Step {
+                    index: 0,
+                    token_ids: vec![],
+                    logprobs: None,
+                    finish: Some(SeqFinish {
+                        reason: Some(reason.into()),
+                        ..SeqFinish::default()
+                    }),
+                },
+            );
+            assert!(
+                matches!(source.next().await, Some(Err(EngineError::DecodeError(_)))),
+                "{reason}"
+            );
+            assert!(source.next().await.is_none());
+        }
     }
 
     #[test]

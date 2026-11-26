@@ -715,6 +715,15 @@ _uncompilable_tool_grammars: OrderedDict = OrderedDict()
 
 
 async def configure_tool_call_grammar(
+    engine, config, sampling_params, channel, **kwargs
+):
+    """:func:`apply_tool_call_grammar` off the event loop."""
+    return await asyncio.to_thread(
+        apply_tool_call_grammar, engine, config, sampling_params, channel, **kwargs
+    )
+
+
+def apply_tool_call_grammar(
     engine,
     config,
     sampling_params,
@@ -730,7 +739,8 @@ async def configure_tool_call_grammar(
     custom_stops=False,
 ):
     """Hold the tool calls of a request without a response format to the
-    declared schemas, when the parser declares a grammar for them.
+    declared schemas, when the parser declares a grammar for them. Blocks
+    while the workers prepare the grammar.
 
     Admission never fails because of it: without the backend, on
     a deployment or request that cannot run a grammar, with a schema that does
@@ -767,9 +777,7 @@ async def configure_tool_call_grammar(
         sampling_params.structured_reasoning_end = ""
         # The grammar already requires the tools section for a required choice.
         sampling_params.required_channel = None
-        await asyncio.to_thread(
-            engine.prepare_structured_request, sampling_params, kv_transfer, multimodal
-        )
+        engine.prepare_structured_request(sampling_params, kv_transfer, multimodal)
     # ValueError: an unsafe schema or a worker refusing the grammar;
     # TimeoutError: preparation past its deadline; RuntimeError: a worker RPC.
     except (ValueError, TimeoutError, RuntimeError) as exc:
@@ -788,6 +796,24 @@ async def configure_tool_call_grammar(
 
 
 async def configure_request(
+    engine, tokenizer, config, sampling_params, schema, channel, **kwargs
+):
+    """:func:`apply_structured_output` off the event loop."""
+    if schema is None and not kwargs.get("strict_schemas"):
+        return
+    await asyncio.to_thread(
+        apply_structured_output,
+        engine,
+        tokenizer,
+        config,
+        sampling_params,
+        schema,
+        channel,
+        **kwargs,
+    )
+
+
+def apply_structured_output(
     engine,
     tokenizer,
     config,
@@ -805,6 +831,8 @@ async def configure_request(
     strict_schemas=None,
     custom_stops=False,
 ):
+    """Hold the answer to ``schema`` (and strict tools' arguments to theirs).
+    Blocks while the workers prepare the grammar."""
     if schema is None and not strict_schemas:
         return
     validate_execution_options(
@@ -824,6 +852,4 @@ async def configure_request(
     # Schema's DSML grammar already enforces the tool alternative. Never apply
     # two independently stateful masks to the same request.
     sampling_params.required_channel = None
-    await asyncio.to_thread(
-        engine.prepare_structured_request, sampling_params, kv_transfer, multimodal
-    )
+    engine.prepare_structured_request(sampling_params, kv_transfer, multimodal)
