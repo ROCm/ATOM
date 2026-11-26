@@ -10,7 +10,7 @@ use std::{
 
 use axum::{
     extract::{Path, Query, Request, State},
-    http::StatusCode,
+    http::{StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -121,6 +121,15 @@ async fn kv_transfer_info(State(state): State<Arc<AppState>>) -> Response {
 async fn server_info(State(state): State<Arc<AppState>>) -> Response {
     match &state.context.atom_bridge_runtime {
         Some(runtime) => atom_bridge::server_info(runtime).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The OpenAI server's routes that read the engine (profiling, the MTP and
+/// prefix-cache statistics): ATOM standalone only.
+async fn atom_engine_route(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    match &state.context.atom_bridge_runtime {
+        Some(runtime) => atom_bridge::engine_route(runtime, uri.path().to_string()).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -434,7 +443,11 @@ pub fn build_app(
         .route("/get_model_info", get(get_model_info))
         .route("/get_server_info", get(get_server_info))
         .route("/kv_transfer_info", get(kv_transfer_info))
-        .route("/server_info", get(server_info));
+        .route("/server_info", get(server_info))
+        .route("/start_profile", post(atom_engine_route))
+        .route("/stop_profile", post(atom_engine_route))
+        .route("/debug/mtp_stats", get(atom_engine_route))
+        .route("/debug/cache_stats", get(atom_engine_route));
 
     // Build admin routes with control plane auth if configured, otherwise use simple API key auth
     let admin_routes = Router::new()

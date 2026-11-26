@@ -138,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `engine_route`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -158,6 +158,15 @@ mesh's gRPC routing already runs.
 * `/v1/chat/completions`, `/v1/completions`, `/generate`, streaming and not.
 * `/v1/models`, `/get_model_info`, `/get_server_info`; `/health_generate`
   reports `CoreManager.is_healthy()`.
+* `/health` and `/readiness` as the OpenAI server's `/health`: `{"status":
+  "ok"}` once the router has the model's tokenizer (it loads in the
+  background, and until then no request can be prepared) and
+  `CoreManager.is_healthy()`, else 503 with the reason as `detail`.
+  `/liveness` stays the router process's own.
+* `/start_profile`, `/stop_profile`, `/debug/mtp_stats` and
+  `/debug/cache_stats` through the bridge (`TokenBridge.engine_route`), with
+  the OpenAI server's bodies and statuses: a failure is a 500 with its
+  `detail` (`Failed to start profiling: ...`).
 * Sampling: `temperature`, `top_p`, `top_k`, `max_tokens`, `stop`,
   `ignore_eos`, `n` (not streamed; greedy sampling collapses it to 1, as on
   the OpenAI server). Penalties and `min_p` are ignored, as the OpenAI
@@ -236,7 +245,8 @@ a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
 Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
-affinity, the K3 tool-call refusal); `events.rs` (a request's steps as its
+affinity, the K3 tool-call refusal, the engine routes); `atom_bridge/mod.rs`
+(`/health` and an engine route against a Python bridge); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
 submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
 Python's); `reasoning/kimi_k3.rs` (the K3 channels);
@@ -246,7 +256,7 @@ Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 
 | Phase | Work |
 |---|---|
-| P1 | `/health` and `/metrics` with the engine's state and series (`get_metrics_statistics`, same metric names); `/start_profile`, `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats` through the bridge; wait for the tokenizer before reporting ready; `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) |
+| P1 | `/metrics` with the engine's series (`get_metrics_statistics`, same metric names); `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
 | P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
@@ -287,7 +297,6 @@ every endpoint, GSM8K, and a concurrency sweep.
   reasoning with no content; a literal `<|open|>think<|sep|>` inside the
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
-* `/health` is the router's liveness, not the engine's (P1).
 
 ## Moving to B
 

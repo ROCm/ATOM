@@ -501,3 +501,21 @@ def test_tool_calls_the_server_leaves_unconstrained_are_served(monkeypatch, pars
         _refusal(monkeypatch, DsmlParser, grammar_on=True)(_TOOLS)
     else:  # the server's default: ATOM_TOOL_CALL_GRAMMAR off
         _refusal(monkeypatch, KimiK3Parser, grammar_on=False)(_TOOLS)
+
+
+# ── the engine's routes and series ─────────────────────────────────────────
+
+
+def test_engine_routes_answer_as_the_openai_server():
+    bridge = _bridge()
+    bridge.engine.get_cache_statistics = lambda: {"hit": 0.5}
+
+    def gone():
+        raise RuntimeError("engine gone")
+
+    bridge.engine.get_mtp_statistics = gone
+    assert bridge.engine_route("/debug/cache_stats") == (200, '{"hit": 0.5}')
+    assert bridge.engine_route("/debug/mtp_stats") == (
+        500,
+        '{"detail": "Failed to get MTP statistics: engine gone"}',
+    )

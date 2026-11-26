@@ -288,6 +288,41 @@ class TokenBridge:
     def is_healthy(self) -> bool:
         return bool(self.engine.core_mgr.is_healthy())
 
+    def engine_route(self, path: str) -> tuple[int, str]:
+        """One of the OpenAI server's routes that read the engine
+        (`/start_profile`, `/stop_profile`, `/debug/mtp_stats`,
+        `/debug/cache_stats`), answered as it answers it: the status and the
+        JSON body, a failure a 500 with its `detail`."""
+        answer, failure = {
+            "/start_profile": (self._start_profile, "Failed to start profiling"),
+            "/stop_profile": (self._stop_profile, "Failed to stop profiling"),
+            "/debug/mtp_stats": (
+                self.engine.get_mtp_statistics,
+                "Failed to get MTP statistics",
+            ),
+            "/debug/cache_stats": (
+                self.engine.get_cache_statistics,
+                "Failed to get cache statistics",
+            ),
+        }[path]
+        try:
+            return 200, json.dumps(answer())
+        except Exception as exc:
+            logger.exception(failure)
+            return 500, json.dumps({"detail": f"{failure}: {exc!s}"})
+
+    def _start_profile(self) -> dict[str, Any]:
+        self.engine.start_profile()
+        return {"status": "success", "message": "Profiling started"}
+
+    def _stop_profile(self) -> dict[str, Any]:
+        traces = self.engine.stop_profile()
+        return {
+            "status": "success",
+            "message": "Profiling stopped. Trace files generated.",
+            "traces": traces,
+        }
+
     def close(self) -> bool:
         self.engine.core_mgr._flush_stream_batch_fn = None
         return True

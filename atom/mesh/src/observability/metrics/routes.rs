@@ -23,6 +23,7 @@ use crate::{
     observability::metrics::{
         engine_metrics::collect_engine_metrics, mesh_metrics::prometheus_handle,
     },
+    routers::atom_bridge,
     server::AppState,
 };
 
@@ -52,6 +53,9 @@ async fn liveness(State(state): State<Arc<AppState>>) -> Response {
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     if state.context.prepare_pool.is_failed() {
         return prepare_pool_unavailable();
+    }
+    if let Some(runtime) = &state.context.atom_bridge_runtime {
+        return atom_bridge::health(runtime, &state.context).await;
     }
     let workers = state.context.worker_registry.get_all();
     let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
@@ -91,8 +95,14 @@ async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn health(state: State<Arc<AppState>>) -> Response {
-    liveness(state).await
+/// The router's liveness; ATOM standalone's engine, as its OpenAI server
+/// reports it, behind the Rust frontend.
+async fn health(State(state): State<Arc<AppState>>) -> Response {
+    match &state.context.atom_bridge_runtime {
+        Some(_) if state.context.prepare_pool.is_failed() => prepare_pool_unavailable(),
+        Some(runtime) => atom_bridge::health(runtime, &state.context).await,
+        None => liveness(State(state)).await,
+    }
 }
 
 async fn health_generate(State(state): State<Arc<AppState>>, req: Request) -> Response {

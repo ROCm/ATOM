@@ -142,6 +142,67 @@ impl AtomBridgeRuntime {
         .map_err(|e| e.to_string())?;
         serde_json::from_str(&info).map_err(|e| e.to_string())
     }
+
+    /// `TokenBridge.<method>()`, which answers a bool, off the async workers.
+    async fn call_bool(&self, method: &'static str) -> PyResult<bool> {
+        let bridge = Arc::clone(&self.bridge);
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| bridge.bind(py).call_method0(method)?.extract::<bool>())
+        })
+        .await
+        .unwrap_or_else(|e| Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())))
+    }
+}
+
+/// One of the OpenAI server's routes that read the engine (`/start_profile`,
+/// `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats`), answered by
+/// `TokenBridge.engine_route` with the status and JSON body it answers.
+pub(crate) async fn engine_route(runtime: &AtomBridgeRuntime, path: String) -> Response {
+    let bridge = Arc::clone(&runtime.bridge);
+    let answer = tokio::task::spawn_blocking(move || {
+        Python::attach(|py| {
+            bridge
+                .bind(py)
+                .call_method1("engine_route", (path,))?
+                .extract::<(u16, String)>()
+        })
+    })
+    .await;
+    match answer {
+        Ok(Ok((status, body))) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+        Ok(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+/// `GET /health` and `/readiness`, as the OpenAI server answers `/health`:
+/// ready once the router can prepare a request (the served model's
+/// tokenizer is loaded) and every engine worker is up
+/// (`CoreManager.is_healthy`); 503 with the reason otherwise.
+pub(crate) async fn health(runtime: &AtomBridgeRuntime, context: &AppContext) -> Response {
+    let unavailable = |detail: &str| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "detail": detail })),
+        )
+            .into_response()
+    };
+    if !context
+        .tokenizer_registry
+        .contains(&runtime.served_model_name)
+    {
+        return unavailable("Tokenizer is not loaded yet");
+    }
+    match runtime.call_bool("is_healthy").await {
+        Ok(true) => Json(json!({ "status": "ok" })).into_response(),
+        Ok(false) => unavailable("Engine workers unavailable"),
+        Err(e) => unavailable(&e.to_string()),
+    }
 }
 
 /// `GET /kv_transfer_info`.
@@ -578,15 +639,6 @@ impl AtomBridgeRouter {
     fn keeps_chat_body(&self) -> bool {
         self.renders_with_encoder() || self.runtime.checks_tool_call_grammar
     }
-
-    async fn call_bridge(&self, method: &'static str) -> PyResult<bool> {
-        let bridge = Arc::clone(&self.runtime.bridge);
-        tokio::task::spawn_blocking(move || {
-            Python::attach(|py| bridge.bind(py).call_method0(method)?.extract::<bool>())
-        })
-        .await
-        .unwrap_or_else(|e| Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())))
-    }
 }
 
 /// Constrained output is the OpenAI server's to serve for now: the shared
@@ -645,7 +697,7 @@ impl RouterTrait for AtomBridgeRouter {
 
     async fn shutdown(&self) {
         self.runtime.registry.fail_all("server is shutting down");
-        if let Err(e) = self.call_bridge("close").await {
+        if let Err(e) = self.runtime.call_bool("close").await {
             tracing::warn!(error = %e, "TokenBridge.close failed");
         }
     }
@@ -692,7 +744,7 @@ impl RouterTrait for AtomBridgeRouter {
     }
 
     async fn health_generate(&self, _req: Request<Body>) -> Response {
-        match self.call_bridge("is_healthy").await {
+        match self.runtime.call_bool("is_healthy").await {
             Ok(true) => (StatusCode::OK, "OK").into_response(),
             Ok(false) => (StatusCode::SERVICE_UNAVAILABLE, "engine unhealthy").into_response(),
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
@@ -890,6 +942,76 @@ mod tests {
         .await
         .unwrap();
         RequestExtras::read(&request, false).map_err(|r| r.status().as_u16())
+    }
+
+    /// A `TokenBridge` as Rust reads it, its engine routes answering as a
+    /// failing engine would.
+    const FAKE_BRIDGE: &std::ffi::CStr = c"
+class Bridge:
+    checks_tool_call_grammar = False
+    end_token_ids = []
+    prompt_hash_block_size = 0
+    healthy = True
+
+    def is_healthy(self):
+        return self.healthy
+
+    def engine_route(self, path):
+        return 500, '{\"detail\": \"Failed to get cache statistics: ' + path + '\"}'
+";
+
+    /// What the router answers for the engine: `/health` (ready only once
+    /// the tokenizer is loaded) and an engine route's status and body, both
+    /// as Python's.
+    #[tokio::test]
+    async fn the_engines_routes_answer_as_the_openai_server() {
+        let (_pool, app) = app().await;
+        let runtime = Python::attach(|py| {
+            let module = PyModule::from_code(py, FAKE_BRIDGE, c"fake_bridge.py", c"fake_bridge")?;
+            let bridge = module.getattr("Bridge")?.call0()?;
+            bridge.setattr("sink", Py::new(py, py_bridge::StepSink::new())?)?;
+            AtomBridgeRuntime::from_bridge(bridge, "m".into(), None)
+        })
+        .unwrap();
+        let answer = |response: Response| async move {
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        let not_loaded = answer(health(&runtime, &app).await).await;
+        assert_eq!(
+            not_loaded,
+            (503, r#"{"detail":"Tokenizer is not loaded yet"}"#.into())
+        );
+        app.tokenizer_registry
+            .load("id", "m", "src", || async {
+                Ok(Arc::new(crate::tokenizer::MockTokenizer::new())
+                    as Arc<dyn crate::tokenizer::traits::Tokenizer>)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            answer(health(&runtime, &app).await).await,
+            (200, r#"{"status":"ok"}"#.into())
+        );
+        Python::attach(|py| runtime.bridge.bind(py).setattr("healthy", false)).unwrap();
+        let unhealthy = answer(health(&runtime, &app).await).await;
+        assert_eq!(
+            unhealthy,
+            (503, r#"{"detail":"Engine workers unavailable"}"#.into())
+        );
+
+        let failed = answer(engine_route(&runtime, "/debug/cache_stats".into()).await).await;
+        assert_eq!(
+            failed,
+            (
+                500,
+                r#"{"detail": "Failed to get cache statistics: /debug/cache_stats"}"#.into()
+            )
+        );
     }
 
     #[tokio::test]
