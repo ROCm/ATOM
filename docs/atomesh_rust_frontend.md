@@ -138,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `metrics`, `engine_route`, the step flush and the per-request series; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `metrics`, `engine_route`, the step flush and the per-request series; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check, a Jinja template's reasoning switch) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -211,6 +211,15 @@ mesh's gRPC routing already runs.
   `thinking` / `reasoning_effort` resolved by the encoder's own rules
   (V4.1's effort aliases and budgets) and a string `tool_choice` passed to
   the template, as `_chat_completions` does.
+* Jinja-rendered models (Qwen3, MiniMax, ...) take `thinking` /
+  `reasoning_effort` as `_chat_completions` hands them over under the chat
+  rules: on or off under the template's own switch, which `TokenBridge`
+  finds at startup as the OpenAI server does (`resolve_reasoning_toggle`:
+  `enable_thinking` for Qwen3, `thinking_mode` for MiniMax-M3), a named
+  effort or budget as `thinking_effort`, and a string `tool_choice` as a
+  template kwarg (`chat_render::apply_template_controls`). The request's
+  `reasoning_effort` no longer reaches the template as it is, as on the
+  OpenAI server.
 * Usage with `cached_tokens` (the engine's prefix-cache hit); a chat's also
   with `prompt_tokens_details.cached_tokens` and, not streamed, `ttft_s` /
   `tpot_s` / `latency_s` (`num_choices` past one), timed as `api_server.py`
@@ -253,7 +262,8 @@ Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
 affinity, the K3 tool-call refusal, the engine routes, the per-request
 series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
-engine route against a Python bridge); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
+engine route against a Python bridge); `chat_render.rs` (a Jinja chat's
+controls); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
 submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
 Python's); `reasoning/kimi_k3.rs` (the K3 channels);
@@ -263,7 +273,6 @@ Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 
 | Phase | Work |
 |---|---|
-| P1 | ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
 | P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
@@ -294,10 +303,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   the serving engines' copy of the encoder, without them, and `chat_render`
   puts them back (`tests/fixtures/chat_render/deepseek_v32_tools.json`, from
   the checkpoint's own encoder).
-* `thinking` / `reasoning_effort` reach DeepSeek V3.2 / V4 / V4.1 and Kimi-K3
-  as ATOM resolves them; a Jinja-rendered model (Qwen3, ...) takes its switch through
-  `chat_template_kwargs`. `reasoning_effort` is a string in the mesh's typed
-  request, so an integer budget goes through `thinking.effort`.
+* `reasoning_effort` is a string in the mesh's typed request, so an integer
+  budget goes through `thinking.effort`.
 * The mesh's typed request refuses what the OpenAI server accepts: an
   integer `reasoning_effort`, `top_k: 0`, a tool without `parameters`.
 * `/metrics`: see [Metrics](#metrics) for what is timed differently.

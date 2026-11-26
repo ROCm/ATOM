@@ -51,6 +51,7 @@ from atom.entrypoints.openai.chat_encoders import (
     chat_template_source,
     load_custom_message_encoder,
     render_probe_prompt,
+    resolve_reasoning_toggle,
 )
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
 from atom.entrypoints.openai.pd_handoff import (
@@ -94,8 +95,9 @@ EARLY_HANDOFF_REFUSAL = (
 class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
     the OpenAI server reads it: its message encoder (the output cap
-    `deployment_metadata` takes), its tool-call format, and the reasoning
-    opener a prompt can end on. Rust renders the chats themselves."""
+    `deployment_metadata` takes), its tool-call format, the reasoning
+    opener a prompt can end on, and the template's reasoning switch. Rust
+    renders the chats themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -106,6 +108,11 @@ class ChatFormat:
             tool_call_parser, tokenizer, self.encoder, model=model
         )
         self.checks_tool_call_grammar = self.holds_tool_calls(self.tool_parser_cls)
+        # The kwarg that switches a Jinja template's reasoning
+        # (`resolve_reasoning_toggle`); Rust knows each encoder's own.
+        self.reasoning_toggle = (
+            None if self.encoder is not None else resolve_reasoning_toggle(tokenizer)
+        )
         if not self.checks_tool_call_grammar:
             return
         source = chat_template_source(tokenizer, self.encoder)
@@ -181,6 +188,11 @@ class TokenBridge:
         self._format = ChatFormat(tokenizer, model, tool_call_parser)
         # Read by Rust: hand `submit_batch` a chat's body to check its tool calls.
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
+        # Read by Rust: `thinking` / `reasoning_effort` go to a Jinja template
+        # under this kwarg, as `_chat_completions` passes them; JSON
+        # `[name, off, on]`, or None where the template has no switch.
+        toggle = self._format.reasoning_toggle
+        self.reasoning_toggle = json.dumps(list(toggle)) if toggle else None
         # What `tool_choice: "required"` holds a chat's output to: the
         # tool-call channel of the model's format, where it defines one (K3's).
         self._required_channel = required_call_channel(

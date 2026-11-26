@@ -63,7 +63,11 @@ use crate::{
             pipeline::{AtomOutput, Pipeline},
         },
         ingress::InferenceEnvelope,
-        prepare::{generation_payload::GenerationPayload, inference::ParsedInference},
+        prepare::{
+            chat_render::{apply_template_controls, ReasoningToggle},
+            generation_payload::GenerationPayload,
+            inference::ParsedInference,
+        },
         RouterTrait,
     },
 };
@@ -88,6 +92,9 @@ pub struct AtomBridgeRuntime {
     pub(crate) prompt_hash_block_size: usize,
     /// The `Content-Type` of the engine's `/metrics` (`TokenBridge.metrics`).
     pub(crate) metrics_content_type: String,
+    /// The kwarg that switches a Jinja template's reasoning
+    /// (`TokenBridge.reasoning_toggle`), if it has one.
+    pub(crate) reasoning_toggle: Option<ReasoningToggle>,
 }
 
 impl AtomBridgeRuntime {
@@ -111,6 +118,19 @@ impl AtomBridgeRuntime {
         let metrics_content_type = bridge
             .getattr("metrics_content_type")?
             .extract::<String>()?;
+        let reasoning_toggle = bridge
+            .getattr("reasoning_toggle")?
+            .extract::<Option<String>>()?
+            .map(|raw| {
+                serde_json::from_str::<(String, Value, Value)>(&raw)
+                    .map(|(name, off, on)| ReasoningToggle { name, off, on })
+                    .map_err(|e| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "reasoning_toggle must be JSON [name, off, on]: {e}"
+                        ))
+                    })
+            })
+            .transpose()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -128,6 +148,7 @@ impl AtomBridgeRuntime {
             end_token_ids,
             prompt_hash_block_size,
             metrics_content_type,
+            reasoning_toggle,
         })
     }
 
@@ -284,6 +305,17 @@ pub(crate) fn sent_prompt_token_ids() -> Option<Arc<Vec<u32>>> {
         .flatten()
 }
 
+/// The chat fields ATOM's server hands a Jinja template besides its
+/// `chat_template_kwargs` (`apply_template_controls`), as they appear in a
+/// JSON body: a chat naming one is read as sent.
+const TEMPLATE_CONTROL_KEYS: [&[u8]; 3] =
+    [b"\"thinking\"", b"\"reasoning_effort\"", b"\"tool_choice\""];
+
+fn names_any(body: &[u8], keys: &[&[u8]]) -> bool {
+    keys.iter()
+        .any(|key| memchr::memmem::find(body, key).is_some())
+}
+
 tokio::task_local! {
     /// What a request carries besides its typed body, for the dispatcher.
     /// Set around each request's pipeline, which dispatches on the same task.
@@ -398,11 +430,7 @@ impl RequestExtras {
             extras.data_parallel_rank = body.data_parallel_rank.map(i64::from);
         }
         let keeps_chat_body = keeps_chat_body && matches!(request.parsed, ParsedInference::Chat(_));
-        if !keeps_chat_body
-            && !RAW_KEYS
-                .iter()
-                .any(|key| memchr::memmem::find(&request.body, key).is_some())
-        {
+        if !keeps_chat_body && !names_any(&request.body, &RAW_KEYS) {
             return Ok(extras);
         }
         let raw = serde_json::from_slice::<Map<String, Value>>(&request.body)
@@ -749,7 +777,9 @@ impl RouterTrait for AtomBridgeRouter {
         _app: &Arc<AppContext>,
     ) -> Response {
         let arrived_at = Instant::now();
-        let extras = match RequestExtras::read(&request, self.keeps_chat_body()) {
+        let keeps_chat_body = self.keeps_chat_body()
+            || (!self.renders_with_encoder() && names_any(&request.body, &TEMPLATE_CONTROL_KEYS));
+        let extras = match RequestExtras::read(&request, keeps_chat_body) {
             Ok(extras) => RequestExtras {
                 arrived_at: Some(arrived_at),
                 ..extras
@@ -855,9 +885,15 @@ impl RouterTrait for AtomBridgeRouter {
         let mut extras = RequestExtras::current();
         // The chat as the client sent it, tool_choice included (K3's template
         // reads it), before the rewrite below. A chat reaching here without
-        // its body (not through `route_inference`) is read from the typed one.
+        // its body (not through `route_inference`) is read from the typed one
+        // where it names `reasoning_effort`. Not for its `tool_choice`: the
+        // parse's `normalize()` writes one into every chat with tools, which
+        // `_chat_completions` would not hand the template, and a chat whose
+        // client sent one kept its body in `route_inference`.
+        let names_template_controls =
+            !self.renders_with_encoder() && body.reasoning_effort.is_some();
         let chat_body = extras.chat_body.take().or_else(|| {
-            if !self.keeps_chat_body() {
+            if !self.keeps_chat_body() && !names_template_controls {
                 return None;
             }
             let typed = serde_json::to_value(&body).ok()?;
@@ -869,6 +905,22 @@ impl RouterTrait for AtomBridgeRouter {
             extras.chat_json = chat_body
                 .as_deref()
                 .map(|chat| Value::Object(chat.clone()).to_string());
+        }
+        if !self.renders_with_encoder() {
+            // The template takes `thinking` / `reasoning_effort` as ATOM's
+            // server hands them over (`thinking_effort`, under its switch),
+            // not the request's `reasoning_effort` as it is.
+            if let Some(sent) = chat_body.as_deref() {
+                let kwargs = body
+                    .chat_template_kwargs
+                    .get_or_insert_with(Default::default);
+                if let Err(e) =
+                    apply_template_controls(kwargs, sent, self.runtime.reasoning_toggle.as_ref())
+                {
+                    return error::bad_request("invalid_request", e);
+                }
+            }
+            body.reasoning_effort = None;
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
         extras.tool_choice_required = matches!(
@@ -996,6 +1048,7 @@ class Bridge:
     end_token_ids = []
     prompt_hash_block_size = 0
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
+    reasoning_toggle = '[\"enable_thinking\", false, true]'
     healthy = True
 
     def is_healthy(self):
@@ -1021,6 +1074,14 @@ class Bridge:
             AtomBridgeRuntime::from_bridge(bridge, "m".into(), None)
         })
         .unwrap();
+        assert_eq!(
+            runtime.reasoning_toggle,
+            Some(ReasoningToggle::new(
+                "enable_thinking",
+                json!(false),
+                json!(true)
+            ))
+        );
         let answer = |response: Response| async move {
             let status = response.status().as_u16();
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
