@@ -81,12 +81,8 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
     # sampling + verification (outtok / verdict / anc written by CTA 0 after its last handoff) on the ROWS x CPR sampling
     # CTAs; the draft context KV on the others meanwhile (it sat inside the sampling's exchanges, on its critical path:
     # ctx0 12.1 + wkv 4.6 us, ktrace gapS; on 64 CTAs it takes ~29-36 us, fixture ctx64.py)
-    if b < SF.ROWS * SF.CPR:
-        SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
-                          [r + i64(SOFF) for r in recv], rank, 1, tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
-                          tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
-                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'])
-    else:
+    # (brswap) the draft-context CTAs' branch first: the sampling CTAs' code placed after the ctx split's
+    if b >= SF.ROWS * SF.CPR:
         if fx.const_expr(ctx is not None):
             # (ctx TP, with the step epoch) main_proj split over the ranks, its columns exchanged in the receive halves
             CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), SF.ROWS * SF.CPR, CX.CTAS - SF.ROWS * SF.CPR, kv_fp4,
@@ -96,6 +92,11 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         if b == SF.ROWS * SF.CPR:
             SPF.dpre_global(tc + i64(LY.SAMPLE), t, tptr(tp, 'sparam'), P['dids'], tptr(tp, 'qids'), tptr(tp, 'prow'),
                             P['sids'], P['s2'])
+    else:
+        SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
+                          [r + i64(SOFF) for r in recv], rank, 1, tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
+                          tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
+                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'])
     # done: the verify's outputs reach the rest of this launch (one launch: the draft entry reads them); a launch that
     # ends here leaves them to stream order (the draft launch, the host's copies after its end event)
     if fx.const_expr(done):
