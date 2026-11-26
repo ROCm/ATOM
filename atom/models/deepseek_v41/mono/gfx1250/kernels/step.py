@@ -80,6 +80,12 @@ IPF_KB = 32           # instruction prefetch (KB) before the fronts / the MoE
 FPF_SPLIT = True      # (front prefetch layout; the step build does not prefetch the front weights)
 
 
+
+def _m24c(v):   # (m24) an i32 constant operand for llvm.amdgcn.s.setreg
+    from flydsl.expr import arith as _ar
+    from flydsl.expr.typing import T as _T
+    return _ar.unwrap(_ar.constant(v, type=_T.i32))
+
 def fptr(fp, name):
     """Pointer `name` from the table (wave-uniform: a scalar load, scalar cache)."""
     return hx.sload64(fp + i64(FPTRS.index(name) * 8))
@@ -222,11 +228,11 @@ def atab(fp, name, off=None):
     return f
 
 
-def iprefetch(kb, kb0=0):
+def iprefetch(kb, kb0=0, nl=31):
     """Instruction prefetch of the next `kb` KB of code (from `kb0` KB on; s_prefetch_inst_pc_rel, 4 KB a request),
     issued before a handoff so the stage after it starts warm (the layer loop is larger than the instruction cache)."""
     for off in range(kb0 * 1024, kb * 1024, 4096):
-        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
+        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, {nl}", "", has_side_effects=True)
 
 
 # (engentry) lflags of the rows before the Engram layers (kept with 128: the layer's kv / gate conditions unchanged):
@@ -278,6 +284,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
             DRS = (seg_kind & 4) != 0
+            if fx.const_expr(DRS):   # (mdr) MODE[24] = 1 at the draft segment's entry only; the target never sets it
+                llvm.call_intrinsic(None, "llvm.amdgcn.s.setreg", [_m24c(1537), _m24c(1)], [], [])   # (m24)
             FIRST_LY = -1
             if fx.const_expr(si == 0 and part != "draft"):
                 if (lo == 0) & (wv < 8):   # (split: only the launch that starts the step)
@@ -1068,7 +1076,7 @@ def layer_part(E, Ly, part):
                           postcnt=lc + i64(LY.FFN_POST), norm_eps=D.RMS_EPS, scores=fptr(fp, "plog"),
                           tag=hx.epoch32(tep, Ly, 1), gate_pre=True, ne=RNE, **fpf,
                           **(dict(rflag=plog(FS.RFL_OFF) + i64(par) * 1024) if FS.RFLAG and not RTK else {})), TR)
-    S.iprefetch(28)
+    S.iprefetch(28, nl=31)
     if b < FS.NOWN:   # every owner's mix partials: one copy of the code (it was inlined at 3 call sites, ~800
         # instructions each); the router CTAs' after their router (R'' kept in LDS past the router's)
         tq7 = hx.opaque_v(fx.thread_idx.x)
@@ -1093,7 +1101,7 @@ def layer_part(E, Ly, part):
               x1g=plog(X1F), part2=plog(P2F), norm_eps=D.RMS_EPS,
               NP=TR * RTOPK, topk=RTOPK, wts=fptr(fp, "wts"), wts_lds=True, x8=fptr(fp, "fx8"), xs=fptr(fp, "fxs"),
               xflag=plog(V3F0 + F_X[0]) + i64(par) * 4096, xtag=hx.epoch32(tep, Ly, F_X[1]), **fpf)
-    S.iprefetch(16)
+    S.iprefetch(16, nl=31)
     shc, rr_, ss_ = MS.rslot(b)
     if shc:   # the shared expert's UG (all rows), then (6 of them) the FFN mix sums + Sinkhorn
         FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),

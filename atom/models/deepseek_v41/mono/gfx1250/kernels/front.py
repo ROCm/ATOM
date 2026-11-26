@@ -572,11 +572,11 @@ def xdpp(v, m):
                                     I32(0xF).ir_value(), (fx.Int32(0) != fx.Int32(0)).ir_value()], [], []))
 
 
-def ipf(kb):
+def ipf(kb, nl=31):
     """instruction prefetch of the next kb KB of code (as step.iprefetch): issued before a wait, so the code after
     it runs warm (the layer loop is larger than the instruction cache; cold fetches under the MoE weight stream are slow)."""
     for off in range(0, kb * 1024, 4096):
-        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, 31", "", has_side_effects=True)
+        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {off}, null, {nl}", "", has_side_effects=True)
 
 
 def _tree(v, f):
@@ -684,7 +684,7 @@ def router_v2(c, TR):
         for e in range_constexpr(EPR_):
             for j in range_constexpr(3):
                 hx.lstore(sm + GL_OFF + e * GL_STR + q[j] * 16, G[e][j], align=16)
-    ipf(16)
+    ipf(16, nl=31)
     if fx.const_expr(SELFN and "pflag" in c):   # (v3 e9) the 256 owners' LL flags
         hx.wait_flags(c["pflag"], 160, c["ptag"], w, l, 11, backoff=True)
     else:
@@ -907,7 +907,7 @@ def topk_v3(c, TR, pid_off, wts_off, write_ids):
     if w < TR:
         row = w
         bias = c["bias"] if "bias" in c else [hx.gload(c["gbias"] + i64(l + 32 * i) * 4, F32) for i in range(NI_)]
-        ipf(16)   # (the top-k and the union after it)
+        ipf(16, nl=31)   # (the top-k and the union after it)
         sw = scores_batch(c["scores"] + i64(row * NE_ + l) * 8, c["tag"], NI_)
         ks = []
         for i in range_constexpr(NI_):
@@ -969,7 +969,7 @@ def topk_take(c, NP, pid_off, wts_off):
     if w == 0:
         K = (NP + 31) // 32
         ad = [c["tkpub"] + i64(fx.min(l + 32 * k, I32(NP - 1))) * 16 for k in range(K)]
-        ipf(16)   # (the union and the UG after it)
+        ipf(16, nl=31)   # (the union and the UG after it)
         t0 = hx.clock()
         pg = [hx.peek(ad[k]) for k in range(K)] + [hx.peek(ad[k] + i64(8)) for k in range(K)]
         bad = I32(0)
