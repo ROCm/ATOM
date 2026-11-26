@@ -356,28 +356,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         b1, rem1 = crossing(sm, t, target)
         hx.lstore(sm + t * 4, F32(0.0))
         hx.bar()
+        # (p2a0) one histogram level: the threshold is the crossing bin's lower edge (the whole bin b1 kept). Precision R / NB
+        # (1/16 nat) instead of R / NB^2; the second pass (sub-histogram, rec2, handoff, the X2 exchange) is gone. Not bit-exact.
         lo2 = lo1 + F32(b1) * F32(R / NB)
-        sc2 = F32(NB * NB / R)
-        for kk in range(PT):
-            z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
-            if (b1 >= 0) & (z >= lo2):
-                bi = fx.min(I32((z - lo2) * sc2), I32(NB - 1))
-                if (z < lo2 + F32(R / NB)) | (b1 == NB - 1):
-                    hx.latomic_add_f32(sm + bi * 4, expf(z - M))
-        hx.bar()
-        if act:
-            hx.gstore(rec2 + (i64(row * CPR + c) * NB + i64(t)) * 4, hx.lload(sm + t * 4, F32))
-        handoff(cnt + i64(8), t, NCT)
-        # P3: threshold, Gumbel-max over the kept set; + the nucleus mass and z(x_k)
-        hs = F32(0.0)
-        for q in range_constexpr(CPR):
-            hs = hs + hx.gload(rec2 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
-        hx.lstore(sm + t * 4, hs)
-        hx.bar()
-        xchg_hist(recv, rank, 2, row, c, t, sm, tag0 + 2, mid=_ctxmid(ctxp, 2))
-        suffix_scan(sm, t)
-        b2, rem2 = crossing(sm, t, rem1)
-        th = (b1 < 0).select(F32(NEG), lo2 + F32(fx.max(b2, I32(0))) * F32(R / (NB * NB)))
+        th = (b1 < 0).select(F32(NEG), lo2)
         th = greedy.select(F32(NEG), th)
         if t == 0:
             hx.lstore(sm + 2048, I64MIN())
