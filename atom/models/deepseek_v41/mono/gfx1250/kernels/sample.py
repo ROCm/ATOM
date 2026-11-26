@@ -221,6 +221,40 @@ def _dpre_pn(b, t, sm, prow):
 
 
 @ASTRewriter.transform
+def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
+    """(x1s) xchg_hist with the row's pushes from its first CTA alone (all 86 units, t < 86; was 1/CPR of them on each of
+    the row's CTAs: every sending wave waits its remote stores' address translation, s_wait_xcnt, 192 CTAs at once); the
+    receive / sum unchanged on every CTA (the same units, values and order: bit-identical)."""
+    if (c == 0) & (t < 86):
+        vs = []
+        for k in range_constexpr(3):
+            bi = fx.min(t * 3 + k, I32(NB - 1))
+            vv = hx.lload(sm + bi * 4, F32)
+            vs.append((t * 3 + k < NB).select(vv, F32(0.0)).bitcast(I32))
+        v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
+        for o in range_constexpr(4):
+            if fx.const_expr(o != rank):
+                hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
+    hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
+    for it in range_constexpr(2):
+        idx = t + it * 256
+        src = idx // 86
+        u = idx % 86
+        if (idx < 4 * 86) & (src != rank):
+            got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
+            for k in range_constexpr(3):
+                if u * 3 + k < NB:
+                    hx.lstore(sm + HB + (src * NB + u * 3 + k) * 4, got[k])
+    hx.bar_lds()
+    tot = hx.lload(sm + HB + t * 4, F32)
+    for o in range_constexpr(1, 4):
+        tot = tot + hx.lload(sm + HB + (o * NB + t) * 4, F32)
+    hx.bar()
+    hx.lstore(sm + t * 4, tot)
+    hx.bar()
+
+
+@ASTRewriter.transform
 def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank, tag0, sp, qlog, dids, prow, outtok,
                   verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None):
     t = hx.opaque_v(t)
@@ -439,7 +473,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hs = hs + hx.gload(rec1 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
         hx.lstore(sm + t * 4, hs)
         hx.bar()
-        xchg_hist(recv, rank, 1, row, c, t, sm, tag0 + 1, mid=_ctxmid(ctxp, 1))
+        _xchg_hist_x1s(recv, rank, 1, row, c, t, sm, tag0 + 1)
         suffix_scan(sm, t)
         b1, rem1 = crossing(sm, t, target)
         hx.lstore(sm + t * 4, F32(0.0))
