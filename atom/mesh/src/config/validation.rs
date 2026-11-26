@@ -88,6 +88,13 @@ mod moriio_tests {
         assert!(
             ConfigValidator::validate_compatibility(&write_config(&["http://p:8000"])).is_err()
         );
+        let mut zero_port = valid.clone();
+        zero_port
+            .vllm_moriio_peers
+            .get_mut("http://d:8000")
+            .unwrap()
+            .notify_port = 0;
+        assert!(ConfigValidator::validate_compatibility(&zero_port).is_err());
         let mut dp = valid.clone();
         dp.dp_aware = true;
         assert!(ConfigValidator::validate_compatibility(&dp).is_err());
@@ -459,6 +466,15 @@ impl ConfigValidator {
                         reason: format!(
                             "MoRI-IO WRITE needs --vllm-moriio-peer for every worker; missing {}",
                             missing.join(", ")
+                        ),
+                    });
+                }
+                if let Some((url, _)) = config.vllm_moriio_peers.iter().find(|(_, peer)| {
+                    peer.host.is_empty() || peer.handshake_port == 0 || peer.notify_port == 0
+                }) {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: format!(
+                            "MoRI-IO WRITE peer for {url} needs a host and nonzero ports"
                         ),
                     });
                 }

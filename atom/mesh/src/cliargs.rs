@@ -803,6 +803,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moriio_peers_group_by_url_and_reject_bad_entries() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let peers = parse_moriio_peers(&args(&[
+            "http://10.0.0.1:8100",
+            "6301",
+            "6501",
+            "http://10.0.0.2:8200",
+            "7301",
+            "7501",
+        ]))
+        .unwrap();
+        assert_eq!(
+            peers["http://10.0.0.2:8200"],
+            MoriioPeerAddr {
+                host: "10.0.0.2".into(),
+                handshake_port: 7301,
+                notify_port: 7501,
+            }
+        );
+        assert_eq!(peers.len(), 2);
+        for bad in [
+            args(&["http://10.0.0.1:8100", "0", "6501"]),
+            args(&["http://10.0.0.1:8100", "6301", "70000"]),
+            args(&["not-a-url", "6301", "6501"]),
+            args(&["http://10.0.0.1:8100", "6301"]),
+            args(&[
+                "http://10.0.0.1:8100",
+                "6301",
+                "6501",
+                "http://10.0.0.1:8100",
+                "6302",
+                "6502",
+            ]),
+        ] {
+            assert!(parse_moriio_peers(&bad).is_err(), "{bad:?}");
+        }
+        let cli = Cli::parse_from([
+            "atomesh",
+            "--vllm-moriio-peer",
+            "http://p:8100",
+            "6301",
+            "6501",
+            "--vllm-moriio-peer",
+            "http://d:8200",
+            "7301",
+            "7501",
+        ]);
+        assert_eq!(
+            parse_moriio_peers(&cli.router_args.vllm_moriio_peer)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn route_log_sample_rate_must_be_a_fraction() {
         let parse = |rate: &str| {
             CliArgs::try_parse_from(["atomesh", &format!("--route-log-sample-rate={rate}")])
