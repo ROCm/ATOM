@@ -352,28 +352,13 @@ class SingleStepRunner(StepInputs):
     def launch(self, input_ids, forward_context, batch=None) -> None:
         self.launch_draft()   # (a step whose draft no hook launched: before this step's target, in stream order)
         self._out_slot ^= 1
-        # the previous step's STOP copy (done long before: its output D2H waited for it; never waited for while a graph
-        # captures -- the check then runs at the next eager launch)
+        # the previous step's first launch done (``verify_ready``: its outputs and the pinned inputs it read are free; never
+        # waited for while a graph captures). Its STOP word and stamps, copied behind it on the verify stream, are checked
+        # just before this step's launch (below): those copies wait for GPU room behind the running draft launch, and this
+        # step's host preparation, which needs none of them, now runs meanwhile (CT2 ktrace, a 16-wave draft head: the
+        # draft end -> next target gap 55.5 -> 31.9 us; the 8-wave head's unchanged)
         if not torch.cuda.is_current_stream_capturing():
-            self._stop_ready.synchronize()
-        stop = int(self._stop_host[0])
-        # the previous target launch's GPU time, prep's entry to its last CTA's exit (its stamps were copied with the STOP
-        # word, waited for just above: a hung launch still blocks there, as its end event did; a timed-out poll ends it)
-        if self._ts_owed and not torch.cuda.is_current_stream_capturing():
-            self._ts_owed = False
-            ts = self._ts_host
-            ms = (int(ts[1:].max()) - int(ts[0])) / 1e5   # (steady counter: 100 MHz)
-            if ms > 18000.0:   # (a timed-out poll costs >= POLL_TICKS = 20 s; the first launch's module-load rank skew stays below it)
-                raise RuntimeError(
-                    f"V4.1 single-launch step: a step took {ms:.0f} ms on the GPU (a device poll timed out, "
-                    f"rank {self.rank}); its outputs are invalid"
-                )
-        if stop != 0:
-            # a step's poll timed out (a peer's message never came): its outputs are not this step's; stop the run
-            raise RuntimeError(
-                f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, "
-                f"rank {self.rank}); the step's outputs are invalid"
-            )
+            self.verify_ready.synchronize()
         rows = input_ids.numel()
         if not self.prepare(rows):
             raise MonoUnsupported(f"single-launch step: {rows} rows")
@@ -418,6 +403,28 @@ class SingleStepRunner(StepInputs):
         adv = self._adv = bool(self._adv_next) and md.served_by_round is RoundService.DEVICE
         self._adv_next = False
         gk = (rows, adv)
+        # the previous step's STOP copy (never waited for while a graph captures -- the check then runs at the next eager
+        # launch), before this step's launch
+        if not torch.cuda.is_current_stream_capturing():
+            self._stop_ready.synchronize()
+        stop = int(self._stop_host[0])
+        # the previous target launch's GPU time, prep's entry to its last CTA's exit (its stamps were copied with the STOP
+        # word, waited for just above: a hung launch still blocks there, as its end event did; a timed-out poll ends it)
+        if self._ts_owed and not torch.cuda.is_current_stream_capturing():
+            self._ts_owed = False
+            ts = self._ts_host
+            ms = (int(ts[1:].max()) - int(ts[0])) / 1e5   # (steady counter: 100 MHz)
+            if ms > 18000.0:   # (a timed-out poll costs >= POLL_TICKS = 20 s; the first launch's module-load rank skew stays below it)
+                raise RuntimeError(
+                    f"V4.1 single-launch step: a step took {ms:.0f} ms on the GPU (a device poll timed out, "
+                    f"rank {self.rank}); its outputs are invalid"
+                )
+        if stop != 0:
+            # a step's poll timed out (a peer's message never came): its outputs are not this step's; stop the run
+            raise RuntimeError(
+                f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, "
+                f"rank {self.rank}); the step's outputs are invalid"
+            )
         g = self._graphs.get(gk)
         if g is not None and g[0] == key:
             g[1].replay()
