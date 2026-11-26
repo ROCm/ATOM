@@ -647,7 +647,7 @@ def layer_part(E, Ly, part):
             tq5 = hx.opaque_v(fx.thread_idx.x)
             if tq5 == 0:
                 hx.wait_count(lc + i64(LY.SINK_DONE), 1, 15)
-            hx.bar()
+            hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
             FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), ylds=sm + FLO + Y2L,
                                    R=fptr(fp, "Rout"), Rout=fptr(fp, "aRout"), x1g=plog(X1A),
                                    pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"),
