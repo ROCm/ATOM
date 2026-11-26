@@ -639,12 +639,9 @@ def layer_part(E, Ly, part):
             pf_rows(ltab(fp, Ly, "anw")() + i64(b) * 128, 128, 1, 128, t)
 
         # ---- end: a device handoff only before the head and around the tap layers
-        if lastL | lfl(16):
+        # (tapd) a device handoff only after the last layer: the draft context taps run in the next layer (part 0)
+        if lastL:
             handoff(lc + i64(LY.LAYER_END), t, True)
-        if fx.const_expr(not DRS):   # (c1 code size) the draft rows' lflags are 0: no taps in the draft launch
-            if lfl(16):   # the draft context taps (before the next layer's post rewrites aRout)
-                CX.stage_tap1(dict(t=hx.opaque_v(fx.thread_idx.x), b=b, aux8=fptr(fp, "aux8"), auxs=fptr(fp, "auxs")),
-                              TR, Ly - (NL - 4), fptr(fp, "aRout"))
         return
 
 
@@ -1011,6 +1008,19 @@ def layer_part(E, Ly, part):
                                   hsc=ltab(fp, Lp, "ahsc")(), hbs=ltab(fp, Lp, "ahbs")(), npre=fptr(fp, "anpre"),
                                   npost=fptr(fp, "anpost"), ncomb=fptr(fp, "ancomb"), rms_eps=D.RMS_EPS, hc_eps=1e-6,
                                   cnt3=lc + i64(AMIX_L1), done=lc + i64(ASINK)))
+
+    # (tapd) the previous layer's draft context tap (its output aRout, read before this layer's attention post rewrites it)
+    # on CTAs RCTA0 .. RCTA0 + 3 (router CTAs: idle from here to their router's gate rows), past its 160 owners' apflags
+    if fx.const_expr(not DRS):
+        if hx.unlikely(newA & ((ltab(fp, Lp, "lflags")() & fx.Int64(16)) != fx.Int64(0)) & (b >= FS.RCTA0) & (b < FS.RCTA0 + 4)):
+            tqp = hx.opaque_v(fx.thread_idx.x)
+            tfl, ttg = flag(F_AP, Ly)   # (re-made here: apfl / aptg kept live past A cost SGPR spills)
+            hx.wait_flags(tfl, FS.NOWN, ttg, tqp // 32, tqp % 32, 9)
+            if tqp // 32 == 0:   # (tapd2) the acquire the original tap had from its LAYER_END handoff: aRout loads see this round
+                hx.acquire_se()
+            hx.bar()
+            CX.stage_tap1(dict(t=tqp, b=b - FS.RCTA0, aux8=fptr(fp, "aux8"), auxs=fptr(fp, "auxs")), TR, Lp - (NL - 4),
+                          fptr(fp, "aRout"))
 
     # ---- wo_a by head (dflag -> wflag), head fold (-> eflag), wo_b 160 x 32 (eflag), TP1 -> y1
     v3e = dict(wpart=c["ypart"], wflag=wfl, wtag=wtg, NDF=DCT)
