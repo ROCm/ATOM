@@ -1210,7 +1210,8 @@ CTAS_R = 240                       # routed CTAs
 DRED = 254000                      # LDS: the down's 7 x 128 f32 partials, then 64 packed words
 SHDL = 110000                      # LDS: this CTA's shared-expert down slice (8 tiles x 5 K steps x UNIT8 = 87040 B)
 NSHD = 8 * DNU * UNIT8 // 16       # its 16-byte chunks
-DNPD = 2                           # routed down tiles in flight a wave (2: with the body's waves_per_eu 4, step.WAVES_PER_EU)
+DNPD = 3                           # routed down tiles in flight a wave (2: with the body's waves_per_eu 4, step.WAVES_PER_EU)
+DNPRE = 2                          # (dnpre, gradient) K units of the last in-flight tile issued before the MID wait (DNU: all), the rest after it
 TP_TG = 40960
 KB = 8                             # UG K steps in flight a wave
 SHT, SHT_MAX = 4 * NUG, 5          # the shared UG's 72 16-row tiles (8 gate + 8 up rows = 8 MID cols); tiles a shared CTA (4, 5)
@@ -1412,13 +1413,13 @@ def dn_row(c, s):
             pa = ((hx.lload(sm + O_LST + (e * MAXTOK + l % 16) * 4, I32) == p) & (l % 16 < ne_)).select(l % 16, I32(-1))
             pos = ufl(_rv_wmax(pa))
 
-        def tile_loads(j):
+        def tile_loads(j, k0=0, k1=DNU):
             tt = s * 8 + j0 + j
             wb = c["w2"] + i64(e) * W2_E + i64(tt) * W2_TS
             sb = c["s2"] + i64(e) * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
-            return [lda(wb + i64(ks * 1024), sb + i64(ks * 128), lo) for ks in range(DNU)]
+            return [lda(wb + i64(ks * 1024), sb + i64(ks * 128), lo) for ks in range(k0, k1)]
 
-        ops = [tile_loads(j) for j in range(DNPD)]
+        ops = [tile_loads(j) for j in range(DNPD - 1)] + [tile_loads(DNPD - 1, 0, DNPRE)]   # (dnpre) the last tile part
         if fx.const_expr("udir" in c):   # the pick's MID row from its LL words -> this wave's LDS row
             pal = sm + PAL + wr * PALW
             if fx.const_expr(H16):   # (the pick's main wave polls it, its helper waits the row's LDS tag)
@@ -1435,6 +1436,8 @@ def dn_row(c, s):
             mrow = c["mid8"] + i64(ui * MAXTOK + pos) * MROW
             crow = c["midc"] + i64(ui * MAXTOK + pos) * CROW
             B = [ldb_g(mrow, crow, ks, l) for ks in range(DNU)]
+        if fx.const_expr(DNPRE < DNU):   # (dnpre) the last in-flight tile's other K units, after the MID wait
+            ops = ops[:DNPD - 1] + [ops[DNPD - 1] + tile_loads(DNPD - 1, DNPRE, DNU)]
         sched_barrier()
         for j in range_constexpr(NT):
             aq = ops[j % DNPD]
