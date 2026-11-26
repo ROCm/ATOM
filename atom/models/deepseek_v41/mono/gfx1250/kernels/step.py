@@ -308,7 +308,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                     CX.stage_block_state(dict(t=t, b=b, aid=fptr(fp, "tids"), emb=fptr(fp, "emb"), noise=fptr(fp, "noise"),
                                               R=fptr(fp, "dR"), y=fptr(fp, "dy"), pre=fptr(fp, "dpre"), post=fptr(fp, "dpost"),
                                               comb=fptr(fp, "dcomb")), TR, 1)
-                    handoff(TCNT + i64(LY.TARGET_STATE), t, False)
+                    handoff(TCNT + i64(LY.TARGET_STATE), t, False, wait=lambda: b < FS.FRONT_CTAS)   # (eks) only the front CTAs wait
                     if b < FS.FRONT_CTAS:
                         entry_front(fp, sm, b, TENTRY_ROW, FS.NE, FS.TOPK, last=True)   # (v2) R -> aRout for layer 0's column owners
                     # (engentry) the Engram layers' sharded kv (rows ENG_ROWS with ENG_ENTRY) on the CTAs past the front

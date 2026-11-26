@@ -703,23 +703,33 @@ def wait_count(addr, n, site, acq=True):
 
 
 @_ASTR.transform
-def handoff(cnt, t, hdev, n=256, site=None):
+def handoff(cnt, t, hdev, n=256, site=None, wait=None):
     """Device-wide handoff of n CTAs on counter cnt (thread t). hdev: the stages' exchange stores are device-scope ->
     every wave waits its stores, no fences; else every wave waits its stores (the agent release: gfx1250 has no MTYPE NC,
-    so no global_wb) and t0 acquires for the CTA after the count (acquire_se)."""
+    so no global_wb) and t0 acquires for the CTA after the count (acquire_se). wait (optional, a callable returning a
+    CTA-uniform bool, evaluated in t0's branch): only the CTAs where it holds wait for the count; the others arrive
+    (stores drained, counted) and go on (eks)."""
     if fx.const_expr(hdev):
         wait_storecnt0()
         bar()
         if t == 0:
             atomic_add(cnt, 1)
-            wait_count(cnt, n, 4 if site is None else site)
+            if fx.const_expr(wait is None):
+                wait_count(cnt, n, 4 if site is None else site)
+            else:
+                if wait():
+                    wait_count(cnt, n, 4 if site is None else site)
         bar()
     else:   # (GFX12.5) release = every wave's s_wait_storecnt 0 (no global_wb); acquire = t0's SE invalidate
         wait_storecnt0()
         bar()
         if t == 0:
             atomic_add(cnt, 1)
-            wait_count(cnt, n, 5 if site is None else site)   # (its acquire inside)
+            if fx.const_expr(wait is None):
+                wait_count(cnt, n, 5 if site is None else site)   # (its acquire inside)
+            else:
+                if wait():
+                    wait_count(cnt, n, 5 if site is None else site)
         bar()
 
 
