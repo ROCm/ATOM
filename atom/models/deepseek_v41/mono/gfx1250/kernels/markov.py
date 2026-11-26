@@ -42,7 +42,8 @@ ES = RK * 2 + 16                  # LDS row stride of the staged W1 rows (bytes)
 LX = 16 * ES                      # LDS: x_{k-1} ids [8] i32
 LB = LX + 64                      # LDS: per-request CTA best [8] i64
 LP = LB + 64                      # LDS: per-source maxima [4][8] i64
-LDS = LP + 4 * NREQ * 8
+LF = LP + 4 * NREQ * 8            # (mkvd) LDS: this CTA completed the round's count (i32)
+LDS = LF + 16
 MBZ = 16384                       # (M1) LDS: the rows' base logits of every position [TB][256][8] f32 (40 KB)
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
 
@@ -145,15 +146,17 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
             gatomic_max64(best + i64(k * NREQ + t) * 8, hx.lload(sm + LB + t * 8, fx.Int64))
         if t < 32:
             hx.wait_storecnt0()   # (the release of wave 0's atomics, as device.handoff's)
+        # (mkvd) the CTA completing the round's count (its add returns 255) has every CTA's atomic max in best: it pushes the
+        # rank's maxima to every rank (itself included) -- no wait_count poll by CTA 0 on the round's chain
         if t == 0:
-            hx.atomic_add(cnt + i64(k) * 16, 1)
+            hx.lstore(sm + LF, (hx.atomic_add(cnt + i64(k) * 16, 1) == I32(255)).select(I32(1), I32(0)))
+        hx.bar()
         tag = tag0 + k
-        if b == 0:
-            if t == 0:
-                hx.wait_count(cnt + i64(k) * 16, 256, 1)
-            hx.bar()
+        lastc = hx.lload(sm + LF, I32) != I32(0)
+        if lastc:
             if t < NREQ:
-                mine = hx.gload(best + i64(k * NREQ + t) * 8, fx.Int64)
+                hx.acquire_se()
+                mine = hx.gload(best + i64(k * NREQ + t) * 8, fx.Int64, scope="agent")
                 hx.lstore(sm + LP + (rank * NREQ + t) * 8, mine)
                 v = fx.Vector.from_elements([I32(mine & fx.Int64(0xFFFFFFFF)), I32(mine >> 32), I32(0), I32(tag)], I32)
                 for o in range_constexpr(4):
@@ -166,7 +169,7 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                 hx.gstore(qa, fx.Vector.from_elements(zs[:4], F32))
                 hx.gstore(qa + i64(16), fx.Vector.from_elements(zs[4:], F32))
         src = t // NREQ
-        if (t < 4 * NREQ) & ((src != rank) | (b != 0)):
+        if (t < 4 * NREQ) & ((src != rank) | (hx.lload(sm + LF, I32) == I32(0))):
             got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9)
             hx.lstore(sm + LP + t * 8, got[0])
             hx.lstore(sm + LP + t * 8 + 4, got[1])
