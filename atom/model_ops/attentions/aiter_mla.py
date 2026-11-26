@@ -95,6 +95,10 @@ from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
 )
+from atom.model_ops.sparse_mla_work_plan import (
+    plan_whole_rows,
+    whole_row_plan_rows_per_cu,
+)
 from atom.utils import CpuGpuBuffer, envs, upload_numpy
 from atom.utils.block_convert import (
     decompose_slots_triton,
@@ -386,6 +390,115 @@ class AiterMLABackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["MLAAttention"]:
         return MLAAttention
+
+
+def _aiter_sparse_prefill_plan(
+    builder, attn_metadata, num_heads, last_page_lens, work, kv_granularity=None
+) -> None:
+    get_mla_metadata_v1(
+        attn_metadata.sparse_cu_seqlens_q,
+        attn_metadata.sparse_kv_indptr,
+        last_page_lens,
+        num_heads,
+        1,  # nhead_kv
+        True,
+        work["work_meta_data"],
+        work["work_info_set"],
+        work["work_indptr"],
+        work["reduce_indptr"],
+        work["reduce_final_map"],
+        work["reduce_partial_map"],
+        page_size=builder.block_size,
+        dtype_q=builder.dtype_q,
+        dtype_kv=builder.dtype_kv,
+        # No row selects more than index_topk_out keys.
+        kv_granularity=(
+            builder._sparse_prefill_kv_granularity
+            if kv_granularity is None
+            else kv_granularity
+        ),
+        max_seqlen_qo=1,
+        uni_seqlen_qo=1,
+        fast_mode=1,
+        max_split_per_batch=_MLA_SPLIT_BUDGET_AUTO,
+    )
+
+
+def _check_whole_row_plan(
+    builder, attn_metadata, num_heads, last_page_lens, work, ref
+) -> None:
+    """Once a process: hold the first whole-row plan to aiter's, made on
+    ``ref``, copies of the buffers from before either plan, and plan with
+    aiter from then on if they differ (say a card whose workgroup count is
+    not the buffer's)."""
+    _aiter_sparse_prefill_plan(builder, attn_metadata, num_heads, last_page_lens, ref)
+    meta = work["work_meta_data"].view(torch.int64)[:2].tolist()
+    same = meta == [
+        work["work_indptr"].data_ptr(),
+        work["work_info_set"].data_ptr(),
+    ] and all(
+        torch.equal(work[name], ref[name]) for name in work if name != "work_meta_data"
+    )
+    builder._whole_row_plan_checked = True
+    builder._whole_row_plan_ok = same
+    if not same:
+        logger.warning(
+            "Sparse prefill: the whole-row work plan differs "
+            "from get_mla_metadata_v1's; planning with aiter instead"
+        )
+        _aiter_sparse_prefill_plan(
+            builder, attn_metadata, num_heads, last_page_lens, work
+        )
+
+
+def _host_sparse_kv_indptr(builder, attn_metadata, prefix):
+    """The host copy ``attn_metadata.sparse_kv_indptr`` was uploaded from,
+    or None when it was not (a reindexed or device-built indptr)."""
+    kv_indptr = attn_metadata.sparse_kv_indptr
+    host = builder.model_runner.forward_vars.get(f"{prefix}sparse_kv_indptr")
+    if host is None or kv_indptr.data_ptr() != host.gpu.data_ptr():
+        return None
+    return host.np[: kv_indptr.numel()]
+
+
+def _sparse_prefill_q_plan(
+    builder, attn_metadata, host_indptr, num_heads, last_page_lens, work
+) -> None:
+    """A "q" (rank-local keys) sparse prefill plan over
+    ``attn_metadata.sparse_kv_indptr``, whose host copy is ``host_indptr``
+    (None: unknown). Under DCP, where aiter's plan would be one whole-row work
+    item a query row, dealt out evenly over the workgroups (page size 1, every
+    row within the split granularity, enough rows to fill every workgroup), it
+    is written here on the device from the indptr instead (8.5 us against
+    aiter's 2.7 ms for a 16K-row step on MI355X). The first such plan in a
+    process is checked against aiter's, and aiter plans from then on if they
+    differ."""
+    rows_per_cu = None
+    if (
+        host_indptr is not None
+        and builder.dcp_world_size > 1
+        and builder.block_size == 1
+        and getattr(builder, "_whole_row_plan_ok", True)
+    ):
+        rows_per_cu = whole_row_plan_rows_per_cu(
+            host_indptr,
+            builder._sparse_prefill_kv_granularity,
+            work["work_indptr"].numel() - 1,
+        )
+    if rows_per_cu is None:
+        _aiter_sparse_prefill_plan(
+            builder, attn_metadata, num_heads, last_page_lens, work
+        )
+        return
+    kv_indptr = attn_metadata.sparse_kv_indptr
+    ref = None
+    if not getattr(builder, "_whole_row_plan_checked", False):
+        ref = {name: buffer.clone() for name, buffer in work.items()}
+    plan_whole_rows(kv_indptr, kv_indptr.numel() - 1, rows_per_cu, work)
+    if ref is not None:
+        _check_whole_row_plan(
+            builder, attn_metadata, num_heads, last_page_lens, work, ref
+        )
 
 
 class AiterMLAMetadataBuilder(CommonAttentionBuilder):
@@ -2362,33 +2475,26 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.dcp_sparse_prefill_nonps and not local_heads:
             return
         work = self._sparse_prefill_work_views(prefix, num_heads)
-        get_mla_metadata_v1(
-            attn_metadata.sparse_cu_seqlens_q,
-            attn_metadata.sparse_kv_indptr,
-            last_page_lens,
-            num_heads,
-            1,  # nhead_kv
-            True,
-            work["work_meta_data"],
-            work["work_info_set"],
-            work["work_indptr"],
-            work["reduce_indptr"],
-            work["reduce_final_map"],
-            work["reduce_partial_map"],
-            page_size=self.block_size,
-            dtype_q=self.dtype_q,
-            dtype_kv=self.dtype_kv,
-            # Only "q" plans are patched to each layer's rank-local ranges.
-            kv_granularity=(
-                self._sparse_prefill_local_kv_granularity
-                if local_heads
-                else self._sparse_prefill_kv_granularity
-            ),
-            max_seqlen_qo=1,
-            uni_seqlen_qo=1,
-            fast_mode=1,
-            max_split_per_batch=_MLA_SPLIT_BUDGET_AUTO,
-        )
+        if local_heads:
+            # A "kv" plan: this rank's own heads over the whole top-k at the
+            # dcp=1 granularity, never patched per layer.
+            _aiter_sparse_prefill_plan(
+                self,
+                attn_metadata,
+                num_heads,
+                last_page_lens,
+                work,
+                kv_granularity=self._sparse_prefill_local_kv_granularity,
+            )
+        else:
+            _sparse_prefill_q_plan(
+                self,
+                attn_metadata,
+                _host_sparse_kv_indptr(self, attn_metadata, prefix),
+                num_heads,
+                last_page_lens,
+                work,
+            )
         for name, buffer in work.items():
             setattr(attn_metadata, f"sparse_prefill_{name}", buffer)
 
