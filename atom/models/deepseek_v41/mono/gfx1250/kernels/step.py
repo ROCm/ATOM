@@ -95,8 +95,9 @@ def fptr(fp, name):
 def tp_epoch_begin(recv, fp, rank, zero=None):
     """(this step's receive bases, its epoch). Step e uses half e & 1 of every rank's receive buffer; this rank zeroes its
     own other half (the next step's) now: a peer writes there only in step e + 1, which it reaches after this rank's step-e
-    pushes (issued after these stores drained at the first handoff), and every step-e word for this rank lands before this
-    rank leaves step e (it polls them all)."""
+    pushes (issued after these stores drained at the first handoff; in the draft launch, which has no entry handoff since
+    dfront, at the last layer's LAYER_END handoff before the draft head / Markov pushes), and every step-e word for this
+    rank lands before this rank leaves step e (it polls them all)."""
     ep = hx.gload(fptr(fp, "tpep"), fx.Int32)
     half = i64(ep & 1) * RECV_HALF
     other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
@@ -359,6 +360,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         CX.draft_meta(dict(t=t, verdict=ST.tptr(tp, "verdict"), rpos=fptr(fp, "rpos"), dgeom=fptr(fp, "dgeom"),
                                            kmeta_d=fptr(fp, "kmeta_d"), kvw_d=fptr(fp, "kvw_d"), rpos_d=fptr(fp, "rpos_d")),
                                       TRD // DSPARK_W, DSPARK_W)
+                        # (dfront) the draft metadata released on the (step-zeroed) DRAFT_FRONT counter: the draft segment waits
+                        # for it alone, not for a device-wide handoff -- L40's readers of the owners' post (aRout / x1 / x8 / xs /
+                        # the row square sums) wait for their LL flags (dent_ap), as every later layer's readers do
+                        if fx.const_expr(part != "all"):   # (one launch keeps the 256-way handoff below: no extra count)
+                            hx.wait_storecnt0()
+                            hx.bar()
+                            if t == 0:
+                                hx.atomic_add(TCNT + i64(LY.DRAFT_FRONT), 1)
                     if b < FS.NOWN:
                         to = hx.opaque_v(fx.thread_idx.x)
                         dfl, dtg = dent_ap(fp, tep, NL + NDR)
@@ -367,7 +376,14 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                                                Rout=fptr(fp, "aRout"), x1g=fptr(fp, "plog") + i64(X1A),
                                                part2=fptr(fp, "plog") + i64(P2A), pflag=dfl, ptag=dtg,
                                                anw=ltab(fp, NL + NDR, "anw")(), x8a=atab(fp, "x8")(), xsa=atab(fp, "xs")()), TRD)
-                    handoff(TCNT + i64(LY.DRAFT_FRONT), t, False)
+                    if fx.const_expr(part == "all"):   # (dfront) one launch: the step's ST.target above wrote the ctx KV / verdict
+                        handoff(TCNT + i64(LY.DRAFT_FRONT), t, False)   # that L40 reads -- keep the device-wide handoff
+                    else:
+                        hx.wait_storecnt0()   # (dfront) this CTA's stores out (as handoff's release), then the metadata's count only
+                        hx.bar()
+                        if t == 0:
+                            hx.wait_count(TCNT + i64(LY.DRAFT_FRONT), 1, 5)
+                        hx.bar()
             for Ly in range((lo if split and not DRS else seg_lo), (hi if split and not DRS else seg_hi)):
                 # (fx-v3) every layer, target and draft: the contract-v3 body (layer_v3); the draft segment with its
                 # shape (TRD rows, 128 experts top-3, the draft metadata) and its head input dh
