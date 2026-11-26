@@ -191,8 +191,9 @@ impl BridgeRequest {
             // not an empty prompt.
             (token_ids.is_empty(), "the prompt is empty"),
             (
-                payload.stream && payload.sampling.n > 1,
-                "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
+                payload.stream && payload.sampling.n > 1 && !extras.is_chat,
+                "streaming with n > 1 is served on /v1/chat/completions only by the ATOM Rust \
+                 frontend",
             ),
             (
                 payload.logprob.logprob_start_len >= 0
@@ -203,7 +204,7 @@ impl BridgeRequest {
             (
                 payload.logprob.return_logprob
                     && payload.logprob.top_logprobs_num > 0
-                    && !extras.chat_logprobs,
+                    && !extras.is_chat,
                 "top_logprobs_num is not rendered by /generate; use /v1/chat/completions",
             ),
         ];
@@ -253,7 +254,7 @@ impl BridgeRequest {
         )?;
         params.set_item("logprobs", self.logprobs)?;
         params.set_item("top_logprobs", self.top_logprobs)?;
-        params.set_item("chat_logprobs", extras.chat_logprobs && self.logprobs)?;
+        params.set_item("chat_logprobs", extras.is_chat && self.logprobs)?;
         params.set_item("data_parallel_rank", extras.data_parallel_rank)?;
         params.set_item("tool_choice_required", extras.tool_choice_required)?;
         params.set_item("dp_session_id", &extras.dp_session_id)?;
@@ -347,6 +348,7 @@ impl Dispatcher for BridgeDispatcher {
         let prompt_tokens = request.token_ids.len() as u32;
         let returned = request.extras.returned.clone();
         let top_logprobs = request.top_logprobs as usize;
+        let streamed = payload.stream;
         if let Some(returned) = returned.as_ref().filter(|r| r.wants_prompt_token_ids()) {
             let _ = returned.prompt_token_ids.set(request.token_ids.clone());
         }
@@ -384,7 +386,8 @@ impl Dispatcher for BridgeDispatcher {
                 started_at,
             )
             .returning(returned)
-            .keeping_top_logprobs(top_logprobs),
+            .keeping_top_logprobs(top_logprobs)
+            .streaming(streamed),
         ))
     }
 }

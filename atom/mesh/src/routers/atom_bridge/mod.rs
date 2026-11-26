@@ -351,10 +351,11 @@ pub(crate) struct RequestExtras {
     /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
-    /// A chat's `logprobs`: rendered against its reply's text as the OpenAI
-    /// server renders them, which `TokenBridge.submit` checks the tokenizer
-    /// can (`TokenBytes`).
-    pub chat_logprobs: bool,
+    /// The request is a chat: its logprobs are written against its reply's
+    /// text, as the OpenAI server writes them, which `TokenBridge.submit`
+    /// checks the tokenizer can (`TokenBytes`), and its siblings stream side
+    /// by side (`chat_streaming`).
+    pub is_chat: bool,
     /// The prompt ids the request was sent (`prompt_token_ids`,
     /// `prompt_token_ids_b64`, or a decode leg's prefill's in
     /// `kv_transfer_params`), submitted in place of its own render, as the
@@ -941,7 +942,7 @@ impl RouterTrait for AtomBridgeRouter {
             body.reasoning_effort = None;
         }
         let sent = chat_body.filter(|_| self.renders_with_encoder());
-        extras.chat_logprobs = body.logprobs;
+        extras.is_chat = true;
         extras.tool_choice_required = matches!(
             body.tool_choice,
             Some(ToolChoice::Value(ToolChoiceValue::Required))

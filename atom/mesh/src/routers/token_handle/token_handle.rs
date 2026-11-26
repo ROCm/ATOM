@@ -17,6 +17,12 @@ use super::token_chunk::TokenChunk;
 /// cancellation RPC).
 pub trait TokenSource: Stream<Item = Result<TokenChunk, EngineError>> + Send + Unpin {
     fn mark_completed(&mut self);
+
+    /// The choice the chunk yielded last belongs to: a source that streams
+    /// `n > 1` interleaves its siblings' chunks. A source of one choice is 0.
+    fn choice_index(&self) -> u32 {
+        0
+    }
 }
 
 pub struct TokenHandle {
@@ -67,6 +73,17 @@ impl TokenHandle {
                 prefill.mark_completed();
                 decode.mark_completed();
             }
+        }
+    }
+}
+
+impl TokenHandle {
+    /// The choice the chunk yielded last belongs to (`TokenSource::choice_index`).
+    pub fn choice_index(&self) -> u32 {
+        match &self.inner {
+            Inner::Single(s) => s.choice_index(),
+            #[cfg(test)]
+            Inner::Pair { decode, .. } => decode.choice_index(),
         }
     }
 }

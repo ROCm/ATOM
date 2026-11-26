@@ -170,8 +170,11 @@ mesh's gRPC routing already runs.
 * `/metrics` with the OpenAI server's series under the same names (see
   [Metrics](#metrics)).
 * Sampling: `temperature`, `top_p`, `top_k`, `max_tokens`, `stop`,
-  `ignore_eos`, `n` (not streamed; greedy sampling collapses it to 1, as on
-  the OpenAI server). Penalties and `min_p` are ignored, as the OpenAI
+  `ignore_eos`, `n` (greedy sampling collapses it to 1, as on the OpenAI
+  server). A streamed chat with `n > 1` writes each sibling's deltas under
+  its `index` as they come and every finish once all have ended, as
+  `stream_chat_response_fanout` does (`SeqEventSource` names each chunk's
+  sibling, `TokenSource::choice_index`). Penalties and `min_p` are ignored, as the OpenAI
   server ignores them.
 * `data_parallel_rank` in the body, `--default-chat-template-kwargs` under a
   request's `chat_template_kwargs`.
@@ -245,7 +248,7 @@ P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields), a chat who
 tool calls the OpenAI server would hold to their schemas (Kimi-K3's
 tool-call grammar, with `ATOM_TOOL_CALL_GRAMMAR` and the structured-output
 backend; unconstrained, K3 can copy an empty call out of its history),
-streaming with `n > 1`, prompt logprobs (`logprob_start_len`,
+streaming a completion or `/generate` with `n > 1`, prompt logprobs (`logprob_start_len`,
 `token_ids_logprob`) and `/generate`'s `top_logprobs_num`,
 `stop_token_ids`, structured output (`response_format` `json_object` /
 `json_schema`, `regex`, `ebnf`, `json_schema`), `return_hidden_states`, and
@@ -274,7 +277,8 @@ affinity, the K3 tool-call refusal, logprob refusals, the engine routes, the per
 series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
 engine route against a Python bridge); `chat_render.rs` (a Jinja chat's
 controls); `render/tests.rs` (a completion's usage); `events.rs` (a request's steps as its
-`TokenChunk` stream, siblings in index order, the abort on either side of the
+`TokenChunk` stream, siblings in index order, streamed
+siblings through the chat render, the abort on either side of the
 submit, the finish-reason mapping, an engine end that fails the request);
 `py_bridge.rs` (the prompt hash chain is Python's);
 `render/atom_logprobs.rs` (a chat's logprobs per field); `reasoning/kimi_k3.rs` (the K3 channels);
@@ -284,7 +288,7 @@ submit, the finish-reason mapping, an engine end that fails the request);
 
 | Phase | Work |
 |---|---|
-| P2 | streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
+| P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
@@ -298,7 +302,11 @@ every endpoint, GSM8K, and a concurrency sweep.
   (`routers/prepare`, `reasoning_parser`, `tool_parser`), not ATOM's Python
   ones; a model whose template or parser differs between the two can render
   or parse differently.
-* Streaming with `n > 1` is refused; the Python service streamed it.
+* Streaming a completion with `n > 1` is refused; the Python service and the
+  OpenAI server stream it.
+* In a streamed chat with `n > 1`, an engine `logprob_error` on one sibling
+  fails the whole request (`SeqEventSource::step`); the OpenAI server ends
+  only that sibling with an error frame and streams the others on.
 * P/D legs are served as the OpenAI server serves them; the Python service
   served them as plain requests.
 * With `ATOM_TOOL_CALL_GRAMMAR`, a Kimi-K3 chat with tools is refused (P2):

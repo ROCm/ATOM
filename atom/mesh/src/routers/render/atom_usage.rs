@@ -1,9 +1,10 @@
 //! ATOM's additions to an OpenAI `usage`, as `serving_chat.py` and
 //! `serving_completion.py` write them: the prefix-cache hit
 //! (`prompt_tokens_details.cached_tokens`, the first sibling's), the slowest
-//! sibling's `ttft_s` / `tpot_s` / `latency_s`, and `num_choices` past one.
-//! A completion is rendered as a generate and re-wrapped, so its
-//! `AtomUsage` rides the generate's response as an extension.
+//! sibling's `ttft_s` / `tpot_s` / `latency_s` (not streamed), and
+//! `num_choices` past one. A completion is rendered as a generate and
+//! re-wrapped, so its `AtomUsage` rides the generate's response as an
+//! extension.
 //! Only ATOM workers, the standalone backend and gRPC workers, set
 //! `WorkerMeta.timing`; for any other the usage is left as it is.
 
@@ -103,9 +104,9 @@ impl AtomUsage {
             usage.insert("ttft_s".into(), json!(round4(self.timing.ttft)));
             usage.insert("tpot_s".into(), json!(round4(self.timing.tpot)));
             usage.insert("latency_s".into(), json!(round4(self.timing.latency)));
-            if self.choices > 1 {
-                usage.insert("num_choices".into(), json!(self.choices));
-            }
+        }
+        if self.choices > 1 {
+            usage.insert("num_choices".into(), json!(self.choices));
         }
     }
 

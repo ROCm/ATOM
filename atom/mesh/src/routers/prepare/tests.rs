@@ -1104,6 +1104,7 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
@@ -1154,6 +1155,7 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         };
         assert_eq!(ctx.headers.as_ref().unwrap().get("x-trace").unwrap(), "abc");
     }
@@ -1179,6 +1181,7 @@ mod f_response_context {
             configured_reasoning_parser: None,
             prompt_opener: None,
             token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         };
         assert!(ctx.processed_messages.is_none());
     }

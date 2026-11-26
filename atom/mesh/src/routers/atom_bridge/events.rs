@@ -203,8 +203,9 @@ impl Drop for Admission {
 
 /// One request's events as a `TokenSource`, as the gRPC engines send them:
 /// a `Partial` per step with tokens, then a `Complete` carrying all of them.
-/// Under `n > 1` (never streamed) only the siblings' `Complete`s, in index
-/// order.
+/// Under `n > 1` the siblings' `Complete`s come in index order; streamed,
+/// their `Partial`s come as their steps do, each naming its sibling
+/// (`choice_index`).
 pub(crate) struct SeqEventSource {
     events: mpsc::UnboundedReceiver<SeqEvent>,
     admission: Admission,
@@ -215,7 +216,12 @@ pub(crate) struct SeqEventSource {
     siblings: Vec<Sibling>,
     /// The next sibling whose `Complete` is due.
     next_complete: usize,
-    ready: VecDeque<Result<TokenChunk, EngineError>>,
+    /// What is ready to yield, each with the sibling it belongs to.
+    ready: VecDeque<(u32, Result<TokenChunk, EngineError>)>,
+    /// The sibling of the chunk yielded last.
+    yielded: u32,
+    /// The request is streamed: every sibling's steps go out as they come.
+    streamed: bool,
     done: bool,
     returned: Option<Arc<Returned>>,
     /// How many of each token's top candidates the request asked for: the
@@ -254,6 +260,8 @@ impl SeqEventSource {
             siblings: (0..siblings.max(1)).map(|_| Sibling::default()).collect(),
             next_complete: 0,
             ready: VecDeque::new(),
+            yielded: 0,
+            streamed: false,
             done: false,
             returned: None,
             top_logprobs: 0,
@@ -263,6 +271,12 @@ impl SeqEventSource {
     /// Where a prefill's handoff goes when it finishes.
     pub(crate) fn returning(mut self, returned: Option<Arc<Returned>>) -> Self {
         self.returned = returned;
+        self
+    }
+
+    /// Stream every sibling's steps, not only a lone sequence's.
+    pub(crate) fn streaming(mut self, streamed: bool) -> Self {
+        self.streamed = streamed;
         self
     }
 
@@ -285,11 +299,11 @@ impl SeqEventSource {
             .and_then(|f| engine_failure(f.reason.as_deref()))
         {
             self.ready
-                .push_back(Err(EngineError::DecodeError(message.to_string())));
+                .push_back((index, Err(EngineError::DecodeError(message.to_string()))));
             self.done = true;
             return;
         }
-        let streamed = self.siblings.len() == 1;
+        let streamed = self.streamed || self.siblings.len() == 1;
         let Some(sibling) = self.siblings.get_mut(index as usize) else {
             return;
         };
@@ -307,10 +321,11 @@ impl SeqEventSource {
             kept.items.extend_from_slice(&logprobs.items);
         }
         if streamed && !token_ids.is_empty() {
-            self.ready.push_back(Ok(TokenChunk::Partial {
+            let partial = TokenChunk::Partial {
                 token_ids,
                 logprobs,
-            }));
+            };
+            self.ready.push_back((index, Ok(partial)));
         }
         if let Some(mut finish) = finish {
             if let (Some(returned), Some(handoff)) = (&self.returned, finish.handoff.take()) {
@@ -327,7 +342,8 @@ impl SeqEventSource {
             // Each reports the prompt it shares with the others, as each
             // `/generate` item does; a chat counts it once (`AtomUsage`).
             let complete = self.complete(sibling);
-            self.ready.push_back(Ok(complete));
+            self.ready
+                .push_back((self.next_complete as u32, Ok(complete)));
             self.next_complete += 1;
         }
         if self.next_complete == self.siblings.len() {
@@ -408,7 +424,8 @@ impl Stream for SeqEventSource {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
-            if let Some(chunk) = self.ready.pop_front() {
+            if let Some((index, chunk)) = self.ready.pop_front() {
+                self.yielded = index;
                 return Poll::Ready(Some(chunk));
             }
             if self.done {
@@ -441,6 +458,10 @@ impl Stream for SeqEventSource {
 impl TokenSource for SeqEventSource {
     fn mark_completed(&mut self) {
         self.admission.finish();
+    }
+
+    fn choice_index(&self) -> u32 {
+        self.yielded
     }
 }
 
@@ -583,6 +604,109 @@ mod tests {
         assert_eq!(outputs, vec![vec![5, 6], vec![7]]);
         drop(source);
         assert_eq!(aborter.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// A streamed `n > 1`, as the chat render writes it: each sibling's text
+    /// under its own index as it comes, every finish once all have ended.
+    #[tokio::test]
+    async fn streamed_siblings_render_side_by_side_under_their_indices() {
+        use crate::{
+            protocols::chat::ChatCompletionRequest,
+            routers::{
+                prepare::{
+                    response_context::{ProtocolRequest, ResponseContext},
+                    stop_decoder_builder::create_stop_decoder,
+                },
+                render::chat_streaming,
+                token_handle::token_handle::TokenHandle,
+            },
+            tokenizer::{traits::Tokenizer, MockTokenizer},
+        };
+
+        let registry = Arc::new(EventRegistry::default());
+        let (key, events) = registry.register();
+        let admission = Admission::new(
+            key,
+            Arc::clone(&registry),
+            Arc::new(CountingAborter::default()),
+        );
+        assert!(!submitted(&admission.stage()));
+        let source = SeqEventSource::new(events, admission, "req-s".into(), 4, 2, Instant::now())
+            .streaming(true);
+        // "Hello" from sibling 1, "world" from 0, then each ends with ".".
+        for (index, token_ids, finished) in
+            [(1, 1, false), (0, 2, false), (1, 6, true), (0, 6, true)]
+        {
+            registry.deliver(
+                key,
+                SeqEvent::Step {
+                    index,
+                    token_ids: vec![token_ids],
+                    logprobs: None,
+                    finish: finished.then(SeqFinish::default),
+                },
+            );
+        }
+
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+        let decoder = || create_stop_decoder(&tokenizer, None, None, true, false);
+        let request: ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({"messages": [], "stream": true, "n": 2}))
+                .unwrap();
+        let ctx = ResponseContext {
+            original: ProtocolRequest::Chat(Arc::new(request)),
+            model_id: Some("m".into()),
+            headers: None,
+            original_text: None,
+            processed_messages: None,
+            tokenizer: Arc::clone(&tokenizer),
+            stop_decoder: decoder(),
+            request_id: "req-s".into(),
+            created: 0,
+            tool_parser_factory: None,
+            reasoning_parser_factory: None,
+            configured_tool_parser: None,
+            configured_reasoning_parser: None,
+            prompt_opener: None,
+            token_bytes: None,
+            sibling_stop_decoders: vec![decoder()],
+            started: Instant::now(),
+        };
+        let response = chat_streaming::process(TokenHandle::new(source), ctx, "regular");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let frames: Vec<serde_json::Value> = String::from_utf8(body.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let written: Vec<(u64, String)> = frames
+            .iter()
+            .map(|frame| {
+                let choice = &frame["choices"][0];
+                let what = match (&choice["delta"]["content"], &choice["finish_reason"]) {
+                    (serde_json::Value::String(text), _) => text.clone(),
+                    (_, serde_json::Value::String(reason)) => format!("<{reason}>"),
+                    _ => "<role>".into(),
+                };
+                (choice["index"].as_u64().unwrap(), what)
+            })
+            .collect();
+        let expected = [
+            (1, "<role>"),
+            (1, "Hello"),
+            (0, "<role>"),
+            (0, "world"),
+            (1, " ."),
+            (0, " ."),
+            (0, "<stop>"),
+            (1, "<stop>"),
+        ]
+        .map(|(index, what)| (index, what.to_string()));
+        assert_eq!(written, expected);
     }
 
     #[tokio::test]

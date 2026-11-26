@@ -26,7 +26,7 @@ use crate::{
             tool_constraints::{generate_tool_call_id, get_history_tool_calls_count},
         },
         render::{
-            atom_logprobs::LogprobClaims,
+            atom_logprobs::{LogprobClaims, TokenBytes},
             atom_usage::{self, AtomUsage},
             logprob_conversion::token_logprobs_to_chat,
         },
@@ -131,24 +131,26 @@ async fn run_chat_stream(
         debug!("No tool parser found for model '{}'", model);
     }
 
-    const INDEX: u32 = 0;
-    let mut is_first = true;
-    let mut finish_reason_str: Option<String> = None;
-    let mut matched_stop_value: Option<Value> = None;
     let mut prompt_tokens: u32 = 0;
     let mut completion_tokens: u32 = 0;
-    let mut atom_extras: Option<AtomUsage> = None;
-    let mut has_tool_call = false;
+    let mut metas = Vec::new();
 
-    let mut stop_decoder = ctx.stop_decoder;
-    let mut claims = ctx.token_bytes.clone().map(LogprobClaims::new);
-
-    let mut reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>> = None;
-    let mut tool_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>> = None;
+    // Choice 0 reads with the request's decoder; a further choice of a
+    // streamed `n > 1` with one of its own (`ResponseContext::sibling_stop_decoders`).
+    let mut choices = vec![ChoiceStream::new(ctx.stop_decoder, &ctx.token_bytes)];
+    let mut sibling_decoders = ctx.sibling_stop_decoders.into_iter();
     let mut sse_buffer = Vec::with_capacity(512);
 
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(engine_error_to_string)?;
+        let index = stream.choice_index();
+        while choices.len() <= index as usize {
+            let decoder = sibling_decoders
+                .next()
+                .ok_or_else(|| format!("no decoder for choice {index}"))?;
+            choices.push(ChoiceStream::new(decoder, &ctx.token_bytes));
+        }
+        let choice = &mut choices[index as usize];
         match chunk {
             TokenChunk::Partial {
                 token_ids,
@@ -157,25 +159,25 @@ async fn run_chat_stream(
                 if first_token_time.is_none() {
                     first_token_time = Some(Instant::now());
                 }
-                completion_tokens += token_ids.len() as u32;
-                if let (Some(claims), Some(logprobs)) = (&mut claims, &logprobs) {
+                if let (Some(claims), Some(logprobs)) = (&mut choice.claims, &logprobs) {
                     claims.feed(logprobs);
                 }
 
-                let (chunk_text, _stopped) = process_chunk_tokens(&mut stop_decoder, &token_ids);
+                let (chunk_text, _stopped) =
+                    process_chunk_tokens(&mut choice.stop_decoder, &token_ids);
                 if chunk_text.is_empty() {
                     continue;
                 }
 
-                if is_first {
+                if choice.is_first {
                     let first_chunk = ChatCompletionStreamResponse::builder(request_id, model)
                         .created(created)
-                        .add_choice_role(INDEX, "assistant")
+                        .add_choice_role(index, "assistant")
                         .maybe_system_fingerprint(system_fingerprint.clone())
                         .build();
                     format_sse_chunk_into(&mut sse_buffer, &first_chunk);
                     send_bytes(tx, &sse_buffer, "first chunk")?;
-                    is_first = false;
+                    choice.is_first = false;
                 }
 
                 let mut delta = chunk_text;
@@ -183,7 +185,8 @@ async fn run_chat_stream(
                 let in_reasoning = if reasoning_parser_available {
                     let (normal_text, reasoning_chunk, in_reasoning) = process_reasoning_stream(
                         &delta,
-                        &mut reasoning_parser,
+                        index,
+                        &mut choice.reasoning_parser,
                         ctx.reasoning_parser_factory.as_ref(),
                         ctx.configured_reasoning_parser.as_deref(),
                         ctx.prompt_opener.as_deref(),
@@ -194,7 +197,7 @@ async fn run_chat_stream(
                     )
                     .await;
                     if let Some(mut c) = reasoning_chunk {
-                        claim_logprobs(&mut c, claims.as_mut());
+                        claim_logprobs(&mut c, choice.claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &c);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
@@ -214,7 +217,8 @@ async fn run_chat_stream(
                     let tool_chunks = if is_specific_function {
                         process_specific_function_stream(
                             &delta,
-                            &mut has_tool_call,
+                            index,
+                            &mut choice.has_tool_call,
                             tool_choice,
                             request_id,
                             model,
@@ -225,8 +229,9 @@ async fn run_chat_stream(
                     } else {
                         process_tool_calls_stream(
                             &delta,
-                            &mut tool_parser,
-                            &mut has_tool_call,
+                            index,
+                            &mut choice.tool_parser,
+                            &mut choice.has_tool_call,
                             tools.as_ref().unwrap(),
                             ctx.tool_parser_factory.as_ref(),
                             ctx.configured_tool_parser.as_deref(),
@@ -241,7 +246,7 @@ async fn run_chat_stream(
                     };
 
                     for mut c in tool_chunks {
-                        claim_logprobs(&mut c, claims.as_mut());
+                        claim_logprobs(&mut c, choice.claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &c);
                         send_bytes(tx, &sse_buffer, "tool call chunk")?;
                     }
@@ -251,20 +256,20 @@ async fn run_chat_stream(
                 if !delta.is_empty() {
                     let chat_logprobs = logprobs
                         .as_ref()
-                        .filter(|_| claims.is_none())
+                        .filter(|_| choice.claims.is_none())
                         .map(|lp| token_logprobs_to_chat(lp, &ctx.tokenizer));
                     let mut content_chunk =
                         ChatCompletionStreamResponse::builder(request_id, model)
                             .created(created)
                             .add_choice_content_with_logprobs(
-                                INDEX,
+                                index,
                                 "assistant",
                                 delta,
                                 chat_logprobs,
                             )
                             .maybe_system_fingerprint(system_fingerprint.clone())
                             .build();
-                    claim_logprobs(&mut content_chunk, claims.as_mut());
+                    claim_logprobs(&mut content_chunk, choice.claims.as_mut());
                     format_sse_chunk_into(&mut sse_buffer, &content_chunk);
                     send_bytes(tx, &sse_buffer, "content chunk")?;
                 }
@@ -276,79 +281,88 @@ async fn run_chat_stream(
                 meta,
                 ..
             } => {
-                if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
+                if let SequenceDecoderOutput::Text(text) = choice.stop_decoder.flush() {
                     if !text.is_empty() {
                         let mut chunk = ChatCompletionStreamResponse::builder(request_id, model)
                             .created(created)
-                            .add_choice_content(INDEX, "assistant", text)
+                            .add_choice_content(index, "assistant", text)
                             .maybe_system_fingerprint(system_fingerprint.clone())
                             .build();
-                        claim_logprobs(&mut chunk, claims.as_mut());
+                        claim_logprobs(&mut chunk, choice.claims.as_mut());
                         format_sse_chunk_into(&mut sse_buffer, &chunk);
                         send_bytes(tx, &sse_buffer, "flushed content")?;
                     }
                 }
 
+                choice.finish = Some((
+                    finish_reason_to_string(&finish_reason),
+                    matched_stop.map(|ms| match ms {
+                        MatchedStop::Str(s) => Value::String(s),
+                        MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(t)),
+                    }),
+                ));
+                // The siblings share the prompt: it is counted once.
                 prompt_tokens = usage.prompt_tokens;
-                completion_tokens = usage.completion_tokens;
-                atom_extras = AtomUsage::of([&meta]);
-                finish_reason_str = Some(finish_reason_to_string(&finish_reason));
-                matched_stop_value = matched_stop.map(|ms| match ms {
-                    MatchedStop::Str(s) => Value::String(s),
-                    MatchedStop::TokenId(t) => Value::Number(serde_json::Number::from(t)),
-                });
+                completion_tokens += usage.completion_tokens;
                 if system_fingerprint.is_none() {
-                    system_fingerprint = meta.weight_version;
+                    system_fingerprint = meta.weight_version.clone();
+                }
+                metas.push(meta);
+            }
+        }
+    }
+    let atom_extras = AtomUsage::of(&metas);
+
+    // Each choice's end, in index order, once every choice has ended.
+    for (index, choice) in choices.iter().enumerate() {
+        let index = index as u32;
+        if let Some(parser) = &choice.tool_parser {
+            let guard = parser.lock().await;
+            if let Some(unstreamed) = guard.get_unstreamed_tool_args() {
+                for item in unstreamed {
+                    let delta = ToolCallDelta {
+                        index: item.tool_index as u32,
+                        id: None,
+                        tool_type: None,
+                        function: Some(FunctionCallDelta {
+                            name: None,
+                            arguments: if item.parameters.is_empty() {
+                                None
+                            } else {
+                                Some(item.parameters)
+                            },
+                        }),
+                    };
+                    let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                        .created(created)
+                        .add_choice_tool_call_delta(index, delta)
+                        .maybe_system_fingerprint(system_fingerprint.clone())
+                        .build();
+                    let s = serde_json::to_string(&chunk)
+                        .map_err(|e| format!("Failed to serialize tool chunk: {}", e))?;
+                    tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
+                        .map_err(|_| "send unstreamed".to_string())?;
                 }
             }
         }
     }
-
-    if let Some(parser) = &tool_parser {
-        let guard = parser.lock().await;
-        if let Some(unstreamed) = guard.get_unstreamed_tool_args() {
-            for item in unstreamed {
-                let delta = ToolCallDelta {
-                    index: item.tool_index as u32,
-                    id: None,
-                    tool_type: None,
-                    function: Some(FunctionCallDelta {
-                        name: None,
-                        arguments: if item.parameters.is_empty() {
-                            None
-                        } else {
-                            Some(item.parameters)
-                        },
-                    }),
-                };
-                let chunk = ChatCompletionStreamResponse::builder(request_id, model)
-                    .created(created)
-                    .add_choice_tool_call_delta(INDEX, delta)
-                    .maybe_system_fingerprint(system_fingerprint.clone())
-                    .build();
-                let s = serde_json::to_string(&chunk)
-                    .map_err(|e| format!("Failed to serialize tool chunk: {}", e))?;
-                tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
-                    .map_err(|_| "send unstreamed".to_string())?;
-            }
+    for (index, choice) in choices.iter_mut().enumerate() {
+        if let Some((fr, matched_stop)) = choice.finish.take() {
+            let final_fr = if choice.has_tool_call && fr == "stop" {
+                "tool_calls".to_string()
+            } else {
+                fr
+            };
+            let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                .created(created)
+                .add_choice_finish_reason(index as u32, final_fr, matched_stop)
+                .maybe_system_fingerprint(system_fingerprint.clone())
+                .build();
+            let s = serde_json::to_string(&chunk)
+                .map_err(|e| format!("Failed to serialize finish chunk: {}", e))?;
+            tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
+                .map_err(|_| "send finish".to_string())?;
         }
-    }
-
-    if let Some(fr) = finish_reason_str {
-        let final_fr = if has_tool_call && fr == "stop" {
-            "tool_calls".to_string()
-        } else {
-            fr
-        };
-        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
-            .created(created)
-            .add_choice_finish_reason(INDEX, final_fr, matched_stop_value)
-            .maybe_system_fingerprint(system_fingerprint.clone())
-            .build();
-        let s = serde_json::to_string(&chunk)
-            .map_err(|e| format!("Failed to serialize finish chunk: {}", e))?;
-        tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
-            .map_err(|_| "send finish".to_string())?;
     }
 
     if let Some(opts) = stream_options {
@@ -389,6 +403,34 @@ async fn run_chat_stream(
     });
 
     Ok(())
+}
+
+/// One choice's reading of its reply: a streamed `n > 1` has one per
+/// sibling, each with a decoder and parsers of its own, as the Python
+/// server keeps them.
+struct ChoiceStream {
+    stop_decoder: StopSequenceDecoder,
+    reasoning_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
+    tool_parser: Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>>,
+    has_tool_call: bool,
+    is_first: bool,
+    claims: Option<LogprobClaims>,
+    /// Its finish reason and matched stop, written once every choice ended.
+    finish: Option<(String, Option<Value>)>,
+}
+
+impl ChoiceStream {
+    fn new(stop_decoder: StopSequenceDecoder, token_bytes: &Option<Arc<TokenBytes>>) -> Self {
+        Self {
+            stop_decoder,
+            reasoning_parser: None,
+            tool_parser: None,
+            has_tool_call: false,
+            is_first: true,
+            claims: token_bytes.clone().map(LogprobClaims::new),
+            finish: None,
+        }
+    }
 }
 
 /// A chunk's logprobs as ATOM's Python server writes them, where the request
@@ -433,6 +475,7 @@ pub(super) fn process_chunk_tokens(
 #[allow(clippy::too_many_arguments)]
 async fn process_reasoning_stream(
     delta: &str,
+    index: u32,
     reasoning_parser: &mut Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
     factory: Option<&ReasoningParserFactory>,
     configured: Option<&str>,
@@ -479,7 +522,7 @@ async fn process_reasoning_stream(
                 Some(
                     ChatCompletionStreamResponse::builder(request_id, model)
                         .created(created)
-                        .add_choice_reasoning(0, reasoning_text)
+                        .add_choice_reasoning(index, reasoning_text)
                         .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                         .build(),
                 )
@@ -498,6 +541,7 @@ async fn process_reasoning_stream(
 #[allow(clippy::too_many_arguments)]
 fn process_specific_function_stream(
     delta: &str,
+    index: u32,
     has_tool_call: &mut bool,
     tool_choice: &Option<ToolChoice>,
     request_id: &str,
@@ -514,7 +558,7 @@ fn process_specific_function_stream(
             chunks.push(
                 ChatCompletionStreamResponse::builder(request_id, model)
                     .created(created)
-                    .add_choice_tool_name(0, id, function.name.clone())
+                    .add_choice_tool_name(index, id, function.name.clone())
                     .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                     .build(),
             );
@@ -523,7 +567,7 @@ fn process_specific_function_stream(
             chunks.push(
                 ChatCompletionStreamResponse::builder(request_id, model)
                     .created(created)
-                    .add_choice_tool_args(0, delta.to_string())
+                    .add_choice_tool_args(index, delta.to_string())
                     .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                     .build(),
             );
@@ -535,6 +579,7 @@ fn process_specific_function_stream(
 #[allow(clippy::too_many_arguments)]
 async fn process_tool_calls_stream(
     delta: &str,
+    index: u32,
     tool_parser: &mut Option<Arc<tokio::sync::Mutex<Box<dyn ToolParser>>>>,
     has_tool_call: &mut bool,
     tools: &[Tool],
@@ -575,7 +620,7 @@ async fn process_tool_calls_stream(
                 chunks.push(
                     ChatCompletionStreamResponse::builder(request_id, model)
                         .created(created)
-                        .add_choice_content(0, "assistant", normal_text)
+                        .add_choice_content(index, "assistant", normal_text)
                         .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                         .build(),
                 );
@@ -605,7 +650,7 @@ async fn process_tool_calls_stream(
                 chunks.push(
                     ChatCompletionStreamResponse::builder(request_id, model)
                         .created(created)
-                        .add_choice_tool_call_delta(0, delta)
+                        .add_choice_tool_call_delta(index, delta)
                         .maybe_system_fingerprint(system_fingerprint.map(|s| s.to_string()))
                         .build(),
                 );

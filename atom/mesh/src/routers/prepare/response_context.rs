@@ -55,6 +55,10 @@ pub struct ResponseContext {
     /// them (`render::atom_logprobs`): the ATOM standalone backend's, for a
     /// chat that asked for them. Otherwise they are rendered per token.
     pub token_bytes: Option<Arc<TokenBytes>>,
+    /// The decoders of a streamed chat's further choices (`n > 1`), the
+    /// first reading with `stop_decoder`: set where the backend streams its
+    /// siblings (`TokenSource::choice_index`), the ATOM standalone backend.
+    pub sibling_stop_decoders: Vec<StopSequenceDecoder>,
 }
 
 /// The opener a `<think>` template's generation prompt can end on.

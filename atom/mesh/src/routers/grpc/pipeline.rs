@@ -73,6 +73,17 @@ impl AtomOutput {
         }
     }
 
+    /// A decoder for each further choice of a streamed chat with `n > 1`,
+    /// which the backend streams side by side.
+    fn sibling_stop_decoders(&self, ctx: &ResponseContext) -> Vec<StopSequenceDecoder> {
+        match &ctx.original {
+            ProtocolRequest::Chat(req) if req.stream => (1..req.n.unwrap_or(1))
+                .map(|_| self.stop_decoder(ctx))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Where a chat that asked for logprobs has them written.
     fn token_bytes(&self, ctx: &ResponseContext) -> Option<Arc<TokenBytes>> {
         match &ctx.original {
@@ -141,6 +152,7 @@ impl Pipeline {
                 ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer);
             }
             ctx.token_bytes = atom.token_bytes(ctx);
+            ctx.sibling_stop_decoders = atom.sibling_stop_decoders(ctx);
         }
     }
 }
@@ -461,6 +473,7 @@ mod atom_output_tests {
             configured_reasoning_parser: None,
             prompt_opener: None,
             token_bytes: None,
+            sibling_stop_decoders: Vec::new(),
         }
     }
 
