@@ -60,6 +60,7 @@ def score_topk(
     band_topk=None,
     out: torch.Tensor | None = None,
     request_local: bool = True,
+    sampled_topk: bool = False,
 ) -> torch.Tensor:
     """`[rows.out_rows, topk]` int32 of `rows`' query rows against `cache`,
     each band scored into the plane the rows were cut to (`rows.workspace`).
@@ -85,7 +86,11 @@ def score_topk(
     slot r holds rows r, r + world, ..., so row i sits at
     `(i % world) * stride + i // world` (`csa_translate_pack` reads it
     there). `out`, `on_band`, `band_topk` and `request_local=False`, which
-    assume rows in order, do not apply."""
+    assume rows in order, do not apply.
+
+    `sampled_topk`: a stable top-k of a wide band of paged one-row items
+    (prefill) through the sampled selector (`sampled_select.py`), bit for bit
+    the one-block kernel's ids; other bands keep that kernel."""
     split = rows.split
     if split.stripe:
         if not (
@@ -119,6 +124,7 @@ def score_topk(
             on_band,
             mine,
             band_topk,
+            sampled_topk and stable and rows.next_n == 1,
         )
     _gather_split(out, split)
     return out
@@ -175,8 +181,13 @@ def _score_paged(
     on_band,
     out,
     band_topk=None,
+    sampled=False,
 ):
     """Paged rows, band by band into the plane, each band top-k'd at once."""
+    if sampled:
+        # Imported here: only a sampled prefill step reaches aiter's sampled
+        # top-k.
+        from . import sampled_select
     workspace = rows.workspace
     # Without a workspace (rows cut to the logits budget alone), one band's
     # plane for the call, a short band a prefix of it.
@@ -236,7 +247,11 @@ def _score_paged(
             )
         if on_band is not None:
             on_band(scores, span)
-        if offsets is None:
+        if offsets is None and sampled and sampled_select.takes(scores, topk):
+            sampled_select.stable_sampled_topk(
+                scores, rows.row_ends[items], out[span], topk
+            )
+        elif offsets is None:
             top_k_per_row_decode(
                 scores,
                 group,
