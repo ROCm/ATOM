@@ -57,6 +57,7 @@ OUT_SLOT_BYTES = 8 * (ND + 1) * 4     # outtok [8][6] i32 a slot (2 slots), then
 VER_SLOT_BYTES = 3 * 8 * 4
 RACE_OFF = 6144              # LDS: (keepall) the race's CTA winner (8 B) + 32 z(x_k) slots, before ZOFF
 ZOFF = 8192                  # LDS: this CTA's z = l / T chunk [PT][256] f32, then the q row's d * invTd chunk (read once in P0)
+GOFF_PT = 2                  # (p3g) LDS ZOFF + GOFF_PT * PT * 1024: the chunk's Gumbel keys [PT][256] f32 (P0 -> P3), past the d chunk
 
 
 def ln(x):
@@ -209,6 +210,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
     # the chunk's z (and the q row's d) read from global once, all loads in flight together, into LDS (each thread
     # its own elements: no barrier); every later pass reads LDS (passes over global memory were latency chains)
     QOFF = ZOFF + PT * 1024
+    GOFF = ZOFF + GOFF_PT * PT * 1024
     for kk in range_constexpr(PT):
         hx.lstore(sm + ZOFF + (kk * 256 + t) * 4, zload(base, c0, CH, V, t, kk, invT))
     if useq:
@@ -278,7 +280,19 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             zxs = fx.max(zxs, hx.lload(sm + RACE_OFF + 8 + q * 4, I32) ^ I32(-2147483648))
         hx.gstore(rec3 + i64(row * CPR + c) * 8, hx.lload(sm + RACE_OFF, fx.Int64))
         hx.gstore(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + c) * 8 + i64(4), ((zxs < 0).select(zxs ^ I32(0x7FFFFFFF), zxs)).bitcast(F32))
-    handoff(cnt, t, NCT)
+    # P0's handoff (device.handoff, split): release and count, then P3's Gumbel keys (its hash and logs, P3's formula) into
+    # LDS while thread 0's count wait runs, then the wait (its acquire) and the barrier (p3g2)
+    hx.wait_storecnt0()
+    hx.bar()
+    if t == 0:
+        hx.atomic_add(cnt, 1)
+    for kk in range_constexpr(PT):
+        jg = c0 + t + kk * 256
+        ug = (F32(lshr(hash32(row, jg + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)
+        hx.lstore(sm + GOFF + (kk * 256 + t) * 4, F32(-LN2) * log2f(F32(-LN2) * log2f(ug)))
+    if t == 0:
+        hx.wait_count(cnt, NCT, 2)
+    hx.bar()
     # P1: rank-row (m, s) and (mq, sq, dx) -> exchange -> global; histogram of z in [M - R, M)
     # the row's CPR records read once (lane q < CPR: record q) into LDS PRB, then every thread folds them in q order (the
     # same values / order as each thread's own global loads: ~200 loads a thread, 12.1 us, ktrace gapS)
@@ -371,8 +385,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         for kk in range(PT):
             z = hx.lload(sm + ZOFF + (kk * 256 + t) * 4, F32)
             j = c0 + t + kk * 256
-            u = (F32(lshr(hash32(row, j + rank * V, seed), 9)) + F32(0.5)) * F32(1.0 / 8388608.0)   # (23 bits: u < 1 exactly; 24 bits + 0.5 rounded to 1.0 in fp32)
-            g = F32(-LN2) * log2f(F32(-LN2) * log2f(u))
+            g = hx.lload(sm + ZOFF + GOFF_PT * PT * 1024 + (kk * 256 + t) * 4, F32)   # (p3g) P0's key: u from hash32(row, global id, seed), 23 bits
             g = greedy.select(F32(0.0), g)
             pk = fx.Int64(skey(z + g)) * fx.Int64(1 << 32) + (fx.Int64(c32(0xFFFFFFFF) - (j + rank * V)) & fx.Int64(0xFFFFFFFF))
             best = (z >= th).select(fx.max(best, pk), best)
@@ -624,6 +637,6 @@ def build(V, rank, rep=1):
                recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, sp: Int64, qlog: Int64, dids: Int64, prow: Int64,
                outtok: Int64, verdict: Int64, anc: Int64, tagbase: fx.Int32, stream: fx.Stream = fx.Stream(None)):
         samp(lg, rec0, rec1, rec2, rec3, ids, cnt, recv0, recv1, recv2, recv3, sp, qlog, dids, prow, outtok, verdict, anc,
-             tagbase).launch(grid=(256,), block=(256,), smem=ZOFF + 2 * ((((V + CPR - 1) // CPR) + 255) // 256) * 1024, stream=stream)
+             tagbase).launch(grid=(256,), block=(256,), smem=ZOFF + (GOFF_PT + 1) * ((((V + CPR - 1) // CPR) + 255) // 256) * 1024, stream=stream)
 
     return launch
