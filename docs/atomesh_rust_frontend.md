@@ -138,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `engine_route`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, `metrics`, `engine_route`, the step flush and the per-request series; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -167,6 +167,8 @@ mesh's gRPC routing already runs.
   `/debug/cache_stats` through the bridge (`TokenBridge.engine_route`), with
   the OpenAI server's bodies and statuses: a failure is a 500 with its
   `detail` (`Failed to start profiling: ...`).
+* `/metrics` with the OpenAI server's series under the same names (see
+  [Metrics](#metrics)).
 * Sampling: `temperature`, `top_p`, `top_k`, `max_tokens`, `stop`,
   `ignore_eos`, `n` (not streamed; greedy sampling collapses it to 1, as on
   the OpenAI server). Penalties and `min_p` are ignored, as the OpenAI
@@ -245,8 +247,9 @@ a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
 Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
 and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
-affinity, the K3 tool-call refusal, the engine routes); `atom_bridge/mod.rs`
-(`/health` and an engine route against a Python bridge); `events.rs` (a request's steps as its
+affinity, the K3 tool-call refusal, the engine routes, the per-request
+series, `/metrics`); `atom_bridge/mod.rs` (`/health`, `/metrics` and an
+engine route against a Python bridge); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
 submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
 Python's); `reasoning/kimi_k3.rs` (the K3 channels);
@@ -256,7 +259,7 @@ Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 
 | Phase | Work |
 |---|---|
-| P1 | `/metrics` with the engine's series (`get_metrics_statistics`, same metric names); `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
+| P1 | `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) for a Jinja-rendered model |
 | P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
@@ -293,10 +296,46 @@ every endpoint, GSM8K, and a concurrency sweep.
   request, so an integer budget goes through `thinking.effort`.
 * The mesh's typed request refuses what the OpenAI server accepts: an
   integer `reasoning_effort`, `top_k: 0`, a tool without `parameters`.
+* `/metrics`: see [Metrics](#metrics) for what is timed differently.
 * Kimi-K3 output parsing: a reply that skips the think channel is read as
   reasoning with no content; a literal `<|open|>think<|sep|>` inside the
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
+
+## Metrics
+
+`GET /metrics` on the router's port answers what the OpenAI server's does,
+then the router's own series:
+
+* **The engine's and the process's series** are rendered by the same
+  `AtomMetricsExporter` instance the OpenAI server builds
+  (`api_server._metrics_exporter`, so the same names, help and
+  `PROMETHEUS_MULTIPROC_DIR` handling), through `TokenBridge.metrics`. Its
+  engine snapshot (`get_metrics_statistics`, a local read of what the
+  EngineCores push) is taken as the scrape comes rather than every
+  `ATOM_METRICS_UPDATE_INTERVAL_S`, so `atom:metrics_last_refresh_timestamp_seconds`
+  is the scrape's time; a failed read counts in `atom:metrics_refresh_errors`
+  and the previous snapshot is served.
+* **The per-request series** (`atom:time_to_first_token_seconds{streaming}`,
+  `atom:inter_token_latency_seconds`) are the OpenAI server's own
+  instruments (`RequestMetrics`, `StreamMetrics`), recorded by `TokenBridge`
+  in the step callback it already runs per sequence: time to first token
+  once a request, from its arrival at the router (Rust hands `submit` the
+  seconds since, `seconds_since_arrival`), and for a streamed request the
+  interval between its steps over their token count, the first step
+  excluded (`StreamDeliveryTiming`). Recording them in Rust instead would
+  need a second exposition of the same families, kept in step with Python's
+  buckets and help by hand; this way there is one registry.
+* **The router's own series** (`mesh_*`) follow, as this port served them
+  before; the Prometheus port (`--prometheus-port`) still serves them alone.
+
+What reads differently from the OpenAI server: a step is timed as it leaves
+for Rust, before Rust detokenizes, parses and writes it, so a streamed time
+to first token does not wait for the first SSE frame with text (a token the
+parser holds, such as a tool-call opener, counts here); the time runs from
+the router taking the request, after the body is read and parsed;
+`atom:stream_longest_silence_seconds` reads 0, since no Python stream
+dispatcher runs (Rust writes the SSE).
 
 ## Moving to B
 

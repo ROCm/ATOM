@@ -37,7 +37,7 @@ impl MetricsRouteFactory {
             .route("/health", get(health))
             .route("/health_generate", get(health_generate))
             .route("/engine_metrics", get(engine_metrics))
-            .route("/metrics", get(mesh_self_metrics))
+            .route("/metrics", get(metrics))
     }
 }
 
@@ -129,8 +129,13 @@ async fn engine_metrics(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-async fn mesh_self_metrics() -> Response {
-    render_mesh_metrics(prometheus_handle())
+/// The router's own series; behind ATOM standalone's Rust frontend, the
+/// engine's first, as its OpenAI server exposes them.
+async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    match &state.context.atom_bridge_runtime {
+        Some(runtime) => atom_bridge::metrics(runtime, prometheus_handle()).await,
+        None => render_mesh_metrics(prometheus_handle()),
+    }
 }
 
 fn render_mesh_metrics(handle: Option<&PrometheusHandle>) -> Response {

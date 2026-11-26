@@ -519,3 +519,51 @@ def test_engine_routes_answer_as_the_openai_server():
         500,
         '{"detail": "Failed to get MTP statistics: engine gone"}',
     )
+
+
+def test_a_requests_series_are_its_first_token_and_its_streamed_intervals(
+    monkeypatch,
+):
+    """Time to first token once a request, from its arrival at the router;
+    inter-token latency only streamed, after the first output."""
+    ttft, itl = [], []
+    monkeypatch.setattr(
+        token_bridge,
+        "_request_metrics",
+        types.SimpleNamespace(
+            observe_time_to_first_token=lambda t, s: ttft.append((t, s))
+        ),
+    )
+    monkeypatch.setattr(
+        token_bridge,
+        "_stream_metrics",
+        types.SimpleNamespace(observe_inter_token_latency=lambda t, n: itl.append(n)),
+    )
+    bridge = _bridge()
+    bridge.submit(7, [1, 2], {"stream": True, "seconds_since_arrival": 5.0})
+    ((seq,),) = bridge.engine.added
+    for tokens in ([], [11], [12, 13]):
+        seq.callback(_output(seq, tokens))
+    assert [s for _, s in ttft] == [True] and ttft[0][0] >= 5.0
+    assert itl == [2]
+
+    bridge.submit(8, [1, 2], {"n": 2, "temperature": 0.5})
+    a, b = bridge.engine.added[1]
+    a.callback(_output(a, [11]))
+    b.callback(_output(b, [21], finished=True))
+    assert [s for _, s in ttft] == [True, False] and itl == [2]
+
+
+def test_metrics_render_the_openai_servers_series_with_a_fresh_snapshot():
+    bridge = _bridge()
+    errors = token_bridge._metrics_exporter.read()[1]
+
+    def gone():
+        raise RuntimeError("engine gone")
+
+    bridge.engine.get_metrics_statistics = gone
+    text = bridge.metrics().decode()
+    assert "atom:time_to_first_token_seconds" in text
+    assert token_bridge._metrics_exporter.read()[1] == errors + 1
+    bridge.engine.get_metrics_statistics = lambda: {"enabled": True}
+    assert "atom:metrics_snapshot_available 1.0" in bridge.metrics().decode()
