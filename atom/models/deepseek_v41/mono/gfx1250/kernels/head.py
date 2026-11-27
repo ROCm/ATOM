@@ -14,7 +14,8 @@ from __future__ import annotations
 
 
 import flydsl.expr as fx
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
@@ -36,6 +37,10 @@ BLK8 = 32 * 64 + 16 * 4        # (h8) bytes a (tile, k-step): 32 lanes x 64 B FP
 XS8 = HID + 16                 # (h8) LDS row stride of the MXFP8 x rows (16 rows)
 XC8 = 16 * XS8                 # (h8) LDS: the x rows' E8M0 codes [16][HID // 32] after the rows
 LDS8 = XC8 + 16 * (HID // 32)
+HRB = (LDS8 + 255) // 256 * 256   # (hda8) the waves' weight rings past the x rows
+HSL = 2176                       # (hda8) a ring slot (BLK8 2112 rounded to 128)
+HNB = 8                          # (hda8) units in flight a wave (TW x 4 K steps)
+LDS8 = HRB + 8 * HNB * HSL       # (hda8) the head's LDS (launch smem >= this; the residual keep at 294912 untouched)
 
 
 def _e8m0_of(amax):
@@ -67,7 +72,19 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
         sa = hx.gload(wt[i] + i64(s) * BLK8 + i64(2048 + (l % 16) * 4), I32, nt=True)
         return fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa
 
-    A = [[ldA(i, s) for s in range(D)] for i in range(TW)]   # (the weights do not wait for x)
+    # (hda8) the weight ring: unit (step s, tile i) in slot (s TW + i) % HNB; the first HNB // TW steps issued before x
+    assert HNB % TW == 0 and NSW >= HNB // TW
+    ring = sm + HRB + w * (HNB * HSL)
+
+    def issA(slot, i, s):
+        u = wt[i] + i64(s) * BLK8
+        for cq in range_constexpr(4):
+            hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), slot + cq * 512 + l * 16, 1)
+        hx.async_to_lds_b128(u + i64(2048) + i64(fx.min(l, I32(3)) * 16), slot + 2048 + fx.min(l, I32(3)) * 16, 1)   # (cpol 1: non-temporal, as the product head and shA)
+
+    for s_ in range_constexpr(HNB // TW):
+        for i in range_constexpr(TW):
+            issA(ring + (s_ * TW + i) * HSL, i, s_)
     hx.bar()
     for it in range((QR * (HID // 32) + 255) // 256):   # x rows < QR -> MXFP8 (runtime loop: code size); the rows >= QR stay
         blk = fx.min(t + it * 256, I32(QR * (HID // 32) - 1))   # unset: their logits rows (>= the c1 rows) are never read
@@ -92,20 +109,30 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
     acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(TW)]
     xr = sm + (l % 16) * XS8 + (l // 16) * 16
     assert NSW % D == 0
-    for s0 in range(0, NSW, D):   # (runtime loop of NSW / D, the D-deep ring unrolled inside: code size / VGPRs)
-        for d in range_constexpr(D):
+    NR = HNB // TW   # (hda8) ring depth in K steps
+    nbad = I32(0)
+    for s0 in range(0, NSW, NR):   # (runtime loop of NSW / NR, the ring's NR steps unrolled inside)
+        for d in range_constexpr(NR):
             s = s0 + d
             ks = kq * NSW + s
             bp = [hx.lload(xr + ks * 128 + c * 32, I32, 4) for c in range(4)]
             bv = fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32)
             sb = hx.lload(sm + XC8 + (l % 16) * (HID // 32) + ks * 4, I32)
-            a = [A[i][d] for i in range(TW)]
-            sp = fx.min(s + D, I32(NSW - 1))   # (the last D steps re-load step NSW - 1, unused, instead of a branch)
+            rocdl.s_wait_asynccnt((HNB - TW) * 5)   # (this step's TW units landed: the later HNB - TW still in flight)
+            a = []
             for i in range_constexpr(TW):
-                A[i][d] = ldA(i, sp)
+                slot = ring + (d * TW + i) * HSL
+                parts = [hx.lload(slot + l * 64 + c * 16, I32, 4) for c in range(4)]
+                sa = hx.lload(slot + 2048 + (l % 16) * 4, I32)
+                a.append((fx.Vector.from_elements([parts[c][e] for c in range(4) for e in range(4)], I32), sa))
             for i in range_constexpr(TW):
                 acc[i] = hx.wmma_mx(a[i][0], a[i][1], bv, sb, acc[i])
+            llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)   # (the ring slots read)
+            sp = fx.min(s + NR, I32(NSW - 1))   # (the last NR steps re-issue step NSW - 1, unused: a constant wait count)
+            for i in range_constexpr(TW):
+                issA(ring + (d * TW + i) * HSL, i, sp)
             hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
+    rocdl.s_wait_asynccnt(0)   # (the clamped re-issues drained before the LDS is reused)
     if fx.const_expr(TW == 1):
         if b * 8 + w < NT:
             for e in range_constexpr(8):
