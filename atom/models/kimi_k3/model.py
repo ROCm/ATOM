@@ -543,6 +543,8 @@ class KimiSparseMoeBlock(nn.Module):
             activation=ActivationType.Situv2,
             config=config,
             prefix=f"{prefix}.experts",
+            # The checkpoint layer: EPLB finds its MoE layers by it.
+            layer_id=_extract_layer_idx(prefix),
             # inter=3072/TP8=384 is a 128-multiple; pad to 128 (not the 256
             # default) to avoid padding the MXFP4 MoE intermediate up to 512.
             pad_align=128,
