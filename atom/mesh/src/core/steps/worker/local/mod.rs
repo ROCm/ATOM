@@ -61,18 +61,19 @@ pub(crate) fn find_workers_by_url(
 ) -> Vec<Arc<dyn Worker>> {
     if dp_aware {
         let worker_url_prefix = format!("{}@", url);
-        registry
+        let ranks: Vec<Arc<dyn Worker>> = registry
             .get_all()
             .iter()
             .filter(|worker| worker.url().starts_with(&worker_url_prefix))
             .cloned()
-            .collect()
-    } else {
-        match registry.get_by_url(url) {
-            Some(worker) => vec![worker],
-            None => Vec::new(),
+            .collect();
+        // No rank of it is registered: a worker the router addresses as one
+        // (a decode worker under `dp_aware_prefill_only`) is under its own URL.
+        if !ranks.is_empty() {
+            return ranks;
         }
     }
+    registry.get_by_url(url).into_iter().collect()
 }
 
 pub fn create_local_worker_workflow(
@@ -384,5 +385,46 @@ pub fn create_worker_update_workflow_data(
         app_context: Some(app_context),
         workers_to_update: None,
         updated_workers: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{BasicWorkerBuilder, WorkerType};
+
+    #[test]
+    fn a_dp_aware_lookup_finds_ranks_and_else_the_worker_under_its_own_url() {
+        let registry = WorkerRegistry::new();
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        for (url, worker_type) in [
+            ("http://p:8000@0", prefill.clone()),
+            ("http://p:8000@1", prefill),
+            ("http://d:8000", WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .build();
+            registry.register(Arc::new(worker));
+        }
+        let urls = |url: &str, dp_aware| {
+            let mut urls: Vec<String> = find_workers_by_url(&registry, url, dp_aware)
+                .iter()
+                .map(|worker| worker.url().to_string())
+                .collect();
+            urls.sort();
+            urls
+        };
+        assert_eq!(
+            urls("http://p:8000", true),
+            ["http://p:8000@0", "http://p:8000@1"]
+        );
+        // A decode worker kept as one worker (`--dp-aware-prefill-only`).
+        assert_eq!(urls("http://d:8000", true), ["http://d:8000"]);
+        assert_eq!(urls("http://d:8000", false), ["http://d:8000"]);
+        assert!(urls("http://p:8000", false).is_empty());
+        assert!(urls("http://x:8000", true).is_empty());
     }
 }

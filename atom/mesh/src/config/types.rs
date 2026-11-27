@@ -85,6 +85,10 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, address DP ranks on the prefill pool only: a decode worker stays
+    /// one worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_prefill_only: bool,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
@@ -598,6 +602,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_prefill_only: false,
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -631,6 +636,14 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Whether a worker of `worker_type` is registered as its DP ranks
+    /// (`url@rank`): every worker under `dp_aware`, but for decode workers
+    /// under `dp_aware_prefill_only`, whose engine keeps placing requests on
+    /// its ranks.
+    pub fn addresses_dp_ranks(&self, worker_type: Option<&str>) -> bool {
+        self.dp_aware && !(self.dp_aware_prefill_only && worker_type == Some("decode"))
+    }
+
     /// Preparation settings, with the legacy ext-proc options filling unset
     /// values when the external-processing transport is enabled.
     fn effective_prepare_pool(&self) -> PreparePoolConfig {
@@ -778,6 +791,26 @@ mod tests {
                     "{backend:?} {mapping}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prefill_only_keeps_a_decode_worker_one_worker() {
+        let config = |dp_aware, dp_aware_prefill_only| RouterConfig {
+            dp_aware,
+            dp_aware_prefill_only,
+            ..Default::default()
+        };
+        let types = [None, Some("regular"), Some("prefill"), Some("decode")];
+        for worker_type in types {
+            assert!(config(true, false).addresses_dp_ranks(worker_type));
+            assert!(!config(false, false).addresses_dp_ranks(worker_type));
+            assert!(!config(false, true).addresses_dp_ranks(worker_type));
+            assert_eq!(
+                config(true, true).addresses_dp_ranks(worker_type),
+                worker_type != Some("decode"),
+                "{worker_type:?}"
+            );
         }
     }
 

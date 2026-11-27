@@ -272,6 +272,16 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
+    /// With --dp-aware, address DP ranks on the prefill pool only: each decode engine
+    /// keeps placing requests on its own ranks (its --dp-load-balance)
+    #[arg(
+        long,
+        default_value_t = false,
+        requires = "dp_aware",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_aware_prefill_only: bool,
+
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
@@ -751,6 +761,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .dp_aware_prefill_only(self.dp_aware_prefill_only)
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -815,6 +826,22 @@ mod tests {
         for rate in ["-1", "2", "NaN"] {
             assert!(parse(rate).is_err(), "{rate} was accepted");
         }
+    }
+
+    #[test]
+    fn dp_aware_prefill_only_needs_dp_aware() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()).unwrap())
+        };
+        assert!(parse(&["atomesh", "--dp-aware-prefill-only"]).is_err());
+        let config = parse(&["atomesh", "--dp-aware", "--dp-aware-prefill-only"]).unwrap();
+        assert!(config.dp_aware && config.dp_aware_prefill_only);
+        assert!(
+            !parse(&["atomesh", "--dp-aware"])
+                .unwrap()
+                .dp_aware_prefill_only
+        );
+        assert!(!CliArgs::default().dp_aware_prefill_only);
     }
 
     #[test]
@@ -1098,6 +1125,7 @@ impl Default for CliArgs {
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: 512,
             dp_aware: false,
+            dp_aware_prefill_only: false,
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
