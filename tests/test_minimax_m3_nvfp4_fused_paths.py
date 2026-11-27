@@ -55,6 +55,17 @@ writer_archs = pytest.mark.skipif(
 
 
 @pytest.fixture
+def fresh_reuse_impl():
+    """``_prefill_reuse_impl`` caches the reuse kernel's keywords from the env:
+    re-read it in a test that sets them, and leave no stale entry behind."""
+    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
+
+    sparse_attn_nvfp4._prefill_reuse_impl.cache_clear()
+    yield
+    sparse_attn_nvfp4._prefill_reuse_impl.cache_clear()
+
+
+@pytest.fixture
 def page_table_ref(monkeypatch):
     """``nvfp4_page_table`` (the unfused launch) on any device: its gfx950
     short-cut is an arch query, which a CPU run cannot answer."""
@@ -511,10 +522,12 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
 
 @gfx1250_only
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
-@pytest.mark.parametrize("phase", ["decode", "prefill", "prefill-reuse"])
+@pytest.mark.parametrize(
+    "phase", ["decode", "prefill", "prefill-reuse", "prefill-reuse-v3mx"]
+)
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
 def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
-    phase, rows, pad, hkv, monkeypatch
+    phase, rows, pad, hkv, monkeypatch, fresh_reuse_impl
 ):
     """o_proj's MXFP8 input from the attention (ATOM_MINIMAX_M3_PA_MXFP8_OUT)
     equals the split path it replaces bit for bit: the BF16-only attention, then
@@ -523,7 +536,13 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with
     E8M0 1.0 scales. ``hkv`` 4: PP4 x TP1's 64 query heads over 4 KV heads a GPU,
     the (row, kv head) sequences writing the row-major ``[rows, 64 * D]``
-    activation. ``prefill-reuse``: with ATOM_M3_SPARSE_PREFILL_REUSE."""
+    activation. ``prefill-reuse``: with ATOM_M3_SPARSE_PREFILL_REUSE (v1);
+    ``prefill-reuse-v3mx``: its v3 with v3's own MXFP8 store (``mxfp8=1``;
+    ``min_ctas=0`` keeps these small grids on v3, one kv head runs v2).
+
+    The oracle runs the same kernel: the reuse kernel accumulates a token's pages
+    in its tile's union order, so its BF16 rows equal the paged decode's to
+    rounding only."""
     from aiter import dtypes
 
     from atom.model_ops.blockscale import quantize_fp8
@@ -535,12 +554,15 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     )
 
     torch.manual_seed(11)
-    reuse = phase == "prefill-reuse"
+    reuse = phase.startswith("prefill-reuse")
     monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "1")
-    # The image's aiter pads the reuse kernel's MXFP8 bucket for one kv head
-    # only, so with more the MXFP8 prefill runs the paged decode (sparse_attn_nvfp4):
-    # its oracle is that kernel's BF16 output.
-    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", str(int(reuse and hkv == 1)))
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", str(int(reuse)))
+    for name in ("IMPL", "TQ", "OPTS"):
+        monkeypatch.delenv(f"ATOM_M3_SPARSE_PREFILL_REUSE_{name}", raising=False)
+    if phase == "prefill-reuse-v3mx":
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v3")
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", "8")
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", "min_ctas=0,mxfp8=1")
     blocks, topk, maxb, heads = 4096 // hkv, 16, 48, 16 * hkv
     stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -561,7 +583,6 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     direct = phase != "decode"
     bf16_only = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=direct)
     ref_q, ref_s = quantize_fp8(bf16_only.view(rows, -1))
-    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", str(int(reuse)))
 
     fp8 = torch.full((rows + pad, heads * D), 0x7F, dtype=torch.uint8, device=DEV)
     fp8 = fp8.view(dtypes.fp8)
@@ -577,6 +598,76 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     assert torch.equal(scales[:rows].view(torch.uint8), ref_s.view(torch.uint8))
     assert not fp8[rows:].view(torch.uint8).any()
     assert (scales[rows:].view(torch.uint8) == 127).all()
+
+
+@gfx1250_only
+@pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
+@pytest.mark.parametrize(
+    "impl, tq, opts",
+    [("v1", 4, ""), ("v2", 2, ""), ("v3", 8, "min_ctas=0"), ("v3", 8, "")],
+    ids=["v1", "v2", "v3", "v3-min-ctas"],
+)
+@pytest.mark.parametrize("rows", [64, 2048, 9000])
+def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
+    impl, tq, opts, rows, hkv, monkeypatch, fresh_reuse_impl
+):
+    """The reuse prefill (ATOM_M3_SPARSE_PREFILL_REUSE, ``_IMPL`` / ``_TQ`` /
+    ``_OPTS`` as M3.1's P sets them: v3, 8 tokens a tile) against the paged
+    decode it replaces, BF16 output, to rounding: a token's pages accumulate
+    in its tile's union order, and v3's PV runs on FP16 operands. ``v3``
+    keeps these grids on v3 (``min_ctas=0``); ``v3-min-ctas`` lets aiter pick
+    (v2 below 4096 CTAs, so 9000 tokens x 4 kv heads is v3's own grid)."""
+    from atom.model_ops.minimax_m3.index_fp4 import kv_nvfp4_store
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+        nvfp4_page_table,
+        nvfp4_sparse_attention,
+        prefill_rows,
+    )
+
+    torch.manual_seed(13)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "1")
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", impl)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", str(tq))
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", opts)
+    blocks, topk, heads = 4096 // hkv, 16, 16 * hkv
+    stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
+    kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
+    ks = torch.zeros(blocks, hkv, PAGE, D // 16, dtype=torch.uint8, device=DEV)
+    vp, vs = torch.zeros_like(kp), torch.zeros_like(ks)
+    kv_nvfp4_store(stage, torch.arange(blocks * PAGE, device=DEV), kp, ks, vp, vs)
+    # Prefill rows of three requests (cached prefix + new tokens), each with its
+    # own block table (distinct pages). A request's tokens share most of their
+    # picks (a request-wide preference, one in eight re-drawn per token), so
+    # the tiles' unions are small and v3's shared ring runs; a token's picks
+    # are distinct earlier blocks, its tail block last.
+    nreq = 3
+    cu = torch.tensor([0, rows // 3, 2 * rows // 3, rows], device=DEV)
+    prefix = torch.tensor([3000, 500, 7000], device=DEV)
+    row_req, row_seq = prefill_rows(cu, prefix, rows)
+    maxb = int((prefix.max() + rows + PAGE - 1) // PAGE) + 1
+    bt = torch.stack([torch.randperm(blocks, device=DEV)[:maxb] for _ in range(nreq)])
+    bt = bt.to(torch.int32)
+    full = (row_seq + PAGE - 1) // PAGE - 1  # earlier full blocks a token sees
+    pref = torch.rand(hkv, nreq, maxb, device=DEV)[:, row_req.long()]
+    redraw = torch.rand(hkv, rows, maxb, device=DEV) < 0.125
+    key = torch.where(redraw, torch.rand(hkv, rows, maxb, device=DEV), pref)
+    blk = torch.arange(maxb, device=DEV)
+    key = key.masked_fill(blk >= full[None, :, None], 2.0)
+    order = key.argsort(-1)[..., : topk - 1]
+    idx = torch.full((hkv, rows, topk), -1, dtype=torch.int32, device=DEV)
+    idx[..., : topk - 1] = torch.where(order < full[None, :, None], order, -1)
+    idx[..., topk - 1] = full
+    q = torch.randn(rows, heads, D, device=DEV).to(torch.bfloat16)
+    q[:, ::5] *= 16
+    table = nvfp4_page_table(idx, bt, row_req, row_seq)
+    args = (q, kp, ks, vp, vs, idx, bt, row_req, row_seq, D**-0.5)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
+    paged = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=True)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "1")
+    reuse = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=True)
+    torch.cuda.synchronize()
+    assert reuse.isfinite().all()
+    torch.testing.assert_close(reuse, paged, atol=3e-2, rtol=3e-2)
 
 
 @gfx1250_only
