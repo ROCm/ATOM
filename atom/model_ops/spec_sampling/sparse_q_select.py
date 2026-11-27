@@ -336,10 +336,24 @@ def _dspark_q_compact(
                 )
         quota = tl.sum(tl.where(offs_tile == my_tile, tile_quota, 0), axis=0)
         first = tl.sum(tl.where(offs_tile == my_tile, tile_off, 0), axis=0)
+        # The next tile's first slot (n past the last tile).
+        after = tl.sum(tl.where(offs_tile == my_tile + 1, tile_off, 0), axis=0)
+        after = tl.where(my_tile + 1 < num_tiles, after, n)
     else:
         cut = tl.load(row_cut_ptr + row)
         quota = tl.load(tile_quota_ptr + row * num_tiles + my_tile)
         first = tl.load(tile_off_ptr + row * num_tiles + my_tile)
+        nxt = tl.minimum(my_tile + 1, num_tiles - 1)
+        after = tl.where(
+            my_tile + 1 < num_tiles,
+            tl.load(tile_off_ptr + row * num_tiles + nxt),
+            tl.load(row_n_ptr + row),
+        )
+    # The cut gave this tile no slot (its ids below the boundary level and its
+    # quota of the boundary level both number zero), so it takes nothing:
+    # every store below is masked off. Most tiles of a peaked row are such.
+    if after == first:
+        return
     offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     v_mask = offs_v < vocab_size
     s = tl.load(
