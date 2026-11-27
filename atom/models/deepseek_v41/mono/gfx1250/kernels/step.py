@@ -1069,23 +1069,28 @@ def layer_part(E, Ly, part):
             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
     AS.stage_F3(cwith(c, **v3f, NEF=64))
-    AS.tp3(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)   # (the sum -> the owner's FFN post through LDS)
-    hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
-
-    # ---- FFN mHC post in the 160 owners (-> pflag); the router's gate rows issued first; mix partials
+    AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)
+    # (tpov1) while the peers' partials are in flight: this layer's attention-side Sinkhorn count, then the FFN post's
+    # TP-independent loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
     tq6 = hx.opaque_v(fx.thread_idx.x)
-    if b >= FS.RCTA0:   # (router_v2) the CTA's 4 experts' gate rows -> LDS while the owner post runs
-        FS.router_gate_pre(dict(t=tq6, b=b, sm=sm + FLO, gate=ltab(fp, Ly, "gate")(), ne=RNE))
     if newA:   # pre / post / comb from this layer's attention-side Sinkhorn
         if tq6 == 0:
             hx.wait_count(lc + i64(ASINK), 1, 15)
         hx.bar_lds()   # (nsw4) t0's count ends with acquire_se; no storecnt drain here (the tp3 puts' acknowledgements)
+    pld = FS.post_loads(dict(t=tq6, b=b, R=fptr(fp, "aRout"), pre=fptr(fp, "pre"), post=fptr(fp, "post"),
+                             comb=fptr(fp, "comb")), TR)
+    AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)   # (the sum -> the owner's FFN post through LDS)
+    hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
+
+    # ---- FFN mHC post in the 160 owners (-> pflag); the router's gate rows issued first; mix partials
+    if b >= FS.RCTA0:   # (router_v2) the CTA's 4 experts' gate rows -> LDS while the owner post runs
+        FS.router_gate_pre(dict(t=tq6, b=b, sm=sm + FLO, gate=ltab(fp, Ly, "gate")(), ne=RNE))
     if b < FS.NOWN:
         FS.ffn_post_owner(dict(t=tq6, b=b, w=tq6 // 32, l=tq6 % 32, sm=sm + FLO, ylds=sm + FLO + Y2L,
                                R=fptr(fp, "aRout"), Rout=fptr(fp, "Rout"), x1g=plog(X1F),
                                pre=fptr(fp, "pre"), post=fptr(fp, "post"), comb=fptr(fp, "comb"),
                                fnh=ltab(fp, Ly, "fnh")(), fnl=ltab(fp, Ly, "fnl")(),
-                               part2=plog(P2F), cnt=lc + i64(LY.FFN_POST), cnt2=lc + i64(LY.MIX_POST), **fpf), TR)
+                               part2=plog(P2F), cnt=lc + i64(LY.FFN_POST), cnt2=lc + i64(LY.MIX_POST), pld=pld, **fpf), TR)
     # (router_v2: 96 CTAs x 4 experts x every row, the gate read once; A/B 11-12 vs TileRT's per-row router: scores 47.5 vs 51.2 us)
     # (rtk, c1 udir) one top-k CTA (FS.TKCTA) polls the score words themselves and publishes the picks: no router flags
     RTK = moe_ids == "ids" and MS.udir_ok(TR, TR * RTOPK) and FS.RFLAG

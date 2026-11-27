@@ -1437,29 +1437,46 @@ def stage_F3(c):
         hx.bar()
 
 
-@ASTRewriter.transform
-def tp3(c, region, tag):
-    """attention.tp_allreduce for the [r][32] slice of owner b < NOWN (16 bf16-pair words a row, 2 an LL pair); the sum's
-    bf16 pair words -> LDS c["ylds"] ([TR][32] bf16, the owner's FFN post), and to global c["ytgt"] only if given."""
-    t, b, TR = c["t"], c["b"], c["TR"]
-    TP_TG = 40960
+def _tp3_geom(c):
+    TR = c["TR"]
     WPR = OWC // 2
     NWD = TR * WPR
-    TPG = (NWD + 2) // 3       # (tpout's layout: TPG * 3 words a CTA)
-    TPG2 = (NWD + 1) // 2      # (LL words: 2 bf16-pair words a thread)
+    return 40960, WPR, NWD, (NWD + 1) // 2   # TP_TG, words a row, words, LL threads (2 bf16-pair words a thread)
+
+
+@ASTRewriter.transform
+def tp3_push(c, region, tag):
+    """(tpov1) tp3's first half: owner b < NOWN pushes its [r][32] partial (bf16 pairs, 2 a thread as one LL pair) to the
+    3 peers; the poll and the sum are tp3_sum (the CTA may do independent work between the two)."""
+    t, b = c["t"], c["b"]
+    TP_TG, WPR, NWD, TPG2 = _tp3_geom(c)
     rank = c["rank"]
     if (b < NOWN) & (t < TPG2):
-        lo, hi, wv = [], [], []
+        wv = []
         for k in range_constexpr(2):
             wi = fx.min(t * 2 + k, I32(NWD - 1))
-            lo.append(hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR)) * 4, F32))
-            hi.append(hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR) + 1) * 4, F32))
-            wv.append(lo[k].to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (hi[k].to(BF16).bitcast(fx.Int16).to(I32) << 16))
+            lo = hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR)) * 4, F32)
+            hi = hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR) + 1) * 4, F32)
+            wv.append(lo.to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (hi.to(BF16).bitcast(fx.Int16).to(I32) << 16))
         for o in range_constexpr(4):
             if o != rank:
                 hx.put2(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
-        sl = [lo[k].to(BF16).to(F32) for k in range(2)]
-        sh = [hi[k].to(BF16).to(F32) for k in range(2)]
+
+
+@ASTRewriter.transform
+def tp3_sum(c, region, tag):
+    """(tpov1) tp3's second half: the 3 peers' halves peeked (8-byte SCOPE_SYS loads, each on its own tag) and summed in
+    rank order with this rank's own partial (re-read from LDS: the values tp3_push sent) -> LDS c["ylds"] ([TR][32] bf16,
+    the owner's FFN post), and to global c["ytgt"] only if given."""
+    t, b = c["t"], c["b"]
+    TP_TG, WPR, NWD, TPG2 = _tp3_geom(c)
+    rank = c["rank"]
+    if (b < NOWN) & (t < TPG2):
+        sl, sh = [], []
+        for k in range_constexpr(2):
+            wi = fx.min(t * 2 + k, I32(NWD - 1))
+            sl.append(hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR)) * 4, F32).to(BF16).to(F32))
+            sh.append(hx.lload(c["sm"] + ((wi // WPR) * OWC + 2 * (wi % WPR) + 1) * 4, F32).to(BF16).to(F32))
         gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(4) if o != rank]
         t0 = hx.clock()
         pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
@@ -1489,6 +1506,12 @@ def tp3(c, region, tag):
                 hx.lstore(c["ylds"] + ((wi // WPR) * OWC + 2 * (wi % WPR)) * 2, wq)
                 if fx.const_expr("ytgt" in c):
                     hx.stx_dev(c["ytgt"] + (i64(wi // WPR) * HID + i64(col)) * 2, wq)
+
+
+def tp3(c, region, tag):
+    """attention.tp_allreduce for the [r][32] slice of owner b < NOWN: tp3_push then tp3_sum, nothing between."""
+    tp3_push(c, region, tag)
+    tp3_sum(c, region, tag)
 
 
 E4_CTA0 = 192   # wo_a CTAs 192..255 (D runs on 0..95)

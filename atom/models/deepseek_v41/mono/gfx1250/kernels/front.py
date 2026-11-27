@@ -1098,6 +1098,24 @@ def _demb_col(c, r, cc):
 PQPS_PADW, PQPS_PADW_X8 = 40, 41   # (pqps, layout) ffn_post_owner's jumped-over pad, dwords
 
 
+def _post_loads(R, pre, post, comb, r, cc):
+    """The mHC post's inputs of (row r, col cc) that do not depend on the TP sum: R's 4 streams, pre, post, comb."""
+    f = [hx.gload(R + i64((r * 4 + h) * H + cc) * 2, BF16).to(F32) for h in range(4)]
+    q = [hx.gload(pre + i64(r * 4 + j) * 4, F32) for j in range(4)]
+    pp = [hx.gload(post + i64(r * 4 + j) * 4, F32) for j in range(4)]
+    cm = [[hx.gload(comb + i64(r * 16 + h * 4 + j) * 4, F32) for j in range(4)] for h in range(4)]
+    return f, q, pp, cm
+
+
+def post_loads(c, TR):
+    """(tpov1) ffn_post_owner's TP-independent loads issued early, every CTA (a non-owner's b clamped to the last owner: its
+    loads are in range and unused), so they land while the CTA waits the TP exchange. c: t b R pre post comb."""
+    t = c["t"]
+    r = fx.min(t // OC, I32(TR - 1))
+    cc = fx.min(c["b"], I32(NOWN - 1)) * OC + t % OC
+    return _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
+
+
 @ASTRewriter.transform
 def ffn_post_owner(c, TR):
     """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
@@ -1121,10 +1139,10 @@ def ffn_post_owner(c, TR):
             x = hx.lload(c["ylds"] + (r * OC + t % OC) * 2, BF16).to(F32)
         else:
             x = hx.gload(c["y"] + i64(r * H + cc) * 2, BF16).to(F32)
-        f = [hx.gload(c["R"] + i64((r * 4 + h) * H + cc) * 2, BF16).to(F32) for h in range(4)]
-        q = [hx.gload(c["pre"] + i64(r * 4 + j) * 4, F32) for j in range(4)]
-        pp = [hx.gload(c["post"] + i64(r * 4 + j) * 4, F32) for j in range(4)]
-        cm = [[hx.gload(c["comb"] + i64(r * 16 + h * 4 + j) * 4, F32) for j in range(4)] for h in range(4)]
+        if fx.const_expr("pld" in c):   # (tpov1) issued before the TP poll by post_loads (the same loads)
+            f, q, pp, cm = c["pld"]
+        else:
+            f, q, pp, cm = _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
     if fx.const_expr("x8a" in c):   # (seam) the next layer's attention norm weight of this col
         anv = hx.gload(c["anw"] + i64(cc) * 2, BF16).to(F32)
     rq = [bf(fma(cm[3][j], f[3], fma(cm[2][j], f[2], fma(cm[1][j], f[1], fma(cm[0][j], f[0], pp[j] * x))))).to(F32) for j in range(4)]
