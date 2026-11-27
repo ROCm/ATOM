@@ -423,6 +423,8 @@ def _dense_impl(prefix_k, prefix_v):
         _prefill_k_cat_arch=False,
         split_prefill_recording=True,
         _gather_cached_kv_b_proj=gather,
+        # The gather writes BF16 here: no FP8-writing FlyDSL gather.
+        _gather_writes_fp8=lambda kv_cache: False,
     )
     return _bind(
         impl,
