@@ -1216,6 +1216,8 @@ TP_TG = 40960
 KB = 8                             # UG K steps in flight a wave
 SHT, SHT_MAX = 4 * NUG, 5          # the shared UG's 72 16-row tiles (8 gate + 8 up rows = 8 MID cols); tiles a shared CTA (4, 5)
 SHACT = 16384                      # the rows' shared act LL words [TR][288] (bf16 pairs) past the MoE flags (mflag + SHACT)
+SHA_R, SHA_NB, SHA_SL = 4096, 8, 2304   # (shA) the shared UG's async A rings past c["sm"]: 8 waves x SHA_NB slots
+assert SHA_R + 8 * SHA_NB * SHA_SL <= 160000
 SHAL = 198000                      # LDS (down CTA): the row's shared MID row (fp8 [640], then codes [20] at SHAL + 640)
 
 
@@ -1560,8 +1562,32 @@ def shared_ug(c, j, TR):
     base = [c["shplane"] + i64((tid[q] // 4) * UGU) * UNIT8 for q in range(SHT_MAX)]
     acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(SHT_MAX)]
     ks0 = w * 5
+    ring = sm + SHA_R + w * (SHA_NB * SHA_SL)   # (shA) this wave's units, async_to_lds -> LDS, read back by lda8_l
+    NU = 5 * SHT_MAX
+    l7 = fx.min(l, I32(7))
+
+    def sha_issue(iu):
+        kq, qq = divmod(iu, SHT_MAX)
+        u = base[qq] + (i64(ks0 + kq) * 4 + i64(tid[qq] % 4)) * UNIT8
+        sl = ring + (iu % SHA_NB) * SHA_SL
+        for cq in range_constexpr(4):
+            hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), sl + cq * 512 + l * 16, 1)
+        hx.async_to_lds_b128(u + i64(2048) + i64(l7 * 16), sl + 2048 + l7 * 16, 1)
+
+    for iu0 in range_constexpr(min(SHA_NB, NU)):
+        sha_issue(iu0)
     for kk in range_constexpr(5):
-        ra = [lda8(base[q] + (i64(ks0 + kk) * 4 + i64(tid[q] % 4)) * UNIT8, l) for q in range(SHT_MAX)]
+        isd = min(NU, SHA_NB + SHT_MAX * kk)   # units issued before this K step's
+        ra = []
+        for q in range_constexpr(SHT_MAX):
+            iu1 = kk * SHT_MAX + q
+            rocdl.s_wait_asynccnt((isd - iu1 - 1) * 5)
+            ra.append(lda8_l(ring + (iu1 % SHA_NB) * SHA_SL, l))
+        llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+        for q in range_constexpr(SHT_MAX):
+            iu2 = kk * SHT_MAX + q
+            if fx.const_expr(iu2 + SHA_NB < NU):
+                sha_issue(iu2 + SHA_NB)
         p = sm + X8LO + rowx * H + (ks0 + kk) * 128 + (l // 16) * 16
         parts = [hx.lload(p + cc * 32, I32, 4, align=16) for cc in range(4)]
         bq = fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32)
