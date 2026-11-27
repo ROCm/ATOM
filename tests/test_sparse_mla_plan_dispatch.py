@@ -72,7 +72,8 @@ def production(monkeypatch):
         "torch": torch,
         "AttentionMetaData": SimpleNamespace,
         "PERSISTENT_WORK_BUFFERS": WORK,
-        "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1),
+        # ATOM_MLA_CHUNK_CARRY: read by the module-level _MLA_CHUNK_CARRY.
+        "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1, ATOM_MLA_CHUNK_CARRY=True),
         "NONPS_MAX_Q_ROWS": 32768,
         # The sparse spec-decode + DCP refusal asks for the arch.
         "get_gfx": lambda: "gfx950",
