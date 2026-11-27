@@ -355,6 +355,13 @@ def load_weights_into_model(
         _t0 = time.perf_counter()
         staging_report = staging_pool.flush_pending()
         t_flush = time.perf_counter() - _t0
+        # The staging buffers are pinned host memory, cached by torch once
+        # dropped (~67 GiB a rank for DSV4.1). Pinned host memory is a KFD
+        # userptr that the kernel may still migrate or reclaim, and every such
+        # event evicts all of this process's queues; hand the cache back.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch._C._host_emptyCache()
         if staging_report.incomplete:
             detail = "\n  ".join(staging_report.incomplete)
             message = (
