@@ -1825,6 +1825,10 @@ class EPLBConfig:
     #   "biased" -> fully replicate top-K hottest experts to all GPUs
     #               (K = num_redundant // num_gpus, per-node in multi-node)
     placement_policy: str = "naive"
+    # Which forwards feed the load window and advance the rebalance schedule:
+    # "prefill" (pure-prefill passes, the default), "decode" (pure-decode passes;
+    # a PD decode node never prefills, so it needs this) or "all".
+    record_phase: str = "prefill"
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1857,6 +1861,12 @@ class EPLBConfig:
             "naive",
             "biased",
         }, "eplb.placement_policy must be one of {'naive','biased'}"
+        self.record_phase = str(self.record_phase).lower().strip()
+        assert self.record_phase in {
+            "prefill",
+            "decode",
+            "all",
+        }, "eplb.record_phase must be one of {'prefill','decode','all'}"
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

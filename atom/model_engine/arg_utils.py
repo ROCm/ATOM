@@ -973,6 +973,9 @@ class EngineArgs:
                 '  - "placement_policy": "naive"|"biased", how to spend the '
                 "redundant budget: 'naive' (spread) or 'biased' (fully "
                 "replicate top-K hottest experts to all GPUs).\n"
+                '  - "record_phase": "prefill"|"decode"|"all", which passes '
+                "feed the load window and advance the rebalance schedule "
+                "('decode' on a PD decode node, which never prefills).\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""

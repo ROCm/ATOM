@@ -1385,6 +1385,8 @@ class ExpertLoadMonitor:
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
         self._load_group: Any | None = None
+        # EPLBConfig.record_phase: which passes on_forward_end commits.
+        self.record_phase = "prefill"
 
     def set_load_group(self, group: Any) -> None:
         self._load_group = group
@@ -1505,17 +1507,25 @@ class ExpertLoadMonitor:
                 tuple(topk_physical.shape),
             )
 
-    def on_forward_end(self, is_dummy_run: bool, is_pure_prefill: bool = True) -> None:
+    def on_forward_end(
+        self,
+        is_dummy_run: bool,
+        is_pure_prefill: bool = True,
+        is_pure_decode: bool = False,
+    ) -> None:
         # Commit this pass's load to the sliding window ONLY on a real
-        # (non-dummy) pure-prefill forward -- EPLB balances on prefill load
-        # only, so decode / DP-mixed / dummy passes are dropped here. Committing
-        # is a purely local op, so gating it per-rank never desyncs the
-        # (step-driven, collective) rebalance -- lockstep is enforced separately
-        # by on_forward_pass_end, which advances on a group-uniform prefill flag.
+        # (non-dummy) pass of the recorded phase (`record_phase`: pure-prefill by
+        # default, pure-decode on a PD decode node, or either); DP-mixed / dummy
+        # passes are dropped here. Committing is a purely local op, so gating it
+        # per-rank never desyncs the (step-driven, collective) rebalance --
+        # lockstep is enforced separately by on_forward_pass_end.
+        recorded = (is_pure_prefill and self.record_phase != "decode") or (
+            is_pure_decode and self.record_phase != "prefill"
+        )
         if (
             not self.enabled
             or is_dummy_run
-            or not is_pure_prefill
+            or not recorded
             or self._cur_pass_count is None
             or self._expert_load_window is None
         ):
@@ -1659,9 +1669,12 @@ class EPLBManager:
         rebalance_min_balancedness: float,
         rebalance_balancedness_agg: str,
         placement_policy: str = "naive",
+        record_phase: str = "prefill",
     ):
         self.enabled = enabled
         self.monitor = monitor
+        self.record_phase = str(record_phase).lower().strip()
+        monitor.record_phase = self.record_phase
         self.rebalance_interval = int(rebalance_interval)
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
@@ -2095,6 +2108,11 @@ class EPLBManager:
         # rank (rebalance counts move in lockstep), so all ranks skip it together.
         if not self.enabled or self._rebalancing_stopped:
             return
+        if self.record_phase != "prefill":
+            # Decode passes count too: every rank calls this once per step, dummy
+            # steps included, so advancing unconditionally stays in lockstep.
+            next(self._gen)
+            return
 
         # Resolve a migration-group-uniform has-prefill flag.
         if self._dp_is_migration_group and dp_any_has_prefill is not None:
@@ -2380,6 +2398,7 @@ def get_eplb_manager(
     rebalance_min_balancedness: float,
     rebalance_balancedness_agg: str,
     placement_policy: str = "naive",
+    record_phase: str = "prefill",
 ) -> EPLBManager:
     global _MANAGER
     if (
@@ -2392,6 +2411,7 @@ def get_eplb_manager(
         or _MANAGER.rebalance_balancedness_agg
         != str(rebalance_balancedness_agg).lower()
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
+        or _MANAGER.record_phase != str(record_phase).lower().strip()
     ):
         _MANAGER = EPLBManager(
             enabled=enabled,
@@ -2400,6 +2420,7 @@ def get_eplb_manager(
             rebalance_min_balancedness=rebalance_min_balancedness,
             rebalance_balancedness_agg=rebalance_balancedness_agg,
             placement_policy=placement_policy,
+            record_phase=record_phase,
         )
     return _MANAGER
 
@@ -2418,6 +2439,7 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         rebalance_min_balancedness=cfg.eplb_config.rebalance_min_balancedness,
         rebalance_balancedness_agg=cfg.eplb_config.rebalance_balancedness_agg,
         placement_policy=cfg.eplb_config.placement_policy,
+        record_phase=cfg.eplb_config.record_phase,
     )
 
 
@@ -2476,12 +2498,12 @@ def with_eplb_forward_monitor(fn):
             # not mixed today; the decode==0 check also future-proofs the TODO
             # mixed batch). Local per-rank signal -- no DP sync needed, since only
             # the (non-collective) window commit is gated; the step still advances.
-            is_pure_prefill = (
-                getattr(batch, "total_tokens_num_prefill", 0) > 0
-                and getattr(batch, "total_tokens_num_decode", 0) == 0
-            )
-            # Recording gate commits clean load on pure-prefill only (local op).
-            monitor.on_forward_end(is_dummy_run, is_pure_prefill)
+            num_prefill = getattr(batch, "total_tokens_num_prefill", 0)
+            num_decode = getattr(batch, "total_tokens_num_decode", 0)
+            is_pure_prefill = num_prefill > 0 and num_decode == 0
+            is_pure_decode = num_decode > 0 and num_prefill == 0
+            # Recording gate commits clean load of the recorded phase (local op).
+            monitor.on_forward_end(is_dummy_run, is_pure_prefill, is_pure_decode)
             # Step gate advances on prefill ACTIVITY (has-prefill), reduced to a
             # group-uniform flag. Coincides with the pure-prefill commit above
             # under the no-mixed-batch invariant (see on_forward_pass_end).
