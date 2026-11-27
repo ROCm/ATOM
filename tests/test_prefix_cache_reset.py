@@ -155,23 +155,32 @@ def test_clear_failure_is_reported_without_crashing_engine():
 def test_http_contract(error, status):
     # Exercise the actual route body without importing GPU startup dependencies.
     source = Path(__file__).parents[1] / "atom/entrypoints/openai/api_server.py"
+    tree = ast.parse(source.read_text())
+    route = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_engine_route"
+    )
     node = next(
         n
-        for n in ast.parse(source.read_text()).body
+        for n in tree.body
         if isinstance(n, ast.AsyncFunctionDef) and n.name == "reset_prefix_cache"
     )
     app = FastAPI()
     reset = Mock(return_value={"success": True}, side_effect=error)
     ns = {
         "app": app,
+        "_ENGINE_ROUTES": set(),
         "engine": SimpleNamespace(reset_prefix_cache=reset),
         "HTTPException": HTTPException,
         "PrefixCacheBusyError": PrefixCacheBusyError,
         "logger": logging.getLogger("test"),
     }
     exec(  # noqa: S102 - isolated route test
-        compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), ns
+        compile(ast.Module(body=[route, node], type_ignores=[]), str(source), "exec"),
+        ns,
     )
+    assert "/reset_prefix_cache" in ns["_ENGINE_ROUTES"]
     with TestClient(app) as client:
         assert client.post("/reset_prefix_cache").status_code == status
         ns["engine"] = None
