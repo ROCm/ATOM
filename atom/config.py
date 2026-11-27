@@ -1836,6 +1836,13 @@ class EPLBConfig:
     # "prefill" (pure-prefill passes, the default), "decode" (pure-decode passes;
     # a PD decode node never prefills, so it needs this) or "all".
     record_phase: str = "prefill"
+    # Start from the expert placement in this file instead of the trivial one
+    # (SGLang's --init-expert-location): a .json, or a .pt written by
+    # torch.save, holding {"physical_to_logical_map": [layers][physical]}.
+    placement_file: str | None = None
+    # Keep the startup placement for the whole run: no load recording and no
+    # rebalance. Needs placement_file (without one there is nothing to keep).
+    static: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1879,6 +1886,15 @@ class EPLBConfig:
             "decode",
             "all",
         }, "eplb.record_phase must be one of {'prefill','decode','all'}"
+        if self.placement_file is not None:
+            self.placement_file = str(self.placement_file)
+            assert self.placement_file.endswith(
+                (".json", ".pt")
+            ), "eplb.placement_file must end in .json or .pt"
+        assert isinstance(self.static, bool), "eplb.static must be a bool"
+        assert (
+            not self.static or self.placement_file
+        ), "eplb.static requires eplb.placement_file"
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

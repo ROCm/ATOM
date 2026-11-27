@@ -982,6 +982,14 @@ class EngineArgs:
                 '  - "record_phase": "prefill"|"decode"|"all", which passes '
                 "feed the load window and advance the rebalance schedule "
                 "('decode' on a PD decode node, which never prefills).\n"
+                '  - "placement_file": str, a .json or .pt file holding '
+                '{"physical_to_logical_map": [num_hidden_layers rows][experts '
+                "+ num_redundant_experts]} (slot p on EP rank p // slots per "
+                "rank); experts move there once at startup "
+                "(tools/eplb_placement_from_counts.py writes one).\n"
+                '  - "static": bool, keep the placement_file placement for the '
+                "whole run: no load recording, no rebalance (needs "
+                "placement_file).\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
