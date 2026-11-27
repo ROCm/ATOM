@@ -1060,10 +1060,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS": lambda: int(
         os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "256")
     ),
-    # The reuse kernel's implementation: v1 (default) or v2 (rows batched in
-    # one basic block, lazy softmax rebase); ATOM_M3_SPARSE_PREFILL_REUSE_OPTS
-    # "key=int,..." passes v2's compile options (rebase_log2, waves_per_eu,
-    # all_rows, v_hoist, fence, v_wide).
+    # The reuse kernel's implementation: v1 (default), v2 (rows batched in
+    # one basic block, lazy softmax rebase) or v3 (the tile's rows split over
+    # the waves, ATOM_M3_SPARSE_PREFILL_REUSE_TQ 8; aiter runs v2 on small
+    # grids); ATOM_M3_SPARSE_PREFILL_REUSE_OPTS "key=int,..." passes that
+    # implementation's options (v2: rebase_log2, waves_per_eu, all_rows,
+    # v_hoist, fence, v_wide, ...; v3: mxfp8=1 lets v3 write o_proj's MXFP8
+    # input itself instead of running v2 for it).
     "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL": lambda: os.getenv(
         "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v1"
     ),
