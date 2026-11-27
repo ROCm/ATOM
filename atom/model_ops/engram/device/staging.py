@@ -22,6 +22,7 @@ from atom.model_ops.engram.device.hashing import (
     EngramBatch,
     engram_cursor_rows,
     engram_snapshot,
+    engram_snapshot_rows,
 )
 from atom.model_ops.engram.device.uva import UvaGather
 
@@ -223,6 +224,15 @@ class EngramStaging:
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
+        # every layer's row ids from the snapshot the main stream froze before
+        # the fork: off the main stream, as the 1116 split had it (there the
+        # hash ran a layer at a time), not inside the pre-fork snapshot
+        engram_snapshot_rows(
+            self.uva.hash_tables,
+            host.layer_ids,
+            self.snapshot[:width],
+            self.uva.row_ids[:, :width],
+        )
         self.gather(
             self.uva.row_ids[:, :width],
             rows.view(len(host.layer_ids), width, host.local_heads, -1),
@@ -250,9 +260,13 @@ class EngramStaging:
         return EngramStagedRows(self, width)
 
     def _snapshot(self, width):
-        """One launch: the compressed ids, the lookbacks (and a verify step's
-        cursor candidates) before the cursor advance, they alias, and every
-        layer's row ids hashed from them (`uva.row_ids`, `_lookup`'s)."""
+        """One launch on the main stream, before the fork: the compressed ids,
+        the lookbacks (and a verify step's cursor candidates) before the cursor
+        advance, they alias. The row ids are hashed from the lookbacks on the
+        side stream (`_lookup`): hashed in here, every layer's int64 modulos
+        made this pre-fork launch 16 tokens a program instead of 128 and put
+        it on the critical path (0.43 ms of a c1024 decode step against the
+        1116 split's 8 us snapshot + side-stream hash)."""
         step, tables = self.step, self.uva.hash_tables
         batch = EngramBatch(
             compressed=self.compressed[:width],
@@ -269,7 +283,6 @@ class EngramStaging:
             cursor_out=step.candidates,
             live=step.live,
             compress=(step.input_ids[:width], step.dead[:width]),
-            rows=(self.host.layer_ids, self.uva.row_ids[:, :width]),
         )
 
     def _advance_cursor(self, width):

@@ -296,6 +296,63 @@ def _engram_snapshot_kernel(
                 )  # fmt: skip
 
 
+@triton.jit
+def _engram_snapshot_rows_kernel(
+    snapshot,
+    multipliers,
+    head_sizes,
+    head_offsets,
+    row_ids,
+    padded_tokens,
+    multiplier_stride,
+    head_stride,
+    row_layer_stride,
+    row_token_stride,
+    NGRAM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PAD: tl.constexpr,
+    NHEADS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """A block of tokens (``program_id(0)``) x a layer (``program_id(1)``):
+    the layer's row ids hashed from the FROZEN lookbacks ``_engram_snapshot_kernel``
+    left in ``snapshot`` [token][NGRAM] (newest first; -2 a padding row, which
+    hashes to -1 so the UVA gather reads zeros) -- the same chain as its
+    ``LAYERS`` branch, which reads the lookbacks off the cursor instead. Reading
+    the snapshot is what lets this run on the Engram side stream, after the
+    fork, while the main stream advances the cursor."""
+    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    layer = tl.program_id(1)
+    inside = token < padded_tokens
+    heads = tl.arange(0, BLOCK_H)
+    own_heads = heads < NHEADS
+    stored = inside[:, None] & own_heads[None, :]
+    live = tl.load(snapshot + token * NGRAM, inside, -2) != -2
+    rolling = tl.zeros((BLOCK,), dtype=tl.int64)
+    blocked = tl.zeros((BLOCK,), dtype=tl.int1)
+    for shift in tl.static_range(NGRAM):
+        source = tl.load(snapshot + token * NGRAM + shift, inside, -2)
+        rolling, blocked = _hash_step(
+            rolling, blocked, source,
+            tl.load(multipliers + layer * multiplier_stride + shift), PAD,
+        )  # fmt: skip
+        if shift:
+            column = (shift - 1) * NHEADS + heads
+            size = tl.load(head_sizes + layer * head_stride + column, own_heads, 1)
+            offset = tl.load(head_offsets + layer * head_stride + column, own_heads, 0)
+            result = tl.where(
+                live[:, None],
+                rolling[:, None] % size[None, :] + offset[None, :],
+                -1,
+            )
+            tl.store(
+                row_ids + layer * row_layer_stride
+                + token[:, None] * row_token_stride + column[None, :],
+                result,
+                stored,
+            )  # fmt: skip
+
+
 SNAPSHOT_BLOCK = 128  # tokens a snapshot program
 SNAPSHOT_HASH_BLOCK = 16  # tokens a program that also hashes its layer
 
@@ -394,6 +451,40 @@ def engram_snapshot(
             BLOCK_H=triton.next_power_of_2(heads),
         )
     return out
+
+
+def engram_snapshot_rows(tables, layer_ids, snapshot, row_ids):
+    """Every layer of ``layer_ids`` hashed from a frozen snapshot
+    (`engram_snapshot`'s ``out``) into ``row_ids`` [layers, rows, heads]: one
+    launch, padding rows (-2) as -1. What `engram_snapshot`'s ``rows`` makes
+    from the cursor, made from the snapshot instead, so it can run after the
+    cursor has moved on (the Engram side stream, `EngramStaging._lookup`)."""
+    tokens = snapshot.shape[0]
+    if snapshot.shape[1:] != (tables.ngram,) or not snapshot.is_contiguous():
+        raise ValueError("Invalid Engram snapshot layout")
+    layers = len(layer_ids)
+    if row_ids.shape != (layers, tokens, tables.heads) or row_ids.stride(-1) != 1:
+        raise ValueError("Invalid Engram row buffer")
+    if tokens and layers:
+        stacked = tables.run(layer_ids)
+        heads = tables.heads // tables.width
+        block = SNAPSHOT_HASH_BLOCK
+        _engram_snapshot_rows_kernel[(triton.cdiv(tokens, block), layers)](
+            snapshot,
+            *stacked,
+            row_ids,
+            tokens,
+            stacked[0].stride(0),
+            stacked[1].stride(0),
+            row_ids.stride(0),
+            row_ids.stride(1),
+            NGRAM=tables.ngram,
+            BLOCK=block,
+            PAD=tables.pad_id,
+            NHEADS=heads,
+            BLOCK_H=triton.next_power_of_2(heads),
+        )
+    return row_ids
 
 
 @triton.jit
