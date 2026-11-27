@@ -5,7 +5,9 @@
 //! handshake channel. Static workers have no discovery, so each leg gets its
 //! peer's side channel from `--vllm-moriio-peer`, sent as the explicit
 //! `remote_host` / `remote_handshake_port` / `remote_notify_port` fields that
-//! vLLM's MoRIIOConnector reads when the request ID embeds no address.
+//! vLLM's MoRIIOConnector reads when the request ID embeds no address, and its
+//! TP size as `remote_tp_size`: vLLM's hybrid (Mamba/KDA) WRITE path reads a
+//! missing size as 0 and refuses the transfer.
 use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::{json, Value};
@@ -62,6 +64,7 @@ fn transfer_params(transfer_id: &str, peer: &MoriioPeerAddr, is_prefill: bool) -
         "remote_host": peer.host,
         "remote_handshake_port": peer.handshake_port,
         "remote_notify_port": peer.notify_port,
+        "remote_tp_size": peer.tp_size,
         "remote_dp_size": 1,
     })
 }
@@ -127,6 +130,7 @@ mod tests {
             host: host.into(),
             handshake_port,
             notify_port,
+            tp_size: if handshake_port < 7000 { 8 } else { 4 },
         }
     }
 
@@ -177,6 +181,7 @@ mod tests {
         assert_eq!(pk["remote_host"], "10.0.0.2");
         assert_eq!(pk["remote_handshake_port"], 7301);
         assert_eq!(pk["remote_notify_port"], 7501);
+        assert_eq!(pk["remote_tp_size"], 4);
         assert!(pk["remote_engine_id"].is_null() && pk["remote_block_ids"].is_null());
         assert_eq!(p["max_tokens"], 1);
         assert_eq!(p["stream"], false);
@@ -190,6 +195,7 @@ mod tests {
         assert_eq!(dk["remote_host"], "10.0.0.1");
         assert_eq!(dk["remote_handshake_port"], 6301);
         assert_eq!(dk["remote_notify_port"], 6501);
+        assert_eq!(dk["remote_tp_size"], 8);
         assert!(dk.get("untrusted").is_none());
         assert_eq!(d["max_tokens"], 64);
         assert_eq!(d["stream"], true);

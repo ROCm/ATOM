@@ -73,6 +73,7 @@ mod moriio_tests {
                             host: "10.0.0.1".into(),
                             handshake_port: 7000,
                             notify_port: 7100,
+                            tp_size: 1,
                         },
                     )
                 })
@@ -470,11 +471,14 @@ impl ConfigValidator {
                     });
                 }
                 if let Some((url, _)) = config.vllm_moriio_peers.iter().find(|(_, peer)| {
-                    peer.host.is_empty() || peer.handshake_port == 0 || peer.notify_port == 0
+                    peer.host.is_empty()
+                        || peer.handshake_port == 0
+                        || peer.notify_port == 0
+                        || peer.tp_size == 0
                 }) {
                     return Err(ConfigError::IncompatibleConfig {
                         reason: format!(
-                            "MoRI-IO WRITE peer for {url} needs a host and nonzero ports"
+                            "MoRI-IO WRITE peer for {url} needs a host, nonzero ports and a TP size"
                         ),
                     });
                 }

@@ -40,6 +40,8 @@ pub struct MoriioPeerAddr {
     pub host: String,
     pub handshake_port: u16,
     pub notify_port: u16,
+    /// The worker's tensor-parallel size, which its peer maps ranks with.
+    pub tp_size: u32,
 }
 
 impl std::str::FromStr for VllmKvConnector {

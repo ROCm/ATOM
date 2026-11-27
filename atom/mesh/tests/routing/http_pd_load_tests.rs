@@ -457,6 +457,7 @@ fn dispatch_moriio_write(
         host: host.into(),
         handshake_port,
         notify_port,
+        tp_size: 2,
     };
     router.adapter = Arc::new(VllmMoriioWriteAdapter::new(
         [
@@ -529,14 +530,15 @@ async fn moriio_write_sends_both_legs_at_once_with_each_peers_side_channel() {
             json!({"do_remote_decode": true, "do_remote_prefill": false,
                 "transfer_id": id, "remote_engine_id": null, "remote_block_ids": null,
                 "remote_host": "10.0.0.2", "remote_handshake_port": 7301,
-                "remote_notify_port": 7501, "remote_dp_size": 1})
+                "remote_notify_port": 7501, "remote_tp_size": 2, "remote_dp_size": 1})
         );
         let mut expected = original.clone();
         expected["request_id"] = json!(id);
         expected["kv_transfer_params"] = json!({"do_remote_decode": false,
             "do_remote_prefill": true, "transfer_id": id, "remote_engine_id": null,
             "remote_block_ids": null, "remote_host": "10.0.0.1",
-            "remote_handshake_port": 6301, "remote_notify_port": 6501, "remote_dp_size": 1});
+            "remote_handshake_port": 6301, "remote_notify_port": 6501, "remote_tp_size": 2,
+            "remote_dp_size": 1});
         assert_eq!(decode, expected);
         for server in [&p, &d] {
             assert_eq!(server.headers.lock()[0]["x-request-id"], id.as_str());

@@ -103,7 +103,7 @@ pub fn filter_decode_args_from(raw_args: &[String]) -> Vec<String> {
     filtered_args
 }
 
-/// Groups `--vllm-moriio-peer URL HANDSHAKE_PORT NOTIFY_PORT` values by worker URL.
+/// Groups `--vllm-moriio-peer URL HANDSHAKE_PORT NOTIFY_PORT TP_SIZE` values by worker URL.
 fn parse_moriio_peers(values: &[String]) -> ConfigResult<BTreeMap<String, MoriioPeerAddr>> {
     let invalid = |value: &str, reason: String| ConfigError::InvalidValue {
         field: "vllm_moriio_peer".to_string(),
@@ -111,11 +111,11 @@ fn parse_moriio_peers(values: &[String]) -> ConfigResult<BTreeMap<String, Moriio
         reason,
     };
     let mut peers = BTreeMap::new();
-    for entry in values.chunks(3) {
-        let [url, handshake, notify] = entry else {
+    for entry in values.chunks(4) {
+        let [url, handshake, notify, tp_size] = entry else {
             return Err(invalid(
                 &entry.join(" "),
-                "expected URL HANDSHAKE_PORT NOTIFY_PORT".into(),
+                "expected URL HANDSHAKE_PORT NOTIFY_PORT TP_SIZE".into(),
             ));
         };
         let host = url::Url::parse(url)
@@ -133,6 +133,11 @@ fn parse_moriio_peers(values: &[String]) -> ConfigResult<BTreeMap<String, Moriio
             host,
             handshake_port: port(handshake)?,
             notify_port: port(notify)?,
+            tp_size: tp_size
+                .parse::<u32>()
+                .ok()
+                .filter(|size| *size != 0)
+                .ok_or_else(|| invalid(tp_size, "not a tensor-parallel size".into()))?,
         };
         if peers.insert(url.clone(), peer).is_some() {
             return Err(invalid(url, "listed more than once".into()));
@@ -540,10 +545,10 @@ pub struct CliArgs {
     #[arg(long, default_value = "mooncake", value_parser = ["mooncake", "moriio-read", "moriio-write"], help_heading = "Backend")]
     pub vllm_kv_connector: String,
 
-    /// MoRI-IO WRITE side channel of one worker: URL HANDSHAKE_PORT NOTIFY_PORT, the
-    /// handshake_port and notify_port of its MoRIIOConnector config. Repeat for every
-    /// prefill and decode worker; the host is the URL's host.
-    #[arg(long = "vllm-moriio-peer", num_args = 3, value_names = ["URL", "HANDSHAKE_PORT", "NOTIFY_PORT"], action = ArgAction::Append, help_heading = "Backend")]
+    /// MoRI-IO WRITE side channel of one worker: URL HANDSHAKE_PORT NOTIFY_PORT TP_SIZE, the
+    /// handshake_port and notify_port of its MoRIIOConnector config and its tensor-parallel
+    /// size. Repeat for every prefill and decode worker; the host is the URL's host.
+    #[arg(long = "vllm-moriio-peer", num_args = 4, value_names = ["URL", "HANDSHAKE_PORT", "NOTIFY_PORT", "TP_SIZE"], action = ArgAction::Append, help_heading = "Backend")]
     pub vllm_moriio_peer: Vec<String>,
 
     // ==================== Control Plane Authentication ====================
@@ -809,9 +814,11 @@ mod tests {
             "http://10.0.0.1:8100",
             "6301",
             "6501",
+            "8",
             "http://10.0.0.2:8200",
             "7301",
             "7501",
+            "4",
         ]))
         .unwrap();
         assert_eq!(
@@ -820,21 +827,25 @@ mod tests {
                 host: "10.0.0.2".into(),
                 handshake_port: 7301,
                 notify_port: 7501,
+                tp_size: 4,
             }
         );
         assert_eq!(peers.len(), 2);
         for bad in [
-            args(&["http://10.0.0.1:8100", "0", "6501"]),
-            args(&["http://10.0.0.1:8100", "6301", "70000"]),
-            args(&["not-a-url", "6301", "6501"]),
-            args(&["http://10.0.0.1:8100", "6301"]),
+            args(&["http://10.0.0.1:8100", "0", "6501", "8"]),
+            args(&["http://10.0.0.1:8100", "6301", "70000", "8"]),
+            args(&["http://10.0.0.1:8100", "6301", "6501", "0"]),
+            args(&["not-a-url", "6301", "6501", "8"]),
+            args(&["http://10.0.0.1:8100", "6301", "6501"]),
             args(&[
                 "http://10.0.0.1:8100",
                 "6301",
                 "6501",
+                "8",
                 "http://10.0.0.1:8100",
                 "6302",
                 "6502",
+                "8",
             ]),
         ] {
             assert!(parse_moriio_peers(&bad).is_err(), "{bad:?}");
@@ -845,10 +856,12 @@ mod tests {
             "http://p:8100",
             "6301",
             "6501",
+            "8",
             "--vllm-moriio-peer",
             "http://d:8200",
             "7301",
             "7501",
+            "8",
         ]);
         assert_eq!(
             parse_moriio_peers(&cli.router_args.vllm_moriio_peer)
