@@ -872,6 +872,8 @@ def stage_D(c):
         _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
         # the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) fetched now, used at the end
         rrow = r0 + fx.min(t // 8, I32(QV - 1)) // H   # (the merge: 8 lanes a qv)
+        if fx.const_expr(WMERGE(QV)):   # (m8w) RoPE lanes l < 16 of wave w: qv 2 w + l // 8
+            rrow = r0 + fx.min(w * 2 + (l % 16) // 8, I32(QV - 1)) // H
         if fx.const_expr(TR % RPC != 0):
             rrow = fx.min(rrow, I32(TR - 1))
         rf0 = fx.max(jj * 32 - (HD - 64), I32(0)) // 2
@@ -1053,7 +1055,7 @@ def _d_merge_sink(c, w, l):
     QV = c["QV"]
     if fx.const_expr(not WMERGE(QV)):
         return None
-    return hx.gload(c["sink"] + i64(fx.min(w * 4 + l // 8, I32(QV - 1)) % H) * 4, F32)
+    return hx.gload(c["sink"] + i64(fx.min(w * 2 + l // 16, I32(QV - 1)) % H) * 4, F32)   # (m8w) qv 2 w + l // 16
 
 
 def _d_merge_pre(c, cl, jj, w, l, snk):
@@ -1064,9 +1066,9 @@ def _d_merge_pre(c, cl, jj, w, l, snk):
     if fx.const_expr(not WMERGE(QV)):
         return None
     c0 = cl * CL
-    qw = w * 4 + l // 8
-    pvb = c["apart"] + i64(c0 * QV * HD * 2) + i64(((w * HD + jj * 32 + l) * 4) * 2)
-    mlb = c["aml"] + i64(c0 * QV * 2 * 4) + i64(((l % 8) * 2 * QV * 2 + qw * 2) * 4)
+    # (m8w) wave w: the dword of qv 2 w, 2 w + 1 (in [qv / 4][dim][qv % 4]); lane l: segment l % 16 of qv 2 w + l // 16
+    pvb = c["apart"] + i64(c0 * QV * HD * 2) + i64((((w // 2) * HD + jj * 32 + l) * 4 + (w % 2) * 2) * 2)
+    mlb = c["aml"] + i64(c0 * QV * 2 * 4) + i64(((l % 16) * QV * 2 + (w * 2 + l // 16) * 2) * 4)
     return pvb, mlb, snk
 
 
@@ -1088,39 +1090,37 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
         # motion), no CTA barrier. The weights by all 32 lanes: lane l of qv 4 w + l // 8 its segments 2 (l % 8), + 1 (one
         # (m, l) load each); the max by xor shuffles (exact in any order); exp / the l * f products as before, the products
         # summed in segment order by lane l % 8 == 0 (the same values, the same order: bit-identical)
-        if w < 4:
+        assert THREADS == 256   # (m8w: 8 waves x 2 qv = QV 16)
+        if w < 8:   # (m8w) every wave: qv 2 w, 2 w + 1
             pvb, mlb, snk = mg
-            pv8 = [hx.gload(pvb + i64(p * QV * HD * 2), I32, 2) for p in range(CL)]   # (bf16 qv pairs a dword)
-            ml = [hx.gload(mlb + i64(k * QV * 2 * 4), F32, 2) for k in range(2)]
-            qw = w * 4 + l // 8
-            pa = (l % 8) * 2
+            pv2 = [hx.gload(pvb + i64(p * QV * HD * 2), I32) for p in range(CL)]   # (the bf16 pair of qv 2 w, 2 w + 1)
+            ml = hx.gload(mlb, F32, 2)
+            qw = w * 2 + l // 16
+            sg = l % 16
             prd = ob + 4096   # (the key LDS: free past the cluster sync's CTA barrier; ob uses its first 2 KB)
-            M = fx.max(fx.max(snk, ml[0][0]), ml[1][0])
-            for sh in range_constexpr(3):
+            M = fx.max(snk, ml[0])
+            for sh in range_constexpr(4):
                 M = fx.max(M, M.shuffle_xor(1 << sh, 32))
-            f0 = expf(ml[0][0] - M)
-            f1 = expf(ml[1][0] - M)
-            hx.lstore(sm + o["wgt"] + (qw * WG + pa) * 4, fx.Vector.from_elements([f0, f1], F32))
-            hx.lstore(prd + (qw * CL + pa) * 4, fx.Vector.from_elements([ml[0][1] * f0, ml[1][1] * f1], F32))
+            f0 = expf(ml[0] - M)
+            hx.lstore(sm + o["wgt"] + (qw * WG + sg) * 4, f0)
+            hx.lstore(prd + (qw * CL + sg) * 4, ml[1] * f0)
             _wave_sync()
-            if l % 8 == 0:
+            if l % 16 == 0:
                 den = expf(snk - M)
                 pr = [hx.lload(prd + (qw * CL + 4 * k) * 4, F32, 4) for k in range(CL // 4)]
                 for p in range_constexpr(CL):
                     den = den + pr[p // 4][p % 4]
                 hx.lstore(sm + o["wgt"] + (qw * WG + CL) * 4, F32(1.0) / den)
             _wave_sync()
-            for h in range(hx.opaque_s(I32(2))):   # a runtime loop over the qv pairs 4 w + 2 h, + 1 (each a dword of the
-                # partials): half the weighted sums' code (the merge runs cold each layer -- I-cache); bf16 -> f32 exact
-                dw = [I32((h == 0).select(pv8[p][0], pv8[p][1])) for p in range(CL)]
-                for e2 in range_constexpr(2):
-                    qv = w * 4 + h * 2 + e2
-                    wq = [hx.lload(sm + o["wgt"] + (qv * WG + 4 * k) * 4, F32, 4) for k in range(CL // 4)]
-                    num = F32(0.0)
-                    for p in range_constexpr(CL):
-                        x = I32((dw[p] << 16) if e2 == 0 else (dw[p] & I32(-65536))).bitcast(F32)
-                        num = num + x * wq[p // 4][p % 4]
-                    hx.lstore(ob + (qv * 32 + l) * 4, (num * hx.lload(sm + o["wgt"] + (qv * WG + CL) * 4, F32)).to(BF16).to(F32))
+            dw = [I32(pv2[p]) for p in range(CL)]
+            for e2 in range_constexpr(2):
+                qv = w * 2 + e2
+                wq = [hx.lload(sm + o["wgt"] + (qv * WG + 4 * k) * 4, F32, 4) for k in range(CL // 4)]
+                num = F32(0.0)
+                for p in range_constexpr(CL):
+                    x = I32((dw[p] << 16) if e2 == 0 else (dw[p] & I32(-65536))).bitcast(F32)
+                    num = num + x * wq[p // 4][p % 4]
+                hx.lstore(ob + (qv * 32 + l) * 4, (num * hx.lload(sm + o["wgt"] + (qv * WG + CL) * 4, F32)).to(BF16).to(F32))
             _wave_sync()
     else:
         # merge: thread g < QV*4 owns dim dd = g // (QV/8) of this CTA's 32 and 8 consecutive qv: one b128 load a partial
@@ -1160,6 +1160,10 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
     qm = fx.min(t // 8, I32(QV - 1))
     pq = t % 8
     live_q = t < QV * 8
+    if fx.const_expr(WMERGE(QV)):   # (m8w) lanes l < 16 of wave w: qv 2 w + l // 8 (the wave's own qv)
+        qm = fx.min(w * 2 + (l % 16) // 8, I32(QV - 1))
+        pq = l % 8
+        live_q = l < 16
     if fx.const_expr(TR % RPC != 0):   # the last cluster's rows past TR: not stored
         live_q = live_q & (r0 + qm // H < TR)
     v4 = hx.lload(ob + (qm * 32 + pq * 4) * 4, F32, 4)
