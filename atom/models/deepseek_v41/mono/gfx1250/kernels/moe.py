@@ -565,6 +565,136 @@ def ug_body1(c, pk, wb, sb, tile):
     return acc
 
 
+def _tdm_i32(v):
+    v &= 0xFFFFFFFF
+    return fx.Int32(v - (1 << 32) if v >= 1 << 31 else v)
+
+
+def tdm_g1(dim0, dim1, stride=None):
+    """TDM GROUP1 (aiter mega_moe tdm_prims, raw addresses): a dim1 x dim0 tile of dwords, rows `stride` dwords apart;
+    the dim1 stride set (zero hangs the engine at dim1 == 1); OOB checks off (tensor dims = tile dims)."""
+    stride = dim0 if stride is None else stride
+    # (block G 11-27) every descriptor word through opaque_s: a plain constant here is loop-invariant, LLVM hoisted it to
+    # the kernel's start and kept it in an SGPR across attention D, whose ds_load_b128 lead then fell from ~10 to 4
+    # (Q_waitdist COLLAPSE base@0x9000; xtdm1 ISA probe: the words built at their use -> no collapse)
+    k = hx.opaque_s
+    return fx.Vector.from_elements(
+        [k(_tdm_i32(2 << 16)), k(_tdm_i32((dim0 & 0xFFFF) << 16)), k(_tdm_i32(((dim0 >> 16) & 0xFFFF) | ((dim1 & 0xFFFF) << 16))),
+         k(_tdm_i32(((dim1 >> 16) & 0xFFFF) | ((dim0 & 0xFFFF) << 16))), k(_tdm_i32(dim1 & 0xFFFF)), k(_tdm_i32(stride)),
+         k(_tdm_i32((dim1 & 0xFFFF) << 16)), k(_tdm_i32(0))], I32).ir_value()
+
+
+def tdm_ld(lds, gaddr, g1, cpol=1):
+    """Async global -> LDS (tensor_load_to_lds; wave-uniform addresses, readfirstlane), counted by tensorcnt. cpol 1 =
+    th:TH_LOAD_NT, as the VGPR stream's nt loads: the default policy (0) left each layer's ~72 MB of expert weights
+    allocated in L2 and slowed every other stage (single-GPU step, the same code run or not: +60 us a step)."""
+    from flydsl.expr.rocdl import readfirstlane, tdm_ops
+    from flydsl.expr.typing import T as _T
+    lo = fx.Int32(gaddr)
+    hi = fx.Int32(fx.Uint64(gaddr) >> 32) | _tdm_i32(1 << 31)
+    g0 = fx.Vector.from_elements([hx.opaque_s(_tdm_i32(1)), readfirstlane(_T.i32, fx.Int32(lds).ir_value()),
+                                  readfirstlane(_T.i32, lo.ir_value()), readfirstlane(_T.i32, hi.ir_value())], I32).ir_value()
+    tdm_ops.tensor_load_2d(tdm_ops.TDMDescriptor2D(g0, g1), cpol)
+
+
+def tdm_wait(n):
+    from flydsl.expr.rocdl import tdm_ops
+    tdm_ops.tensor_wait(n)
+
+
+# (ugt) the routed UG's A stream by TDM: a wave's ring of UGT_NB segments of UGT_S K steps of the tile's weights
+# (UGT_S KB, contiguous) in LDS; the scale codes stay a b32 a step in the B ring. Measured cold, single GPU, the
+# ug_union body alone (nr23 / 26, 240 CTAs; struct-S1 11-26): the per-wave A bytes in flight set the speed -- the VGPR
+# ring's ~7 KB: 6.5-6.9 us a CTA; TDM 4 KB x 4: -0.86~-0.88 a CTA, the kernel -0.6~-0.8; TDM at the VGPR ring's
+# in-flight bytes: no gain. The rings sit in LDS free in a routed CTA during the UG (past c["sm"]): waves 0..2 in
+# [O_LST, O_WTS) (the udir path reads neither the lists nor O_MQ), 3..4 past the UG's own O_RED8 words (amax rounds,
+# arrival counters, the helpers' tags) below SHDL, 5..7 past DFL over the dead X8LO row below DRED (the helpers may be
+# in dn_row meanwhile: PAL / DFL / SHAL / DRED / SHDL untouched).
+UGT_S, UGT_NB = 4, 4
+UGT_SEG = UGT_S * 1024
+UGT_WB = UGT_NB * UGT_SEG
+UGT_R1, UGT_R2, UGT_R3 = 2816, 69760, 203776
+
+
+def cbar():
+    """(ugt) a compiler-only memory barrier: keeps the B ring's per-step b32 loads apart (the load-store vectorizer
+    merged them into b128 / b64 loads, so a step's WMMA waited the whole ring: loadcnt 1 at the loop head)."""
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+
+
+def ugt_base(wv):
+    """(ugt) wave wv's (0..7, scalar) ring in LDS past c["sm"]."""
+    return (wv < 3).select(UGT_R1 + wv * UGT_WB, (wv < 5).select(UGT_R2 + (wv - 3) * UGT_WB, UGT_R3 + (wv - 5) * UGT_WB))
+
+
+@ASTRewriter.transform
+def ug_body1t(c, pk, wb, sb, tile):
+    """ug_body1 (one 16-row tile, all 40 K steps, B the picks' x8 rows UG1_KB steps ahead in VGPRs) with A's weights --
+    the tile's 40 KB K stream -- moved by TDM into this wave's LDS ring (ugt_base), each lane's operand read back from
+    LDS; A's scale codes a b32 each step in the B ring. The same WMMA operands, the same K order (bit for bit). As
+    ug_body1: a runtime loop over 8 K steps (the ring slots static) while B is refilled, then the last 8 steps. A loop
+    segment past the stream issues a dummy (64 B of scale codes, L2-hot, into the ring slot it frees) instead, so every
+    wait in the loop is the same count."""
+    l = c["l"]
+    wv = hx.wave_s()
+    lo = lane_offs(l, True)
+    r = l % 16
+    low = ((l // 16) * 16 + (r < 8).select(2 * r, 2 * r - 15)) * 16
+    row = prow(pk, c["NP"], c["topk"])
+    KB, S, NB, SEG = UG1_KB, UGT_S, UGT_NB, UGT_SEG
+    NSEG = 40 // S
+    U = KB // S                          # segments a loop pass (8 K steps)
+    NL = NSEG - U                        # segments in the loop; the last U drain
+    ND = max(0, NL + NB - NSEG)          # dummies (loop segments whose seg + NB is past the stream)
+    assert NL + NB >= NSEG and NL % U == 0 and KB % S == 0
+    base = c["sm"] + ugt_base(wv)
+    wt = wb + i64(tile * W13_TS)
+    stt = sb + i64((tile // 2) * W13_KC + (tile % 2) * 64)
+    g1w = tdm_g1(S * 256, 1)
+    g1d = tdm_g1(16, 1)
+
+    def ldb(ks):
+        return ldb_x(c, row, ks, l) + (hx.gload(stt + i64(ks * 128) + lo[1], I32, nt=True),)
+
+    def step(bb, k, rb, acc, kk):
+        pa = bb + k * 1024 + low
+        a0 = hx.lload(pa, I32, 4, align=16)
+        a1 = hx.lload(pa + 512, I32, 4, align=16)
+        return wmma_fp4(avec((a0, a1)), rb[kk][2], rb[kk][0], rb[kk][1], acc)
+
+    for q in range_constexpr(NB):
+        tdm_ld(base + q * SEG, wt + i64(q * S * 1024), g1w)
+    rb = []
+    for kk in range_constexpr(KB):
+        rb.append(ldb(kk))
+        cbar()
+    acc = fx.Vector.filled(8, 0.0, F32)
+    for it in range(I32(NL // U)):
+        for q in range_constexpr(U):
+            seg = it * U + q
+            buf = seg % NB
+            bb = base + buf * SEG
+            tdm_wait(NB - 1)
+            for k in range_constexpr(S):
+                kk = q * S + k
+                acc = step(bb, k, rb, acc, kk)
+                rb = rb[:kk] + [ldb(seg * S + k + KB)] + rb[kk + 1:]
+                cbar()
+                sched_barrier()
+            llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+            if seg + NB < NSEG:
+                tdm_ld(bb, wt + i64(seg + NB) * (S * 1024), g1w)
+            else:
+                tdm_ld(bb, stt, g1d)
+    for seg in range_constexpr(NL, NSEG):
+        bb = base + (seg % NB) * SEG
+        tdm_wait(NSEG - 1 - seg + ND)
+        for k in range_constexpr(S):
+            acc = step(bb, k, rb, acc, (seg * S + k) % KB)
+            sched_barrier()
+    return acc
+
+
 @ASTRewriter.transform
 def ug_routed_tile(c, U):
     """(v2) Routed UG units = 32-col groups (expert, g) of 4 tiles; CTA b runs groups 2 b + w // 4 (+ 512 a round), wave
@@ -1869,7 +1999,10 @@ def ug_union(c, i, TR):
             ex = i64(pslot(e, sm))
         acc1 = fx.Vector.filled(8, 0.0, F32)
         if (hx.unlikely(live) if rd == 1 else live):   # (c1 code size: a second round is rare, off the hot path)
-            acc1 = ug_body1(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
+            if fx.const_expr(U16):   # (ugt) the main waves' A by TDM through their LDS rings
+                acc1 = ug_body1t(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
+            else:
+                acc1 = ug_body1(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
         # the group's epilogue on its 4 waves, each its own tile's 8 cols (silu, bf16-exact) -- not on one wave over the
         # 4 tiles' sums: that ran its ~540 instructions (4 KB) once a round, I$-cold, 1.6-1.8 us (3 us the second round's
         # copy; 0.25 run again warm); the 32-col block's amax through LDS (one barrier), then ug_epi_w (bit for bit)
