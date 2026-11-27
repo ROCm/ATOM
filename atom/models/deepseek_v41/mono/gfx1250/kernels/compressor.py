@@ -124,6 +124,53 @@ def stage_cgemm(c, r1):
                 c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, acc[i])
 
 
+CGK_LDS = 1024    # (cgk) LDS: waves 4..6's partials [3][32 lanes][8] f32 (stage C's partials there are read)
+CGK_TAG = 488     # (cgk) LDS: their tags (488 / 492 / 496: past the TP payload, before the iquant counts at 504 / 508)
+
+
+@ASTRewriter.transform
+def stage_cgemm_split(c, r1, tag):
+    """(cgk, c1) stage_cgemm's K slice over waves 4..7 (quarter q = w - 4: K steps [q nq, (q + 1) nq), nq =
+    kper / 32 / 4 = 10 / 5), chunks of 5 steps with their loads issued together; waves 4..6 put their 8 f32 partials in LDS
+    and post a tag; wave 7 (CG_WAVE) sums the 4 quarters in K order (q 0 + 1 + 2 + 3) and stores the slice's partials as
+    stage_cgemm does (its KV_CG count unchanged, the caller's). Not bit-identical to the one-wave K loop (summation order)."""
+    t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
+    ks_n = r1.select(I32(8), I32(4))
+    nt = b // ks_n
+    ks = b % ks_n
+    kper = HID // ks_n
+    nq = kper // 128                      # steps a quarter: 10 (ratio 2) or 5 (ratio 1)
+    if w >= 4:
+        q = w - 4
+        k0 = ks * kper + q * nq * 32
+        acc = fx.Vector.filled(8, 0.0, F32)
+        abase = c["axn"] + i64((l % 16) * HID + k0 + (l // 16) * 16) * 2
+        bbase = c["cwkv"] + i64((nt * 16 + l % 16) * HID + k0 + (l // 16) * 16) * 2
+        for ch in range(nq // 5):
+            A = [hx.gload(abase + i64((ch * 5 + i) * 64), BF16, 16) for i in range(5)]
+            B = [hx.gload(bbase + i64((ch * 5 + i) * 64), BF16, 16) for i in range(5)]
+            _sbar()
+            for i in range_constexpr(5):
+                acc = hx.wmma_bf16(A[i], B[i], acc)
+        if w < CG_WAVE:
+            hx.lstore(sm + CGK_LDS + q * 1024 + l * 32, acc)
+            hx.fence_release("workgroup")
+            if l == 0:
+                hx.lstore(sm + CGK_TAG + q * 4, tag, scope="workgroup")
+        else:
+            for qq in range_constexpr(3):
+                hx.wait_lds_tag(sm + CGK_TAG + qq * 4, tag)
+            hx.fence_acquire("workgroup")
+            tot = hx.lload(sm + CGK_LDS + l * 32, F32, 8)
+            for qq in range_constexpr(1, 3):
+                pv = hx.lload(sm + CGK_LDS + qq * 1024 + l * 32, F32, 8)
+                tot = fx.Vector.from_elements([tot[i] + pv[i] for i in range(8)], F32)
+            tot = fx.Vector.from_elements([tot[i] + acc[i] for i in range(8)], F32)
+            for i in range_constexpr(8):
+                tok = (l // 16) * 8 + i
+                c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, tot[i])
+
+
 @ASTRewriter.transform
 def _proj(c, r1, row, d0, col0):
     """The projection of input row `row`, columns col0 + d0 .. +15 (values: col0 0, scores: 512): the K slices' partials

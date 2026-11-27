@@ -740,7 +740,11 @@ def layer_part(E, Ly, part):
             hascomp = (lfl1 & fx.Int64(2)) != fx.Int64(0)
             r1 = (lfl1 & fx.Int64(4)) != fx.Int64(0)
             if hascomp:
-                CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
+                if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
+                    CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
+                                         hx.epoch32(tep, Ly, 6))
+                else:
+                    CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
                 if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
                     if w == CS.CG_WAVE:
                         hx.wait_storecnt0()
