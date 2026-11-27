@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Per-forward routed-expert counts, for load-imbalance studies (LLM-Booster #740).
 
 Off unless $ATOM_EXPERT_COUNTS_DIR is set. Each MoE layer adds its rows' logical top-k ids into one [layers, experts]

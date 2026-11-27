@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """atom.model_ops.expert_counts on CPU: counts match a bincount, a forward's counts carry its own label."""
 
 import glob
