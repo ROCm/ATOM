@@ -135,18 +135,18 @@ def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
     assert attn.num_kv_heads == kv_heads
 
 
+@pytest.mark.parametrize("heads", [2, 4])
 @pytest.mark.parametrize("window", [0, 64])
-def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window):
-    """A rank holding 4 KV heads gets one table row per (block row, KV head):
-    the one-head row's pages KV-head encoded (page * 4 + head), its length
-    repeated -- what `sparse_pa_per_row` reads over its collapsed cache view."""
+def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window, heads):
+    """A rank holding H KV heads (2 at -tp 2, 4 at attention TP1) gets one
+    table row per (block row, KV head): the one-head row's pages KV-head
+    encoded (page * H + head), its length repeated -- what
+    `sparse_pa_per_row` reads over its collapsed cache view."""
     import torch
+    from aiter_stub import atom_without_aiter
 
-    m3_dspark = pytest.importorskip(
-        "atom.models.minimax_m3.dspark",
-        reason="the MiniMax-M3.1 draft imports aiter at module load",
-        exc_type=ImportError,
-    )
+    with atom_without_aiter() as load:
+        m3_dspark = load("atom.models.minimax_m3.dspark")
 
     def run(heads):
         draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
@@ -162,12 +162,13 @@ def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window):
         return md.dspark_bt16_rows.clone(), md.dspark_ctx_rows.clone()
 
     tables, lens = run(1)
-    kv_tables, kv_lens = run(4)
+    kv_tables, kv_lens = run(heads)
     rows, P = tables.shape
-    assert kv_tables.shape == (rows * 4, P) and kv_lens.shape == (rows * 4,)
-    heads = torch.arange(4, dtype=torch.int32).view(1, 4, 1)
-    assert torch.equal(kv_tables.view(rows, 4, P), tables.unsqueeze(1) * 4 + heads)
-    assert kv_lens.tolist() == [n for n in lens.tolist() for _ in range(4)]
+    H = heads
+    assert kv_tables.shape == (rows * H, P) and kv_lens.shape == (rows * H,)
+    head_ids = torch.arange(H, dtype=torch.int32).view(1, H, 1)
+    assert torch.equal(kv_tables.view(rows, H, P), tables.unsqueeze(1) * H + head_ids)
+    assert kv_lens.tolist() == [n for n in lens.tolist() for _ in range(H)]
 
 
 # ---- the base draft's defaults --------------------------------------------
