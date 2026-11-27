@@ -930,6 +930,19 @@ def _unshare(rt, run, stitched: _StitchedMapping, _ptr: int) -> None:
     stitched.close()
 
 
+def _drop_sources(sources) -> None:
+    """Unmap this process's checkpoint pages of `sources` (clean file pages
+    only, as `_copy` does chunk by chunk), leaving them to the page cache."""
+    for src in sources:
+        drop = _source_dropper(src)
+        if drop is None:
+            continue
+        try:
+            drop(0, src.numel() * src.element_size())
+        finally:
+            drop.close()
+
+
 def _one_domain_a_node(domains: list) -> None:
     """Raises `SharedTablesError` unless every rank has a `_proc_domain` and
     each node's ranks are in one: ranks of one node in several PID namespaces
@@ -1154,6 +1167,11 @@ def _stitched_copy(share: NodeShare, sources, offsets, total, members):
             raise SharedTablesError(
                 "engram: a DP rank could not fill the shared tables"
             )
+        # Every segment is filled, so no rank reads the checkpoint again. Each
+        # rank still maps all of it, which keeps those pages resident beside
+        # the copy: two copies of the tables in host memory, and none of it
+        # reclaimable while the server runs.
+        _drop_sources(sources)
         rt = _attempt("loading the CUDA runtime", torch.cuda.cudart)
         # the whole range in one call: one registration, one device range
         if rt is not None:
