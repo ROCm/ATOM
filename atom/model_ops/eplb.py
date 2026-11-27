@@ -1978,8 +1978,8 @@ class EPLBManager:
         rebalance_balancedness_agg: str,
         placement_policy: str = "naive",
         record_phase: str = "prefill",
-        max_swaps_per_layer: int = 0,
-        min_gain: float = 0.0,
+        max_swaps_per_layer: int = 32,
+        min_gain: float = 0.02,
         placement_file: str | None = None,
         static: bool = False,
     ):
@@ -1996,6 +1996,12 @@ class EPLBManager:
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
         self.placement_policy = str(placement_policy).lower().strip()
+        if self.placement_policy == "emax" and self.record_phase == "prefill":
+            logger.warning(
+                "EPLB emax with record_phase=prefill: ranks commit prefill passes "
+                "on their own, so a per-step sample adds different steps of "
+                "different ranks; use record_phase=decode or all"
+            )
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
         assert (
             self.rebalance_interval >= self.monitor.window_size
@@ -2802,8 +2808,8 @@ def get_eplb_manager(
     rebalance_balancedness_agg: str,
     placement_policy: str = "naive",
     record_phase: str = "prefill",
-    max_swaps_per_layer: int = 0,
-    min_gain: float = 0.0,
+    max_swaps_per_layer: int = 32,
+    min_gain: float = 0.02,
     placement_file: str | None = None,
     static: bool = False,
 ) -> EPLBManager:

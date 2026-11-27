@@ -979,7 +979,7 @@ class EngineArgs:
                 "rebalance from the live placement (default 32; 0 = re-place "
                 "from scratch, a minute or more of planning on large MoEs).\n"
                 '  - "min_gain": float, emax: keep the live placement when the '
-                "relative gain is below this.\n"
+                "relative gain is at most this (default 0.02).\n"
                 '  - "record_phase": "prefill"|"decode"|"all", which passes '
                 "feed the load window and advance the rebalance schedule "
                 "('decode' on a PD decode node, which never prefills).\n"

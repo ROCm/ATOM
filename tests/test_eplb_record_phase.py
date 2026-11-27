@@ -40,6 +40,11 @@ def test_window_commits_only_the_recorded_phase(phase, committed):
         _pass(monitor, prefill=kind == "prefill", decode=kind == "decode")
         load = monitor._expert_load_window[0].sum().item() if monitor._filled else 0
         assert (load == 3) == (kind in committed), (phase, kind)
+    # The default phase keeps its invariant: an unrecorded pass commits no row.
+    if phase == "prefill":
+        monitor = _monitor(phase)
+        _pass(monitor, prefill=False, decode=True)
+        assert monitor._filled == 0
     # A dummy pass never commits load, whatever the phase.
     monitor = _monitor(phase)
     _pass(monitor, prefill=False, decode=True, dummy=True)

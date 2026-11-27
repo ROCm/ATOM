@@ -202,3 +202,71 @@ def test_reset_window_forgets_the_load():
     assert monitor._filled == 1
     monitor.reset_window()
     assert (monitor._filled, monitor._slot) == (0, 0)
+
+
+def test_budgeted_search_persists_past_unproductive_rounds(monkeypatch):
+    """One candidate per round: most rounds find nothing, yet the budget is
+    still spent on gains (it must not stop at the first empty round)."""
+    monkeypatch.setattr(eplb, "_EMAX_CANDIDATES", 1)
+    s, live = _coactive_samples(), _bad_live_placement()
+    p2l, _, _ = eplb._placement_emax(
+        s.float().mean(0), E, G, old_p2l_layer=live, samples_l=s, max_swaps=6
+    )
+    assert _objective(p2l, s) < 0.6 * _objective(live, s)
+
+
+def test_config_rejects_emax_with_redundant_slots():
+    with pytest.raises(AssertionError):
+        EPLBConfig.from_dict({"placement_policy": "emax", "num_redundant_experts": 8})
+
+
+def test_emax_with_prefill_phase_warns(caplog):
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=4)
+    with caplog.at_level("WARNING"):
+        eplb.EPLBManager(
+            enabled=True,
+            monitor=monitor,
+            rebalance_interval=8,
+            rebalance_min_balancedness=2.0,
+            rebalance_balancedness_agg="min",
+            placement_policy="emax",
+        )
+    assert "record_phase=prefill" in caplog.text
+
+
+def test_runtime_rebalance_resets_the_window(monkeypatch):
+    """After migrating, the window (physical slots of the old placement) is
+    forgotten on every rank at the same step."""
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=4)
+    monitor.initialize(num_layers=1, num_physical=E, device=torch.device("cpu"))
+    monitor.on_forward_start()
+    monitor.on_forward_end(False, True, False)
+    assert monitor._filled == 1
+    manager = eplb.EPLBManager(
+        enabled=True,
+        monitor=monitor,
+        rebalance_interval=8,
+        rebalance_min_balancedness=2.0,
+        rebalance_balancedness_agg="min",
+    )
+    p2l = _bad_live_placement().view(1, -1)
+    manager.live_metadata = types.SimpleNamespace(
+        num_physical_experts=E,
+        ep_size=G,
+        ep_rank=0,
+        max_num_replicas=1,
+        physical_to_logical_map=p2l,
+    )
+    manager._ep_group = object()
+    manager._moe_layers = {1: types.SimpleNamespace(num_expert_group=1)}
+    monkeypatch.setattr(
+        monitor, "dump_global_logical_load", lambda: torch.ones(1, E, dtype=torch.int32)
+    )
+    monkeypatch.setattr(
+        eplb.ExpertLocationMetadata, "from_rebalance_result", lambda **kw: object()
+    )
+    monkeypatch.setattr(eplb, "migrate_and_commit_chunk", lambda **kw: None)
+    monkeypatch.setattr(manager, "_log_rebalance_metrics", lambda **kw: None)
+    for _ in manager._execute_runtime_rebalance():
+        pass
+    assert (monitor._filled, monitor._slot) == (0, 0)

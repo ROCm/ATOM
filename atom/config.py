@@ -1833,7 +1833,9 @@ class EPLBConfig:
     # planning on Kimi-K3, stalling every rank, so meant for offline placement
     # files (tools/eplb_placement_from_counts.py); 32 plans in ~2 s.
     max_swaps_per_layer: int = 32
-    min_gain: float = 0.0
+    # 2%: a rebalance after the first finds swaps that only fit window noise
+    # (~0.2-0.5% in-sample, ~0 on the next window); the first gains 15-30%.
+    min_gain: float = 0.02
     # Which forwards feed the load window and advance the rebalance schedule:
     # "prefill" (pure-prefill passes, the default), "decode" (pure-decode passes;
     # a PD decode node never prefills, so it needs this) or "all".
@@ -1882,6 +1884,9 @@ class EPLBConfig:
         assert self.max_swaps_per_layer >= 0, "eplb.max_swaps_per_layer must be >= 0"
         self.min_gain = float(self.min_gain)
         assert 0.0 <= self.min_gain < 1.0, "eplb.min_gain must be in [0, 1)"
+        assert (
+            self.placement_policy != "emax" or self.num_redundant_experts == 0
+        ), "eplb.placement_policy=emax places experts without redundant slots"
         self.record_phase = str(self.record_phase).lower().strip()
         assert self.record_phase in {
             "prefill",
