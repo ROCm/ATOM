@@ -1883,12 +1883,24 @@ def _launch_split_decode_selector(
     )
 
 
-def _prefill_topk_block_size_k(max_block: int) -> int:
+# The prefill selector's widest tile on gfx1250. MI455X, M3.1 P (4 index heads
+# a rank), 32K-token chunks on 74K-627K contexts: 256 selects in 0.81-0.85x the
+# time of 1024 (docs/environment_variables.md).
+PREFILL_TOPK_BLOCK_SIZE_K_GFX1250 = 256
+
+
+def _prefill_topk_block_size_k(arch: str, max_block: int) -> int:
     """Widest tile the row can use, so the merge chain is as short as it gets,
-    up to ``ATOM_M3_PREFILL_TOPK_BLOCK_SIZE_K`` (default 1024, the value of
+    up to ``ATOM_M3_PREFILL_TOPK_BLOCK_SIZE_K`` (unset: 256 on gfx1250, else
     PREFILL_TOPK_MAX_BLOCK_SIZE_K): a narrower tile folds more of them but each
-    sort is cheaper, and which wins is measured per GPU and head count."""
+    sort is cheaper, and which wins is measured per GPU."""
     cap = envs.ATOM_M3_PREFILL_TOPK_BLOCK_SIZE_K
+    if cap is None:
+        cap = (
+            PREFILL_TOPK_BLOCK_SIZE_K_GFX1250
+            if arch == "gfx1250"
+            else PREFILL_TOPK_MAX_BLOCK_SIZE_K
+        )
     if cap < PREFILL_TOPK_MIN_BLOCK_SIZE_K or cap & (cap - 1):
         raise ValueError(
             "ATOM_M3_PREFILL_TOPK_BLOCK_SIZE_K must be a power of two of at least "
@@ -2336,28 +2348,37 @@ def _decode_index_score_transposed_kernel(
 # Python wrappers
 # ---------------------------------------------------------------------------
 @functools.cache
-def _flydsl_prefill_score_opts(spec: str) -> tuple[tuple[str, int], ...]:
-    """``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL_OPTS`` or
-    ``ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS`` ("key=int,...") as the launch
-    keywords handed to aiter's prefill scorer or its fused scorer + top-16 (the
-    tile: ``block_q``, ``waves``, ``ring``; ``lds_scores`` or ``chunk_blocks``).
-    Empty: aiter's defaults. aiter validates them; none it accepts changes a
-    score or the selection."""
+def _flydsl_prefill_topk_opts(spec: str) -> tuple[tuple[str, int], ...]:
+    """``ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS`` ("key=int,...") as the launch
+    keywords handed to aiter's fused prefill scorer + top-16 (``chunk_blocks``).
+    Empty: from the grid. aiter validates them; none it accepts changes the
+    selection."""
     opts = []
     for item in filter(None, (x.strip() for x in spec.split(","))):
         key, sep, value = item.partition("=")
         if not sep:
             raise ValueError(
-                "ATOM_M3_INDEX_{SCORE,TOPK}_FLYDSL_PREFILL_OPTS must be "
+                "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS must be "
                 f"'key=int,...', got {spec!r}"
             )
         opts.append((key.strip(), int(value)))
     return tuple(opts)
 
 
-def _flydsl_prefill_scorer(idx_q, index_kv_cache, index_kv_scale, max_query_len):
-    """aiter's FlyDSL prefill scorer when ``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL``
-    asks for it and it serves the call (gfx1250, FP4 index cache, a prefill of
+def _flydsl_prefill_scorer(
+    idx_q,
+    index_kv_cache,
+    index_kv_scale,
+    score,
+    block_table,
+    cu_seqlens_q,
+    seq_lens,
+    prefix_lens,
+    sm_scale,
+    max_query_len,
+):
+    """aiter's FlyDSL prefill scorer unless ``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL``
+    is off, when it serves the call (gfx1250, FP4 index cache, a prefill of
     at least ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS`` rows), else None.
 
     MI455X, one TP4 rank, 14336 new on 99968 cached: 97 us against Triton's 172
@@ -2374,11 +2395,18 @@ def _flydsl_prefill_scorer(idx_q, index_kv_cache, index_kv_scale, max_query_len)
         index_score_prefill_nvfp4_supported,
     )
 
-    if not index_score_prefill_nvfp4_supported(idx_q, index_kv_cache, index_kv_scale):
+    if not index_score_prefill_nvfp4_supported(
+        idx_q,
+        index_kv_cache,
+        index_kv_scale,
+        score,
+        block_table,
+        cu_seqlens_q,
+        seq_lens,
+        prefix_lens,
+        sm_scale,
+    ):
         return None
-    opts = _flydsl_prefill_score_opts(envs.ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL_OPTS)
-    if opts:
-        return functools.partial(index_score_prefill_nvfp4, **dict(opts))
     return index_score_prefill_nvfp4
 
 
@@ -2396,12 +2424,13 @@ def _flydsl_prefill_topk(
     max_block,
     emit,
 ):
-    """(aiter's fused prefill scorer + top-16, its chunk) when
-    ``ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL`` asks for it, it serves the call (aiter
-    decides: gfx1250, the NVFP4 index cache, top-16) and aiter prefers it to the
-    scorer + selector for this shape, else None. The row bound is the FlyDSL
-    scorer's -- the same loop -- and the merge that takes its keys always
-    emits. Imported directly: the flag needs an aiter that has the op."""
+    """(aiter's fused prefill scorer + top-16, its chunk) unless
+    ``ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL`` is off, when it serves the call
+    (aiter decides: gfx1250, the NVFP4 index cache, top-16) and aiter prefers it to
+    the scorer + selector for this shape, else None. The row
+    bound is the FlyDSL scorer's -- the same loop -- and the merge that takes
+    its keys always emits. Imported directly: an FP4 index cache needs an
+    aiter that has the op (or the flag at 0)."""
     if (
         index_kv_scale is None
         or not emit
@@ -2431,7 +2460,7 @@ def _flydsl_prefill_topk(
         max_block,
     ) or not index_topk_prefill_nvfp4_preferred(idx_q, max_block):
         return None
-    opts = dict(_flydsl_prefill_score_opts(envs.ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS))
+    opts = dict(_flydsl_prefill_topk_opts(envs.ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS))
     if "chunk_blocks" not in opts:
         # aiter's default for this grid, which the merge needs to know.
         batch = cu_seqlens_q.shape[0] - 1
@@ -2444,10 +2473,11 @@ def _flydsl_prefill_topk(
 def _flydsl_decode_index_topk(
     idx_q, index_kv_cache, index_kv_scale, max_block, max_query_len, topk
 ):
-    """(aiter's FlyDSL decode indexer, the score plane it scores into) when
-    ``ATOM_M3_DECODE_INDEX_TOPK_FLYDSL`` asks for it and aiter serves the call
+    """(aiter's FlyDSL decode indexer, the score plane it scores into) unless
+    ``ATOM_M3_DECODE_INDEX_TOPK_FLYDSL`` is off, when aiter serves the call
     (the plane is aiter's: rows padded as its selector reads them), else None.
-    Imported directly: the flag needs an aiter that has it."""
+    Imported directly: an FP4 index cache needs an aiter that has it (or the
+    flag at 0)."""
     if index_kv_scale is None or not envs.ATOM_M3_DECODE_INDEX_TOPK_FLYDSL:
         return None
     from aiter.ops.flydsl.index_score_decode import (
@@ -2653,7 +2683,7 @@ def minimax_m3_index_topk(
         num_idx_heads,
         rows_per_req=max_query_len,
         decode_max_q=0,
-        block_size_k=_prefill_topk_block_size_k(max_block),
+        block_size_k=_prefill_topk_block_size_k(get_gfx_runtime(), max_block),
         num_warps=PREFILL_TOPK_NUM_WARPS,
         emit=emit_sparse_block_table,
         block_page_stride=block_page_stride,
@@ -2709,7 +2739,16 @@ def _triton_prefill_score(
         triton.cdiv(max_block, chunk_blocks),
     )
     flydsl_score = _flydsl_prefill_scorer(
-        idx_q, index_kv_cache, index_kv_scale, max_query_len
+        idx_q,
+        index_kv_cache,
+        index_kv_scale,
+        score,
+        block_table,
+        cu_seqlens_q,
+        seq_lens,
+        prefix_lens,
+        sm_scale,
+        max_query_len,
     )
     if flydsl_score is not None:
         # aiter's FlyDSL scorer (ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL): the same
