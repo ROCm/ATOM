@@ -410,6 +410,13 @@ def _placement_emax(
     back to the naive policy."""
     num_logical = weight_l.numel()
     if num_physical != num_logical:
+        if not getattr(_placement_emax, "_logged_fallback", False):
+            _placement_emax._logged_fallback = True
+            logger.warning(
+                "EPLB emax places experts without redundancy; with %d redundant "
+                "slots it falls back to the naive policy",
+                num_physical - num_logical,
+            )
         return _placement_naive(weight_l, num_physical, num_gpus, old_p2l_layer)
     per_gpu = num_physical // num_gpus
     x = (weight_l.view(1, -1) if samples_l is None else samples_l).cpu().double()
@@ -431,8 +438,8 @@ def _placement_emax(
         old_gpu[old_p2l_layer.cpu().long()] = torch.arange(num_physical) // per_gpu
         old_obj = _emax_objective(_emax_cost(unit, old_gpu, num_gpus))
     gen = torch.Generator().manual_seed(1234567 + num_logical)
-    rounds, stall = (max_swaps if max_swaps > 0 else _EMAX_ROUNDS), 0
-    for _ in range(rounds):
+    swaps_left, stall = (max_swaps if max_swaps > 0 else _EMAX_ROUNDS), 0
+    while swaps_left > 0 and stall < _EMAX_PATIENCE:
         busiest = int(torch.bincount(cost.argmax(1), minlength=num_gpus).argmax())
         on_b = torch.nonzero(gpu == busiest).flatten()
         off_b = torch.nonzero(gpu != busiest).flatten()
@@ -453,10 +460,9 @@ def _placement_emax(
         k = int(obj.argmin())
         if obj[k] >= best:
             stall += 1
-            if max_swaps > 0 or stall >= _EMAX_PATIENCE:
-                break
             continue
         stall = 0
+        swaps_left -= 1
         ea, eb, gb = int(a[k]), int(b[k]), int(g_b[k])
         cost[:, busiest] += delta[:, k]
         cost[:, gb] -= delta[:, k]
@@ -465,7 +471,10 @@ def _placement_emax(
         slots[sa], slots[sb] = eb, ea
         slot_of[ea], slot_of[eb] = sb, sa
         best = obj[k]
-    if old_obj is not None and (old_obj - best) < min_gain * old_obj:
+    # Recompute from scratch, as old_obj was: the incremental updates round
+    # differently, and an equal-cost placement must not look like a gain.
+    new_obj = _emax_objective(_emax_cost(unit, gpu, num_gpus))
+    if old_obj is not None and (old_obj - new_obj) <= min_gain * old_obj:
         # Not worth a migration: keep the live placement verbatim (zero diff).
         return _rebuild_placement_from_p2l(old_p2l_layer, num_logical)
     dev = weight_l.device
@@ -1748,21 +1757,34 @@ class ExpertLoadMonitor:
         # default, pure-decode on a PD decode node, or either); DP-mixed / dummy
         # passes are dropped here. Committing is a purely local op, so gating it
         # per-rank never desyncs the (step-driven, collective) rebalance --
-        # lockstep is enforced separately by on_forward_pass_end.
+        # lockstep is enforced separately by on_forward_pass_end. With decode or
+        # all, every step commits a row (zeros for a pass not recorded): every
+        # rank calls this once per step, so slot n holds the same step on every
+        # rank, which per-step samples need.
         recorded = (is_pure_prefill and self.record_phase != "decode") or (
             is_pure_decode and self.record_phase != "prefill"
         )
         if (
             not self.enabled
-            or is_dummy_run
-            or not recorded
             or self._cur_pass_count is None
             or self._expert_load_window is None
         ):
             return
-        self._expert_load_window[self._slot].copy_(self._cur_pass_count)
+        if recorded and not is_dummy_run:
+            self._expert_load_window[self._slot].copy_(self._cur_pass_count)
+        elif self.record_phase != "prefill":
+            self._expert_load_window[self._slot].zero_()
+        else:
+            return
         self._slot = (self._slot + 1) % self.window_size
         self._filled = min(self._filled + 1, self.window_size)
+
+    def reset_window(self) -> None:
+        """Forget the recorded load. The window is kept per physical slot, so it
+        is stale once a rebalance moves experts; every rank calls this at the
+        same step, after the migration."""
+        self._slot = 0
+        self._filled = 0
 
     def dump_global_physical_load(self) -> torch.Tensor | None:
         if self._expert_load_window is None or self._cur_pass_count is None:
@@ -1841,23 +1863,40 @@ class ExpertLoadMonitor:
         Ranks commit their own passes, so a sample adds the ranks' n-th
         committed pass, the same step whenever every rank committed it."""
         meta = get_live_expert_location_metadata()
-        if self._expert_load_window is None or self._filled == 0 or meta is None:
+        if self._expert_load_window is None or meta is None:
             return None
-        n = min(int(max_samples), self._filled)
-        idx = torch.linspace(0, self._filled - 1, n).round().long()
-        local = self._expert_load_window[idx.to(self._expert_load_window.device)]
         group = self._load_group if self._load_group is not None else get_tp_group()
         device_group = getattr(group, "device_group", None)
-        samples = local.to(torch.int64)
-        if int(getattr(group, "world_size", 1)) > 1 and device_group is not None:
+        distributed = int(getattr(group, "world_size", 1)) > 1
+        if distributed and device_group is None:
+            return None  # same group on every rank, so every rank returns here
+        # Every rank must reduce the same shape: agree on the sample count first
+        # (ranks with prefill-phase windows may have committed different counts).
+        filled = torch.tensor(
+            [self._filled], dtype=torch.int32, device=self._expert_load_window.device
+        )
+        if distributed:
+            torch.distributed.all_reduce(
+                filled, op=torch.distributed.ReduceOp.MIN, group=device_group
+            )
+        filled = int(filled.item())
+        if filled == 0:
+            return None
+        n = min(int(max_samples), filled)
+        idx = torch.linspace(0, filled - 1, n).round().long()
+        # int32 holds any per-step expert count (tokens x ranks) and halves the
+        # temporary; fold to logical experts on the CPU.
+        samples = self._expert_load_window[idx.to(self._expert_load_window.device)]
+        samples = samples.to(torch.int32)
+        if distributed:
             torch.distributed.all_reduce(
                 samples, op=torch.distributed.ReduceOp.SUM, group=device_group
             )
+        samples = samples.cpu()
+        p2l = meta.physical_to_logical_map.cpu()
         return torch.stack(
             [
-                physical_load_to_logical_load(
-                    s, meta.physical_to_logical_map, meta.num_logical_experts
-                )
+                physical_load_to_logical_load(s, p2l, meta.num_logical_experts)
                 for s in samples
             ]
         )
@@ -2663,6 +2702,9 @@ class EPLBManager:
                 chunk,
                 _chunk_ms,
             )
+        # The window counts physical slots of the old placement: start afresh
+        # (same step on every rank, the chunks advance in lockstep).
+        self.monitor.reset_window()
 
     def _log_rebalance_metrics(
         self, *, rc: int, logical_load: torch.Tensor, logcnt: torch.Tensor

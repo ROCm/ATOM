@@ -976,7 +976,8 @@ class EngineArgs:
                 "redundancy; minimise the busiest GPU's cost over recorded "
                 "steps).\n"
                 '  - "max_swaps_per_layer": int, emax: swaps per layer per '
-                "rebalance from the live placement (0 = re-place from scratch).\n"
+                "rebalance from the live placement (default 32; 0 = re-place "
+                "from scratch, a minute or more of planning on large MoEs).\n"
                 '  - "min_gain": float, emax: keep the live placement when the '
                 "relative gain is below this.\n"
                 '  - "record_phase": "prefill"|"decode"|"all", which passes '

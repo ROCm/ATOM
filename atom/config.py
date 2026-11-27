@@ -1828,9 +1828,11 @@ class EPLBConfig:
     #               mean over recorded steps of the busiest GPU's cost
     placement_policy: str = "naive"
     # emax only: swaps per layer per rebalance, starting from the live
-    # placement (0 = re-place from scratch), and the relative gain below which
-    # the live placement is kept (no migration).
-    max_swaps_per_layer: int = 0
+    # placement, and the relative gain at or below which the live placement is
+    # kept (no migration). 0 swaps = re-place from scratch: a minute or more of
+    # planning on Kimi-K3, stalling every rank, so meant for offline placement
+    # files (tools/eplb_placement_from_counts.py); 32 plans in ~2 s.
+    max_swaps_per_layer: int = 32
     min_gain: float = 0.0
     # Which forwards feed the load window and advance the rebalance schedule:
     # "prefill" (pure-prefill passes, the default), "decode" (pure-decode passes;

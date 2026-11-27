@@ -64,15 +64,22 @@ def test_emax_separates_coactive_experts_within_budget():
 
 def test_emax_gain_gate_keeps_the_live_placement():
     s, live = _coactive_samples(), _bad_live_placement()
-    balanced, _, _ = eplb._placement_emax(s.float().mean(0), E, G, samples_l=s)
+    best, _, _ = eplb._placement_emax(s.float().mean(0), E, G, samples_l=s)
+    # Same GPU for every expert, other slots: equally good, a different map.
+    same = best.view(G, -1).flip(1).reshape(-1).contiguous()
+    assert not torch.equal(same, best)
+    assert _objective(same, s) == pytest.approx(_objective(best, s))
+    # A fresh search finds nothing better, so the gate keeps the live map
+    # verbatim (no migration) rather than an equal-cost reshuffle.
     p2l, _, _ = eplb._placement_emax(
-        s.float().mean(0), E, G, old_p2l_layer=balanced, samples_l=s, min_gain=0.5
+        s.float().mean(0), E, G, old_p2l_layer=same, samples_l=s, min_gain=0.0
     )
-    assert torch.equal(p2l, balanced)  # already good: no migration
+    assert torch.equal(p2l, same)
+    # A bad live placement clears the gate.
     p2l, _, _ = eplb._placement_emax(
         s.float().mean(0), E, G, old_p2l_layer=live, samples_l=s, min_gain=0.1
     )
-    assert not torch.equal(p2l, live)  # bad live placement: worth moving
+    assert not torch.equal(p2l, live)
 
 
 def test_emax_is_deterministic():
@@ -151,3 +158,47 @@ def test_config_accepts_emax_options():
         EPLBConfig.from_dict({"max_swaps_per_layer": -1})
     with pytest.raises(AssertionError):
         EPLBConfig.from_dict({"min_gain": 1.0})
+
+
+class _Group:
+    world_size = 2
+    device_group = object()
+
+
+def test_samples_agree_on_one_count_before_reducing(monkeypatch):
+    """Ranks may have committed different numbers of passes: the sample count
+    is MIN-reduced first, so every rank reduces the same shape."""
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=8)
+    monitor.initialize(num_layers=1, num_physical=4, device=torch.device("cpu"))
+    for _ in range(5):  # this rank committed 5 passes, a peer only 2
+        monitor.on_forward_start()
+        monitor.on_forward_end(False, True, False)
+    calls = []
+
+    def fake_all_reduce(t, op=None, group=None):
+        calls.append((op, tuple(t.shape)))
+        if op == torch.distributed.ReduceOp.MIN:
+            t.fill_(2)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(eplb, "get_tp_group", lambda: _Group())
+    meta = types.SimpleNamespace(
+        physical_to_logical_map=torch.tensor([[0, 1, 2, 3]]), num_logical_experts=4
+    )
+    monkeypatch.setattr(eplb, "get_live_expert_location_metadata", lambda: meta)
+    got = monitor.dump_global_logical_samples()
+    assert calls == [
+        (torch.distributed.ReduceOp.MIN, (1,)),
+        (torch.distributed.ReduceOp.SUM, (2, 1, 4)),
+    ]
+    assert got.shape == (2, 1, 4)
+
+
+def test_reset_window_forgets_the_load():
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=4)
+    monitor.initialize(num_layers=1, num_physical=2, device=torch.device("cpu"))
+    monitor.on_forward_start()
+    monitor.on_forward_end(False, True, False)
+    assert monitor._filled == 1
+    monitor.reset_window()
+    assert (monitor._filled, monitor._slot) == (0, 0)

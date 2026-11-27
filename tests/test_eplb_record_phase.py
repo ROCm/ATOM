@@ -38,11 +38,12 @@ def test_window_commits_only_the_recorded_phase(phase, committed):
     for kind in ("prefill", "decode"):
         monitor = _monitor(phase)
         _pass(monitor, prefill=kind == "prefill", decode=kind == "decode")
-        assert (monitor._filled == 1) == (kind in committed), (phase, kind)
-    # A dummy pass never commits, whatever the phase.
+        load = monitor._expert_load_window[0].sum().item() if monitor._filled else 0
+        assert (load == 3) == (kind in committed), (phase, kind)
+    # A dummy pass never commits load, whatever the phase.
     monitor = _monitor(phase)
     _pass(monitor, prefill=False, decode=True, dummy=True)
-    assert monitor._filled == 0
+    assert monitor._expert_load_window.sum().item() == 0
 
 
 class _FakeTPGroup:
@@ -100,3 +101,17 @@ def test_config_validates_record_phase():
     assert EPLBConfig().record_phase == "prefill"
     with pytest.raises(AssertionError):
         EPLBConfig.from_dict({"record_phase": "verify"})
+
+
+@pytest.mark.parametrize("phase", ["decode", "all"])
+def test_decode_phases_commit_a_row_every_step(phase):
+    """Every rank commits one row per step (zeros for a dummy or unrecorded
+    pass), so slot n is the same step on every rank."""
+    busy, idle = _monitor(phase), _monitor(phase)
+    for step in range(3):
+        _pass(busy, prefill=False, decode=True)
+        _pass(idle, prefill=step == 1, decode=False, dummy=step != 1)
+    assert busy._filled == idle._filled == 3
+    assert busy._expert_load_window[:3, 0].sum().item() == 9
+    expect_idle = 3 if phase == "all" else 0  # the prefill step counts in "all"
+    assert idle._expert_load_window[:3, 0].sum().item() == expect_idle
