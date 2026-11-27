@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import wraps
+from functools import partial, wraps
 from typing import Any
 
 import torch
@@ -358,22 +358,153 @@ def _placement_naive(
     return reordered, reordered_rank, logcnt_l
 
 
+# emax cost of an EP rank in one step: per M-tile (128 rows of one expert) plus
+# per routed row, in us. Rows: 15.5 us / 1000 rows, the whole MoE section on an
+# EP4 MegaMoE bench (Zipf routing, gfx1250); tiles: 0.36 us, the 1-GPU gate_up
+# bench (LLM-Booster #740).
+_EMAX_TILE_M = 128
+_EMAX_US_PER_TILE = 0.36
+_EMAX_US_PER_ROW = 15.5e-3
+_EMAX_CANDIDATES = 256
+_EMAX_ROUNDS = 2000  # unbudgeted search: at most this many swaps per layer
+_EMAX_PATIENCE = 64  # ... and it stops after this many rounds without a gain
+
+
+def _emax_objective(cost: torch.Tensor) -> torch.Tensor:
+    """Mean over steps of the busiest rank's cost; cost [steps, gpus]."""
+    return cost.max(dim=1).values.mean()
+
+
+def _emax_cost(unit: torch.Tensor, gpu: torch.Tensor, num_gpus: int) -> torch.Tensor:
+    """Per-step cost of every GPU [steps, gpus] from per-expert costs `unit`
+    [steps, experts] and the expert -> GPU assignment `gpu`."""
+    cost = torch.zeros(unit.shape[0], num_gpus, dtype=unit.dtype)
+    return cost.index_add_(1, gpu, unit)
+
+
+def _placement_emax(
+    weight_l: torch.Tensor,
+    num_physical: int,
+    num_gpus: int,
+    old_p2l_layer: torch.Tensor | None = None,
+    samples_l: torch.Tensor | None = None,
+    max_swaps: int = 0,
+    min_gain: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Expected-max placement (no redundancy): swap experts between GPUs to
+    minimise the mean over observed steps of the busiest GPU's cost, instead of
+    balancing mean loads. Experts that run hot in the same steps end up on
+    different GPUs, which mean-load packing cannot see.
+
+    `samples_l` [steps, num_logical]: per-step loads (falls back to `weight_l`
+    as a single step). With `max_swaps` > 0 the search starts from
+    `old_p2l_layer` and swaps at most that many expert pairs (each swap moves two
+    experts; an expert not swapped keeps its slot, so it is not migrated); with
+    0 it starts from the naive packing and runs to convergence. If the relative
+    gain over the old placement is below `min_gain`, the old placement is
+    returned unchanged (zero migration). Runs in float64 on the CPU with a fixed
+    seed, so every rank derives the same plan from the same reduced load.
+    Redundant slots are not used: with num_physical > num_logical this falls
+    back to the naive policy."""
+    num_logical = weight_l.numel()
+    if num_physical != num_logical:
+        return _placement_naive(weight_l, num_physical, num_gpus, old_p2l_layer)
+    per_gpu = num_physical // num_gpus
+    x = (weight_l.view(1, -1) if samples_l is None else samples_l).cpu().double()
+    tiles = torch.ceil(x / _EMAX_TILE_M)
+    if max_swaps > 0 and old_p2l_layer is not None:
+        slots = old_p2l_layer.cpu().to(torch.int64).clone()
+    else:
+        slots = _placement_naive(weight_l, num_physical, num_gpus)[0].cpu().long()
+    gpu = torch.empty(num_logical, dtype=torch.int64)
+    gpu[slots] = torch.arange(num_physical) // per_gpu
+    slot_of = torch.empty(num_logical, dtype=torch.int64)
+    slot_of[slots] = torch.arange(num_physical)
+    unit = _EMAX_US_PER_ROW * x + _EMAX_US_PER_TILE * tiles  # [steps, experts]
+    cost = _emax_cost(unit, gpu, num_gpus)
+    best = _emax_objective(cost)
+    old_obj = None
+    if old_p2l_layer is not None:
+        old_gpu = torch.empty(num_logical, dtype=torch.int64)
+        old_gpu[old_p2l_layer.cpu().long()] = torch.arange(num_physical) // per_gpu
+        old_obj = _emax_objective(_emax_cost(unit, old_gpu, num_gpus))
+    gen = torch.Generator().manual_seed(1234567 + num_logical)
+    rounds, stall = (max_swaps if max_swaps > 0 else _EMAX_ROUNDS), 0
+    for _ in range(rounds):
+        busiest = int(torch.bincount(cost.argmax(1), minlength=num_gpus).argmax())
+        on_b = torch.nonzero(gpu == busiest).flatten()
+        off_b = torch.nonzero(gpu != busiest).flatten()
+        a = on_b[torch.randint(len(on_b), (_EMAX_CANDIDATES,), generator=gen)]
+        b = off_b[torch.randint(len(off_b), (_EMAX_CANDIDATES,), generator=gen)]
+        g_b = gpu[b]
+        delta = unit[:, b] - unit[:, a]  # [steps, cand]: cost moving onto busiest
+        new_busy = cost[:, busiest : busiest + 1] + delta
+        new_other = cost[:, g_b] - delta
+        # Max over the GPUs a swap leaves alone: the first of each step's three
+        # costliest GPUs that is neither `busiest` nor the candidate's GPU.
+        top_v, top_i = cost.topk(min(3, num_gpus), dim=1)
+        keep = (top_i != busiest).unsqueeze(1) & (
+            top_i.unsqueeze(1) != g_b.view(1, -1, 1)
+        )
+        rest = torch.where(keep, top_v.unsqueeze(1), float("-inf")).max(dim=2).values
+        obj = torch.maximum(rest, torch.maximum(new_busy, new_other)).mean(0)
+        k = int(obj.argmin())
+        if obj[k] >= best:
+            stall += 1
+            if max_swaps > 0 or stall >= _EMAX_PATIENCE:
+                break
+            continue
+        stall = 0
+        ea, eb, gb = int(a[k]), int(b[k]), int(g_b[k])
+        cost[:, busiest] += delta[:, k]
+        cost[:, gb] -= delta[:, k]
+        gpu[ea], gpu[eb] = gb, busiest
+        sa, sb = int(slot_of[ea]), int(slot_of[eb])
+        slots[sa], slots[sb] = eb, ea
+        slot_of[ea], slot_of[eb] = sb, sa
+        best = obj[k]
+    if old_obj is not None and (old_obj - best) < min_gain * old_obj:
+        # Not worth a migration: keep the live placement verbatim (zero diff).
+        return _rebuild_placement_from_p2l(old_p2l_layer, num_logical)
+    dev = weight_l.device
+    p2l = slots.to(device=dev, dtype=torch.int32)
+    zeros = torch.zeros(num_physical, dtype=torch.int32, device=dev)
+    ones = torch.ones(num_logical, dtype=torch.int32, device=dev)
+    return p2l, zeros, ones
+
+
+_placement_emax.uses_samples = True
+
+
 # Pluggable per-layer placement policies. A policy is a callable
-#   (weight_l[num_logical], num_physical, num_gpus) -> (p2l, phyrank, logcnt).
+#   (weight_l[num_logical], num_physical, num_gpus, old_p2l_layer)
+#   -> (p2l, phyrank, logcnt); one with `uses_samples` also takes `samples_l`.
 # Policy name comes from EPLBConfig; `biased` derives its top-K from the
 # redundant budget (num_redundant // num_gpus), no extra param.
-_PLACEMENT_POLICIES = {"naive": _placement_naive, "biased": _placement_biased}
+_PLACEMENT_POLICIES = {
+    "naive": _placement_naive,
+    "biased": _placement_biased,
+    "emax": _placement_emax,
+}
 
 
-def resolve_placement_policy(name: str | None):
-    """Return the per-layer placement callable for `name` (default naive)."""
+def resolve_placement_policy(
+    name: str | None, max_swaps_per_layer: int = 0, min_gain: float = 0.0
+):
+    """Return the per-layer placement callable for `name` (default naive);
+    `emax` is bound to its migration budget and gain gate."""
     key = (name or "naive").lower().strip()
     if key not in _PLACEMENT_POLICIES:
         raise ValueError(
             f"unknown eplb placement_policy={name!r}; "
             f"choices={sorted(_PLACEMENT_POLICIES)}"
         )
-    return _PLACEMENT_POLICIES[key]
+    policy = _PLACEMENT_POLICIES[key]
+    if key == "emax":
+        bound = partial(policy, max_swaps=max_swaps_per_layer, min_gain=min_gain)
+        bound.uses_samples = True
+        return bound
+    return policy
 
 
 def _rebalance_single_layer_global(
@@ -382,11 +513,16 @@ def _rebalance_single_layer_global(
     num_gpus: int,
     policy=None,
     old_p2l_layer: torch.Tensor | None = None,
+    samples_l: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return (physical_to_logical, physical_rank, logcnt) for one layer via the
     given placement policy callable (default: naive). `old_p2l_layer` is the layer's
-    current placement, passed to policies with a sticky/shortest-path fast-path."""
-    return (policy or _placement_naive)(weight_l, num_physical, num_gpus, old_p2l_layer)
+    current placement, passed to policies with a sticky/shortest-path fast-path;
+    `samples_l` [steps, num_logical] goes to policies that use per-step loads."""
+    policy = policy or _placement_naive
+    if getattr(policy, "uses_samples", False):
+        return policy(weight_l, num_physical, num_gpus, old_p2l_layer, samples_l)
+    return policy(weight_l, num_physical, num_gpus, old_p2l_layer)
 
 
 def rebalance_experts(
@@ -399,6 +535,7 @@ def rebalance_experts(
     enable_hierarchical: bool,
     policy=None,
     old_p2l: torch.Tensor | None = None,
+    samples: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Module-C entrypoint. `policy` is the per-layer placement callable
     (default naive); in the hierarchical path it is applied per-node so `biased`
@@ -437,6 +574,7 @@ def rebalance_experts(
                 num_gpus,
                 policy=policy,
                 old_p2l_layer=old_p2l_l,
+                samples_l=None if samples is None else samples[:, layer],
             )
             p2l[layer] = p2l_l
             phyrank[layer] = rank_l
@@ -1601,6 +1739,37 @@ class ExpertLoadMonitor:
             meta.num_logical_experts,
         )
 
+    def dump_global_logical_samples(
+        self, max_samples: int = 256
+    ) -> torch.Tensor | None:
+        """Per-step logical load [steps, layers, logical] for policies that use
+        per-step samples (emax): up to `max_samples` committed passes, evenly
+        spaced over the window, each summed over the load group (a collective:
+        every rank calls it at the same point, like dump_global_physical_load).
+        Ranks commit their own passes, so a sample adds the ranks' n-th
+        committed pass, the same step whenever every rank committed it."""
+        meta = get_live_expert_location_metadata()
+        if self._expert_load_window is None or self._filled == 0 or meta is None:
+            return None
+        n = min(int(max_samples), self._filled)
+        idx = torch.linspace(0, self._filled - 1, n).round().long()
+        local = self._expert_load_window[idx.to(self._expert_load_window.device)]
+        group = self._load_group if self._load_group is not None else get_tp_group()
+        device_group = getattr(group, "device_group", None)
+        samples = local.to(torch.int64)
+        if int(getattr(group, "world_size", 1)) > 1 and device_group is not None:
+            torch.distributed.all_reduce(
+                samples, op=torch.distributed.ReduceOp.SUM, group=device_group
+            )
+        return torch.stack(
+            [
+                physical_load_to_logical_load(
+                    s, meta.physical_to_logical_map, meta.num_logical_experts
+                )
+                for s in samples
+            ]
+        )
+
 
 _MONITOR: ExpertLoadMonitor | None = None
 _MANAGER: EPLBManager | None = None
@@ -1670,11 +1839,15 @@ class EPLBManager:
         rebalance_balancedness_agg: str,
         placement_policy: str = "naive",
         record_phase: str = "prefill",
+        max_swaps_per_layer: int = 0,
+        min_gain: float = 0.0,
     ):
         self.enabled = enabled
         self.monitor = monitor
         self.record_phase = str(record_phase).lower().strip()
         monitor.record_phase = self.record_phase
+        self.max_swaps_per_layer = int(max_swaps_per_layer)
+        self.min_gain = float(min_gain)
         self.rebalance_interval = int(rebalance_interval)
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
@@ -2228,6 +2401,16 @@ class EPLBManager:
         _ep_rank = self.live_metadata.ep_rank
         _rc = self._rebalance_count
 
+        policy = resolve_placement_policy(
+            self.placement_policy, self.max_swaps_per_layer, self.min_gain
+        )
+        # Per-step samples for policies that use them (a collective, taken on
+        # every rank at this same point).
+        samples = (
+            self.monitor.dump_global_logical_samples()
+            if getattr(policy, "uses_samples", False)
+            else None
+        )
         _t0 = _time.perf_counter()
         p2l, l2p, logcnt = rebalance_experts(
             logical_load,
@@ -2236,10 +2419,12 @@ class EPLBManager:
             num_nodes=num_nodes,
             num_gpus=ep_size,
             enable_hierarchical=(num_groups > 1 and num_nodes > 1),
-            policy=resolve_placement_policy(self.placement_policy),
+            policy=policy,
             # Current live placement -> enables the biased sticky/shortest-path
-            # fast-path: unchanged hot set => reuse old placement => zero migration.
+            # fast-path: unchanged hot set => reuse old placement => zero migration
+            # (and emax's migration budget / gain gate).
             old_p2l=self.live_metadata.physical_to_logical_map,
+            samples=samples,
         )
         new_meta = ExpertLocationMetadata.from_rebalance_result(
             physical_to_logical_map=p2l,
@@ -2399,6 +2584,8 @@ def get_eplb_manager(
     rebalance_balancedness_agg: str,
     placement_policy: str = "naive",
     record_phase: str = "prefill",
+    max_swaps_per_layer: int = 0,
+    min_gain: float = 0.0,
 ) -> EPLBManager:
     global _MANAGER
     if (
@@ -2412,6 +2599,8 @@ def get_eplb_manager(
         != str(rebalance_balancedness_agg).lower()
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
         or _MANAGER.record_phase != str(record_phase).lower().strip()
+        or _MANAGER.max_swaps_per_layer != int(max_swaps_per_layer)
+        or _MANAGER.min_gain != float(min_gain)
     ):
         _MANAGER = EPLBManager(
             enabled=enabled,
@@ -2421,6 +2610,8 @@ def get_eplb_manager(
             rebalance_balancedness_agg=rebalance_balancedness_agg,
             placement_policy=placement_policy,
             record_phase=record_phase,
+            max_swaps_per_layer=max_swaps_per_layer,
+            min_gain=min_gain,
         )
     return _MANAGER
 
@@ -2440,6 +2631,8 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         rebalance_balancedness_agg=cfg.eplb_config.rebalance_balancedness_agg,
         placement_policy=cfg.eplb_config.placement_policy,
         record_phase=cfg.eplb_config.record_phase,
+        max_swaps_per_layer=cfg.eplb_config.max_swaps_per_layer,
+        min_gain=cfg.eplb_config.min_gain,
     )
 
 

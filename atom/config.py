@@ -1824,7 +1824,14 @@ class EPLBConfig:
     #   "naive"  -> greedy replicate + balanced_packing (spread thinly)
     #   "biased" -> fully replicate top-K hottest experts to all GPUs
     #               (K = num_redundant // num_gpus, per-node in multi-node)
+    #   "emax"   -> no redundancy: swap experts between GPUs to minimise the
+    #               mean over recorded steps of the busiest GPU's cost
     placement_policy: str = "naive"
+    # emax only: swaps per layer per rebalance, starting from the live
+    # placement (0 = re-place from scratch), and the relative gain below which
+    # the live placement is kept (no migration).
+    max_swaps_per_layer: int = 0
+    min_gain: float = 0.0
     # Which forwards feed the load window and advance the rebalance schedule:
     # "prefill" (pure-prefill passes, the default), "decode" (pure-decode passes;
     # a PD decode node never prefills, so it needs this) or "all".
@@ -1860,7 +1867,12 @@ class EPLBConfig:
         assert self.placement_policy in {
             "naive",
             "biased",
-        }, "eplb.placement_policy must be one of {'naive','biased'}"
+            "emax",
+        }, "eplb.placement_policy must be one of {'naive','biased','emax'}"
+        self.max_swaps_per_layer = int(self.max_swaps_per_layer)
+        assert self.max_swaps_per_layer >= 0, "eplb.max_swaps_per_layer must be >= 0"
+        self.min_gain = float(self.min_gain)
+        assert 0.0 <= self.min_gain < 1.0, "eplb.min_gain must be in [0, 1)"
         self.record_phase = str(self.record_phase).lower().strip()
         assert self.record_phase in {
             "prefill",

@@ -970,9 +970,15 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased", how to spend the '
-                "redundant budget: 'naive' (spread) or 'biased' (fully "
-                "replicate top-K hottest experts to all GPUs).\n"
+                '  - "placement_policy": "naive"|"biased"|"emax", how to place '
+                "experts: 'naive' (spread the redundant budget), 'biased' (fully "
+                "replicate top-K hottest experts to all GPUs) or 'emax' (no "
+                "redundancy; minimise the busiest GPU's cost over recorded "
+                "steps).\n"
+                '  - "max_swaps_per_layer": int, emax: swaps per layer per '
+                "rebalance from the live placement (0 = re-place from scratch).\n"
+                '  - "min_gain": float, emax: keep the live placement when the '
+                "relative gain is below this.\n"
                 '  - "record_phase": "prefill"|"decode"|"all", which passes '
                 "feed the load window and advance the rebalance schedule "
                 "('decode' on a PD decode node, which never prefills).\n"
