@@ -170,7 +170,7 @@ def _engine(module, sched, *, on=True, tick_s=1.0, dp=1, **mgr_kwargs):
         runner_mgr=mgr,
         _collect_kv_transfer_progress=mgr.collect,
         _poll_kv_transfer_progress=lambda: bool(mgr.collect()),
-        _kv_progress_event=event,
+        _wake_event=event,
         input_queue=queue.Queue(),
         utility_queue=queue.Queue(),
         output_queue=queue.Queue(),
@@ -486,7 +486,7 @@ def test_off_step_is_unchanged(engine_core):
         kv_transfer_enabled=True,
         runner_mgr=runner,
         _poll_kv_transfer_progress=poll,
-        _kv_progress_event=threading.Event(),
+        _wake_event=threading.Event(),
         _postprocess=Mock(),
     )
     assert engine_core.EngineCore._process_engine_step_inner(engine) is True
@@ -743,7 +743,7 @@ def test_renewal_finishing_mid_hold_wakes_it_and_ships_the_load(
         scheduler=scheduler,
         runner_mgr=_RunnerMgr(call_func=call_func, kv_doorbell_event=doorbell),
         _collect_kv_transfer_progress=collect,
-        _kv_progress_event=event,
+        _wake_event=event,
         _load_wait=engine_core.LoadWaitState(1),
         label="test",
     )
