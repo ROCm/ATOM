@@ -193,3 +193,31 @@ def test_prefill_reuse_takes_the_mxfp8_output_for_any_kv_heads(
     assert torch.equal(r.out[:6], codes)
     assert torch.equal(r.scale.view(torch.uint8)[:6], scales)
     assert (r.out[6:] == 0).all() and (r.scale.view(torch.uint8)[6:] == 127).all()
+
+
+@pytest.mark.parametrize(
+    "impl,opts,expected",
+    [
+        ("v1", "pipe=1", {}),
+        (
+            "v2",
+            "lean=1,nvfp4_buffers=2",
+            {"impl": "v2", "v2": {"lean": 1, "nvfp4_buffers": 2}},
+        ),
+        ("v3", "", {"impl": "v3", "v3": {}}),
+        ("v3", "mxfp8=1", {"impl": "v3", "v3": {"mxfp8": 1}}),
+    ],
+)
+def test_prefill_reuse_impl_options_go_to_the_impl(
+    mods, monkeypatch, impl, opts, expected
+):
+    """ATOM_M3_SPARSE_PREFILL_REUSE_OPTS is the chosen implementation's option
+    dict (aiter's ``v2=`` / ``v3=``)."""
+    nvfp4 = mods.nvfp4
+    monkeypatch.setattr(nvfp4.envs, "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", impl)
+    monkeypatch.setattr(nvfp4.envs, "ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", opts)
+    nvfp4._prefill_reuse_impl.cache_clear()
+    try:
+        assert nvfp4._prefill_reuse_impl() == expected
+    finally:
+        nvfp4._prefill_reuse_impl.cache_clear()

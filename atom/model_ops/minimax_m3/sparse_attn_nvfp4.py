@@ -194,7 +194,8 @@ def _prefill_reuse_kernel():
 @functools.cache
 def _prefill_reuse_impl():
     """The reuse kernel's implementation keywords (``ATOM_M3_SPARSE_PREFILL_REUSE_IMPL``
-    and ``_OPTS``); empty for the default v1."""
+    and ``_OPTS``, the compile options of that implementation: aiter's ``v2=`` or
+    ``v3=`` dict); empty for the default v1."""
     impl = envs.ATOM_M3_SPARSE_PREFILL_REUSE_IMPL
     if impl == "v1":
         return {}
@@ -202,7 +203,7 @@ def _prefill_reuse_impl():
     for item in filter(None, envs.ATOM_M3_SPARSE_PREFILL_REUSE_OPTS.split(",")):
         k, v = item.split("=")
         opts[k.strip()] = int(v)
-    return {"impl": impl, "v2": opts}
+    return {"impl": impl, impl: opts}
 
 
 @functools.cache
