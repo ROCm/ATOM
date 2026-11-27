@@ -82,9 +82,10 @@ def multi(role, namespace="atom", **extra):
 def mooncake(monkeypatch):
     with stubbed_aiter():
         from atom.kv_transfer.disaggregation.mooncake import mooncake_connector
-    monkeypatch.setattr(mooncake_connector, "get_open_port", lambda: 30000)
-    monkeypatch.setattr(mooncake_connector, "get_ip", lambda: "127.0.0.1")
-    return mooncake_connector
+
+        monkeypatch.setattr(mooncake_connector, "get_open_port", lambda: 30000)
+        monkeypatch.setattr(mooncake_connector, "get_ip", lambda: "127.0.0.1")
+        yield mooncake_connector
 
 
 @pytest.fixture
@@ -715,27 +716,38 @@ class TestPrefillEngine:
         (line,) = fetch_lines(caplog)
         assert "ms until indexed), 2 passes later" in line
 
-    @pytest.mark.parametrize("wait_ms", [0, 20])
-    def test_a_copy_that_fails_is_a_miss_with_or_without_the_wait(
-        self, engine, seq_factory, monkeypatch, wait_ms
+    @pytest.mark.parametrize("wait_ms,fabric", [(0, False), (20, False), (20, True)])
+    def test_failed_copy_obeys_transport_completion_policy(
+        self, engine, seq_factory, monkeypatch, wait_ms, fabric
     ):
         prefill = self.loaded_producer(engine, monkeypatch, wait_ms=wait_ms)
         bm = prefill.block_manager
         self.previous_turn(engine, seq_factory)
         copies = HeldCopies(bm.kv.umbp._client, fail=True)
         monkeypatch.setattr(bm.kv.umbp, "_client", copies)
+        monkeypatch.setattr(bm.kv.umbp, "_fabric", fabric)
         seq = self.request(seq_factory, TOKENS)
         prefill.add(seq)
         wanted = umbp_pool_hashes(bm, seq)
 
-        _, seqs = prefill.schedule()
         if not wait_ms:
+            _, seqs = prefill.schedule()
             # As before: held back for the pass, the failure seen by the next.
             assert not seqs
             deadline = time.monotonic() + 10
             while not bm.kv.wait_fetch(seq.id, 0.01):
                 assert time.monotonic() < deadline
-            _, seqs = prefill.schedule()
+
+        if fabric:
+            with pytest.raises(umbp_pool.FabricFetchInDoubtError):
+                prefill.schedule()
+            assert not seq.block_table
+            assert seq.id in bm.kv.umbp._fetches
+            assert bm.kv.num_used == len(wanted)
+            assert all(bm.kv.lookup(h) == -1 for h in wanted)
+            return
+
+        _, seqs = prefill.schedule()
 
         # Scheduled on nothing it did not compute: no hit, no replay, and none
         # of the copy's blocks indexed or left held.

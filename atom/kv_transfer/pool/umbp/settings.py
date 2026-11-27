@@ -14,7 +14,8 @@ Example::
 `namespace`      prefix of this engine's pool names; two engines on one
                  server need different ones. Default "atom".
 `group`          share group; pools exchange blocks only within one. Derived
-                 from the model and KV format when empty.
+                 from the model and KV format when empty. Fabric requires an
+                 explicit model/revision group and appends a KV-format digest.
 `fetch`          copy prefixes in from other ranks' pools. Default true.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  (0, 1]. This process always allocates the pool; UMBP adopts
@@ -35,6 +36,11 @@ Example::
                  the server sees those of several engines names where its
                  first one stands in the server's list (e.g. 4 for an engine
                  on devices 4-7 of a server on 0-7).
+`transport`      "ipc" (default) for local HIP IPC, or "fabric" for direct
+                 cross-tray HBM sharing. Fabric requires the matching MORI
+                 native L1 extension; it never falls back to staging memory.
+`node_id`        required for fabric, unique per tray/ATOM instance. Fabric
+                 also requires an explicit `group` shared by compatible peers.
 `session_migrate_margin`
                  with session affinity, move a session off a rank running this
                  fraction of the mean more requests than the mean (its history
@@ -60,6 +66,8 @@ class UmbpPoolSettings:
     placement: str = "private"
     session_migrate_margin: float | None = None
     device_offset: int = 0
+    transport: str = "ipc"
+    node_id: str = ""
 
     @classmethod
     def from_transfer_config(
@@ -92,13 +100,25 @@ class UmbpPoolSettings:
         fetch = extra.get("fetch", True)
         if isinstance(fetch, str):
             fetch = fetch.strip().lower() not in ("0", "false", "no", "off")
+        transport = str(extra.get("transport", "ipc")).strip().lower()
+        if transport not in ("ipc", "fabric"):
+            raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
+        node_id = str(extra.get("node_id", "") or "").strip()
+        group = str(extra.get("group", "") or "").strip()
+        if transport == "fabric" and (not node_id or not group):
+            raise ValueError(
+                "umbp_pool fabric requires a unique 'node_id' and an explicit "
+                "'group' identifying the same model revision and KV format on peers"
+            )
         return cls(
             address=address,
             namespace=str(extra.get("namespace", "atom") or "atom"),
-            group=str(extra.get("group", "") or ""),
+            group=group,
             fetch=bool(fetch),
             share_ratio=ratio,
             placement=placement,
             session_migrate_margin=margin,
             device_offset=device_offset,
+            transport=transport,
+            node_id=node_id,
         )
