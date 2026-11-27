@@ -741,6 +741,22 @@ def _kg_rows(c, t, r0, jj, sm, o, RPC, TR):
 
 
 KDQ_IT = KC * 32 // THREADS   # (FP4 KV) decode: a wave a key, a lane 16 dims -- the CTA's KC keys in KDQ_IT passes
+def _kg_rows_wave(c, l, tok, jj, kg0, NIT, TR):
+    """(e1w) _kg_rows' pool row of key kg0 + l (lane l < NIT; other lanes a clamped copy) of row tok, computed by the
+    wave that gathers it (the same loads / arithmetic as _kg_rows: the same integers), so the gather needs no CTA
+    barrier behind _kg_rows' LDS ids."""
+    first = hx.gload(c["kmeta"] + i64(tok * KMETA) * 4, I32)
+    count = hx.gload(c["kmeta"] + i64(tok * KMETA + 1) * 4, I32)
+    base = hx.gload(c["kmeta"] + i64(tok * KMETA + 3) * 4, I32)
+    nsel = fx.min(fx.max(hx.gload(c["knsel"] + i64(tok) * 4, I32), I32(0)), I32(KG_TOPK))
+    kvl = nsel + count
+    key = fx.min(jj * KC + kg0 + fx.min(l, I32(NIT - 1)), kvl - 1)
+    picked = key < nsel
+    selr = hx.gload(c["ksel"] + i64(tok * KG_TOPK + fx.min(key, I32(KG_TOPK - 1))) * 4, I32)
+    win = base + c["kring_off"] + (first + key - nsel) % KG_RING
+    return picked.select(selr, win)
+
+
 assert KC * 32 % THREADS == 0
 
 
@@ -863,7 +879,8 @@ def stage_D(c):
         rcv = hx.gload(c["rcos"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
         rsv = hx.gload(c["rsin"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
         msk = _d_merge_sink(c, w, l)   # (c1) the merge's sink weight too
-        hx.bar()
+        if fx.const_expr(kv_fp4_of(c)):   # (e1w) only the FP4 fetch reads _kg_rows' LDS ids across waves
+            hx.bar()
         if fx.const_expr(kv_fp4_of(c)):   # FP4 KV: the raw key rows staged by async copies (decoded below)
             for rr in range_constexpr(RPC):
                 _kg_fetch(c, t, sm, o, rr)
@@ -876,7 +893,12 @@ def stage_D(c):
             kg0 = (t // (HD // 8)) * NIT
             cc = t % (HD // 8)
             for rr in range_constexpr(RPC):
-                idl = [hx.lload(sm + o["ids"] + (rr * KC + kg0 + j) * 4, I32) for j in range(NIT)]   # absolute pool rows
+                # (e1w) the wave's NIT pool rows computed in the wave (lane j: key kg0 + j), broadcast by ds_bpermute
+                tok_ = r0 + rr
+                if fx.const_expr(TR % RPC != 0):
+                    tok_ = fx.min(tok_, I32(TR - 1))
+                idw = _kg_rows_wave(c, l, tok_, jj, kg0, NIT, TR)
+                idl = [hx.lane_gather(idw, I32(j)) for j in range(NIT)]   # absolute pool rows
                 for j in range_constexpr(NIT):
                     hx.async_to_lds_b128(c["kv"] + (i64(idl[j]) * KG_ROW + i64(cc * 8)) * 2,
                                          sm + o["k"] + ((rr * 48 + kg0 + j) * HP + cc * 8) * 2, 0)
