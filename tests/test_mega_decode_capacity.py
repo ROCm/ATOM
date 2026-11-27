@@ -62,6 +62,7 @@ def runtime(monkeypatch):
             in_hipgraph=False,
         ),
         tbo=False,
+        ubatch=0,
         capturing=False,
         heap_initialized=False,
         events=[],
@@ -145,7 +146,11 @@ def runtime(monkeypatch):
     stub_module(
         "atom.utils.forward_context", get_forward_context=lambda: state.forward_context
     )
-    stub_module("atom.utils.tbo.ubatching", tbo_active=lambda: state.tbo)
+    stub_module(
+        "atom.utils.tbo.ubatching",
+        tbo_active=lambda: state.tbo,
+        tbo_current_ubatch_id=lambda: state.ubatch,
+    )
     stub_module(
         "atom.distributed.pcp_utils",
         pcp_pad_len=lambda rows: -(-rows // state.pcp) * state.pcp,
@@ -736,3 +741,17 @@ def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatc
     }
     assert torch.equal(dense(), torch.ones(32, 8, dtype=torch.bfloat16))
     assert expert.rows == [32]
+
+    # moe_forward_shared_mxfp8 holds the caller's MXFP8 pair of x on the
+    # layer, keyed by TBO ubatch: this ubatch's call reads it in place of
+    # quantize_fp8(x), another ubatch's call does not.
+    seam = (torch.full((32, 8), 2.0), torch.full((32, 1), 3.0))
+    layer._mega_shared_x_mxfp8 = {1: seam}
+    runtime.ubatch = 1
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    assert kwargs["x_fp8"] is seam[0] and kwargs["x_scale"] is seam[1]
+    runtime.ubatch = 0
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    assert kwargs["x_fp8"] is pair[0] and kwargs["x_scale"] is pair[1]

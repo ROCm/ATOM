@@ -303,6 +303,35 @@ def _built_v4_moe(monkeypatch, modules, layer_id, *, alt_stream=None):
     return moe, calls
 
 
+class _PairExpert(_Expert):
+    def __init__(self, modules):
+        super().__init__(modules)
+        self.pairs = []
+
+    def forward(self, x, x_fp8=None, x_scale=None):
+        self.pairs.append((x_fp8, x_scale))
+        return super().forward(x)
+
+
+def test_the_callers_pair_replaces_the_quantize(modules, env):
+    """A pair of x the caller already has (V4.1's FFN seam,
+    ``moe_forward_shared_mxfp8``) is what the kernel and the dense run read:
+    x is not quantized at all."""
+    expert, x = _PairExpert(modules), torch.randn(6, 64)
+    pair = (x.to(torch.float8_e4m3fn), torch.zeros(6, 2))
+
+    shared_in = modules.mega._shared_expert_input(expert, x, pair)
+    assert shared_in.x_fp8 is pair[0] and shared_in.x_scale is pair[1]
+    assert torch.equal(shared_in.dense(), x * 2)
+    assert expert.pairs == [pair] and env.quantized == []
+
+    # A pair of other rows is not x's: x is quantized as without one.
+    other = modules.mega._shared_expert_input(expert, x, (pair[0][:5], pair[1][:5]))
+    assert len(env.quantized) == 1 and other.x_fp8 is env.quantized[0][0]
+    other.dense()
+    assert expert.pairs[-1] == (None, None)
+
+
 @pytest.mark.parametrize(
     "layer_id, alt_stream, expected",
     [
