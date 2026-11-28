@@ -647,6 +647,9 @@ def layer_part(E, Ly, part):
         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rr_ < TR):
             MS.push_row(cdn, ss_, par * 2 + 1, 2 * Ly + 2)
         if b < FS.NOWN:   # (J) the owner's 32 cols of y2 from the 4 ranks' row partials
+            if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
+                pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
+                pf_rows(ltab(fp, Ly + 1, "fnl")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
             MS.recv_owner(dict(t=t, b=b, rank=rank, recv=c["recv"], ytgt=fptr(fp, "y2"), ylds=sm + FLO + Y2L), par * 2 + 1, 2 * Ly + 2, TR)
         hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
 
