@@ -428,6 +428,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     # (13:00 four-arm A/B, e15) at most 4 waves a SIMD's worth of VGPRs (256) with the routed down's 2 tiles in flight
     # (moe.DNPD): the body's register peak is past the down too (index, UG); either alone was flat or slower
     launch.compile_hints = {**launch.compile_hints, "waves_per_eu": WAVES_PER_EU}
+    # (dalu) no s_delay_alu: each costs ~1 ns (~2 cycles) on a one-wave serial chain (block F fixture, dn_row K loop:
+    # -13.3 ns / iteration; outputs bit-identical), and the step's critical chain is mostly one-wave serial work
+    launch.compile_hints["llvm_options"] = {"amdgpu-enable-delay-alu": False}
     return launch, dict(L, TPG=TPG)
 
 
