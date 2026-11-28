@@ -1699,53 +1699,64 @@ def shared_ug(c, j, TR):
     w, l, sm = c["w"], c["l"], c["sm"]
     tl = l % 16
     rowx = fx.min(tl, I32(TR - 1))
-    t0 = (SHT * j) // NSC
-    t1 = (SHT * (j + 1)) // NSC
-    tid = [fx.min(t0 + q, t1 - 1) for q in range(SHT_MAX)]   # (a 4-tile CTA's 5th: its last tile again, not stored)
-    base = [c["shplane"] + i64((tid[q] // 4) * UGU) * UNIT8 for q in range(SHT_MAX)]
-    acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(SHT_MAX)]
+    D1 = c.get("ktop", TOPK) != TOPK   # (S5 h24) draft: 72 workers, one tile each (t0 = j)
+    RW = "s5rw" in c                   # a routed worker (its ring in its UG slot, B from the global x8)
+    SMX = 1 if D1 else SHT_MAX
+    NBX = 7 if RW else SHA_NB
+    if fx.const_expr(D1):
+        t0 = j
+        t1 = j + 1
+    else:
+        t0 = (SHT * j) // NSC
+        t1 = (SHT * (j + 1)) // NSC
+    tid = [fx.min(t0 + q, t1 - 1) for q in range(SMX)]   # (a 4-tile CTA's 5th: its last tile again, not stored)
+    base = [c["shplane"] + i64((tid[q] // 4) * UGU) * UNIT8 for q in range(SMX)]
+    acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(SMX)]
     ks0 = w * 5
-    ring = sm + SHA_R + w * (SHA_NB * SHA_SL)   # (shA) this wave's units, async_to_lds -> LDS, read back by lda8_l
-    NU = 5 * SHT_MAX
+    ring = (sm + ugt_base(hx.wave_s())) if RW else (sm + SHA_R + w * (SHA_NB * SHA_SL))   # (shA) this wave's units, async_to_lds -> LDS, read back by lda8_l
+    NU = 5 * SMX
     l7 = fx.min(l, I32(7))
 
     def sha_issue(iu):
-        kq, qq = divmod(iu, SHT_MAX)
+        kq, qq = divmod(iu, SMX)
         u = base[qq] + (i64(ks0 + kq) * 4 + i64(tid[qq] % 4)) * UNIT8
-        sl = ring + (iu % SHA_NB) * SHA_SL
+        sl = ring + (iu % NBX) * SHA_SL
         for cq in range_constexpr(4):
             hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), sl + cq * 512 + l * 16, 1)
         hx.async_to_lds_b128(u + i64(2048) + i64(l7 * 16), sl + 2048 + l7 * 16, 1)
 
-    for iu0 in range_constexpr(min(SHA_NB, NU)):
+    for iu0 in range_constexpr(min(NBX, NU)):
         sha_issue(iu0)
     for kk in range_constexpr(5):
-        isd = min(NU, SHA_NB + SHT_MAX * kk)   # units issued before this K step's
+        isd = min(NU, NBX + SMX * kk)   # units issued before this K step's
         ra = []
-        for q in range_constexpr(SHT_MAX):
-            iu1 = kk * SHT_MAX + q
+        for q in range_constexpr(SMX):
+            iu1 = kk * SMX + q
             rocdl.s_wait_asynccnt((isd - iu1 - 1) * 5)
-            ra.append(lda8_l(ring + (iu1 % SHA_NB) * SHA_SL, l))
+            ra.append(lda8_l(ring + (iu1 % NBX) * SHA_SL, l))
         llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
-        for q in range_constexpr(SHT_MAX):
-            iu2 = kk * SHT_MAX + q
-            if fx.const_expr(iu2 + SHA_NB < NU):
-                sha_issue(iu2 + SHA_NB)
-        p = sm + X8LO + rowx * H + (ks0 + kk) * 128 + (l // 16) * 16
-        parts = [hx.lload(p + cc * 32, I32, 4, align=16) for cc in range(4)]
-        bq = fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32)
-        bs = hx.lload(sm + X8LS + rowx * (H // 32) + (ks0 + kk) * 4, I32)
-        acc = [wmma_fp8(avec8(ra[q]), ra[q][4], bq, bs, acc[q]) for q in range(SHT_MAX)]
+        for q in range_constexpr(SMX):
+            iu2 = kk * SMX + q
+            if fx.const_expr(iu2 + NBX < NU):
+                sha_issue(iu2 + NBX)
+        if fx.const_expr(RW):   # (S5 h24) the routed worker: B from the global x8 rows (X8LO is dead in its UG)
+            bq, bs = ldb_g(c["x8"] + i64(rowx) * H, c["xs"] + i64(rowx) * (H // 32), ks0 + kk, l)
+        else:
+            p = sm + X8LO + rowx * H + (ks0 + kk) * 128 + (l // 16) * 16
+            parts = [hx.lload(p + cc * 32, I32, 4, align=16) for cc in range(4)]
+            bq = fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32)
+            bs = hx.lload(sm + X8LS + rowx * (H // 32) + (ks0 + kk) * 4, I32)
+        acc = [wmma_fp8(avec8(ra[q]), ra[q][4], bq, bs, acc[q]) for q in range(SMX)]
     hx.bar()
-    for q in range_constexpr(SHT_MAX):
-        ow = sm + O_RED8 + ((w * SHT_MAX + q) * 32 + l) * 32
+    for q in range_constexpr(SMX):
+        ow = sm + O_RED8 + ((w * SMX + q) * 32 + l) * 32
         hx.lstore(ow, fx.Vector.from_elements([acc[q][i] for i in range(4)], F32), align=16)
         hx.lstore(ow + 16, fx.Vector.from_elements([acc[q][i] for i in range(4, 8)], F32), align=16)
     hx.bar()
-    if (w < SHT_MAX) & (t0 + w < t1):
+    if (w < SMX) & (t0 + w < t1):
         tot = fx.Vector.filled(8, 0.0, F32)
         for ww in range(8):
-            orr = sm + O_RED8 + ((ww * SHT_MAX + w) * 32 + l) * 32
+            orr = sm + O_RED8 + ((ww * SMX + w) * 32 + l) * 32
             lo = hx.lload(orr, F32, 4, align=16)
             hi = hx.lload(orr + 16, F32, 4, align=16)
             tot = fx.Vector.from_elements([tot[i] + lo[i] for i in range(4)] + [tot[i + 4] + hi[i] for i in range(4)], F32)
@@ -1981,8 +1992,13 @@ def ug_union(c, i, TR):
         hx.bar()
         nuni = ufl(hx.lload(sm + O_NUNI, I32))
         U = dn_nuni(c, nuni) * NUG
-    u0 = (U * i) // (CTAS_R)
-    u1 = (U * (i + 1)) // (CTAS_R)
+    if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+        pkd = U <= I32(CTAS_R)
+        u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
+        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
+    else:
+        u0 = (U * i) // (CTAS_R)
+        u1 = (U * (i + 1)) // (CTAS_R)
     if fx.const_expr(UD):
         wq = ufl(w // 4)
     for rd in range_constexpr(1 if U16 else 2):
@@ -2059,8 +2075,13 @@ def ug_union_help(c, i, TR):
     for pc in pcs:
         nr = nr + pc
     U = nr * NUG
-    u0 = (U * i) // (CTAS_R)
-    u1 = (U * (i + 1)) // (CTAS_R)
+    if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+        pkd = U <= I32(CTAS_R)
+        u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
+        u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
+    else:
+        u0 = (U * i) // (CTAS_R)
+        u1 = (U * (i + 1)) // (CTAS_R)
     G = u0 + 2 + hw // 4
     if hx.unlikely(G < u1):
         ui = G // NUG

@@ -1209,3 +1209,6 @@ def layer_part(E, Ly, part):
             if hx.wave_s() == 0:
                 hx.nb_wake(E["HWOFF"], Ly - E["L0"] + 1)
             MS.ug_union(dict(crr, u16=1), rr_ * MS.NRC + ss_, TR)
+            if fx.const_expr(RTOPK != FS.TOPK):   # (S5 h24) draft: routed CTAs 184..239 each run one shared UG tile
+                if rr_ * MS.NRC + ss_ >= 184:
+                    MS.shared_ug(dict(crr, s5rw=1), 16 + (rr_ * MS.NRC + ss_ - 184), TR)
