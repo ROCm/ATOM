@@ -427,10 +427,15 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
 
     # (13:00 four-arm A/B, e15) at most 4 waves a SIMD's worth of VGPRs (256) with the routed down's 2 tiles in flight
     # (moe.DNPD): the body's register peak is past the down too (index, UG); either alone was flat or slower
-    launch.compile_hints = {**launch.compile_hints, "waves_per_eu": WAVES_PER_EU}
+    # (upin, 11-28) LLVM's unroll-threshold pinned to 300 (the value the loopback / measurement trees are tuned with): it is a
+    # process-global cl::opt, and in the serving process aiter's gemm_a16w16 FlyDSL kernel sets it to 0 and leaves it explicitly 0
+    # after FlyDSL's scoped restore -- the step then came out as other code (e13-02 serving JIT r0 target = the threshold-0 build,
+    # 17cde2c04aa6, ~2.7 KB smaller); an explicit 300 here is unaffected by that leftover (CPU check, block F 11-28)
+    launch.compile_hints = {**launch.compile_hints, "waves_per_eu": WAVES_PER_EU,
+                            "llvm_options": {**launch.compile_hints.get("llvm_options", {}), "unroll-threshold": 300}}
     # (dalu) no s_delay_alu: each costs ~1 ns (~2 cycles) on a one-wave serial chain (block F fixture, dn_row K loop:
     # -13.3 ns / iteration; outputs bit-identical), and the step's critical chain is mostly one-wave serial work
-    launch.compile_hints["llvm_options"] = {"amdgpu-enable-delay-alu": False}
+    launch.compile_hints["llvm_options"] = {**launch.compile_hints.get("llvm_options", {}), "amdgpu-enable-delay-alu": False}
     return launch, dict(L, TPG=TPG)
 
 
