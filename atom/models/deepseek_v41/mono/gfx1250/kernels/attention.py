@@ -1544,8 +1544,11 @@ def stage_E4(c):
         Bw = [ld_op(brow, s * 128, l) for s in range(8)]
         Bs = [hx.gload(c["woa_s"] + i64(((n0 + l % 16) // 32) * (KWOA // 32) + (kq * 1024 + s * 128) // 32), I32, align=4)
               for s in range(8)]
-        hx.wait_flags(c["dflag"], c["NDF"], c["dtag"], w, l, 8)
-        hx.bar()
+        if fx.const_expr(c["NDF"] % CL != 0):
+            raise ValueError("e4c: NDF % CL")
+        hx.wait_flags(c["dflag"] + i64(b % CL * (c["NDF"] // CL)) * 8, c["NDF"] // CL, c["dtag"], w, l, 8)   # (e4c)
+        hx.cluster_barrier()   # (e4c) past it every CTA of the E4 cluster has all NDF D flags
+        hx.fence_acquire("workgroup")   # (e4c) the acquire the production bar() gave past its wait
         lr = fx.min(l % 16, I32(TR - 1))   # (rows past TR: the last row again, cached)
         arow = c["o8"] + i64(lr * NQ + g * KWOA + kq * 1024)
         # (e4r) A through a 4-deep ring: 4 K steps of o8 in flight from the flag's exit (it ran ~1 step ahead: the A phase
