@@ -662,6 +662,10 @@ def ug_body1t(c, pk, wb, sb, tile):
         a1 = hx.lload(pa + 512, I32, 4, align=16)
         return wmma_fp4(avec((a0, a1)), rb[kk][2], rb[kk][0], rb[kk][1], acc)
 
+    def lda_l(bb, k):
+        pa = bb + k * 1024 + low
+        return (hx.lload(pa, I32, 4, align=16), hx.lload(pa + 512, I32, 4, align=16))
+
     for q in range_constexpr(NB):
         tdm_ld(base + q * SEG, wt + i64(q * S * 1024), g1w)
     rb = []
@@ -675,9 +679,13 @@ def ug_body1t(c, pk, wb, sb, tile):
             buf = seg % NB
             bb = base + buf * SEG
             tdm_wait(NB - 1)
+            pre = [lda_l(bb, 0)]
             for k in range_constexpr(S):
                 kk = q * S + k
-                acc = step(bb, k, rb, acc, kk)
+                if fx.const_expr(k + 1 < S):
+                    pre.append(lda_l(bb, k + 1))
+                    sched_barrier()
+                acc = wmma_fp4(avec(pre[k]), rb[kk][2], rb[kk][0], rb[kk][1], acc)
                 rb = rb[:kk] + [ldb(seg * S + k + KB)] + rb[kk + 1:]
                 cbar()
                 sched_barrier()
@@ -689,8 +697,13 @@ def ug_body1t(c, pk, wb, sb, tile):
     for seg in range_constexpr(NL, NSEG):
         bb = base + (seg % NB) * SEG
         tdm_wait(NSEG - 1 - seg + ND)
+        pre = [lda_l(bb, 0)]
         for k in range_constexpr(S):
-            acc = step(bb, k, rb, acc, (seg * S + k) % KB)
+            if fx.const_expr(k + 1 < S):
+                pre.append(lda_l(bb, k + 1))
+                sched_barrier()
+            kk = (seg * S + k) % KB
+            acc = wmma_fp4(avec(pre[k]), rb[kk][2], rb[kk][0], rb[kk][1], acc)
             sched_barrier()
     return acc
 
