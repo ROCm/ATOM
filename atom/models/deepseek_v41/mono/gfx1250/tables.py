@@ -12,6 +12,9 @@ metadata, input ids, the cache pool, the RoPE rows) get owned, graph-static buff
 fills before each launch; the cache pool itself is bound with ``bind_pool``. The indexer / compressor keys of a layer row
 point at a zero buffer until their binding (lflags 0: those layer bodies off)."""
 
+import logging
+import time
+
 import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
@@ -19,6 +22,9 @@ from atom.models.deepseek_v41.mono.gfx1250.weights import draft as draft_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import layer as layer_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import planes
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.derived import Derived, StorageIndex
+
+logger = logging.getLogger("atom")
 
 NL, NDR = 40, 3
 CTX_TAP_AT = (
@@ -38,13 +44,15 @@ class StepTables:
         M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
         dev = next(iter(scratch.values())).device
         self.keep = []
+        # every tensor derived from the weights is made through it (rebuilt in place after a weight sync: ``refresh``)
+        self.reg = reg = Derived()
         target = [_find(model, f"layers.{i}") for i in range(NL)]
         stages = [_find(drafter.model, f"mtp.{j}") for j in range(NDR)]
         target_base = _base(model)
         self.target_blocks, self.draft_blocks = target, stages
         self._geom_key = None
         dmodel = drafter.model
-        self.dummy = torch.zeros(1 << 20, dtype=torch.uint8, device=dev)
+        self.dummy = reg.const("dummy", torch.zeros(1 << 20, dtype=torch.uint8, device=dev))
         # STEP buffers (filled a step): sized for the widest step
         z32 = lambda n, fill=0: torch.full((n,), fill, dtype=torch.int32, device=dev)
         self.step = {
@@ -135,17 +143,17 @@ class StepTables:
             self.idx_w = {}
             for i in self.selecting:
                 ix = target[i].attn.indexer
-                w = layer_weights.checkpoint_weight(ix.wq_b)
-                if tuple(w.shape) != (4096, 1280) or tuple(
+                if tuple(ix.wq_b.weight.shape) != (4096, 1280) or tuple(
                     ix.wq_b.weight_scale.shape
                 ) != (128, 40):
                     raise MonoUnsupported(
-                        f"layer {i} indexer wq_b {tuple(w.shape)} / {tuple(ix.wq_b.weight_scale.shape)}"
+                        f"layer {i} indexer wq_b {tuple(ix.wq_b.weight.shape)} / {tuple(ix.wq_b.weight_scale.shape)}"
                     )
+                w = layer_weights.checkpoint_weight(ix.wq_b, reg, f"L{i}.iqw")
                 self.idx_w[i] = {
                     "iqw": w.contiguous(),
                     "iqws": ix.wq_b.weight_scale.data.view(torch.uint8).contiguous(),
-                    "iww": ix.weights_proj.weight.data.to(torch.bfloat16).contiguous(),
+                    "iww": layer_weights.as_dtype(reg, f"L{i}.iww", ix.weights_proj.weight, torch.bfloat16),
                 }
             self.keep.append(self.idx_w)
             # the same layers' compressor -- this step's compressed main KV row, index row and ring entries, which the
@@ -173,16 +181,19 @@ class StepTables:
                         raise MonoUnsupported(
                             f"layer {i} compressor wkv_gate {tuple(cw.shape)} {cw.dtype}"
                         )
-                    ape = torch.zeros(
-                        2, 512, dtype=torch.float32, device=dev
+                    ape = reg.derive(
+                        f"L{i}.cape",
+                        _pad_rows,
+                        cmp_.ape,
+                        out=torch.empty(2, 512, dtype=torch.float32, device=dev),
                     )  # (stage_crow reads 2 x 512: ratio 1 too)
-                    ape[: cmp_.ape.shape[0]].copy_(cmp_.ape)
+                    bf16 = torch.bfloat16
                     self.comp_w[i] = {
                         "cwkv": cw.contiguous(),
-                        "cnw": cmp_.norm.weight.data.to(torch.bfloat16).contiguous(),
+                        "cnw": layer_weights.as_dtype(reg, f"L{i}.cnw", cmp_.norm.weight, bf16),
                         "cape": ape,
-                        "cwk": ix.wk.weight.data.to(torch.bfloat16).contiguous(),
-                        "cknw": ix.k_norm.weight.data.to(torch.bfloat16).contiguous(),
+                        "cwk": layer_weights.as_dtype(reg, f"L{i}.cwk", ix.wk.weight, bf16),
+                        "cknw": layer_weights.as_dtype(reg, f"L{i}.cknw", ix.k_norm.weight, bf16),
                     }
                 self.keep.append(self.comp_w)
         self.specs = [target[i].attn.spec for i in range(NL)]
@@ -194,21 +205,20 @@ class StepTables:
             op = getattr(target[k], "engram", None)
             if op is None:
                 continue
-            w = planes.checkpoint_weight(op.wkv)
             ws = op.wkv.weight_scale.data.view(torch.uint8)
             if (
-                tuple(w.shape) != (ENG_N, ENG_W)
+                tuple(op.wkv.weight.shape) != (ENG_N, ENG_W)
                 or tuple(ws.shape) != (ENG_N // 32, ENG_W // 32)
                 or op.gate_weight is None
                 or tuple(op.gate_weight.shape) != (4, 5120)
             ):
                 raise MonoUnsupported(
-                    f"layer {k} engram wkv {tuple(w.shape)} / {tuple(ws.shape)}"
+                    f"layer {k} engram wkv {tuple(op.wkv.weight.shape)} / {tuple(ws.shape)}"
                 )
             self.engram[k] = {
-                "engw": w.contiguous(),
+                "engw": planes.checkpoint_weight(op.wkv, reg, f"L{k}.engw").contiguous(),
                 "engws": ws.contiguous(),
-                "enggw": op.gate_weight.float().contiguous(),
+                "enggw": layer_weights.as_dtype(reg, f"L{k}.enggw", op.gate_weight, torch.float32),
             }
         self.keep.append(self.engram)
         if self.engram and sorted(self.engram) != [1, 14]:
@@ -220,18 +230,18 @@ class StepTables:
             nxt = target[i + 1] if i + 1 < NL else None
             rows.append(
                 layer_weights.layer_row(
-                    target[i], nxt, None if nxt is not None else target_base.norm
+                    target[i], reg, f"L{i}", nxt, None if nxt is not None else target_base.norm
                 )
             )
         for j in range(NDR):
             nxt = stages[j + 1] if j + 1 < NDR else None
             rows.append(
                 layer_weights.layer_row(
-                    stages[j], nxt, None if nxt is not None else dmodel.mtp[-1].norm
+                    stages[j], reg, f"D{j}", nxt, None if nxt is not None else dmodel.mtp[-1].norm
                 )
             )
         entry = layer_weights.attention_front(
-            stages[0]
+            reg, "Dentry", stages[0]
         )  # the draft entry's row: draft stage 0's attention front
         self.keep += rows + [entry]
         # each layer's RoPE cache (ROPE_POS: bf16 [pos][32], row = rpos): the window one for ratio 0, else the global one;
@@ -248,11 +258,11 @@ class StepTables:
         mpl = [planes.routed_experts(target[i].ffn.experts) for i in range(NL)] + [
             planes.routed_experts(stages[j].ffn.experts) for j in range(NDR)
         ]
-        shp = [planes.pack_shared(target[i].ffn.shared_experts) for i in range(NL)] + [
-            planes.pack_shared(stages[j].ffn.shared_experts) for j in range(NDR)
+        shp = [planes.pack_shared(target[i].ffn.shared_experts, reg, f"L{i}.shplane") for i in range(NL)] + [
+            planes.pack_shared(stages[j].ffn.shared_experts, reg, f"D{j}.shplane") for j in range(NDR)
         ]
         self.keep += shp
-        dw = draft_weights.bind(target_base, dmodel, tp_group)
+        dw = draft_weights.bind(target_base, dmodel, tp_group, reg)
         self.keep.append(dw)
         # fp: FPTRS, ATAB
         src = dict(scratch)
@@ -325,7 +335,7 @@ class StepTables:
             self._row(M, rows[Ly], mpl[Ly], shp[Ly], Ly) for Ly in range(NL + NDR)
         ] + [self._row(M, {**rows[NL], **entry}, mpl[NL], shp[NL], NL + NDR)]
         # the target entry's row (NL + NDR + 1): layer 0's attention front (TARGET_ENTRY)
-        tentry = layer_weights.attention_front(target[0])
+        tentry = layer_weights.attention_front(reg, "Tentry", target[0])
         self.keep.append(tentry)
         self.rows.append(
             self._row(M, {**rows[0], **tentry}, mpl[0], shp[0], NL + NDR + 1)
@@ -341,6 +351,97 @@ class StepTables:
             [tsrc[k].data_ptr() for k in ST.TPTRS], dtype=torch.int64, device=dev
         )
         self._fill()
+        # every weight pointer handed to the kernel: read in place, a registered derivation or a constant
+        self._modules = (model, drafter, dmodel)
+        self._weight_slots = self._check_weights()
+
+    def _weight_ptrs(self):
+        """``(where, pointer)`` of every WEIGHT entry (``buffers``) of the four tables; a row's zero-valued keys that are
+        off for that row (``zero_keys``) skipped."""
+        M, ST, CX = self.M, self.ST, self.CX
+        out = []
+        for tab, names, role, src in (
+            ("src", M.FPTRS, buffers.FPTRS_ROLE, self.src),
+            ("src", M.ATAB, buffers.ATAB_ROLE, self.src),
+            ("tsrc", ST.TPTRS, buffers.TPTRS_ROLE, self.tsrc),
+            ("ctx_src", CX.CTPTRS, buffers.CTPTRS_ROLE, self.ctx_src),
+        ):
+            out += [((tab, k), src[k].data_ptr()) for k in names if role[k] == buffers.WEIGHT]
+        for Ly, row in enumerate(self.rows):
+            for ix, k in enumerate(M.LKEYS):
+                if buffers.LKEYS_ROLE[k] == buffers.WEIGHT and not (row[ix] == 0 and k in self.zero_keys):
+                    out.append((("row", Ly, k), int(row[ix])))
+        return out
+
+    def _check_weights(self):
+        """Every WEIGHT pointer of the tables lies in a parameter / buffer of the models (read in place), a ``reg``
+        product or a ``reg`` constant; every product's sources are parameters / buffers -- else the binding is refused
+        (a copy made outside ``reg`` would go stale after a weight sync). Returns the pointers' ``(where, (kind, who,
+        byte offset))``; keeps the storages the in-place pointers and the sources lie in (``refresh``)."""
+        idx = StorageIndex(self._modules, self.reg)
+        slots, bad = [], []
+        for where, p in self._weight_ptrs():
+            c = idx.classify(p)
+            if c is None:
+                bad.append(f"{'.'.join(map(str, where))} = {p:#x}")
+            else:
+                slots.append((where, c))
+        names = {c[1] for _, c in slots if c[0] == "param"}
+        for it in self.reg.items:
+            for t in it["sources"]:
+                c = idx.classify(t.data_ptr())
+                if c is None or c[0] != "param":
+                    bad.append(f"derived {it['name']}: a source not a parameter / buffer")
+                else:
+                    names.add(c[1])
+        if bad:
+            raise MonoUnsupported(
+                f"single-launch step: {len(bad)} weight pointer(s) neither a parameter / buffer nor a registered "
+                f"derivation or constant: {bad[:6]}"
+            )
+        self._wstore = {
+            n: (idx.by_name[n].untyped_storage().data_ptr(), idx.by_name[n].untyped_storage().nbytes()) for n in names
+        }
+        return slots
+
+    @torch.inference_mode()   # (the tables' tensors were made in a forward: inference tensors, see Derived.rebuild)
+    def refresh(self) -> dict:
+        """After a weight sync: every ``reg`` product rebuilt in place from its (updated) sources -- the bytes a cold
+        bind of the new weights gives, the addresses unchanged. Defensive: a parameter / buffer the tables point into
+        that now lives in another storage (a rebound ``.data``, a reassigned buffer) is followed -- the products'
+        sources, the tables' views and the row pointers moved to it, then the tables refilled."""
+        t0 = time.perf_counter()
+        sync = torch.cuda.synchronize if self.dev.type == "cuda" else (lambda d: None)
+        sync(self.dev)
+        now = StorageIndex(self._modules)
+        moved = {}
+        for name, (ptr, nb) in self._wstore.items():
+            t = now.by_name.get(name)
+            if t is None:
+                raise RuntimeError(f"single-launch step: weight {name} is gone after the sync")
+            st = t.untyped_storage()
+            if st.data_ptr() != ptr:
+                if st.nbytes() != nb:
+                    raise RuntimeError(f"single-launch step: weight {name} changed size in the sync ({nb} -> {st.nbytes()} B)")
+                moved[ptr] = st
+        if moved:
+            logger.warning("single-launch step: %d weight storage(s) moved in the sync: following them", len(moved))
+            for it in self.reg.items:
+                it["sources"] = [_rebase(t, moved) for t in it["sources"]]
+            for c in (self.keep, self.src, self.tsrc, self.ctx_src):
+                _rebase_all(c, moved)
+            ix = {k: i for i, k in enumerate(self.M.LKEYS)}
+            for where, (kind, who, off) in self._weight_slots:
+                old = self._wstore[who][0] if kind == "param" else None
+                if where[0] == "row" and old in moved:
+                    self.rows[where[1]][ix[where[2]]] = moved[old].data_ptr() + off
+        nbytes = self.reg.rebuild()
+        if moved:
+            self.tp.copy_(torch.tensor([self.tsrc[k].data_ptr() for k in self.ST.TPTRS], dtype=torch.int64))
+            self._fill()
+            self._weight_slots = self._check_weights()
+        sync(self.dev)
+        return {"bytes": nbytes, "items": len(self.reg.items), "moved": len(moved), "s": time.perf_counter() - t0}
 
     def _row(self, M, w, mpl, shp, Ly):
         """One LKEYS row (pointer values): the layer's weights, planes, RoPE rows, selection metadata; lflags / kring and
@@ -561,6 +662,31 @@ class StepTables:
                 dtype=torch.int64,
             )
         )
+
+
+def _pad_rows(t, out):
+    """``t`` [r][n] into ``out`` [R][n] (R >= r), the rows past r zero."""
+    out[t.shape[0] :].zero_()
+    out[: t.shape[0]].copy_(t)
+    return out
+
+
+def _rebase(t, moved):
+    """``t`` again, on the storage its own moved to (same dtype, offset, sizes, strides), or ``t``."""
+    st = moved.get(t.untyped_storage().data_ptr())
+    if st is None:
+        return t
+    return torch.empty(0, dtype=t.dtype, device=t.device).set_(st, t.storage_offset(), t.size(), t.stride())
+
+
+def _rebase_all(c, moved):
+    """Every tensor in the dicts / lists ``c`` holds (nested) through ``_rebase``."""
+    items = c.items() if isinstance(c, dict) else enumerate(c) if isinstance(c, list) else ()
+    for k, v in list(items):
+        if isinstance(v, torch.Tensor):
+            c[k] = _rebase(v, moved)
+        elif isinstance(v, (dict, list)):
+            _rebase_all(v, moved)
 
 
 def _sparam_default(rows, dev):

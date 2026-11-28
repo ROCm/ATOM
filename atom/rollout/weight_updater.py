@@ -747,6 +747,24 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"repairs it."
             )
 
+    def refresh_derived_weights(self) -> int:
+        """Rebuild, in place, what a runtime derived from the weights at bind time -- once, after a complete sync,
+        before serving resumes. Returns the runners refreshed.
+
+        Why: a sync rewrites the parameters in place, but a backend such as a mono step kernel holds derived copies
+        of them (relayouts, dtype copies, a gathered embedding, quantized head tiles) and pointer tables bound once;
+        without this hook those copies keep the old weights next to the new parameters, and
+        ``process_weights_after_loading`` cannot be rerun to remake them (see ``_finalize_expert_weight_sync``).
+
+        Other models: a runtime takes part only by registering a refresher (``atom.mono.runtime.derived
+        .register_refresher``); with none registered this walks an empty list and changes nothing.
+
+        Users: today only the DeepSeek-V4.1 gfx1250 single-launch mono runner (``SingleStepRunner.refresh_weights``),
+        registered through ``atom/mono/runtime/derived.py``."""
+        from atom.mono.runtime.derived import refresh_derived_weights
+
+        return refresh_derived_weights()
+
     def _try_shard_weight(
         self,
         param: torch.nn.Parameter,
@@ -1220,6 +1238,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """
         sync = self._sync
         self._relayout_rewritten_experts()
+        # rebuild backend-derived weight copies (mono); no-op unless a runtime registered (refresh_derived_weights)
+        self.refresh_derived_weights()
         if clear_kv_cache:
             self.clear_kv_cache()
         unwritten = sorted(self._packed_weight_accum)

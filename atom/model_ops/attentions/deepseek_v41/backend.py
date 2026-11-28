@@ -487,7 +487,34 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         self.copies = StateCopies(
             self.cache, self.model_runner.state_runtime.checkpoint_spec, self.max_bs
         )
-        return {}
+        return self._runner_hooks()
+
+    def _runner_hooks(self):
+        """What the runner publishes from this builder: its ``clear_kv_cache``.
+
+        The RLHF runner's own (``MemoryManagerMixin.clear_kv_cache``) zeroes
+        ``runner.kv_cache``, the runner's one paged allocation -- which this
+        builder never takes (``paged_pool_bytes()`` is 0: it allocates its own
+        pool, ``PagedAttentionCache``), so on V4.1 that attribute is never set
+        and a weight sync's KV clear raised AttributeError. Published as a
+        runner attribute it takes the method's place on this runner only."""
+        return {"clear_kv_cache": self.clear_kv_cache}
+
+    def clear_kv_cache(self) -> bool:
+        """Zero every allocation of this builder's pool (pages, index planes,
+        compressor state and window rings: ``PagedAttentionCache.allocations``)
+        and the runner's shared paged pool if it has one -- what a rollout
+        weight sync's KV clear means for every other model. Nothing else. In
+        inference mode: an allocation made inside it is an inference tensor."""
+        with torch.inference_mode():
+            for buf in self.cache.allocations:
+                buf.zero_()
+            shared = getattr(self.model_runner, "kv_cache", None)
+            if shared is not None:
+                shared.zero_()
+        if self.cache.backing.is_cuda:
+            torch.cuda.synchronize(self.cache.backing.device)
+        return True
 
     def owned_pool_layout(self):
         """`(arena, PAGE regions)` of the pool this builder allocated itself.

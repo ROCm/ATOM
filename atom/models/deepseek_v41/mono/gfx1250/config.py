@@ -19,15 +19,26 @@ MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
 
 
+def _rebuilds_after_sync() -> bool:
+    """Whether a rollout weight sync rebuilds the step's derived weights: the updater calls the derived-weight hook
+    (``WeightUpdaterMixin.refresh_derived_weights``), and every tensor this step reads as a weight is the parameter
+    itself or a ``StepTables.reg`` derivation (asserted at bind: ``StepTables._check_weights``)."""
+    from atom.rollout.weight_updater import WeightUpdaterMixin
+
+    return callable(getattr(WeightUpdaterMixin, "refresh_derived_weights", None))
+
+
 def config_refusal(atom_config, dims) -> str | None:
     """Why this deployment cannot run the single-launch step, or None."""
     spec = atom_config.speculative_config
     method = None if spec is None else spec.method
-    # the shared refusals but their arch check (gfx950 only: the per-layer kernels' wave64 code)
+    # the shared refusals but their arch check (gfx950 only: the per-layer kernels' wave64 code) and, when a sync
+    # rebuilds this step's derived weights, the rollout-weight-update one (its copies are rebuilt, not stale)
+    drop = ("arch ", "rollout weight updates") if _rebuilds_after_sync() else ("arch ",)
     shared = [
         c
         for c in common_refusals(atom_config, dims, SUPPORTED_TP)
-        if not (isinstance(c[1], str) and c[1].startswith("arch "))
+        if not (isinstance(c[1], str) and c[1].startswith(drop))
     ]
     checks = shared + [
         (

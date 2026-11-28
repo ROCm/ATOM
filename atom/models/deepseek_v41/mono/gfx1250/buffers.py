@@ -14,10 +14,15 @@ Each name is one of:
 - ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
   (``write_step_meta`` / ``write_draft_step_meta``), the input ids / anchors, the cache pool;
 - ``STATE``: owned by the runner, kept across steps, never cleared by the host after construction: the draft
-  distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``).
+  distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``);
+- ``VALUE``: (a layer row) a number, not a pointer: flags, ring starts, capacities, strides (``StepTables``).
+
+Every WEIGHT pointer the runner binds lies in a parameter / buffer of the model (read in place), or in a tensor derived
+from them through ``StepTables.reg`` (rebuilt after a weight sync) or registered there as a constant -- checked at bind
+(``StepTables._check_weights``).
 """
 
-SCRATCH, PEER, WEIGHT, STEP, STATE = "scratch", "peer", "weight", "step", "state"
+SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = "scratch", "peer", "weight", "step", "state", "value"
 
 T_MAX = 48  # target rows: 8 requests x (5 drafts + 1)
 TD_MAX = 40  # draft rows: 8 requests x 5
@@ -222,6 +227,23 @@ CTPTRS_ROLE = {
 }
 
 
+# a layer row (step.LKEYS)
+LKEYS_ROLE = {
+    **{k: WEIGHT for k in (
+        # attention, FFN front, the next layer's attention front (weights.layer)
+        "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gbias afnh afnl ahsc ahbs anw "
+        # routed experts (in place) and the shared expert plane (weights.planes)
+        "mw13 ms13 mw2 ms2 shplane "
+        # a selecting layer's indexer query / weights, its compressor; an Engram row's kv projection and gate
+        "iqw iqws iww cwkv cnw cape cwk cknw engw engws enggw"
+    ).split()},
+    **{k: STEP for k in (
+        "rcos rsin ksel knsel cplan wplan slots btab ibat ibound iplane iscale cplane ckv cscore kwd kws kmd kms"
+    ).split()},
+    **{k: SCRATCH for k in "ilog isel irow ibmax icand engemb".split()},
+    **{k: VALUE for k in "kring lflags ccap wcap cmain crpp cprow cstate bstride irpp ilw imain".split()},
+}
+
 # the scorer's row width: the widest index bound a step may have -- 512K tokens at compression 1 (AgentX trajectories
 # run 314K-400K, gfx950 serves them at max-model-len 409600). A runtime stride only (the layer table's ilw / bstride):
 # the kernel's code is the same for any capacity, a step's work follows its own bound. Past 8192 x 16 rows layer 20's
@@ -365,4 +387,5 @@ def check_catalog(K) -> list[str]:
     miss += [f"ATAB {n}" for n in M.ATAB if n not in ATAB_ROLE]
     miss += [f"TPTRS {n}" for n in ST.TPTRS if n not in TPTRS_ROLE]
     miss += [f"CTPTRS {n}" for n in CX.CTPTRS if n not in CTPTRS_ROLE]
+    miss += [f"LKEYS {n}" for n in M.LKEYS if n not in LKEYS_ROLE]
     return miss

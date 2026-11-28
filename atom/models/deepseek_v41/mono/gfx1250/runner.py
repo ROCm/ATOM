@@ -38,6 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
 )
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
+from atom.mono.runtime import derived
 from atom.mono.plan.build_key import source_digest
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -226,13 +227,18 @@ class SingleStepRunner(StepInputs):
             get_tp_group().device_group,
         )
         logger.info(
-            "V4.1 single-launch step tables: fp %d, tp %d, ctx %d pointers, %d layer rows (rank %d)",
+            "V4.1 single-launch step tables: fp %d, tp %d, ctx %d pointers, %d layer rows, %d derived tensors "
+            "(%.2f GiB, rebuilt after a weight sync) (rank %d)",
             self.tables.fptab.numel(),
             self.tables.tp.numel(),
             self.tables.ctxtab.numel(),
             len(self.tables.rows),
+            len(self.tables.reg.items),
+            self.tables.reg.product_bytes() / 2**30,
             self.rank,
         )
+        # a weight sync (atom.rollout.weight_updater) rewrites the parameters in place, then calls this
+        derived.register_refresher(self.refresh_weights)
         self.model, self.drafter = model, drafter
         self.base = _base_model(model)
         self.builds = {}
@@ -449,6 +455,28 @@ class SingleStepRunner(StepInputs):
         self._ev_verify.record()
         self._draft_pending = (launches[1], args)
         self._qrow = self._qrow_next
+
+    def refresh_weights(self) -> None:
+        """After a weight sync (``derived.refresh_derived_weights``, between steps): the tables' derived tensors rebuilt
+        in place (``StepTables.refresh``), the Engram lookup inputs taken again at the next launch, the kept draft q
+        (computed with the old weights) dropped -- the requests' next verification has none."""
+        # the step before the sync's draft launch, if no hook issued it yet: issued now, as every rank does (the launches'
+        # epoch protocol), and finished before the rebuild (``refresh`` synchronizes first); its drafts are only
+        # proposals the next verification checks, and their q is dropped below
+        with torch.inference_mode():   # (the step's buffers were made in a forward: inference tensors)
+            self.launch_draft()
+            st = self.tables.refresh()
+        self._englook_set = False
+        self._qrow = {}
+        logger.info(
+            "V4.1 single-launch step: weights refreshed, %d derived tensors (%.2f GiB) in %.3f s, %d storages moved "
+            "(rank %d)",
+            st["items"],
+            st["bytes"] / 2**30,
+            st["s"],
+            st["moved"],
+            self.rank,
+        )
 
     def _englook(self, er) -> None:
         """(englook) The entry's Engram lookup inputs, once: engram.LW int64 words a slot -- the layer's hash constants
