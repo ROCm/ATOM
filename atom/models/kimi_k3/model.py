@@ -1075,6 +1075,56 @@ def _kda_recurrence(
     return self._live_prefill_recurrence(mixed_qkv, gate, beta)
 
 
+_FLASH_KDA_FLAGS = (
+    "use_qk_l2norm_in_kernel",
+    "use_gate_in_kernel",
+    "use_beta_sigmoid_in_kernel",
+)
+
+# `gather_kda_inputs` beats torch's per-tensor gathers only up to about this
+# many recurrence rows; past it the gathers are faster.
+_KDA_PACK_MAX_ROWS = 8192
+
+
+def _flash_kda_takes(q, v, safe_gate, lower_bound, A_log, flags):
+    """Whether the call runs on FlashKDA: `chunk_kimi_delta_attn` dispatches
+    on the same test."""
+    from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
+
+    return bool(
+        flash_kda.AITER_FDA_ENABLE
+        and flash_kda.flash_kda_supported(
+            q=q,
+            v=v,
+            chunk_size=flash_kda.FLASH_KDA_CHUNK,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            **flags,
+        )
+    )
+
+
+def _direct_flash_kda_cps(q, v, cu, safe_gate, lower_bound, A_log, flags):
+    """The segment length `KimiKDAAttention._chunk_kda` hands `flash_kda_fwd`
+    itself (a multi-sequence call, `balanced_chunks_per_seg`), or None when
+    the call takes `chunk_kimi_delta_attn`."""
+    if cu is None or cu.shape[0] <= 2:
+        return None
+    if not _flash_kda_takes(q, v, safe_gate, lower_bound, A_log, flags):
+        return None
+    return balanced_chunks_per_seg(cu, q.shape[2], v.shape[-1])
+
+
+def _state_write_index(kda_metadata, state_indices: torch.Tensor) -> torch.Tensor:
+    """``state_indices`` as ``index_put`` takes it without a cast: the
+    builder's int64 copy, when it made one."""
+    wide = getattr(kda_metadata, "non_spec_state_indices_i64", None)
+    if wide is not None and wide.shape == state_indices.shape:
+        return wide
+    return state_indices
+
+
 class KimiKDAAttention(nn.Module):
     @property
     def mamba_type(self) -> str:
@@ -1346,33 +1396,59 @@ class KimiKDAAttention(nn.Module):
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         apply_flash_kda_schedules()
-        cu = kwargs["cu_seqlens"]
-        if cu is not None and cu.shape[0] > 2:
+        q = kwargs["q"]
+        cps = _direct_flash_kda_cps(
+            q,
+            kwargs["v"],
+            kwargs["cu_seqlens"],
+            kwargs["safe_gate"],
+            kwargs["lower_bound"],
+            kwargs["A_log"],
+            {f: kwargs[f] for f in _FLASH_KDA_FLAGS},
+        )
+        if cps is not None:
             from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
 
-            q, v = kwargs["q"], kwargs["v"]
-            flags = (
-                "use_qk_l2norm_in_kernel",
-                "use_gate_in_kernel",
-                "use_beta_sigmoid_in_kernel",
+            for f in (*_FLASH_KDA_FLAGS, "safe_gate"):
+                del kwargs[f]
+            return flash_kda.flash_kda_fwd(
+                scale=q.shape[-1] ** -0.5, chunks_per_seg=cps, **kwargs
             )
-            if flash_kda.AITER_FDA_ENABLE and flash_kda.flash_kda_supported(
-                q=q,
-                v=v,
-                chunk_size=flash_kda.FLASH_KDA_CHUNK,
-                safe_gate=kwargs["safe_gate"],
-                lower_bound=kwargs["lower_bound"],
-                A_log=kwargs["A_log"],
-                **{f: kwargs[f] for f in flags},
-            ):
-                cps = balanced_chunks_per_seg(cu, q.shape[2], v.shape[-1])
-                if cps is not None:
-                    for f in (*flags, "safe_gate"):
-                        del kwargs[f]
-                    return flash_kda.flash_kda_fwd(
-                        scale=q.shape[-1] ** -0.5, chunks_per_seg=cps, **kwargs
-                    )
         return chunk_kimi_delta_attn(**kwargs)
+
+    def _prefill_initial(self, q, v, kda_metadata, ssm_state, state_indices_in):
+        """The recurrence's initial states and whether they are already one
+        per `_prefill_kda` sequence: None on the paged path, else one per
+        request -- or, with interior checkpoints,
+        the rows' then the heads' (`gather_kda_initial_rows`), K-first in
+        memory when `flash_kda_fwd` would otherwise copy them so."""
+        if self._paged_prefill(kda_metadata, ssm_state):
+            return None, False
+        has_initial = kda_metadata.has_initial_state
+        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if ckpt is not None and "kda_tokens" in ckpt:
+            from atom.model_ops.kimi_k3 import gather_kda_initial_rows
+
+            k_first = (
+                q.is_cuda
+                and _direct_flash_kda_cps(
+                    q,
+                    v,
+                    ckpt["kda_cu"],
+                    self._kda_gate_lower_bound is not None,
+                    self._kda_gate_lower_bound,
+                    self.A_log,
+                    dict.fromkeys(_FLASH_KDA_FLAGS, True),
+                )
+                is not None
+            )
+            initial = gather_kda_initial_rows(
+                ssm_state, state_indices_in, has_initial, ckpt["kda_rows"], k_first
+            )
+            return initial, True
+        from atom.model_ops.kimi_k3 import gather_kda_initial_state
+
+        return gather_kda_initial_state(ssm_state, state_indices_in, has_initial), False
 
     def _paged_prefill(self, kda_metadata, ssm_state) -> bool:
         """Whether this prefill runs on the slot pool in place (FlashKDA's
@@ -1425,17 +1501,31 @@ class KimiKDAAttention(nn.Module):
         )
         return out
 
-    def _prefill_kda(self, q, k, v, gate, beta, initial, ckpt):
-        """Run prefill with the interior checkpoint heads described by ``ckpt``.
+    def _prefill_kda(self, q, k, v, gate, beta, initial, cu, ckpt, num_rows=None):
+        """The prefill recurrence, plus each interior checkpoint's head.
 
         A head rides the same call as one more sequence: the kernel keeps only
         final states, and one `cu_seqlens` a step is what its host-side cache
         holds. Returns the rows' output and final states, then the heads'.
+        With ``num_rows``, ``initial`` already holds the rows' then the heads'
+        initial states (`_prefill_initial`).
         """
-        num_rows, num_tokens = initial.shape[0], q.shape[1]
-        tokens, cu = ckpt["kda_tokens"], ckpt["kda_cu"]
-        q, k, v, gate, beta = (x.index_select(1, tokens) for x in (q, k, v, gate, beta))
-        initial = initial.index_select(0, ckpt["kda_rows"])
+        expanded = num_rows is not None
+        if not expanded:
+            num_rows = initial.shape[0]
+        num_tokens = q.shape[1]
+        if ckpt is not None and "kda_tokens" in ckpt:
+            tokens, cu = ckpt["kda_tokens"], ckpt["kda_cu"]
+            if tokens.shape[0] <= _KDA_PACK_MAX_ROWS:
+                from atom.model_ops.kimi_k3 import gather_kda_inputs
+
+                q, k, v, gate, beta = gather_kda_inputs(tokens, q, k, v, gate, beta)
+            else:
+                q, k, v, gate, beta = (
+                    x.index_select(1, tokens) for x in (q, k, v, gate, beta)
+                )
+            if not expanded:
+                initial = initial.index_select(0, ckpt["kda_rows"])
         out, state = self._run_kda(q, k, v, gate, beta, initial, cu, True)
         return out[:, :num_tokens], state[:num_rows], state[num_rows:]
 
@@ -1451,11 +1541,12 @@ class KimiKDAAttention(nn.Module):
         mixed_qkv,
         conv_state,
         ssm_state,
+        expanded: bool = False,
     ) -> torch.Tensor:
         """An eager prefill's recurrence, each request's final state and the
         step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
         None on the paged path (`_paged_prefill`), else the gathered initial
-        states."""
+        states; ``expanded``: see `_prefill_initial`."""
         split = (getattr(kda_metadata, "ssm_checkpoints", None) or {}).get("kda_split")
         if initial is None and split is not None:
             from atom.model_ops.kimi_k3.kda_ckpt_split import run_checkpoint_split
@@ -1482,7 +1573,15 @@ class KimiKDAAttention(nn.Module):
             head_states = ssm_state
         elif ckpt is not None and "kda_tokens" in ckpt:
             kda_out, last_state, head_states = self._prefill_kda(
-                q, k, v, gate, beta, initial, ckpt
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                initial,
+                query_start_loc,
+                ckpt,
+                num_rows=state_indices.shape[0] if expanded else None,
             )
         else:
             kda_out, last_state = self._run_kda(
@@ -1493,7 +1592,7 @@ class KimiKDAAttention(nn.Module):
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
-            ssm_state[state_indices] = last_state
+            ssm_state[_state_write_index(kda_metadata, state_indices)] = last_state
         if ckpt is not None:
             write_state_checkpoints(
                 head_states,
@@ -1643,15 +1742,8 @@ class KimiKDAAttention(nn.Module):
             # Fused masked gather: ssm_state[state_indices] with fresh
             # sequences (~has_initial_state) written as zeros in one pass,
             # replacing the gather + separate zero-write.
-            from atom.model_ops.kimi_k3 import gather_kda_initial_state
-
-            # None: `_paged_prefill`, the kernels read the pool in place.
-            initial = (
-                None
-                if self._paged_prefill(kda_metadata, ssm_state)
-                else gather_kda_initial_state(
-                    ssm_state, state_indices_in, kda_metadata.has_initial_state
-                )
+            initial, expanded = self._prefill_initial(
+                q, v, kda_metadata, ssm_state, state_indices_in
             )
             kda_out = self._settle_prefill(
                 q,
@@ -1664,6 +1756,7 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
+                expanded=expanded,
             )
             # o_norm only reads this tensor, so keep the contiguous KDA output
             # instead of materializing an identical copy into `out`.
@@ -1977,7 +2070,7 @@ class KimiKDAAttention(nn.Module):
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
-            ssm_state[state_indices] = last_state
+            ssm_state[_state_write_index(kda_metadata, state_indices)] = last_state
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (
