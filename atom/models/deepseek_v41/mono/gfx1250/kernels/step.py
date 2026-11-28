@@ -1089,7 +1089,7 @@ def layer_part(E, Ly, part):
     # TP-independent loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
     tq6 = hx.opaque_v(fx.thread_idx.x)
     if newA:   # pre / post / comb from this layer's attention-side Sinkhorn
-        if tq6 == 0:
+        if tq6 == 64:   # (S1 xa8c0) the ASINK count polled by wave 2's lane 0, not t0 (wave 0)
             hx.wait_count(lc + i64(ASINK), 1, 15)
         hx.bar_lds()   # (nsw4) t0's count ends with acquire_se; no storecnt drain here (the tp3 puts' acknowledgements)
     pld = FS.post_loads(dict(t=tq6, b=b, R=fptr(fp, "aRout"), pre=fptr(fp, "pre"), post=fptr(fp, "post"),
