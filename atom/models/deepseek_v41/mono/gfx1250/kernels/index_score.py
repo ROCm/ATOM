@@ -222,6 +222,45 @@ def rx_prefill(c):
                 hx.lstore(sm + O_PF + (j * 256 + tt + 16) * 8, v)
 
 
+def _tqa_key(c, flat, l):
+    """(tqany) fp4_key's loads, unpacked: key row flat's two 16-B halves (lane l: K blocks l // 16, l // 16 + 2) and its
+    E8M0 code dword (the loop carries these 9 VGPRs, not the 16-lane operand with its 8 zeros)."""
+    row = c["iplane"] + flat * 64
+    return (hx.gload(row + i64((l // 16) * 16), I32, 4), hx.gload(row + i64(32 + (l // 16) * 16), I32, 4),
+            hx.gload(c["iscale"] + flat * 4, I32))
+
+
+def _tqa_score_pipe(sm, k, l, kh, nxt):
+    """(tqany) fp4_score (same loads, same WMMAs, same chain order) on the key halves kh, with nxt() (the next task's key
+    loads) issued between the two WMMAs and the relu / fma chains, sched_barrier-fenced. Returns (score, nxt's result)."""
+    k0, k1, ksc = kh
+    z = I32(0)
+    kv = fx.Vector.from_elements([k0[e] for e in range(4)] + [k1[e] for e in range(4)] + [z] * 8, I32)
+    accs = []
+    hws = []
+    for mi in range_constexpr(2):
+        qrow = sm + O_Q + k * (HEADS * DIM) + (mi * 16 + l % 16) * 64
+        q0 = hx.lload(qrow + (l // 16) * 16, I32, 4)
+        q1 = hx.lload(qrow + 32 + (l // 16) * 16, I32, 4)
+        qv = fx.Vector.from_elements([q0[e] for e in range(4)] + [q1[e] for e in range(4)] + [z] * 8, I32)
+        qsc = hx.lload(sm + O_Q + k * (HEADS * DIM) + QS_OFF + (mi * 16 + l % 16) * 4, I32)
+        hws.append(hx.lload(sm + O_W + k * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8))
+        accs.append(hx.wmma_f4f4(qv, qsc, kv, ksc, fx.Vector.filled(8, 0.0, F32)))
+    hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
+    nk = nxt()
+    hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
+    se = F32(0.0)
+    so = F32(0.0)
+    for mi in range_constexpr(2):
+        acc = accs[mi]
+        hw = hws[mi]
+        for p_ in range_constexpr(4):
+            se = fma(fx.max(acc[2 * p_], F32(0.0)), hw[2 * p_], se)
+            so = fma(fx.max(acc[2 * p_ + 1], F32(0.0)), hw[2 * p_ + 1], so)
+    sc = se + so
+    return sc + sc.shuffle_xor(16, 32), nk
+
+
 @ASTRewriter.transform
 def stage_score_any(c, isrx):
     """(see the module doc) isrx traced: FULL (context = the bound) and REINDEX (context = rx_context, the columns
@@ -313,46 +352,16 @@ def stage_score_any(c, isrx):
         else:
             pages_to_lds(base_i)
         hx.bar()
-        for k in range(fx.min(nme - gb * RB, I32(RB))):   # (this batch's tasks: a 1-round CTA runs one)
-            ik = base_i + k * CTAS
-            live = ik < nt   # (a short last batch: the clamped task recomputed, its stores skipped)
-            r, ch, cx, bd, q = tmap(fx.min(ik, nt - 1))
-            kbs = []
-            kss = []
-            cols = []
-            for u in range_constexpr(SUB_):
-                col = ch * TCOLS_ + u * CHUNK + w * 16 + l % 16
-                flat = hx.lload(sm + O_PF + ((k * SUB_ + u) * 256 + t) * 8, I64)
-                if fx.const_expr(c["ifp4"]):
-                    kv4, ks4 = fp4_key(c, flat, l)
-                    kbs.append(kv4)
-                    kss.append(ks4)
-                else:
-                    kbase = c["iplane"] + (flat // 8) * 1056
-                    tt = flat % 8
-                    kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
-                    kbs.append(fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32))
-                    kss.append(hx.gload(kbase + 1024 + tt * 4, F32))
-                cols.append(col)
-            qvs = []
-            hwvs = []
-            if fx.const_expr(not c["ifp4"]):
-                for mi in range_constexpr(2):
-                    qrow = sm + O_Q + k * (HEADS * DIM) + (mi * 16 + l % 16) * DIM
-                    qp = [hx.lload(qrow + (l // 16) * 16 + cc * 32, I32, 4) for cc in range(4)]
-                    qvs.append(fx.Vector.from_elements([qp[cc][e] for cc in range(4) for e in range(4)], I32))
-                hwvs = [hx.lload(sm + O_W + k * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8) for mi in range(2)]
-            for u in range_constexpr(SUB_):
-                col = cols[u]
-                if fx.const_expr(c["ifp4"]):
-                    sc = fp4_score(sm, k, l, kbs[u], kss[u])
-                else:
-                    tot = F32(0.0)
-                    for mi in range_constexpr(2):
-                        acc = hx.wmma_mx(qvs[mi], ONE4, kbs[u], ONE4, fx.Vector.filled(8, 0.0, F32))
-                        for i_ in range_constexpr(8):
-                            tot = tot + fx.max(acc[i_] * kss[u], F32(0.0)) * hwvs[mi][i_]
-                    sc = tot + tot.shuffle_xor(16, 32)
+        if fx.const_expr(c["ifp4"] and SUB_ == 1):   # (tqany) the next task's key in flight over this task's WMMAs / chains
+            nk_ = fx.min(nme - gb * RB, I32(RB))
+            khn = _tqa_key(c, hx.lload(sm + O_PF + t * 8, I64), l)   # (tqany) task 0's key
+            for k in range(nk_):   # (this batch's tasks: a 1-round CTA runs one)
+                ik = base_i + k * CTAS
+                live = ik < nt   # (a short last batch: the clamped task recomputed, its stores skipped)
+                r, ch, cx, bd, q = tmap(fx.min(ik, nt - 1))
+                col = ch * TCOLS_ + w * 16 + l % 16
+                khc = khn
+                sc, khn = _tqa_score_pipe(sm, k, l, khc, lambda: _tqa_key(c, hx.lload(sm + O_PF + (fx.min(k + 1, nk_ - 1) * 256 + t) * 8, I64), l))
                 v = (col < cx).select(sc, F32(float("-inf")))
                 if live & (l < 16) & (col < ((cx + (CHUNK - 1)) // CHUNK) * CHUNK):   # (as before: the context's whole 128-column chunks)
                     c["stx"](c["ilog"] + i64(r * c["ilw"] + col) * 4, v)
@@ -366,6 +375,60 @@ def stage_score_any(c, isrx):
                     m = (bk == nblk - 1).select(F32(float("inf")), m)
                     if live & (l < 16) & (l % 8 == 0) & (bk < nblk):
                         c["stx"](c["ibmax"] + i64(r * (c["ilw"] // 8) + bk) * 4, m)
+        else:
+            for k in range(fx.min(nme - gb * RB, I32(RB))):   # (this batch's tasks: a 1-round CTA runs one)
+                ik = base_i + k * CTAS
+                live = ik < nt   # (a short last batch: the clamped task recomputed, its stores skipped)
+                r, ch, cx, bd, q = tmap(fx.min(ik, nt - 1))
+                kbs = []
+                kss = []
+                cols = []
+                for u in range_constexpr(SUB_):
+                    col = ch * TCOLS_ + u * CHUNK + w * 16 + l % 16
+                    flat = hx.lload(sm + O_PF + ((k * SUB_ + u) * 256 + t) * 8, I64)
+                    if fx.const_expr(c["ifp4"]):
+                        kv4, ks4 = fp4_key(c, flat, l)
+                        kbs.append(kv4)
+                        kss.append(ks4)
+                    else:
+                        kbase = c["iplane"] + (flat // 8) * 1056
+                        tt = flat % 8
+                        kp = [hx.gload(kbase + i64(((l // 16) + 2 * cc) * 128) + tt * 16, I32, 4) for cc in range(4)]
+                        kbs.append(fx.Vector.from_elements([kp[cc][e] for cc in range(4) for e in range(4)], I32))
+                        kss.append(hx.gload(kbase + 1024 + tt * 4, F32))
+                    cols.append(col)
+                qvs = []
+                hwvs = []
+                if fx.const_expr(not c["ifp4"]):
+                    for mi in range_constexpr(2):
+                        qrow = sm + O_Q + k * (HEADS * DIM) + (mi * 16 + l % 16) * DIM
+                        qp = [hx.lload(qrow + (l // 16) * 16 + cc * 32, I32, 4) for cc in range(4)]
+                        qvs.append(fx.Vector.from_elements([qp[cc][e] for cc in range(4) for e in range(4)], I32))
+                    hwvs = [hx.lload(sm + O_W + k * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8) for mi in range(2)]
+                for u in range_constexpr(SUB_):
+                    col = cols[u]
+                    if fx.const_expr(c["ifp4"]):
+                        sc = fp4_score(sm, k, l, kbs[u], kss[u])
+                    else:
+                        tot = F32(0.0)
+                        for mi in range_constexpr(2):
+                            acc = hx.wmma_mx(qvs[mi], ONE4, kbs[u], ONE4, fx.Vector.filled(8, 0.0, F32))
+                            for i_ in range_constexpr(8):
+                                tot = tot + fx.max(acc[i_] * kss[u], F32(0.0)) * hwvs[mi][i_]
+                        sc = tot + tot.shuffle_xor(16, 32)
+                    v = (col < cx).select(sc, F32(float("-inf")))
+                    if live & (l < 16) & (col < ((cx + (CHUNK - 1)) // CHUNK) * CHUNK):   # (as before: the context's whole 128-column chunks)
+                        c["stx"](c["ilog"] + i64(r * c["ilw"] + col) * 4, v)
+                    if iprod:   # layer 20: the 8-row block maxima (NaN ignored, capped finite, the newest block +inf)
+                        m = (v != v).select(F32(float("-inf")), v)
+                        for o_ in range_constexpr(3):
+                            m = fx.max(m, m.shuffle_xor(1 << o_, 32))
+                        m = fx.min(m, F32(FLT_MAX))
+                        bk = col // 8
+                        nblk = (bd + 7) // 8
+                        m = (bk == nblk - 1).select(F32(float("inf")), m)
+                        if live & (l < 16) & (l % 8 == 0) & (bk < nblk):
+                            c["stx"](c["ibmax"] + i64(r * (c["ilw"] // 8) + bk) * 4, m)
 
         hx.bar()
 
