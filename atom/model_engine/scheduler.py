@@ -1091,6 +1091,10 @@ class Scheduler:
         # them until the head releases the id after postprocess, so a seq is
         # never decoded against a token not yet appended.
         self._pp_inflight_token_block: set[int] = set()
+        # Set by the DP engine, whose idle step (a dummy forward) lands deferred
+        # output: decode then skips a seq whose in-flight token is its last.
+        # Elsewhere an empty batch runs no forward, and nothing would fetch it.
+        self.skip_done_decodes: bool = False
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -3481,6 +3485,13 @@ class Scheduler:
         # they are reconsidered once the head releases them post-postprocess.
         skipped_pp_inflight: list[Sequence] = []
         _pp_block = self._pp_inflight_token_block
+        # Deferred output: a seq whose in-flight token reaches max_tokens is
+        # done, and its decode would only sample a token past the cap. Its
+        # token lands with the next forward (a DP dummy if nothing else runs).
+        skipped_done: list[Sequence] = []
+        skip_done = (
+            self.skip_done_decodes and self.is_deferred_out and not self.use_spec
+        )
         while self.running and num_seqs_decode < max_decode_seqs:
             if num_decode_tokens + tokens_per_decode_seq > self.max_num_batched_tokens:
                 break
@@ -3490,6 +3501,13 @@ class Scheduler:
                 continue
             if _pp_block and seq.id in _pp_block:
                 skipped_pp_inflight.append(seq)
+                continue
+            if (
+                skip_done
+                and seq.num_placeholder_tokens > 0
+                and seq.num_tokens - seq.num_prompt_tokens >= seq.max_tokens
+            ):
+                skipped_done.append(seq)
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
@@ -3558,6 +3576,8 @@ class Scheduler:
             self.running.extend(skipped_partial_prefills)
         if skipped_pp_inflight:
             self.running.extend(skipped_pp_inflight)
+        if skipped_done:
+            self.running.extend(skipped_done)
 
         if mixed_order:
             retained = {seq.id for seq in self.running}

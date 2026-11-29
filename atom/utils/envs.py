@@ -353,6 +353,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
+    # DP engine with deferred output, no speculative decoding: decode skips a
+    # request whose in-flight token is its last (`Scheduler.skip_done_decodes`);
+    # an idle step's dummy forward lands that token.
+    "ATOM_DP_SKIP_DONE_DECODES": lambda: (
+        os.getenv("ATOM_DP_SKIP_DONE_DECODES", "1").lower()
+        in {"1", "true", "yes", "on"}
+    ),
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
