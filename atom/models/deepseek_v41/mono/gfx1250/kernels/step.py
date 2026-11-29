@@ -1094,7 +1094,7 @@ def layer_part(E, Ly, part):
             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
     AS.stage_F3(cwith(c, **v3f, NEF=64))
-    AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)
+    own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)
     # (tpov1) while the peers' partials are in flight: this layer's attention-side Sinkhorn count, then the FFN post's
     # TP-independent loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
     tq6 = hx.opaque_v(fx.thread_idx.x)
@@ -1104,7 +1104,7 @@ def layer_part(E, Ly, part):
         hx.bar_lds()   # (nsw4) t0's count ends with acquire_se; no storecnt drain here (the tp3 puts' acknowledgements)
     pld = FS.post_loads(dict(t=tq6, b=b, R=fptr(fp, "aRout"), pre=fptr(fp, "pre"), post=fptr(fp, "post"),
                              comb=fptr(fp, "comb")), TR)
-    AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)   # (the sum -> the owner's FFN post through LDS)
+    AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1, own3)   # (the sum -> the owner's FFN post through LDS)
     hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
 
     # ---- FFN mHC post in the 160 owners (-> pflag); the router's gate rows issued first; mix partials
