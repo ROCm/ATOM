@@ -6,7 +6,7 @@ import json
 import logging
 from dataclasses import dataclass, fields
 
-from atom import LLMEngine
+from atom import LLMEngine, extensions
 from atom.config import (
     CompilationConfig,
     Config,
@@ -193,6 +193,9 @@ class EngineArgs:
     online_quant_config: dict | None = None
     hf_overrides: dict | None = None
     dspark_config: dict | None = None
+    # --plugin-config: a JSON object or the path of a file holding one, parsed
+    # into the dict of `Config.extension_config` (atom.extensions.parse_config).
+    extension_config: str | None = None
 
     eplb_enable: bool = False
     eplb_config: dict | None = None
@@ -893,6 +896,18 @@ class EngineArgs:
                 """"ragged_graph_sizes": "8"}'"""
             ),
         )
+        plugin_group = parser.add_argument_group("Plugin options")
+        plugin_group.add_argument(
+            "--plugin-config",
+            dest="extension_config",
+            type=str,
+            default=None,
+            help=(
+                "Configuration of the plugins ATOM_PLUGINS loads (atom.extensions): "
+                "a JSON object, or the path of a JSON file holding one. ATOM carries "
+                "it to every process and never reads it; the plugin does."
+            ),
+        )
         dcp_group = parser.add_argument_group("DCP options")
         dcp_group.add_argument(
             "--dcp-config",
@@ -1062,6 +1077,10 @@ class EngineArgs:
         # --dspark-config (JSON dict) → DSparkConfig object, passed through as
         # Config.dspark (no env vars).
         kwargs["dspark"] = DSparkConfig.from_dict(kwargs.pop("dspark_config", None))
+        # --plugin-config (JSON object or file) → Config.extension_config (a dict).
+        kwargs["extension_config"] = extensions.parse_config(
+            kwargs.pop("extension_config")
+        )
         # --eplb-config (JSON dict) → EPLBConfig object (--eplb-enable
         # is the master switch, --eplb-config only tunes it).
         kwargs["eplb_config"] = EPLBConfig.from_dict(kwargs.pop("eplb_config"))

@@ -74,6 +74,7 @@ Defined in `atom/config.py`. The root dataclass that the engine consumes.
 | `bos_token_id` | `int` | `-1` | Beginning-of-sequence token ID (`-1` = use model default) |
 | `eos_token_id` | `int` | `-1` | End-of-sequence token ID (`-1` = use model default) |
 | `stop_token_ids` | `list[int]` | `[]` | Additional stop token IDs; populated from `GenerationConfig.eos_token_id` during init |
+| `extension_config` | `dict \| None` | `None` | Plain JSON data of the loaded plugins (`--plugin-config`, see [extensions.md](extensions.md)); normalized by their `plugin_config_parsed` handlers, carried to every process and never read by ATOM. Part of the compile-cache key |
 
 **Auto-derived fields** (set in `__post_init__` or by `ModelRunner.get_num_blocks()`, not user-supplied):
 
@@ -404,6 +405,7 @@ all flags via `add_cli_args()` and converts them into a `Config` via
 | `--scheduler-delay-factor` | | `float` | `0.0` | Delay factor multiplied by previous prompt latency before scheduling next prompt |
 | `--prefill-admit-policy` | | `str` | `interval` | When the prefill delayer admits new prefills. `interval` (default) keeps `ATOM_PREFILL_DECODE_INTERVAL` and the coalescer. `adaptive` replaces both, after the must-fire bounds (no decode, KV, `MAX_QUEUE_MS`, `TTFT_MAX_TICKS`): it fits the decode step as `T0 + c*b` and the prefill step as `A + k*n` from measured step times, and fires once the held requests' accumulated cost (sum over held ticks of admittable requests × `T0`) reaches the fixed prefill cost × decode batch (`A × B`), i.e. the EOQ / rent-or-buy point. `T0` is taken as 0.75 × the mean decode step and `A` is clamped to 0.3–1.5 × the mean prefill step; a FIRE comes on the 4th decision after the previous one at the earliest (3 held ticks), and at the latest once about 600 ms of decode steps have passed (cold start: 24 decisions; at most 200). These are fixed constants in `prefill_delayer.py`. Fits and counts ride the delayer's existing all_reduce, so DP ranks decide in lockstep. Like a positive interval, it enables local coalescing on DP=1, PP=1, i.e. on plain TP runs too; the measurements so far are DEP4 only, so TP-only gains are unverified. Counterpart of vLLM's `--prefill-schedule-interval` (off by default there too). |
 | `--online_quant_config` | | JSON string | `None` | Load-time online quantization override; see Section 3.7 |
+| `--plugin-config` | | JSON object or file path | `None` | Configuration of the plugins `ATOM_PLUGINS` loads (`Config.extension_config`); see [extensions.md](extensions.md) |
 
 ### Programmatic distributed option
 
@@ -437,6 +439,7 @@ anything else (including unset) as `False`, unless noted otherwise.
 | `ATOM_DP_RANK` | `int` | `0` | Data-parallel rank of this process |
 | `ATOM_DP_RANK_LOCAL` | `int` | `0` | Local data-parallel rank (for SPMD mode) |
 | `ATOM_DP_SIZE` | `int` | `1` | Total number of data-parallel groups |
+| `ATOM_PLUGINS` | `str` | unset | Allow-list of plugins (entry point group `atom.general_plugins`) each process loads; `*` or `all`: every installed one; unset: none. See [extensions.md](extensions.md) |
 | `ATOM_DP_MASTER_IP` | `str` | `"127.0.0.1"` | IP address of the data-parallel master |
 | `ATOM_DP_MASTER_PORT` | `int` | `29500` | Port of the data-parallel master |
 | `ATOM_DYNAMIC_CHUNKING_SMOOTH_FACTOR` | `float` | `0.75` | Default for `dynamic_chunking_smooth_factor`: `0` keeps the initial chunk, `1` uses the equal-latency chunk |

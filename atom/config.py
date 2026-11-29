@@ -2468,6 +2468,10 @@ class Config:
 
     # only use for plugin mode
     plugin_config: PluginConfig | None = None
+    # --plugin-config: plain JSON data of the loaded extension plugins
+    # (`atom/extensions`), normalized by their `plugin_config_parsed` handlers.
+    # ATOM carries it to every process and never reads it.
+    extension_config: dict[str, Any] | None = None
     # only for quark_online_quantization
     online_quant_config: dict | None = None
     hf_overrides: dict[str, Any] | None = None
@@ -4036,6 +4040,13 @@ class Config:
         # between runs would otherwise show up only as a cold compile, with no
         # error; logged at debug so two runs can be diffed.
         logger.debug("Compile cache HF architecture factor: %s", architecture_factor)
+        # Loaded plugins and their config can change the traced graph. Nothing is
+        # appended without them, so the key of a run without plugins is unchanged.
+        from atom import extensions
+
+        extension_factor = extensions.cache_key(self)
+        if extension_factor is not None:
+            factors.append(("extensions", extension_factor))
 
         hash_str = hashlib.md5(
             str(factors).encode(), usedforsecurity=False

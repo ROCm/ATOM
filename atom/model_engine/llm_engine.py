@@ -11,6 +11,7 @@ from typing import Any
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
+from atom import extensions
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
@@ -45,8 +46,16 @@ def load_tokenizer(model: str, trust_remote_code: bool = False):
 
 def prepare_config(model, tokenizer=None, **kwargs):
     """The Config an engine's processes run with, and its tokenizer."""
+    # Plugins (ATOM_PLUGINS) before the Config exists: one may normalize its
+    # config here and set the environment the workers inherit.
+    extensions.load_plugins("engine")
     config_fields = {field.name for field in fields(Config)}
     config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
+    extension_config = extensions.emit_filter(
+        "plugin_config_parsed", config_kwargs.get("extension_config"), kwargs
+    )
+    if extension_config is not None:
+        config_kwargs["extension_config"] = extension_config
     data_parallel_size = kwargs.get("data_parallel_size", 1)
     data_parallel_master_port = kwargs.get("data_parallel_master_port", None)
     config = Config(model, **config_kwargs)

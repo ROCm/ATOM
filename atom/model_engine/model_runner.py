@@ -30,7 +30,7 @@ from aiter.dist.parallel_state import (
 )
 from torch.profiler import record_function
 
-from atom import structured_output
+from atom import extensions, structured_output
 from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
 from atom.distributed.pcp_utils import (
@@ -903,6 +903,8 @@ class ModelRunner:
     spec_status_deferred = False
 
     def __init__(self, rank: int, config: Config):
+        # This process was spawned: it loads the plugins (ATOM_PLUGINS) itself.
+        extensions.load_plugins("worker")
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None

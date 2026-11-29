@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import torch
 
+from atom import extensions
 from atom.model_engine.model_setup import (
     build_model,
     construct_drafter,
@@ -156,6 +157,7 @@ def _serve_rank(rank: int, config, ready, index: int, all_serving) -> None:
     from atom.utils.numa_utils import numa_bind_to_node
 
     enable_orphan_reaping()  # dies with the daemon's main process
+    extensions.load_plugins("daemon")  # spawned: loads the plugins itself
     set_process_title(f"WeightCache_{worker_process_name(config, rank)}")
     tune_gc()
     gpu = torch.device("cuda", local_device_index(config, rank))

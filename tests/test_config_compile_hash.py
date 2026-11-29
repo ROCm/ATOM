@@ -70,3 +70,17 @@ def test_hash_ignores_settings_that_stay_out_of_the_graph():
 
 def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
+
+
+def test_hash_without_extensions_is_what_it_was():
+    # No plugin config and no plugin loaded: nothing is appended to the key.
+    assert _hash(extension_config=None) == _hash()
+    assert _hash(extension_config={}) == _hash()
+
+
+def test_hash_changes_with_the_plugin_config():
+    base = _hash()
+    a = _hash(extension_config={"recipe": "a"})
+    assert a != base
+    assert a == _hash(extension_config={"recipe": "a"})
+    assert a != _hash(extension_config={"recipe": "b"})
