@@ -1706,6 +1706,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evicts it, so a chunk both tiers hold costs the tier no room
     # (lazy_save.py). Off by default.
     "ATOM_OFFLOAD_LAZY_EXCLUSIVE": lambda: _flag_env("ATOM_OFFLOAD_LAZY_EXCLUSIVE"),
+    # Lazy saves: the most dirty blocks HBM holds back for demotion, as a
+    # fraction of the pool; past it the oldest unsaved block is evicted rather
+    # than a clean one. Unset: no bound.
+    "ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC": lambda: (
+        float(os.environ["ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC"])
+        if os.environ.get("ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC", "").strip()
+        else None
+    ),
     # umbp_store: classify each admitted request's reusable prefix (served from
     # HBM, from the tier, held by the tier but not loaded, evicted from both)
     # and log the totals once a minute (offload/miss_accounting.py). Off by

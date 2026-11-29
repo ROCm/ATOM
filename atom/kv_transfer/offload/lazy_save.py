@@ -255,7 +255,15 @@ class LazySaveSchedulerMixin:
         if not block_manager.enable_prefix_caching:
             raise ValueError("save_policy 'lazy' keys blocks by prefix-cache hash")
         super().bind_block_manager(block_manager)
-        block_manager.kv.set_write_back(self._is_dirty)
+        # ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC: bound the dirty blocks HBM holds back
+        # for demotion, as a fraction of the pool (`BlockPool.set_write_back`).
+        frac = envs.ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC
+        pool = block_manager.kv
+        held_max = None
+        if frac is not None:
+            lanes = max(1, int(getattr(pool, "residues", 1)))
+            held_max = max(1, int(pool.num_blocks * frac) // lanes)
+        pool.set_write_back(self._is_dirty, held_max=held_max)
 
     def _is_dirty(self, block_id: int) -> bool:
         """Whether HBM evicting `block_id` loses content the tier lacks: a

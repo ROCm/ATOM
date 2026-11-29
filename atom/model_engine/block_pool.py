@@ -147,6 +147,10 @@ class BlockPool:
             OrderedDict() for _ in range(residues)
         ]
         self._is_dirty: Callable[[int], bool] | None = None
+        # The most dirty blocks an allocation may pass over, per lane, before
+        # it evicts the oldest of them instead of a clean one (`set_write_back`);
+        # None for no bound.
+        self._held_max: int | None = None
         self._free: set[int] = set(range(num_blocks))
         self._free_count: list[int] = [len(v) for v in self._vacant]
         self._used: set[int] = set()
@@ -211,11 +215,21 @@ class BlockPool:
             return lanes[0]
         return (b for group in zip_longest(*lanes) for b in group if b is not None)
 
-    def set_write_back(self, is_dirty: Callable[[int], bool] | None) -> None:
+    def set_write_back(
+        self, is_dirty: Callable[[int], bool] | None, held_max: int | None = None
+    ) -> None:
         """Evict clean blocks before dirty ones (class doc). `is_dirty(block_id)`
         runs on each free block with content an allocation reaches: keep it
-        cheap. None turns it off; blocks held by then stay last."""
+        cheap. None turns it off; blocks held by then stay last.
+
+        `held_max` bounds the dirty blocks passed over, per lane. Past it an
+        allocation evicts the oldest of them, unsaved, rather than walk on into
+        hotter clean blocks: when the lower tier stores slower than HBM fills,
+        an unbounded hold evicts the whole clean cache, the protected part
+        included, before one cold dirty block. None (the default) keeps no
+        bound."""
         self._is_dirty = is_dirty
+        self._held_max = None if held_max is None else max(1, int(held_max))
 
     def held_blocks(self):
         """The free blocks an allocation passed over as dirty, coldest first
@@ -223,9 +237,7 @@ class BlockPool:
         the pool."""
         if len(self._held) == 1:
             return iter(self._held[0])
-        return (
-            b for group in zip_longest(*self._held) for b in group if b is not None
-        )
+        return (b for group in zip_longest(*self._held) for b in group if b is not None)
 
     @property
     def num_held(self) -> int:
@@ -248,9 +260,7 @@ class BlockPool:
         before `blocks_evicted` can start moving.
         """
         return (
-            sum(map(len, self._cached))
-            + sum(map(len, self._protected))
-            + self.num_held
+            sum(map(len, self._cached)) + sum(map(len, self._protected)) + self.num_held
         )
 
     def eviction_stats(self) -> dict[str, int]:
@@ -394,8 +404,12 @@ class BlockPool:
                 return block_id
         is_dirty = self._is_dirty
         held = self._held[lane]
+        held_max = self._held_max
         for queue in (self._cached[lane], self._protected[lane]):
             while queue:
+                if held_max is not None and len(held) >= held_max:
+                    # The hold is full: the oldest dirty block goes (below).
+                    break
                 block_id, _ = queue.popitem(last=False)
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     if is_dirty is not None and is_dirty(block_id):
