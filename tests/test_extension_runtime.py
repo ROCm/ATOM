@@ -428,6 +428,50 @@ def test_after_the_kv_sizing_only_a_late_allocation_within_its_budget(mori):
         heap.create_tensor("later", (4,), torch.float32)
 
 
+def test_a_group_that_does_not_start_at_global_rank_zero_cannot_host_the_heap(mori):
+    # MoRI broadcasts its unique id from global rank 0 (measured on 8 GPUs: a TP group
+    # of ranks 4-7 fails inside shmem_torch_process_group_init).
+    with pytest.raises(runtime.MoriHeapError, match="global rank 0"):
+        runtime.mori_heap(FakeGroup([4, 5, 6, 7], rank=1))
+    assert mori.registry == {} and mori.inits == []
+
+
+def test_bringing_the_heap_up_after_the_kv_sizing_needs_a_budget_of_its_size(
+    monkeypatch, mori
+):
+    monkeypatch.setenv("MORI_SHMEM_HEAP_SIZE", "32G")
+    runtime.mark_kv_sized()
+    with pytest.raises(runtime.HeapSealed, match="commits MORI_SHMEM_HEAP_SIZE"):
+        runtime.mori_heap(FakeGroup([0, 1]))
+    with runtime.late_allocation(1 << 30), pytest.raises(runtime.HeapSealed):
+        runtime.mori_heap(FakeGroup([0, 1]))  # a budget below the heap size
+    assert mori.inits == []
+    with runtime.late_allocation(32 << 30):
+        assert runtime.mori_heap(FakeGroup([0, 1])).world == 2
+    assert mori.inits == ["mori"]
+    monkeypatch.delenv("MORI_SHMEM_HEAP_SIZE")
+    runtime._reset_for_testing()
+    mori.registry.clear()
+    runtime.mark_kv_sized()
+    with runtime.late_allocation(1 << 40), pytest.raises(runtime.HeapSealed):
+        runtime.mori_heap(FakeGroup([0, 1]))  # the size is unknown: not provable
+
+
+def test_a_heap_that_is_up_after_the_sizing_is_not_brought_up_again(mori):
+    mori.registry["mori"] = FakeGroup(range(4))  # aiter's, up before the sizing
+    runtime.mark_kv_sized()
+    assert runtime.mori_heap(FakeGroup(range(4))).owner == "aiter"
+
+
+def test_remaining_bytes_are_the_heaps_size_less_what_was_taken(monkeypatch, mori):
+    heap = runtime.mori_heap(FakeGroup([0]))
+    assert heap.remaining_bytes() is None  # size not set
+    monkeypatch.setenv("MORI_SHMEM_HEAP_SIZE", "1K")
+    assert heap.remaining_bytes() == 1024
+    heap.create_tensor("a", (100,), torch.float32)
+    assert heap.remaining_bytes() == 1024 - 400
+
+
 def test_late_headroom_is_the_smallest_any_rank_has(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (10_000, 100_000))
     assert runtime.late_headroom_bytes() == 10_000 - 2_000

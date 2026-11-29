@@ -385,6 +385,13 @@ class MoriHeap:
     def names(self) -> tuple[str, ...]:
         return tuple(self._tensors)
 
+    def remaining_bytes(self) -> int | None:
+        """What is left of ``MORI_SHMEM_HEAP_SIZE`` (None: the size is not set). The
+        heap's whole size is committed on the device when it comes up, so a tensor
+        taken from it costs no further device memory."""
+        size = heap_size_bytes()
+        return None if size is None else max(0, size - self.allocated)
+
 
 def _is_gfx125x() -> bool:
     try:
@@ -403,6 +410,16 @@ def _init_heap_on(cpu_group) -> None:
     import mori
     import torch
 
+    ranks = _ranks(cpu_group)
+    if ranks[0] != 0:
+        # `shmem_torch_process_group_init` has the group's first rank make the unique
+        # id and broadcasts it from *global* rank 0 (`broadcast_object_list(src=0)`):
+        # a group that does not start at global rank 0 fails inside MoRI (measured).
+        raise MoriHeapError(
+            f"the MoRI heap cannot be brought up on ranks {ranks}: MoRI broadcasts its "
+            "unique id from global rank 0, so the group must start at it (the heap's "
+            "world is the whole job or a group that contains rank 0 first)"
+        )
     try:
         torch._C._distributed_c10d._register_process_group(HEAP_GROUP_NAME, cpu_group)
     except RuntimeError as error:
@@ -410,6 +427,23 @@ def _init_heap_on(cpu_group) -> None:
             return  # brought up meanwhile, by aiter or by another copy of this
         raise
     mori.shmem.shmem_torch_process_group_init(HEAP_GROUP_NAME)
+
+
+def _admit_bring_up() -> None:
+    """Bringing the heap up commits ``MORI_SHMEM_HEAP_SIZE`` bytes of device memory at
+    once (measured: the whole size at init, none at ``shmem_malloc``). After the KV
+    sizing nothing counts that, so it takes a deliberate `late_allocation` of at least
+    the heap's size."""
+    if not _State.kv_sized:
+        return
+    size = heap_size_bytes()
+    if _State.late_budget is None or size is None or _State.late_budget < size:
+        raise HeapSealed(
+            "the KV cache is sized, and bringing up the MoRI heap commits "
+            f"MORI_SHMEM_HEAP_SIZE ({size}) bytes of device memory the sizing did not "
+            "count: bring it up in pre_warmup, or inside late_allocation(budget) with "
+            "a budget of at least the heap size (late_headroom_bytes says what fits)"
+        )
 
 
 def mori_heap(group=None) -> MoriHeap:
@@ -434,6 +468,7 @@ def mori_heap(group=None) -> MoriHeap:
         owner = "aiter"
         registered = _registered_group()
         if registered is None:
+            _admit_bring_up()
             ep, comm = _ep_communicator()
             if comm is not None and (
                 group is None or _ranks(_cpu_group(group)) == _ranks(ep.cpu_group)
@@ -470,8 +505,11 @@ def mark_kv_sized() -> None:
 @contextlib.contextmanager
 def late_allocation(budget_bytes: int):
     """Allow heap allocations of up to ``budget_bytes`` in all after the KV cache
-    was sized (a plugin that switches what it runs). The same budget on every
-    rank: take it from `late_headroom_bytes`."""
+    was sized (a plugin that switches what it runs), collectively: inside a drained
+    ``collective_rpc``, the same budget on every rank. Tensors of a heap that is
+    already up cost no device memory (see `MoriHeap.remaining_bytes`); bringing the
+    heap up inside this block needs a budget of at least its size, and
+    `late_headroom_bytes` says what the device can still give."""
     if _State.late_budget is not None:
         raise MoriHeapError("late_allocation does not nest")
     _State.late_budget = int(budget_bytes)
@@ -484,7 +522,8 @@ def late_allocation(budget_bytes: int):
 def late_headroom_bytes(group=None, reserve_fraction: float = 0.02) -> int:
     """Device memory every rank of ``group`` (a CPU group or coordinator; None: this
     rank alone) still has beyond a reserve of ``reserve_fraction`` of the device (the
-    margin ATOM's KV sizing keeps): the most a `late_allocation` may take."""
+    margin ATOM's KV sizing keeps): the most a plugin's own allocations after the
+    sizing (torch tensors, IPC windows, JIT) or a heap bring-up may take."""
     import torch
 
     free, total = torch.cuda.mem_get_info()

@@ -42,6 +42,15 @@ plugin module being imported again):
    `shmem_torch_process_group_init("mori")`. Losing a registration race to aiter is the
    same as finding the group up.
 
+Measured on 8 MI355X: the heap's whole size (`MORI_SHMEM_HEAP_SIZE`) is committed on
+the device when it comes up (32 GiB less free memory on every rank right after init),
+and `shmem_malloc` commits nothing more. So bring the heap up in `pre_warmup` (the KV
+sizing then counts it) and treat what is left of it (`heap.remaining_bytes()`) as free:
+a late tensor costs no device memory. Bringing it up after the sizing needs a
+`late_allocation` of at least the heap's size. MoRI broadcasts its unique id from
+global rank 0, so a group that does not start at global rank 0 cannot host the heap
+(`MoriHeapError`); the heap's world is the whole job or a group that starts at rank 0.
+
 Rules, enforced where they can be: allocations are collective over the heap's
 world (same names, shapes and dtypes in the same order on every rank: each is
 checked across the ranks); `heap.create_tensor(name, shape, dtype)` returns the
@@ -57,7 +66,7 @@ device).
 | --- | --- |
 | `pre_warmup` (lifecycle) | allocate, JIT-compile, exchange IPC handles, create streams and communicators, bring up the heap: the KV sizing counts all of it, and it is before any capture |
 | warmup | its forward may build lazily what it needs (counted too) |
-| after `get_num_blocks` (`mark_kv_sized`) | no heap allocation except `with late_allocation(budget)`, the budget from `late_headroom_bytes(group)` (the smallest free memory of any rank beyond ATOM's 2% margin) |
+| after `get_num_blocks` (`mark_kv_sized`) | a heap tensor only inside `with late_allocation(budget)` (collective, in a drained RPC; it costs no device memory while the heap has room); a heap bring-up, or any other device allocation, only within `late_headroom_bytes(group)` (the smallest free memory of any rank beyond ATOM's 2% margin) |
 | capture | nothing: no allocation, no first collective of a group (NCCL connects peers on the first), no new stream, no device sync |
 | serving | nothing |
 
