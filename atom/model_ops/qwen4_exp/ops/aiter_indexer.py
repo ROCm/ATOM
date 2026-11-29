@@ -311,12 +311,13 @@ def _prefill(
     extend_lens: list[int],
     first: int,
     end: int,
-) -> torch.Tensor:
+    out: torch.Tensor,
+) -> None:
     if positions.ndim == 1:
         rope_matrix = positions[:, None].expand(-1, 3).contiguous()
     else:
         rope_matrix = positions.expand(3, -1).transpose(0, 1).contiguous()
-    return _apis()[0](
+    _apis()[0](
         qk,
         heads=4,
         positions=positions,
@@ -340,6 +341,7 @@ def _prefill(
         seq_lens=seq_lens,
         extend_lens=extend_lens,
         row_range=(first, end),
+        out=out,
     )
 
 
@@ -393,11 +395,15 @@ def _fake(qk, *args, **kwargs):
     )
 
 
+def _prefill_fake(*args, **kwargs):
+    return None
+
+
 prefill_op = direct_register_custom_op(
     "atom_qsa_prefill_indexer",
     _prefill,
-    mutates_args=["key_state", "rope_state", "compressed"],
-    fake_impl=_fake,
+    mutates_args=["key_state", "rope_state", "compressed", "out"],
+    fake_impl=_prefill_fake,
 )
 decode_op = direct_register_custom_op(
     "atom_qsa_decode_indexer",
@@ -407,10 +413,12 @@ decode_op = direct_register_custom_op(
 )
 
 
-def select(indexer, state, metadata, hidden, positions, rows=None):
+def select(indexer, state, metadata, hidden, positions, rows=None, *, out=None):
     """Projection stays in ATOM; AITER owns all indexer preparation and selection."""
     total_rows = hidden.shape[0]
     if total_rows == 0:
+        if out is not None:
+            return out
         return torch.empty(
             (0, SELECTION_WIDTH), dtype=torch.int32, device=hidden.device
         )
@@ -422,6 +430,8 @@ def select(indexer, state, metadata, hidden, positions, rows=None):
         else total_rows
     )
     if live_rows == 0:
+        if out is not None:
+            return out.fill_(-1)
         return torch.full(
             (total_rows, SELECTION_WIDTH), -1, dtype=torch.int32, device=hidden.device
         )
@@ -452,7 +462,16 @@ def select(indexer, state, metadata, hidden, positions, rows=None):
             if rows is None
             else (min(rows.start, live_rows), min(rows.start + rows.chunk, live_rows))
         )
-        result = prefill_op(
+        result = (
+            out
+            if out is not None
+            else torch.empty(
+                (total_rows, SELECTION_WIDTH), dtype=torch.int32, device=hidden.device
+            )
+        )
+        # The custom op writes the caller's tensor and returns no alias. This
+        # lets Dynamo/functionalization track the output mutation explicitly.
+        prefill_op(
             *common,
             metadata.write_locs,
             metadata.member_rows,
@@ -464,11 +483,10 @@ def select(indexer, state, metadata, hidden, positions, rows=None):
             list(metadata.extend_lens),
             first,
             end,
+            result,
         )
         if live_rows < total_rows:
-            result = torch.nn.functional.pad(
-                result, (0, 0, 0, total_rows - live_rows), value=-1
-            )
+            result[live_rows:].fill_(-1)
     else:
         if rows is not None:
             raise ValueError("AITER QSA only shards query rows during prefill")
@@ -486,6 +504,19 @@ def select(indexer, state, metadata, hidden, positions, rows=None):
 
 
 def select_tokens(layer, qsa, hidden, positions, rows=None, out=None):
+    direct_out = None
+    if out is not None:
+        if out.shape[0] != hidden.shape[0] or out.shape[1] < SELECTION_WIDTH:
+            raise ValueError("AITER QSA output must have at least 2051 columns")
+        out = out[:, :SELECTION_WIDTH]
+        if (
+            rows is None
+            and isinstance(qsa.aiter_indexer, PrefillMetadata)
+            and out.dtype == torch.int32
+            and out.device == hidden.device
+            and out.is_contiguous()
+        ):
+            direct_out = out
     selected = select(
         layer.indexer,
         layer.aiter_indexer_state,
@@ -493,7 +524,10 @@ def select_tokens(layer, qsa, hidden, positions, rows=None, out=None):
         hidden,
         positions,
         rows,
+        out=direct_out,
     )
+    if direct_out is not None:
+        return selected
     if rows is not None:
         from atom.model_ops.qwen4_exp.ops.qsa import qsa_expand_block_indices
 
@@ -516,9 +550,6 @@ def select_tokens(layer, qsa, hidden, positions, rows=None, out=None):
             output_width=SELECTION_WIDTH,
         )
     if out is not None:
-        if out.shape[0] != selected.shape[0] or out.shape[1] < SELECTION_WIDTH:
-            raise ValueError("AITER QSA output must have at least 2051 columns")
-        out = out[:, :SELECTION_WIDTH]
         out.copy_(selected)
         return out
     return selected

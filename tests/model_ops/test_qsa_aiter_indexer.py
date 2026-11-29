@@ -353,6 +353,99 @@ def test_prefill_row_shards_and_attention_output_view(device, tp):
         assert bool((buffer[:, 2051:] == -99).all())
 
 
+@pytest.mark.parametrize(
+    "count,padding,width",
+    ((2055, 0, 2051), (5, 3, 2051), (0, 8, 2051), (1, 0, 4099), (7, 0, 4099)),
+)
+def test_prefill_uses_attention_output_storage(
+    device, monkeypatch, count, padding, width
+):
+    h = History(device)
+    total = count + padding
+    qsa = h.qsa(0, count, padding=padding)
+    qsa.aiter_indexer = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
+    layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
+    current = h.random(total)
+    coords = positions(torch.tensor([*range(count), *([0] * padding)], device=device))
+    buffer = torch.full((total, width), -99, dtype=torch.int32, device=device)
+    direct = buffer[:, :2051].is_contiguous()
+    prefill, decode = ai._apis()
+    destinations = []
+
+    def checked_prefill(*args, **kwargs):
+        destinations.append(kwargs["out"].data_ptr())
+        return prefill(*args, **kwargs)
+
+    monkeypatch.setattr(ai, "_apis", lambda: (checked_prefill, decode))
+    original_copy = torch.Tensor.copy_
+
+    def copy_(dst, src, *args, **kwargs):
+        if direct and dst.data_ptr() == buffer.data_ptr():
+            raise AssertionError(
+                "Contiguous attention output must be written by AITER directly"
+            )
+        return original_copy(dst, src, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    out = ai.select_tokens(layer, qsa, current, coords, out=buffer)
+    h.check(out, current[:count], 0, count, padding=padding)
+    assert out.data_ptr() == buffer.data_ptr()
+    assert bool((buffer[:, 2051:] == -99).all())
+    if count:
+        assert len(destinations) == 1
+        assert (destinations[0] == buffer.data_ptr()) == direct
+    else:
+        assert not destinations
+
+
+def test_prefill_output_mutation_survives_inductor(device):
+    h = History(device)
+    qsa = h.qsa(0, 5, padding=3)
+    qsa.aiter_indexer = ai.prefill_metadata(qsa, h.requests, h.table, (5,), (0,))
+    layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
+    coords = positions(torch.tensor([0, 1, 2, 3, 4, 0, 0, 0], device=device))
+    current = h.random(8)
+    buffer = torch.full((8, 2051), -99, dtype=torch.int32, device=device)
+    compiled = torch.compile(
+        lambda qk, out: ai.select_tokens(layer, qsa, qk, coords, out=out),
+        backend="inductor",
+        fullgraph=True,
+        options={"triton.cudagraphs": False},
+    )
+    for _ in range(2):
+        buffer.fill_(-99)
+        out = compiled(current, buffer)
+        assert out.data_ptr() == buffer.data_ptr()
+        h.check(out, current[:5], 0, 5, padding=3)
+        current.neg_()
+    schema = str(torch.ops.aiter.atom_qsa_prefill_indexer.default._schema)
+    assert "!) out" in schema
+    assert schema.endswith("-> ()")
+
+
+def test_prefill_output_buffer_graph_replay(device):
+    h = History(device)
+    qsa = h.qsa(0, 7, padding=1)
+    qsa.aiter_indexer = ai.prefill_metadata(qsa, h.requests, h.table, (7,), (0,))
+    layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
+    coords = positions(torch.tensor([0, 1, 2, 3, 4, 5, 6, 0], device=device))
+    current = h.random(8)
+    buffer = torch.full((8, 2051), -99, dtype=torch.int32, device=device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        ai.select_tokens(layer, qsa, current, coords, out=buffer)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out = ai.select_tokens(layer, qsa, current, coords, out=buffer)
+    torch.cuda.current_stream().wait_stream(stream)
+    buffer.fill_(-99)
+    current.neg_()
+    graph.replay()
+    assert out.data_ptr() == buffer.data_ptr()
+    h.check(out, current[:7], 0, 7, padding=1)
+
+
 def test_compile_keeps_complete_indexer_as_mutating_operator(device):
     h = History(device)
     h.prefill(7)
