@@ -771,6 +771,10 @@ PROD_MERGE0 = 66
 # compacted candidates (its 24-row layer_post held more than its SGPRs: 36 B
 # of scratch)
 SEL_ROWS_MAX = 12
+# a BF16-pool build (``kv_fp8`` False) takes ``_sel_rows`` only from this many
+# rows: with them its 6-row layer_post held more than its SGPRs (20 B of
+# scratch, and so no mono 1-request target step), the FP8 pool's did not
+SEL_ROWS_MIN_BF16 = 7
 
 
 @traced
@@ -782,7 +786,11 @@ def run_indexer(c, s, bid, bound_max):
     max_chunks = ip.chunks(bound_max)
     c["anchor_bound"] = bound_max  # ``_anchor``'s layout
     t0, n = _own_rows(c, s)
-    split_sel = c["index_split"] and n <= SEL_ROWS_MAX
+    split_sel = (
+        c["index_split"]
+        and n <= SEL_ROWS_MAX
+        and (c["kv_fp8"] or n >= SEL_ROWS_MIN_BF16)
+    )
     # the FP4 scorer reads its rows' bounds itself: the trees' are loaded past
     # it, none held through its walk
     if const_expr(c["index_fp4"]):
