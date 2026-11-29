@@ -125,8 +125,10 @@ assert RUN_ARG_NAMES[K_MOE] == "moe_layer"
 # CDNA buffer resource flags (DATA_FORMAT 32, NUM_FORMAT float: raw loads ignore them)
 _RSRC_FLAGS = (7 << 12) | (4 << 15)
 
-# widths the run kernel is built for (the pair's): past 10 rows the layer body spills
-RUN_MAX_TOKENS = 10
+# widths the run kernel is built for (the pair's): up to two 6-row verify steps.
+# Past 12 rows runnable() has no seam to take: slice_x8 is capped at 12 rows
+# (attn_pre.SLICE_X8_MAX_TOKENS; its wider builds spill)
+RUN_MAX_TOKENS = 12
 
 
 def run_mode() -> int:
