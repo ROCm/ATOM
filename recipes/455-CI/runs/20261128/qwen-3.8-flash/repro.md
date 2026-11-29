@@ -42,3 +42,16 @@ So the base image is not the cause; ATOM carries most of the drop and aiter a sm
 - First bad: ROCm/ATOM#2636 "[Qwen 3.8] LMCache offload for QSA + GDN + PLE state" (merged 2026-11-23), -15% at c4. The recipe does not configure KV transfer, so the PR's PAGE checkpoints stay off (`_wants_paged_checkpoints` returns False); the cost comes from its other changes on the decode path (`atom/model_ops/attentions/qwen4_exp_attn.py`, `qwen4_exp/qsa_attention.py`). Not profiled yet.
 - A second, smaller drop (about 7350 -> 6683) is not pinned: single c4 runs vary by about ±3%. A bisect with a 7030 threshold stopped at #96 (ROCm/ATOM#3838), but that commit only touches the DeepSeek-V4.1 indexer and `atom/model_ops/indexer/`, which Qwen-3.8 does not import, so it is noise. Most points after #2636 sit near 7350 and the later ones are lower, so the drop is more likely in #96-#100; #97 (ROCm/ATOM#3672, an idle EngineCore waits for input) is a candidate, untested.
 - PRs searched (ROCm/ATOM, open and merged): `2636`, `Qwen3.8 perf regression`, `qwen4_exp decode`, `qwen4_exp_attn`; none about this regression.
+
+## Update 2026-11-29: root cause and fix
+- Not the decode path: ITL p50 is unchanged (7.48 vs 7.44 ms at c4) and #2636's changes to `qsa_attention.py` are a refactor. #2636 adds `Qwen4ExpMetadataBuilder.state_transfer`, which turns `readable_midstep` off whenever the model has a PLE layer, so the recipe's `ATOM_GDN_STATE_MIDSTEP=1` does nothing. With `--enable_prefix_caching` every prompt gets a prompt-end anchor 1-16 tokens before its end, and `BlockManager.checkpoint_cut` cuts the prefill there: one more prefill-only forward per request, eager, with every running decode stalled behind it (`/debug/cache_stats` `chunks_cut_for_end` 683 over the c4 and c64 runs).
+- Fix: [ROCm/ATOM#3959](https://github.com/ROCm/ATOM/pull/3959) writes the PLE windows at every midstep checkpoint, so midstep stays on and each prompt prefills in one forward. On e15-05 with this image, one GPU, recipe server and bench, fresh server per arm:
+
+  | | c4 | c64 | `chunks_cut_for_end` |
+  |---|---|---|---|
+  | main `380aeb8a0` | 7275.5 | 29132.4 | 683 |
+  | + ROCm/ATOM#3959 | 8734.5 | 36437.6 | 0 |
+  | ATOM `cccc96a03` + aiter `df3e0b2f6` (ROCm 10.2) | 8624.2 | 36375.3 | 0 |
+
+  GSM8K with the fix: 0.9788.
+- The "second drop" above (#100, 6683.5) is this session's own CI run, not a bisect re-measurement; the bisect points after #2636 range from 6994 to 7546, and the fixed image recovers fully, so there is no second ATOM regression to pin.
