@@ -1066,17 +1066,26 @@ class InputOutputProcessor:
             for seq in seqs[1:]:
                 seq.prompt_hash_chain = seqs[0].prompt_hash_chain
 
+        # Debug, not info: every request passes here, and a handler writes
+        # under its own lock, which the Rust frontend's many submit threads
+        # (and the OpenAI server's preprocessing executor) then queue on.
         if n == 1:
-            logger.info(
-                f"Request {seqs[0].id} arrived, input tokens: {len(tokens)}, "
-                f"pending requests: {len(self.requests)}"
+            logger.debug(
+                "Request %s arrived, input tokens: %d, pending requests: %d",
+                seqs[0].id,
+                len(tokens),
+                len(self.requests),
             )
         else:
-            logger.info(
-                f"Request {parent_request_id or seqs[0].id} fanned out into "
-                f"{n} siblings ({seqs[0].id}..{seqs[-1].id}), "
-                f"input tokens: {len(tokens)}, "
-                f"pending requests: {len(self.requests)}"
+            logger.debug(
+                "Request %s fanned out into %d siblings (%s..%s), "
+                "input tokens: %d, pending requests: %d",
+                parent_request_id or seqs[0].id,
+                n,
+                seqs[0].id,
+                seqs[-1].id,
+                len(tokens),
+                len(self.requests),
             )
         return seqs
 

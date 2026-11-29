@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsAcceptor};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::signal;
@@ -831,6 +832,10 @@ async fn serve_with_prepare_pool(
     Ok(())
 }
 
+/// Accepted connections get `TCP_NODELAY`: a stream writes its response
+/// headers and then each SSE event as small segments, and with Nagle on a
+/// segment waits for the ACK of the one before it, which a client's delayed
+/// ACK holds back up to 40 ms.
 async fn serve_http(
     listener: std::net::TcpListener,
     app: Router,
@@ -855,12 +860,14 @@ async fn serve_http(
             )
         })?;
         info!("TLS enabled");
-        axum_server::from_tcp_rustls(listener, tls_config)?
+        axum_server::from_tcp(listener)?
+            .acceptor(RustlsAcceptor::new(tls_config).acceptor(NoDelayAcceptor::new()))
             .handle(handle)
             .serve(app.into_make_service())
             .await?;
     } else {
         axum_server::from_tcp(listener)?
+            .acceptor(NoDelayAcceptor::new())
             .handle(handle)
             .serve(app.into_make_service())
             .await?;
