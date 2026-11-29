@@ -231,7 +231,7 @@ CTPTRS_ROLE = {
 LKEYS_ROLE = {
     **{k: WEIGHT for k in (
         # attention, FFN front, the next layer's attention front (weights.layer)
-        "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gbias afnh afnl ahsc ahbs anw "
+        "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gatef gbias afnh afnl ahsc ahbs anw "
         # routed experts (in place) and the shared expert plane (weights.planes)
         "mw13 ms13 mw2 ms2 shplane "
         # a selecting layer's indexer query / weights, its compressor; an Engram row's kv projection and gate

@@ -678,8 +678,6 @@ def router_v2(c, TR):
     if fx.const_expr("gate_pre" not in c):
         G = [[hx.gload(c["gate"] + i64(fx.min(e0 + e, I32(NE_ - 1)) * H + q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)] for e in range(EPR_)]
     SELFN = "x1g" in c   # (v2) normalize x1 here (TileRT: the router reads x and computes the rms itself)
-    if fx.const_expr(SELFN):   # the norm weight too, before the wait (not a second dependent trip after the x1 rows)
-        NV = [hx.gload(c["nw"] + i64(q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)]
     if fx.const_expr("gate_pre" not in c):
         for e in range_constexpr(EPR_):
             for j in range_constexpr(3):
@@ -695,7 +693,9 @@ def router_v2(c, TR):
                 hx.wait_count(c["x8pub"], c.get("x8n", FRONT_CTAS), 11)
     hx.bar()
     if fx.const_expr(SELFN):
-        # raw x1 rows -> LDS (low registers: nothing held across the barriers), the thread's square sums on the way
+        # (rnf) the rms norm weight folded into the gate rows (gate' = bf16(nw * gate), weight prep): the raw x1 rows
+        # straight into the XN slots, each (wave, row) square sum alongside; the rstd scales the dot at the end (no
+        # normalize pass, no rstd pass: 2 barriers fewer)
         v3 = t + 512 < NCHUNK
         XA = [[hx.gload(c["x1g"] + i64(r_ * H + q[j] * 8) * 2, BF16, 8, align=16) for j in range(3)] for r_ in range(TR)]
         for r_ in range_constexpr(TR):
@@ -713,19 +713,8 @@ def router_v2(c, TR):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
                 hx.lstore(sm + RS_OFF + (w * 8 + r_) * 4, s)
-        hx.bar()
-        if t < TR:
-            s = F32(0.0)
-            for ww in range_constexpr(8):
-                s = s + hx.lload(sm + RS_OFF + (ww * 8 + t) * 4, F32)
-            hx.lstore(sm + RS_OFF + 256 + t * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
-        hx.bar()
-        for r_ in range_constexpr(TR):
-            rs = hx.lload(sm + RS_OFF + 256 + r_ * 4, F32)
             for j in range_constexpr(3):
-                xr = XA[r_][j]   # (the raw rows kept in registers: no LDS round trip)
-                o8 = [bf((xr[e].to(F32) * rs) * NV[j][e].to(F32)) for e in range(8)]
-                hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, fx.Vector.from_elements(o8, BF16), align=16)
+                hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, XR[j], align=16)
         hx.bar()
     am = fx.min(l % 16, I32(EPR_ - 1))        # A row (expert; rows past EPR_ repeat the last: their outputs unused)
     bn = fx.min(l % 16, I32(TR - 1))          # B row (token)
@@ -750,6 +739,11 @@ def router_v2(c, TR):
         s = F32(0.0)
         for ww in range_constexpr(8):
             s = s + hx.lload(sm + ((ww * EPR_ + e) * 8 + r_) * 4, F32)
+        if fx.const_expr(SELFN):   # (rnf) the row's rstd (the 8 waves' square sums, the same order as before)
+            ss = F32(0.0)
+            for ww in range_constexpr(8):
+                ss = ss + hx.lload(sm + RS_OFF + (ww * 8 + r_) * 4, F32)
+            s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
         sc = _score(bf(s).to(F32))
         if e0 + e < NE_:   # (the draft's 128 experts: 2 a CTA, the CTAs past them none)
             hx.put(c["scores"] + i64(r_ * NE_ + e0 + e) * 8, sc.bitcast(I32), c["tag"])

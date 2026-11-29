@@ -76,6 +76,12 @@ def as_dtype(reg, name, t, dtype):
     return reg.derive(name, _cast, t, out=torch.empty(tuple(t.shape), dtype=dtype, device=t.device))
 
 
+def _fold_gate(g, nw, out):
+    """(rnf) the router's gate rows with the FFN rms norm weight folded in: bf16(gate * bf16(nw)) (the router scales by rstd)."""
+    out.copy_((g.float() * nw.to(torch.bfloat16).float()[None, :]).to(torch.bfloat16))
+    return out
+
+
 def _pad_f32(t, out):
     n = t.numel()
     out[n:].zero_()
@@ -121,6 +127,8 @@ def ffn_front(block, reg, tag) -> dict[str, torch.Tensor]:
         "hbs": as_dtype(reg, f"{tag}.hbs", block.hc_ffn_base, f32),
         "nw": as_dtype(reg, f"{tag}.nw", block.ffn_norm.weight, bf16),
         "gate": as_dtype(reg, f"{tag}.gate", gate.weight, bf16),
+        "gatef": reg.derive(f"{tag}.gatef", _fold_gate, gate.weight, block.ffn_norm.weight,
+                            out=torch.empty(tuple(gate.weight.shape), dtype=bf16, device=gate.weight.device)),
         "gbias": as_dtype(reg, f"{tag}.gbias", gate.e_score_correction_bias, f32),
     }
 
