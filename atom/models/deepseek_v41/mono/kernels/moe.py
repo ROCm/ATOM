@@ -55,6 +55,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
@@ -92,7 +93,13 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     SHARED_INTER,
     UG_PART,
 )
-from atom.models.deepseek_v41.mono.kernels.mailbox import epoch_of, preg, region_addrs
+from atom.models.deepseek_v41.mono.kernels.mailbox import (
+    STALE_RECORDS,
+    STALE_WORD,
+    epoch_of,
+    preg,
+    region_addrs,
+)
 from atom.models.deepseek_v41.mono.kernels.moe_shape import (
     SORT_NETS,
     MoeBuild,
@@ -1393,6 +1400,130 @@ def load_x8_rows(
                 else:
                     fx.ptr_store(v, dst + (row * lds_row(width) + q % quads * 4))
     gpu.barrier()
+
+
+@traced
+def await_x8_rows(c, token_of, live, rows=TILE):
+    """``load_x8_rows``' wait alone: the first ``live`` lanes on their
+    token's X8RDY, then a barrier."""
+    tid = c["tid"]
+    if tid < rows:
+        c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
+    gpu.barrier()
+
+
+def x8_row_loads(c, planes, token_of, live):
+    """``load_x8_rows``' loads alone, past its wait (``await_x8_rows``), of
+    rows j < ``live`` (a Python int, <= TILE) of each plane (scratch region,
+    words a row, LDS rows): every one issued, nothing waiting on them ->
+    their values (``x8_row_stores``). Unpredicated, so all issue before a
+    store waits (``load_x8_rows`` loads and stores in one branch a quad): a
+    lane past the rows is masked out of range (``STALE_WORD``: zeros, no
+    memory access)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    tid = c["tid"]
+    held = []
+    for mb, width, _ in planes:
+        quads = width // 4
+        res = rsrc(c[mb].value, STALE_RECORDS)
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = token_of(q // quads) * width + q % quads * 4
+            if const_expr((i + 1) * THREADS > live * quads):
+                at = (q < live * quads).select(at, fx.Int32(STALE_WORD))
+            held.append(
+                fx.Vector(
+                    bo.buffer_load(
+                        res, at, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+            )
+    return held
+
+
+def x8_row_stores(c, held, planes, live):
+    """``x8_row_loads``' values into LDS rows j < ``live`` of each plane
+    (``load_x8_rows``' layout); no barrier."""
+    tid = c["tid"]
+    k = 0
+    for _, width, dst in planes:
+        quads = width // 4
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = dst + (q // quads * lds_row(width) + q % quads * 4)
+            if const_expr((i + 1) * THREADS > live * quads):
+                put_lds_live(at, held[k], q < live * quads)
+            else:
+                fx.ptr_store(held[k], at)
+            k += 1
+    assert k == len(held)
+
+
+# x8 words a wave's LDS DMA instruction moves: 16 B a lane
+X8_DMA_WORDS = 64 * 4
+
+
+def x8_row_dma(c, words_mb, xl, live):
+    """Scratch ``words_mb``'s MXFP8 words of rows j < ``live`` (a Python int,
+    tokens 0 ..) straight into LDS rows j of ``xl`` (``load_x8_rows``'
+    layout) by LDS DMA: no VGPRs, counted by vmcnt, so a caller waits
+    (``s_waitcnt vmcnt``, a barrier) before reading them. An instruction a
+    wave moves a row's ``X8_DMA_WORDS`` (contiguous in LDS: a row's pad
+    follows its last), chunk ch -- row ch // per_row, words X8_DMA_WORDS
+    (ch % per_row) .. -- on wave ch % WAVES; a wave past the last chunk
+    moves it again (the same bytes to the same place). Past its wait
+    (``await_x8_rows``); the wave an SGPR (``run_moe``'s ug context)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    per_row = X8_WORDS // X8_DMA_WORDS
+    assert per_row * X8_DMA_WORDS == X8_WORDS
+    n = live * per_row
+    wave, lane = c["wave"], c["lane"]
+    res = rsrc(c[words_mb].value)
+    for i in range_constexpr(-(-n // WAVES)):
+        ch = wave + WAVES * i
+        if const_expr((i + 1) * WAVES > n):
+            ch = fx.min(ch, n - 1)
+        row, j = ch // per_row, ch % per_row
+        rocdl.raw_ptr_buffer_load_lds(
+            res,
+            fx.to_llvm_ptr(xl + (row * lds_row(X8_WORDS) + j * X8_DMA_WORDS)),
+            16,
+            lane * 16,
+            (row * X8_WORDS + j * X8_DMA_WORDS) * 4,
+            0,
+            CM_DEV,
+        )
+
+
+def stage_x8_rows(c, live):
+    """One token tile's x rows j < ``live`` (tokens 0 ..) into the ug stage's
+    LDS rows (``c["xl"]`` / ``c["xsl"]``), past their wait
+    (``await_x8_rows``): every load issued at once -- the codes' into VGPRs,
+    the words' by LDS DMA -- the codes stored, then every load waited for and
+    a barrier. ``load_x8_rows`` loads and stores in one branch a quad: a load
+    waits for the one before it. Their address math from opaque copies of
+    the thread and wave ids (``fresh``), so LLVM computes it here: hoisted out
+    of the ug loop, the DMA's M0 / soffset SGPRs stayed live through the
+    kernel and pushed a TP 8 layer_post build into scratch."""
+    tid = fresh(c["tid"])
+    c = {**c, "tid": tid, "lane": tid & 63, "wave": fresh_uniform(c["wave"])}
+    codes = (("x8s", HIDDEN // 32, c["xsl"]),)
+    held = x8_row_loads(c, codes, lambda j: j, live)
+    x8_row_dma(c, "x8", c["xl"], live)
+    x8_row_stores(c, held, codes, live)
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+
+
+def fresh_uniform(v):
+    """``v`` (a wave-uniform Int32) through an opaque ``s_mov_b32``: the math
+    built on it is computed at its use (``fresh``'s, for an SGPR)."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32, [fx.Int32(v).ir_value()], "s_mov_b32 $0, $1", "=s,s",
+            has_side_effects=True,
+        )
+    )  # fmt: skip
 
 
 def gather_x8r(c, first, count):
@@ -2783,8 +2914,10 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
         for task in range(first_task(bid, c["rs"].ug0), ug_tasks, BLOCKS):
             if loaded == 0:
                 # X8 (ready long before the routing) first: after the routing
-                # lands only its own poll remains
-                load_x8_rows(c, "x8", "x8s", c["x8rl"], c["x8rsl"], lambda j: j, s)
+                # lands only its own poll remains. Its rows' loads all at once
+                # (``stage_x8_rows``; the wave an SGPR for their LDS DMA)
+                await_x8_rows(c, lambda j: j, s)
+                stage_x8_rows(cu, s)
                 load_route(c, c["tab"])
             loaded = fx.Int32(1)
             stage_ug(cu, task)
