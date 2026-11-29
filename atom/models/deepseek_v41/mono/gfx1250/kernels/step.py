@@ -1034,6 +1034,8 @@ def layer_part(E, Ly, part):
 
     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn
     # (design 8 A/B, 11-12: TileRT's separate A2 merge CTAs +2.1 us; the merge stays in the hardware cluster)
+    if fx.const_expr(not DRS):   # (anchor D) the code past here on a 256-byte boundary
+        llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
     if fx.const_expr(DRS):   # (the draft rows run no index chain: D always polls its kv / C flags)
         stage_D(cwith(c, **v3f, **v3a))
     else:   # the indexer layers (lflags bit 8): the all-CTA handoff before D -- INDEX_QUANT (no scorer) or SELECT0 (every
@@ -1106,6 +1108,8 @@ def layer_part(E, Ly, part):
                              comb=fptr(fp, "comb")), TR)
     AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1, own3)   # (the sum -> the owner's FFN post through LDS)
     hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
+    if fx.const_expr(not DRS):   # (anchor F) the code past here on a 256-byte boundary
+        llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
 
     # ---- FFN mHC post in the 160 owners (-> pflag); the router's gate rows issued first; mix partials
     if b >= FS.RCTA0:   # (router_v2) the CTA's 4 experts' gate rows -> LDS while the owner post runs
@@ -1133,6 +1137,8 @@ def layer_part(E, Ly, part):
                               part2=plog(P2F), cnt2=lc + i64(LY.MIX_POST)), TR)
 
     # ---- (design 7) the FFN / MoE block per row (TileRT F0 / top-k wave 0 / H / I / G / G' / J)
+    if fx.const_expr(not DRS):   # (anchor M) the code past here on a 256-byte boundary
+        llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)
     if fx.const_expr(not DRS):
         # the index chain's code (its compressor .. its scoring waits: ~94 KB, laid out past the layer loop's hot path) -> L2
         # again, 96 KB from its recorded entry PC, one CTA in 16 (a cluster's L2): the weight stream evicts it every layer
