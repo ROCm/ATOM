@@ -87,7 +87,7 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
 
 
 def indexer_regions(
-    bound_max: int, tok_par: bool, split: bool = False
+    bound_max: int, tok_par: bool, split: bool = False, plain: bool = False
 ) -> list[RegionDecl]:
     """The indexer's: the scores, then per kind (sel, blk) a stage a tree level,
     each level but the last putting its lists for the next. A token's selection
@@ -122,8 +122,10 @@ def indexer_regions(
             RegionDecl("icrdy", S, finals("blk")),
         ]
     for kind in ip.KINDS:
+        # a level's lists: tagged pairs; a compressing launch's (``plain``): plain words, then a flag a list
+        # (``index_score._put_list``, e2tg: only where the launch compresses)
         regions += [
-            RegionDecl(f"i{kind}{lv}", S, f"k2a.i{kind}{lv}")
+            RegionDecl(f"i{kind}{lv}f" if plain else f"i{kind}{lv}", S, f"k2a.i{kind}{lv}")
             for lv in range(ip.region_levels(kind, bound_max))
         ]
     return regions
