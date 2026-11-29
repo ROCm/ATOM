@@ -5,17 +5,23 @@
 
 A plugin that runs inside ATOM's forward needs a few facts only ATOM knows (is
 this call being recorded into a graph, how many rows are real, which process
-groups are these). They are here, behind functions with contract tests, so that a change in ATOM's forward
+groups are these) and one shared resource (the MoRI symmetric heap). They are
+here, behind functions with contract tests, so that a change in ATOM's forward
 context, in AITER's parallel state or in how the heap is brought up cannot
 silently break a plugin: the tests fail in ATOM's CI first.
 
-Nothing here imports torch or aiter at import time. See
-``docs/extensions_runtime.md`` for what stays a direct import of ATOM or AITER.
+Nothing here imports torch, aiter or mori at import time. See
+``docs/extensions_runtime.md`` for what a plugin may allocate, compile and create
+when, and for what stays a direct import of ATOM or AITER.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import re
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +41,10 @@ FUNCTIONS = (
     "pcp_group",
     "ep_group",
     "custom_comm",
+    "mori_heap",
+    "mark_kv_sized",
+    "late_allocation",
+    "late_headroom_bytes",
     "release_graphs",
     "recapture_graphs",
 )
@@ -189,6 +199,304 @@ def custom_comm(group):
     return getattr(getattr(group, "device_communicator", None), "ca_comm", None)
 
 
+# -- the MoRI symmetric heap --------------------------------------------------------
+
+HEAP_GROUP_NAME = "mori"  # what aiter registers the heap's process group as
+_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+
+
+class MoriHeapError(RuntimeError):
+    """The MoRI heap cannot do what was asked."""
+
+
+class MoriHeapIncompatible(MoriHeapError):
+    """The requested group is not the heap's world."""
+
+
+class HeapSealed(MoriHeapError):
+    """An allocation after the KV cache was sized, outside `late_allocation`."""
+
+
+def heap_size_bytes() -> int | None:
+    """``MORI_SHMEM_HEAP_SIZE`` in bytes (``32G``, ``512M``, a number); None when
+    unset. MoRI reads it once, when the heap comes up, so it must be set in the
+    environment of every process before that."""
+    raw = os.environ.get("MORI_SHMEM_HEAP_SIZE", "").strip().upper()
+    if not raw:
+        return None
+    found = re.fullmatch(r"(\d+)\s*([KMGT]?)I?B?", raw)
+    if found is None:
+        raise MoriHeapError(f"MORI_SHMEM_HEAP_SIZE={raw!r} is not a size")
+    return int(found.group(1)) * _UNITS[found.group(2)]
+
+
+class _State:
+    lock = threading.RLock()
+    heap: MoriHeap | None = None
+    kv_sized = False
+    late_budget: int | None = None  # bytes a `late_allocation` block may take
+
+
+def _dist():
+    import torch.distributed as dist
+
+    return dist
+
+
+def _registered_group():
+    """The process group the heap was brought up on (registered as "mori" by
+    aiter's all-to-all manager or by `mori_heap`), or None before that. Not
+    `shmem_npes()`: MoRI aborts the process when asked before it is initialized."""
+    import torch
+
+    try:
+        return torch._C._distributed_c10d._resolve_process_group(HEAP_GROUP_NAME)
+    except Exception:  # noqa: BLE001 - there is none (the error type is torch's)
+        return None
+
+
+def _cpu_group(group):
+    return getattr(group, "cpu_group", group)
+
+
+def _ranks(cpu_group) -> list[int]:
+    return list(_dist().get_process_group_ranks(cpu_group))
+
+
+def _ep_communicator():
+    """The expert-parallel communicator when ATOM runs an all-to-all on it."""
+    group = ep_group()
+    comm = getattr(group, "device_communicator", None)
+    if comm is not None and getattr(comm, "use_all2all", False):
+        return group, comm
+    return None, None
+
+
+class MoriHeap:
+    """The process's MoRI symmetric heap, as `mori_heap` hands it out.
+
+    Allocations are collective over the heap's world: every rank makes the same
+    ones, with the same sizes, in the same order (each is checked across ranks).
+    There is no free: MoRI's VMM mode would return physical pages that other
+    ranks' mappings still name, so memory taken here is the process's for good, and
+    `create_tensor` by name returns the tensor it already made.
+    """
+
+    def __init__(self, cpu_group, owner: str):
+        self._cpu_group = cpu_group
+        self.owner = owner  # "aiter" (the EP all-to-all manager) or "extensions"
+        self.ranks = _ranks(cpu_group)
+        self.world = len(self.ranks)
+        self.rank = _dist().get_rank(cpu_group)
+        self._tensors: dict[str, tuple[Any, tuple, Any, int]] = {}
+        self.allocated = 0
+
+    def _check_group(self, group) -> None:
+        if group is None:
+            return
+        ranks = _ranks(_cpu_group(group))
+        if ranks != self.ranks:
+            raise MoriHeapIncompatible(
+                f"the MoRI heap spans ranks {self.ranks}; the group asked for is "
+                f"{ranks}. Allocations are collective over the heap's world, so a "
+                "plugin takes the heap's own group (ATOM's EP group when ATOM runs "
+                "expert parallel)"
+            )
+
+    def create_tensor(self, name: str, shape, dtype):
+        """The symmetric tensor ``name`` (made once; later calls with the same
+        shape and dtype return it). Not while a graph is being recorded (MoRI
+        synchronizes the device), not after the KV cache was sized except inside
+        `late_allocation`, not past ``MORI_SHMEM_HEAP_SIZE``."""
+        import torch
+
+        shape = tuple(int(s) for s in shape)
+        held = self._tensors.get(name)
+        if held is not None:
+            if held[1] != shape or held[2] != dtype:
+                raise MoriHeapError(
+                    f"heap tensor {name!r} exists as {held[1]} {held[2]}, asked for "
+                    f"{shape} {dtype}"
+                )
+            return held[0]
+        if is_capturing():
+            raise MoriHeapError(
+                f"heap tensor {name!r}: a heap allocation synchronizes the device, "
+                "which a graph recording does not allow; allocate before capture"
+            )
+        nbytes = torch.Size(shape).numel() * dtype.itemsize
+        self._admit(name, nbytes)
+        self._agree(name, shape, dtype)
+        from mori.shmem import mori_shmem_create_tensor
+
+        tensor = mori_shmem_create_tensor(shape, dtype)
+        self._tensors[name] = (tensor, shape, dtype, nbytes)
+        self.allocated += nbytes
+        if _State.late_budget is not None:
+            _State.late_budget -= nbytes
+        return tensor
+
+    def _admit(self, name: str, nbytes: int) -> None:
+        if _State.kv_sized:
+            if _State.late_budget is None:
+                raise HeapSealed(
+                    f"heap tensor {name!r}: the KV cache is sized, and what the "
+                    "profile did not count may not fit; wrap a deliberate "
+                    "allocation in late_allocation(budget)"
+                )
+            if nbytes > _State.late_budget:
+                raise HeapSealed(
+                    f"heap tensor {name!r} needs {nbytes} bytes, the late "
+                    f"allocation has {_State.late_budget} left"
+                )
+        size = heap_size_bytes()
+        if size is not None and self.allocated + nbytes > size:
+            raise MoriHeapError(
+                f"heap tensor {name!r}: {self.allocated} + {nbytes} bytes exceed "
+                f"MORI_SHMEM_HEAP_SIZE ({size})"
+            )
+
+    def _agree(self, name: str, shape, dtype) -> None:
+        """Every rank asks for the same tensor in the same order, or the
+        symmetric addresses no longer line up."""
+        if self.world == 1:
+            return
+        mine = (name, shape, str(dtype))
+        seen: list[Any] = [None] * self.world
+        _dist().all_gather_object(seen, mine, group=self._cpu_group)
+        if any(other != mine for other in seen):
+            raise MoriHeapError(
+                f"ranks allocate different heap tensors at this step: {seen}; "
+                "every rank makes the same allocations in the same order"
+            )
+
+    def peer(self, tensor, pe: int):
+        """``tensor`` as processing element ``pe`` maps it."""
+        from mori.shmem import symm_mori_shmem_tensor
+
+        return symm_mori_shmem_tensor(tensor, pe)
+
+    def barrier(self) -> None:
+        """``shmem_barrier_all``: every rank of the heap, device-synchronized."""
+        from mori.shmem import shmem_barrier_all
+
+        shmem_barrier_all()
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._tensors)
+
+
+def _is_gfx125x() -> bool:
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        return get_gfx_runtime().startswith("gfx125")
+    except Exception:  # noqa: BLE001 - no aiter: not that arch
+        return False
+
+
+def _init_heap_on(cpu_group) -> None:
+    """What aiter's ``MoriAll2AllManager._init_mori_shmem`` does: register the CPU
+    group as "mori" and initialize shmem on it. Registering twice raises, and
+    initializing twice is not defined, so only the caller that finds no "mori"
+    group runs it (and a lost race is the same as a found group)."""
+    import mori
+    import torch
+
+    try:
+        torch._C._distributed_c10d._register_process_group(HEAP_GROUP_NAME, cpu_group)
+    except RuntimeError as error:
+        if "already registered" in str(error):
+            return  # brought up meanwhile, by aiter or by another copy of this
+        raise
+    mori.shmem.shmem_torch_process_group_init(HEAP_GROUP_NAME)
+
+
+def mori_heap(group=None) -> MoriHeap:
+    """The process's MoRI symmetric heap; idempotent.
+
+    Where ATOM/AITER already brought it up (expert parallelism with a MoRI
+    all-to-all: aiter's manager registers the group "mori" and initializes shmem)
+    the heap is returned after checking that ``group`` is its world. Otherwise it is
+    initialized once, here, on ``group``. ``group``: an AITER group coordinator or a
+    CPU process group; None: ATOM's EP group.
+
+    Where ATOM runs an all-to-all on the EP group, the heap is brought up by asking
+    that communicator for its manager, never by initializing shmem first: aiter's
+    manager registers "mori" itself and would then fail.
+    """
+    with _State.lock:
+        if _State.heap is not None:
+            _State.heap._check_group(group)
+            return _State.heap
+        if _is_gfx125x():
+            raise MoriHeapError("MoRI shmem is not supported on gfx125x")
+        owner = "aiter"
+        registered = _registered_group()
+        if registered is None:
+            ep, comm = _ep_communicator()
+            if comm is not None and (
+                group is None or _ranks(_cpu_group(group)) == _ranks(ep.cpu_group)
+            ):
+                comm.get_or_create_all2all_manager()  # brings the heap up
+                registered = _registered_group()
+            if registered is None:
+                cpu = _cpu_group(group if group is not None else ep)
+                if cpu is None:
+                    raise MoriHeapError(
+                        "no group to bring the MoRI heap up on: pass one"
+                    )
+                _init_heap_on(cpu)
+                registered = _registered_group()
+                owner = "extensions"
+        heap = MoriHeap(registered, owner)
+        heap._check_group(group)
+        _State.heap = heap
+        logger.info(
+            "extensions: MoRI heap on ranks %s (brought up by %s, size %s)",
+            heap.ranks,
+            owner,
+            os.environ.get("MORI_SHMEM_HEAP_SIZE", "default"),
+        )
+        return heap
+
+
+def mark_kv_sized() -> None:
+    """Called by the model runner once the KV cache is sized: from here a heap
+    allocation must be a deliberate `late_allocation`."""
+    _State.kv_sized = True
+
+
+@contextlib.contextmanager
+def late_allocation(budget_bytes: int):
+    """Allow heap allocations of up to ``budget_bytes`` in all after the KV cache
+    was sized (a plugin that switches what it runs). The same budget on every
+    rank: take it from `late_headroom_bytes`."""
+    if _State.late_budget is not None:
+        raise MoriHeapError("late_allocation does not nest")
+    _State.late_budget = int(budget_bytes)
+    try:
+        yield
+    finally:
+        _State.late_budget = None
+
+
+def late_headroom_bytes(group=None, reserve_fraction: float = 0.02) -> int:
+    """Device memory every rank of ``group`` (a CPU group or coordinator; None: this
+    rank alone) still has beyond a reserve of ``reserve_fraction`` of the device (the
+    margin ATOM's KV sizing keeps): the most a `late_allocation` may take."""
+    import torch
+
+    free, total = torch.cuda.mem_get_info()
+    mine = max(0, int(free - reserve_fraction * total))
+    cpu = _cpu_group(group)
+    if cpu is None:
+        return mine
+    from atom.distributed.group_agreement import group_min
+
+    return group_min(mine, cpu)
+
+
 # -- the graphs ---------------------------------------------------------------------
 
 
@@ -211,3 +519,9 @@ def recapture_graphs(runner) -> bool:
     if hasattr(runner, "_graphs_backup_keys"):
         del runner._graphs_backup_keys
     return True
+
+
+def _reset_for_testing() -> None:
+    _State.heap = None
+    _State.kv_sized = False
+    _State.late_budget = None

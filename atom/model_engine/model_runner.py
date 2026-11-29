@@ -2434,6 +2434,10 @@ class ModelRunner:
             f"safety={safety_margin / (1 << 30):.2f}GB, "
             f"free={free / (1 << 30):.2f}GB)"
         )
+        # What the profile counted is what the plugins' heap may hold from here on.
+        from atom.extensions import runtime as extension_runtime
+
+        extension_runtime.mark_kv_sized()
         # get_num_blocks runs in the RUNNER subprocess, so nothing it writes
         # to `config` is visible to the engine process that builds
         # BlockManager. Ship the whole per-class entry table across instead of
