@@ -586,7 +586,7 @@ def test_a_regression_we_fixed_links_our_verified_pr():
         "⚠️ Alpha",
         "throughput down 5.0%",
         "—",
-        f"Passes with [ROCm/ATOM#2601]({PR_OURS}) (verified)",
+        f"Fixed by [ROCm/ATOM#2601]({PR_OURS}) (verified)",
         "",
     ]
 
@@ -649,7 +649,7 @@ def test_the_details_list_each_problem_with_its_next_step_and_note():
     details = text.split("\n## Details\n")[1]
     table = details.split("\n### Follow-ups\n")[1].split("\n### ")[0]
     assert (
-        f"| Bravo | — | Passes with [ROCm/ATOM#2601]({PR_OURS}) (verified) | c64 905 tok/s/GPU on 455 |"
+        f"| Bravo | — | Fixed by [ROCm/ATOM#2601]({PR_OURS}) (verified) | c64 905 tok/s/GPU on 455 |"
         in table
     )
     assert "| Charlie | — | Missing: needs a follow-up | — |" in table
@@ -721,7 +721,7 @@ def test_prs_of_one_repo_name_the_repo_once():
         followups={"bravo": follow("our_pr", f"{a1} {a2} {b1}")},
     )
     assert row[3] == (
-        f"Passes with [ROCm/ATOM#2647]({a1}) + [#2760]({a2}) + [ROCm/aiter#7913]({b1}) (verified)"
+        f"Fixed by [ROCm/ATOM#2647]({a1}) + [#2760]({a2}) + [ROCm/aiter#7913]({b1}) (verified)"
     )
 
 

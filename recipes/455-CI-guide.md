@@ -662,7 +662,7 @@ Lowlights 每一行的 Fix 列都要写上说法，不能只报问题。下面�
 
 | Model | What happened | Cause | Fix | Owner |
 |---|---|---|---|---|
-| ❌ Kimi-K3 | all runs failed | no cross-node TP on main | Passes with [ROCm/ATOM#2647](…) + [#2760](…) + [ROCm/aiter#7963](…) (verified) |  |
+| ❌ Kimi-K3 | all runs failed | no cross-node TP on main | Fixed by [ROCm/ATOM#2647](…) + [#2760](…) + [ROCm/aiter#7963](…) (verified) |  |
 | ❌ Qwen-35B-A3B | all runs failed | gfx1250 fused-MoE layout check | Fixed on main by [ROCm/ATOM#3223](…) (merged after the image was built) |  |
 | ⚠️ GLM-5.2 | throughput down 4.2% | MoE sorting default | Needs [ROCm/aiter#…](…) (open) |  |
 | 🔴 MiniMax-M3 | GSM8K 87.3%, 7.4 points below the known-good 94.7% | not known yet | No fix yet; [reproducer](…) |  |
@@ -698,7 +698,7 @@ Lowlights 每一行的 Fix 列都要写上说法，不能只报问题。下面�
 | Model | What happened | Cause | Fix | Owner |
 |---|---|---|---|---|
 | ❌ Qwen-35B-A3B | c64 failed | out of memory capturing CUDA graphs | No fix yet; [reproducer](…) |  |
-| ⚠️ DeepSeek R1 | throughput down 4.6% | a new MoE dispatch default | Passes with [ROCm/ATOM#…](…) (verified) |  |
+| ⚠️ DeepSeek R1 | throughput down 4.6% | a new MoE dispatch default | Fixed by [ROCm/ATOM#…](…) (verified) |  |
 | ⚠️ DeepSeek-V4.1-Flash | GSM8K down 5.1 points to 89.1% | MoE scale rounding | Needs [ROCm/aiter#…](…) (open) |  |
 
 ## Highlights

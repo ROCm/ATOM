@@ -233,7 +233,7 @@ def _follow_text(f):
     if action == "open_pr":
         return f"Needs {_prs(link)} (open)"
     if action == "our_pr":
-        return f"Passes with {_prs(link)} (verified)"
+        return f"Fixed by {_prs(link)} (verified)"
     if action == "merged_pr":
         return f"Fixed on main by {_prs(link)} (merged after the image was built)"
     if action == "repro":

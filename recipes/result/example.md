@@ -7,7 +7,7 @@
 | Model | What happened | Cause | Fix | Owner |
 |---|---|---|---|---|
 | ❌ Qwen-35B-A3B | c64 failed | (mock) out of memory capturing CUDA graphs | No fix yet; [reproducer](../455-CI/tools/examples/runs/20261114/qwen-35b-a3b/repro.md) |  |
-| ⚠️ DeepSeek R1 | throughput down 4.6% | (mock) a new MoE dispatch default | Passes with [ROCm/ATOM#99901](https://github.com/ROCm/ATOM/pull/99901) (verified) |  |
+| ⚠️ DeepSeek R1 | throughput down 4.6% | (mock) a new MoE dispatch default | Fixed by [ROCm/ATOM#99901](https://github.com/ROCm/ATOM/pull/99901) (verified) |  |
 | ⚠️ DeepSeek-V4.1-Flash | GSM8K down 5.1 points to 89.1% | (mock) MoE scale rounding | Needs [ROCm/aiter#99902](https://github.com/ROCm/aiter/pull/99902) (open) |  |
 
 ## Highlights
@@ -116,7 +116,7 @@
 
 | Model | Problem | Next step | Note |
 |---|---|---|---|
-| DeepSeek R1 | (mock) a new MoE dispatch default | Passes with [ROCm/ATOM#99901](https://github.com/ROCm/ATOM/pull/99901) (verified) | (mock) verified on 455: c64 back to 1,560 tok/s/GPU |
+| DeepSeek R1 | (mock) a new MoE dispatch default | Fixed by [ROCm/ATOM#99901](https://github.com/ROCm/ATOM/pull/99901) (verified) | (mock) verified on 455: c64 back to 1,560 tok/s/GPU |
 | DeepSeek-V4.1-Flash | (mock) MoE scale rounding | Needs [ROCm/aiter#99902](https://github.com/ROCm/aiter/pull/99902) (open) | (mock) the open aiter PR fixes the MoE scale rounding |
 | Qwen-35B-A3B | (mock) out of memory capturing CUDA graphs | No fix yet; [reproducer](../455-CI/tools/examples/runs/20261114/qwen-35b-a3b/repro.md) | (mock) OOM while capturing CUDA graphs, at c64 only |
 
