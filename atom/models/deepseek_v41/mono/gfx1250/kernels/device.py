@@ -272,6 +272,7 @@ def nb_enter(hwoff):
         _rd.s_barrier_init(_nbar(NB_MAIN), 8)
         _rd.s_barrier_init(_nbar(NB_HELP), 9)
         lstore(lds_base() + hwoff, fx.Int32(0), scope="workgroup")
+        lstore(lds_base() + hwoff + 4, fx.Int32(0), scope="workgroup")   # (kvh) the helpers' kv drain counter
     bar_all()
     if wv < 8:
         _rd.s_barrier_join(_nbar(NB_MAIN))

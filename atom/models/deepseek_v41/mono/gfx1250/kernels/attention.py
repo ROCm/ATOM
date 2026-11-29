@@ -563,6 +563,95 @@ def stage_kv(c):
                 hx.put(c["kvflag"] + i64(kb) * 8, I32(0), c["kvtag"])
 
 
+
+@ASTRewriter.transform
+def stage_kv_h(c, wh, lh, hwoff, tok):
+    """(kvh) stage_kv's work on the kv CTAs' helper waves 8..15 (wh = wave - 8, lh = lane, t = thread - 256)."""
+    t, b, TR = c["t"], c["b"], c["TR"]
+    kb = b - KV_CTA0   # (the kv CTAs are past the A GEMV's: on CTAs 0, 1 the kv rows put their C, then every D, ~2.5 us late)
+    kvc = (kb >= 0) & (kb * 4 < TR)
+    if fx.const_expr(4 * (KVD // 8) != THREADS):
+        raise ValueError("kvpre: one chunk a thread")
+    rp_ = fx.min(fx.max(kb, I32(0)) * 4 + t // (KVD // 8), I32(TR - 1))
+    c8p = (t % (KVD // 8)) * 8
+    nwv = fx.Vector.filled(8, 0.0, F32)
+    ppos = fx.Int64(0)
+    kw = I32(-1)
+    cv4 = fx.Vector.filled(4, 0.0, BF16)
+    sv4 = fx.Vector.filled(4, 0.0, BF16)
+    if kvc:   # (kvpre) the A2-independent loads first: kvnw, the position -> cos / sin, the ring row
+        nwv = hx.gload(c["kvnw"] + i64(c8p) * 4, F32, 8)
+        ppos = hx.gload(c["rpos"] + i64(rp_) * 8, fx.Int64)
+        kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
+        fip = fx.max((c8p - (HD - 64)) // 2, I32(0))
+        cv4 = hx.gload(c["rcos"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
+        sv4 = hx.gload(c["rsin"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
+    if fx.const_expr("a2flag" in c):   # (kvh) every helper wave polls the kv blocks' A2 flags itself (no CTA barrier, no clock)
+        if kvc:
+            ad_ = c["a2flag"] + i64(QL // 32 + fx.min(lh, I32(NQKV // 32 - QL // 32 - 1))) * 8
+            pg_ = hx.peek(ad_)
+            hn_ = I32(0)
+            while (pg_[1] != c["a2tag"]) & (hn_ < I32(1 << 25)):
+                hx.s_sleep(1)
+                hn_ = hn_ + 1
+                pg_ = hx.peek(ad_)
+        hx.fence_acquire("workgroup")
+    if kvc:
+        for it in range_constexpr((4 * (KVD // 8) + THREADS - 1) // THREADS):
+            i = t + it * THREADS
+            r = kb * 4 + i // (KVD // 8)
+            c8 = (i % (KVD // 8)) * 8
+            if (i < 4 * (KVD // 8)) & (r < TR):
+                # (v2) every load issued first (one round trip, not a chain): ss, the row, kvnw x 8, rope cos / sin x 4, kvw
+                ssv = hx.gload(c["ss"] + i64(T + r) * 4, F32)
+                hv = hx.gload(c["qkv"] + i64(r * NQKV + QL + c8) * 2, BF16, 8)   # (kvpre: the rest issued before the get)
+                rk = rsq(ssv / F32(KVD) + F32(NORM_EPS))
+                o8v = [bf(hv[e].to(F32) * rk * nwv[e]) for e in range(8)]
+                c["stx"](c["kvn"] + i64(r * KVD + c8) * 2, fx.Vector.from_elements(o8v, BF16))
+                is_r = c8 >= HD - 64
+                rot = []
+                for e in range_constexpr(0, 8, 2):
+                    cs = cv4[e // 2].to(F32)
+                    sn = sv4[e // 2].to(F32)
+                    x0 = o8v[e].to(F32)
+                    x1 = o8v[e + 1].to(F32)
+                    rot.append(is_r.select(x0 * cs - x1 * sn, x0).to(BF16))
+                    rot.append(is_r.select(x0 * sn + x1 * cs, x1).to(BF16))
+                # the product's window row: e4m3 QAT a 32-group (rope_window._quantized_row)
+                code, wds = kv_fp8_lane8([rot[e].to(F32) for e in range(8)])
+                stp = (code << 23).bitcast(F32)
+                rot = []
+                for h in range_constexpr(2):
+                    wd = wds[h]
+                    a0, a1 = hx.fp8x2_to_f32(wd, False)
+                    a2, a3 = hx.fp8x2_to_f32(wd, True)
+                    rot += [(a0 * stp).to(BF16), (a1 * stp).to(BF16), (a2 * stp).to(BF16), (a3 * stp).to(BF16)]
+                if fx.const_expr(kv_fp4_of(c)):
+                    # FP4 KV: the window ring holds the MXFP8 row itself (rope_quant_window's): E4M3 bytes in the layer's
+                    # data plane (row kw: slot * ring_slots + pos % ring_slots), the E8M0 code a 32 dims in its scale plane
+                    kr = i64(kw + c["kring_off"])
+                    if kw >= 0:
+                        c["stx"](c["kwd"] + kr * KG_WIN_DATA + i64(c8), fx.Vector.from_elements(wds, I32))
+                    if (kw >= 0) & (c8 % 32 == 0):
+                        c["stx"](c["kws"] + kr * KG_WIN_SCALE + i64(c8 // 32), code.to(fx.Int8))
+                else:
+                    if kw >= 0:
+                        c["stx"](c["kv"] + (i64(kw + c["kring_off"]) * KG_ROW + i64(c8)) * 2, fx.Vector.from_elements(rot, BF16))
+    if fx.const_expr("a2flag" in c):   # (v3 e4) this CTA's kv ring rows out
+        if kvc:   # (kvh) every helper wave drains, counts itself; wave 8 lane 0 puts kvflag once all 8 have
+            hx.wait_storecnt0()
+            hx.fence_release("workgroup")
+            if lh == 0:
+                hx.latomic_add_i32(hx.lds_base() + hwoff + 4, 1)
+            if (wh == 0) & (lh == 0):
+                hn2 = I32(0)
+                while (hx.lload(hx.lds_base() + hwoff + 4, I32, scope="workgroup") < tok * 8 - 0) & (hn2 < I32(1 << 25)):
+                    hx.s_sleep(1)
+                    hn2 = hn2 + 1
+                hx.fence_acquire("workgroup")
+                hx.put(c["kvflag"] + i64(kb) * 8, I32(0), c["kvtag"])
+
+
 # ------------------------------------------------------------------ C: wq_b (rstd after the GEMM, RoPE)
 # (C_WIDE) the q_b GEMM's NKQ K128 steps over the 4 K-quarter waves of a tile, interleaved: quarter kq takes steps
 # kq, kq + 4, ..; CQ_STEPS = ceil(NKQ / 4) a wave, and only the last one can run past NKQ (QL 1280: 10 steps -> 3/3/2/2;

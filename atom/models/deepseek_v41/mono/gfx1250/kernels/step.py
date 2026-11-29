@@ -534,6 +534,11 @@ def target_layer(E, Ly):
                     hx.fence_release("workgroup")
                     if lh == 0:
                         hx.lstore(hx.lds_base() + AS.hpp_word(TR), ctg, scope="workgroup")
+        if fx.const_expr(not DRS):   # (kvh) the kv CTAs' helpers: this layer's kv rows before they park
+            kv0_ = AS.KV_CTA0
+            bk_ = hx.opaque_s(fx.block_idx.x)
+            if (bk_ >= kv0_) & ((bk_ - kv0_) * 4 < TR):
+                layer_part(E, Ly, 3)
         hx.nb_park(E["HWOFF"], Ly - E["L0"] + 1)
     layer_part(E, Ly, 1)
     if wv < 8:
@@ -625,6 +630,10 @@ def layer_part(E, Ly, part):
         c._th.update(kwd=ltab(fp, Ly, "kwd"), kws=ltab(fp, Ly, "kws"), kmd=ltab(fp, Ly, "kmd"), kms=ltab(fp, Ly, "kms"))
         for k_ in ("kwd", "kws", "kmd", "kms"):
             dict.__setitem__(c, k_, None)
+    if fx.const_expr(part == 3):   # (kvh) the kv CTAs' helper waves 8..15: this layer's kv rows (stage_kv's work)
+        th_ = hx.opaque_v(fx.thread_idx.x)
+        AS.stage_kv_h(cwith(c, t=th_ - 256, **v3a), hx.wave_s() - 8, th_ % 32, E["HWOFF"], Ly - L0 + 1)
+        return
     RPC = Lx["RPC"]
     DCT = ((TR + RPC - 1) // RPC) * CL       # the D CTAs (row x key segment)
     if fx.const_expr(part != 0):   # (16-wave CTA) part 1: the routed down, every wave; part 2: its push .. the layer's end
@@ -715,7 +724,8 @@ def layer_part(E, Ly, part):
 
     # ---- kv, C (on A2 flags) -> kvflag / cflag
     preC = AS.stage_C_pre(cwith(c, **v3a))   # (C's weights / RoPE in flight during the kv CTAs' kv rows too)
-    stage_kv(cwith(c, **v3a))
+    if fx.const_expr(DRS):   # (kvh) target: the kv rows run on the kv CTAs' helper waves (layer_part part 3)
+        stage_kv(cwith(c, **v3a))
     stage_C(cwith(c, **v3a, preC=preC))
 
     # ---- indexer layers: iq / iw / compressor GEMM, iquant / compressor rows, scorer + selection
