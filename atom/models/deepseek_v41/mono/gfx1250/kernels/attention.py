@@ -494,6 +494,22 @@ def stage_kv(c):
     t, b, TR = c["t"], c["b"], c["TR"]
     kb = b - KV_CTA0   # (the kv CTAs are past the A GEMV's: on CTAs 0, 1 the kv rows put their C, then every D, ~2.5 us late)
     kvc = (kb >= 0) & (kb * 4 < TR)
+    if fx.const_expr(4 * (KVD // 8) != THREADS):
+        raise ValueError("kvpre: one chunk a thread")
+    rp_ = fx.min(fx.max(kb, I32(0)) * 4 + t // (KVD // 8), I32(TR - 1))
+    c8p = (t % (KVD // 8)) * 8
+    nwv = fx.Vector.filled(8, 0.0, F32)
+    ppos = fx.Int64(0)
+    kw = I32(-1)
+    cv4 = fx.Vector.filled(4, 0.0, BF16)
+    sv4 = fx.Vector.filled(4, 0.0, BF16)
+    if kvc:   # (kvpre) the A2-independent loads first: kvnw, the position -> cos / sin, the ring row
+        nwv = hx.gload(c["kvnw"] + i64(c8p) * 4, F32, 8)
+        ppos = hx.gload(c["rpos"] + i64(rp_) * 8, fx.Int64)
+        kw = hx.gload(c["kvw"] + i64(rp_) * 4, I32)
+        fip = fx.max((c8p - (HD - 64)) // 2, I32(0))
+        cv4 = hx.gload(c["rcos"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
+        sv4 = hx.gload(c["rsin"] + (ppos * 32 + i64(fip)) * 2, BF16, 4)
     if fx.const_expr("a2flag" in c):   # (v3 e3) the kv blocks of A2 (and their ss share)
         if kvc & (t < 32):
             hx.get(c["a2flag"] + i64(QL // 32 + fx.min(t, I32(NQKV // 32 - QL // 32 - 1))) * 8, c["a2tag"], 8)
@@ -506,13 +522,7 @@ def stage_kv(c):
             if (i < 4 * (KVD // 8)) & (r < TR):
                 # (v2) every load issued first (one round trip, not a chain): ss, the row, kvnw x 8, rope cos / sin x 4, kvw
                 ssv = hx.gload(c["ss"] + i64(T + r) * 4, F32)
-                hv = hx.gload(c["qkv"] + i64(r * NQKV + QL + c8) * 2, BF16, 8)
-                nwv = hx.gload(c["kvnw"] + i64(c8) * 4, F32, 8)
-                ppos = hx.gload(c["rpos"] + i64(r) * 8, fx.Int64)
-                kw = hx.gload(c["kvw"] + i64(r) * 4, I32)   # this token's ring row (-1: a pad row, not written)
-                fi0 = fx.max((c8 - (HD - 64)) // 2, I32(0))
-                cv4 = hx.gload(c["rcos"] + (ppos * 32 + i64(fi0)) * 2, BF16, 4)
-                sv4 = hx.gload(c["rsin"] + (ppos * 32 + i64(fi0)) * 2, BF16, 4)
+                hv = hx.gload(c["qkv"] + i64(r * NQKV + QL + c8) * 2, BF16, 8)   # (kvpre: the rest issued before the get)
                 rk = rsq(ssv / F32(KVD) + F32(NORM_EPS))
                 o8v = [bf(hv[e].to(F32) * rk * nwv[e]) for e in range(8)]
                 c["stx"](c["kvn"] + i64(r * KVD + c8) * 2, fx.Vector.from_elements(o8v, BF16))
@@ -626,6 +636,7 @@ def stage_C(c):
         ssv = [hx.gload(c["ss"] + i64((l // 16) * 8 + 2 * (w % 4) + i) * 4, F32) for i in range(2)]
     else:
         ssv = [hx.gload(c["ss"] + i64(mi_p * 16 + (l // 16) * 8 + i) * 4, F32) for i in range(8)]
+    llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)   # (p2al CS) upstream size changes absorbed
     if fx.const_expr(MT == 1 and C_WIDE):
         # (v2) the CTA's 2 tiles x 4 K quarters on the 8 waves (operands in flight), partials summed in LDS by waves 0 / 4
         jq = w // 4
