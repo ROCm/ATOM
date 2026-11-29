@@ -1452,12 +1452,17 @@ class CoreManager:
         # One line per add: the per-rank delta this add placed, plus (for the
         # load-aware strategies) the resulting in-flight distribution across all
         # ranks, so a single grep shows both what changed and how balanced it is.
+        # Debug, not info: every request passes here, writing the line takes as
+        # long as the rest of the add, and the Rust frontend's submit threads
+        # wait on their engine lock meanwhile.
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
         if reqs_snapshot is not None:
             backlog = ""
             if self._backlog is not None:
                 with self._lb_lock:
                     backlog = f" rank_backlog={self._backlog_effective_tokens_locked()}"
-            logger.info(
+            logger.debug(
                 "%s: add %s | in-flight reqs=%s queued_prefill_tokens=%s%s",
                 self.label,
                 ", ".join(added),
@@ -1466,7 +1471,7 @@ class CoreManager:
                 backlog,
             )
         else:
-            logger.info("%s: add %s", self.label, ", ".join(added))
+            logger.debug("%s: add %s", self.label, ", ".join(added))
 
     def _drain_pending_locked(self) -> list[tuple[int, list]]:
         """Release pending seqs up to the per-rank depth cap. Hold _lb_lock.
