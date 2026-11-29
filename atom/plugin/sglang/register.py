@@ -278,6 +278,14 @@ def register_plugin() -> None:
     # eagle3_llama.
     apply_qwen4_exp_rocm_patch()
     _keep_atom_full_attn_for_native_qwen4_exp()
+    from atom.utils import envs as atom_envs
+
+    if atom_envs.ATOM_QSA_AITER_INDEXER:
+        from atom.plugin.sglang.qsa_indexer_pool import (
+            install as install_qsa_indexer_pool,
+        )
+
+        install_qsa_indexer_pool()
     install_sglang_replayssm_commit()
     register_kimi_k3_text_only_processor()
 

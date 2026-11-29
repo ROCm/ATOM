@@ -119,9 +119,11 @@ class Qwen4ExpQSAMetadata:
     # request-major order (int32, the kernel's slot table). None elsewhere.
     host_lens: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     context_slots: torch.Tensor | None = None
-    # Selection-only planning does not require the attention K/V gather plan.
+    # Host lengths for complete indexer prefill, independent of the K/V gather plan.
     indexer_query_lens: tuple[int, ...] | None = None
     indexer_prefix_lens: tuple[int, ...] | None = None
+    # Complete AITER indexer metadata, built once per forward by the plugin.
+    aiter_indexer: Any = None
     # The forward's FlyDSL attention layout, left by its first QSA layer
     # (`qsa_attention._FlyDSLPrefill`). A `for_tokens` call that trims rows
     # returns a copy without it (`init=False`); one that trims nothing returns
@@ -138,6 +140,11 @@ class Qwen4ExpQSAMetadata:
             compressed_slot_mapping=self.compressed_slot_mapping[:num_tokens],
             token_to_req=self.token_to_req[:num_tokens],
             logical_positions=self.logical_positions[:num_tokens],
+            aiter_indexer=(
+                None
+                if self.aiter_indexer is None
+                else self.aiter_indexer.for_tokens(num_tokens)
+            ),
         )
 
 

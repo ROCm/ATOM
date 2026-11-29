@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""AITER selection preserves ATOM cache ownership, SP groups and YaRN axes."""
+"""Complete indexer integration against raw-history Torch references."""
 
 import math
 from types import SimpleNamespace
@@ -9,258 +9,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.model_ops.qwen4_exp.ops import aiter_indexer, qsa
+from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpQSAMetadata
+from atom.model_ops.qwen4_exp.ops import aiter_indexer as ai
+from atom.model_ops.qwen4_exp.qsa_attention import build_qwen4_exp_rope
 
 
-def _inputs(device, queries=(8, 1), prefixes=(0, 2999), padding=2):
-    lengths = tuple(q + p for q, p in zip(queries, prefixes))
-    pages = -(-max(lengths) // 64)
-    table = torch.arange(
-        1, 1 + len(lengths) * pages, dtype=torch.int32, device=device
-    ).view(len(lengths), pages)
-    table = table.flip(1).contiguous()
-    cache = torch.randn(
-        (1 + len(lengths) * pages, 16, 1, 128), dtype=torch.bfloat16, device=device
-    )
-    requests = torch.cat(
-        [
-            torch.full((n,), r, dtype=torch.int32, device=device)
-            for r, n in enumerate(queries)
-        ]
-        + [torch.full((padding,), -1, dtype=torch.int32, device=device)]
-    )
-    positions = torch.cat(
-        [
-            torch.arange(p, p + n, dtype=torch.int64, device=device)
-            for n, p in zip(queries, prefixes)
-        ]
-        + [torch.full((padding,), -1, dtype=torch.int64, device=device)]
-    )
-    return {
-        "q": torch.randn(
-            (positions.numel(), 4, 128), dtype=torch.bfloat16, device=device
-        ),
-        "compressed_k_cache": cache,
-        "page_table": table,
-        "token_to_request": requests,
-        "query_positions": positions,
-        "context_lens": torch.tensor(lengths, dtype=torch.int32, device=device),
-        "token_topk": 2048,
-        "max_seq_len": max(lengths),
-        "use_aiter_indexer": True,
-    }
+class Projection(torch.nn.Module):
+    def forward(self, x, otype=None):
+        return x.to(dtype=otype or x.dtype)
 
 
-def _check(inputs, indices):
-    assert indices.shape == (inputs["q"].shape[0], 2051)
-    assert indices.dtype == torch.int32
-    for row, request in enumerate(inputs["token_to_request"].cpu().tolist()):
-        if request < 0:
-            assert bool((indices[row] == -1).all())
-            continue
-        visible = max(
-            0,
-            min(
-                int(inputs["query_positions"][row]) + 1,
-                int(inputs["context_lens"][request]),
-            ),
-        )
-        count, chosen = visible // 4, min(512, visible // 4)
-        groups = indices[row, : chosen * 4 : 4].long() // 4
-        assert groups.unique().numel() == chosen
-        assert bool(((groups >= 0) & (groups < count)).all())
-        expected_tokens = (
-            groups[:, None] * 4 + torch.arange(4, device=indices.device)
-        ).flatten()
-        assert torch.equal(indices[row, : chosen * 4], expected_tokens)
-        tail = torch.arange(count * 4, visible, device=indices.device)
-        assert torch.equal(indices[row, chosen * 4 : chosen * 4 + tail.numel()], tail)
-        assert bool((indices[row, chosen * 4 + tail.numel() :] == -1).all())
-        if count > 512:
-            keys = (
-                inputs["compressed_k_cache"][inputs["page_table"][request].long()]
-                .view(-1, 128)[:count]
-                .double()
-            )
-            query = inputs["q"][row].double()
-            scores = (query @ keys.T).relu().sum(0) / math.sqrt(128)
-            selected = torch.zeros(count, dtype=torch.bool, device=indices.device)
-            selected[groups] = True
-            gap = scores[~selected].max() - scores[selected].min()
-            assert float(gap / scores.abs().max().clamp_min(1e-30)) <= 1e-5
-
-
-@pytest.fixture
-def device():
-    if not torch.cuda.is_available():
-        pytest.skip("GPU required")
-    if not aiter_indexer._available():
-        pytest.skip("requires gfx942 and AITER with the migrated QSA selector")
-    return torch.device("cuda", torch.cuda.current_device())
-
-
-def _forbid_fallback(monkeypatch):
-    from aiter.ops import qsa as aiter_qsa
-
-    def fail(*args, **kwargs):
-        raise AssertionError("Supported case unexpectedly used the old QSA scorer")
-
-    monkeypatch.setattr(qsa, "qsa_paged_mqa_logits", fail)
-    monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits", fail)
-
-
-def test_decode_selection_and_graph(device, monkeypatch):
-    inputs = _inputs(device)
-    _forbid_fallback(monkeypatch)
-    before = inputs["compressed_k_cache"].clone()
-    warm = qsa.qsa_select_paged_tokens(**inputs)
-    _check(inputs, warm)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = qsa.qsa_select_paged_tokens(**inputs)
-    inputs["q"].neg_()
-    inputs["query_positions"].sub_(1)
-    graph.replay()
-    _check(inputs, out)
-    assert torch.equal(inputs["compressed_k_cache"], before)
-
-
-def test_groups_exclude_causal_tail(device, monkeypatch):
-    inputs = _inputs(device, padding=0)
-    inputs.update(query_lens=(8, 1), prefix_lens=(0, 2999))
-    _forbid_fallback(monkeypatch)
-    groups, width = qsa.qsa_select_paged_groups(**inputs)
-    visible = (inputs["query_positions"] + 1).clamp_min(0)
-    counts = (visible // 4).clamp_max(512)
-    assert width == 2051
-    assert torch.equal((groups >= 0).sum(1), counts)
-    selected = qsa.qsa_expand_block_indices(
-        groups,
-        inputs["query_positions"],
-        inputs["context_lens"],
-        inputs["token_to_request"],
-        4,
-        2048,
-        output_width=width,
-    )
-    _check(inputs, selected)
-
-
-def test_prefill_selection_into_attention_buffer(device, monkeypatch):
-    inputs = _inputs(device, padding=0)
-    inputs.update(query_lens=(8, 1), prefix_lens=(0, 2999))
-    _forbid_fallback(monkeypatch)
-    # The upstream attention planner reuses a kernel-width buffer across layers.
-    # Its row stride can exceed the indexer's logical output width.
-    buffer = torch.full(
-        (inputs["q"].shape[0], 4099), -1, dtype=torch.int32, device=device
-    )
-    for _ in range(2):
-        selected = qsa.qsa_select_paged_tokens(**inputs, out=buffer)
-        assert selected.data_ptr() == buffer.data_ptr()
-        assert selected.stride(0) == buffer.stride(0)
-        _check(inputs, selected)
-        assert bool((buffer[:, 2051:] == -1).all())
-        inputs["q"].neg_()
-
-
-@pytest.mark.parametrize(
-    "start,expected",
-    [
-        (5, ((2, 0, 4), (2053, 16, 4))),
-        (13, ((0, 0, 3), (2055, 16, 10))),
-        (18, ((0, 0, 0), (2055, 16, 13))),
-    ],
-)
-def test_packed_lengths_clip_sp_rows(start, expected):
-    metadata = SimpleNamespace(
-        indexer_query_lens=(7, 0, 9), indexer_prefix_lens=(2048, 16, 4)
-    )
-    rows = SimpleNamespace(start=start, chunk=6, num_tokens=16)
-    assert aiter_indexer.packed_lengths(metadata, rows) == expected
-
-
-def test_prefill_shards_match_full(device, monkeypatch):
-    queries, prefixes = (129, 0, 301), (2048, 16, 7001)
-    inputs = _inputs(device, queries, prefixes, padding=0)
-    inputs.update(query_lens=queries, prefix_lens=prefixes)
-    _forbid_fallback(monkeypatch)
-    full_groups, width = qsa.qsa_select_paged_groups(**inputs)
-    metadata = SimpleNamespace(indexer_query_lens=queries, indexer_prefix_lens=prefixes)
-    share = -(-inputs["q"].shape[0] // 3)
-    outputs = []
-    for rank in range(3):
-        frame = SimpleNamespace(
-            start=rank * share, chunk=share, num_tokens=inputs["q"].shape[0]
-        )
-        local = slice(frame.start, min(frame.start + share, frame.num_tokens))
-        args = dict(inputs)
-        for name in ("q", "token_to_request", "query_positions"):
-            args[name] = inputs[name][local]
-        args["query_lens"], args["prefix_lens"] = aiter_indexer.packed_lengths(
-            metadata, frame
-        )
-        groups, local_width = qsa.qsa_select_paged_groups(**args)
-        assert local_width == width
-        outputs.append(groups)
-    assert torch.equal(torch.cat(outputs), full_groups)
-
-
-def test_compile_keeps_aiter_operator(device, monkeypatch):
-    inputs = _inputs(device, queries=(1, 1), prefixes=(2999, 2199), padding=0)
-    _forbid_fallback(monkeypatch)
-    expected = qsa.qsa_select_paged_tokens(**inputs)
-    graphs = []
-
-    def backend(graph, example_inputs):
-        graphs.append(graph)
-        return torch._inductor.compile(graph, example_inputs)
-
-    def run(q, cache, table, requests, positions, lengths):
-        return qsa.qsa_select_paged_tokens(
-            q,
-            cache,
-            table,
-            requests,
-            positions,
-            lengths,
-            2048,
-            max_seq_len=3000,
-            use_aiter_indexer=True,
-        )
-
-    compiled = torch.compile(run, backend=backend, fullgraph=True)
-    actual = compiled(
-        *(
-            inputs[name]
-            for name in (
-                "q",
-                "compressed_k_cache",
-                "page_table",
-                "token_to_request",
-                "query_positions",
-                "context_lens",
-            )
-        )
-    )
-    assert torch.equal(actual, expected)
-    assert any(
-        "atom_qsa_indexer_select" in str(node.target)
-        for graph in graphs
-        for node in graph.graph.nodes
-    )
-
-
-def test_yarn_keeps_mrope_axes(device):
-    from atom.model_ops.qwen4_exp.qsa_attention import build_qwen4_exp_rope
-
+def make_indexer(device, yarn=False):
     config = SimpleNamespace(
         head_dim=256,
-        max_position_embeddings=32768,
+        max_position_embeddings=8192,
         rope_parameters={
-            "rope_type": "yarn",
+            "rope_type": "yarn" if yarn else "default",
             "factor": 4.0,
-            "original_max_position_embeddings": 8192,
+            "original_max_position_embeddings": 2048,
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.25,
             "mrope_section": [11, 11, 10],
@@ -268,90 +34,451 @@ def test_yarn_keeps_mrope_axes(device):
         },
     )
     with torch.device(device):
-        rope = build_qwen4_exp_rope(config, 128)
-    assert tuple(rope.mrope_section) == (11, 11, 10)
-    assert rope.mrope_interleaved and rope.mscale > 1
-    query = torch.randn((7, 4, 128), dtype=torch.bfloat16, device=device)
-    positions = torch.stack(
-        [torch.arange(n, n + 7, device=device) for n in (12000, 14000, 16000)]
+        rope = build_qwen4_exp_rope(config, 128).to(dtype=torch.bfloat16)
+    return SimpleNamespace(
+        index_n_heads=4,
+        index_kv_heads=1,
+        index_head_dim=128,
+        compress_ratio=4,
+        token_topk=2048,
+        index_qk_proj=Projection(),
+        q_layernorm=SimpleNamespace(
+            weight=torch.randn(128, device=device, dtype=torch.bfloat16) * 0.1,
+            variance_epsilon=1e-6,
+        ),
+        k_layernorm=SimpleNamespace(
+            weight=torch.randn(128, device=device, dtype=torch.bfloat16) * 0.1,
+            variance_epsilon=1e-6,
+        ),
+        rotary_emb=rope,
     )
-    actual, _ = qsa.qsa_apply_mrope(rope, positions, query)
-    pairs = torch.arange(32, device=device)
+
+
+@pytest.fixture
+def device():
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    ai.check_device(device)
+    return device
+
+
+def positions(logical):
+    # Independent MRoPE axes, including the drafter's one-position offset.
+    return torch.stack((logical + 1, logical + 7, logical + 13))
+
+
+def norm(x, weight):
+    value = x.float()
+    return (
+        value
+        * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)
+        * (1 + weight.float())
+    ).to(torch.bfloat16)
+
+
+def rope(x, coords, rotary):
+    pair = torch.arange(32, device=x.device)
     axes = torch.where(
-        (pairs % 3 == 2) & (pairs < 30), 2, torch.where(pairs % 3 == 1, 1, 0)
+        (pair % 3 == 2) & (pair < 30), 2, torch.where(pair % 3 == 1, 1, 0)
     )
-    selected_positions = positions.T[:, axes]
-    cos = (
-        rope.cos_cache.view(-1, 32)[selected_positions, pairs]
-        .to(torch.bfloat16)
-        .float()[:, None]
-    )
-    sin = (
-        rope.sin_cache.view(-1, 32)[selected_positions, pairs]
-        .to(torch.bfloat16)
-        .float()[:, None]
-    )
-    left, right = query[:, :, :32].float(), query[:, :, 32:64].float()
-    own_l, own_r = (left * cos).to(torch.bfloat16), (right * cos).to(torch.bfloat16)
-    other_l, other_r = (right * sin).to(torch.bfloat16), (left * sin).to(torch.bfloat16)
-    expected = torch.cat(
+    coords = coords.T[:, axes]
+    cos = rotary.cos_cache.reshape(-1, 32)[coords, pair].to(torch.bfloat16)[:, None]
+    sin = rotary.sin_cache.reshape(-1, 32)[coords, pair].to(torch.bfloat16)[:, None]
+    left, right = x[..., :32], x[..., 32:64]
+    return torch.cat(
         (
-            (own_l.float() - other_l.float()).to(torch.bfloat16),
-            (own_r.float() + other_r.float()).to(torch.bfloat16),
-            query[:, :, 64:],
+            (left * cos - right * sin).to(torch.bfloat16),
+            (right * cos + left * sin).to(torch.bfloat16),
+            x[..., 64:],
         ),
         dim=-1,
     )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_older_aiter_keeps_native_selector(device, monkeypatch):
-    inputs = _inputs(device)
-    native_inputs = dict(inputs, use_aiter_indexer=False)
-    expected = qsa.qsa_select_paged_tokens(**native_inputs)
-    monkeypatch.setattr(aiter_indexer, "_selector", lambda: None)
-    actual = qsa.qsa_select_paged_tokens(**inputs)
-    assert torch.equal(actual, expected)
+class History:
+    def __init__(self, device, *, yarn=False, capacity=4096):
+        self.device = device
+        self.indexer = make_indexer(device, yarn)
+        self.capacity = capacity
+        self.request_id = 2
+        self.requests = torch.tensor([2], dtype=torch.int32, device=device)
+        pages = capacity // 64
+        # Nonmonotonic physical pages exercise full-slot -> compressed-slot mapping.
+        physical = torch.arange(1, pages + 1, device=device).flip(0)
+        slots = (physical[:, None] * 64 + torch.arange(64, device=device)).flatten()
+        self.table = torch.zeros((6, capacity), dtype=torch.int32, device=device)
+        self.table[2].copy_(slots)
+        self.pages = physical[None].to(torch.int32)
+        self.state = ai.bind_state(
+            self.indexer,
+            torch.zeros((6 * 8, 1, 128), dtype=torch.bfloat16, device=device),
+            torch.zeros((6 * 8, 3), dtype=torch.int64, device=device),
+            torch.zeros(
+                ((pages + 1) * 16, 1, 128), dtype=torch.bfloat16, device=device
+            ),
+        )
+        self.accepted = torch.empty((0, 640), dtype=torch.bfloat16, device=device)
+
+    def qsa(self, prefix, count, padding=0):
+        logical = torch.arange(prefix, prefix + count, device=self.device)
+        return Qwen4ExpQSAMetadata(
+            block_tables=self.pages,
+            slot_mapping=torch.cat(
+                (
+                    self.table[self.request_id, logical].long(),
+                    torch.full((padding,), -1, dtype=torch.int64, device=self.device),
+                )
+            ),
+            compressed_slot_mapping=torch.empty(
+                count + padding, dtype=torch.int64, device=self.device
+            ),
+            token_to_req=torch.cat(
+                (
+                    torch.zeros(count, dtype=torch.int32, device=self.device),
+                    torch.full((padding,), -1, dtype=torch.int32, device=self.device),
+                )
+            ),
+            logical_positions=torch.cat(
+                (
+                    logical,
+                    torch.full((padding,), -1, dtype=torch.int64, device=self.device),
+                )
+            ),
+            seq_lens=torch.tensor(
+                [prefix + count], dtype=torch.int32, device=self.device
+            ),
+            max_seq_len=self.capacity,
+        )
+
+    def random(self, rows):
+        return torch.randn((rows, 640), dtype=torch.bfloat16, device=self.device)
+
+    def prefill(self, count):
+        prefix = len(self.accepted)
+        qsa = self.qsa(prefix, count)
+        qsa.aiter_indexer = ai.prefill_metadata(
+            qsa, self.requests, self.table, (count,), (prefix,)
+        )
+        current = self.random(count)
+        out = ai.select(
+            self.indexer,
+            self.state,
+            qsa.aiter_indexer,
+            current,
+            positions(qsa.logical_positions),
+        )
+        history = torch.cat((self.accepted, current))
+        self.check(out, history, prefix, count)
+        self.accepted = history
+        return current, qsa, out
+
+    def check(self, output, history, prefix, count, padding=0):
+        n = len(history)
+        group_count = n // 4
+        raw = history[: group_count * 4, 512:].float().reshape(group_count, 4, 128)
+        pooled = raw.mean(1).to(torch.bfloat16)
+        starts = torch.arange(0, group_count * 4, 4, device=self.device)
+        keys = rope(
+            norm(pooled, self.indexer.k_layernorm.weight)[:, None],
+            positions(starts),
+            self.indexer.rotary_emb,
+        )[:, 0]
+        actual_keys = self.state.compressed[
+            (self.table[self.request_id, starts] // 4).long(), 0
+        ]
+        torch.testing.assert_close(actual_keys, keys, atol=0.015625, rtol=0.008)
+        query = norm(
+            history[prefix : prefix + count, :512].reshape(count, 4, 128),
+            self.indexer.q_layernorm.weight,
+        )
+        query = rope(
+            query,
+            positions(torch.arange(prefix, prefix + count, device=self.device)),
+            self.indexer.rotary_emb,
+        )
+        for row in range(count):
+            visible = prefix + row + 1
+            groups = visible // 4
+            chosen = min(512, groups)
+            ids = output[row, : chosen * 4 : 4].long() // 4
+            assert ids.unique().numel() == chosen
+            assert bool(((ids >= 0) & (ids < groups)).all())
+            expanded = (
+                ids[:, None] * 4 + torch.arange(4, device=self.device)
+            ).flatten()
+            assert torch.equal(output[row, : chosen * 4], expanded)
+            tail = torch.arange(groups * 4, visible, device=self.device)
+            assert torch.equal(
+                output[row, chosen * 4 : chosen * 4 + tail.numel()], tail
+            )
+            assert bool((output[row, chosen * 4 + tail.numel() :] == -1).all())
+            if groups > 512:
+                scores = (query[row].double() @ keys[:groups].double().T).relu().sum(
+                    0
+                ) / math.sqrt(128)
+                selected = torch.zeros(groups, dtype=torch.bool, device=self.device)
+                selected[ids] = True
+                gap = scores[~selected].max() - scores[selected].min()
+                assert float(gap / scores.abs().max().clamp_min(1e-30)) < 0.002
+        if padding:
+            assert bool((output[count:] == -1).all())
 
 
-def test_other_page_size_keeps_native_selector(device, monkeypatch):
-    inputs = _inputs(device)
-    inputs["compressed_k_cache"] = inputs["compressed_k_cache"].view(-1, 4, 1, 128)
-    table = inputs["page_table"]
-    inputs["page_table"] = (
-        (table[:, :, None] * 4 + torch.arange(4, device=device))
-        .reshape(table.shape[0], -1)
-        .to(torch.int32)
+@pytest.mark.parametrize("yarn", (False, True))
+def test_prefill_chunk_and_decode_reference(device, yarn):
+    torch.manual_seed(11)
+    h = History(device, yarn=yarn)
+    h.prefill(2048)
+    h.prefill(7)
+    for _ in range(5):
+        prefix = len(h.accepted)
+        qsa = h.qsa(prefix, 1)
+        md = ai.decode_metadata(qsa, h.requests, verify=False)
+        current = h.random(1)
+        out = ai.select(
+            h.indexer, h.state, md, current, positions(qsa.logical_positions)
+        )
+        h.accepted = torch.cat((h.accepted, current))
+        h.check(out, h.accepted, prefix, 1)
+
+
+@pytest.mark.parametrize("prefix", (5, 6, 7, 8))
+@pytest.mark.parametrize("accepted", (1, 2, 3, 4))
+def test_verify_partial_acceptance_preserves_pending_keys(device, prefix, accepted):
+    torch.manual_seed(prefix * 10 + accepted)
+    h = History(device)
+    h.prefill(prefix)
+    for width, take in ((4, accepted), (4, 2), (1, 1)):
+        prefix = len(h.accepted)
+        qsa = h.qsa(prefix, width)
+        md = ai.decode_metadata(qsa, h.requests, verify=width > 1)
+        current = h.random(width)
+        out = ai.select(
+            h.indexer, h.state, md, current, positions(qsa.logical_positions)
+        )
+        history = torch.cat((h.accepted, current))
+        h.check(out, history, prefix, width)
+        h.accepted = history[: prefix + take]
+
+
+def test_verify_graph_replay_updates_metadata_and_padding(device):
+    h = History(device)
+    h.prefill(7)
+    qsa = h.qsa(7, 4, padding=1)
+    md = ai.DecodeMetadata.allocate(5, h.pages.shape[1], device)
+    ai.decode_metadata(qsa, h.requests, verify=True, out=md)
+    md.verify = True
+    current = h.random(5)
+    coords = positions(torch.tensor([7, 8, 9, 10, 0], device=device))
+    warm = ai.select(h.indexer, h.state, md, current, coords)
+    h.check(warm, torch.cat((h.accepted, current[:4])), 7, 4, padding=1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = ai.select(h.indexer, h.state, md, current, coords)
+    h.accepted = torch.cat((h.accepted, current[:2].clone()))
+    addresses = (md.state_slots.data_ptr(), md.page_table.data_ptr())
+    qsa = h.qsa(9, 4, padding=1)
+    ai.decode_metadata(qsa, h.requests, verify=True, out=md)
+    current.copy_(h.random(5))
+    coords.copy_(positions(torch.tensor([9, 10, 11, 12, 0], device=device)))
+    graph.replay()
+    h.check(out, torch.cat((h.accepted, current[:4])), 9, 4, padding=1)
+    assert addresses == (md.state_slots.data_ptr(), md.page_table.data_ptr())
+
+
+def test_request_slot_reuse_and_aligned_prefix_hit(device):
+    h = History(device)
+    h.prefill(71)
+    # A different request reuses the completed first page and its compressed keys.
+    h.table[3].copy_(h.table[2])
+    h.requests.fill_(3)
+    h.request_id = 3
+    h.table[2].zero_()
+    h.accepted = h.accepted[:64]
+    current = h.random(5)
+    qsa = h.qsa(64, 5)
+    md = ai.prefill_metadata(qsa, h.requests, h.table, (5,), (64,))
+    out = ai.select(h.indexer, h.state, md, current, positions(qsa.logical_positions))
+    h.accepted = torch.cat((h.accepted, current))
+    h.check(out, h.accepted, 64, 5)
+    # Reuse the request slot again without a prefix; stale ring entries are inert.
+    h.accepted = h.accepted[:0]
+    h.prefill(3)
+    current = h.random(1)
+    qsa = h.qsa(3, 1)
+    out = ai.select(
+        h.indexer,
+        h.state,
+        ai.decode_metadata(qsa, h.requests, verify=False),
+        current,
+        positions(qsa.logical_positions),
     )
-    expected = qsa.qsa_select_paged_tokens(**dict(inputs, use_aiter_indexer=False))
-
-    def unexpected():
-        raise AssertionError("Unsupported page size must not probe the AITER backend")
-
-    monkeypatch.setattr(aiter_indexer, "_available", unexpected)
-    actual = qsa.qsa_select_paged_tokens(**inputs)
-    assert torch.equal(actual, expected)
+    h.check(out, torch.cat((h.accepted, current)), 3, 1)
 
 
-def test_plugin_indexer_lengths_do_not_need_attention_plan(monkeypatch):
-    from atom.plugin.sglang.qwen4_exp_bridge import _packed_prefill_lengths
+@pytest.mark.parametrize("tp", (2, 4))
+def test_prefill_row_shards_and_attention_output_view(device, tp):
+    h = History(device)
+    count = 2055
+    qsa = h.qsa(0, count)
+    md = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
+    qsa.aiter_indexer = md
+    current = h.random(count)
+    coords = positions(qsa.logical_positions)
+    chunk = math.ceil(count / tp)
+    shards = []
+    for rank in range(tp):
+        rows = SimpleNamespace(start=rank * chunk, chunk=chunk, num_tokens=count)
+        partial = ai.select(h.indexer, h.state, md, current, coords, rows)
+        groups = partial[rows.start : min(rows.start + chunk, count), 3:2048:4] // 4
+        shards.append(
+            torch.nn.functional.pad(groups, (0, 0, 0, chunk - len(groups)), value=-1)
+        )
+    gathered = torch.cat(shards)
+    layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
+    buffer = torch.full((count, 4099), -99, dtype=torch.int32, device=device)
+    for rank in range(tp):
 
-    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "0")
-    batch = SimpleNamespace(extend_seq_lens_cpu=(3, 6, 1), seq_lens_cpu=(8, 6, 3))
-    assert _packed_prefill_lengths(batch, 3, 10) == ((3, 6, 1), (8, 6, 3))
-    assert _packed_prefill_lengths(batch, 3, 12) is None
+        def gather(local, rank=rank):
+            assert torch.equal(local, shards[rank])
+            return gathered
+
+        rows = SimpleNamespace(
+            start=rank * chunk, chunk=chunk, num_tokens=count, gather=gather
+        )
+        out = ai.select_tokens(layer, qsa, current, coords, rows=rows, out=buffer)
+        h.check(out, current, 0, count)
+        assert out.data_ptr() == buffer.data_ptr()
+        assert bool((buffer[:, 2051:] == -99).all())
 
 
-def test_plugin_refuses_device_lengths(device, monkeypatch):
-    from atom.plugin.sglang.qwen4_exp_bridge import _packed_prefill_lengths
+def test_compile_keeps_complete_indexer_as_mutating_operator(device):
+    h = History(device)
+    h.prefill(7)
+    qsa = h.qsa(7, 4)
+    md = ai.decode_metadata(qsa, h.requests, verify=True)
+    coords = positions(qsa.logical_positions)
+    graphs = []
 
+    def backend(gm, inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    compiled = torch.compile(
+        lambda qk: ai.select(h.indexer, h.state, md, qk, coords),
+        backend=backend,
+        fullgraph=True,
+    )
+    current = h.random(4)
+    out = compiled(current)
+    h.check(out, torch.cat((h.accepted, current)), 7, 4)
+    assert any(
+        "atom_qsa_decode_indexer" in str(node.target)
+        for graph in graphs
+        for node in graph.graph.nodes
+    )
+    schema = str(torch.ops.aiter.atom_qsa_decode_indexer.default._schema)
+    assert (
+        "!) key_state" in schema
+        and "!) rope_state" in schema
+        and "!) compressed" in schema
+    )
+
+
+@pytest.mark.parametrize("count", (0, 5))
+def test_prefill_padding_is_inert(device, count):
+    h = History(device)
+    qsa = h.qsa(0, count, padding=8 - count)
+    md = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
+    current = h.random(8)
+    coords = positions(
+        torch.tensor([*range(count), *([0] * (8 - count))], device=device)
+    )
+    out = ai.select(h.indexer, h.state, md, current, coords)
+    h.check(out, current[:count], 0, count, padding=8 - count)
+
+
+def test_bridge_refreshes_complete_indexer_graph_metadata(device, monkeypatch):
+    from atom.plugin.sglang import qwen4_exp_bridge as bridge
+
+    monkeypatch.setenv("ATOM_QSA_AITER_INDEXER", "1")
+    h = History(device)
+    h.prefill(7)
+    graph = bridge._Qwen4ExpDecodeGraphBuffers()
+    graph.allocate_once(
+        max_bs=2, max_tokens=8, max_pages=h.pages.shape[1], device=device
+    )
     batch = SimpleNamespace(
-        extend_seq_lens_cpu=torch.tensor([3], device=device),
-        seq_lens_cpu=torch.tensor([8], device=device),
+        req_pool_indices=torch.tensor([2, 0], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([7, 0], dtype=torch.int32, device=device),
+        out_cache_loc=h.table[2, 7:11].long(),
+        forward_mode=SimpleNamespace(is_decode_or_idle=lambda: False),
+        spec_info=SimpleNamespace(draft_token_num=4),
     )
+    logical = torch.tensor([7, 8, 9, 10, 0, 0, 0, 0], device=device)
+    qsa = bridge._fill_qsa_like_native(
+        forward_batch=batch,
+        positions=logical,
+        pool=SimpleNamespace(req_to_token=h.table),
+        block_size=64,
+        compress_ratio=4,
+        live_bs=1,
+        bs=2,
+        num_tokens=8,
+        indexer_budget=2048,
+        ctx_len=h.capacity,
+        buffers=graph,
+    )
+    md = qsa.aiter_indexer
+    assert md.verify
+    assert md.page_table.data_ptr() == graph.aiter_indexer.page_table.data_ptr()
+    assert md.state_slots.tolist() == [23, 16, 17, 18, 0, 0, 0, 0]
+    assert md.seq_lens.tolist() == [8, 9, 10, 11, 0, 0, 0, 0]
+    current = h.random(8)
+    out = ai.select(h.indexer, h.state, md, current, positions(logical))
+    h.check(out, torch.cat((h.accepted, current[:4])), 7, 4, padding=4)
 
-    def no_iteration(self):
-        raise AssertionError("Device lengths must not be iterated on the CPU")
 
-    monkeypatch.setattr(torch.Tensor, "__iter__", no_iteration)
-    assert _packed_prefill_lengths(batch, 1, 3) is None
+def test_mixed_requests_keep_distinct_rings_and_compressed_pages(device):
+    h = History(device)
+    h.table[5].copy_(torch.arange(64, 64 + h.capacity, device=device))
+    requests = torch.tensor([2, 1, 5], dtype=torch.int32, device=device)
+    current = h.random(17)
+    logical = torch.cat(
+        (torch.arange(7, device=device), torch.arange(10, device=device))
+    )
+    qsa = Qwen4ExpQSAMetadata(
+        block_tables=h.table[requests.long(), ::64] // 64,
+        slot_mapping=torch.cat((h.table[2, :7], h.table[5, :10])).long(),
+        compressed_slot_mapping=torch.empty(17, dtype=torch.int64, device=device),
+        token_to_req=torch.tensor([0] * 7 + [2] * 10, dtype=torch.int32, device=device),
+        logical_positions=logical,
+        seq_lens=torch.tensor([7, 0, 10], dtype=torch.int32, device=device),
+        max_seq_len=h.capacity,
+    )
+    md = ai.prefill_metadata(qsa, requests, h.table, (7, 0, 10), (0, 0, 0))
+    out = ai.select(h.indexer, h.state, md, current, positions(logical))
+    h.check(out[:7], current[:7], 0, 7)
+    h.request_id = 5
+    h.check(out[7:], current[7:], 0, 10)
+    requests = requests[[0, 2]]
+    next_qk = h.random(8)
+    logical = torch.cat(
+        (torch.arange(7, 11, device=device), torch.arange(10, 14, device=device))
+    )
+    qsa = Qwen4ExpQSAMetadata(
+        block_tables=h.table[requests.long(), ::64] // 64,
+        slot_mapping=torch.cat((h.table[2, 7:11], h.table[5, 10:14])).long(),
+        compressed_slot_mapping=torch.empty(8, dtype=torch.int64, device=device),
+        token_to_req=torch.tensor([0] * 4 + [1] * 4, dtype=torch.int32, device=device),
+        logical_positions=logical,
+        seq_lens=torch.tensor([11, 14], dtype=torch.int32, device=device),
+        max_seq_len=h.capacity,
+    )
+    md = ai.decode_metadata(qsa, requests, verify=True)
+    out = ai.select(h.indexer, h.state, md, next_qk, positions(logical))
+    h.request_id = 2
+    h.check(out[:4], torch.cat((current[:7], next_qk[:4])), 7, 4)
+    h.request_id = 5
+    h.check(out[4:], torch.cat((current[7:], next_qk[4:])), 10, 4)
