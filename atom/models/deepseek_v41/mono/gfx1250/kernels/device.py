@@ -648,8 +648,9 @@ _FAIL = _threading.local()
 
 
 def fail_ctx(stop=None, peers=(), gen=None):
-    """The traced body's failure closure: stop, this rank's STOP word (an i64 address; zeroed once, at construction),
-    peers, every rank's (this one's included), gen, the launch's generation (i32, never 0), the value a timeout writes
+    """The traced body's failure closure: stop, a function giving this rank's STOP word's address (i64; the word zeroed
+    once, at construction; evaluated only in a slow / timed-out poll: no address held live across the kernel), peers,
+    the functions giving every rank's (this one's included), gen, the launch's generation (i32, never 0), the value a timeout writes
     (which step failed). fail_ctx() ends it."""
     _FAIL.c = None if stop is None else (stop, tuple(peers), gen)
 
@@ -667,7 +668,7 @@ def _stop_due(prev, t0):
     r = prev
     if fx.const_expr(fc is not None):
         if unlikely(clock() - t0 > fx.Int64(FAST_TICKS)):   # (c1 code size: off the hot path, never past 100 us in c1 serving)
-            r = gload(fc[0], fx.Int32, scope="system")
+            r = gload(fc[0](), fx.Int32, scope="system")
     return r
 
 
@@ -678,7 +679,7 @@ def _stop_mark(failed):
     if fx.const_expr(fc is not None):
         if unlikely(failed):   # (a timeout: off the hot path)
             for a in fc[1]:
-                gstore(a, fc[2], scope="system")
+                gstore(a(), fc[2], scope="system")
 
 
 @_ASTR.transform

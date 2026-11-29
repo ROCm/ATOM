@@ -278,9 +278,9 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         hx.NB16 = True
         wv = hx.nb_enter(HWOFF)
         recv = [recv0, recv1, recv2, recv3]
-        stops = [r + i64(STOP_OFF) for r in recv]
         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
         # (failure closure) a poll timing out in this launch stops every rank's later polls; the host fails the run
+        stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(4)]   # (re-read in the slow path only)
         hx.fail_ctx(stops[rank], stops, tep | fx.Int32(-2147483648))
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
