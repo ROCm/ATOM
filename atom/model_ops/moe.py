@@ -2103,6 +2103,23 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
         layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+        # gfx1250: aiter may re-lay the pair IOD-placed in its own storage so
+        # each workgroup reads its own IOD's memory. Triton decode views and
+        # EPLB's expert-major migration read the shuffled layout, so they keep it.
+        if self.is_gfx1250 and not (
+            self.use_triton_decode
+            or getattr(get_current_atom_config(), "eplb_enable", False)
+        ):
+            from aiter.ops.flydsl import iod_locality
+
+            if iod_locality.mode():
+                if self.is_guinterleave:
+                    iod_locality.place_w13(
+                        layer.w13_weight, layer.w13_weight_scale, self.num_experts
+                    )
+                iod_locality.place_w2(
+                    layer.w2_weight, layer.w2_weight_scale, self.num_experts
+                )
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside
