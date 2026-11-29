@@ -52,11 +52,13 @@ impl PolicyFactory {
                 max_tree_size,
                 stay_margin,
                 busy_tokens,
+                idle_load_cost,
             } => Arc::new(AgenticPolicy::new(AgenticConfig {
                 cost: AgenticCost {
                     request_token_equivalent: *request_token_equivalent,
                     stay_margin: *stay_margin,
                     busy_tokens: *busy_tokens,
+                    idle_load_cost: *idle_load_cost,
                 },
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
@@ -196,6 +198,7 @@ mod tests {
                     max_tree_size: 500,
                     stay_margin: 0,
                     busy_tokens: 0,
+                    idle_load_cost: None,
                 },
             ),
             (

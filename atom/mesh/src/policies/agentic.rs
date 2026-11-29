@@ -29,7 +29,8 @@ const TEXT_BYTES_PER_TOKEN: usize = 4;
 ///
 /// `uncached_tokens` counts what a worker would load from a store at the store's
 /// weight and load cost, until every candidate has `busy_tokens` queued: from
-/// there a load counts in full and costs one token.
+/// there a load counts in full and costs one token. A worker with no request in
+/// flight takes a load at `idle_load_cost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgenticCost {
     /// Cost of one in-flight request, in tokens. The engine's `least_tokens`
@@ -52,6 +53,15 @@ pub struct AgenticCost {
     /// weight and load cost, which hold a request on the worker whose device has
     /// its prefix while queues are short. Default: 0, never.
     pub busy_tokens: u64,
+    /// What a store load costs on a worker with no request in flight, in place of
+    /// the store's load cost. Data-parallel ranks step together and a step takes as
+    /// long as its fullest rank's batch: a request queued behind another on the
+    /// rank that holds its prefix lengthens the step for every rank, while a rank
+    /// with nothing to do would take it for the price of the load. With a request
+    /// in flight on every rank there is no such rank, and the store's load cost
+    /// keeps each request where its prefix is. Default: `None`, the store's load
+    /// cost always.
+    pub idle_load_cost: Option<u32>,
 }
 
 impl Default for AgenticCost {
@@ -60,6 +70,7 @@ impl Default for AgenticCost {
             request_token_equivalent: 512,
             stay_margin: 0,
             busy_tokens: 0,
+            idle_load_cost: None,
         }
     }
 }
@@ -386,6 +397,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
                     // One token keeps a tie on the worker whose device holds the prefix.
                     let load_cost = provider.store_load_cost();
                     let load_cost = if busy { load_cost.min(1) } else { load_cost };
+                    // A worker with no unfinished prefill takes a load at the idle load cost.
+                    let idle_load_cost = self.cost.idle_load_cost.filter(|_| !busy);
+                    let load_cost_on = |worker: &dyn Worker| match idle_load_cost {
+                        Some(idle) if worker.load() == 0 => idle,
+                        _ => load_cost,
+                    };
                     let cached = provider.cached_tokens(tokens, workers, &pooled).await;
                     // A store that does not answer (its lookup timed out, or its breaker
                     // is open) is taken to hold the longest prefix on a device, which the
@@ -399,8 +416,8 @@ impl LoadBalancingPolicy for AgenticPolicy {
                         .zip(&cached)
                         .map(|(&pooled, &cached)| Some(cached.unwrap_or(known).max(pooled?)))
                         .collect();
-                    let credited = (device.iter().zip(&pooled).zip(&held)).map(
-                        |((&device, &pooled), &held)| {
+                    let credited = (device.iter().zip(&pooled).zip(&held).zip(workers)).map(
+                        |(((&device, &pooled), &held), worker)| {
                             let (device, pooled, held) = (device?, pooled?, held?);
                             let weighed = device
                                 + copied(device, pooled)
@@ -411,7 +428,11 @@ impl LoadBalancingPolicy for AgenticPolicy {
                             // holds them all for one that held the conversation earlier and
                             // has a slightly shorter queue.
                             let loads = held > pooled;
-                            let cost = if loads { load_cost } else { 0 };
+                            let cost = if loads {
+                                load_cost_on(worker.as_ref())
+                            } else {
+                                0
+                            };
                             Some(weighed.min(held.saturating_sub(cost)))
                         },
                     );
@@ -998,6 +1019,52 @@ mod tests {
         assert_eq!(decide(&busy_from(40), &workers, &info).await, stays);
         workers[0].release_prefill_tokens(60);
         workers[1].release_prefill_tokens(60);
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_no_request_in_flight_loads_at_the_idle_load_cost() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // b's device holds 98 of the 100 tokens; a's none, and its store the 98. At 1000
+        // a load a is credited nothing: the turn stays on b until b's queue is 98 ahead
+        // of a's.
+        let stored = || Stored(vec![(0, Some(98)), (98, Some(98))].into(), 1.0, 1000);
+        let idle_at = |idle_load_cost| {
+            let cost = AgenticCost {
+                request_token_equivalent: 10,
+                idle_load_cost,
+                ..AgenticCost::default()
+            };
+            let policy = AgenticPolicy::new(AgenticConfig {
+                cost,
+                eviction_interval_secs: 0,
+                ..AgenticConfig::default()
+            });
+            policy.set_kv_events(Arc::new(stored()));
+            policy
+        };
+        let stays = (Some(1), "hit", Some(0.98), Some(2));
+        let moves = (Some(0), "relocate", Some(0.98), Some(2));
+        // b has a request in flight and 11 tokens queued: 23 with the 2 it computes.
+        workers[1].increment_load();
+        workers[1].charge_prefill_tokens(11);
+        assert_eq!(decide(&idle_at(None), &workers, &info).await, stays);
+        // a has nothing in flight: at 20 a load it computes 2 and pays 20, 22 in all.
+        assert_eq!(decide(&idle_at(Some(20)), &workers, &info).await, moves);
+        // Two tokens fewer queued on b and the turn stays where the device holds it.
+        workers[1].release_prefill_tokens(2);
+        assert_eq!(decide(&idle_at(Some(20)), &workers, &info).await, stays);
+        workers[1].charge_prefill_tokens(2);
+        // With a request in flight on a as well, its load keeps the store's price.
+        workers[0].increment_load();
+        assert_eq!(decide(&idle_at(Some(20)), &workers, &info).await, stays);
+        workers[0].decrement_load();
+        workers[1].decrement_load();
+        workers[1].release_prefill_tokens(11);
     }
 
     #[tokio::test]

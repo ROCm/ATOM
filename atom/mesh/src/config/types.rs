@@ -472,6 +472,10 @@ pub enum PolicyConfig {
         /// 0, never)
         #[serde(default)]
         busy_tokens: u64,
+        /// What a store load costs on a worker with no request in flight, in place
+        /// of the store's load cost (default: unset, the store's load cost always)
+        #[serde(default)]
+        idle_load_cost: Option<u32>,
     },
 
     /// Lowest outstanding decode load at `url@rank`. By `order`: reserved KV tokens
@@ -1110,6 +1114,7 @@ mod tests {
                 max_tree_size: 67108864,
                 stay_margin: 0,
                 busy_tokens: 0,
+                idle_load_cost: None,
             }
         ));
     }

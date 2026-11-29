@@ -664,6 +664,7 @@ mod tests {
             max_tree_size: 500,
             stay_margin: 0,
             busy_tokens: 0,
+            idle_load_cost: None,
         });
         registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
         registry.set_kv_events(Arc::new(AllHit));

@@ -102,6 +102,7 @@ impl ConfigValidator {
                 max_tree_size,
                 stay_margin: _,
                 busy_tokens: _,
+                idle_load_cost: _,
             } => {
                 if *eviction_interval_secs == 0 {
                     return Err(ConfigError::InvalidValue {
@@ -772,6 +773,7 @@ mod tests {
             max_tree_size: 1000,
             stay_margin: 0,
             busy_tokens: 0,
+            idle_load_cost: None,
         };
         let pd = |main: PolicyConfig, prefill, decode| {
             let mode = RoutingMode::PrefillDecode {
