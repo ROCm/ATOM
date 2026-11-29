@@ -116,6 +116,43 @@ def fp4_score(sm, k, l, kv, ksc, rel_q=None, qb=None):
 
 
 
+def fp4_ldq(k, qb, sm, l):
+    """(S5 tqreg) row slot k's operands, both head tiles: the query (fp4_score's qb path loads) + its E8M0 scale dword
+    and the lane's 8 head weights (v4: prefetched with the query -- v3 left them as per-row reloads past the prefetch)."""
+    return [(hx.lload(qb + (k * (HEADS * DIM) + mi * 16 * 64), I32, 4), hx.lload(qb + (k * (HEADS * DIM) + mi * 16 * 64 + 32), I32, 4),
+             hx.lload(sm + O_Q + k * (HEADS * DIM) + QS_OFF + (mi * 16 + l % 16) * 4, I32),
+             hx.lload(sm + O_W + k * (HEADS * 4) + (mi * 16 + (l // 16) * 8) * 4, F32, 8))
+            for mi in range(2)]
+
+
+def fp4_score_pipe(sm, k, l, kv, ksc, qq, nxt):
+    """(S5 tqreg) fp4_score with row k's query already loaded (qq): both WMMAs, then nxt() (the next row's query loads,
+    fenced), then the same relu / fma chains in the same order. Returns (score, nxt's result)."""
+    accs = []
+    hws = []
+    for mi in range_constexpr(2):
+        q0, q1, qsc, hw_ = qq[mi]
+        z = I32(0)
+        qv = fx.Vector.from_elements([q0[e] for e in range(4)] + [q1[e] for e in range(4)] + [z] * 8, I32)
+        hws.append(hw_)
+        accs.append(hx.wmma_f4f4(qv, qsc, kv, ksc, fx.Vector.filled(8, 0.0, F32)))
+    nq = None
+    if nxt is not None:
+        hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
+        nq = nxt()
+        hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
+    se = F32(0.0)
+    so = F32(0.0)
+    for mi in range_constexpr(2):
+        acc = accs[mi]
+        hw = hws[mi]
+        for p_ in range_constexpr(4):
+            se = fma(fx.max(acc[2 * p_], F32(0.0)), hw[2 * p_], se)
+            so = fma(fx.max(acc[2 * p_ + 1], F32(0.0)), hw[2 * p_ + 1], so)
+    sc = se + so
+    return sc + sc.shuffle_xor(16, 32), nq
+
+
 def i64(x):
     return fx.Int64(x)
 
@@ -447,14 +484,15 @@ def stage_score_grouped(c):
         qb = (zr + qlane) + sm
         rlo = col      # (row r's ilog / ibmax column: + ilw / ilw // 8 a row from one VGPR each, not TR uniform SGPRs)
         rbo = col // 8
+        qn = fp4_ldq(0, qb, sm, l) if c["ifp4"] else None   # (S5 tqreg) row 0's query, before the row loop
         for r in range_constexpr(TR):
             if fx.const_expr(r > 0):
                 rlo = rlo + ilwv
                 rbo = rbo + ilw8v
             cx = cxv[r]
             bd = bdv[r]
-            if fx.const_expr(c["ifp4"]):
-                sc = fp4_score(sm, r, l, kb, ks, qb=qb)
+            if fx.const_expr(c["ifp4"]):   # (S5 tqreg) row r + 1's query loaded past row r's WMMAs, before its chains
+                sc, qn = fp4_score_pipe(sm, r, l, kb, ks, qn, (lambda rr=r + 1: fp4_ldq(rr, qb, sm, l)) if r + 1 < TR else None)
             else:
                 tot = F32(0.0)
                 for mi in range_constexpr(2):
