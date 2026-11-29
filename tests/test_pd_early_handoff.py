@@ -31,6 +31,7 @@ from test_pd_chunked_transfer import (
     publish,
 )
 
+from atom.entrypoints.openai.pd_handoff import chunked_receive_capability
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 
 TRANSFER = "early-xfer"
@@ -1724,7 +1725,7 @@ def test_a_d_without_a_mooncake_consumer_declares_no_receive(monkeypatch, api):
     cfg, sub = _config("kv_consumer")
     sub["kv_connector"] = "moriio"
     _engine(api, monkeypatch, cfg=cfg)
-    cap = api.chunked_receive_capability(cfg)
+    cap = chunked_receive_capability(cfg)
     assert cap["accepts"] is False and "Mooncake" in cap["reason"]
 
 
