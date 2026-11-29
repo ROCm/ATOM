@@ -5,15 +5,19 @@
 
 import functools
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import torch
 import triton
 import triton.language as tl
 
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 
 RING_SLOTS = 8
 SELECTION_WIDTH = 2051
+_SPLIT_MIN_ROWS = 2048
+_SPLIT_MIN_KEYS_PER_ROW = 32768
 
 
 @functools.cache
@@ -503,52 +507,101 @@ def select(indexer, state, metadata, hidden, positions, rows=None, *, out=None):
     return result
 
 
+def _worth_splitting(seq_lens, extend_lens):
+    rows = sum(extend_lens)
+    keys = sum(e * (2 * s - e + 1) for s, e in zip(seq_lens, extend_lens)) // 8
+    return rows >= _SPLIT_MIN_ROWS and keys >= _SPLIT_MIN_KEYS_PER_ROW * rows
+
+
+def _indexer_tp_group():
+    from aiter.dist.parallel_state import get_tp_group
+
+    return get_tp_group()
+
+
+def _prefill_split_group(metadata):
+    # HC SP and indexer query sharding have separate policies, as in SGLang.
+    if (
+        not isinstance(metadata, PrefillMetadata)
+        or not envs.ATOM_QSA_AITER_SPLIT_INDEXER
+        or torch.compiler.is_compiling()
+        or not _worth_splitting(metadata.seq_lens, metadata.extend_lens)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    group = _indexer_tp_group()
+    return group if group.world_size > 1 else None
+
+
+def _split_prefill(layer, metadata, hidden, positions, group, out=None):
+    rows = hidden.shape[0]
+    share = -(-rows // group.world_size)
+    padded = share * group.world_size
+    first = share * group.rank_in_group
+    gathered = (
+        out
+        if out is not None
+        else torch.empty(
+            (padded, SELECTION_WIDTH), dtype=torch.int32, device=hidden.device
+        )
+    )
+    select(
+        layer.indexer,
+        layer.aiter_indexer_state,
+        metadata,
+        hidden,
+        positions,
+        SimpleNamespace(start=first, chunk=share),
+        out=gathered,
+    )
+    if padded > rows:
+        gathered[rows:].fill_(-1)
+    # NCCL supports an in-place all-gather when the input is this rank's
+    # slice of the destination. These are already-expanded int32 token IDs.
+    local = gathered[first : first + share]
+    comm = group._pynccl_comm(local.dtype)
+    if comm is not None:
+        comm.all_gather(gathered, local)
+    else:
+        torch.distributed.all_gather_into_tensor(
+            gathered, local, group=group.device_group
+        )
+    return gathered[:rows]
+
+
 def select_tokens(layer, qsa, hidden, positions, rows=None, out=None):
+    # `rows` describes the caller's HC partition. It does not decide whether
+    # the complete indexer splits its score/top-k work.
+    del rows
+    group = _prefill_split_group(qsa.aiter_indexer)
     direct_out = None
     if out is not None:
         if out.shape[0] != hidden.shape[0] or out.shape[1] < SELECTION_WIDTH:
             raise ValueError("AITER QSA output must have at least 2051 columns")
         out = out[:, :SELECTION_WIDTH]
         if (
-            rows is None
-            and isinstance(qsa.aiter_indexer, PrefillMetadata)
+            isinstance(qsa.aiter_indexer, PrefillMetadata)
             and out.dtype == torch.int32
             and out.device == hidden.device
             and out.is_contiguous()
+            and (group is None or hidden.shape[0] % group.world_size == 0)
         ):
             direct_out = out
-    selected = select(
-        layer.indexer,
-        layer.aiter_indexer_state,
-        qsa.aiter_indexer,
-        hidden,
-        positions,
-        rows,
-        out=direct_out,
-    )
+    if group is None:
+        selected = select(
+            layer.indexer,
+            layer.aiter_indexer_state,
+            qsa.aiter_indexer,
+            hidden,
+            positions,
+            out=direct_out,
+        )
+    else:
+        selected = _split_prefill(
+            layer, qsa.aiter_indexer, hidden, positions, group, out=direct_out
+        )
     if direct_out is not None:
         return selected
-    if rows is not None:
-        from atom.model_ops.qwen4_exp.ops.qsa import qsa_expand_block_indices
-
-        end = min(rows.start + rows.chunk, rows.num_tokens)
-        groups = torch.div(
-            selected[rows.start : end, 3:2048:4], 4, rounding_mode="floor"
-        )
-        if groups.shape[0] < rows.chunk:
-            groups = torch.nn.functional.pad(
-                groups, (0, 0, 0, rows.chunk - groups.shape[0]), value=-1
-            )
-        groups = rows.gather(groups)[: rows.num_tokens]
-        selected = qsa_expand_block_indices(
-            groups,
-            qsa.logical_positions,
-            qsa.seq_lens,
-            qsa.token_to_req,
-            4,
-            2048,
-            output_width=SELECTION_WIDTH,
-        )
     if out is not None:
         out.copy_(selected)
         return out

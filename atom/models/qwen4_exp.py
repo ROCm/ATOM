@@ -803,16 +803,33 @@ class _SequenceParallel:
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
-        out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+        x = x.contiguous()
+        out = self.group.all_gather(
+            x, use_custom=self._custom_comm(x, gather=True), dim=0
+        )
         return out[: self.num_tokens] if self.pad else out
+
+    def _custom_comm(self, x: torch.Tensor, *, gather: bool) -> bool:
+        if (
+            not envs.ATOM_QWEN4_EXP_SP_CUSTOM_COMM
+            or not x.is_cuda
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            return False
+        device_comm = getattr(self.group, "device_communicator", None)
+        custom = getattr(device_comm, "ca_comm", None)
+        if custom is None or custom.disabled:
+            return False
+        return custom.should_custom_ag(x) if gather else custom.should_custom_rs(x, 0)
 
     def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
         """Per-rank partial sums over all `[T, ...]` rows -> summed local rows;
         over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
         if self.sdma is not None:
             return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
+        partial = _pad_rows(x.contiguous(), self.pad)
         return self.group.reduce_scatter_tensor(
-            _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
+            partial, use_custom=self._custom_comm(partial, gather=False), dim=0
         )
 
     @staticmethod

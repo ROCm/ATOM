@@ -318,39 +318,156 @@ def test_request_slot_reuse_and_aligned_prefix_hit(device):
 
 
 @pytest.mark.parametrize("tp", (2, 4))
-def test_prefill_row_shards_and_attention_output_view(device, tp):
+@pytest.mark.parametrize("width", (2051, 4099))
+def test_hc_sp_keeps_complete_indexer_replicated(device, monkeypatch, tp, width):
+    monkeypatch.setenv("ATOM_QSA_AITER_SPLIT_INDEXER", "0")
     h = History(device)
     count = 2055
     qsa = h.qsa(0, count)
-    md = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
-    qsa.aiter_indexer = md
+    qsa.aiter_indexer = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
+    layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
     current = h.random(count)
     coords = positions(qsa.logical_positions)
-    chunk = math.ceil(count / tp)
-    shards = []
-    for rank in range(tp):
-        rows = SimpleNamespace(start=rank * chunk, chunk=chunk, num_tokens=count)
-        partial = ai.select(h.indexer, h.state, md, current, coords, rows)
-        groups = partial[rows.start : min(rows.start + chunk, count), 3:2048:4] // 4
-        shards.append(
-            torch.nn.functional.pad(groups, (0, 0, 0, chunk - len(groups)), value=-1)
-        )
-    gathered = torch.cat(shards)
+    buffer = torch.full((count, width), -99, dtype=torch.int32, device=device)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("HC SP must not introduce indexer communication")
+
+    monkeypatch.setattr(ai, "_indexer_tp_group", unexpected)
+    rows = SimpleNamespace(
+        start=math.ceil(count / tp),
+        chunk=math.ceil(count / tp),
+        num_tokens=count,
+        gather=unexpected,
+    )
+    prefill, decode = ai._apis()
+    ranges = []
+
+    def checked_prefill(*args, **kwargs):
+        ranges.append(kwargs["row_range"])
+        if width == 2051:
+            assert kwargs["out"].data_ptr() == buffer.data_ptr()
+        return prefill(*args, **kwargs)
+
+    monkeypatch.setattr(ai, "_apis", lambda: (checked_prefill, decode))
+    out = ai.select_tokens(layer, qsa, current, coords, rows=rows, out=buffer)
+    assert ranges == [(0, count)]
+    h.check(out, current, 0, count)
+    assert out.data_ptr() == buffer.data_ptr()
+    assert bool((buffer[:, 2051:] == -99).all())
+
+
+@pytest.mark.parametrize(
+    "seq,extend,expected",
+    (
+        (12000, 12000, False),
+        (1048576, 1024, False),
+        (132092, 2048, False),
+        (132096, 2048, True),
+        (262140, 262140, False),
+        (262144, 262144, True),
+    ),
+)
+def test_indexer_split_cost_gate(seq, extend, expected):
+    assert ai._worth_splitting((seq,), (extend,)) is expected
+
+
+def test_indexer_split_policy_is_independent_and_eager_only(monkeypatch):
+    metadata = object.__new__(ai.PrefillMetadata)
+    metadata.seq_lens = (132096,)
+    metadata.extend_lens = (2048,)
+    group = SimpleNamespace(world_size=2)
+    monkeypatch.setattr(ai, "_indexer_tp_group", lambda: group)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setenv("ATOM_QSA_AITER_SPLIT_INDEXER", "0")
+    assert ai._prefill_split_group(metadata) is None
+    monkeypatch.setenv("ATOM_QSA_AITER_SPLIT_INDEXER", "1")
+    assert ai._prefill_split_group(metadata) is group
+    metadata.seq_lens = metadata.extend_lens = (12000,)
+    assert ai._prefill_split_group(metadata) is None
+    metadata.seq_lens, metadata.extend_lens = (132096,), (2048,)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert ai._prefill_split_group(metadata) is None
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert ai._prefill_split_group(metadata) is None
+
+
+@pytest.mark.parametrize("tp", (2, 4))
+@pytest.mark.parametrize("count", (2055, 2056))
+def test_opt_in_indexer_split_gathers_expanded_tokens(device, monkeypatch, tp, count):
+    monkeypatch.setenv("ATOM_QSA_AITER_SPLIT_INDEXER", "1")
+    # Exercise the split on small tensors; the production threshold is checked above.
+    monkeypatch.setattr(ai, "_worth_splitting", lambda *args: True)
+    h = History(device)
+    qsa = h.qsa(0, count)
+    qsa.aiter_indexer = ai.prefill_metadata(qsa, h.requests, h.table, (count,), (0,))
+    current = h.random(count)
+    coords = positions(qsa.logical_positions)
+    expected = ai.select(h.indexer, h.state, qsa.aiter_indexer, current, coords)
     layer = SimpleNamespace(indexer=h.indexer, aiter_indexer_state=h.state)
-    buffer = torch.full((count, 4099), -99, dtype=torch.int32, device=device)
+    share = math.ceil(count / tp)
+    buffer = torch.full((count, 2051), -99, dtype=torch.int32, device=device)
+    calls = []
     for rank in range(tp):
 
-        def gather(local, rank=rank):
-            assert torch.equal(local, shards[rank])
-            return gathered
+        def gather(output, local, rank=rank):
+            first, end = rank * share, min((rank + 1) * share, count)
+            assert local.shape == (share, 2051) and local.dtype == torch.int32
+            assert local.data_ptr() == output.data_ptr() + first * 2051 * 4
+            assert torch.equal(local[: end - first], expected[first:end])
+            output[:count].copy_(expected)
+            calls.append(rank)
 
-        rows = SimpleNamespace(
-            start=rank * chunk, chunk=chunk, num_tokens=count, gather=gather
+        group = SimpleNamespace(
+            world_size=tp,
+            rank_in_group=rank,
+            _pynccl_comm=lambda dtype, gather=gather: SimpleNamespace(
+                all_gather=gather
+            ),
         )
-        out = ai.select_tokens(layer, qsa, current, coords, rows=rows, out=buffer)
-        h.check(out, current, 0, count)
+        monkeypatch.setattr(ai, "_indexer_tp_group", lambda group=group: group)
+        # No HC rows are supplied: the indexer policy can split independently.
+        out = ai.select_tokens(layer, qsa, current, coords, out=buffer)
         assert out.data_ptr() == buffer.data_ptr()
-        assert bool((buffer[:, 2051:] == -99).all())
+        assert torch.equal(out, expected)
+    assert calls == list(range(tp))
+
+
+@pytest.mark.parametrize("enabled", (False, True))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.int32))
+def test_hc_custom_collective_gate(device, monkeypatch, enabled, dtype):
+    from atom.models.qwen4_exp import _SequenceParallel
+
+    monkeypatch.setenv("ATOM_QWEN4_EXP_SP_CUSTOM_COMM", str(int(enabled)))
+    custom = SimpleNamespace(
+        disabled=False,
+        should_custom_ag=lambda x: True,
+        should_custom_rs=lambda x, dim: True,
+    )
+    calls = []
+    sp = object.__new__(_SequenceParallel)
+    sp.num_tokens, sp.chunk, sp.pad, sp.sdma = 8, 4, 0, None
+    sp.group = SimpleNamespace(
+        device_communicator=SimpleNamespace(ca_comm=custom),
+        all_gather=lambda x, use_custom, dim: calls.append(("ag", use_custom)) or x,
+        reduce_scatter_tensor=lambda x, use_custom, dim: calls.append(
+            ("rs", use_custom)
+        )
+        or x,
+    )
+    x = torch.zeros((4, 2560), device=device, dtype=dtype)
+    sp.gather(x)
+    sp.scatter(torch.cat((x, x)))
+    expected = enabled and dtype == torch.bfloat16
+    assert calls == [("ag", expected), ("rs", expected)]
+    custom.disabled = True
+    assert not sp._custom_comm(x, gather=True)
+    custom.disabled = False
+    custom.should_custom_ag = lambda x: False
+    custom.should_custom_rs = lambda x, dim: False
+    assert not sp._custom_comm(x, gather=True)
+    assert not sp._custom_comm(x, gather=False)
 
 
 @pytest.mark.parametrize(

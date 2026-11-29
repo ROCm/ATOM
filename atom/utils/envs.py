@@ -443,6 +443,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Complete MI308X/80-CU QSA indexers in the SGLang plugin. Reuse the host
     # compressed pool and keep eight pending keys per request; opt in at launch.
     "ATOM_QSA_AITER_INDEXER": lambda: _flag_env("ATOM_QSA_AITER_INDEXER", "0"),
+    # Independent of HC SP: permit long eager prefill query-row splitting,
+    # then gather expanded token IDs. Short contexts keep replicated selection.
+    "ATOM_QSA_AITER_SPLIT_INDEXER": lambda: _flag_env(
+        "ATOM_QSA_AITER_SPLIT_INDEXER", "0"
+    ),
     # Split the routed experts by phase: FlyDSL fused_moe on prefill, the Triton
     # /gluon GUGU kernel on decode. Needs ATOM_USE_TRITON_MOE=1 (it narrows that
     # flag, it cannot enable Triton on its own) plus gfx1250 + SiLU, because it
@@ -1178,6 +1183,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overlapped with the hyper-connections. gfx942 only; needs mori with CCO
     # SDMA, FlyDSL and aiter's SdmaComm (fallback: docs/environment_variables.md).
     "ATOM_QWEN4_EXP_SP_SDMA": lambda: _flag_env("ATOM_QWEN4_EXP_SP_SDMA", "0"),
+    # Prefer supported AITER custom collectives for HC SP; unsupported shapes
+    # and int32 selection IDs retain RCCL. Separate from the SDMA transport.
+    "ATOM_QWEN4_EXP_SP_CUSTOM_COMM": lambda: _flag_env(
+        "ATOM_QWEN4_EXP_SP_CUSTOM_COMM", "0"
+    ),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
