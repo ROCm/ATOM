@@ -41,6 +41,7 @@ from atom.model_ops.qwen4_exp.ops.ple import (
     fp8_embedding_lookup,
     ple_gate,
     sharded_table_lookup,
+    write_ple_checkpoint_windows,
 )
 from atom.model_ops.qwen4_exp.ple_host_table import (
     HostTableHooks,
@@ -724,6 +725,29 @@ class Qwen4ExpPLELayer(nn.Module):
             metadata.has_initial_state,
             metadata.num_accepted_tokens,
         )
+        # The step's state checkpoints, the targets its GDN layers write
+        # conv and SSM state for. A checkpoint inside the forward keeps the
+        # PLE windows of the same position beside them, or a request resuming
+        # there would continue from whatever the slot held before.
+        targets = getattr(metadata, "checkpoint_targets", None)
+        if targets is not None:
+            if metadata.num_accepted_tokens is not None:
+                raise RuntimeError(
+                    "PLE state checkpoints reserved for a speculative step; "
+                    "only a prefill reserves them"
+                )
+            write_ple_checkpoint_windows(
+                input_ids,
+                normalized,
+                metadata.ngram_state,
+                metadata.conv_state,
+                metadata.query_start_loc,
+                targets["rows"],
+                targets["slots"],
+                targets["offs"],
+                history_width=self.ple_embedding.ngram_size - 1,
+                conv_state_len=self.conv_state_len,
+            )
         checkpoint_writer = getattr(self, "_state_checkpoint_writer", None)
         if checkpoint_writer is not None:
             checkpoint_writer(

@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A Qwen3.8 midstep checkpoint's PLE windows are the ones a forward ending
+there leaves.
+
+Under `ATOM_GDN_STATE_MIDSTEP=1` a prefill is not cut at its checkpoints: the
+GDN layers copy conv and SSM state out of the full-length forward, and the PLE
+layer writes its two windows for the same targets with
+`write_ple_checkpoint_windows`, sliced out of the step's tokens. If those
+windows differ from what `advance_ngram_state` and `dilated_causal_conv1d`
+leave in a slot when the forward really ends at the target, a request resuming
+from the checkpoint continues from a history its prefix never produced. Both
+arms copy the same bf16 rows and int64 ids, so the bar is bit-exactness.
+"""
+
+import pytest
+import torch
+
+if not torch.cuda.is_available():
+    pytest.skip(
+        "exercises the PLE convolution and n-gram kernels; needs a real GPU",
+        allow_module_level=True,
+    )
+
+from atom.model_ops.qwen4_exp.ops.ple import (
+    advance_ngram_state,
+    dilated_causal_conv1d,
+    write_ple_checkpoint_windows,
+)
+
+DEV = "cuda"
+EOS = 7
+CHANNELS = 48
+KERNEL, DILATION = 4, 3  # Qwen3.8: ple_conv_kernel_size 4, ngram_size 3
+HISTORY = (KERNEL - 1) * DILATION
+NGRAM = DILATION - 1
+NUM_SPEC = 3  # MTP widens both pools; a prefill reads and writes [0, width)
+SLOTS = 8
+
+
+def _pools():
+    conv = torch.zeros(
+        SLOTS, CHANNELS, HISTORY + NUM_SPEC, dtype=torch.bfloat16, device=DEV
+    )
+    ngram = torch.full((SLOTS, NGRAM + NUM_SPEC), EOS, dtype=torch.int64, device=DEV)
+    return conv, ngram
+
+
+def _i32(values):
+    return torch.tensor(values, dtype=torch.int32, device=DEV)
+
+
+def _step(ids, x, weight, conv, ngram, lens, src, dst, has):
+    """One prefill step of the PLE windows: what `forward_with_state` runs."""
+    starts = _i32([0] + torch.tensor(lens).cumsum(0).tolist())
+    src, dst = _i32(src), _i32(dst)
+    has = torch.tensor(has, dtype=torch.bool, device=DEV)
+    context = advance_ngram_state(
+        ids, starts, ngram, src, dst, has, EOS, history_width=NGRAM
+    )
+    out = dilated_causal_conv1d(x, weight, conv, starts, src, dst, has, DILATION)
+    return starts, context, out
+
+
+def _inputs(total, seed=0):
+    torch.manual_seed(seed)
+    ids = torch.randint(0, 1000, (total,), dtype=torch.int64, device=DEV)
+    x = torch.randn(total, CHANNELS, dtype=torch.bfloat16, device=DEV)
+    weight = torch.randn(CHANNELS, KERNEL, dtype=torch.bfloat16, device=DEV)
+    return ids, x, weight
+
+
+def _windows(conv, ngram, slot):
+    return conv[slot, :, :HISTORY].clone(), ngram[slot, :NGRAM].clone()
+
+
+def test_checkpoint_windows_match_a_forward_ending_there():
+    """Two rows in one step, so a row's tokens start past another's: an
+    interior target, one at the minimum offset and one at a row's end."""
+    lens = [70, 50]
+    ids, x, weight = _inputs(sum(lens))
+    conv, ngram = _pools()
+    starts, _, _ = _step(ids, x, weight, conv, ngram, lens, [0, 1], [0, 1], [0, 0])
+    # (row, slot, offset): row 0 at 64, row 1 at HISTORY and at its end.
+    targets = [(0, 4, 64), (1, 5, HISTORY), (1, 6, lens[1])]
+    rows, slots, offs = (_i32(col) for col in zip(*targets))
+    write_ple_checkpoint_windows(
+        ids,
+        x,
+        ngram,
+        conv,
+        starts,
+        rows,
+        slots,
+        offs,
+        history_width=NGRAM,
+        conv_state_len=HISTORY,
+    )
+
+    for row, slot, off in targets:
+        begin = sum(lens[:row])
+        ref_conv, ref_ngram = _pools()
+        _step(
+            ids[begin : begin + off],
+            x[begin : begin + off],
+            weight,
+            ref_conv,
+            ref_ngram,
+            [off],
+            [2],
+            [2],
+            [0],
+        )
+        got, want = _windows(conv, ngram, slot), _windows(ref_conv, ref_ngram, 2)
+        assert torch.equal(got[0], want[0]), f"conv window of row {row} at {off}"
+        assert torch.equal(got[1], want[1]), f"n-gram window of row {row} at {off}"
+
+    # The end target equals the runtime slot the step itself left behind.
+    got, want = _windows(conv, ngram, 6), _windows(conv, ngram, 1)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+def test_a_prefill_resumed_from_a_checkpoint_continues_bit_exactly():
+    """What the checkpoint is for: resuming at 64 gives the tokens after it
+    the outputs and the final windows of the uncut prefill."""
+    total, cut = 70, 64
+    ids, x, weight = _inputs(total, seed=1)
+    conv, ngram = _pools()
+    starts, _, full = _step(ids, x, weight, conv, ngram, [total], [0], [0], [0])
+    write_ple_checkpoint_windows(
+        ids,
+        x,
+        ngram,
+        conv,
+        starts,
+        _i32([0]),
+        _i32([3]),
+        _i32([cut]),
+        history_width=NGRAM,
+        conv_state_len=HISTORY,
+    )
+
+    _, context, resumed = _step(
+        ids[cut:], x[cut:], weight, conv, ngram, [total - cut], [3], [5], [1]
+    )
+    assert torch.equal(context[0], ids[cut - NGRAM : cut])
+    assert torch.equal(resumed, full[cut:])
+    got, want = _windows(conv, ngram, 5), _windows(conv, ngram, 0)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
