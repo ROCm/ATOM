@@ -1229,8 +1229,10 @@ def ffn_post_owner(c, TR):
     if (wq < TR) & (t % OC == 0):
         a = F32(0.0)
         z = F32(0.0)
+        V4 = [hx.lload(sm + 4096 + (wq * OC + 2 * kk) * 8, F32, 4, align=16) for kk in range(OC // 2)]   # (S2 rsum16)
+        sched_barrier()   # (S2 rsum16: the 16 reads stay issued before the adds)
         for kk in range_constexpr(OC // 2):
-            v4 = hx.lload(sm + 4096 + (wq * OC + 2 * kk) * 8, F32, 4, align=16)
+            v4 = V4[kk]
             a = a + v4[0]
             z = z + v4[1]
             a = a + v4[2]
