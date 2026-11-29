@@ -558,6 +558,11 @@ def apply_attn_res(
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Dispatch an opaque custom op whose CUDA implementation selects by architecture.
 
+    gfx1250 uses AITER's ``attn_res_gate(..., backend="arch")`` at every token
+    count. AITER selects Gluon TDM for supported inputs and Triton otherwise.
+    Other architectures, including gfx1250-strict, keep the inline Triton path.
+    This requires the architecture-mode API from ROCm/aiter#7789.
+
     ``out_norm_weight`` folds the caller's rmsnorm of the result into the kernel;
     the returned mixed output is then already normed and scaled by it.
     ``add_hidden2`` folds a second addend into the prefix (see the impl).

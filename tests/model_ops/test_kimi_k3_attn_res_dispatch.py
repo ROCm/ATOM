@@ -53,7 +53,9 @@ def _inputs(rows=3):
     return prefix, bank[:, 2:5], torch.empty(hidden, dtype=torch.float32)
 
 
-@pytest.mark.parametrize("architecture", ["gfx1250", "gfx950"])
+@pytest.mark.parametrize(
+    "architecture", ["gfx942", "gfx950", "gfx1250", "gfx1250-strict"]
+)
 def test_architecture_is_resolved_once(architecture):
     with _runtime(architecture) as runtime:
         assert runtime.module._USE_AITER_ATTN_RES == (architecture == "gfx1250")
@@ -61,20 +63,20 @@ def test_architecture_is_resolved_once(architecture):
         runtime.get_arch.return_value = (
             "gfx950" if architecture == "gfx1250" else "gfx1250"
         )
-        for rows in (1, 257):
+        for rows in (1, 256, 257, 512):
             prefix, bank, weight = _inputs(rows)
             runtime.gate.return_value = (torch.empty_like(prefix), prefix)
             runtime.module._apply_attn_res_impl(prefix, bank, weight, 1e-5)
         runtime.get_arch.assert_called_once_with()
         if architecture == "gfx1250":
-            assert runtime.gate.call_count == 2
+            assert runtime.gate.call_count == 4
             assert all(
                 call.kwargs["backend"] == "arch" for call in runtime.gate.call_args_list
             )
             runtime.launch.assert_not_called()
         else:
             runtime.gate.assert_not_called()
-            assert runtime.launch.call_count == 2
+            assert runtime.launch.call_count == 4
 
 
 @pytest.mark.parametrize("add_count", [0, 1, 2])
