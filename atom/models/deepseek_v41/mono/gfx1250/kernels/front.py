@@ -1460,10 +1460,11 @@ def mix_owner_g(c, TR):
         if j == 0:
             for rr in range_constexpr(TR):
                 hx.stx_dev(c["part2"] + i64((b * 8 + rr) * 32 + o) * 4, wsum[rr])
-    hx.wait_storecnt0()
-    hx.bar()
-    if t == 0:
-        hx.atomic_add(c["cnt2"], 1)
+    if c.get("bs", I32(0)) < I32(RCTA0):   # (S1 m2de) a router CTA's (helper) drain + count: at its UG-start barrier
+        hx.wait_storecnt0()
+        hx.bar()
+        if t == 0:
+            hx.atomic_add(c["cnt2"], 1)
 
 
 X8LO, X8LS = 220000, 250720   # (fx-v3) LDS (past the MoE / router / Sinkhorn areas): this CTA's x8 [TR][5120] and codes [TR][160] (+1024: rstd)

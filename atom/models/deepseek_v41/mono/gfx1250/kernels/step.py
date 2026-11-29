@@ -1130,11 +1130,21 @@ def layer_part(E, Ly, part):
                           tag=hx.epoch32(tep, Ly, 1), gate_pre=True, ne=RNE, **fpf,
                           **(dict(rflag=plog(FS.RFL_OFF) + i64(par) * 1024) if FS.RFLAG and not RTK else {})), TR)
     S.iprefetch(28, nl=31)
-    if b < FS.NOWN:   # every owner's mix partials: one copy of the code (it was inlined at 3 call sites, ~800
-        # instructions each); the router CTAs' after their router (R'' kept in LDS past the router's)
+    # (mixr2) the FFN mix partials (one call site): the owners but the x8 publishers (b % NRC == 0 below SC0) and the shared
+    # CTAs (SC0 ..), and for those, router CTAs RCTA0 .. RCTA0 + MXP + NSC - 1 after their router -- all from the owners'
+    # global Rout (mix_owner_g: the values ffn_post_owner kept in LDS; bit-identical); off the publishers' / shared UG's path
+    MXP = (MS.SC0 + MS.NRC - 1) // MS.NRC   # the x8 publishers below SC0
+    jm = b - FS.RCTA0
+    mown = (b < MS.SC0) & (b % MS.NRC != 0)
+    if mown | ((b >= FS.RCTA0) & (jm < MXP + MS.NSC)):
         tq7 = hx.opaque_v(fx.thread_idx.x)
-        FS.ffn_mix_owner(dict(t=tq7, b=b, sm=sm + FLO, fnh=ltab(fp, Ly, "fnh")(), fnl=ltab(fp, Ly, "fnl")(),
-                              part2=plog(P2F), cnt2=lc + i64(LY.MIX_POST)), TR)
+        if mown:   # (its own Rout stores, drained before its pflag: past a WGP$ acquire)
+            if tq7 < 32:
+                hx.acquire_se()
+            hx.bar()
+        FS.mix_owner_g(dict(t=tq7, b=mown.select(b, (jm < MXP).select(jm * MS.NRC, jm - MXP + MS.SC0)),
+                            fnh=ltab(fp, Ly, "fnh")(), fnl=ltab(fp, Ly, "fnl")(), Rq=fptr(fp, "Rout"), part2=plog(P2F),
+                            cnt2=lc + i64(LY.MIX_POST), bs=b), TR)   # (S1 m2de: bs -> the helpers' count deferred)
 
     # ---- (design 7) the FFN / MoE block per row (TileRT F0 / top-k wave 0 / H / I / G / G' / J)
     if fx.const_expr(not DRS):   # (anchor M) the code past here on a 256-byte boundary
@@ -1217,7 +1227,12 @@ def layer_part(E, Ly, part):
         if fx.const_expr(UD):   # (udir) the x8 row flags by wave 7 (idle in the top-k); the UG starts at this barrier
             hx.wait_flags(crr["xflag"], TR, crr["xtag"], w - 7, l, 10)
             crr = dict(crr, udir=1, rne=RNE)
+        hmx = (b >= FS.RCTA0) & (b - FS.RCTA0 < (MS.SC0 + MS.NRC - 1) // MS.NRC + MS.NSC)   # (S1 m2de) a helper mix's CTA
+        if hmx:
+            hx.wait_storecnt0()
         hx.bar()
+        if hmx & (t == 0):
+            hx.atomic_add(lc + i64(LY.MIX_POST), 1)
         if fx.const_expr(not UD):
             MS.moe_union(crr, moe_ids == "ids")
             MS.ug_union(crr, rr_ * MS.NRC + ss_, TR)
