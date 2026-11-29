@@ -1205,13 +1205,24 @@ def layer_part(E, Ly, part):
             MS.union_init(crr)
             hx.bar()
             tkp = plog(FS.TKP_OFF) + i64(par) * 1024
+            tkg = plog(26624) + i64(par) * 5120   # (tkgrp) 8 copies x 640 B a parity (free up to UGF 40960)
             if b == FS.TKCTA:
                 tkb = [hx.gload(ltab(fp, Ly, "gbias")() + i64(l + 32 * i) * 4, fx.Float32) for i in range(RNE // 32)]
                 FS.topk_v3(dict(t=t, b=b, w=w, l=l, sm=sm + FLO, scores=fptr(fp, "plog"), gbias=ltab(fp, Ly, "gbias")(),
-                                tag=hx.epoch32(tep, Ly, 1), ne=RNE, ktop=RTOPK, bias=tkb, ucnt=1, tkpub=tkp),
+                                tag=hx.epoch32(tep, Ly, 1), ne=RNE, ktop=RTOPK, bias=tkb, ucnt=1),
                            TR, MS.O_PID, MS.O_WTS, True)
+                hx.bar()   # (tkgrp) every row wave's picks in LDS
+                tg_ = hx.epoch32(tep, Ly, 1)
+                NPK = TR * RTOPK
+                for i_ in range_constexpr((-(-NPK // 8) * 8 + 31) // 32):   # (tkgrp) wave w: copy w, lane i -> pick pair i, 8 lanes a line
+                    pi_ = l + 32 * i_
+                    if pi_ < -(-NPK // 8) * 8:
+                        pc_ = fx.min(pi_, fx.Int32(NPK - 1))
+                        pv_ = fx.Vector.from_elements([hx.lload(sm + FLO + MS.O_PID + pc_ * 4, fx.Int32), tg_,
+                                                       hx.lload(sm + FLO + MS.O_WTS + pc_ * 4, fx.Int32), tg_], fx.Int32)
+                        hx.gstore_b128_dev(tkg + i64(w * 640) + i64(pi_) * 16, pv_)
             else:
-                FS.topk_take(dict(w=w, l=l, sm=sm + FLO, tkpub=tkp, tag=hx.epoch32(tep, Ly, 1)), TR * RTOPK, MS.O_PID, MS.O_WTS)
+                FS.topk_take(dict(w=w, l=l, sm=sm + FLO, tkpub=tkg + i64((b % 8) * 640), tag=hx.epoch32(tep, Ly, 1)), TR * RTOPK, MS.O_PID, MS.O_WTS)   # (tkgrp) copy b % 8
         else:
             tkb = [hx.gload(ltab(fp, Ly, "gbias")() + i64(l + 32 * i) * 4, fx.Float32) for i in range(RNE // 32)]   # (before the scores)
             if fx.const_expr(moe_ids == "ids"):

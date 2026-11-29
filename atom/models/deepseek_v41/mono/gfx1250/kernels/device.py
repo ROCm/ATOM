@@ -872,3 +872,10 @@ def wait_flags2(base_a, n_a, na_max, base_b, n_b, tag, w, l, site):
             bad = I32(0)
             for k in range_constexpr(KA + KB):
                 bad = bad | (ok[k] & (pg[k][1] != tag)).select(I32(1), I32(0))
+
+
+def gstore_b128_dev(addr, val):
+    """One non-atomic global_store_b128 with scope:SCOPE_DEV on the instruction (inline asm: the LLVM atomic store path
+    splits 16 B into two b64); visible to other CUs past the issuer's s_wait_storecnt 0, no fence / global_wb."""
+    llvm.inline_asm(None, [_v(fx.Int64(addr)), _v(val)], "global_store_b128 $0, $1, off scope:SCOPE_DEV", "v,v,~{memory}",
+                    has_side_effects=True)
