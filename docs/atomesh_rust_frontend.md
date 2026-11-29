@@ -67,6 +67,11 @@ the bottleneck.
   buffer; CoreManager's `_flush_stream_batch_fn` hook pushes the whole step in
   one PyO3 call, as the frontend-workers hub does. Each output thread (one per
   DP rank) flushes its own buffer.
+* **Token ids as bytes.** `submit` gets the prompt as its native-endian
+  32-bit ints in one `bytes`, read into the `array("i")` a `Sequence` keeps:
+  one copy, where a `list` is a Python int per token, built and unboxed again.
+  Everything Python does per request runs under the process's one GIL, so
+  that time per request is the frontend's ceiling at high concurrency.
 * **Abort on drop.** `Admission` stops a request whose client went away,
   whichever side of the submit that happens on: dropped after the submit, it
   calls `TokenBridge.abort`; dropped while the submit is still running, the

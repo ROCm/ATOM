@@ -5,6 +5,7 @@
 OpenAI server's, a request's sequences through CoreManager, its outputs back
 to Rust once per step, and abort."""
 
+import array
 import json
 import threading
 import types
@@ -177,6 +178,17 @@ def test_submit_hands_the_siblings_to_core_manager_with_the_routing_fields():
     assert bridge._seq_ids[7] == [s.id for s in seqs]
     assert bridge.engine.kwargs["parent_request_id"] == "r1"
     assert bridge.engine.kwargs["data_parallel_rank"] == 1
+
+
+def test_rusts_packed_token_ids_reach_preprocess_as_a_sequences_array():
+    """Rust passes the prompt as its native-endian 32-bit ints in one bytes
+    (`py_bridge.rs`); preprocessing gets the `array("i")` a Sequence keeps."""
+    bridge = _bridge()
+    ids = [1, 151645, 2**31 - 1]
+    assert bridge.submit(7, array.array("i", ids).tobytes(), {}) == 1
+    prompt = bridge.engine.prompt
+    assert isinstance(prompt, array.array) and prompt.typecode == "i"
+    assert list(prompt) == ids
 
 
 @pytest.mark.parametrize("affinity", ["1", "0"])

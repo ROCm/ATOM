@@ -30,9 +30,11 @@ request Rust does not know yet.
 
 from __future__ import annotations
 
+import array
 import json
 import logging
 import threading
+from collections.abc import Sequence
 from typing import Any
 
 from atom import SamplingParams, structured_output
@@ -112,7 +114,7 @@ class ChatFormat:
             and structured_output.available()
         )
 
-    def refuse_unheld_tool_calls(self, chat: dict[str, Any], token_ids: list[int]):
+    def refuse_unheld_tool_calls(self, chat: dict[str, Any], token_ids: Sequence[int]):
         """Refuse a chat whose tool calls the OpenAI server would hold to their
         schemas, decided as `configure_tool_call_grammar` decides it (Kimi-K3,
         with ATOM_TOOL_CALL_GRAMMAR and the structured-output backend): the
@@ -133,7 +135,7 @@ class ChatFormat:
         tools = request_tools(request)
         if not tools:
             return
-        tail = self.tokenizer.decode(token_ids[-32:]).rstrip()
+        tail = self.tokenizer.decode(list(token_ids[-32:])).rstrip()
         marker = self.dialect.prompt_open_marker
         starts_open = bool(marker and tail.endswith(marker))
         starts_open = starts_open or self.model_starts_in_reasoning
@@ -200,13 +202,25 @@ class TokenBridge:
     # Rust -> Python
     # ------------------------------------------------------------------
 
-    def submit(self, key: int, token_ids: list[int], params: dict[str, Any]) -> int:
+    def submit(
+        self, key: int, token_ids: bytes | list[int], params: dict[str, Any]
+    ) -> int:
         """Hand one tokenized request to the engine; how many sequences it
         made of it (``n``, or 1 where greedy sampling collapsed ``n``).
+
+        Rust passes ``token_ids`` as native-endian 32-bit ints in one
+        ``bytes``, read here into the ``array("i")`` a ``Sequence`` keeps (it
+        copies an array of its own type in one ``memcpy``). A ``list[int]``
+        would be one Python int per token, built and then unboxed again under
+        the GIL, and every request's time under the process's one GIL bounds
+        the Rust frontend's throughput. A list is still taken.
 
         A ``ValueError`` is the request's fault and reaches the client as 400;
         anything else is the server's.
         """
+        if isinstance(token_ids, bytes):
+            packed, token_ids = token_ids, array.array("i")
+            token_ids.frombytes(packed)
         if params.get("chat"):
             self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
         sampling = self._sampling_params(params)

@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyDict, PyList},
+    types::{PyBytes, PyDict, PyList},
 };
 use tracing::{debug, warn};
 
@@ -273,19 +273,26 @@ impl Dispatcher for BridgeDispatcher {
 
 /// Hand the request to Python; how many sequences it made of it (`n`, or 1
 /// where greedy sampling collapsed `n`).
+///
+/// The token ids go as their native-endian bytes, which `TokenBridge.submit`
+/// reads into the `array("i")` its sequences keep: one copy under the GIL,
+/// where a `list` would be a Python int per token built here and unboxed
+/// again there. Every request's time under the process's one GIL bounds the
+/// frontend's throughput.
 fn submit(
     bridge: &Py<PyAny>,
     key: u64,
     request: &BridgeRequest,
     stage: &Mutex<Stage>,
 ) -> Result<usize, EngineError> {
+    let token_bytes: &[u8] = bytemuck::cast_slice(&request.token_ids);
     let siblings = Python::attach(|py| {
         request
             .params(py)
             .and_then(|params| {
                 bridge
                     .bind(py)
-                    .call_method1("submit", (key, request.token_ids.as_slice(), params))?
+                    .call_method1("submit", (key, PyBytes::new(py, token_bytes), params))?
                     .extract::<usize>()
             })
             .map_err(|e| py_err_to_engine(py, &e))
