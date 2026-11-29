@@ -15,7 +15,9 @@ Each test runs against the Python model of the UMBP service and again against
 the real one when `mori_umbp_l1` is importable (`test_umbp_l1_pool.l1`).
 """
 
+import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -521,6 +523,8 @@ class TestPrefillEngine:
     def test_a_prefix_a_decode_rank_holds_is_copied_in_and_replayed(
         self, engine, seq_factory, monkeypatch
     ):
+        # The copy indexed at the top of the next pass (no wait within one).
+        monkeypatch.setenv("ATOM_POOL_COPY_INPASS_WAIT_MS", "0")
         prefill = engine(multi("kv_producer", "p"))
         bm = prefill.block_manager
         # A decode rank holds the previous turn: its prompt and what it
@@ -553,7 +557,9 @@ class TestPrefillEngine:
         # Under DP attention a pass that schedules nothing ends in a dummy step
         # on every rank, and on a producer that step is slow. A rank whose only
         # work is mid-copy, in a group with nothing else to run, waits for the
-        # copy instead (`Scheduler._await_arriving_copies`).
+        # copy instead (`Scheduler._await_arriving_copies`). Without the wait
+        # every pass has, which would land the copy first.
+        monkeypatch.setenv("ATOM_POOL_COPY_INPASS_WAIT_MS", "0")
         prefill = engine(multi("kv_producer", "p"))
         prefill.set_prefill_delayer(IdleGroupDelayer())
         bm = prefill.block_manager
@@ -569,6 +575,173 @@ class TestPrefillEngine:
         assert bm.kv.umbp.blocks_fetched == 6
         assert seq.prefix_cache_hit_tokens == 24
         assert (seq.replay.start, seq.replay.until) == (20, 24)
+
+    # --- the copy's hand-off: indexed in the pass that asked for it ---------
+
+    def loaded_producer(self, engine, monkeypatch, wait_ms, delayer=True):
+        """A prefill rank of a group under load, with or without the prefill
+        delayer (a P/D recipe may run without it: ATOM_ENABLE_PREFILL_DELAYER=0)."""
+        monkeypatch.setenv("ATOM_POOL_COPY_INPASS_WAIT_MS", str(wait_ms))
+        prefill = engine(multi("kv_producer", "p"))
+        if delayer:
+            prefill.set_prefill_delayer(BusyGroupDelayer())
+        return prefill
+
+    def previous_turn(self, engine, seq_factory):
+        decode = engine(multi("kv_consumer", "d")).block_manager
+        compute(decode, seq_factory(TOKENS[:24], block_size=BLOCK))
+
+    @pytest.mark.parametrize("delayer", [True, False])
+    def test_a_copy_is_indexed_and_its_request_scheduled_in_the_pass_that_asked(
+        self, engine, seq_factory, monkeypatch, caplog, delayer
+    ):
+        prefill = self.loaded_producer(engine, monkeypatch, 20, delayer=delayer)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch, seqs = prefill.schedule()
+
+        # One pass: copy started, waited for, indexed, hit and replayed.
+        assert seq.id in seqs and batch.total_tokens_num_prefill > 0
+        assert seq.prefix_cache_hit_tokens == 24
+        assert (seq.replay.start, seq.replay.until) == (20, 24)
+        # Every block of the hit is one the copy filled and the pool indexed.
+        chain = [bm.kv.block(block_id).hash for block_id in seq.block_table[:6]]
+        assert -1 not in chain
+        assert [bm.kv.lookup(h) for h in chain] == list(seq.block_table[:6])
+        assert bm.kv.umbp.blocks_fetched == 6
+        assert (bm.kv.umbp.fetches_indexed, bm.kv.umbp.fetches_indexed_same_pass) == (
+            1,
+            1,
+        )
+        (line,) = fetch_lines(caplog)
+        assert "ms until indexed), same pass, " in line
+        assert line.endswith(" ms to ask")
+
+    def test_switched_off_the_copy_is_indexed_by_the_next_pass(
+        self, engine, seq_factory, monkeypatch
+    ):
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=0)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+
+        _, seqs = prefill.schedule()
+        # Held back for the whole pass, with nothing of its own.
+        assert not seqs and not seq.block_table
+        assert seq.status == SequenceStatus.WAITING
+        land(bm, seq)  # the test's own polls stand in for the step
+        _, seqs = prefill.schedule()
+        assert seq.id in seqs and seq.prefix_cache_hit_tokens == 24
+        assert bm.kv.umbp.fetches_indexed_same_pass == 0
+
+    def test_the_log_says_how_many_passes_the_hand_off_took(
+        self, engine, seq_factory, monkeypatch, caplog
+    ):
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=0)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+        prefill.schedule()
+        deadline = time.monotonic() + 10
+        while not bm.kv.wait_fetch(seq.id, 0.01):
+            assert time.monotonic() < deadline
+
+        with caplog.at_level(logging.INFO, logger="atom"):
+            prefill.schedule()
+
+        (line,) = fetch_lines(caplog)
+        assert "fetched 6 of 6 blocks from peer pools in the background" in line
+        assert "ms until indexed), 1 pass later" in line
+
+    def test_a_copy_that_outlasts_the_wait_leaves_its_request_where_it_was(
+        self, engine, seq_factory, monkeypatch, caplog
+    ):
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=20)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        copies = HeldCopies(bm.kv.umbp._client)
+        monkeypatch.setattr(bm.kv.umbp, "_client", copies)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+        wanted = umbp_pool_hashes(bm, seq)
+
+        waits = []
+        wait_fetch = bm.kv.wait_fetch
+        monkeypatch.setattr(
+            bm.kv,
+            "wait_fetch",
+            lambda owner, timeout_s: (
+                waits.append(timeout_s),
+                wait_fetch(owner, timeout_s),
+            )[1],
+        )
+        _, seqs = prefill.schedule()
+
+        # The pass gave the copy its 20 ms and went on without the request:
+        # not scheduled, no blocks of its own, nothing of its prefix indexed.
+        assert copies.started.is_set()
+        assert waits[0] == pytest.approx(0.02, abs=0.01)
+        assert not seqs and not seq.block_table
+        assert seq.status == SequenceStatus.WAITING
+        assert bm.kv.fetch_pending(seq.id)
+        assert all(bm.kv.lookup(h) == -1 for h in wanted)
+
+        # Still in flight a pass later: looked at, not waited for again.
+        del waits[:]
+        _, seqs = prefill.schedule()
+        assert waits and all(timeout_s <= 0 for timeout_s in waits)
+        assert not seqs and not seq.block_table
+
+        # It lands during a step; the next pass's top indexes it, as without
+        # the wait, and only then is the request scheduled on it.
+        copies.land.set()
+        deadline = time.monotonic() + 10
+        while not wait_fetch(seq.id, 0.01):
+            assert time.monotonic() < deadline
+        assert all(bm.kv.lookup(h) == -1 for h in wanted)  # landed, not indexed
+        with caplog.at_level(logging.INFO, logger="atom"):
+            _, seqs = prefill.schedule()
+        assert seq.id in seqs and seq.prefix_cache_hit_tokens == 24
+        assert [bm.kv.lookup(h) for h in wanted] == list(seq.block_table[:6])
+        (line,) = fetch_lines(caplog)
+        assert "ms until indexed), 2 passes later" in line
+
+    @pytest.mark.parametrize("wait_ms", [0, 20])
+    def test_a_copy_that_fails_is_a_miss_with_or_without_the_wait(
+        self, engine, seq_factory, monkeypatch, wait_ms
+    ):
+        prefill = self.loaded_producer(engine, monkeypatch, wait_ms=wait_ms)
+        bm = prefill.block_manager
+        self.previous_turn(engine, seq_factory)
+        copies = HeldCopies(bm.kv.umbp._client, fail=True)
+        monkeypatch.setattr(bm.kv.umbp, "_client", copies)
+        seq = self.request(seq_factory, TOKENS)
+        prefill.add(seq)
+        wanted = umbp_pool_hashes(bm, seq)
+
+        _, seqs = prefill.schedule()
+        if not wait_ms:
+            # As before: held back for the pass, the failure seen by the next.
+            assert not seqs
+            deadline = time.monotonic() + 10
+            while not bm.kv.wait_fetch(seq.id, 0.01):
+                assert time.monotonic() < deadline
+            _, seqs = prefill.schedule()
+
+        # Scheduled on nothing it did not compute: no hit, no replay, and none
+        # of the copy's blocks indexed or left held.
+        assert seq.id in seqs
+        assert seq.num_cached_tokens == 0 and seq.prefix_cache_hit_tokens == 0
+        assert seq.replay is None
+        assert all(bm.kv.lookup(h) == -1 for h in wanted)
+        assert bm.kv.num_used == len(seq.block_table)
+        assert bm.kv.umbp.blocks_fetched == 0
 
     def test_its_blocks_are_published_and_handed_off(
         self, prefill, engine, seq_factory

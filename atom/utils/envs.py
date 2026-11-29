@@ -1598,6 +1598,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in the same pass. Otherwise the pass runs a dummy step on every rank and
     # the copy is only seen after it. 0 never waits.
     "ATOM_POOL_COPY_WAIT_MS": lambda: _int_env("ATOM_POOL_COPY_WAIT_MS", 300),
+    # A pool the DP ranks share: a pass waits this long at most (milliseconds,
+    # one budget a pass) for the copies its waiting requests are held back
+    # for, indexes what landed and schedules those requests in the same pass.
+    # A copy takes milliseconds, a pass ends in a step of hundreds: without
+    # the wait a request whose prefix is copied in starts one step late. 0
+    # never waits: a copy is indexed at the top of the next pass.
+    "ATOM_POOL_COPY_INPASS_WAIT_MS": lambda: _int_env(
+        "ATOM_POOL_COPY_INPASS_WAIT_MS", 20
+    ),
     # A pool the DP ranks share: the prefill delayer's pending tokens count a
     # waiting request past its prefix hit in this rank's pool (the admission
     # probe), not at its whole prompt. Fuller prefill forwards, later first

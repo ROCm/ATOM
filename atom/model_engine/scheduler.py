@@ -1214,6 +1214,15 @@ class Scheduler:
         # A copy this rank waited for missed that bound; cleared once the rank
         # is no longer waiting on copies alone.
         self._copy_wait_missed = False
+        # How long one pass waits, in all, for the copies its waiting requests
+        # are held back for (`_land_arriving_copies`); 0 = never, a copy is
+        # indexed at the top of the next pass.
+        self._pool_inpass_wait_s = max(0, envs.ATOM_POOL_COPY_INPASS_WAIT_MS) / 1e3
+        # When this pass's wait budget ends; None until the pass first waits.
+        self._inpass_deadline: float | None = None
+        # Requests whose copy in flight has had its wait: a copy that outlasts
+        # one pass's budget is left to the passes after it, as without the wait.
+        self._inpass_waited: set[int] = set()
         self._pool_copy_holds_prefill = envs.ATOM_POOL_COPY_HOLDS_PREFILL
         # The delayer's pending tokens count a waiting request past its prefix
         # hit in this rank's pool (`_waiting_new_token_count`).
@@ -2767,6 +2776,9 @@ class Scheduler:
         # The same for prefixes another rank's pool holds: the copy starts now,
         # not at the FIRE that would otherwise be spent starting it.
         self._early_copy_shared_prefixes()
+        # And lands, within a few milliseconds: before the delayer's probe, so
+        # the request it is for counts as the prefill work it now is.
+        self._land_arriving_copies()
 
         # Whether this rank told the delayer, this tick, that all it has
         # waiting is mid-copy (`_await_arriving_copies`).
@@ -3002,7 +3014,9 @@ class Scheduler:
 
             # Its prefix is still being copied in from another rank's pool:
             # admitting it now would recompute what is about to land.
-            if self.block_manager.shared_prefix_pending(seq):
+            if self.block_manager.shared_prefix_pending(
+                seq
+            ) and not self._land_copy_in_pass(seq):
                 prefix_waiters.append(seq)
                 continue
 
@@ -4979,6 +4993,81 @@ class Scheduler:
                 if started >= self._EARLY_COPY_PER_TICK:
                     break
         return started
+
+    def _land_arriving_copies(self) -> int:
+        """Wait, within this pass's budget, for the copies its waiting requests
+        are held back for, and index what landed. Returns how many are over.
+
+        A copy from another pool is started at the top of a pass
+        (`_early_copy_shared_prefixes`) and takes milliseconds, but its blocks
+        become hits only when a pass indexes them (`poll_fetches`), and the
+        next one to do so is the pass after this one's step: hundreds of
+        milliseconds in which the request waits for nothing. Waiting here for
+        the copy costs every rank's step that many milliseconds, bounded by
+        `ATOM_POOL_COPY_INPASS_WAIT_MS` for the whole pass, and puts the
+        request into this pass's batch.
+
+        Nothing but the timing changes. A request is still held back while
+        its copy is in flight (`shared_prefix_pending`), still hits only what
+        `poll_fetches` indexed, and a copy that fails is still a miss. One
+        that outlasts the budget is left exactly where it was: in flight,
+        indexed by whichever later pass finds it done, and not waited for
+        again, so a stalled copy costs one budget and not one a pass.
+        """
+        self._inpass_deadline = None
+        if self._pool_inpass_wait_s <= 0:
+            return 0
+        bm = self.block_manager
+        waited = self._inpass_waited
+        if waited:
+            # Landed, failed or gone since: only copies still in flight count.
+            in_flight = bm.kv.fetch_pending
+            self._inpass_waited = waited = {i for i in waited if in_flight(i)}
+        if not self.waiting or not bm.copies_shared_prefixes:
+            return 0
+        return self._wait_in_pass(
+            [
+                seq
+                for seq in itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)
+                if seq.status == SequenceStatus.WAITING
+                and seq.id not in waited
+                and bm.shared_prefix_in_flight(seq)
+            ]
+        )
+
+    def _land_copy_in_pass(self, seq: Sequence) -> bool:
+        """For a request Phase 2 is about to hold back for its copy: whether
+        the copy is over within what is left of this pass's budget, landed and
+        indexed or failed. One started by Phase 2 itself (past what the top of
+        the pass starts) gets its wait here; one that already had it is only
+        looked at."""
+        if self._pool_inpass_wait_s <= 0:
+            return False
+        self._wait_in_pass([seq])
+        return not self.block_manager.shared_prefix_in_flight(seq)
+
+    def _wait_in_pass(self, seqs: list[Sequence]) -> int:
+        """Give each of `seqs`' copies its one wait, all against the pass's
+        one deadline, and index those that are over. Returns how many are."""
+        if not seqs:
+            return 0
+        kv = self.block_manager.kv
+        if self._inpass_deadline is None:
+            self._inpass_deadline = time.monotonic() + self._pool_inpass_wait_s
+        over = 0
+        for seq in seqs:
+            # Past the deadline, or for a copy that had its wait, a look only.
+            left = (
+                0.0
+                if seq.id in self._inpass_waited
+                else self._inpass_deadline - time.monotonic()
+            )
+            self._inpass_waited.add(seq.id)
+            over += kv.wait_fetch(seq.id, left)
+        if over:
+            # Within the pass: what landed is a hit for the walks that follow.
+            kv.poll_fetches(new_pass=False)
+        return over
 
     def _await_arriving_copies(
         self, decision: PrefillDecision, mid_copy_only: bool
