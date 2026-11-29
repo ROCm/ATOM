@@ -6,13 +6,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
     types::{PyBytes, PyDict, PyList},
 };
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
+use xxhash_rust::xxh64::xxh64;
 
 use super::{
     events::{
@@ -191,7 +194,7 @@ struct PyAborter {
 impl Aborter for PyAborter {
     fn abort(&self, key: u64) {
         let bridge = Arc::clone(&self.bridge);
-        let abort = move || call_abort(&bridge, key);
+        let abort = move || call_abort(&bridge, &[key]);
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn_blocking(abort);
@@ -201,10 +204,12 @@ impl Aborter for PyAborter {
     }
 }
 
-fn call_abort(bridge: &Py<PyAny>, key: u64) {
+fn call_abort(bridge: &Py<PyAny>, keys: &[u64]) {
     Python::attach(|py| {
-        if let Err(e) = bridge.bind(py).call_method1("abort", (vec![key],)) {
-            warn!(key, error = %e, "TokenBridge.abort failed");
+        let aborted =
+            PyList::new(py, keys).and_then(|list| bridge.bind(py).call_method1("abort", (list,)));
+        if let Err(e) = aborted {
+            warn!(?keys, error = %e, "TokenBridge.abort failed");
         }
     });
 }
@@ -214,11 +219,30 @@ fn call_abort(bridge: &Py<PyAny>, key: u64) {
 pub(crate) struct BridgeDispatcher {
     bridge: Arc<Py<PyAny>>,
     registry: Arc<EventRegistry>,
+    submits: Sender<Submission>,
+    /// `TokenBridge.prompt_hash_block_size`; 0 hashes no prompt.
+    prompt_hash_block_size: usize,
 }
 
 impl BridgeDispatcher {
-    pub(crate) fn new(bridge: Arc<Py<PyAny>>, registry: Arc<EventRegistry>) -> Self {
-        Self { bridge, registry }
+    /// Starts the thread that submits to Python (`run_submits`); it ends
+    /// when the dispatcher is dropped.
+    pub(crate) fn new(
+        bridge: Arc<Py<PyAny>>,
+        registry: Arc<EventRegistry>,
+        prompt_hash_block_size: usize,
+    ) -> std::io::Result<Self> {
+        let (submits, queue) = crossbeam_channel::unbounded();
+        let submitter = Arc::clone(&bridge);
+        std::thread::Builder::new()
+            .name("atom-bridge-submit".to_string())
+            .spawn(move || run_submits(&submitter, &queue))?;
+        Ok(Self {
+            bridge,
+            registry,
+            submits,
+            prompt_hash_block_size,
+        })
     }
 }
 
@@ -241,20 +265,34 @@ impl Dispatcher for BridgeDispatcher {
                 bridge: Arc::clone(&self.bridge),
             }),
         );
-        let stage = admission.stage();
-        let bridge = Arc::clone(&self.bridge);
         let request_id = request.request_id.clone();
         let prompt_tokens = request.token_ids.len() as u32;
         let returned = request.extras.returned.clone();
         if let Some(returned) = returned.as_ref().filter(|r| r.wants_prompt_token_ids()) {
             let _ = returned.prompt_token_ids.set(request.token_ids.clone());
         }
+        let block_hashes = (self.prompt_hash_block_size > 0)
+            .then(|| prompt_block_hashes(&request.token_ids, self.prompt_hash_block_size));
 
-        let siblings = tokio::task::spawn_blocking(move || submit(&bridge, key, &request, &stage))
-            .await
-            .map_err(|e| {
-                EngineError::Transport(tonic::Status::internal(format!("submit task: {e}")))
-            })??;
+        let (done, outcome) = oneshot::channel();
+        self.submits
+            .send(Submission {
+                key,
+                request,
+                block_hashes,
+                stage: admission.stage(),
+                done,
+            })
+            .map_err(|_| {
+                EngineError::Transport(tonic::Status::unavailable(
+                    "the token bridge's submit thread has stopped",
+                ))
+            })?;
+        let siblings = outcome.await.map_err(|_| {
+            EngineError::Transport(tonic::Status::internal(
+                "the token bridge's submit thread dropped the request",
+            ))
+        })??;
 
         debug!(key, %request_id, prompt_tokens, siblings, "Submitted to the token bridge");
         Ok(TokenHandle::new(
@@ -271,46 +309,187 @@ impl Dispatcher for BridgeDispatcher {
     }
 }
 
-/// Hand the request to Python; how many sequences it made of it (`n`, or 1
-/// where greedy sampling collapsed `n`).
-///
-/// The token ids go as their native-endian bytes, which `TokenBridge.submit`
-/// reads into the `array("i")` its sequences keep: one copy under the GIL,
-/// where a `list` would be a Python int per token built here and unboxed
-/// again there. Every request's time under the process's one GIL bounds the
-/// frontend's throughput.
-fn submit(
-    bridge: &Py<PyAny>,
+/// The most requests one `TokenBridge.submit_batch` takes. The call holds
+/// the GIL throughout, so the first request it admits reaches the engine
+/// after the rest are admitted too (some 0.15 ms each); a few dozen already
+/// spread the call's own cost thin.
+const MAX_SUBMIT_BATCH: usize = 32;
+
+/// A request on its way to `TokenBridge.submit_batch`, and where its outcome
+/// goes: how many sequences Python made of it (`n`, or 1 where greedy
+/// sampling collapsed `n`), or why it was refused.
+struct Submission {
     key: u64,
-    request: &BridgeRequest,
-    stage: &Mutex<Stage>,
-) -> Result<usize, EngineError> {
-    let token_bytes: &[u8] = bytemuck::cast_slice(&request.token_ids);
-    let siblings = Python::attach(|py| {
-        request
-            .params(py)
-            .and_then(|params| {
-                bridge
-                    .bind(py)
-                    .call_method1("submit", (key, PyBytes::new(py, token_bytes), params))?
-                    .extract::<usize>()
-            })
-            .map_err(|e| py_err_to_engine(py, &e))
-    })?;
-    if submitted(stage) {
-        // The client left while Python was admitting it.
-        call_abort(bridge, key);
+    request: BridgeRequest,
+    /// `prompt_block_hashes` of its prompt.
+    block_hashes: Option<Vec<u8>>,
+    stage: Arc<Mutex<Stage>>,
+    done: oneshot::Sender<Result<usize, EngineError>>,
+}
+
+impl Submission {
+    /// `(key, token_ids, params, block_hashes)`, as `submit_batch` takes it.
+    /// The token ids go as their native-endian bytes, which Python reads into
+    /// the `array("i")` its sequences keep: one copy, where a `list` would be
+    /// a Python int per token built here and unboxed again there.
+    fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let token_bytes: &[u8] = bytemuck::cast_slice(&self.request.token_ids);
+        let block_hashes = self
+            .block_hashes
+            .as_deref()
+            .map(|hashes| PyBytes::new(py, hashes));
+        (
+            self.key,
+            PyBytes::new(py, token_bytes),
+            self.request.params(py)?,
+            block_hashes,
+        )
+            .into_pyobject(py)
+            .map(Bound::into_any)
     }
-    Ok(siblings)
+}
+
+/// The submit thread: whatever has queued, up to `MAX_SUBMIT_BATCH`, goes to
+/// Python in one call. Every request's time under the process's one GIL
+/// bounds the frontend's throughput, and a blocking thread per request spent
+/// much of it handing the GIL from thread to thread.
+fn run_submits(bridge: &Py<PyAny>, queue: &Receiver<Submission>) {
+    while let Ok(first) = queue.recv() {
+        let mut batch = vec![first];
+        batch.extend(queue.try_iter().take(MAX_SUBMIT_BATCH - 1));
+        submit_batch(bridge, batch);
+    }
+}
+
+fn submit_batch(bridge: &Py<PyAny>, mut batch: Vec<Submission>) {
+    // Nobody is left waiting on a request whose client went away in the queue.
+    batch.retain(|submission| *submission.stage.lock() != Stage::Cancelled);
+    if batch.is_empty() {
+        return;
+    }
+    let outcomes = Python::attach(|py| call_submit_batch(py, bridge, &batch));
+    let mut left = Vec::new();
+    for (submission, outcome) in batch.into_iter().zip(outcomes) {
+        if outcome.is_ok() && submitted(&submission.stage) {
+            // The client left while Python was admitting it.
+            left.push(submission.key);
+        }
+        let _ = submission.done.send(outcome);
+    }
+    if !left.is_empty() {
+        call_abort(bridge, &left);
+    }
+}
+
+/// One outcome per submission, in order. Called holding the GIL.
+fn call_submit_batch(
+    py: Python<'_>,
+    bridge: &Py<PyAny>,
+    batch: &[Submission],
+) -> Vec<Result<usize, EngineError>> {
+    let outcomes = batch
+        .iter()
+        .map(|submission| submission.to_python(py))
+        .collect::<PyResult<Vec<_>>>()
+        .and_then(|requests| {
+            bridge
+                .bind(py)
+                .call_method1("submit_batch", (PyList::new(py, requests)?,))
+        })
+        .and_then(|results| {
+            results
+                .try_iter()?
+                .map(|result| {
+                    let result = result?;
+                    Ok(match result.extract::<usize>() {
+                        Ok(siblings) => Ok(siblings),
+                        Err(_) => Err(py_err_to_engine(py, &PyErr::from_value(result))),
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()
+        });
+    match outcomes {
+        Ok(outcomes) if outcomes.len() == batch.len() => outcomes,
+        Ok(outcomes) => {
+            let message = format!(
+                "TokenBridge.submit_batch answered {} of {} requests",
+                outcomes.len(),
+                batch.len()
+            );
+            batch
+                .iter()
+                .map(|_| {
+                    Err(EngineError::Transport(tonic::Status::internal(
+                        message.clone(),
+                    )))
+                })
+                .collect()
+        }
+        Err(error) => batch
+            .iter()
+            .map(|_| Err(py_err_to_engine(py, &error)))
+            .collect(),
+    }
+}
+
+/// The prompt's hash chain as the prefix cache keys it
+/// (`prefix_hash.chained_block_hashes` of its complete blocks, seed -1), as
+/// little-endian u64s: each block's xxh64 over its parent's hash (none for
+/// the first block) and its tokens as little-endian i64s. Hashed here, off
+/// the GIL, rather than by preprocessing under it.
+fn prompt_block_hashes(token_ids: &[u32], block_size: usize) -> Vec<u8> {
+    let mut hashes = Vec::with_capacity(token_ids.len() / block_size * 8);
+    let mut block = Vec::with_capacity(8 + block_size * 8);
+    let mut parent = None;
+    for tokens in token_ids.chunks_exact(block_size) {
+        block.clear();
+        if let Some(parent) = parent {
+            block.extend_from_slice(&u64::to_le_bytes(parent));
+        }
+        for &token in tokens {
+            block.extend_from_slice(&i64::from(token).to_le_bytes());
+        }
+        let hash = xxh64(&block, 0);
+        hashes.extend_from_slice(&hash.to_le_bytes());
+        parent = Some(hash);
+    }
+    hashes
 }
 
 /// A `ValueError` is the request's fault (400); anything else, the server's.
-/// Called holding the GIL, on a blocking thread.
+/// Called holding the GIL.
 fn py_err_to_engine(py: Python<'_>, error: &PyErr) -> EngineError {
     let message = error.value(py).to_string();
     if error.is_instance_of::<PyValueError>(py) {
         EngineError::RequestBuildFailed(message)
     } else {
         EngineError::Transport(tonic::Status::unavailable(message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(token_ids: &[u32]) -> Vec<u64> {
+        prompt_block_hashes(token_ids, 16)
+            .chunks_exact(8)
+            .map(|hash| u64::from_le_bytes(hash.try_into().unwrap()))
+            .collect()
+    }
+
+    /// The expected hashes are `prefix_hash.chained_block_hashes(tokens, 16,
+    /// 0, len(tokens) // 16, -1)` of the same tokens, as Python computes them.
+    #[test]
+    fn the_prompt_chain_is_pythons_and_skips_the_partial_block() {
+        let counting: Vec<u32> = (0..50).map(|i| (i * 7919) % 151_936).collect();
+        assert_eq!(
+            chain(&counting),
+            [0x3131c3e40967a98c, 0xd8bbf61ac1972059, 0xd4358361540138e4]
+        );
+        let mut edges: Vec<u32> = [0, 1, 151_645, (1 << 31) - 1].repeat(8);
+        edges.extend([5, 6, 7]);
+        assert_eq!(chain(&edges), [0x8c6fe29d37cbc9a1, 0x19fd50204d35ff74]);
+        assert!(chain(&counting[..15]).is_empty());
     }
 }

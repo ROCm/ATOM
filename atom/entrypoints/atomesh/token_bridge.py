@@ -6,7 +6,7 @@ The Rust server (``atom/mesh/src/routers/atom_bridge``) serves HTTP, renders
 the chat template, tokenizes, detokenizes and writes the SSE. What it needs
 from Python is this, and only this:
 
-* ``submit`` takes a prompt's token ids through
+* ``submit_batch`` takes prompts' token ids through
   ``io_processor.preprocess_fanout`` (stop strings, prefix hash chain,
   structured admission -- whatever the engine does with a prompt) and
   ``CoreManager.add_request`` (DP routing, P/D, back-pressure).
@@ -69,6 +69,8 @@ from atom.entrypoints.openai.tool_parser.registry import (
     required_call_channel,
     resolve_tool_call_parser,
 )
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
+from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.structured_output.validation import tool_call_grammar_format
 from atom.utils import envs
 
@@ -168,7 +170,7 @@ class TokenBridge:
         # Read by Rust (`AtomBridgeRuntime::from_bridge`) to find its sink.
         self.sink = sink
         self._format = ChatFormat(tokenizer, model, tool_call_parser)
-        # Read by Rust: hand `submit` a chat's body to check its tool calls.
+        # Read by Rust: hand `submit_batch` a chat's body to check its tool calls.
         self.checks_tool_call_grammar = self._format.checks_tool_call_grammar
         # What `tool_choice: "required"` holds a chat's output to: the
         # tool-call channel of the model's format, where it defines one (K3's).
@@ -179,6 +181,13 @@ class TokenBridge:
         # Read by Rust: every id that ends an output, which its decode leaves
         # out of the text as the OpenAI server's does.
         self.end_token_ids = list(getattr(config, "end_token_ids", ()) or ())
+        # Read by Rust: the tokens per block of the prompt hash chain it hashes
+        # for the prefix cache (`submit_batch`'s `block_hashes`); 0, none.
+        self.prompt_hash_block_size = (
+            getattr(engine.io_processor, "prefix_hash_block_size", 0)
+            if envs.ATOM_FRONTEND_PREFIX_HASH
+            else 0
+        )
         self._max_model_len = getattr(config, "max_model_len", None)
         # The OpenAI server's cap, its message encoder's included (V4.1's).
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
@@ -188,9 +197,9 @@ class TokenBridge:
         # CoreManager has one request thread (the OpenAI server's event loop):
         # its DP and prefix routers are not written for concurrent
         # `add_request`, and before `_input_send_lock` two sends interleaved
-        # their ZMQ frames. Rust submits from many blocking threads, so every
-        # call into CoreManager goes through this. Preprocessing stays outside,
-        # as the OpenAI server runs it on its executor.
+        # their ZMQ frames. Rust submits from one thread and aborts from
+        # others, so every call into CoreManager goes through this.
+        # Preprocessing stays outside.
         self._engine_lock = threading.Lock()
         # key -> the request's sequence ids, until its last sibling finishes.
         self._seq_ids: dict[int, list[int]] = {}
@@ -202,57 +211,52 @@ class TokenBridge:
     # Rust -> Python
     # ------------------------------------------------------------------
 
-    def submit(
-        self, key: int, token_ids: bytes | list[int], params: dict[str, Any]
-    ) -> int:
-        """Hand one tokenized request to the engine; how many sequences it
-        made of it (``n``, or 1 where greedy sampling collapsed ``n``).
+    def submit_batch(
+        self,
+        requests: list[tuple[int, bytes | list[int], dict[str, Any], bytes | None]],
+    ) -> list[int | Exception]:
+        """Hand tokenized requests to the engine in one ``add_request``; for
+        each, how many sequences it made of it (``n``, or 1 where greedy
+        sampling collapsed ``n``), or the exception that refused it.
 
-        Rust passes ``token_ids`` as native-endian 32-bit ints in one
-        ``bytes``, read here into the ``array("i")`` a ``Sequence`` keeps (it
-        copies an array of its own type in one ``memcpy``). A ``list[int]``
-        would be one Python int per token, built and then unboxed again under
-        the GIL, and every request's time under the process's one GIL bounds
-        the Rust frontend's throughput. A list is still taken.
+        Rust calls this from one thread with every request queued since its
+        last call: the process's one GIL bounds the Rust frontend's
+        throughput, and a thread per request spent it handing the GIL over.
+        A request is ``(key, token_ids, params, block_hashes)``:
+
+        * ``token_ids``, native-endian 32-bit ints in one ``bytes``, read here
+          into the ``array("i")`` a ``Sequence`` keeps (it copies an array of
+          its own type in one ``memcpy``); a list is still taken.
+        * ``block_hashes``, the prompt's chain as the prefix cache keys it
+          (`prefix_hash.chained_block_hashes` of its complete
+          ``prompt_hash_block_size`` blocks, seed -1, as little-endian u64s),
+          hashed by Rust off the GIL; None, preprocessing hashes it.
 
         A ``ValueError`` is the request's fault and reaches the client as 400;
         anything else is the server's.
         """
-        if isinstance(token_ids, bytes):
-            packed, token_ids = token_ids, array.array("i")
-            token_ids.frombytes(packed)
-        if params.get("chat"):
-            self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
-        sampling = self._sampling_params(params)
-        kv_transfer_params = self._kv_transfer_params(params.get("kv_transfer_params"))
-        # The session lineage the OpenAI server reads from the same headers
-        # (`_get_dp_session_affinity_ids`), and only with the same switch.
-        affinity = envs.ATOM_DP_SESSION_AFFINITY
-        seqs = self.engine.io_processor.preprocess_fanout(
-            token_ids,
-            sampling,
-            stream_callbacks=[self._callback(key, i) for i in range(sampling.n)],
-            kv_transfer_params=kv_transfer_params,
-            parent_request_id=params.get("request_id"),
-            data_parallel_rank=params.get("data_parallel_rank"),
-            dp_session_id=params.get("dp_session_id") if affinity else None,
-            dp_parent_session_id=(
-                params.get("dp_parent_session_id") if affinity else None
-            ),
-        )
-        try:
-            for seq in seqs:
-                self._fit_context(seq, sampling)
-            with self._lock:
-                self._seq_ids[key] = [seq.id for seq in seqs]
-            with self._engine_lock:
-                self.engine.core_mgr.add_request(seqs)
-        except BaseException:
-            with self._lock:
-                self._seq_ids.pop(key, None)
-            self._forget([seq.id for seq in seqs])
-            raise
-        return len(seqs)
+        results: list[int | Exception] = []
+        admitted = []  # (index in results, key, the request's sequences)
+        for key, token_ids, params, block_hashes in requests:
+            try:
+                seqs = self._admit(key, token_ids, params, block_hashes)
+            except Exception as exc:  # noqa: BLE001 - goes to its own client
+                results.append(exc)
+                continue
+            admitted.append((len(results), key, seqs))
+            results.append(len(seqs))
+        if admitted:
+            self._add(admitted, results)
+        return results
+
+    def submit(
+        self, key: int, token_ids: bytes | list[int], params: dict[str, Any]
+    ) -> int:
+        """One request through ``submit_batch``, raising what refuses it."""
+        (result,) = self.submit_batch([(key, token_ids, params, None)])
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def abort(self, keys: list[int]) -> None:
         """Stop the requests behind ``keys``; a finished or unknown key is a no-op."""
@@ -345,6 +349,92 @@ class TokenBridge:
     # ------------------------------------------------------------------
     # Admission
     # ------------------------------------------------------------------
+
+    def _admit(
+        self,
+        key: int,
+        token_ids: bytes | list[int],
+        params: dict[str, Any],
+        block_hashes: bytes | None,
+    ) -> list:
+        """The request's sequences, preprocessed, fit to the context and known
+        by ``key``; not yet in CoreManager."""
+        if isinstance(token_ids, bytes):
+            packed, token_ids = token_ids, array.array("i")
+            token_ids.frombytes(packed)
+        if params.get("chat"):
+            self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
+        sampling = self._sampling_params(params)
+        kv_transfer_params = self._kv_transfer_params(params.get("kv_transfer_params"))
+        prompt = token_ids
+        if block_hashes is not None:
+            # Shipped as it is where it fits the sequence (block size, seed,
+            # length: `ship_prompt_hash_chain`), hashed again where not.
+            prompt = PrefixEncoding(
+                token_ids,
+                PrefixBlockHashes(
+                    self.prompt_hash_block_size, -1, len(token_ids), block_hashes
+                ),
+            )
+        # The session lineage the OpenAI server reads from the same headers
+        # (`_get_dp_session_affinity_ids`), and only with the same switch.
+        affinity = envs.ATOM_DP_SESSION_AFFINITY
+        seqs = self.engine.io_processor.preprocess_fanout(
+            prompt,
+            sampling,
+            stream_callbacks=[self._callback(key, i) for i in range(sampling.n)],
+            kv_transfer_params=kv_transfer_params,
+            parent_request_id=params.get("request_id"),
+            data_parallel_rank=params.get("data_parallel_rank"),
+            dp_session_id=params.get("dp_session_id") if affinity else None,
+            dp_parent_session_id=(
+                params.get("dp_parent_session_id") if affinity else None
+            ),
+        )
+        try:
+            for seq in seqs:
+                self._fit_context(seq, sampling)
+        except BaseException:
+            self._forget([seq.id for seq in seqs])
+            raise
+        with self._lock:
+            self._seq_ids[key] = [seq.id for seq in seqs]
+        return seqs
+
+    def _add(self, admitted: list, results: list) -> None:
+        """``admitted``'s sequences into CoreManager in one ``add_request``,
+        a refused request's exception into ``results``.
+
+        CoreManager refuses a call with a ``ValueError`` (a DP rank out of
+        range, a grammar it cannot hold) before it routes or sends any of it,
+        so the requests then go again one by one, and only the one at fault
+        fails. Any other error may come after some were sent: it fails them
+        all, as it failed the one request a call used to carry."""
+        failure = None
+        try:
+            with self._engine_lock:
+                self.engine.core_mgr.add_request(
+                    [seq for _, _, seqs in admitted for seq in seqs]
+                )
+            return
+        except ValueError as exc:
+            if len(admitted) == 1:
+                failure = exc
+        except Exception as exc:  # noqa: BLE001 - goes to every client
+            failure = exc
+        for index, key, seqs in admitted:
+            error = failure
+            if error is None:
+                try:
+                    with self._engine_lock:
+                        self.engine.core_mgr.add_request(seqs)
+                    continue
+                except Exception as exc:  # noqa: BLE001 - goes to its own client
+                    error = exc
+            with self._lock:
+                self._seq_ids.pop(key, None)
+            self._forget([seq.id for seq in seqs])
+            results[index] = error
 
     def _kv_transfer_params(self, sent: str | None) -> dict[str, Any] | None:
         """A P/D leg's handoff as JSON, refused as the OpenAI server refuses

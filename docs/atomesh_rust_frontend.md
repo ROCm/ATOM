@@ -47,12 +47,12 @@ the bottleneck.
 ```
  client ─HTTP─► mesh ingress ─► AtomBridgeRouter
                                   │ prepare (template, tokenize)         Rust
-                                  │ BridgeDispatcher.dispatch ───────────────────────┐
-                                  │                                                  │ spawn_blocking
-                                  │                                                  ▼ + GIL
-                                  │                        TokenBridge.submit(key, token_ids, params)
-                                  │                          io_processor.preprocess_fanout(token_ids)
-                                  │                          CoreManager.add_request ──► EngineCores
+                                  │ BridgeDispatcher.dispatch (prompt hash chain) ───┐
+                                  │                                                  │ submit thread
+                                  │                                                  ▼ + GIL, per batch
+                                  │                        TokenBridge.submit_batch([(key, token_ids, params, hashes)])
+                                  │                          io_processor.preprocess_fanout, each request
+                                  │                          CoreManager.add_request, once ──► EngineCores
                                   │                                                         │
                                   │                        per-seq callback: buffer (key, tokens, ...)
                                   │                        _flush_stream_batch_fn: StepSink.push(step)
@@ -61,17 +61,24 @@ the bottleneck.
 ```
 
 * **Keys, not sequence ids.** Rust registers a request under a key before it
-  calls `submit`; Python tags every output with that key. No output can arrive
+  submits it; Python tags every output with that key. No output can arrive
   for a request Rust does not know yet, and Python's sequence ids never cross.
 * **One push per step.** A sequence's callback only appends to a thread-local
   buffer; CoreManager's `_flush_stream_batch_fn` hook pushes the whole step in
   one PyO3 call, as the frontend-workers hub does. Each output thread (one per
   DP rank) flushes its own buffer.
-* **Token ids as bytes.** `submit` gets the prompt as its native-endian
-  32-bit ints in one `bytes`, read into the `array("i")` a `Sequence` keeps:
-  one copy, where a `list` is a Python int per token, built and unboxed again.
-  Everything Python does per request runs under the process's one GIL, so
-  that time per request is the frontend's ceiling at high concurrency.
+* **Little under the GIL.** Everything Python does per request runs under the
+  process's one GIL, so that time per request is the frontend's ceiling at
+  high concurrency. One submit thread hands Python whatever has queued (up to
+  32 requests) in one `submit_batch`, which admits each and adds them all in
+  one `add_request`: a blocking thread per request spent much of the GIL
+  handing it from thread to thread. The prompt goes as its native-endian
+  32-bit ints in one `bytes`, read into the `array("i")` a `Sequence` keeps
+  (a `list` is a Python int per token, built and unboxed again), and with its
+  prefix-cache hash chain, which Rust hashes off the GIL
+  (`prompt_block_hashes`, `prefix_hash.chained_block_hashes`' chain).
+  A request CoreManager refuses (`ValueError`, before anything is sent) is
+  added again on its own, so only it fails.
 * **Abort on drop.** `Admission` stops a request whose client went away,
   whichever side of the submit that happens on: dropped after the submit, it
   calls `TokenBridge.abort`; dropped while the submit is still running, the
@@ -131,7 +138,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit_batch`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -218,11 +225,12 @@ Kimi-K3 and DeepSeek-V4-Flash, and on DeepSeek-V3.2 but for a system message's
 tools, since rendered as the checkpoint's encoder renders them (below). These models still need
 a GPU run: V4.1 on gfx942 needs the FP4PTPC checkpoint.
 
-Tests: `tests/entrypoints/test_token_bridge.py` (admission, submit, the
-per-step push, abort, a lost step, the rendered prompt's encoding, session
+Tests: `tests/entrypoints/test_token_bridge.py` (admission, batched submits
+and a refusal failing alone, the per-step push, abort, a lost step, the rendered prompt's encoding, session
 affinity, the K3 tool-call refusal); `events.rs` (a request's steps as its
 `TokenChunk` stream, siblings in index order, the abort on either side of the
-submit, the finish-reason mapping); `reasoning/kimi_k3.rs` (the K3 channels);
+submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
+Python's); `reasoning/kimi_k3.rs` (the K3 channels);
 `render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
 
 ### Not yet
@@ -230,7 +238,7 @@ submit, the finish-reason mapping); `reasoning/kimi_k3.rs` (the K3 channels);
 | Phase | Work |
 |---|---|
 | P1 | `/health` and `/metrics` with the engine's state and series (`get_metrics_statistics`, same metric names); `/start_profile`, `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats` through the bridge; wait for the tokenizer before reporting ready; `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) |
-| P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them; batching submits (one GIL entry for many requests) if admission shows up in profiles |
+| P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 

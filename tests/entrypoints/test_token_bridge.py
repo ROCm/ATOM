@@ -20,6 +20,7 @@ from atom.entrypoints.openai.protocol import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
 )
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 
 
@@ -37,8 +38,11 @@ class _Seq:
 class _Engine:
     """`preprocess_fanout` and CoreManager as TokenBridge reaches them."""
 
-    def __init__(self, fail_add=False):
+    def __init__(self, fail_add=False, refuse=None):
         self.added, self.aborted, self.fail_add = [], [], fail_add
+        # A seq CoreManager refuses (a DP rank out of range, a grammar): it
+        # refuses the whole call, before anything is sent.
+        self.refuse = refuse
         self.io_processor = types.SimpleNamespace(
             requests={},
             preprocess_fanout=self._fanout,
@@ -68,6 +72,8 @@ class _Engine:
     def _add(self, seqs):
         if self.fail_add:
             raise RuntimeError("engine gone")
+        if self.refuse is not None and any(map(self.refuse, seqs)):
+            raise ValueError("Invalid data_parallel_rank")
         self.added.append(seqs)
 
 
@@ -189,6 +195,56 @@ def test_rusts_packed_token_ids_reach_preprocess_as_a_sequences_array():
     prompt = bridge.engine.prompt
     assert isinstance(prompt, array.array) and prompt.typecode == "i"
     assert list(prompt) == ids
+
+
+def test_rusts_prompt_hash_chain_reaches_preprocess_with_the_prompt():
+    """Rust hashes the prompt's chain off the GIL (`prompt_block_hashes`);
+    preprocessing gets it as a tokenizer-cached prompt's, to ship as is."""
+    bridge = _bridge()
+    bridge.prompt_hash_block_size = 16
+    ids = array.array("i", range(40))
+    hashes = bytes(range(16))
+    (siblings,) = bridge.submit_batch([(7, ids.tobytes(), {}, hashes)])
+    assert siblings == 1
+    prompt = bridge.engine.prompt
+    assert list(prompt.token_ids) == list(ids)
+    assert prompt.block_hashes == PrefixBlockHashes(16, -1, 40, hashes)
+
+
+def test_a_batch_reaches_core_manager_in_one_add_and_a_refusal_fails_alone():
+    bridge = _bridge(max_model_len=4)
+    results = bridge.submit_batch(
+        [(7, [1, 2], {}, None), (8, [1, 2, 3, 4], {}, None), (9, [3], {}, None)]
+    )
+    assert results[0] == 1 and results[2] == 1
+    assert isinstance(results[1], ValueError)
+    (seqs,) = bridge.engine.added
+    assert [bridge._seq_ids[7], bridge._seq_ids[9]] == [[s.id] for s in seqs]
+    assert 8 not in bridge._seq_ids
+
+
+def test_a_request_core_manager_refuses_in_a_batch_fails_alone():
+    """A refusal refuses the whole `add_request` before anything is sent: the
+    requests go again one by one."""
+    bridge = _bridge(_Engine(refuse=lambda seq: seq.num_prompt_tokens == 3))
+    results = bridge.submit_batch(
+        [(7, [1, 2], {}, None), (8, [1, 2, 3], {}, None), (9, [4], {}, None)]
+    )
+    assert results[0] == 1 and results[2] == 1
+    assert isinstance(results[1], ValueError)
+    assert [[s.num_prompt_tokens for s in seqs] for seqs in bridge.engine.added] == [
+        [2],
+        [1],
+    ]
+    assert sorted(bridge._seq_ids) == [7, 9]
+    assert len(bridge.engine.io_processor.requests) == 2
+
+
+def test_a_batch_core_manager_cannot_take_fails_every_request():
+    bridge = _bridge(_Engine(fail_add=True))
+    results = bridge.submit_batch([(7, [1, 2], {}, None), (8, [3], {}, None)])
+    assert all(isinstance(r, RuntimeError) for r in results)
+    assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
 
 
 @pytest.mark.parametrize("affinity", ["1", "0"])

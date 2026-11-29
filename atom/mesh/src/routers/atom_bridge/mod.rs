@@ -82,6 +82,9 @@ pub struct AtomBridgeRuntime {
     pub(crate) checks_tool_call_grammar: bool,
     /// Every id that ends the model's output (`TokenBridge.end_token_ids`).
     pub(crate) end_token_ids: Vec<u32>,
+    /// Tokens per block of the prompt hash chain submitted with each prompt
+    /// (`TokenBridge.prompt_hash_block_size`); 0, none.
+    pub(crate) prompt_hash_block_size: usize,
 }
 
 impl AtomBridgeRuntime {
@@ -99,6 +102,9 @@ impl AtomBridgeRuntime {
             .getattr("checks_tool_call_grammar")?
             .extract::<bool>()?;
         let end_token_ids = bridge.getattr("end_token_ids")?.extract::<Vec<u32>>()?;
+        let prompt_hash_block_size = bridge
+            .getattr("prompt_hash_block_size")?
+            .extract::<usize>()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -114,6 +120,7 @@ impl AtomBridgeRuntime {
             default_chat_template_kwargs,
             checks_tool_call_grammar,
             end_token_ids,
+            prompt_hash_block_size,
         })
     }
 
@@ -436,10 +443,14 @@ impl AtomBridgeRouter {
         );
         let pipeline = Pipeline::with_injected(
             Arc::new(LocalPlanner { worker }),
-            Arc::new(BridgeDispatcher::new(
-                Arc::clone(&runtime.bridge),
-                Arc::clone(&runtime.registry),
-            )),
+            Arc::new(
+                BridgeDispatcher::new(
+                    Arc::clone(&runtime.bridge),
+                    Arc::clone(&runtime.registry),
+                    runtime.prompt_hash_block_size,
+                )
+                .map_err(|e| format!("the token bridge's submit thread: {e}"))?,
+            ),
             metrics_labels::BACKEND_REGULAR,
         )
         .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
