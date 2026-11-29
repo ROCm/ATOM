@@ -30,7 +30,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from atom.model_ops.deepseek_v41.dspark import build_block_state
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.models.deepseek_v41.mono import attention_plan as aplan
-from atom.models.deepseek_v41.mono.config import MAX_REQUESTS
+from atom.models.deepseek_v41.mono.config import max_requests
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
@@ -43,7 +43,7 @@ from atom.utils.forward_context import get_forward_context
 
 class DraftMonoRunner(V41MonoDecodeRunner):
     """The draft (``models.deepseek_v41.dspark.DSparkDraftModel``) backbone of
-    up to ``MAX_REQUESTS`` requests, a block of ``width`` rows each, bound (and
+    up to ``config.max_requests`` requests, a block of ``width`` rows each, bound (and
     agreed on) like the target's runner."""
 
     # the draft head (``_bind_head``), agreed on as the target's launches
@@ -58,12 +58,18 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     def __init__(self, draft) -> None:
         config = draft.config
         self.width = draft.block_size
-        self.max_rows = self.width * MAX_REQUESTS
         self.experts = config.dspark_n_routed_experts
         self.topk = config.dspark_num_experts_per_tok
         # no indexer: the K2a build without it
         self.index_bound_max = 0
         self._bind_agreed(lambda: self._bind_draft(draft))
+
+    def _requests_cap(self) -> int:
+        """The blocks a pass at most at this TP size (``config.max_requests``)."""
+        return max_requests(self.tp, self.dp > 1, self.ep > 1)
+
+    def _rows_cap(self) -> int:
+        return self.width * self._requests_cap()
 
     def _bind_draft(self, draft) -> None:
         # a row's keys: its request's window up to the anchor and its whole
@@ -124,7 +130,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             and cw.is_contiguous()
         )
         heads = {}
-        for requests in range(1, MAX_REQUESTS + 1):
+        for requests in range(1, self._requests_cap() + 1):
             key = dh.DraftHeadBuild(
                 requests=requests,
                 positions=self.width,

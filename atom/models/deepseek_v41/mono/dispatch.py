@@ -10,10 +10,11 @@ mono routing sits outside them, before any compiled code runs.
 
 The configuration is checked once (``config.config_refusal``). A target step
 is then routed only when it is a decode (a DSpark verify of any length a
-request, or a token a request) of up to ``MAX_ROWS`` rows (a graph's padding
-rows included), however many requests they are and however they split them.
+request, or a token a request) of up to ``config.max_rows`` rows at the
+deployment's TP size (a graph's padding rows included), however many requests
+they are and however they split them.
 The DSpark draft model is wrapped the same way (``MonoDraftModel``): its block backbone of
-up to ``MAX_REQUESTS`` requests runs on ``draft_runner``, after a prefill as
+up to ``config.max_requests`` requests runs on ``draft_runner``, after a prefill as
 after a decode. Every per-step input read is TP-uniform: the kernels wait on
 every peer rank, so ranks that disagreed would wait on each other for ever (a
 per-rank flag such as ``is_dummy_run`` must never gate this).
@@ -31,6 +32,7 @@ from atom.models.deepseek_v41.mono.config import (
     MAX_REQUESTS,
     MAX_ROWS,
     config_refusal,
+    deployment_caps,
 )
 from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner
 from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
@@ -42,22 +44,26 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
-def step_supported(rows: int, embeds: bool = False, dp_ranks: int = 0) -> bool:
-    """Is this forward a decode step of ``rows`` rows, up to ``MAX_ROWS``
-    (``embeds``: its input embeddings given, not its ids: no)? Its width,
+def step_supported(
+    rows: int, embeds: bool = False, dp_ranks: int = 0, cap: int | None = None
+) -> bool:
+    """Is this forward a decode step of ``rows`` rows, up to ``cap`` (the
+    deployment's ``config.max_rows``; None: ``MAX_ROWS``) (``embeds``: its
+    input embeddings given, not its ids: no)? Its width,
     not the scheduled request count: a captured graph's width is the one
     its replays run, while the scheduled count differs from replay to replay.
 
     Under DP attention over ``dp_ranks`` ranks every rank runs its own requests
     (an idle one a dummy step), and the MoE spans them all: a step is mono on
     every rank or on none, of up to ``MAX_MOE_ROWS / dp_ranks`` rows a rank
-    (the MoE's widest step their sum) and ``MAX_ROWS`` at most. It is only
+    (the MoE's widest step their sum) and ``cap`` at most. It is only
     when no rank prefills
     (``running_tokens_are_unified``, agreed across DP); then every rank's width
     is the agreed ``running_tokens``, and an idle rank's step, requests or
     none, is a decode as well."""
-    max_rows = min(MAX_ROWS, MAX_MOE_ROWS // dp_ranks) if dp_ranks else MAX_ROWS
-    if embeds or not 0 < rows <= max_rows:
+    cap = MAX_ROWS if cap is None else cap
+    widest = min(cap, MAX_MOE_ROWS // dp_ranks) if dp_ranks else cap
+    if embeds or not 0 < rows <= widest:
         return False
     fwd = get_forward_context()
     if fwd.context is None or fwd.context.is_prefill or fwd.ubatch_slices is not None:
@@ -104,13 +110,16 @@ class MonoDecodeModel(nn.Module):
         dp_ranks: int,
         outputs,
         sampling,
+        rows_cap: int | None = None,
         draft_context: bool = True,
     ) -> None:
         super().__init__()
         self.model = model
         self._drafter = drafter
-        # DP attention's ranks, 0 without it (``step_supported``)
+        # DP attention's ranks, 0 without it, and a step's rows at most at the
+        # deployment's TP size, None: ``MAX_ROWS`` (``step_supported``)
         self._dp_ranks = dp_ranks
+        self._rows_cap = rows_cap
         # created on its first eligible step (``LazyRunner``); ``sampling``
         # None and ``draft_context`` False: an owner that neither verifies
         # through the mono LM head nor writes the draft's context through
@@ -134,7 +143,10 @@ class MonoDecodeModel(nn.Module):
         the decision ``forward`` takes, which the step's head and the draft's
         context write take again after it (a replayed graph does not call
         ``forward``)."""
-        return step_supported(rows, embeds, self._dp_ranks) and self._mono.ready(rows)
+        return (
+            step_supported(rows, embeds, self._dp_ranks, self._rows_cap)
+            and self._mono.ready(rows)
+        )
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         if self.serves_step(input_ids.numel(), inputs_embeds is not None):
@@ -172,7 +184,8 @@ class MonoDecodeModel(nn.Module):
 
 class MonoDraftModel(nn.Module):
     """The loaded DSpark draft model, with the block backbone of up to
-    ``MAX_REQUESTS`` requests at the full block width routed to mono (every
+    ``requests_cap`` (the deployment's ``config.max_requests``, set at install)
+    requests at the full block width routed to mono (every
     batch size up to it is captured, so a replay's requests are all real). The
     call is inside ``DraftGraph``'s recording, so the runner binds on the first
     such call outside one (the graph's warmup).
@@ -180,17 +193,17 @@ class MonoDraftModel(nn.Module):
     Under DP attention over ``dp_ranks`` ranks the requests are the agreed
     padded batch (``DSparkProposer`` stages the anchors at ``running_bs``,
     an idle rank's as padding), the same on every rank, of up to
-    ``MAX_REQUESTS`` a rank while the MoE's rows over every rank stay within
+    ``requests_cap`` a rank while the MoE's rows over every rank stay within
     ``MAX_MOE_ROWS``."""
+
+    # the blocks a pass at most at this deployment (``config.max_requests``;
+    # ``install_mono_decode`` sets it)
+    requests_cap = MAX_REQUESTS
 
     def __init__(self, draft: nn.Module, dp_ranks: int = 0) -> None:
         super().__init__()
         self.model = draft
-        self._max_requests = (
-            min(MAX_REQUESTS, MAX_MOE_ROWS // (dp_ranks * draft.block_size))
-            if dp_ranks
-            else MAX_REQUESTS
-        )
+        self._dp_ranks = dp_ranks
         self._mono = LazyRunner(lambda: DraftMonoRunner(draft), "V4.1 mono draft")
         # the last block's backbone ran on the mono kernels: its head may too
         # (a pass's head follows its backbone, recorded or not)
@@ -200,6 +213,11 @@ class MonoDraftModel(nn.Module):
         self.context_writer = None
         # () -> the target's runner (``DraftMonoRunner.epoch_target``), set at install
         self.epoch_target = None
+
+    @property
+    def _max_requests(self) -> int:
+        cap, dp = self.requests_cap, self._dp_ranks
+        return min(cap, MAX_MOE_ROWS // (dp * self.model.block_size)) if dp else cap
 
     def write_context_kv(self, taps, positions, slot_mapping=None, **kw):
         """The target step's context KV into the draft's windows: on the
@@ -273,6 +291,8 @@ def install_mono_decode(
         logger.info("V4.1 mono decode off: %s", why)
         return model
     dp_ranks = dp_attention_ranks(atom_config)
+    # a step's rows and a draft pass's blocks at most at this TP size
+    rows_cap, requests_cap = deployment_caps(atom_config)
     # The decoder layers on the high-interactivity monokernels where they serve
     # this deployment (``hi_gate``: ATOM_DSV41_MONO_HI, "auto" by default); any
     # other takes ATOM's mono decode below, unchanged.
@@ -291,6 +311,7 @@ def install_mono_decode(
     draft = None
     if drafter is not None and hasattr(drafter.model, "block_backbone"):
         draft = drafter.model = MonoDraftModel(drafter.model, dp_ranks)
+        draft.requests_cap = requests_cap
     # the forward's output buffer and the step's staged sampling (one slot:
     # mono refuses pipeline parallel, whose forward_vars ring would swap them)
     staged = metadata_builder.model_runner.forward_vars
@@ -302,6 +323,7 @@ def install_mono_decode(
         dp_ranks,
         staged["outputs"],
         (staged["temperatures"].gpu, staged["top_ps"].gpu),
+        rows_cap,
     )
     if draft is not None:
         draft.context_writer = decoder.write_context

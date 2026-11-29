@@ -55,7 +55,11 @@ from atom.models.deepseek_v41.mono.check import (
     decode_keys,
 )
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS
+from atom.models.deepseek_v41.mono.config import (
+    MAX_MOE_ROWS,
+    MAX_ROWS,
+)
+from atom.models.deepseek_v41.mono.config import max_rows as rows_cap
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
 from atom.models.deepseek_v41.mono.epoch_begin import EpochMailboxes
@@ -117,6 +121,12 @@ INDEX_LAYER_BELOW = {4: 24, 8: 25}
 
 # K2a's and K2b's mailbox tags start past every layer's K1 and K2a
 POST_TAG0 = 64
+# the dual area's pages one ``numa_word`` describes with bit 63 clear: 8 bits a
+# page (each XCD's copy, ``numa.scratch_word``) in one Int64 kernel argument,
+# which the run kernel's table packs signed (``_run_table``, TP8). A width past
+# MAX_ROWS (TP8's, ``config.max_rows``) whose dual layout needs more pages keeps
+# its regions in their plain places (``_allocate_scratch``)
+DUAL_WORD_PAGES = 7
 MOE_TAG0 = 128
 # the step's epoch word (an int64, padded to one 16-byte unit) before the queue words
 EPOCH_WORD_BYTES = 16
@@ -555,8 +565,13 @@ class V41MonoDecodeRunner:
         # the routed experts a rank holds; the MoE's (its widths, its ranks)
         self.dims = Dims(self.tp, self.ep)
         self.moe_dims = Dims(self.tp * self.moe_tp, self.ep, self.moe_tp > 1)
-        # the MoE runs every rank's rows: its widest build bounds a rank's step
-        self.max_rows = min(self.max_rows, MAX_MOE_ROWS // self.dp)
+        # a step's rows at most at this deployment (``config.max_rows``); the
+        # MoE runs every rank's rows: its widest build bounds a rank's step
+        self.max_rows = min(self._rows_cap(), MAX_MOE_ROWS // self.dp)
+
+    def _rows_cap(self) -> int:
+        """A step's rows at most at this TP size (``config.max_rows``)."""
+        return rows_cap(self.tp, self.dp > 1, self.ep > 1)
 
     def _custom_gather_fits(self, widest: tuple[int, ...]) -> bool:
         """Whether an all-gather of a rank's bf16 ``widest`` (the widest step's)
@@ -676,6 +691,8 @@ class V41MonoDecodeRunner:
         (its routes in peer regions) or K2 split (K2b's scratch its own
         launch's)."""
         if self.numa_start < 0 or self._tok_par(s) or self.dp > 1 or self.split_k2:
+            return ""
+        if s in self.__dict__.get("_plain_only", ()):
             return ""
         return numa_table(self._numa_layouts(s), self.numa_start)[0]
 
@@ -1194,13 +1211,34 @@ class V41MonoDecodeRunner:
         # the step's epoch word right before the queue words (``epoch_begin``
         # stores each new epoch there; every launch reads it, ``epoch`` arg)
         eb = EPOCH_WORD_BYTES
-        start = -(-nbytes // NUMA_PAGE) * NUMA_PAGE
+        page = lambda n: -(-n // NUMA_PAGE) * NUMA_PAGE
+        start = page(nbytes)
         self.numa_start = start
+        self._plain_only = frozenset()
         widths = [w for w in range(1, self.max_rows + 1) if self._numa(w)]
-        area = max(
-            (numa_table(self._numa_layouts(w), start)[1] - start for w in widths),
-            default=0,
+        # each width's dual layout (its extent does not depend on where the
+        # area starts): one past MAX_ROWS that needs more pages than one
+        # ``numa_word`` describes keeps its regions plain (``_numa``), still
+        # before the area, which starts past every width's plain regions as
+        # before (a slim begin zeroes nothing there: no address may be one
+        # width's plain region and another's dual one). The widths up to
+        # MAX_ROWS keep the area every TP size had (TP4's 8 pages: no run
+        # kernel there), so a configuration with no wider width places
+        # everything exactly as before
+        extent = {w: numa_table(self._numa_layouts(w), start)[1] - start for w in widths}
+        self._plain_only = frozenset(
+            w
+            for w in widths
+            if w > MAX_ROWS and page(extent[w]) > DUAL_WORD_PAGES * NUMA_PAGE
         )
+        if self._plain_only:
+            widths = [w for w in widths if w not in self._plain_only]
+            logger.info(
+                "V4.1 mono: widths %s keep their regions plain: their dual layouts "
+                "outgrow the %d pages one numa word describes",
+                sorted(self._plain_only), DUAL_WORD_PAGES,
+            )  # fmt: skip
+        area = max((extent[w] for w in widths), default=0)
         if not area:
             self.numa_start = -1
             raw = uncached_bytes(eb + qbytes + nbytes, dev)

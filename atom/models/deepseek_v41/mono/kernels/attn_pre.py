@@ -49,7 +49,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.config import MAX_ROWS
+from atom.models.deepseek_v41.mono.config import TP8_MAX_ROWS
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HC,
@@ -157,7 +157,7 @@ assert MIX * KT % THREADS == 0
 PART = MIX + 1  # a slice's partials a token: the mixes, then the sum of squares
 ROWS = 16  # GEMV rows a task
 TILE = 16  # an MFMA's N: the tokens a GEMV pass takes (``token_tiles``)
-MAX_TOKENS = MAX_ROWS  # a step's rows at most (``config``)
+MAX_TOKENS = TP8_MAX_ROWS  # a step's rows at most, any TP size (``config.max_rows``)
 WQKV_TASKS = QKV_ROWS // ROWS  # 112
 # q's rows lead QKV: wq_b waits for them only (``stage_q_norm``)
 Q_TASKS = Q_RANK // ROWS

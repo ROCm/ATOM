@@ -12,7 +12,7 @@ import flydsl.expr as fx
 
 from atom.model_ops.deepseek_v41.router import PARTS as ROUTER_PARTS
 from atom.models.deepseek_v41.mono import moe_plan as mplan
-from atom.models.deepseek_v41.mono.config import MAX_ROWS
+from atom.models.deepseek_v41.mono.config import max_rows
 from atom.models.deepseek_v41.mono.kernels.attn_post import NORM0
 from atom.models.deepseek_v41.mono.kernels.attn_pre import ROWS, TILE, token_tiles
 from atom.models.deepseek_v41.mono.kernels.dims import TOPK, UG_PART, Dims
@@ -113,12 +113,12 @@ class RouteShape:
     @property
     def down_one_call(self) -> bool:
         """A CTA's down tasks in one call, a CTA with one task running it twice
-        (pushed once): past a step's rows (``MAX_ROWS``: DP attention's MoE
-        over every rank's), where a call for one task and one for two kept
-        each other's addresses live (a spill). Below it the repeat costs (TP
-        2, 48 rows +11 us). With K in parts (expert parallel) the call is
-        ``down_by_units``, else ``stage_down``."""
-        return self.tokens > MAX_ROWS
+        (pushed once): past a step's rows (``config.max_rows`` at this TP size;
+        DP attention's MoE over every rank's), where a call for one task and one
+        for two kept each other's addresses live (a spill). Below it the repeat
+        costs (TP 2, 48 rows +11 us). With K in parts (expert parallel) the call
+        is ``down_by_units``, else ``stage_down``."""
+        return self.tokens > max_rows(self.tp, self.dpa, self.ep > 1)
 
     @property
     def ug_parts(self) -> int:
