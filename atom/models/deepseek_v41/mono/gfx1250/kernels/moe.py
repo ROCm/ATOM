@@ -1417,10 +1417,9 @@ def shdn_prefetch(c, s):
     t, sm = c["t"], c["sm"]
     src = c["shplane"] + (i64(NUG * UGU) + i64(s * 8 * DNU)) * UNIT8
     NIT = (NSHD + 255) // 256
-    v = [hx.gload(src + i64(fx.min(t + 256 * k, I32(NSHD - 1))) * 16, I32, 4, nt=True) for k in range(NIT)]
-    for k in range_constexpr(NIT):
+    for k in range_constexpr(NIT):   # (S2 oa2) async copies, waited in ug_union (round 0, before its epilogue barrier)
         if t + 256 * k < NSHD:
-            hx.lstore(sm + SHDL + (t + 256 * k) * 16, v[k], align=16)
+            hx.async_to_lds_b128(src + i64(t + 256 * k) * 16, sm + SHDL + (t + 256 * k) * 16, 1)
 
 
 def lda8_l(u, l):
@@ -2046,6 +2045,8 @@ def ug_union(c, i, TR):
         if fx.const_expr(rd == 0 and not UD):
             if c["t"] < 4:   # the groups' arrival counters (rounds 0 / 1)
                 hx.lstore(sm + O_RED8 + 2048 + c["t"] * 4, I32(0))
+        if fx.const_expr(rd == 0):   # (S2 oa2) this wave's shdn copies landed; the barrier: every main wave's
+            hx.wait_asynccnt0()
         hx.bar()
         if (hx.unlikely(live) if rd == 1 else live):
             qq = w % 4
