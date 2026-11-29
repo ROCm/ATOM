@@ -40,6 +40,8 @@ def pp_max_inflight(pp_size: int) -> int:
 
 
 class PPEngineCoreProc(EngineCore):
+    _drain_refusal = "pipeline parallelism cannot drain"
+
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
         self.pp_rank = pc.pipeline_parallel_rank

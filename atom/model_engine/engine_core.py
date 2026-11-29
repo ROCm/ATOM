@@ -17,6 +17,7 @@ from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.metrics.scheduler import SchedulerMetrics
+from atom.model_engine.admission_drain import DRAIN_CMD, Drain
 from atom.model_engine.async_proc import AsyncIOProcManager
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
@@ -164,6 +165,11 @@ class EngineCore:
         self._rl_weights_inconsistent = False
         # pause_generation .. resume_generation: nothing new is scheduled.
         self._generation_paused = False
+        # drain .. resume_admission (`atom.model_engine.admission_drain`): new
+        # requests wait in `_held_reqs`, the scheduler keeps what it has.
+        self._admission_closed = False
+        self._held_reqs: list[Sequence] = []
+        self._drain: Drain | None = None
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the
@@ -529,6 +535,97 @@ class EngineCore:
         """
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
+
+    # Why this engine class cannot drain (None: it can); see `begin_drain`.
+    _drain_refusal: str | None = None
+    # Class defaults: no drain, so an engine built without `__init__` (a test
+    # double) is untouched by it.
+    _admission_closed = False
+    _drain: Drain | None = None
+    _held_reqs: list[Sequence] | tuple = ()
+
+    def begin_drain(
+        self, request_id: str | None, wait_s: float, hold_s: float
+    ) -> str | None:
+        """Close the admission (`atom.model_engine.admission_drain`); return
+        why this engine refuses instead, or None. The answer is sent by
+        `_service_drain` once the scheduler is empty."""
+        if self._drain_refusal is not None:
+            return self._drain_refusal
+        if self._drain is not None:
+            return "already drained or draining for another caller"
+        if self._is_engine_held():
+            return "the engine is held (paused, sleeping or fenced by a weight sync)"
+        now = time.monotonic()
+        self._drain = Drain(request_id, now + max(0.0, wait_s), max(0.0, hold_s), now)
+        self._held_reqs = []
+        self._admission_closed = True
+        logger.info(f"{self.label}: drain: admission closed, waiting for the running")
+        return None
+
+    def end_drain(self) -> int:
+        """Open the admission; the held requests reach the scheduler in the
+        order they arrived. Returns how many there were. Idempotent."""
+        held, self._held_reqs = list(self._held_reqs), []
+        self._admission_closed = False
+        self._drain = None
+        if held:
+            self.scheduler.extend(held)
+            self._ingested_seqs += len(held)
+            self._wake_event.set()
+        return len(held)
+
+    def abort_held(self, req_id) -> bool:
+        """Abort a request the closed admission holds: the scheduler finishes it
+        when the admission opens (as for one aborted before it ever ran)."""
+        found = False
+        for seq in self._held_reqs:
+            if seq.id == req_id:
+                seq.status = SequenceStatus.ABORTED
+                found = True
+        return found
+
+    def _service_drain(self, now: float) -> None:
+        """Answer the drain once the scheduler is empty, fail it after its
+        timeout, and end a drain whose caller never came back."""
+        drain = self._drain
+        if drain is None:
+            return
+        if drain.drained_at is None:
+            if self.scheduler.is_finished() and not self.has_pending_kv_work():
+                drain.drained_at = now
+                held = len(self._held_reqs)
+                logger.info(f"{self.label}: drained, {held} request(s) held")
+                self._answer_drain(
+                    drain,
+                    drained=True,
+                    held_requests=held,
+                    waited_s=now - drain.started,
+                )
+            elif now >= drain.wait_deadline:
+                self.end_drain()
+                self._answer_drain(
+                    drain,
+                    error=(
+                        f"the running requests did not finish within "
+                        f"{drain.wait_deadline - drain.started:.0f}s; admission is open"
+                    ),
+                )
+                logger.warning(f"{self.label}: drain timed out, admission opened")
+        elif now - drain.drained_at >= drain.hold_s:
+            released = self.end_drain()
+            logger.warning(
+                f"{self.label}: no resume_admission within {drain.hold_s:.0f}s of "
+                f"the drain: admission opened, {released} request(s) released"
+            )
+
+    def _answer_drain(self, drain: Drain, **reply) -> None:
+        self.output_queue.put_nowait(
+            (
+                "UTILITY_RESPONSE",
+                {"cmd": DRAIN_CMD, "request_id": drain.request_id, **reply},
+            )
+        )
 
     def pause_generation(self, deadline: float) -> None:
         """Schedule nothing until ``resume_generation``; what runs stays put."""
@@ -948,11 +1045,16 @@ class EngineCore:
                     logger.debug(f"{self.label}: input_queue get exit engine")
                     return True
                 recv_reqs.append(seq)
-        if len(recv_reqs) > 0:
+        if len(recv_reqs) > 0 and self._admission_closed:
+            # Drained: they wait, in arrival order, for `end_drain`.
+            self._held_reqs.extend(recv_reqs)
+        elif len(recv_reqs) > 0:
             logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
         self._apply_prefix_credit_updates(credit_updates)
+        # The drain answers and times out on the loop's own clock, here.
+        self._service_drain(time.monotonic())
         return False
 
     def _apply_prefix_credit_updates(self, credit_updates):
@@ -1452,6 +1554,8 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
+    _drain_refusal = "a prefill instance of a P/D pair cannot drain"
+
     def __init__(self, config: Config, input_address: str, output_address: str):
 
         # Force eager mode — no CUDA graph capture on the prefill side.
@@ -1692,6 +1796,8 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
+
+    _drain_refusal = "a decode instance of a P/D pair cannot drain"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment

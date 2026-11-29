@@ -25,6 +25,11 @@ import zmq.asyncio
 from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.model_engine.admission_drain import (
+    DRAIN_CMD,
+    RESUME_ADMISSION_CMD,
+    DrainRefused,
+)
 from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -2108,6 +2113,49 @@ class CoreManager:
                 f"{self.label}: dropping late utility reply {request_id} "
                 f"from DP rank {dp_rank}"
             )
+
+    def drain(self, timeout: float = 60.0, hold: float = 600.0) -> None:
+        """Stop admitting new requests on every engine and wait until each has
+        none running (`atom.model_engine.admission_drain`).
+
+        New requests keep being accepted and wait, in order, in the engines.
+        ``timeout``: seconds the running requests get to finish; ``hold``: how
+        long a drained engine waits for `resume_admission` before it opens
+        itself. Raises `DrainRefused` if any engine refuses or does not finish;
+        every engine's admission is then open again.
+        """
+        try:
+            self.broadcast_utility_command_sync(
+                DRAIN_CMD, timeout=timeout, hold_s=float(hold)
+            )
+        except Exception as exc:
+            self._resume_admission_after_failure()
+            raise DrainRefused(f"{self.label}: drain failed: {exc}") from exc
+
+    def resume_admission(self, timeout: float = 30.0) -> int:
+        """Open every engine's admission after `drain`; the requests held meanwhile
+        go to the schedulers in arrival order. Returns how many. Idempotent."""
+        replies = self.broadcast_utility_command_sync(
+            RESUME_ADMISSION_CMD, timeout=timeout
+        )
+        return sum(int(r.get("released", 0)) for r in replies if isinstance(r, dict))
+
+    @contextmanager
+    def drained(self, timeout: float = 60.0, hold: float = 600.0):
+        """``with core_mgr.drained(): ...``: the body runs with every engine drained
+        (nothing running, new requests held), and the admission opens after it."""
+        self.drain(timeout, hold)
+        try:
+            yield
+        finally:
+            self.resume_admission()
+
+    def _resume_admission_after_failure(self) -> None:
+        try:
+            self.broadcast_utility_command_sync(RESUME_ADMISSION_CMD, timeout=30.0)
+        except Exception:
+            # The engines open by themselves after the drain's `hold`.
+            logger.exception(f"{self.label}: could not reopen the admission")
 
     def collective_rpc(
         self,

@@ -10,6 +10,7 @@ from typing import ClassVar
 
 import numpy as np
 
+from atom.model_engine.admission_drain import DRAIN_CMD, RESUME_ADMISSION_CMD
 from atom.model_engine.capabilities import (
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
@@ -215,6 +216,8 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        DRAIN_CMD: "_handle_drain",
+        RESUME_ADMISSION_CMD: "_handle_resume_admission",
     }
 
     def __init__(
@@ -1024,6 +1027,35 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_drain(self, args: dict):
+        """Close the admission and answer once nothing is left running
+        (`atom.model_engine.admission_drain`). The answer comes from the engine
+        loop, not from here: this handler runs in that loop and must not wait."""
+        args = args if isinstance(args, dict) else {}
+        try:
+            refusal = self.engine.begin_drain(
+                args.get("request_id"),
+                _remaining_timeout(args, 60.0),
+                float(args.get("hold_s", 600.0)),
+            )
+        except (TypeError, ValueError) as exc:
+            refusal = f"{type(exc).__name__}: {exc}"
+        if refusal is not None:
+            reply = {"cmd": DRAIN_CMD, "error": f"drain refused: {refusal}"}
+            logger.warning(f"{self.label}: {reply['error']}")
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
+        return None
+
+    def _handle_resume_admission(self, args: dict) -> dict:
+        """Open the admission again after ``drain``; the held requests go to the
+        scheduler in arrival order. Answers also when nothing was drained."""
+        released = self.engine.end_drain()
+        reply = {"cmd": RESUME_ADMISSION_CMD, "released": released}
+        logger.info(f"{self.label}: admission open, {released} request(s) released")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
     def _handle_abort_request(self, args: dict):
         """Cancel queued work promptly; running forwards finish via postprocess."""
         req_id = args.get("req_id") if isinstance(args, dict) else None
@@ -1038,6 +1070,8 @@ class EngineUtilityHandler:
                 if seq.id == req_id:
                     seq.status = SequenceStatus.ABORTED
                     found = True
+        if not found:
+            found = self.engine.abort_held(req_id)
         logger.info(f"{self.label}: abort_request req_id={req_id} found={found}")
 
     def _handle_configure_hidden_states(self, args: dict):
