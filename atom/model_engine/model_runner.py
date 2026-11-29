@@ -54,6 +54,7 @@ from atom.distributed.ulysses_sp import (
     sp_is_enabled,
     sp_local_len,
 )
+from atom.extensions import lifecycle
 from atom.kv_transfer.disaggregation import (
     KVConnectorFactory,
     KVConnectorOutput,
@@ -1057,6 +1058,7 @@ class ModelRunner:
             # below, so the drafter's capture hook lands on the object whose
             # forward returns the final (concatenated) output. See arm_aux_capture.
 
+        extensions.emit("post_model_build", self)
         torch.set_default_device(self.device)
         self.async_execute_stream = torch.cuda.Stream(self.device)
         self.allocate_forward_vars()
@@ -1107,13 +1109,23 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
-        if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
-                self.model,
-                config,
-                drafter,
-                metadata_builder=self.attn_metadata_builder,
+
+        def install_native(model, atom_config, drafter, **kwargs):
+            """The model's own installer (its mono decode, where it has one)."""
+            if installer is None:
+                return model
+            return resolve_obj_by_qualname(installer)(
+                model, atom_config, drafter, **kwargs
             )
+
+        # A plugin may wrap the install (`atom.extensions.lifecycle`).
+        self.model = lifecycle.model_install(
+            install_native,
+            self.model,
+            config,
+            drafter,
+            metadata_builder=self.attn_metadata_builder,
+        )
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -1131,6 +1143,7 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         initialize_eplb_runtime(self)
+        extensions.emit("pre_warmup", self)
         self._maybe_warmup()
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
@@ -4548,6 +4561,7 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_cudagraph(self):
+        extensions.emit("pre_capture", self)
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
@@ -4909,6 +4923,7 @@ class ModelRunner:
                 f"Consider reducing gpu_memory_utilization."
             )
 
+        extensions.emit("post_capture", self)
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def _record_prefill_graphs(self) -> None:
