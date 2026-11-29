@@ -972,7 +972,8 @@ def select_mf(c, ctr, G, mf, kp):
             j = st4[0]
             nb = st4[1]
             need = st4[2]
-            if (j >= 1) & (j <= 254) & (nb <= I32(MF_CAP)):
+            apx = c["iprod"] == (I32(0) != I32(0))   # (mfapx) a FULL layer: bin j's keys approximate, no list / rank
+            if (j >= 1) & (j <= 254) & (apx | (nb <= I32(MF_CAP))):
                 done = I32(1)
                 # this CTA's winners (bins > j) and j-bin keys, from its LDS bins: one device atomic -> its bases
                 ws = wave_incl_scan((t > j).select(hv, I32(0)), lane)
@@ -1016,16 +1017,21 @@ def select_mf(c, ctr, G, mf, kp):
                         mbase = hx.latomic_add_i32_rtn(sm + O_MAL + 76, _popc(bm))
                     wbase = hx.lane_gather(wbase, I32(0))
                     mbase = hx.lane_gather(mbase, I32(0))
-                    if isw:
+                    mpos = mb0 + mbase + _ma_mbcnt(bm)
+                    ism_e = ism & apx & (mpos < need)   # (mfapx) the first `need` j-bin keys in atomic order
+                    if isw | ism_e:
                         _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
-                                  wb0 + wbase + _ma_mbcnt(bw), I32(0), i)
-                    if ism:
-                        hx.gstore(lst + i64(mb0 + mbase + _ma_mbcnt(bm)) * 8, fx.Vector.from_elements([x, i], I32))
+                                  isw.select(wb0 + wbase + _ma_mbcnt(bw), k - need + mpos), I32(0), i)
+                    if ism & (apx == (I32(0) != I32(0))):
+                        hx.gstore(lst + i64(mpos) * 8, fx.Vector.from_elements([x, i], I32))
                 hx.wait_storecnt0()
                 hx.bar()
-                if t == 0:
+                if apx:
+                    if (g == 0) & (t == 0):   # (mfapx) the next anchor: bin j's centre (as select_ma)
+                        hx.gstore(kp + i64(MF_KANC) + i64(r) * 4, lo + (j.to(F32) - F32(0.5)) / inv)
+                if (t == 0) & (apx == (I32(0) != I32(0))):
                     hx.atomic_add(ctr + i64((r * 8 + 7) * 4), 1)
-                if g == 0:   # the group's CTA 0: the bin's keys, ranked
+                if (g == 0) & (apx == (I32(0) != I32(0))):   # the group's CTA 0: the bin's keys, ranked
                     if t == 0:
                         hx.wait_count(ctr + i64((r * 8 + 7) * 4), G, 8, acq=False)   # (the list: agent-scope loads)
                     hx.bar()
