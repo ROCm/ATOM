@@ -664,3 +664,12 @@ def test_the_tier_share_is_what_the_dispatch_loads_past_the_hbm_hit(
         "tier_not_loaded": not_loaded_chunks * BLOCK,
         "evicted": 0,
     }
+
+
+def test_the_dirty_hold_is_bounded_only_when_asked(monkeypatch):
+    monkeypatch.delenv("ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC", raising=False)
+    _, pool = _lazy(300)
+    assert pool._held_max is None
+    monkeypatch.setenv("ATOM_OFFLOAD_LAZY_HELD_MAX_FRAC", "0.1")
+    _, pool = _lazy(300)
+    assert pool._held_max == 30

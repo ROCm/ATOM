@@ -517,6 +517,30 @@ class TestWriteBack:
         pool.set_write_back(None)
         assert [pool.pop() for _ in range(4)] == [0, 1, 2, 3]
 
+    def test_a_full_hold_evicts_its_oldest_dirty_block_before_a_hot_clean_one(self):
+        # 3 is protected (hot); 0 and 1 are dirty (cold, not yet stored).
+        def pool_with(held_max):
+            pool = self._pool({0, 1}, cache_policy="slru", protected_ratio=0.5)
+            pool.set_write_back(lambda block_id: block_id in {0, 1}, held_max=held_max)
+            pool.claim(3)
+            pool.free(3)
+            return pool
+
+        # Unbounded: every clean block goes first, the protected one included.
+        assert [pool_with(None).pop() for _ in range(1)] == [2]
+        unbounded = pool_with(None)
+        assert [unbounded.pop() for _ in range(4)] == [2, 3, 0, 1]
+        # A hold of one: the dirty block passed over goes next, oldest first,
+        # and the hot clean block is the last to go.
+        bounded = pool_with(1)
+        assert [bounded.pop() for _ in range(4)] == [0, 1, 2, 3]
+        assert bounded.blocks_evicted_dirty == 2
+
+    def test_a_hold_of_two_keeps_one_dirty_block_back(self):
+        pool = self._pool({0, 1})
+        pool.set_write_back(lambda block_id: block_id in {0, 1}, held_max=2)
+        assert [pool.pop() for _ in range(4)] == [0, 2, 3, 1]
+
     def test_clearing_the_index_drops_held_blocks_as_vacant(self):
         pool = self._pool({0, 1})
         pool.allocate(pool.pop())  # 2, past held 0 and 1
