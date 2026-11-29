@@ -5239,3 +5239,24 @@ class TestSkipDoneDecodes:
         sched, (seq,) = self._prefilled(seq_factory, [1], skip=False)
         _, seqs = sched.schedule()
         assert list(seqs) == [seq.id]
+
+    def test_the_delayer_counts_a_done_request_as_no_decode(self, seq_factory):
+        sched, _ = self._prefilled(seq_factory, [1, 1, 4])
+        seen = []
+
+        class Recording(_LocalDelayer):
+            def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+                seen.append(kwargs["running_decode_batch"])
+                return super().should_allow_prefill(
+                    prefillable, pending_tokens, **kwargs
+                )
+
+        sched.set_prefill_delayer(Recording())
+        sched.schedule()
+        assert seen == [1]
+
+    def test_a_done_request_completes_no_decode(self, seq_factory):
+        sched, _ = self._prefilled(seq_factory, [1])
+        assert sched._next_decode_completion_steps() is None
+        sched, _ = self._prefilled(seq_factory, [1], skip=False)
+        assert sched._next_decode_completion_steps() is not None
