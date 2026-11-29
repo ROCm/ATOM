@@ -1208,8 +1208,16 @@ def ffn_post_owner(c, TR):
         xq = q8words([xa, xa.shuffle_xor(1, 32), xa.shuffle_xor(2, 32), xa.shuffle_xor(3, 32)], inv_pow2(acode))[0]
     if live:
         for j in range_constexpr(4):
-            hx.stx_dev(c["Rout"] + i64((r * 4 + j) * H + cc) * 2, rq[j].to(BF16))
+            if fx.const_expr("x8a" not in c):
+                hx.stx_dev(c["Rout"] + i64((r * 4 + j) * H + cc) * 2, rq[j].to(BF16))
+            else:   # (S1 postv) stage the 4 rows' bf16 in this wave's LDS tile; one b64 store a lane below
+                hx.lstore(sm + RQO + 4384 + ((r * 4 + j) * OC + t % OC) * 2, rq[j].to(BF16))
             hx.lstore(sm + RQO + ((r * 4 + j) * OC + t % OC) * 4, rq[j])    # R'' for the mix (LDS [r][4][20] f32)
+        if fx.const_expr("x8a" in c):   # (S1 postv) lane l: row j = l // 8, columns 4 (l % 8) .. + 3 of this owner (one wave's own tile)
+            llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+            lq = t % OC
+            w4 = hx.lload(sm + RQO + 4384 + ((r * 4 + lq // 8) * OC + (lq % 8) * 4) * 2, BF16, 4, align=8)
+            hx.stx_dev(c["Rout"] + i64((r * 4 + lq // 8) * H + col0 + (lq % 8) * 4) * 2, w4)
         hx.stx_dev(c["x1g"] + i64(r * H + cc) * 2, x1)
         if fx.const_expr("x8a" in c):
             if t % 4 == 0:
