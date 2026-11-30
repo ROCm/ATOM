@@ -108,6 +108,29 @@ class UlyssesGroup:
         # recv[i] is head-group i for our token slice -> concatenate on heads.
         return recv.permute(1, 0, 2, 3).reshape(s_local, h_local * w, dim)
 
+    def comm_stream(self):
+        """A side stream for overlapped all-to-alls (created once per group)."""
+        stream = getattr(self, "_comm_stream", None)
+        if stream is None:
+            stream = torch.cuda.Stream()
+            self._comm_stream = stream
+        return stream
+
+    def gather_heads_into(self, x: torch.Tensor, out: torch.Tensor) -> None:
+        """``gather_heads`` written into ``out`` ([S_local, H_chunk, D] view).
+
+        One strided copy from the receive buffer into the caller's slice, instead
+        of a reshape copy plus a concatenation copy.
+        """
+        w = self._world_size
+        self._check_rank3(x)
+        s_total, h_local, dim = x.shape
+        s_local = s_total // w
+        send = x.view(w, s_local, h_local, dim).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=self._group)
+        out.view(s_local, w, h_local, dim).copy_(recv.permute(1, 0, 2, 3))
+
     def broadcast_object(self, obj, src: int = 0):
         """Share a Python object from ``src`` to the group.
 
