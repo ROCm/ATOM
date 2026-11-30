@@ -17,16 +17,13 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
-import pytest
 import torch
 from aiter_stub import stubbed_aiter
-from conftest import MockConfig
 
 with stubbed_aiter():
     from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_CMD
 from atom.model_engine.engine_utility import EngineUtilityHandler
-from atom.model_engine.scheduler import Scheduler
 
 
 def _call(request_id, *, dp_sync=True, deadline=None):
@@ -146,7 +143,7 @@ def test_a_call_past_its_deadline_fails_before_the_vote_counts_it(monkeypatch):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     rank.engine._sync_dp_state(False, False, False)
 
-    (kind, reply) = rank.engine.output_queue.get_nowait()
+    kind, reply = rank.engine.output_queue.get_nowait()
     assert kind == "UTILITY_RESPONSE" and reply["request_id"] == "late"
     assert "deadline" in reply["error"]
     assert rank.waiting() == ["live"] and sent == [0]

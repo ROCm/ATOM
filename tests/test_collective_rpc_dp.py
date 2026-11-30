@@ -249,7 +249,9 @@ def test_dp_sync_is_sent_to_the_engines_one_call_at_a_time():
     held_while_sending = []
 
     def broadcast_and_answer(cmd, **kw):
-        held_while_sending.append((kw["dp_sync"], engine_core_mgr._DP_SYNC_SEND_ORDER.locked()))
+        held_while_sending.append(
+            (kw["dp_sync"], engine_core_mgr._DP_SYNC_SEND_ORDER.locked())
+        )
         _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, 1)]))
 
     mgr.broadcast_utility_command = broadcast_and_answer
