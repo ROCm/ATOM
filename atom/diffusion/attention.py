@@ -108,7 +108,16 @@ def _gfx1250_varlen(
         dst = out[:pad_from]
     else:
         qq, kk, vv, cu, dst = q, k, v, cu_seqlens, out
-    qq, kk, vv = qq.contiguous(), kk.contiguous(), vv.contiguous()
+    if (
+        backend is AttentionBackend.FLYDSL
+        and os.environ.get("ATOM_DIFFUSION_FLYDSL_STRIDED", "1") == "1"
+    ):
+        # FlyDSL's TDM loaders take the seq and head strides directly, so the
+        # q/k/v views into the packed qkv projection (seq stride 3*H*D) go in
+        # as they are: no [T, H, D] copy per tensor per layer.
+        qq, kk, vv = (t if t.stride(-1) == 1 else t.contiguous() for t in (qq, kk, vv))
+    else:
+        qq, kk, vv = qq.contiguous(), kk.contiguous(), vv.contiguous()
     if backend is AttentionBackend.ASM1250:
         from aiter.ops.mha import fmha_fwd_with_sink_varlen_asm
 
