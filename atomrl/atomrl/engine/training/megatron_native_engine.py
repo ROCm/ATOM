@@ -47,6 +47,7 @@ from atomrl.engine.training.bridges.gpt import (
 )
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
+    _accum_sc,
     moe_dispatcher_kwargs,
 )
 from atomrl.engine.training.model_registry import (
@@ -2033,6 +2034,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
         global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
+        sc = self._sc_config(_cfg)
+        if sc is not None and self._cp > 1:
+            raise NotImplementedError(
+                "score_centering with context_parallel_size > 1 is not supported yet: "
+                "the sampler-head log-probs would need the same cross-rank "
+                "reconstruction as the token log-probs"
+            )
+        sc_chunk = int(sc.get("chunk_rows", 4096)) if sc else 4096
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2079,13 +2088,31 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     "rc_kl_tok": 0.0,
                 }
                 for k, (r, start, _L) in enumerate(mb["rows"]):
-                    token_lp, _ = self._cp_row_logprob_entropy(
-                        logits,
-                        mb["ids_list"][k],
-                        layouts[k],
-                        training=True,
-                        want_entropy=False,
-                    )
+                    head_lp = None
+                    if sc is not None:
+                        # CP == 1 (checked above): this row's logits are one
+                        # contiguous slice; position j predicts token j + 1.
+                        lay = layouts[k]
+                        local = logits[lay["local_start"] : lay["local_end"]][:-1]
+                        ids_k = mb["ids_list"][k]
+                        head_ids = self._sc_row_head_ids(
+                            t, r, start, local.shape[0], local.device
+                        )
+                        token_lp, head_lp = self._token_head_logprob_train(
+                            local,
+                            ids_k[1:],
+                            head_ids,
+                            chunk_rows=sc_chunk,
+                        )
+                        head_lp = head_lp.unsqueeze(0)
+                    else:
+                        token_lp, _ = self._cp_row_logprob_entropy(
+                            logits,
+                            mb["ids_list"][k],
+                            layouts[k],
+                            training=True,
+                            want_entropy=False,
+                        )
                     token_lp = token_lp.view(1, -1)
                     loss, stats = self._row_policy_loss(
                         t,
@@ -2098,10 +2125,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         dp,
                         loss_agg_mode,
                         global_batch_size,
+                        head_lp=head_lp,
                     )
                     if loss is None:
                         continue
                     bin_loss = loss if bin_loss is None else bin_loss + loss
+                    _accum_sc(agg, stats)
                     agg["loss"] += stats["loss"]
                     agg["n"] += 1
                     agg["ppo_kl_sum"] += stats["ppo_kl_sum"]
@@ -2163,7 +2192,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
         n_rows = 0
+        sc_acc: dict[str, float] = {}
         for agg in losses:
+            _accum_sc(sc_acc, agg)
             loss_accum += agg["loss"]
             n_rows += agg["n"]
             ppo_kl_sum += agg["ppo_kl_sum"]
@@ -2181,6 +2212,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(sc_acc)
 
         from atomrl.engine.training.megatron_base_engine import _GAP_ROWS, _gap_dump_dir
 
@@ -2335,6 +2367,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         and can be reloaded under a different TP/PP/DP topology."""
         import megatron.core.dist_checkpointing as dc
 
+        force_gloo_dp_zero_gather(self.optimizer)
         sharded_sd = self._dist_sharded_state_dict(is_loading=False)
         # common (non-sharded) metadata replicated on every rank
         sharded_sd["global_step"] = int(global_step)
@@ -2357,9 +2390,65 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self.optimizer.load_state_dict(loaded["optimizer"])
         if self.lr_scheduler is not None and loaded.get("lr_scheduler") is not None:
             self.lr_scheduler.load_state_dict(loaded["lr_scheduler"])
+        step = int(loaded.get("global_step", 0))
+        del loaded  # the loaded state is a full CPU copy of the checkpoint
+        self.check_main_params_match_model(f"after loading {local_path}")
         if dist.is_initialized():
             dist.barrier()
-        return int(loaded.get("global_step", 0))
+        return step
+
+    def check_main_params_match_model(self, tag: str, rtol: float = 1e-2) -> None:
+        """Raise if the optimizer's fp32 main param shards disagree with the bf16
+        model params (they must match to bf16 rounding, ~4e-3 relative). A
+        mismatch means the optimizer state was not restored, and the next step
+        would copy it into the model."""
+        opts = getattr(self.optimizer, "chained_optimizers", [self.optimizer])
+        worst, n = 0.0, 0
+        for o in opts:
+            for mg, sg in zip(o.model_float16_groups, o.shard_fp32_from_float16_groups):
+                for mp, sp in zip(mg, sg):
+                    r = o._get_model_param_range_map(mp)["param"]
+                    m = mp.detach().reshape(-1)[r.start : r.end].float()
+                    if m.numel() == 0:
+                        continue
+                    rel = float(
+                        (m - sp.detach().float()).abs().max() / (m.abs().max() + 1e-12)
+                    )
+                    worst, n = max(worst, rel), n + 1
+        if worst > rtol:
+            raise RuntimeError(
+                f"rank {self._rank()}: optimizer main params do not match the model {tag} "
+                f"(max relative diff {worst:.3e} over {n} shards); the checkpoint's "
+                f"optimizer state is corrupt"
+            )
+        logger.info(
+            "rank %d: main params match the model %s (max rel diff %.2e, %d shards)",
+            self._rank(),
+            tag,
+            worst,
+            n,
+        )
+
+
+def force_gloo_dp_zero_gather(optimizer) -> None:
+    """Make Megatron's dp_zero optimizer-state gather use gloo (CPU), not RCCL.
+
+    ``sharded_param_state_dp_zero`` hard-codes ``use_gloo_comm=False``. On RCCL
+    2.27.7 a world-size-7 ``torch.distributed.gather`` delivers only the first
+    half of each non-root rank's tensor once it is >= ~256 MiB, which saved
+    checkpoints with zeroed main params and Adam moments.
+    """
+    for o in getattr(optimizer, "chained_optimizers", [optimizer]):
+        orig = o.get_parameter_state_dp_zero
+        if getattr(orig, "_atomrl_gloo", False):
+            continue
+
+        def _gloo(*args, _orig=orig, **kwargs):
+            kwargs["use_gloo_comm"] = True
+            return _orig(*args, **kwargs)
+
+        _gloo._atomrl_gloo = True
+        o.get_parameter_state_dp_zero = _gloo
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron_native")

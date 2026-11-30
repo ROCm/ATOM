@@ -49,6 +49,25 @@ from atomrl.workers.numa_affinity import (
 logger = logging.getLogger(__name__)
 
 
+def apply_memory_cap(training_cfg: Mapping[str, Any]) -> None:
+    """Apply ``policy.training.max_memory_fraction`` to this process's allocator.
+
+    At the cap PyTorch frees its cached blocks and retries before raising, so the
+    trainer keeps working memory while leaving the rest of the device to the
+    colocated rollout engine and RCCL.
+    """
+    frac = training_cfg.get("max_memory_fraction")
+    if frac is None or not torch.cuda.is_available():
+        return
+    frac = float(frac)
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(
+            f"policy.training.max_memory_fraction must be in (0, 1], got {frac}"
+        )
+    torch.cuda.set_per_process_memory_fraction(frac, device=torch.cuda.current_device())
+    logger.info("Actor allocator capped at %.2f of device memory.", frac)
+
+
 def _normalize_streamed_optimizer_chunk_size_mib(value: Any) -> int:
     if isinstance(value, bool):
         raise TypeError(
@@ -138,6 +157,7 @@ class AtomActorWorker(BaseWorker):
 
         model_name = str(policy.get("model_name", ""))
         training_cfg = policy.get("training", {}) or {}
+        apply_memory_cap(training_cfg)
         quant = (
             get_nested_config(self.config, "quantization", "training", default={}) or {}
         )
@@ -731,6 +751,11 @@ class AtomActorWorker(BaseWorker):
         # inflating entropy ~7x.
         data["use_packed_forward"] = True
         data["temperature"] = float(batch.meta.get("temperature", 1.0) or 1.0)
+        from atomrl.algorithms.score_centering import score_centering_enabled
+
+        _sc = score_centering_enabled(batch.meta.get("algo_config", {}))
+        if _sc is not None:
+            data["sc_chunk_rows"] = int(_sc.get("chunk_rows", 4096))
         # Pack micros to the same token budget verl uses for
         # ppo_max_token_len_per_gpu. Falls back to one row per micro only if the
         # budget is unset.
@@ -918,7 +943,39 @@ class AtomActorWorker(BaseWorker):
             if ris.dim() > 1 and ris.shape[-1] != L:
                 ris = ris[..., :L]
 
-        if algo_name == AlgorithmName.DAPO.value:
+        from atomrl.algorithms.score_centering import (
+            score_centering_enabled,
+            score_centering_loss_from_config,
+            score_centering_replaces_loss,
+        )
+
+        sc = score_centering_enabled(algo_cfg_full)
+        sc_stats: dict[str, float] = {}
+
+        def _sc_term():
+            # IS rule inside the correction; controller IS weights only ever
+            # enter through the clip loss (ppo_clip_additive).
+            head_lp = model_output.get("head_log_probs")
+            q_head = data.get("rollout_topk_logprobs")
+            q_y = data.get("rollout_log_probs")
+            return score_centering_loss_from_config(
+                sc,
+                token_lp=token_log_probs,
+                head_lp=head_lp[..., :L, :] if head_lp is not None else None,
+                q_y=q_y.to(dev)[..., :L] if q_y is not None else None,
+                q_head=q_head.to(dev)[..., :L, :] if q_head is not None else None,
+                advantages=adv,
+                mask=mask,
+                algo_name=algo_name,
+                loss_agg_mode=loss_agg_mode,
+                dp_size=dp,
+                batch_num_tokens=bnt,
+                global_batch_size=global_batch_size,
+            )
+
+        if score_centering_replaces_loss(sc):
+            loss, sc_stats = _sc_term()
+        elif algo_name == AlgorithmName.DAPO.value:
             loss = asymmetric_clip_loss(
                 token_log_probs,
                 old_logp,
@@ -954,6 +1011,11 @@ class AtomActorWorker(BaseWorker):
                 mask=mask,
             )
 
+        if sc is not None and not score_centering_replaces_loss(sc):
+            # base_objective: ppo_clip_additive -- clip loss above + correction.
+            sc_loss, sc_stats = _sc_term()
+            loss = loss + sc_loss
+
         kl_c = float(_cfg("kl_coeff", 0.0))
         ref_logp = data.get("ref_log_probs")
         if kl_c > 0.0 and ref_logp is not None:
@@ -967,7 +1029,7 @@ class AtomActorWorker(BaseWorker):
         # outlier sequences and make core/kl look much noisier than verl.
         #   ppo_kl          = Σ(old_logp - new_logp) / Σtok  -> verl actor/ppo_kl
         #   rollout_corr/kl = Σ(rollout_logp - new_logp) / Σtok -> verl rollout_corr/kl
-        out_metrics = {"loss": float(loss.detach())}
+        out_metrics = {"loss": float(loss.detach()), **sc_stats}
         if mask is not None:
             with torch.no_grad():
                 tok = float(mask.sum())
@@ -1618,6 +1680,10 @@ class AtomActorWorker(BaseWorker):
             )
             alloc0 = float(torch.cuda.memory_allocated())
             torch.cuda.reset_peak_memory_stats()
+            # Return the training-peak cache before the colocated rollout engine
+            # allocates its reload buffers in its own process (as the RDMA path does).
+            gc.collect()
+            torch.cuda.empty_cache()
 
         is_atom = (
             str(

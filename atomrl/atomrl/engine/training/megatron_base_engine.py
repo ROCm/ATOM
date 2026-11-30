@@ -103,36 +103,11 @@ def _gap_dump_dir() -> str | None:
         return None
 
 
-class _FusedTokenLogProb(torch.autograd.Function):
-    """Memory-efficient per-token log-prob: ``log p(target) = logit_target - logsumexp``.
-
-    Retains a single ``[L, V]`` softmax buffer for backward instead of the
-    several ``[L, V]`` tensors that ``log_softmax(logits).gather(...)`` keeps
-    alive (the full log_softmax output plus its gradient). Values/gradients are
-    exact. Backward uses ``grad_logits = (onehot(target) - softmax) * grad_lp``.
-    """
-
-    @staticmethod
-    def forward(ctx, logits, target):
-        logits = logits.float()
-        m = logits.max(dim=-1, keepdim=True).values  # [L,1]
-        shifted = logits.sub(m)  # new [L,V]
-        exp = shifted.exp_()  # in-place -> exp
-        Z = exp.sum(dim=-1, keepdim=True)  # [L,1]
-        softmax = exp.div_(Z)  # in-place -> softmax
-        logZ = Z.log_().add_(m)  # logsumexp [L,1]
-        tgt_logit = logits.gather(-1, target.unsqueeze(-1))  # [L,1]
-        log_prob = (tgt_logit - logZ).squeeze(-1)  # [L]
-        ctx.save_for_backward(softmax, target)
-        return log_prob
-
-    @staticmethod
-    def backward(ctx, grad_lp):
-        softmax, target = ctx.saved_tensors  # softmax [L,V]
-        grad = softmax.neg_()  # -softmax (reuse buffer)
-        grad.scatter_add_(-1, target.unsqueeze(-1), torch.ones_like(grad[:, :1]))
-        grad.mul_(grad_lp.unsqueeze(-1))
-        return grad, None
+def _accum_sc(acc: dict[str, float], stats: dict[str, float]) -> None:
+    """Sum the score-centering token sums (``sc/*_sum``, ``sc_tok``) of one row."""
+    for key, val in stats.items():
+        if key == "sc_tok" or key.startswith("sc/"):
+            acc[key] = acc.get(key, 0.0) + float(val)
 
 
 class MegatronBaseEngine(BaseEngine):
@@ -212,8 +187,11 @@ class MegatronBaseEngine(BaseEngine):
         return
 
     # ------------------------------------------------------------------
-    def _forward_logits(self, ids: torch.Tensor, model=None) -> torch.Tensor:
-        """Run the model on a single unpadded sequence -> logits [L, V] (float).
+    def _forward_logits(
+        self, ids: torch.Tensor, model=None, upcast: bool = True
+    ) -> torch.Tensor:
+        """Run the model on a single unpadded sequence -> logits [L, V] (float, or the
+        model dtype with ``upcast=False``).
 
         ``model`` defaults to the unwrapped GPTModel (eval); pass ``self._ddp``
         during training so DDP grad hooks fire and grads land in the buffer.
@@ -224,14 +202,19 @@ class MegatronBaseEngine(BaseEngine):
         pos = torch.arange(L, device=ids.device).view(1, L)
         out = m(input_ids=inp, position_ids=pos, attention_mask=None)
         logits = out.logits if hasattr(out, "logits") else out
-        return logits.view(L, -1).float()
+        logits = logits.view(L, -1)
+        return logits.float() if upcast else logits
 
     def _forward_logits_packed(
-        self, ids_list, model=None
+        self,
+        ids_list,
+        model=None,
+        upcast: bool = True,
     ) -> tuple[torch.Tensor, list[int]]:
         """Packed varlen forward: concat ``ids_list`` (per-sequence 1D token tensors)
         into one [1,T] stream and run a single GPTModel forward with thd
-        ``PackedSeqParams``. Returns ``(logits [T,V] float, offsets)`` where
+        ``PackedSeqParams``. Returns ``(logits [T,V], offsets)`` (float, or the model
+        dtype with ``upcast=False``) where
         ``offsets[i]:offsets[i+1]`` slices sequence ``i``'s logits.
 
         Rotary is applied per-segment by Megatron's thd path (via cu_seqlens);
@@ -291,7 +274,8 @@ class MegatronBaseEngine(BaseEngine):
         )
         logits = out.logits if hasattr(out, "logits") else out
         # Drop the pad bin's rows: callers index by `offsets`, which covers real tokens only.
-        return logits.view(T + pad, -1)[:T].float(), offsets
+        logits = logits.view(T + pad, -1)[:T]
+        return (logits.float() if upcast else logits), offsets
 
     def _packed_token_align(self) -> int:
         """Token-count divisibility this packed forward must satisfy; 1 = no padding.
@@ -350,30 +334,77 @@ class MegatronBaseEngine(BaseEngine):
 
     # ---- memory-efficient log-prob helpers ----
     def _token_logprob_train(
-        self, logits: torch.Tensor, targets: torch.Tensor
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        *,
+        temperature: float = 1.0,
     ) -> torch.Tensor:
-        """Per-token log-prob with grad. Uses the fused single-buffer CE (optionally
-        chunked over the sequence) when ``log_probs_chunk_size>0``; otherwise the
-        original ``log_softmax(...).gather(...)`` path (kept for the smoke config)."""
+        """Per-token log-prob ``[L]`` (fp32) with grad, of ``softmax(logits / T)``.
+
+        Takes the model's bf16 logits directly: the op upcasts one
+        ``log_probs_chunk_size`` row chunk at a time and saves only the input for
+        backward, so no fp32 ``[L, V]`` copy or softmax is kept.
+        """
+        from atomrl.engine.training.packing import selected_log_probs
+
         cs = self._logprob_chunk_size
-        if cs and cs > 0:
-            outs = []
-            for s in range(0, logits.shape[0], cs):
-                outs.append(
-                    _FusedTokenLogProb.apply(logits[s : s + cs], targets[s : s + cs])
-                )
-            return torch.cat(outs, dim=0)
-        lp = torch.log_softmax(logits, dim=-1)
-        return lp.gather(-1, targets.view(-1, 1)).squeeze(-1)
+        chunk = cs if cs and cs > 0 else max(1, logits.shape[0])
+        return selected_log_probs(
+            logits,
+            targets.view(-1, 1),
+            temperature=temperature,
+            chunk_rows=chunk,
+        )[:, 0]
+
+    def _token_head_logprob_train(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        head_ids: torch.Tensor,
+        *,
+        chunk_rows: int = 4096,
+        temperature: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score centering: log-probs of the sampled token ``[L]`` and of the
+        sampler's head ids ``[L, k]`` under one log-sum-exp per row (so ``p_y``
+        and ``p_H`` are consistent), of ``softmax(logits / temperature)``."""
+        from atomrl.engine.training.packing import selected_log_probs
+
+        ids = torch.cat([targets.view(-1, 1).long(), head_ids.long()], dim=1)
+        out = selected_log_probs(
+            logits, ids, temperature=temperature, chunk_rows=chunk_rows
+        )
+        return out[:, 0], out[:, 1:]
+
+    @staticmethod
+    def _sc_row_head_ids(t, r: int, start: int, n: int, device) -> torch.Tensor:
+        """Head ids ``[n, k]`` for row ``r``'s logit positions ``start..start+n-1``
+        (the controller's ``[B, S-1, k]`` layout, same columns as the log-probs)."""
+        ids = t.get("rollout_topk_ids")
+        if ids is None:
+            raise RuntimeError(
+                "score_centering is enabled but the batch has no rollout_topk_ids; "
+                "the rollout did not capture the sampler head"
+            )
+        return ids[r, start : start + n].to(device=device, dtype=torch.long)
+
+    @staticmethod
+    def _sc_config(cfg_fn) -> dict | None:
+        """``algorithm.score_centering`` as a dict when enabled, else ``None``."""
+        sc = cfg_fn("score_centering", None)
+        return sc if isinstance(sc, dict) and sc.get("enabled") else None
 
     def _logprob_entropy_nograd(
         self,
         logits: torch.Tensor,
         targets: torch.Tensor,
         want_entropy: bool,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """No-grad per-token log-prob (+ optional entropy), chunked over the
-        sequence to bound the ``[chunk, V]`` softmax memory."""
+        """No-grad per-token log-prob (+ optional entropy) of ``softmax(logits / T)``,
+        chunked over the sequence. Takes the model's bf16 logits: each ``[chunk, V]``
+        slice is upcast to fp32 and temperature-scaled here, so no full fp32 copy."""
         cs = (
             self._logprob_chunk_size
             if (self._logprob_chunk_size and self._logprob_chunk_size > 0)
@@ -382,7 +413,9 @@ class MegatronBaseEngine(BaseEngine):
         cs = max(1, cs)
         lps, ents = [], []
         for s in range(0, logits.shape[0], cs):
-            lg = logits[s : s + cs]
+            lg = logits[s : s + cs].float()
+            if temperature != 1.0:
+                lg = lg / temperature
             lsm = torch.log_softmax(lg, dim=-1)
             lps.append(lsm.gather(-1, targets[s : s + cs].view(-1, 1)).squeeze(-1))
             if want_entropy:
@@ -403,10 +436,15 @@ class MegatronBaseEngine(BaseEngine):
         dp,
         loss_agg_mode,
         global_batch_size,
+        head_lp=None,
     ):
         """DAPO/PG loss + PPO-KL metrics for one sequence, given its (grad-carrying)
         per-token log-prob ``token_lp`` [1, Lm]. Returns ``(loss_tensor|None, stats|None)``.
-        Shared by the packed and per-row training paths."""
+        Shared by the packed and per-row training paths.
+
+        With ``algorithm.score_centering.enabled`` the loss is REINFORCE + score
+        centering instead; ``head_lp`` [1, Lm, k] are the trainer log-probs at
+        the sampler's head ids (from :meth:`_token_head_logprob_train`)."""
         Lm = token_lp.shape[-1]
         dev = token_lp.device
 
@@ -438,10 +476,25 @@ class MegatronBaseEngine(BaseEngine):
         ref_lp0 = _col("ref_log_probs", shift=False)
         rlp0 = _col("rollout_log_probs", shift=False)
 
+        sc = self._sc_config(cfg_fn)
+        q_head0 = None
+        if sc is not None:
+            q_all = t.get("rollout_topk_logprobs")
+            if q_all is None or head_lp is None or rlp0 is None:
+                raise RuntimeError(
+                    "score_centering needs rollout_log_probs, rollout_topk_logprobs and the "
+                    "trainer head log-probs; got "
+                    f"rollout_log_probs={rlp0 is not None}, "
+                    f"rollout_topk_logprobs={q_all is not None}, head_lp={head_lp is not None}"
+                )
+            q_head0 = q_all[r].to(dev)[start:].reshape(1, -1, q_all.shape[-1])
+
         cand = [token_lp, old_lp, adv]
         for v in (resp_mask, ris, ref_lp0, rlp0):
             if v is not None:
                 cand.append(v)
+        if sc is not None:
+            cand += [head_lp[..., 0], q_head0[..., 0]]
         Le = min(v.shape[-1] for v in cand)
         token_lp = token_lp[..., :Le]
         old_lp = old_lp[..., :Le]
@@ -451,7 +504,32 @@ class MegatronBaseEngine(BaseEngine):
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
 
-        if algo_name == AlgorithmName.DAPO.value:
+        from atomrl.algorithms.score_centering import (
+            score_centering_loss_from_config,
+            score_centering_replaces_loss,
+        )
+
+        sc_stats: dict[str, float] = {}
+
+        def _sc_term():
+            return score_centering_loss_from_config(
+                sc,
+                token_lp=token_lp,
+                head_lp=head_lp[:, :Le],
+                q_y=rlp,
+                q_head=q_head0[:, :Le],
+                advantages=adv,
+                mask=mask,
+                algo_name=algo_name,
+                loss_agg_mode=loss_agg_mode,
+                dp_size=dp,
+                batch_num_tokens=bnt,
+                global_batch_size=global_batch_size,
+            )
+
+        if score_centering_replaces_loss(sc):
+            loss, sc_stats = _sc_term()
+        elif algo_name == AlgorithmName.DAPO.value:
             loss = asymmetric_clip_loss(
                 token_lp,
                 old_lp,
@@ -486,6 +564,10 @@ class MegatronBaseEngine(BaseEngine):
                 float(cfg_fn("clip_ratio", 0.2)),
                 mask=mask,
             )
+        if sc is not None and not score_centering_replaces_loss(sc):
+            # base_objective: ppo_clip_additive -- clip loss above + correction.
+            sc_loss, sc_stats = _sc_term()
+            loss = loss + sc_loss
         kl_c = float(cfg_fn("kl_coeff", 0.0))
         if kl_c > 0.0 and ref_lp is not None:
             loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
@@ -496,6 +578,7 @@ class MegatronBaseEngine(BaseEngine):
             "ppo_kl_tok": 0.0,
             "rc_kl_sum": 0.0,
             "rc_kl_tok": 0.0,
+            **sc_stats,
         }
         if mask is not None:
             with torch.no_grad():
@@ -523,7 +606,10 @@ class MegatronBaseEngine(BaseEngine):
 
         def _emit(r, start, L, seg_logits, ids_row):
             tok_lp, ent = self._logprob_entropy_nograd(
-                seg_logits[:-1], ids_row[1:], want_ent
+                seg_logits[:-1],
+                ids_row[1:],
+                want_ent,
+                temperature=temperature,
             )  # [L-1]
             lp_out[r, start : start + L - 1] = tok_lp.cpu()
             if want_ent and ent is not None:
@@ -547,10 +633,12 @@ class MegatronBaseEngine(BaseEngine):
                         )
                         for j in bin_rows
                     ]
+                    # Model-dtype logits; _emit upcasts per chunk and applies temperature.
                     logits_packed, offsets = self._forward_logits_packed(
-                        ids_list, model=self.module
+                        ids_list,
+                        model=self.module,
+                        upcast=False,
                     )
-                    logits_packed = logits_packed / temperature
                     for k, j in enumerate(bin_rows):
                         r, start, L = rows[j]
                         _emit(
@@ -563,7 +651,7 @@ class MegatronBaseEngine(BaseEngine):
             else:
                 for r, start, L in rows:
                     ids = seqs[r, start : start + L].to("cuda")
-                    logits = self._forward_logits(ids) / temperature  # [L,V]
+                    logits = self._forward_logits(ids, upcast=False)  # [L,V]
                     _emit(r, start, L, logits, ids)
         tensors = {"log_probs": lp_out, "input_ids": batch["input_ids"]}
         if want_ent:
@@ -608,6 +696,9 @@ class MegatronBaseEngine(BaseEngine):
         rc_kl_sum = 0.0
         rc_kl_tok = 0.0
         n_rows = 0
+        sc = self._sc_config(_cfg)
+        sc_chunk = int(sc.get("chunk_rows", 4096)) if sc else 4096
+        sc_acc: dict[str, float] = {}
 
         def _accum(stats):
             nonlocal loss_accum, ppo_kl_sum, ppo_kl_tok, rc_kl_sum, rc_kl_tok, n_rows
@@ -617,6 +708,26 @@ class MegatronBaseEngine(BaseEngine):
             ppo_kl_tok += stats["ppo_kl_tok"]
             rc_kl_sum += stats["rc_kl_sum"]
             rc_kl_tok += stats["rc_kl_tok"]
+            _accum_sc(sc_acc, stats)
+
+        def _row_lp(seg_logits, ids_row, r, start):
+            """(token_lp [1, L-1], head_lp [1, L-1, k] | None) for one row."""
+            if sc is None:
+                lp = self._token_logprob_train(
+                    seg_logits, ids_row, temperature=temperature
+                )
+                return lp.view(1, -1), None
+            head_ids = self._sc_row_head_ids(
+                t, r, start, seg_logits.shape[0], seg_logits.device
+            )
+            tok, head = self._token_head_logprob_train(
+                seg_logits,
+                ids_row,
+                head_ids,
+                chunk_rows=sc_chunk,
+                temperature=temperature,
+            )
+            return tok.view(1, -1), head.unsqueeze(0)
 
         # Collect valid (non-empty) rows.
         rows = []
@@ -634,17 +745,18 @@ class MegatronBaseEngine(BaseEngine):
                     seqs[rows[j][0], rows[j][1] : rows[j][1] + rows[j][2]].to("cuda")
                     for j in bin_rows
                 ]
+                # Model-dtype [T,V] logits: the log-prob op upcasts per row chunk and
+                # applies temperature, so no full fp32 copy (12 GiB at T=21.5K) exists.
                 logits_packed, offsets = self._forward_logits_packed(
-                    ids_list, model=self._ddp
+                    ids_list,
+                    model=self._ddp,
+                    upcast=False,
                 )
-                logits_packed = logits_packed / temperature  # [T,V] (grad)
                 bin_loss = None
                 for k, j in enumerate(bin_rows):
                     r, start, _L = rows[j]
                     seg = logits_packed[offsets[k] : offsets[k + 1]]  # [L,V]
-                    token_lp = self._token_logprob_train(
-                        seg[:-1], ids_list[k][1:]
-                    ).view(1, -1)
+                    token_lp, head_lp = _row_lp(seg[:-1], ids_list[k][1:], r, start)
                     loss, stats = self._row_policy_loss(
                         t,
                         r,
@@ -656,6 +768,7 @@ class MegatronBaseEngine(BaseEngine):
                         dp,
                         loss_agg_mode,
                         global_batch_size,
+                        head_lp=head_lp,
                     )
                     if loss is None:
                         continue
@@ -667,12 +780,10 @@ class MegatronBaseEngine(BaseEngine):
             # ---- per-sequence forward (original path) ----
             for r, start, L in rows:
                 ids = seqs[r, start : start + L].to("cuda")
-                logits = (
-                    self._forward_logits(ids, model=self._ddp) / temperature
+                logits = self._forward_logits(
+                    ids, model=self._ddp, upcast=False
                 )  # [L,V] (grad)
-                token_lp = self._token_logprob_train(logits[:-1], ids[1:]).view(
-                    1, -1
-                )  # [1,L-1]
+                token_lp, head_lp = _row_lp(logits[:-1], ids[1:], r, start)  # [1,L-1]
                 loss, stats = self._row_policy_loss(
                     t,
                     r,
@@ -684,6 +795,7 @@ class MegatronBaseEngine(BaseEngine):
                     dp,
                     loss_agg_mode,
                     global_batch_size,
+                    head_lp=head_lp,
                 )
                 if loss is None:
                     continue
@@ -706,6 +818,7 @@ class MegatronBaseEngine(BaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(sc_acc)
         return metrics
 
     def _engine_update_sft(self, batch: DataProto) -> dict[str, float]:
