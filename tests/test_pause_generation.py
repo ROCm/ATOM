@@ -314,7 +314,7 @@ def _new_seq():
 
 
 def test_a_wait_answers_when_the_scheduler_is_idle_and_holds_the_new_requests():
-    engine, handler, out, seqs, state = _waiting_engine()
+    engine, handler, out, _, state = _waiting_engine()
 
     _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1")
 
@@ -349,7 +349,7 @@ def test_a_wait_waits_for_pending_kv_transfers_too():
 
 
 def test_a_wait_that_times_out_fails_and_leaves_the_engine_running():
-    engine, handler, out, _, state = _waiting_engine()
+    engine, handler, out, _, _ = _waiting_engine()
     _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1", timeout=0)
     new = _new_seq()
     _arrive(engine, new)
@@ -537,9 +537,8 @@ def test_paused_resumes_after_the_body_even_when_it_raises():
     mgr = _manager(sent)
     with mgr.paused():
         pass
-    with pytest.raises(KeyError):
-        with mgr.paused("keep"):
-            raise KeyError("body")
+    with pytest.raises(KeyError), mgr.paused("keep"):
+        raise KeyError("body")
     assert [c for c, _ in sent] == [
         PAUSE_GENERATION_CMD,
         RESUME_GENERATION_CMD,
