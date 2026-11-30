@@ -41,7 +41,9 @@ def frames_to_uint8(frames: torch.Tensor) -> np.ndarray:
 
     video = frames.detach().float().permute(1, 2, 3, 0)  # T,H,W,C
     video = (video.clamp(0.0, 1.0) * 255.0).round().clamp(0, 255)
-    return video.to(torch.uint8).cpu().numpy()
+    # Contiguous on the device first: the permuted (channel-first) layout would
+    # reach PyAV strided, and every from_ndarray would gather 3 MB per frame.
+    return video.to(torch.uint8).contiguous().cpu().numpy()
 
 
 def _audio_to_float32(waveform: torch.Tensor) -> np.ndarray:
