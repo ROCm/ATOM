@@ -189,6 +189,11 @@ class HeldSubmitTest(unittest.TestCase):
         steps = workflow["jobs"]["load-config"]["steps"]
         matrix = next(step for step in steps if step.get("id") == "matrix")
         self.assertIn("inputs.atomesh_held_nodes", matrix["env"]["ATOMESH_HELD_NODES"])
+        # The RDMA smoke test submits with sbatch: not on held nodes.
+        self.assertIn(
+            "inputs.atomesh_held_nodes == ''",
+            workflow["jobs"]["rdma-smoke-test"]["if"],
+        )
         template = TEMPLATE.read_text()
         self.assertIn("ATOMESH_SUBMIT_MODE: ${{ inputs.submit_mode }}", template)
         self.assertIn("inputs.submit_mode != 'held' && '1' || '0'", template)
