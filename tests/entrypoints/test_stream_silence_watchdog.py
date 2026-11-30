@@ -245,7 +245,8 @@ class TestTheEndpointUsesIt:
         import re
 
         src = pathlib.Path(api_server.__file__).read_text()
-        total = src.count("StreamingResponse(")
+        # Calls, not the class statement of the response that closes them.
+        total = len(re.findall(r"(?<!class )\b\w*StreamingResponse\(", src))
         wrapped = len(re.findall(r"StreamingResponse\(\s*_client_stream\(", src))
         assert total == 4, f"the endpoint count changed ({total}); check this test"
         assert wrapped == total, (
