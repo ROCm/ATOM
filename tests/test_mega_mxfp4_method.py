@@ -315,25 +315,6 @@ def _m31_experts(monkeypatch):
     return m3.MiniMaxM3MoE(config, layer_id=3).experts
 
 
-class _PrepareFinalize:
-    """A MoRI-shaped prepare/finalize that hands the rows straight through."""
-
-    def topk_indices_dtype(self):
-        return None
-
-    def supports_async(self):
-        return False
-
-    def needs_dispatch_output_trim(self):
-        return True
-
-    def prepare(self, hidden, weights, ids, *_args, x_scale=None, **_kwargs):
-        return hidden, None, SimpleNamespace(expert_num_tokens="counts"), None, None
-
-    def finalize(self, output, fused_out, *_args, **_kwargs):
-        return fused_out
-
-
 def _mega_layer(**attrs):
     return SimpleNamespace(
         # Emptied: Mega's weights replace it.
@@ -343,49 +324,24 @@ def _mega_layer(**attrs):
         _mega_w1_scale=torch.empty(4, 3),
         _mega_w2=torch.empty(4, 5, dtype=torch.uint8),
         _mega_w2_scale=torch.empty(4, 6),
-        w13_bias=None,
-        w2_bias=None,
-        expert_mask="mask",
         local_num_experts=4,
         **attrs,
     )
 
 
-def _mega_method(
-    monkeypatch, layer, a_quant_dtype=None, prepare_finalize=_PrepareFinalize
-):
+def _mega_method(monkeypatch, layer, a_quant_dtype=None):
     """A MegaMxfp4MoEMethod after the real init_prepare_finalize on `layer`,
-    over a pass-through MoRI transport, recording the inherited apply (Mega's
-    step) and fused_moe (the fallback's)."""
+    recording the inherited apply (Mega's step) and any all2all kernel build."""
     pytest.importorskip(
         "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
     )
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
-    from atom.model_ops.fused_moe import modular_kernel
 
-    state = SimpleNamespace(
-        across_dp=None, fused_moe=[], mega=[], prepared=0, contexts=0
-    )
-
-    def forward_context():
-        state.contexts += 1
-        return SimpleNamespace(
-            context=SimpleNamespace(
-                running_tokens_across_dp=state.across_dp, is_prefill=False
-            )
-        )
-
-    monkeypatch.setattr(moe_mod, "get_forward_context", forward_context)
-    monkeypatch.setattr(modular_kernel, "get_forward_context", forward_context)
-    monkeypatch.setattr(
-        modular_kernel,
-        "fused_moe",
-        lambda *args, **kwargs: state.fused_moe.append((args, kwargs)) or args[0],
-    )
+    state = SimpleNamespace(mega=[], prepared=0)
 
     def inherited_apply(method, layer, x, *_args, **kwargs):
         assert isinstance(method.fused_experts, mega_module.MegaFusedExperts)
-        state.mega.append(kwargs)
+        state.mega.append(x.shape[0])
         return x
 
     monkeypatch.setattr(moe_mod.Mxfp4MoEMethod, "apply", inherited_apply)
@@ -393,51 +349,18 @@ def _mega_method(
     method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
     method.moe = SimpleNamespace(max_num_tokens=512, a_quant_dtype=a_quant_dtype)
     method.fused_experts = None
-    method.topk_indices_dtype = None
-    method.quant_type = moe_mod.QuantType.per_1x32
     method.hidden_size = 16
     method.intermediate_size = 8
-    method.hidden_pad = 0
-    method.intermediate_pad = 0
-    # The MXFP4 dispatch wire ATOM_MORI_FP4_DISPATCH would set: Mega takes bf16.
-    method.routed_rows_wire = "fp4 wire"
 
     def make_prepare_finalize():
         state.prepared += 1
-        state.wire = method.routed_rows_wire
-        return prepare_finalize and prepare_finalize()
 
     method.maybe_make_prepare_finalize = make_prepare_finalize
     method.get_fused_moe_quant_config = lambda _layer: "quant config"
     method.init_prepare_finalize(layer)
     state.method, state.layer = method, layer
-    state.mega_module, state.modular_kernel = mega_module, modular_kernel
+    state.mega_module = mega_module
     return state
-
-
-@pytest.fixture
-def m31_method(monkeypatch):
-    experts = _m31_experts(monkeypatch)
-    layer = _mega_layer(
-        activation=experts.activation,
-        swiglu_limit=experts.swiglu_limit,
-        mega_combine_wire=experts.mega_combine_wire,
-        mega_min_rows=experts.mega_min_rows,
-    )
-    # The Quark checkpoint declares MXFP4 inputs for the routed experts.
-    return _mega_method(monkeypatch, layer, a_quant_dtype="fp4")
-
-
-def _apply(state, rows):
-    x = torch.zeros(rows, 16, dtype=torch.bfloat16)
-    return state.method.apply(
-        state.layer,
-        x,
-        torch.ones(rows, 4),
-        torch.zeros(rows, 4, dtype=torch.int32),
-        global_num_experts=16,
-        activation=state.layer.activation,
-    )
 
 
 def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
@@ -469,73 +392,27 @@ def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
     assert captured["swiglu_limit"] == 7.0
 
 
-def test_m31_mega_builds_the_mori_kernel_next_to_its_own(m31_method):
-    method = m31_method.method
-    assert method.fused_experts._quant == "a4w4"
-    assert isinstance(method.fused_experts, m31_method.mega_module.MegaFusedExperts)
-    assert isinstance(
-        method.mori_experts, m31_method.modular_kernel.FusedMoEModularKernel
-    )
-    # MoRI carries bf16 rows, as Mega's own dispatch takes them.
-    assert m31_method.wire is None
-    assert method.routed_rows_wire is None
-
-
-@pytest.mark.parametrize(
-    ("across_dp", "mega"),
-    [((2, 2, 2, 1), False), ((2, 2, 2, 2), True), ((8, 0, 0, 0), True)],
-)
-def test_m31_mega_takes_a_step_from_8_group_rows(m31_method, across_dp, mega):
-    """M3.1's floor is 8 rows, one DSpark k=7 request, counted over the DP
-    group, so every rank of the group makes the same choice."""
-    m31_method.across_dp = across_dp
-    for local_rows in across_dp:
-        _apply(m31_method, max(local_rows, 1))
-
-    assert len(m31_method.mega) == (4 if mega else 0)
-    assert len(m31_method.fused_moe) == (0 if mega else 4)
-
-
-def test_m31_fallback_runs_fused_moe_on_megas_interleaved_weights(m31_method):
-    layer = m31_method.layer
-    m31_method.across_dp = (2, 2, 2, 1)
-    _apply(m31_method, 2)
-
-    ((args, kwargs),) = m31_method.fused_moe
-    assert args[1] is layer._mega_w1
-    assert args[2] is layer._mega_w2
-    assert kwargs["w1_scale"] is layer._mega_w1_scale
-    assert kwargs["w2_scale"] is layer._mega_w2_scale
-    assert kwargs["gate_mode"] == moe_mod.GateMode.INTERLEAVE.value
-    assert kwargs["swiglu_limit"] == 7.0
-    assert args[6] == moe_mod.ActivationType.Swiglu
-    assert not m31_method.mega
-
-
-def test_without_the_group_table_mega_takes_the_step(m31_method):
-    _apply(m31_method, 8)
-
-    assert len(m31_method.mega) == 1
-    assert not m31_method.fused_moe
-
-
-def test_without_the_switch_mega_takes_every_step_as_before(monkeypatch):
-    state = _mega_layer_without_switch(monkeypatch)
-    state.across_dp = (1, 1, 1, 1)
-    _apply(state, 1)
-
-    assert state.method.mori_experts is None and state.prepared == 0
-    assert len(state.mega) == 1
-    # No forward context read: the inherited apply alone.
-    assert state.contexts == 0 and not state.fused_moe
-
-
-def _mega_layer_without_switch(monkeypatch, a_quant_dtype=None):
-    return _mega_method(
+@pytest.mark.parametrize("rows", [1, 4, 7, 8, 224, 512])
+def test_m31_mega_takes_every_step(monkeypatch, rows):
+    """No fallback: Mega takes M3.1's steps at every row count, a
+    non-speculative step of 1-4 rows included, and no MoRI kernel is built."""
+    experts = _m31_experts(monkeypatch)
+    state = _mega_method(
         monkeypatch,
-        _mega_layer(activation=moe_mod.ActivationType.Silu),
-        a_quant_dtype=a_quant_dtype,
+        _mega_layer(
+            activation=experts.activation,
+            swiglu_limit=experts.swiglu_limit,
+            mega_combine_wire=experts.mega_combine_wire,
+        ),
+        a_quant_dtype="fp4",
     )
+    x = torch.zeros(rows, 16, dtype=torch.bfloat16)
+    state.method.apply(state.layer, x, torch.ones(rows, 4), torch.zeros(rows, 4))
+
+    assert state.mega == [rows]
+    assert state.prepared == 0
+    assert isinstance(state.method.fused_experts, state.mega_module.MegaFusedExperts)
+    assert state.method.fused_experts._quant == "a4w4"
 
 
 @pytest.mark.parametrize(
@@ -552,97 +429,7 @@ def _mega_layer_without_switch(monkeypatch, a_quant_dtype=None):
 def test_mega_quant_follows_the_declared_activation_quant(
     monkeypatch, a_quant_dtype, quant
 ):
-    state = _mega_layer_without_switch(monkeypatch, a_quant_dtype)
+    state = _mega_method(monkeypatch, _mega_layer(), a_quant_dtype)
 
     assert state.method.fused_experts._quant == quant
     assert moe_mod.MegaMxfp4MoEMethod.mega_quant(state.method.moe) == quant
-
-
-def test_the_fallback_runs_bf16_at_every_row_count_it_serves(monkeypatch):
-    """aiter's own resolver, on Mega's own weights: every group row count
-    M3.1's floor leaves to the fallback is one fused_moe runs in bf16, as the
-    standard method does there (gfx950, the arch Mega runs on)."""
-    fused_moe = pytest.importorskip("aiter.fused_moe")
-    if not hasattr(fused_moe, "resolve_activation_dtype"):
-        pytest.skip("AITER without resolve_activation_dtype")
-    from aiter import ActivationType, QuantType, dtypes
-    from aiter.ops.flydsl.moe_common import GateMode
-
-    from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
-
-    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx950")
-    experts, inter, hidden = 2, 128, 256
-    layer = SimpleNamespace(
-        w13_weight=torch.zeros(experts, 2 * inter, hidden // 2, dtype=torch.uint8).view(
-            dtypes.fp4x2
-        ),
-        w13_weight_scale=torch.zeros(
-            experts, 2 * inter, hidden // 32, dtype=torch.uint8
-        ),
-        w2_weight=torch.zeros(experts, hidden, inter // 2, dtype=torch.uint8).view(
-            dtypes.fp4x2
-        ),
-        w2_weight_scale=torch.zeros(experts, hidden, inter // 32, dtype=torch.uint8),
-        local_num_experts=experts,
-        activation=ActivationType.Swiglu,
-        mega_min_rows=_m31_experts(monkeypatch).mega_min_rows,
-    )
-    build_mega_weights(layer)
-    method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
-    method.quant_type = QuantType.per_1x32
-
-    served = [m for m in range(1, 4097) if not method.mega_runs(layer, m)]
-    assert served == list(range(1, len(served) + 1)) and served
-    w1 = layer._mega_w1
-    for m in served:
-        # fused_moe's own call, as the fallback makes it.
-        assert (
-            fused_moe.resolve_activation_dtype(
-                QuantType.per_1x32,
-                w1.dtype,
-                activation=ActivationType.Swiglu,
-                gate_mode=GateMode.INTERLEAVE,
-                M=m,
-                hidden_dtype=torch.bfloat16,
-                has_a1_scale=False,
-                gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-            )
-            == dtypes.bf16
-        ), m
-
-
-def _mori_v2_prepare_finalize():
-    """A MoRI v2 transport (ATOM_MORI_V2), which runs its own MegaMoE."""
-    from atom.model_ops.fused_moe import mori_v2_prepare_finalize as v2
-
-    class V2(v2.MoriV2PrepareAndFinalize):
-        def __init__(self):
-            self.mega = None
-
-        def topk_indices_dtype(self):
-            return None
-
-        def bind_mega_transport(self, _layer, _method):
-            self.mega = object()
-
-    return V2()
-
-
-@pytest.mark.parametrize(
-    "prepare_finalize",
-    [None, _mori_v2_prepare_finalize],
-    ids=["no-all2all-backend", "mori-v2"],
-)
-def test_mega_min_rows_without_mori_v1_is_refused_at_build(
-    monkeypatch, prepare_finalize
-):
-    """Without MoRI v1's kernel no step could fall back, so Mega would take
-    them all: the build refuses rather than drop the switch silently."""
-    experts = _m31_experts(monkeypatch)
-    layer = _mega_layer(
-        activation=experts.activation,
-        swiglu_limit=experts.swiglu_limit,
-        mega_min_rows=experts.mega_min_rows,
-    )
-    with pytest.raises(NotImplementedError, match="mega_min_rows"):
-        _mega_method(monkeypatch, layer, "fp4", prepare_finalize=prepare_finalize)

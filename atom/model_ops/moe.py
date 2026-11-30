@@ -2742,9 +2742,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
-    # The MoRI kernel of a layer with `mega_min_rows` (init_prepare_finalize).
-    mori_experts = None
-
     @staticmethod
     def mega_quant(moe: FusedMoEConfig) -> str:
         """Activation x weight format of the MegaMoEV2 instances: MXFP4 where the
@@ -2838,24 +2835,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # installs itself as the whole-pipeline `fused_experts` backend, so the
         # post-routing tail of the inherited `apply` dispatches to it exactly the
         # way it dispatches to the MORI modular kernel.
-        # A layer with `mega_min_rows` also gets that kernel, with bf16 rows on
-        # its wire as Mega's dispatch takes them: it serves the steps Mega does
-        # not take (`apply`), over the same weights.
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
-        if getattr(layer, "mega_min_rows", None) is not None:
-            self.routed_rows_wire = None
-            super().init_prepare_finalize(layer)
-            # Only MoRI v1's modular kernel runs fused_moe on Mega's weights;
-            # without it Mega would take every step.
-            if type(self.fused_experts) is not FusedMoEModularKernel:
-                raise NotImplementedError(
-                    "MegaMoE mega_min_rows needs the MoRI v1 all2all "
-                    "kernel for the steps Mega does not take; got "
-                    f"{type(self.fused_experts).__name__} (an all2all backend is "
-                    "required, and ATOM_MORI_V2 is unsupported)"
-                )
-            self.mori_experts = self.fused_experts
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
@@ -2866,60 +2847,6 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         )
         # MegaMoE quantizes the bf16 rows itself, inside its dispatch.
         self.routed_rows_wire = None
-
-    def mega_runs(self, layer: torch.nn.Module, rows: int) -> bool:
-        """Whether Mega takes a step of `rows` rows across the DP group on a
-        layer with `mega_min_rows`: from that many rows on. Fewer run the
-        fallback, MoRI with fused_moe on Mega's weights."""
-        return rows >= layer.mega_min_rows
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        if self.mori_experts is None:
-            return super().apply(layer, x, topk_weights, topk_ids, **kwargs)
-        # The group's rows, the count the standard method's MoE sees for the
-        # same requests: every rank makes the same choice. Without the table
-        # (a TBO ubatch that exchanged none) Mega takes the step.
-        context = get_forward_context().context
-        across_dp = None if context is None else context.running_tokens_across_dp
-        if across_dp is None or self.mega_runs(layer, sum(across_dp)):
-            return super().apply(layer, x, topk_weights, topk_ids, **kwargs)
-        if kwargs.get("shared_add") is not None:
-            raise RuntimeError("the MegaMoE fallback takes no shared output to add")
-        # w13_weight is emptied and is_guinterleave does not describe Mega's
-        # weights, so the fallback names both: Mega's gate/up-interleaved weights.
-        return self.mori_experts(
-            hidden_states=x,
-            w1=layer._mega_w1,
-            w2=layer._mega_w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=kwargs.get("activation", ActivationType.Silu),
-            quant_type=self.quant_type,
-            apply_router_weight_on_input=kwargs.get(
-                "apply_router_weight_on_input", False
-            ),
-            global_num_experts=kwargs.get("global_num_experts", -1),
-            expert_map=kwargs.get("expert_map"),
-            expert_mask=layer.expert_mask,
-            w1_scale=layer._mega_w1_scale,
-            w2_scale=layer._mega_w2_scale,
-            bias1=layer.w13_bias,
-            bias2=layer.w2_bias,
-            hidden_pad=self.hidden_pad,
-            intermediate_pad=self.intermediate_pad,
-            moe_extra_args={
-                "gate_mode": GateMode.INTERLEAVE.value,
-                "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
-            },
-            x_scale=kwargs.get("x_scale"),
-        )
 
     def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
         """Return expert-major views owned by EPLB."""
