@@ -621,6 +621,7 @@ class WritePathTest(unittest.TestCase):
         conn._verify_rows = {}
         conn._verify_before = {}
         conn._failed_before_read = set()
+        conn._fenced_writes = []
         conn.request_id_to_transfer_id = {}
         conn.layer_name_to_local_kv_cache_metadata = {name: [] for name in names}
         conn.kv_caches = {
@@ -1877,6 +1878,7 @@ class SchedulerSlotTest(unittest.TestCase):
             kv_cache_block_size=4,
             decode_context_parallel_size=dcp,
             hf_config=types.SimpleNamespace(architectures=[arch]),
+            state_transfer_slots=0,
         )
         return import_connector("MoRIIOConnectorScheduler")(config)
 
