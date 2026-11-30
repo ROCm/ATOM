@@ -248,6 +248,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
 
     async def GetModelInfo(self, request, context):
         api, config = self.api, self.api.engine.config
+        parser, dialect = api.tool_call_parser_cls, api.reasoning_dialect
         return pb.GetModelInfoResponse(
             model_path=self.model_path,
             tokenizer_path=self.model_path,
@@ -260,9 +261,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             ),
             reasoning_open_markers=_REASONING_OPEN_MARKERS,
             # None leaves them unset.
-            tool_call_format=getattr(api.tool_call_parser_cls, "NAME", None),
-            reasoning_end_marker=getattr(
-                api.reasoning_dialect, "think_end_marker", None
+            tool_call_format=parser.NAME if parser is not None else None,
+            reasoning_end_marker=(
+                dialect.think_end_marker if dialect is not None else None
             ),
             usage_on_finish=api_compatibility_for(
                 api.custom_message_encoder

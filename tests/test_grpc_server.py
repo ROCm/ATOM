@@ -700,6 +700,28 @@ def test_shutdown_ends_running_calls_before_it_returns(serve):
     channel.close()
 
 
+def test_an_aborted_seq_s_last_output_after_shutdown_is_dropped(serve):
+    engine, later = (
+        FakeEngine([([5], None)]),
+        [],
+    )  # the seq runs on after its first step
+
+    def abort_request(seq_id):  # as the engine: the terminal output comes a step later
+        engine.aborted.append(seq_id)
+        later.append(engine.running.pop(seq_id))
+
+    engine.core_mgr.abort_request = abort_request
+    stop, channel = _listen(serve, engine)
+    request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
+    streaming = pb_grpc.AtomEngineStub(channel).Generate(request, timeout=10)
+    assert list(next(streaming).chunk.token_ids) == [5]
+    stop()  # its calls end and its loop closes; the engine runs on
+    channel.close()
+    (seq,) = later
+    seq.callback(RequestOutput(seq.id, [], True, "aborted"))
+    engine.flush()  # the output thread's flush to a closed loop: dropped, not raised
+
+
 def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve):
     engine = FakeEngine([([5], None)])  # the seq runs on after its first step
     stop, channel = _listen(serve, engine)

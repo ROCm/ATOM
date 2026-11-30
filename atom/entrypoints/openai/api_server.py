@@ -192,6 +192,7 @@ from .streaming_dispatch import (
     FrameWait,
     StreamBatchDispatcher,
     StreamOutputCollector,
+    call_soon_unless_closed,
     enable_delta_reuse,
     oldest_waiting_since,
 )
@@ -1081,7 +1082,8 @@ async def generate_async(
         if _ct:
             num_cached_tokens_seen = _ct
         now = time.time()
-        loop.call_soon_threadsafe(
+        call_soon_unless_closed(
+            loop,
             token_queue.put_nowait,
             {
                 "token_ids": request_output.output_tokens,
@@ -1197,7 +1199,8 @@ async def generate_async_multimodal(
         nonlocal kv_transfer_output_meta_info
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
         now = time.time()
-        loop.call_soon_threadsafe(
+        call_soon_unless_closed(
+            loop,
             token_queue.put_nowait,
             {
                 "token_ids": request_output.output_tokens,
@@ -1307,7 +1310,8 @@ async def generate_async_fanout(
     def make_callback(idx: int):
         def _cb(request_output: RequestOutput) -> None:
             now = time.time()
-            loop.call_soon_threadsafe(
+            call_soon_unless_closed(
+                loop,
                 shared_queue.put_nowait,
                 (
                     idx,
