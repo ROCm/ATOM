@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795971586220,
+  "lastUpdate": 1796058573312,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5626,6 +5626,46 @@ window.BENCHMARK_DATA = {
             "value": 0.906,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46282577123 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202611281544 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1683 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "JiaoliangYu",
+            "username": "JiaoliangYu",
+            "email": "Jiaoliang.Yu@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6",
+          "message": "[MLA] Prefill K concat as one Triton copy instead of torch.cat (#3354)\n\n* [MLA] Prefill K concat as one Triton copy instead of torch.cat\n\n_cat_prefill_k copies k_nope and the broadcast k_rope into the same\n[T, H, nope + rope] buffer with one vectorized kernel (num_warps=1); it\nfalls back to torch.cat below 1024 tokens or on unsupported layouts.\nBit-identical output.\n\n* Make MLA prefill K copy tests run without AITER\n\n* Address review: token-head gate, two-copy fallback, shared helper\n\n- Gate the Triton K copy on tokens x heads >= 65536 (measured crossover\n  for 128 and 16 heads) and replace the provisional comment with the data.\n- Below the gate, write the two slices of a new tensor instead of\n  torch.cat of an expanded k_rope.\n- Make cat_prefill_k public and use it at the four vLLM plugin sites;\n  drop _concat_k_nope_k_pe.\n- With a zero rope pad, pass k_nope through; flash-attn reads the row\n  pitch from the stride.\n- CI: import triton before the interpreter tests.\n\n* [MLA] Prefill K: the Triton copy on gfx1250 from 32768 token-heads, torch.cat elsewhere\n\nOn MI455X the kernel beats torch.cat on the GPU at every size but costs\nabout 9 us more host time per call (13.3 vs 4.3 us); from 32768\ntoken-heads it saves more than that (16.6 us). Below that, and on arches\nnot measured, K is main's torch.cat; the two-copy fallback goes.\nPower-of-two checks use bit tests. Fix the zero-pad K docstrings; add a\nspy on the native site and a source check of the four plugin sites.\n\n* [MLA] Prefill K: the plugin's prefill-context sites keep two copies below the gate\n\nOn main, _context_parallel_compute_prefill_context and\n_compute_prefill_context built K with two copies; only the native site and\nthe two _forward_prefill sites used torch.cat. cat_prefill_k(copies=True)\nkeeps that below the gate, so every site does what it did on main off\ngfx1250 and under 32768 token-heads. The source check pins which plugin\nsites pass copies=True.\n\n* [MLA] Prefill K: pass the zero-pad K through on gfx1250 only\n\nThe zero rope pad K passthrough was measured bitwise equal through FMHA on\ngfx1250 only; other arches concatenate K as on main. Update the\nmeasurement comment for the call sites' own fallbacks.\n\n* [MLA] Prefill K: decide the arch once per layer, main's expression off gfx1250\n\nMLAAttention decides at init whether the layer is on gfx1250\n(_prefill_k_cat_arch = kernel_arch()). Other layers run main's own K\nexpression at every site (torch.cat, or the plugin's restored\n_concat_k_nope_k_pe at the two sites that used two copies), so MI300X /\nMI355X prefill pays no per-call gate; only gfx1250 layers call\ncat_prefill_k. on_kernel_arch is gone. MIT headers on the new files.\n\n* test: the Kimi-K3 prefill split's MLA fake carries _prefill_k_cat_arch\n\n* MLA prefill K: the FlyDSL dispatch fake carries _prefill_k_cat_arch; say what non-gfx1250 sites keep\n\n* MLA prefill K: say that other arches never call cat_prefill_k\n\n---------\n\nCo-authored-by: 1229775764@qq.com <jiaolyu@amd.com>\nCo-authored-by: JiaoliangYu <280584560+JiaoliangYu@users.noreply.github.com>",
+          "timestamp": "2026-11-30T14:50:19Z",
+          "url": "https://github.com/ROCm/ATOM/commit/3c03a0bea7ba33eb2115cf94f15b8e74840ed6b6"
+        },
+        "date": 1796058572592,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9424,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46459279489 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202611301505 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9409 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8976,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46459279489 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202611301505 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1395 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8886,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46459279489 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202611301505 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1456 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
