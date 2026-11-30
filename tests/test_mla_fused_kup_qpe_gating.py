@@ -418,9 +418,7 @@ def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     assert kwargs["x_scale"] is step["q_scale"]
 
 
-def test_static_contracts_are_checked_once_on_the_shuffled_view(
-    no_launch, monkeypatch
-):
+def test_static_contracts_are_checked_once_on_the_shuffled_view(no_launch, monkeypatch):
     calls = []
     monkeypatch.setattr(W, "kup_qpe_static_reason", lambda **kw: calls.append(kw))
     step = _step()
@@ -479,7 +477,11 @@ def test_diagnostics_log_each_reason_once(monkeypatch):
     rows = []
     monkeypatch.setattr(W, "_kup_qpe_logged", set())
     monkeypatch.setattr(W, "logger", SimpleNamespace(info=lambda *a: rows.append(a)))
-    for reason in ("query/cache dtype must be matching FP8", "query replication", "eligible"):
+    for reason in (
+        "query/cache dtype must be matching FP8",
+        "query replication",
+        "eligible",
+    ):
         W._log_kup_qpe(reason, 64)
         W._log_kup_qpe(reason, 128)
     assert [row[-1] for row in rows] == [
