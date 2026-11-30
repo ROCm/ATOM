@@ -341,8 +341,10 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def local_logits(self, x: torch.Tensor, out: torch.Tensor | None = None):
         """``x``'s logits over this rank's vocab shard [N, vocab/tp] (into
-        ``out`` where given). Decode rows on gfx1250: one TDM-streamed launch,
-        bit-identical to ``tgemm.mm`` where it serves (``lm_head_stream``)."""
+        ``out`` where given). Decode / verify rows on gfx1250: one TDM-streamed
+        launch (the narrow head at M <= 8, the wide full-vocabulary head of a DP
+        decode rank), bit-identical to ``tgemm.mm`` where it serves
+        (``lm_head_stream``)."""
         if out is None:
             logits = lm_head_stream.mm(x, self.weight, self.bias)
             if logits is not None:

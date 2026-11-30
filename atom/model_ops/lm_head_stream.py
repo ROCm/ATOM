@@ -17,6 +17,12 @@ Served (``mm``) at M <= 8 rows, bf16 x and w, no bias, w contiguous with whole 1
 to 6144, gfx1250, and a shape whose groups fit one a wave (the launcher checks it before launching). Anything else
 returns None and the caller keeps ``tgemm.mm``. Used by ``ParallelLMHead`` for the target's and the DSpark draft's
 LM head alike (the draft shares the target's head).
+
+The wide head (kernels/lm_head_wide_gfx1250.hip, ``lm_head_wide_launch``) serves the replicated full-vocabulary head
+of a DP decode rank (TP1) at up to 112 rows (a verify's 8 rows a request, the draft's 7): the same chained-K WMMA
+arithmetic, blocks of 16-row groups of w a wave over 1-7 token tiles of 16, x streamed through a CTA-shared TDM ring.
+Served on ``WIDE_SHAPES`` at ``WIDE_ROWS``, where it was checked bit-identical to ``tgemm.mm`` (the gluon a16w16
+kernel there) and measured faster.
 """
 
 import ctypes
@@ -32,18 +38,27 @@ import torch
 logger = logging.getLogger("atom")
 
 _SRC = os.path.join(os.path.dirname(__file__), "kernels", "dspark_tail_gfx1250.hip")
+_SRC_WIDE = os.path.join(os.path.dirname(__file__), "kernels", "lm_head_wide_gfx1250.hip")
 MT = 8
 KMAX = 6144
 KB = 128
 # The (N, K) weight shapes it was measured on: bit-identical to tgemm.mm and faster at every M = 1..8 (MI455X,
 # graphs of 20 calls, interleaved rounds: -6.0 us at M 1 .. -1.7 us at M 8). Every other shape keeps tgemm.mm.
 MEASURED_SHAPES = frozenset({(50016, 6144)})
+# The wide head's (N, K) shapes and row range, as measured (MI455X, one run, graphs of 10 interleaved with tgemm.mm and
+# with the gluon config of GEMM-A16W16-N=200064-K=6144.json): bit-identical to tgemm.mm at M = 1..128, faster than
+# that config at M = 1..112 (-28 us at M 1, -53..-78 at 7-16, -89..-115 at 21-32, -69..-87 at 40-64, -154..-159 at
+# 70-80, -102..-108 at 84-96, -80..-85 at 98-112), slower at 128 (+14 us), so M 113..128 keeps tgemm.mm.
+WIDE_SHAPES = frozenset({(200064, 6144)})
+WIDE_ROWS = (1, 112)
 # A/B switch (read at call time; a module attribute, not an env flag): False keeps tgemm.mm.
 _STREAM = True
 # Calls served, counted per call (a graph recording counts its captures).
-LMH_STATS = {"lmh_stream": 0}
+LMH_STATS = {"lmh_stream": 0, "lmh_wide": 0}
 _lib = None
 _lib_failed = False
+_lib_wide = None
+_lib_wide_failed = False
 _ncta: dict = {}
 
 
@@ -54,43 +69,90 @@ def _opus_include() -> "str | None":
     return inc if os.path.isfile(os.path.join(inc, "opus", "opus.hpp")) else None
 
 
+def _build(src_path: str, cache_name: str, prefix: str, entry: str):
+    """Build (once per source + include, under a file lock: every TP rank imports this) and load a launcher."""
+    inc = _opus_include()
+    if inc is None:
+        raise RuntimeError("aiter's opus.hpp not found")
+    with open(src_path, "rb") as f:
+        src = f.read()
+    key = hashlib.sha1(src + inc.encode()).hexdigest()[:16]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "atom", cache_name)
+    os.makedirs(cache, exist_ok=True)
+    so = os.path.join(cache, f"{prefix}_{key}.so")
+    with open(os.path.join(cache, ".lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if not os.path.exists(so):
+            hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
+            fd, tmp = tempfile.mkstemp(suffix=".so", dir=cache)
+            os.close(fd)
+            cmd = [hipcc, "-O3", "--offload-arch=gfx1250", "-std=c++17", "-fPIC", "-shared", f"-I{inc}", src_path,
+                   "-o", tmp]
+            r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if r.returncode:
+                os.unlink(tmp)
+                raise RuntimeError(f"hipcc failed: {r.stderr[-2000:]}")
+            os.replace(tmp, so)
+    lib = ctypes.CDLL(so)
+    P, I, L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
+    fn = getattr(lib, entry)
+    fn.restype = I
+    fn.argtypes = [P, I, L, P, I, I, P, L, I, P]
+    return lib
+
+
 def _load():
-    """Build (once per source + include, under a file lock: every TP rank imports this) and load the launcher."""
+    """The narrow head's launcher, built and loaded once (None when unavailable)."""
     global _lib, _lib_failed
     if _lib is not None or _lib_failed:
         return _lib
     try:
-        inc = _opus_include()
-        if inc is None:
-            raise RuntimeError("aiter's opus.hpp not found")
-        with open(_SRC, "rb") as f:
-            src = f.read()
-        key = hashlib.sha1(src + inc.encode()).hexdigest()[:16]
-        cache = os.path.join(os.path.expanduser("~"), ".cache", "atom", "dspark_tail")
-        os.makedirs(cache, exist_ok=True)
-        so = os.path.join(cache, f"tail_{key}.so")
-        with open(os.path.join(cache, ".lock"), "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
-            if not os.path.exists(so):
-                hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
-                fd, tmp = tempfile.mkstemp(suffix=".so", dir=cache)
-                os.close(fd)
-                cmd = [hipcc, "-O3", "--offload-arch=gfx1250", "-std=c++17", "-fPIC", "-shared", f"-I{inc}", _SRC,
-                       "-o", tmp]
-                r = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if r.returncode:
-                    os.unlink(tmp)
-                    raise RuntimeError(f"hipcc failed: {r.stderr[-2000:]}")
-                os.replace(tmp, so)
-        lib = ctypes.CDLL(so)
-        P, I, L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
-        lib.tail_l_launch.restype = I
-        lib.tail_l_launch.argtypes = [P, I, L, P, I, I, P, L, I, P]
-        _lib = lib
+        _lib = _build(_SRC, "dspark_tail", "tail", "tail_l_launch")
     except Exception as e:  # noqa: BLE001
         _lib_failed = True
         logger.warning(f"LM head stream: launcher unavailable ({e}); the LM head keeps tgemm.mm")
     return _lib
+
+
+def _load_wide():
+    """The wide head's launcher, built and loaded once (None when unavailable)."""
+    global _lib_wide, _lib_wide_failed
+    if _lib_wide is not None or _lib_wide_failed:
+        return _lib_wide
+    try:
+        _lib_wide = _build(_SRC_WIDE, "lm_head_wide", "wide", "lm_head_wide_launch")
+    except Exception as e:  # noqa: BLE001
+        _lib_wide_failed = True
+        logger.warning(f"LM head wide: launcher unavailable ({e}); the LM head keeps tgemm.mm")
+    return _lib_wide
+
+
+def _common(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
+    return (
+        bias is None
+        and x.dim() == 2
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+        and w.dim() == 2
+        and w.is_contiguous()
+        and w.shape[1] == x.shape[1]
+        and x.shape[1] <= KMAX
+        and x.shape[1] % KB == 0
+        and w.shape[0] % 16 == 0
+        and x.device.type == "cuda"
+        and x.device == w.device
+    )
+
+
+def _wide(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
+    return (
+        x.dim() == 2
+        and WIDE_ROWS[0] <= x.shape[0] <= WIDE_ROWS[1]
+        and tuple(w.shape) in WIDE_SHAPES
+        and _common(x, w, bias)
+    )
 
 
 def _usable(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
@@ -124,7 +186,11 @@ def _cus(dev) -> "int | None":
 
 def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
     """``tgemm.mm(x, w, bias)`` bit for bit in one streamed launch, or None when not served."""
-    if not _STREAM or not _usable(x, w, bias):
+    if not _STREAM:
+        return None
+    if _wide(x, w, bias):
+        return _mm_wide(x, w)
+    if not _usable(x, w, bias):
         return None
     ncta = _cus(x.device)
     if ncta is None or _load() is None:
@@ -139,4 +205,21 @@ def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
     if rc != 0:
         raise RuntimeError(f"LM head stream launch failed ({rc}) after its checks passed")
     LMH_STATS["lmh_stream"] += 1
+    return out
+
+
+def _mm_wide(x: torch.Tensor, w: torch.Tensor) -> "torch.Tensor | None":
+    ncta = _cus(x.device)
+    if ncta is None or _load_wide() is None:
+        return None
+    m, k = x.shape
+    n = w.shape[0]
+    out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
+    rc = _lib_wide.lm_head_wide_launch(x.data_ptr(), m, x.stride(0), w.data_ptr(), n, k, out.data_ptr(),
+                                       out.stride(0), ncta, ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream))
+    if rc == -1:  # the shape check refused before any launch
+        return None
+    if rc != 0:
+        raise RuntimeError(f"LM head wide launch failed ({rc}) after its checks passed")
+    LMH_STATS["lmh_wide"] += 1
     return out
