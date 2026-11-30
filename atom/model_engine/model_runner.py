@@ -4819,6 +4819,23 @@ class ModelRunner:
         mode = getattr(self.config.compilation_config, "cudagraph_mode", None)
         return mode is not None and mode.uses_tr_hybrid()
 
+    def _draft_kv_warm_supported(self, tr_hybrid: bool) -> bool:
+        """Whether a decode step runs the drafter's target-context KV write
+        (`compute_draft_kv`) after its replay -- the runner's own condition in
+        `forward`, at whole-forward decode graphs -- so the capture warms it.
+        Out of the graph its first call at a row count costs ~0.1-0.3 s (served
+        D: every first-seen batch size stalled every DP rank)."""
+        drafter = getattr(self, "drafter", None)
+        pp_group = get_pp_group()
+        return (
+            drafter is not None
+            and not tr_hybrid
+            and getattr(drafter, "_captures_aux", False)
+            and not drafter.draft_kv_duplicates_propose
+            and not self.tokenID_processor.is_pd_producer
+            and not (pp_group.world_size > 1 and not pp_group.is_last_rank)
+        )
+
     def _dspark_capture_q_buckets(self, full_q: int) -> list[int]:
         """DSpark query-length buckets to capture graphs for (paper Phase 2).
 
@@ -5043,6 +5060,10 @@ class ModelRunner:
         _rsv_before_capture = torch.cuda.memory_reserved()
         _alloc_before_capture = torch.cuda.memory_allocated()
 
+        # Decode steps write the drafter's context KV after the replay: each
+        # captured size warms it.
+        draft_kv_warm = self._draft_kv_warm_supported(tr_hybrid)
+
         input_ids = self.forward_vars["input_ids"].gpu
         positions = self.forward_vars["positions"].gpu
         outputs = self.forward_vars["outputs"]
@@ -5166,6 +5187,15 @@ class ModelRunner:
                         # the head a step runs after this forward, warmed
                         # with it: its kernels compile here, not mid-serving
                         self.verify_head.sample_token_ids(outputs[:running_tokens])
+                    if draft_kv_warm:
+                        # Outside the recording: the draft KV write's first
+                        # use at this row count is paid here, not by the first
+                        # served step of this size. The capture's slots are
+                        # blank (`blank_cache_write_targets`), so no pass stores
+                        # a row.
+                        self.drafter.compute_draft_kv(
+                            model_positions, outputs[:running_tokens], None
+                        )
 
                     if tr_hybrid:
                         # TR_HYBRID: no manual whole-forward graph. The model's
