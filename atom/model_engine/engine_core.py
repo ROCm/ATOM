@@ -537,11 +537,6 @@ class EngineCore:
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
-    def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
-        """Whether the ``dp_sync`` command *cmd* waits for a DP round the group agrees
-        on. A lone engine has no group: nothing waits, the call just runs."""
-        return False
-
     def pause_generation(self, deadline: float) -> None:
         """Schedule nothing until ``resume_generation``; what runs stays put."""
         self._generation_paused = True
@@ -954,6 +949,11 @@ class EngineCore:
         if not connector_metadata_has_work(meta):
             return
         self.runner_mgr.call_func("process_kvconnector_output", meta)
+
+    def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
+        """Whether the ``dp_sync`` command *cmd* waits for a DP round the group agrees
+        on. A lone engine has no group: nothing waits, the call just runs."""
+        return False
 
     def pull_and_process_input_queue(self):
         recv_reqs = []
