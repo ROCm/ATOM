@@ -7,6 +7,7 @@ unchanged, in a process of its own over one HIP IPC mapping of the stage's paged
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -150,10 +151,18 @@ class StageLink:
             ) from exc
         if kind != BOUND:
             raise RuntimeError(f"{self.label} failed to start: {payload}")
-        logger.info(
-            "%s serves this stage's P->D sends (engine %s), bound %.1fs after spawn",
+        engine, from_pool = payload
+        logger.log(
+            logging.INFO if from_pool else logging.WARNING,
+            "%s serves this stage's P->D sends (engine %s), whole blocks %s, "
+            "bound %.1fs after spawn",
             self.label,
-            payload,
+            engine,
+            (
+                "from the KV pool"
+                if from_pool
+                else "through staging: it could not register the KV pool"
+            ),
             time.monotonic() - started,
         )
 
@@ -239,6 +248,9 @@ def _connector_class():
         """The producer half of `MooncakeConnector`, unchanged, in the send
         process: its own engine and staging, the stage's KV through views."""
 
+        # Set by `serve` once the engine registered the KV views too.
+        _kv_pool_registered = False
+
         @classmethod
         def create(cls, state: dict, views: dict, done) -> SendProcessConnector:
             self = object.__new__(cls)  # no TP / DP group in this process
@@ -257,7 +269,7 @@ def _connector_class():
             return self
 
         def serve(self) -> threading.Thread:
-            """Engine, staging (its only registered memory), warm gathers, listener."""
+            """Engine, staging, the KV pool, warm gathers, listener."""
             mooncake_hca.configure_transport(self.protocol)
             self._init_transfer_engine(",".join(self.ib_devices))
             device = next(iter(self._kv_source_views.values())).device
@@ -266,6 +278,7 @@ def _connector_class():
             ptrs = (staging.base_addr + np.cumsum([0, *sizes[:-1]])).tolist()
             if self.transfer_engine.batch_register_memory(ptrs, sizes) != 0:
                 raise RuntimeError("the send process could not register its staging")
+            self._register_kv_pool()
             self._local_metadata = self._make_local_metadata(num_slots=0)
             self._warm_gathers()
             # Recorded behind the warm-up gathers, so they ran before this serves.
@@ -277,6 +290,38 @@ def _connector_class():
             listener.start()
             self._await_listener()
             return listener
+
+        def _register_kv_pool(self) -> None:
+            """Register the KV views, chunked as `register_kv_caches` does, so
+            whole blocks go out without a copy. If the NIC refuses this IPC
+            mapping, they go through staging (option B), logged as an error."""
+            ptrs, sizes = [], []
+            for region, view in sorted(self._kv_source_views.items()):
+                chunks = self._rdma_chunk_sizes(
+                    view.numel(), self._per_block_bytes_list[region]
+                )
+                ptrs += (view.data_ptr() + np.cumsum([0, *chunks[:-1]])).tolist()
+                sizes += chunks
+            started = time.monotonic()
+            ret = self.transfer_engine.batch_register_memory(ptrs, sizes)
+            if ret == 0:
+                self._kv_pool_registered = True
+                logger.info(
+                    "registered the KV pool (%d chunks, %.1f GiB) in %.1fs: whole "
+                    "blocks go out from it",
+                    len(ptrs),
+                    sum(sizes) / (1 << 30),
+                    time.monotonic() - started,
+                )
+                return
+            for ptr in ptrs:  # chunks a failed batch registered
+                with contextlib.suppress(Exception):
+                    self.transfer_engine.unregister_memory(ptr)
+            logger.error(
+                "could not register the KV pool with the NIC (ret=%d): whole-block "
+                "sends (TP1 / DEP decodes) are copied through staging",
+                ret,
+            )
 
         def _warm_gathers(self) -> None:
             """Compile the head-cut gathers a TP2/4/8 decode's transfers launch,
@@ -329,10 +374,14 @@ def _connector_class():
 
         def _block_plan(self, request_data, num_consumer_regions, req_id):
             """A whole-block destination (a TP1 decode, such as a DEP rank's
-            attention) as an identity head cut, so its blocks go out through
-            staging too: the KV is registered with no NIC here."""
+            attention) writes from the registered KV pool; without it, as an
+            identity head cut through staging."""
             plan = super()._block_plan(request_data, num_consumer_regions, req_id)
-            if plan.cuts is not None or request_data.get("consumer_dcp_size", 1) > 1:
+            if (
+                self._kv_pool_registered
+                or plan.cuts is not None
+                or request_data.get("consumer_dcp_size", 1) > 1
+            ):
                 return plan
             whole = [
                 (n, np.array([[0, 0, n]]), mc.GatherLayout(n, n, ((0, n),)))
@@ -343,14 +392,19 @@ def _connector_class():
         def _rdma_write(
             self, target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
         ):
-            low = self._kv_staging.data_ptr()
-            high = low + self._kv_staging.numel()
-            if src_addrs and (
-                min(src_addrs) < low
-                or max(s + n for s, n in zip(src_addrs, sizes)) > high
-            ):
-                # The KV is registered with no NIC here: only staged slots go out.
-                raise RuntimeError(f"{label} write for {req_id} is not from staging")
+            spans = [self._kv_staging]
+            if self._kv_pool_registered:
+                spans += self._kv_source_views.values()
+            src = np.asarray(src_addrs, dtype=np.int64)
+            end = src + np.asarray(sizes, dtype=np.int64)
+            inside = np.zeros(src.shape, dtype=bool)
+            for t in spans:
+                inside |= (src >= t.data_ptr()) & (end <= t.data_ptr() + t.numel())
+            if not inside.all():
+                # Only memory this engine registered can go out.
+                raise RuntimeError(
+                    f"{label} write for {req_id} is not from registered memory"
+                )
             return super()._rdma_write(
                 target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
             )
@@ -430,7 +484,7 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
         finally:
             os._exit(1)
     logger.info("set up in %.1fs after its imports", time.monotonic() - started)
-    report(BOUND, connector.engine_id)
+    report(BOUND, (connector.engine_id, connector._kv_pool_registered))
 
     def watch_listener() -> None:
         listener.join()
