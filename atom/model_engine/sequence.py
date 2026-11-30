@@ -275,6 +275,10 @@ class Sequence:
     counter = count()
     # True only for a decode leg whose prefill kept the media, set in __init__.
     media_on_prefill_instance = False
+    # ATOM_PD_EARLY_HANDOFF: the DP rank `CoreManager` dispatched the request
+    # to, set on the front end's copy after its add frame is pickled. A class
+    # default, so an unset rank adds nothing to the pickled state.
+    pd_routed_dp_rank: int | None = None
 
     # Routed-expert replay state. Class defaults, assigned on an instance only
     # by the R3 paths, so with R3 off none of it is in a pickled sequence.

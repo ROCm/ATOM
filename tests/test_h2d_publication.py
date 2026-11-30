@@ -98,6 +98,22 @@ def test_direct_and_groups_share_epoch_including_later_phases():
         owner.begin()
 
 
+def test_a_capture_starts_only_on_a_sealed_epoch():
+    """A publish does not check capture on the epoch's own stream, so a
+    capture checks once, before it starts, that no epoch is open."""
+    owner, a, _, _, _, _ = setup()
+    owner.check_sealed()
+    owner.begin()
+    with pytest.raises(PublicationError, match="before graph capture"):
+        owner.check_sealed()
+    a.copy_to_gpu()
+    owner.finish()
+    owner.check_sealed()
+    owner.resume()
+    with pytest.raises(PublicationError, match="before graph capture"):
+        owner.check_sealed()
+
+
 def test_another_thread_cannot_publish_or_resume_the_owner():
     owner, a, _, _, _, _ = setup()
     owner.begin()
