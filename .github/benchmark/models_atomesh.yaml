@@ -2645,10 +2645,13 @@ models:
               ATOM_ENABLE_PREFILL_DELAYER: "0"
             prefill:
               <<: *dsv41f_p_env
-              # 1 TiB as two owners of 512 GiB, one a NUMA node: one owner of
-              # 1 TiB bound to NUMA1 could not register its memory on rdma7
-              # (run 46386657944: ENOMEM; a node has about 1.5 TiB a NUMA node
-              # and an owner above 832 GiB may not register on an ionic NIC).
+              # 1 TiB as two owners, one a NUMA node: one owner of 1 TiB bound
+              # to NUMA1 could not register its memory on rdma7 (run
+              # 46386657944: ENOMEM; a node has about 1.5 TiB a NUMA node and
+              # an owner above 832 GiB may not register on an ionic NIC).
+              # 640 + 384 GiB, not 512 + 512: g27's NUMA1 had 428 GiB free
+              # beside 1047 GiB of page cache, compaction ran out of its 600 s
+              # and the registration failed (run 46476029080).
               # rdma6 and rdma7 are on NUMA1 and no prefill rank uses them.
               MOONCAKE_STORE_OWNERS: "0:640:rdma6;1:384:rdma7"
             decode: *dsv41f_d_8gpu_dep_env
