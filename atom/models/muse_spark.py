@@ -36,6 +36,7 @@ from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_wo
 from aiter.rotary_embedding import get_rope
 from torch import nn
 
+import atom.model_ops.module_dispatch_ops  # noqa: F401
 from atom.config import Config
 from atom.model_ops.base_attention import Attention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
@@ -58,6 +59,16 @@ from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
+
+# Overlap pre_expert_proj + pre_expert_norm + slot expansion with router +
+# routing on decode-sized batches where neither branch saturates the GPU.
+MUSE_DUAL_STREAM_TOKEN_THRESHOLD = 128
+
+
+def _muse_dual_stream_token_threshold() -> int:
+    if envs.is_set("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD"):
+        return envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
+    return MUSE_DUAL_STREAM_TOKEN_THRESHOLD
 
 
 def _slot_routing(hidden_states, gating_output, topk, renormalize):
@@ -289,11 +300,17 @@ class MuseSparkAttention(nn.Module):
 
 
 class MuseSparkMoE(nn.Module):
-    def __init__(self, atom_config: Config, prefix: str):
+    def __init__(
+        self,
+        atom_config: Config,
+        prefix: str,
+        alt_stream: torch.cuda.Stream | None = None,
+    ):
         super().__init__()
         config = atom_config.hf_config
         if config.num_shared_experts:
             raise ValueError("Muse Spark has routed experts only")
+        self.prefix = prefix
         self.top_k = config.num_experts_per_tok
         self.multiplier = config.output_multiplier
         self.route_scale = config.routed_scaling_factor
@@ -336,8 +353,21 @@ class MuseSparkMoE(nn.Module):
             prefix=f"{prefix}.post_expert_proj",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        tokens = x.shape[0]
+        self.alt_stream = alt_stream
+        threshold = _muse_dual_stream_token_threshold()
+        self._dual_stream_token_threshold = threshold
+        self._dual_stream_decode_token_threshold = threshold
+        self._use_dual_stream = alt_stream is not None and threshold > 0
+        self._prepare_fork_event: torch.cuda.Event | None = (
+            torch.cuda.Event() if self._use_dual_stream else None
+        )
+        self._prepare_ready_event: torch.cuda.Event | None = (
+            torch.cuda.Event() if self._use_dual_stream else None
+        )
+        if self._use_dual_stream:
+            atom_config.compilation_config.static_forward_context[prefix] = self
+
+    def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         scores, ids = muse_route(
             self.gate(x),
             self.gate.e_score_correction_bias,
@@ -345,9 +375,20 @@ class MuseSparkMoE(nn.Module):
             self.multiplier,
             self.route_scale,
         )
+        return scores, ids.reshape(-1, 1).float()
+
+    def _prepare_expert_slots(self, x: torch.Tensor) -> torch.Tensor:
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
-        slots = h.repeat_interleave(self.top_k, dim=0)
-        y = self.experts(slots, ids.reshape(-1, 1).float())
+        return h.repeat_interleave(self.top_k, dim=0)
+
+    def _run_routed_experts(
+        self,
+        slots: torch.Tensor,
+        scores: torch.Tensor,
+        slot_ids: torch.Tensor,
+        tokens: int,
+    ) -> torch.Tensor:
+        y = self.experts(slots, slot_ids)
         # A TP-sharded expert returns a partial sum: complete it before the
         # per-slot norm. Under EP each slot is complete on its owning rank and
         # zero elsewhere, so the sum is reduced after the combine instead.
@@ -363,9 +404,50 @@ class MuseSparkMoE(nn.Module):
             out = tensor_model_parallel_all_reduce(out)
         return self.post_expert_proj(out)
 
+    def single_stream_moe_forward(self, x: torch.Tensor) -> torch.Tensor:
+        scores, slot_ids = self._route(x)
+        slots = self._prepare_expert_slots(x)
+        return self._run_routed_experts(slots, scores, slot_ids, x.shape[0])
+
+    def dual_stream_moe_forward(self, x: torch.Tensor) -> torch.Tensor:
+        tokens = x.shape[0]
+        if (
+            self.alt_stream is None
+            or not x.is_cuda
+            or tokens == 0
+            or tokens > self._dual_stream_token_threshold
+        ):
+            return self.single_stream_moe_forward(x)
+
+        current_stream = torch.cuda.current_stream(x.device)
+        self._prepare_fork_event.record(current_stream)
+        with torch.cuda.stream(self.alt_stream):
+            self.alt_stream.wait_event(self._prepare_fork_event)
+            slots = self._prepare_expert_slots(x)
+            self._prepare_ready_event.record(self.alt_stream)
+
+        scores, slot_ids = self._route(x)
+        current_stream.wait_event(self._prepare_ready_event)
+        # Skip record_stream during graph capture so captured allocations are not
+        # pinned for the whole capture; the next layer forks from current_stream.
+        if not torch.cuda.is_current_stream_capturing():
+            slots.record_stream(current_stream)
+        return self._run_routed_experts(slots, scores, slot_ids, tokens)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._use_dual_stream:
+            return torch.ops.aiter.maybe_dual_stream_forward(x, self.prefix)
+        return self.single_stream_moe_forward(x)
+
 
 class MuseSparkDecoderLayer(nn.Module):
-    def __init__(self, atom_config: Config, prefix: str, layer_num: int):
+    def __init__(
+        self,
+        atom_config: Config,
+        prefix: str,
+        layer_num: int,
+        alt_stream: torch.cuda.Stream | None = None,
+    ):
         super().__init__()
         config = atom_config.hf_config
         eps, post_eps = config.rms_norm_eps, config.post_norm_eps
@@ -381,7 +463,9 @@ class MuseSparkDecoderLayer(nn.Module):
             config.hidden_size, temperature
         )
         self.pre_feedforward_layernorm = MuseRMSNorm(config.hidden_size, eps)
-        self.mlp = MuseSparkMoE(atom_config, prefix=f"{prefix}.mlp")
+        self.mlp = MuseSparkMoE(
+            atom_config, prefix=f"{prefix}.mlp", alt_stream=alt_stream
+        )
         self.post_feedforward_layernorm = MuseRMSNorm(
             config.hidden_size, post_eps, input_scale=True
         )
@@ -412,10 +496,18 @@ class MuseSparkTextModel(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )
+        self.alt_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream()
+            if _muse_dual_stream_token_threshold() > 0 and torch.cuda.is_available()
+            else None
+        )
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix, layer_num=None: MuseSparkDecoderLayer(
-                atom_config, prefix=prefix, layer_num=layer_num
+                atom_config,
+                prefix=prefix,
+                layer_num=layer_num,
+                alt_stream=self.alt_stream,
             ),
             prefix=f"{prefix}.layers",
         )
