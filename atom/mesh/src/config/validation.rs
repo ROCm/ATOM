@@ -389,18 +389,14 @@ impl ConfigValidator {
                 encode,
             } = &config.mode
             {
-                // A pool's own policy, or the main one it inherits once it has workers.
+                // Only a pool's own policy: an inherited power-of-two still serves a
+                // one-worker pool, which is how 1P1D under `--policy power_of_two` runs.
                 for (pool, workers, policy) in [
                     ("prefill", prefill_urls.len(), prefill_policy),
                     ("decode", decode_urls.len(), decode_policy),
                     ("encode", encode.urls.len(), &encode.policy),
                 ] {
-                    let resolved = match policy {
-                        Some(policy) => policy,
-                        None if workers > 0 => &config.policy,
-                        None => continue,
-                    };
-                    if matches!(resolved, PolicyConfig::PowerOfTwo { .. }) && workers < 2 {
+                    if matches!(policy, Some(PolicyConfig::PowerOfTwo { .. })) && workers < 2 {
                         return Err(ConfigError::IncompatibleConfig {
                             reason: format!(
                                 "Power-of-two policy for {pool} requires at least 2 {pool} workers"
@@ -803,26 +799,21 @@ mod tests {
         );
         assert!(ConfigValidator::validate(&malformed).is_err());
 
-        // Power-of-two needs 2 workers in a pool, its own policy or the main one it inherits.
+        // A pool's own power-of-two needs 2 workers; the main one it inherits does not.
         let own = config(
             2,
             encode(urls("encode", 1), Some(power_of_two())),
             PolicyConfig::Random,
         );
         assert!(error(&own).contains("encode requires at least 2"));
-        let inherited = config(2, encode(urls("encode", 1), None), power_of_two());
-        assert!(error(&inherited).contains("encode requires at least 2"));
         assert!(ConfigValidator::validate(&config(
             2,
-            encode(urls("encode", 2), None),
-            power_of_two()
+            encode(urls("encode", 2), Some(power_of_two())),
+            PolicyConfig::Random
         ))
         .is_ok());
-        assert!(error(&config(1, EncodeConfig::default(), power_of_two()))
-            .contains("prefill requires at least 2"));
-        assert!(
-            ConfigValidator::validate(&config(2, EncodeConfig::default(), power_of_two())).is_ok()
-        );
+        let inherited = config(1, encode(urls("encode", 1), None), power_of_two());
+        assert!(ConfigValidator::validate(&inherited).is_ok());
 
         // Only the HTTP PD router of the atom backend sends to encode workers.
         for backend in [BackendType::Sglang, BackendType::Vllm] {
