@@ -266,7 +266,10 @@ def test_the_pp_head_has_one_owner_too():
 
     assert "another caller" in refused["error"]
     assert engine._pause_id == "A"
-    assert "another caller" in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "B"})["error"]
+    assert (
+        "another caller"
+        in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "B"})["error"]
+    )
     assert engine._generation_paused, "B's resume reopened nothing of A's hold"
     assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "A"})
     assert not engine._generation_paused
