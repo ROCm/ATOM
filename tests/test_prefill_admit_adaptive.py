@@ -222,6 +222,12 @@ def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
         for slot, value in (sibling or {}).items():
             tensor[slot] += value
 
+    if d.prefill_ramp:
+        d.set_ramp_inputs(
+            5,
+            lambda: PrefillProbe(True, 16384 if full else 0, int(full), False),
+            lambda: kv_usage,
+        )
     with mock.patch("torch.distributed.all_reduce", all_reduce):
         return d.should_allow_prefill(
             prefillable=True,
@@ -230,8 +236,6 @@ def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
             kv_usage=kv_usage,
             waiting_requests=5,
             admittable_requests=5,
-            free_slots=5,
-            probe=lambda: PrefillProbe(True, 16384 if full else 0, int(full), False),
             prefill_budget=16384,
         ).allow
 

@@ -1873,7 +1873,7 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
 class _RampDelayer(PrefillDelayer):
     """A cross-DP delayer in its initial ramp that records what the scheduler
     reports each tick and holds prefill. A PrefillDelayer (its __init__ not
-    run): the scheduler hands only the real delayer its ramp probe."""
+    run): the scheduler sets ramp inputs only on the real delayer."""
 
     is_local = False
     max_queue_ms = None
@@ -1884,24 +1884,25 @@ class _RampDelayer(PrefillDelayer):
 
     def __init__(self):
         self.reports = []
+        self._ramp_free_slots = 0
+        self._ramp_probe = self._ramp_read_kv_usage = None
 
     def protects_decode(self, running_decode_batch):
         return False
 
     def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
-        # The real delayer's full-chunk decision over what the scheduler passed.
+        # The real delayer's full-chunk decision over what the scheduler set.
         full = self.prefill_ramp and self._ramp_full_chunk(
-            prefillable,
-            kwargs["running_decode_batch"],
-            kwargs["free_slots"],
-            kwargs["probe"],
-            kwargs["prefill_budget"],
+            prefillable, kwargs["running_decode_batch"], kwargs["prefill_budget"]
         )
         self.reports.append(
             {
                 "prefillable": prefillable,
                 "pending_tokens": pending_tokens,
                 "full_chunk": full,
+                "free_slots": self._ramp_free_slots,
+                "probe": self._ramp_probe,
+                "read_kv_usage": self._ramp_read_kv_usage,
                 **kwargs,
             }
         )
@@ -1972,8 +1973,9 @@ class TestInitialRampFullChunk:
             prefill_ramp=True,
         )
         found = PrefillProbe(prefillable=True, tokens=12, fresh=1, budget_stopped=False)
-        assert d._ramp_full_chunk(True, 1, 2, lambda: found, 16)
-        assert not d._ramp_full_chunk(True, 1, 2, lambda: found, 64)
+        d.set_ramp_inputs(2, lambda: found, lambda: 0.0)
+        assert d._ramp_full_chunk(True, 1, 16)
+        assert not d._ramp_full_chunk(True, 1, 64)
 
     def test_schedule_passes_the_decode_reserved_budget_to_the_ramp(self, seq_factory):
         """Through schedule() with mixed batching and four decodes: the ramp
@@ -2088,7 +2090,8 @@ class TestInitialRampFullChunk:
         assert report["free_slots"] == sched.max_num_seqs - len(sched.running)
         found = sched._ramp_probe(sched._prefill_limits(), None)
         assert report["probe"]() == found
-        assert report["read_kv_usage"] == sched._kv_usage
+        reader = report["read_kv_usage"]
+        assert reader.__self__ is sched and reader.__func__ is Scheduler._kv_usage
 
     def test_a_partial_filling_the_budget_ahead_of_a_waiting_request(self, seq_factory):
         """A long prompt's partial fills the budget before the probe reaches
@@ -2104,10 +2107,13 @@ class TestInitialRampFullChunk:
         """Inside the protection window the scheduler passes 0 as on main, and
         the KV reader the delayer's active ramp uses there."""
         sched = self._sched()
+        self._partial(sched, seq_factory, 40)  # holds KV blocks
         sched.add(seq_factory(list(range(10, 30))))
+        assert sched._kv_usage() > 0
         report = self._report(sched, _ProtectingRampDelayer())
         assert report["kv_usage"] == 0.0
-        assert report["read_kv_usage"] == sched._kv_usage
+        reader = report["read_kv_usage"]
+        assert reader.__self__ is sched and reader.__func__ is Scheduler._kv_usage
 
     def _unchunked(self):
         return Scheduler(

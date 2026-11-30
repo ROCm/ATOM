@@ -2745,7 +2745,6 @@ class Scheduler:
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
-            ramp = self._prefill_ramp
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2778,7 +2777,12 @@ class Scheduler:
                 else 0.0
             )
             waiting_requests = len(self.waiting) + self._partial_prefill_count
-            free_slots = max(0, self.max_num_seqs - len(self.running))
+            if self._prefill_ramp:
+                self.prefill_delayer.set_ramp_inputs(
+                    max(0, self.max_num_seqs - len(self.running)),
+                    functools.partial(self._ramp_probe, limits, found),
+                    self._kv_usage,
+                )
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -2806,12 +2810,10 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(len(self.waiting), free_slots),
-                free_slots=free_slots,
-                probe=(
-                    functools.partial(self._ramp_probe, limits, found) if ramp else None
+                + min(
+                    len(self.waiting),
+                    max(0, self.max_num_seqs - len(self.running)),
                 ),
-                read_kv_usage=self._kv_usage if ramp else None,
                 prefill_budget=limits.tokens,
             )
         else:
