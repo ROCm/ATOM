@@ -64,9 +64,14 @@ def test_take_row_window_with_split_chain(monkeypatch, rows, want):
     assert qkv_chain.take(rows) is want
 
 
-def test_code_rows_without_split_chain(monkeypatch):
-    monkeypatch.setattr(qkv_chain, "split_available", lambda: False)
-    assert [qkv_chain.code_rows(m) for m in (17, 32, 33, 64)] == [32, 32, 48, 64]
+def test_chain_entry_dispatches_coop_then_split_by_row_count():
+    # 1-64 -> the one-launch coop chain; 65-128 -> the split-3 chain (COOP_MAX_ROWS = 64)
+    chain = SimpleNamespace(
+        qkv_chain_cooperative_insert="coop",
+        qkv_chain_split_insert="split",
+    )
+    assert [qkv_chain._chain_entry(chain, m) for m in (1, 17, 64)] == ["coop"] * 3
+    assert [qkv_chain._chain_entry(chain, m) for m in (65, 96, 128)] == ["split"] * 3
 
 
 @pytest.mark.parametrize("flags", [{"is_prefill": True}, {"is_dummy_run": True}])

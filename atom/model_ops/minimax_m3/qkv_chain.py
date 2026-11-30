@@ -6,8 +6,9 @@
 In pure-decode steps of ``MIN_ROWS``..``max_rows()`` rows (1-64: one aiter launch; 65-128 with an aiter that has the split
 chain: split-3 GEMM + reduce-insert, two launches) (TP4, NVFP4 K/V and index caches) a sparse attention layer's
 ``qkv_proj`` runs only the MXFP8 activation quantizer (``per_group_quant_hip``: row-major e4m3 codes ``[m, K]`` and 1x32
-E8M0 scales ``[m, K/32]``, no relayout), and the attention op's ``rope_cache`` runs aiter's one-launch ``qkv_chain_cooperative_insert`` (QKV MXFP8
-GEMM + q / k / index RMSNorm + partial RoPE + NVFP4 K / V / index-K insert) on the parked codes. Both decisions are taken
+E8M0 scales ``[m, K/32]``, no relayout), and the attention op's ``rope_cache`` runs aiter's QKV chain (QKV MXFP8
+GEMM + q / k / index RMSNorm + partial RoPE + NVFP4 K / V / index-K insert) on the parked codes -- ``qkv_chain_cooperative_insert``
+(one launch) for 1-64 rows, ``qkv_chain_split_insert`` (two launches) for 65-128. Both decisions are taken
 at run time inside the two custom ops (concrete row count and forward context) by the same predicate ``take``, so the
 compiled graph is the same for every row count; the codes travel from the linear to the attention op through
 a per-thread hand-off slot (same forward, same stream, consumed by the next attention op of the same layer).
@@ -30,7 +31,7 @@ N, K = 2560, 6144
 MIN_ROWS = 1
 COOP_MAX_ROWS = 64  # the one-launch chain
 SPLIT_MAX_ROWS = (
-    128  # the split-3 GEMM + reduce-insert chain (aiter ``qkv_chain_insert``)
+    128  # the split-3 GEMM + reduce-insert chain (aiter ``qkv_chain_split_insert``)
 )
 
 # (rows, codes, scales, weight, chain_scale) of the last qkv_front that took the chain, per thread: TBO decode runs
@@ -95,13 +96,13 @@ def _front_quant(x2: torch.Tensor):
 
 @functools.cache
 def split_available() -> bool:
-    """aiter's chain entry also serves 65-128 rows (``qkv_chain_insert`` / ``code_rows``)."""
+    """aiter also serves 65-128 rows via ``qkv_chain_split_insert`` (split-3 GEMM + reduce-insert)."""
     if not available():
         return False
     try:
         from aiter.ops.flydsl.kernels import qkv_chain as _c
 
-        return hasattr(_c, "qkv_chain_insert") and hasattr(_c, "code_rows")
+        return hasattr(_c, "qkv_chain_split_insert")
     except ImportError:
         return False
 
@@ -110,13 +111,15 @@ def max_rows() -> int:
     return SPLIT_MAX_ROWS if split_available() else COOP_MAX_ROWS
 
 
-def code_rows(m: int) -> int:
-    """Rows of (16, 16)-layout codes the chain reads at ``m`` rows (the quantizer's block)."""
-    if split_available():
-        from aiter.ops.flydsl.kernels.qkv_chain import code_rows as _code_rows
-
-        return _code_rows(m)
-    return 16 * ((m + 15) // 16)
+def _chain_entry(_chain, m: int):
+    """The aiter entry for ``m`` rows: the one-launch coop chain for 1-64, the split-3 chain for 65-128.
+    Both read the same plain row-major activation (``per_group_quant_hip``); each raises outside its row range.
+    """
+    return (
+        _chain.qkv_chain_split_insert
+        if m > COOP_MAX_ROWS
+        else _chain.qkv_chain_cooperative_insert
+    )
 
 
 def layer_ok(
@@ -163,13 +166,12 @@ _stats.update(calls=0, layers_on=0, layers_not_preshuffled=0, done=False)
 
 def aiter_features() -> str:
     """Which chain entries the installed aiter has (stage 1: ``qkv_chain_cooperative_insert``, 1-64 rows; the
-    65-128 row stage adds ``qkv_chain_insert``), for the one-shot log only."""
+    65-128 row stage adds ``qkv_chain_split_insert``), for the one-shot log only."""
     try:
         import aiter.ops.flydsl.kernels.qkv_chain as k
 
         names = (
             "qkv_chain_cooperative_insert",
-            "qkv_chain_insert",
             "qkv_chain_split_insert",
         )
         have = [n for n in names if hasattr(k, n)]
@@ -326,11 +328,7 @@ def run_chain(
     from aiter.ops.flydsl.kernels import qkv_chain as _chain
 
     m, codes, scales, weight, chain_scale = pend
-    entry = (
-        _chain.qkv_chain_insert
-        if split_available()
-        else _chain.qkv_chain_cooperative_insert
-    )
+    entry = _chain_entry(_chain, m)
     entry(
         codes.view(torch.float8_e4m3fn),
         scales,
@@ -363,11 +361,6 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     capture (a first call inside capture raises). Every slot -1: no page is written."""
     from aiter.ops.flydsl.kernels import qkv_chain as _chain
 
-    entry = (
-        _chain.qkv_chain_insert
-        if split_available()
-        else _chain.qkv_chain_cooperative_insert
-    )
     dev = weight.device
     nw = torch.zeros(128, dtype=torch.bfloat16, device=dev)
     cs = torch.zeros((128, 64), dtype=torch.bfloat16, device=dev)
@@ -377,6 +370,7 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     # representative row counts across the window so the common configs compile at load (outside graph capture):
     # the one-launch coop chain (1-64) and, with the split chain, its 65-128 configs
     for m in (MIN_ROWS, 17, 33, 49) + ((65, 81, 97) if split_available() else ()):
+        entry = _chain_entry(_chain, m)
         codes, scales = _front_quant(
             torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
         )
