@@ -33,6 +33,10 @@ per lane and seed 42.
   counts) over the successful profiling records, divided by the wall-clock
   span of those records (earliest request start to latest request end), divided
   by all 12 GPUs, P included.
+- **P90 E2E interactivity = 1 / P90(request latency / OSL)** (tokens/s per
+  user including TTFT; per request, aiperf `request_latency` divided by its
+  output tokens, P90 across the same records as y, then inverted). This is
+  InferenceX's `p90_e2e_norm_intvty` (`infx/results/agentic/request_metrics.py`).
 
 **y definition.** y = Σ(ISL+OSL) of successful profiling records ÷ their
 wall-clock span ÷ GPUs (SemiAnalysis InferenceX formula,
@@ -47,17 +51,17 @@ x is unchanged.
 
 ### Points
 
-| Point | Topology (12 GPUs) | D shape | x | y | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
-|---|---|---|---:|---:|---|---|---:|
-| [c1](#c1) | P DEP4 + D TP8 Mono | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1244.6 | 2,830 | 271 / 208 / 416 / 1,809 | 0.778 / 0.777 / 0.803 / 0.966 | 506 |
-| [c2](#c2) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
-| [c4](#c4) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
-| [c8](#c8) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
-| [c16](#c16) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
-| [c32](#c32) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 469.6 | 22,831 | 291 / 195 / 401 / 1,296 | 1.433 / 1.252 / 2.130 / 3.474 | 5,226 |
-| [c256](#c256) | P DEP4 + D DEP8 | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
-| [c512](#c512) | P DEP4 + D DEP8 | MegaMoE, fine capture table, 4 API servers | 203.6 | 273,135 | 1,170 / 689 / 2,110 / 9,448 | 4.588 / 4.604 / 4.913 / 5.639 | 81,508 |
-| [c768](#c768) | P DEP4 + D DEP8, **Store 1 TiB** | MegaMoE, fine capture table, 4 API servers | 160.7 | 375,861 | 2,707 / 1,870 / 5,885 / 14,434 | 5.667 / 5.759 / 6.222 / 6.564 | 114,129 |
+| Point | Topology (12 GPUs) | D shape | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
+|---|---|---|---:|---:|---:|---|---|---:|
+| [c1](#c1) | P DEP4 + D TP8 Mono | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1244.6 | 2,830 | 391.5 | 271 / 208 / 416 / 1,809 | 0.778 / 0.777 / 0.803 / 0.966 | 506 |
+| [c2](#c2) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 362.7 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
+| [c4](#c4) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 376.1 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
+| [c8](#c8) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 467.1 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
+| [c16](#c16) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 378.0 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
+| [c32](#c32) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 469.6 | 22,831 | 256.8 | 291 / 195 / 401 / 1,296 | 1.433 / 1.252 / 2.130 / 3.474 | 5,226 |
+| [c256](#c256) | P DEP4 + D DEP8 | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 133.3 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
+| [c512](#c512) | P DEP4 + D DEP8 | MegaMoE, fine capture table, 4 API servers | 203.6 | 273,135 | 66.8 | 1,170 / 689 / 2,110 / 9,448 | 4.588 / 4.604 / 4.913 / 5.639 | 81,508 |
+| [c768](#c768) | P DEP4 + D DEP8, **Store 1 TiB** | MegaMoE, fine capture table, 4 API servers | 160.7 | 375,861 | 31.6 | 2,707 / 1,870 / 5,885 / 14,434 | 5.667 / 5.759 / 6.222 / 6.564 | 114,129 |
 
 Every point had 0 request errors and was not cancelled. Compiles inside the
 measurement window (FlyDSL AOT / aiter JIT): 0 on P and D for c1, c2, c8 and
