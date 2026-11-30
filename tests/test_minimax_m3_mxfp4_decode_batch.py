@@ -78,21 +78,21 @@ def test_the_scorer_buffers_are_one_workspace_and_a_map_per_decode_ubatch(
     [("fp4", "fp4", False), ("fp8", "fp4", False), ("fp8", "fp8", False)]
     + [("fp8", "fp4", True), ("fp8", "fp8", True)],
 )
-@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / a DP pad
+@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / padded
 def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     load, monkeypatch, phase, indexer_cp, kv, index, fp8_out, q_rows
 ):
-    """A decode (under indexer CP too) with any index cache, and a prefill with the
-    MXFP4 index, give the scorer, selector and attention the rows the metadata covers;
-    the pad rows past them are never read and the output is zero there. Another index
-    cache's prefill keeps every row. An FP8 output (an FP8 KV only) goes whole to its
-    own PA, which writes its pad rows, and is what the impl returns."""
+    """A decode (under indexer CP too) and a prefill, with any index cache, give the
+    scorer, selector and attention the rows the metadata covers; the pad rows past them
+    (a DP decode's, a prefill's token-graph bucket) are never read and the output is
+    zero there. An FP8 output (an FP8 KV only) goes whole to its own PA, which writes
+    its pad rows, and is what the impl returns."""
     attention_mha = load("atom.model_ops.attention_mha")
     index_topk = load("atom.model_ops.minimax_m3.index_topk")
     sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
 
     batch, mq, heads = 3, 2, 1
-    rows = batch * mq if index == "fp4" or phase == "decode" else q_rows
+    rows = batch * mq
     seen = {}
 
     def topk(idx_q, cache, block_table, *a, **kw):

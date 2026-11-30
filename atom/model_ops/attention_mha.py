@@ -1232,6 +1232,34 @@ class PagedAttentionImpl(nn.Module):
         )
 
 
+class MiniMaxM3DenseAttentionImpl(PagedAttentionImpl):
+    """MiniMax-M3's dense attention layers (those its `sparse_attention_freq`
+    marks 0; M3's original checkpoints have them): the shared paged attention,
+    whose prefill attention, on a prefill padded to a token-graph bucket,
+    attends the step's scheduled rows, as the eager step does, and hands the
+    bucket back with zeros past them. The cache write before it takes the
+    bucket's rows and skips the pads' -1 slots, as on a padded decode step. A
+    decode step runs the shared impl's code alone."""
+
+    def _attend_scheduled_rows(self, attend, q, k, v, *args):
+        """``attend``, a prefill backend of the shared impl, on the scheduled
+        rows of ``q``, ``k`` and ``v``; ``args`` are the caches, their scales
+        and the forward context a backend takes after them."""
+        rows, height = args[-1].context.scheduled_tokens, q.shape[0]
+        if not 0 < rows < height:
+            return attend(q, k, v, *args)
+        out = attend(q[:rows], k[:rows], v[:rows], *args)
+        return torch.cat((out, out.new_zeros((height - rows, *out.shape[1:]))))
+
+    def prefill_attention(self, q, k, v, *args):
+        return self._attend_scheduled_rows(super().prefill_attention, q, k, v, *args)
+
+    def prefill_attention_triton(self, q, k, v, *args):
+        return self._attend_scheduled_rows(
+            super().prefill_attention_triton, q, k, v, *args
+        )
+
+
 # What aiter's fused QK-norm / rope / cache writer calls a cache format (anything
 # else it takes as "auto"): ATOM's `fp4` is its "mxfp4". One table for both caches.
 _AITER_WRITER_DTYPE = {"fp8": "fp8", "fp4": "mxfp4", "nvfp4": "nvfp4"}
@@ -1724,12 +1752,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def _metadata_rows(self, q, covered: int) -> int:
         """The rows of ``q`` this prefill's sparse metadata covers: what the selector
-        writes and so all attention may read (a DP step can hand ``q`` more). Only the
-        FP4 indexes keep to it; the others run every row."""
-        if self.index_cache_dtype not in FP4_CACHE_DTYPES:
-            return q.shape[0]
-        assert covered <= q.shape[0], (covered, q.shape)
-        return covered
+        writes and so all attention may read. A prefill padded to a token-graph bucket
+        hands ``q`` more: the cache write skips those rows' -1 slots, the selector and
+        the attention keep to the covered ones. A PCP rank's ``q`` is a shard of them
+        (never with an FP4 cache: `minimax_m3.config`)."""
+        if self.index_cache_dtype in FP4_CACHE_DTYPES:
+            assert covered <= q.shape[0], (covered, q.shape)
+        return min(covered, q.shape[0])
 
     @mark_trace(prefix="sparse_attention_prefill", torch_compile=False)
     def _sparse_prefill(

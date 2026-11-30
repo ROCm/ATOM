@@ -1191,6 +1191,67 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
             )
 
+    @property
+    def supports_token_graph(self) -> bool:
+        """MiniMax-M3 sizes every launch outside its attention by the token
+        count alone, so its prefill may pad to a recorded token-graph bucket;
+        its attention impls keep to the step's rows themselves. Their cache
+        writes take the bucket's rows and skip the pads' -1 slots; the sparse
+        one runs its index top-k and attention on the rows the prefill
+        metadata covers (`SparseMHAPagedAttentionImpl._metadata_rows`), a
+        dense layer's attends the scheduled rows
+        (`MiniMaxM3DenseAttentionImpl`).
+        Only a MiniMax-M3 config with its sparse attention sets
+        `_has_sparse_attention`, so the other models this builder serves keep
+        eager prefills.
+
+        Not under DP: a decoding or idle rank would replay the prefill
+        recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
+        prefill alone. Nor under Ulysses SP, whose attention records inline
+        into the decode token graphs on the premise that no prefill one is
+        recorded (`sp_attention`). Nor under PCP: a bucket is recorded on a
+        dummy step, whose MoE skips the PCP all-reduce a live prefill needs."""
+        config = self.model_runner.config
+        return (
+            self._has_sparse_attention
+            and config.parallel_config.data_parallel_size == 1
+            and config.sequence_parallel_size == 1
+            and config.prefill_context_parallel_size == 1
+        )
+
+    def step_needs_eager(self, batch: ScheduledBatch) -> bool:
+        # the batch's own fields first: only a prefill carrying images
+        # evaluates `supports_token_graph`
+        if (
+            batch.multimodal_data
+            and batch.total_tokens_num_prefill > 0
+            and self.supports_token_graph
+        ):
+            return True
+        return super().step_needs_eager(batch)
+
+    def build_for_token_graph_capture(self, tokens: int):
+        """A request-less prefill of ``tokens`` rows for recording that
+        token-graph bucket. A dummy step: attention hands back its output
+        shape and writes no KV or index cache -- a replay runs it on the live
+        step."""
+        if not 0 < tokens <= self.model_runner.config.max_num_batched_tokens:
+            raise ValueError(
+                f"token-graph bucket {tokens} exceeds max_num_batched_tokens"
+            )
+        positions = self.model_runner.forward_vars["positions"].gpu[:tokens]
+        positions.zero_()
+        context = Context(
+            positions=positions,
+            is_prefill=True,
+            is_dummy_run=True,
+            scheduled_bs=1,
+            scheduled_tokens=tokens,
+            running_bs=1,
+            running_tokens=tokens,
+        )
+        return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
+
     def build_for_cudagraph_capture(
         self, bs: int, *, decode_ubatch_slices=None
     ) -> AttentionMetaData:
