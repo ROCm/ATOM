@@ -26,19 +26,21 @@ use tracing::{debug, error, info, warn};
 use crate::routers::prepare::inference::InferenceMetadata;
 
 use crate::{
-    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig},
+    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig, VllmKvConnector},
     core::{
         placement::{
             backend::{
                 atom::{AtomAdapter, AtomPrefillInfo},
                 sglang::SglangAdapter,
                 vllm::{VllmAdapter, VllmPrefillInfo},
+                vllm_moriio::VllmMoriioAdapter,
+                vllm_moriio_write::VllmMoriioWriteAdapter,
                 BackendAdapter, PairCtx,
             },
             planner::{idx2idx, DefaultPlanner, Idx2Idx},
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
             traits::PdPlanner,
-            types::{PlacementPlan, Protocol, RequestDescriptor},
+            types::{AdapterError, PlacementPlan, Protocol, RequestDescriptor},
         },
         RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
@@ -64,6 +66,7 @@ pub struct PDRouter {
     pub client: Client,
     pub retry_config: RetryConfig,
     pub backend: BackendType,
+    pub vllm_kv_connector: VllmKvConnector,
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
     pub planner: Arc<dyn PdPlanner>,
     policies: Arc<PolicyRegistryAdapter>,
@@ -445,6 +448,18 @@ impl PDRouter {
         let mut atom_adapter: Option<Arc<AtomAdapter>> = None;
         let adapter: Arc<dyn BackendAdapter> = match backend {
             BackendType::Sglang => Arc::new(SglangAdapter),
+            BackendType::Vllm
+                if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioRead =>
+            {
+                Arc::new(VllmMoriioAdapter)
+            }
+            BackendType::Vllm
+                if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioWrite =>
+            {
+                Arc::new(VllmMoriioWriteAdapter::new(
+                    ctx.router_config.vllm_moriio_peers.clone(),
+                ))
+            }
             BackendType::Vllm => {
                 let info =
                     Arc::new(Self::fetch_vllm_prefill_info(&worker_registry, &client).await?);
@@ -474,6 +489,7 @@ impl PDRouter {
             client,
             retry_config: ctx.router_config.effective_retry_config(),
             backend,
+            vllm_kv_connector: ctx.router_config.vllm_kv_connector,
             atom_pd_rank_mapping_policy: ctx.router_config.atom_pd_rank_mapping_policy,
             planner,
             policies,
@@ -888,6 +904,19 @@ impl PDRouter {
             Ok(ctx) => ctx,
             Err(error) => return Self::handle_serialization_error(error),
         };
+        // MoRI parses legacy peer addresses embedded in request IDs before explicit
+        // metadata. Own the worker ID so a caller cannot override the selected peer.
+        let mori_headers =
+            (self.backend == BackendType::Vllm && self.vllm_kv_connector.is_moriio()).then(|| {
+                let mut headers = headers.cloned().unwrap_or_default();
+                let id = self.adapter.correlation_id(&ctx).expect("MoRI transfer ID");
+                headers.insert(
+                    "x-request-id",
+                    HeaderValue::from_str(&id).expect("UUID header"),
+                );
+                headers
+            });
+        let headers = mori_headers.as_ref().or(headers);
         let started = Instant::now();
         let response = match self.backend {
             BackendType::Sglang => {
@@ -910,13 +939,25 @@ impl PDRouter {
             BackendType::Vllm | BackendType::Atom => {
                 let mut decode_body = body.clone();
                 if let Err(error) = self.adapter.inject_prefill_fields(&mut body, &ctx) {
-                    return Self::handle_serialization_error(error);
+                    return match error {
+                        AdapterError::UnsupportedTopology(reason) => {
+                            error::bad_request("unsupported_moriio_request", reason)
+                        }
+                        other => Self::handle_serialization_error(other),
+                    };
                 }
                 if let Err(error) = self.adapter.inject_decode_fields(&mut decode_body, &ctx) {
                     return Self::handle_serialization_error(error);
                 }
                 let correlation = self.adapter.correlation_id(&ctx);
-                if matches!(self.backend, BackendType::Vllm) {
+                // Mooncake and MoRI-IO WRITE need both legs in flight at once: the
+                // decode allocates and signals while the prefill pushes its KV.
+                if matches!(self.backend, BackendType::Vllm)
+                    && matches!(
+                        self.vllm_kv_connector,
+                        VllmKvConnector::Mooncake | VllmKvConnector::MoriioWrite
+                    )
+                {
                     self.dispatch_vllm_mooncake_internal(
                         headers,
                         body,
@@ -928,7 +969,7 @@ impl PDRouter {
                     )
                     .await
                 } else {
-                    self.dispatch_atom_relay_internal(
+                    self.dispatch_metadata_relay_internal(
                         headers,
                         body,
                         decode_body,
@@ -945,7 +986,7 @@ impl PDRouter {
         crate::core::AttachedBody::wrap_response(response, placement)
     }
 
-    /// Core vLLM Mooncake dispatch: fire P as background task, stream D response back to client.
+    /// Core vLLM Mooncake / MoRI-IO WRITE dispatch: fire P as background task, stream D response back to client.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_vllm_mooncake_internal(
         &self,
@@ -1124,7 +1165,7 @@ impl PDRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_atom_relay_internal(
+    async fn dispatch_metadata_relay_internal(
         &self,
         headers: Option<&HeaderMap>,
         prefill_request_json: Value,
@@ -1196,7 +1237,7 @@ impl PDRouter {
             .unwrap_or_else(|| "unknown".to_string());
 
         let kv_params = match self
-            .atom_prefill_kv(
+            .relay_prefill_kv(
                 prefill_post,
                 &placement,
                 prefill_guard,
@@ -1244,7 +1285,7 @@ impl PDRouter {
                 error!(
                     decode_url = %decode.url(),
                     error = %e,
-                    "ATOM decode request failed"
+                    "PD decode request failed"
                 );
 
                 return error::bad_gateway(
@@ -1254,16 +1295,17 @@ impl PDRouter {
             }
         };
 
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
-    /// P's leg of an ATOM relay, from the send to D's `kv_transfer_params`:
+    /// P's leg of a metadata relay, from the send to D's `kv_transfer_params`:
     /// P's status and body are checked, P's load is released once it has
-    /// answered, and the params are enriched for `ctx` with P's prompt-id echo
-    /// carried over. Every failure is logged with `request_id`. Shared by the
-    /// serial relay and the concurrent (late-kv) dispatch.
-    async fn atom_prefill_kv(
+    /// answered, and the params are validated (vLLM MoRI-IO READ) or enriched
+    /// for `ctx` with P's prompt-id echo carried over (ATOM). Every failure is
+    /// logged with `request_id`. Shared by the serial relay and the concurrent
+    /// (late-kv) dispatch.
+    async fn relay_prefill_kv(
         &self,
         prefill_post: reqwest::RequestBuilder,
         placement: &ReservedPair,
@@ -1278,7 +1320,7 @@ impl PDRouter {
             .await
             .map_err(|e| {
                 error!(
-                    "ATOM prefill {} request_id={} failed: {}",
+                    "PD prefill {} request_id={} failed: {}",
                     prefill.url(),
                     request_id,
                     e
@@ -1296,7 +1338,7 @@ impl PDRouter {
                 .await
                 .unwrap_or_else(|_| "<unreadable>".to_string());
             error!(
-                "ATOM prefill {} request_id={} status={} body={}",
+                "PD prefill {} request_id={} status={} body={}",
                 prefill.url(),
                 request_id,
                 prefill_status,
@@ -1313,7 +1355,7 @@ impl PDRouter {
 
         let prefill_body: Value = prefill_resp.json().await.map_err(|e| {
             error!(
-                "ATOM prefill {} request_id={} response parse failed: {}",
+                "PD prefill {} request_id={} response parse failed: {}",
                 prefill.url(),
                 request_id,
                 e
@@ -1332,7 +1374,7 @@ impl PDRouter {
             Some(v) if !v.is_null() => v,
             _ => {
                 error!(
-                    "ATOM prefill {} request_id={} response missing kv_transfer_params",
+                    "PD prefill {} request_id={} response missing kv_transfer_params",
                     prefill.url(),
                     request_id
                 );
@@ -1342,6 +1384,12 @@ impl PDRouter {
                 ));
             }
         };
+
+        if self.backend == BackendType::Vllm {
+            VllmMoriioAdapter::validate_decode_kv(&kv_params, ctx)
+                .map_err(|reason| error::bad_gateway("invalid_moriio_metadata", reason))?;
+            return Ok(kv_params);
+        }
 
         let Some(atom_adapter) = self.atom_adapter.as_ref() else {
             error!("atom_adapter is None but backend == Atom — programming error");
@@ -1375,7 +1423,7 @@ impl PDRouter {
     /// D gets a streamed two-line body on `ATOM_LATE_KV_PATH`: line 1 is the
     /// prepared decode request, sent at once so D parses it while P works;
     /// line 2 is P's `kv_transfer_params`, sent once P has answered. P's leg
-    /// is the serial relay's (`atom_prefill_kv`). A D that answers 404 (no
+    /// is the serial relay's (`relay_prefill_kv`). A D that answers 404 (no
     /// late-kv route, or `ATOM_PD_LATE_KV=0`) gets the serial relay's body on
     /// the same dispatch.
     #[allow(clippy::too_many_arguments)]
@@ -1463,7 +1511,7 @@ impl PDRouter {
         let flow_pair = Arc::clone(&placement);
         let mut prefill_flow = Box::pin(async move {
             let line = match self
-                .atom_prefill_kv(
+                .relay_prefill_kv(
                     prefill_post,
                     &flow_pair,
                     prefill_guard,
@@ -1523,7 +1571,7 @@ impl PDRouter {
             drop((head, kv_line, prefill_flow));
             events::RequestReceivedEvent {}.emit();
             return self
-                .finish_atom_decode_response(res, context, decode, decode_guard)
+                .finish_decode_response(res, context, decode, decode_guard)
                 .await;
         }
 
@@ -1572,7 +1620,7 @@ impl PDRouter {
             }
         };
         events::RequestReceivedEvent {}.emit();
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
@@ -1667,11 +1715,11 @@ impl PDRouter {
             Ok(((), res)) => res,
             Err(response) => return response,
         };
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
-    async fn finish_atom_decode_response(
+    async fn finish_decode_response(
         &self,
         res: WorkerResponse,
         context: PDRequestContext<'_>,
@@ -1683,7 +1731,7 @@ impl PDRouter {
 
         if !status.is_success() {
             error!(
-                "ATOM decode {} returned error status={}",
+                "PD decode {} returned error status={}",
                 decode.url(),
                 status
             );
@@ -1713,7 +1761,7 @@ impl PDRouter {
                     response
                 }
                 Err(e) => {
-                    error!("Failed to read ATOM decode response: {}", e);
+                    error!("Failed to read decode response: {}", e);
                     error::internal_error("read_response_failed", "Failed to read response")
                 }
             }
@@ -3218,7 +3266,7 @@ mod tests {
         };
         let started = Instant::now();
         let response = router
-            .dispatch_atom_relay_internal(
+            .dispatch_metadata_relay_internal(
                 run.headers.as_ref(),
                 prefill_body,
                 decode_body,
@@ -3481,6 +3529,7 @@ mod tests {
             client: Client::new(),
             retry_config: RetryConfig::default(),
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
             planner,
             policies,

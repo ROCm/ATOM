@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,45 @@ pub enum BackendType {
     Vllm,
     #[serde(rename = "atom")]
     Atom,
+}
+
+/// Native vLLM HTTP P/D wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VllmKvConnector {
+    #[default]
+    Mooncake,
+    MoriioRead,
+    MoriioWrite,
+}
+
+impl VllmKvConnector {
+    pub fn is_moriio(self) -> bool {
+        matches!(self, Self::MoriioRead | Self::MoriioWrite)
+    }
+}
+
+/// A vLLM worker's MoRI-IO side channel, which WRITE mode hands to its peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoriioPeerAddr {
+    pub host: String,
+    pub handshake_port: u16,
+    pub notify_port: u16,
+    /// The worker's tensor-parallel size, which its peer maps ranks with.
+    pub tp_size: u32,
+}
+
+impl std::str::FromStr for VllmKvConnector {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "mooncake" => Ok(Self::Mooncake),
+            "moriio-read" => Ok(Self::MoriioRead),
+            "moriio-write" => Ok(Self::MoriioWrite),
+            other => Err(format!("unsupported vLLM KV connector: {other}")),
+        }
+    }
 }
 
 /// How the ATOM PD router pairs prefill and decode DP ranks.
@@ -66,6 +105,11 @@ pub struct RouterConfig {
     pub mode: RoutingMode,
     #[serde(default)]
     pub backend: BackendType,
+    #[serde(default)]
+    pub vllm_kv_connector: VllmKvConnector,
+    /// MoRI-IO WRITE side channels keyed by worker URL.
+    #[serde(default)]
+    pub vllm_moriio_peers: BTreeMap<String, MoriioPeerAddr>,
     #[serde(default)]
     pub connection_mode: ConnectionMode,
     #[serde(default)]
@@ -526,6 +570,8 @@ impl Default for RouterConfig {
                 worker_urls: vec![],
             },
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
+            vllm_moriio_peers: BTreeMap::new(),
             policy: PolicyConfig::Random,
             host: "0.0.0.0".to_string(),
             port: 3001,

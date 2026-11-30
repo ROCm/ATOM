@@ -3,6 +3,108 @@ use super::*;
 /// Configuration validator
 pub(crate) struct ConfigValidator;
 
+#[cfg(test)]
+mod moriio_tests {
+    use super::*;
+
+    #[test]
+    fn moriio_requires_native_http_static_pd_without_bootstrap() {
+        let valid = RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: VllmKvConnector::MoriioRead,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        let mut invalid = valid.clone();
+        invalid.backend = BackendType::Atom;
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        invalid.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        invalid.connection_mode = crate::core::ConnectionMode::Grpc { port: None };
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        if let RoutingMode::PrefillDecode {
+            ref mut prefill_urls,
+            ..
+        } = invalid.mode
+        {
+            prefill_urls[0].1 = Some(9000);
+        }
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid;
+        if let RoutingMode::PrefillDecode {
+            ref mut decode_urls,
+            ..
+        } = invalid.mode
+        {
+            decode_urls.clear();
+        }
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        assert_eq!(
+            RouterConfig::default().vllm_kv_connector,
+            VllmKvConnector::Mooncake
+        );
+    }
+
+    fn write_config(peer_urls: &[&str]) -> RouterConfig {
+        RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: VllmKvConnector::MoriioWrite,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            vllm_moriio_peers: peer_urls
+                .iter()
+                .map(|url| {
+                    (
+                        url.to_string(),
+                        MoriioPeerAddr {
+                            host: "10.0.0.1".into(),
+                            handshake_port: 7000,
+                            notify_port: 7100,
+                            tp_size: 1,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn moriio_write_requires_a_peer_for_every_worker() {
+        let valid = write_config(&["http://p:8000", "http://d:8000"]);
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        assert!(
+            ConfigValidator::validate_compatibility(&write_config(&["http://p:8000"])).is_err()
+        );
+        let mut zero_port = valid.clone();
+        zero_port
+            .vllm_moriio_peers
+            .get_mut("http://d:8000")
+            .unwrap()
+            .notify_port = 0;
+        assert!(ConfigValidator::validate_compatibility(&zero_port).is_err());
+        let mut dp = valid.clone();
+        dp.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&dp).is_err());
+        let mut read_with_peers = valid;
+        read_with_peers.vllm_kv_connector = VllmKvConnector::MoriioRead;
+        assert!(ConfigValidator::validate_compatibility(&read_with_peers).is_err());
+    }
+}
+
 impl ConfigValidator {
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
         config.resolved_prepare_pool()?;
@@ -344,6 +446,65 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if config.vllm_kv_connector.is_moriio() {
+            let valid_mode = matches!(
+                &config.mode,
+                RoutingMode::PrefillDecode { prefill_urls, decode_urls, .. }
+                    if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                        && prefill_urls.iter().all(|(_, port)| port.is_none())
+            );
+            if config.backend != BackendType::Vllm
+                || config.connection_mode != crate::core::ConnectionMode::Http
+                || config.dp_aware
+                || !valid_mode
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "MoRI-IO requires native vLLM HTTP P/D, DP=1, and prefill URLs without Mooncake bootstrap ports".to_string(),
+                });
+            }
+        }
+        if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
+            // Each leg tells its peer where to send: P writes into D's
+            // handshake channel, D notifies P's notify channel.
+            if let RoutingMode::PrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } = &config.mode
+            {
+                let missing: Vec<&str> = prefill_urls
+                    .iter()
+                    .map(|(url, _)| url.as_str())
+                    .chain(decode_urls.iter().map(String::as_str))
+                    .filter(|url| !config.vllm_moriio_peers.contains_key(*url))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: format!(
+                            "MoRI-IO WRITE needs --vllm-moriio-peer for every worker; missing {}",
+                            missing.join(", ")
+                        ),
+                    });
+                }
+                if let Some((url, _)) = config.vllm_moriio_peers.iter().find(|(_, peer)| {
+                    peer.host.is_empty()
+                        || peer.handshake_port == 0
+                        || peer.notify_port == 0
+                        || peer.tp_size == 0
+                }) {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: format!(
+                            "MoRI-IO WRITE peer for {url} needs a host, nonzero ports and a TP size"
+                        ),
+                    });
+                }
+            }
+        } else if !config.vllm_moriio_peers.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--vllm-moriio-peer is only used with --vllm-kv-connector moriio-write"
+                    .to_string(),
+            });
+        }
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();
