@@ -2,14 +2,12 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
 from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
-    PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
-    RESUME_GENERATION_CMD,
     WEIGHT_STREAM_TIMEOUT_S,
 )
 from atom.model_engine.llm_engine import LLMEngine
@@ -44,6 +42,7 @@ class AsyncLLMEngine(LLMEngine):
         )
         kwargs.setdefault("weight_sync_runner", True)
         super().__init__(model, **kwargs)
+        self._pause_id: str | None = None  # of the pause_generation in force
 
     def collective_rpc(
         self,
@@ -106,15 +105,20 @@ class AsyncLLMEngine(LLMEngine):
         return EngineCapabilities.from_workers(config=self.config, workers=workers)
 
     @contextmanager
-    def weight_sync_session(self):
+    def weight_sync_session(self, pause_mode: str | None = None):
         """Own one atomic bucketed reload and discard it if its sender fails.
 
         The engine managers fence generation while applying the buckets. The
         final bucket commits the new weights; any exception between buckets
         explicitly discards rank-local scratch so a later reload cannot inherit
-        part of this one.
+        part of this one. ``pause_mode="wait"`` first lets the running requests
+        finish on the old weights (instead of preempting them) and holds new ones
+        until the session ends.
         """
-        with self.core_mgr.weight_sync_session():
+        with ExitStack() as stack:
+            if pause_mode is not None:
+                stack.enter_context(self.core_mgr.paused(pause_mode))
+            stack.enter_context(self.core_mgr.weight_sync_session())
             try:
                 yield
             except BaseException as exc:
@@ -161,20 +165,20 @@ class AsyncLLMEngine(LLMEngine):
         logger.info("AsyncLLMEngine wake_up: completed")
 
     def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:
-        """Schedule nothing on any engine until ``resume_generation``.
+        """Hold every engine until ``resume_generation``.
 
-        What is running waits; a weight update in between preempts it, and once
-        resumed it recomputes its context on the new weights. Only ``"keep"``.
+        ``"keep"``: schedule nothing now. What is running waits; a weight update in
+        between preempts it, and once resumed it recomputes its context on the new
+        weights. ``"wait"`` (as vLLM): the running requests finish first, new ones
+        are held, and this returns when every engine is idle; an engine that cannot
+        (a P/D instance, pipeline parallelism, held already) refuses.
         """
-        self.core_mgr.broadcast_utility_command_sync(
-            PAUSE_GENERATION_CMD, timeout=timeout, mode=mode
-        )
+        self._pause_id = self.core_mgr.pause_generation(mode, timeout)
 
     def resume_generation(self, timeout: float = 300.0) -> None:
         """Let every engine schedule again after ``pause_generation``."""
-        self.core_mgr.broadcast_utility_command_sync(
-            RESUME_GENERATION_CMD, timeout=timeout
-        )
+        pause_id, self._pause_id = self._pause_id, None
+        self.core_mgr.resume_generation(pause_id, timeout)
 
     def receive_weights_rdma(
         self,

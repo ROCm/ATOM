@@ -10,7 +10,6 @@ from typing import ClassVar
 
 import numpy as np
 
-from atom.model_engine.admission_drain import DRAIN_CMD, RESUME_ADMISSION_CMD
 from atom.model_engine.capabilities import (
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
@@ -216,8 +215,6 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
-        DRAIN_CMD: "_handle_drain",
-        RESUME_ADMISSION_CMD: "_handle_resume_admission",
     }
 
     def __init__(
@@ -995,22 +992,25 @@ class EngineUtilityHandler:
     def _handle_release_constraints(self, args: dict):
         self.runner_mgr.call_func("release_constraints", args["request_ids"])
 
-    def _handle_pause_generation(self, args: dict) -> dict:
-        """Schedule nothing until ``resume_generation``.
+    def _handle_pause_generation(self, args: dict) -> dict | None:
+        """Hold the engine until ``resume_generation``.
 
-        What is running waits. A weight update in between preempts it (see
-        ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
-        context on the new weights, keeping the tokens and logprobs it has.
+        ``mode="keep"``: schedule nothing now. What is running waits. A weight update
+        in between preempts it (see ``EngineCore.prepare_kv_change``), and once
+        resumed it recomputes its context on the new weights, keeping the tokens
+        and logprobs it has. ``mode="wait"``: the running requests finish first and
+        new ones are held; the engine answers from its loop, once it is idle.
         """
         args = args if isinstance(args, dict) else {}
         try:
-            mode = args.get("mode", "keep")
-            if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
-            self.engine.pause_generation(
-                deadline=time.monotonic()
-                + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
+            held = self.engine.pause_generation(
+                time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S),
+                mode=args.get("mode", "keep"),
+                pause_id=args.get("pause_id"),
+                request_id=args.get("request_id"),
             )
+            if not held:
+                return None  # the engine answers when no request is left
             reply = {"cmd": PAUSE_GENERATION_CMD}
             logger.info(f"{self.label}: generation paused")
         except (ValueError, RuntimeError) as exc:
@@ -1020,39 +1020,15 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_resume_generation(self, args: dict) -> dict:
-        """Let scheduling go on after ``pause_generation``."""
-        self.engine.resume_generation()
-        reply = {"cmd": RESUME_GENERATION_CMD}
-        logger.info(f"{self.label}: generation resumed")
-        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        return reply
-
-    def _handle_drain(self, args: dict):
-        """Close the admission and answer once nothing is left running
-        (`atom.model_engine.admission_drain`). The answer comes from the engine
-        loop, not from here: this handler runs in that loop and must not wait."""
+        """Let scheduling go on after ``pause_generation`` (of the same pause id)."""
         args = args if isinstance(args, dict) else {}
         try:
-            refusal = self.engine.begin_drain(
-                args.get("request_id"),
-                _remaining_timeout(args, 60.0),
-                float(args.get("hold_s", 600.0)),
-            )
-        except (TypeError, ValueError) as exc:
-            refusal = f"{type(exc).__name__}: {exc}"
-        if refusal is not None:
-            reply = {"cmd": DRAIN_CMD, "error": f"drain refused: {refusal}"}
-            logger.warning(f"{self.label}: {reply['error']}")
-            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-            return reply
-        return None
-
-    def _handle_resume_admission(self, args: dict) -> dict:
-        """Open the admission again after ``drain``; the held requests go to the
-        scheduler in arrival order. Answers also when nothing was drained."""
-        released = self.engine.end_drain()
-        reply = {"cmd": RESUME_ADMISSION_CMD, "released": released}
-        logger.info(f"{self.label}: admission open, {released} request(s) released")
+            self.engine.resume_generation(args.get("pause_id"))
+            reply = {"cmd": RESUME_GENERATION_CMD}
+            logger.info(f"{self.label}: generation resumed")
+        except RuntimeError as exc:
+            reply = self._error_reply(RESUME_GENERATION_CMD, exc)
+            logger.warning(f"{self.label}: resume_generation refused: {reply['error']}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
@@ -1071,7 +1047,7 @@ class EngineUtilityHandler:
                     seq.status = SequenceStatus.ABORTED
                     found = True
         if not found:
-            found = self.engine.abort_held(req_id)
+            found = self.engine.abort_held(req_id)  # held by a pause(mode="wait")
         logger.info(f"{self.label}: abort_request req_id={req_id} found={found}")
 
     def _handle_configure_hidden_states(self, args: dict):

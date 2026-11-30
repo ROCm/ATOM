@@ -25,11 +25,6 @@ import zmq.asyncio
 from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-from atom.model_engine.admission_drain import (
-    DRAIN_CMD,
-    RESUME_ADMISSION_CMD,
-    DrainRefused,
-)
 from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -64,6 +59,7 @@ from atom.model_engine.engine_utility import (
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
@@ -2114,48 +2110,47 @@ class CoreManager:
                 f"from DP rank {dp_rank}"
             )
 
-    def drain(self, timeout: float = 60.0, hold: float = 600.0) -> None:
-        """Stop admitting new requests on every engine and wait until each has
-        none running (`atom.model_engine.admission_drain`).
+    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
+        """Hold every engine until `resume_generation` and return the pause id.
 
-        New requests keep being accepted and wait, in order, in the engines.
-        ``timeout``: seconds the running requests get to finish; ``hold``: how
-        long a drained engine waits for `resume_admission` before it opens
-        itself. Raises `DrainRefused` if any engine refuses or does not finish;
-        every engine's admission is then open again.
+        ``"keep"``: schedule nothing now; what runs waits. ``"wait"``: the requests
+        the engines have finish first, the ones that arrive meanwhile are held (they
+        queue in the scheduler once the engine is held), and this returns when every
+        engine is idle. An engine that cannot (held already by another caller, a P/D
+        instance, pipeline parallelism) refuses; the engines this call had closed are
+        then reopened, and only those.
         """
+        pause_id = uuid.uuid4().hex
         try:
             self.broadcast_utility_command_sync(
-                DRAIN_CMD, timeout=timeout, hold_s=float(hold)
+                PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
             )
-        except Exception as exc:
-            self._resume_admission_after_failure()
-            raise DrainRefused(f"{self.label}: drain failed: {exc}") from exc
+        except Exception:
+            try:
+                self.resume_generation(pause_id)
+            except Exception:  # engines of another pause refuse it, as intended
+                logger.debug("%s: no engine held by pause %s", self.label, pause_id)
+            raise
+        return pause_id
 
-    def resume_admission(self, timeout: float = 30.0) -> int:
-        """Open every engine's admission after `drain`; the requests held meanwhile
-        go to the schedulers in arrival order. Returns how many. Idempotent."""
-        replies = self.broadcast_utility_command_sync(
-            RESUME_ADMISSION_CMD, timeout=timeout
+    def resume_generation(
+        self, pause_id: str | None = None, timeout: float = 300.0
+    ) -> None:
+        """Let every engine schedule again; the engines held by another pause
+        refuse (``pause_id=None``: whatever holds them)."""
+        self.broadcast_utility_command_sync(
+            RESUME_GENERATION_CMD, timeout=timeout, pause_id=pause_id
         )
-        return sum(int(r.get("released", 0)) for r in replies if isinstance(r, dict))
 
     @contextmanager
-    def drained(self, timeout: float = 60.0, hold: float = 600.0):
-        """``with core_mgr.drained(): ...``: the body runs with every engine drained
-        (nothing running, new requests held), and the admission opens after it."""
-        self.drain(timeout, hold)
+    def paused(self, mode: str = "wait", timeout: float = 300.0):
+        """``with core_mgr.paused(): ...``: the body runs with every engine held
+        (``"wait"``: idle), and they resume after it, whatever it did."""
+        pause_id = self.pause_generation(mode, timeout)
         try:
-            yield
+            yield pause_id
         finally:
-            self.resume_admission()
-
-    def _resume_admission_after_failure(self) -> None:
-        try:
-            self.broadcast_utility_command_sync(RESUME_ADMISSION_CMD, timeout=30.0)
-        except Exception:
-            # The engines open by themselves after the drain's `hold`.
-            logger.exception(f"{self.label}: could not reopen the admission")
+            self.resume_generation(pause_id)
 
     def collective_rpc(
         self,
