@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
-        TokenizerCacheConfig,
+        EncodeConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
+        RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -621,13 +621,22 @@ impl CliArgs {
         self.validate_tls_args()?;
 
         // Determine routing mode based on PD disaggregation flag
+        let encode = EncodeConfig {
+            urls: self.encode.clone(),
+            policy: self.encode_policy.as_ref().map(|p| self.parse_policy(p)),
+        };
         let mode = if self.pd_disaggregation {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls: self.decode.clone(),
                 prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
                 decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
+                encode,
             }
+        } else if !encode.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "Encode workers require prefill-decode mode".to_string(),
+            });
         } else {
             RoutingMode::Regular {
                 worker_urls: self.worker_urls.clone(),
@@ -657,15 +666,16 @@ impl CliArgs {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
             } => {
                 for (url, _) in prefill_urls {
                     all_urls.push(url.clone());
                 }
                 all_urls.extend(decode_urls.clone());
+                all_urls.extend(encode.urls.clone());
             }
         }
-        all_urls.extend(self.encode.clone());
         let connection_mode = Self::determine_connection_mode(&all_urls);
 
         let builder = RouterConfig::builder();
@@ -674,8 +684,6 @@ impl CliArgs {
 
         builder
             .mode(mode)
-            .encode_urls(self.encode.clone())
-            .encode_policy(self.encode_policy.as_ref().map(|p| self.parse_policy(p)))
             .backend(self.backend.into())
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .atom_pd_concurrent(self.atom_pd_concurrent)
@@ -1000,35 +1008,42 @@ mod tests {
 
     #[test]
     fn cli_encode_urls_and_policy_reach_router_config() {
-        let cli = Cli::try_parse_from([
-            "atomesh",
-            "launch",
-            "--pd-disaggregation",
-            "--decode",
-            "http://decode:8000",
-            "--encode",
-            "http://encode1:8000",
-            "--encode",
-            "http://encode2:8000",
-            "--encode-policy",
-            "round_robin",
-        ])
-        .expect("--encode and --encode-policy should parse");
-        let args = match cli.command {
-            Some(Commands::Launch { args }) => args,
-            None => cli.router_args,
+        let parse = |backend: &str| {
+            let cli = Cli::try_parse_from([
+                "atomesh",
+                "launch",
+                "--pd-disaggregation",
+                "--backend",
+                backend,
+                "--decode",
+                "http://decode:8000",
+                "--encode",
+                "http://encode1:8000",
+                "--encode",
+                "http://encode2:8000",
+                "--encode-policy",
+                "round_robin",
+            ])
+            .expect("--encode and --encode-policy should parse");
+            match cli.command {
+                Some(Commands::Launch { args }) => args,
+                None => cli.router_args,
+            }
         };
-        let config = args
-            .to_router_config(vec![("http://prefill:8000".to_string(), None)])
-            .unwrap();
+        let prefill = || vec![("http://prefill:8000".to_string(), None)];
+        let config = parse("atom").to_router_config(prefill()).unwrap();
+        let RoutingMode::PrefillDecode { encode, .. } = &config.mode else {
+            panic!("expected prefill-decode mode");
+        };
         assert_eq!(
-            config.encode_urls,
+            encode.urls,
             vec!["http://encode1:8000", "http://encode2:8000"]
         );
-        assert!(matches!(
-            config.encode_policy,
-            Some(PolicyConfig::RoundRobin)
-        ));
+        assert!(matches!(encode.policy, Some(PolicyConfig::RoundRobin)));
+        assert_eq!(config.mode.worker_count(), 4);
+
+        // Only the HTTP PD router of the atom backend sends to encode workers.
+        assert!(parse("vllm").to_router_config(prefill()).is_err());
 
         let regular = CliArgs {
             encode: vec!["http://encode1:8000".to_string()],

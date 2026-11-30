@@ -63,12 +63,13 @@ fn configured_worker_urls(config: &RouterConfig) -> Vec<String> {
         RoutingMode::PrefillDecode {
             prefill_urls,
             decode_urls,
+            encode,
             ..
         } => prefill_urls
             .iter()
             .map(|(url, _)| url.clone())
             .chain(decode_urls.iter().cloned())
-            .chain(config.encode_urls.iter().cloned())
+            .chain(encode.urls.iter().cloned())
             .collect(),
     }
 }
@@ -657,11 +658,9 @@ async fn serve_with_prepare_pool(
     // Wait for workers to be registered before creating the router.
     // The InitializeWorkersFromConfig job spawns AddWorker sub-jobs asynchronously,
     // so we poll until all expected workers appear in the registry.
-    // Encode workers are waited on like prefill and decode, so an E/P/D
-    // launch does not report ready with an empty encode pool.
-    let expected_worker_urls = configured_worker_urls(&config.router_config);
-    let expected_workers = expected_worker_urls.len();
+    let expected_workers = config.router_config.mode.worker_count();
     if expected_workers > 0 {
+        let expected_worker_urls = configured_worker_urls(&config.router_config);
         let max_wait = Duration::from_secs(config.router_config.worker_startup_timeout_secs + 60);
         let poll_interval = Duration::from_millis(500);
         let start = std::time::Instant::now();
@@ -886,20 +885,28 @@ mod tests {
     #[test]
     fn configured_worker_urls_include_encode_workers_in_pd_mode() {
         let config = RouterConfig::builder()
-            .prefill_decode_mode(
-                vec![("http://prefill:8000".to_string(), None)],
-                vec!["http://decode:8000".to_string()],
-            )
-            .encode_urls(vec!["http://encode:8000".to_string()])
+            .mode(RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: crate::config::EncodeConfig {
+                    urls: vec!["http://encode:8000".to_string()],
+                    policy: None,
+                },
+            })
             .build_unchecked();
 
+        let urls = configured_worker_urls(&config);
         assert_eq!(
-            configured_worker_urls(&config),
+            urls,
             vec![
                 "http://prefill:8000".to_string(),
                 "http://decode:8000".to_string(),
                 "http://encode:8000".to_string(),
             ]
         );
+        // Startup waits for this many workers before building the router.
+        assert_eq!(config.mode.worker_count(), urls.len());
     }
 }

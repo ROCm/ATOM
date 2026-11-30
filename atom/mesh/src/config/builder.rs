@@ -1,7 +1,7 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, FastokensConfig,
-    HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig, RetryConfig, RouterConfig,
-    RoutingMode, TokenizerCacheConfig,
+    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
+    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
+    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
 };
 use crate::core::ConnectionMode;
 
@@ -65,6 +65,7 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy: None,
             decode_policy: None,
+            encode: EncodeConfig::default(),
         };
         self
     }
@@ -82,18 +83,8 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy,
             decode_policy,
+            encode: EncodeConfig::default(),
         };
-        self
-    }
-
-    /// Encode workers, valid only in prefill-decode mode
-    pub fn encode_urls(mut self, encode_urls: Vec<String>) -> Self {
-        self.config.encode_urls = encode_urls;
-        self
-    }
-
-    pub fn encode_policy(mut self, policy: Option<PolicyConfig>) -> Self {
-        self.config.encode_policy = policy;
         self
     }
 
@@ -543,15 +534,21 @@ mod tests {
     fn test_builder_prefill_decode_mode() {
         let config = RouterConfigBuilder::new()
             .prefill_decode_mode(
-                vec![("http://prefill:8000".to_string(), Some(8001))],
-                vec!["http://decode:8000".to_string()],
+                vec![
+                    ("http://prefill1:8000".to_string(), Some(8001)),
+                    ("http://prefill2:8000".to_string(), Some(8001)),
+                ],
+                vec![
+                    "http://decode1:8000".to_string(),
+                    "http://decode2:8000".to_string(),
+                ],
             )
             .power_of_two_policy(60)
             .build()
             .unwrap();
 
         assert!(config.mode.is_pd_mode());
-        assert_eq!(config.mode.worker_count(), 2);
+        assert_eq!(config.mode.worker_count(), 4);
     }
 
     /// Test complex policy helper method with multiple parameters
