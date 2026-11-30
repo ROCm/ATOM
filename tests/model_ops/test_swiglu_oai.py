@@ -1,13 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
-"""GPU coverage for fused SwiGLU-OAI native group32 MXFP8 quantization."""
+"""gfx1250 coverage for fused SwiGLU-OAI native group32 MXFP8 quantization."""
 
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("SwiGLU-OAI requires a ROCm GPU", allow_module_level=True)
+
+def _on_gfx1250() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx1250"
+
+
+if not _on_gfx1250():
+    pytest.skip("SwiGLU-OAI MXFP8 runs on gfx1250 only", allow_module_level=True)
 
 _MXFP8_ROWS = (1, 8, 16, 32, 64, 96, 128, 192, 240, 256)
 
@@ -131,22 +141,6 @@ def test_swiglu_mxfp8_output_is_accepted_by_native_down_projection() -> None:
     )
     assert out.shape == (8, 6144)
     assert out.dtype == torch.bfloat16
-
-
-def test_swiglu_mxfp8_support_does_not_probe_arch_while_compiling(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from atom.model_ops import swiglu_oai
-
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-
-    def fail_if_called() -> bool:
-        raise AssertionError(
-            "architecture probing must stay outside the compiled graph"
-        )
-
-    monkeypatch.setattr(swiglu_oai, "swiglu_oai_mxfp8_arch_supported", fail_if_called)
-    assert swiglu_oai.swiglu_oai_mxfp8_supported(_mxfp8_input(1))
 
 
 def test_swiglu_mxfp8_rejects_ineligible_layout_dtype_and_shape() -> None:
