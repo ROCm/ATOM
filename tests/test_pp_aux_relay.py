@@ -59,14 +59,14 @@ def _pp_group(group):
     return mock.patch("atom.spec_decode.pp_aux_relay.get_pp_group", return_value=group)
 
 
-def _relay(layer_ids, n_layers, resident_range, *, first, last, hidden=8):
+def _relay(layer_ids, n_layers, resident_range, *, first, last, hidden=8, max_rows=8):
     target = _FakeTarget(n_layers, resident_range)
     spec = AuxCaptureSpec(
         layer_ids=tuple(layer_ids), hidden_size=hidden, extract=lambda out, mod: out
     )
     group = types.SimpleNamespace(is_first_rank=first, is_last_rank=last)
     with _pp_group(group):
-        relay = PPAuxRelay(spec, target)
+        relay = PPAuxRelay(spec, target, max_rows, "cpu", torch.float32)
         relay.arm(target)
     return relay, target
 
@@ -211,9 +211,10 @@ def test_relay_rejects_the_ids_the_drafter_rejects(layer_ids):
 
 def test_relay_skips_draft_forwards(_forward_context):
     relay, target = _relay([-1, 2], 8, (0, 4), first=True, last=False)
+    relay._send.fill_(-7.0)
     _forward_context.is_draft = True
     _run_target(relay, target, 3, 8)
-    assert relay._send is None
+    torch.testing.assert_close(relay.pack(None, 3), torch.full((3, 16), -7.0))
 
 
 def test_relay_rejects_a_payload_of_the_wrong_width():
@@ -222,17 +223,25 @@ def test_relay_rejects_a_payload_of_the_wrong_width():
         relay.absorb(torch.zeros(3, 8), mock.Mock())
 
 
-def test_relay_send_is_sized_to_the_forward_rows():
-    # Nothing resident: each forward's first own tap allocates its own rows.
+def test_relay_send_is_one_resident_buffer_viewed_at_the_forward_rows():
+    # A graph replay runs no hook and writes where its recording did, so every
+    # forward captures into the same buffer and pack() views it at its rows.
     relay, target = _relay([-1, 2, 6], 8, (4, 8), first=False, last=False)
-    assert relay._send is None
+    resident = relay._send
+    assert resident.shape == (8, 24)
     for n in (3, 5, 2):
         _run_target(relay, target, n, 8)
         sent = relay.pack(torch.ones(n, 16), n)
-        assert sent.shape == (n, 24)
+        assert sent.shape == (n, 24) and sent.data_ptr() == resident.data_ptr()
         torch.testing.assert_close(sent[:, :16], torch.ones(n, 16))
         torch.testing.assert_close(sent[:, 16:], torch.full((n, 8), 6.0))
-        assert relay._send is None, "pack must hand the buffer over"
+
+
+def test_relay_allocates_no_buffer_on_a_stage_without_own_taps():
+    relay, _ = _relay([-1, 2, 6], 8, (3, 5), first=False, last=False)
+    assert relay.own_ids == () and relay._send is None
+    received = torch.ones(3, 16)
+    assert relay.pack(received, 3).data_ptr() == received.data_ptr()
 
 
 @pytest.mark.parametrize("world_size", [1, 2])
@@ -241,7 +250,9 @@ def test_build_takes_the_drafter_class_spec_and_arms_only_under_pp(world_size):
     spec = AuxCaptureSpec(layer_ids=(-1, 2), hidden_size=8, extract=lambda o, m: o)
     # Every stage, drafter or not, takes the spec from the drafter class.
     drafter_cls = types.SimpleNamespace(aux_capture_spec=lambda config: spec)
-    config = types.SimpleNamespace(speculative_config=object())
+    config = types.SimpleNamespace(
+        speculative_config=object(), max_num_batched_tokens=4, torch_dtype=torch.float32
+    )
     group = types.SimpleNamespace(
         world_size=world_size, is_first_rank=True, is_last_rank=False
     )
@@ -251,11 +262,12 @@ def test_build_takes_the_drafter_class_spec_and_arms_only_under_pp(world_size):
             "atom.spec_decode.pp_aux_relay.drafter_class", return_value=drafter_cls
         ),
     ):
-        relay = PPAuxRelay.build(config, target)
+        relay = PPAuxRelay.build(config, target, "cpu")
     if world_size == 1:
         assert relay is None
         return
     assert relay.spec is spec and relay.own_ids == (-1, 2)
+    assert relay._send.shape == (4, 16)
     assert target.embed_tokens._forward_hooks, "build must arm the relay"
 
 

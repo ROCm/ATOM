@@ -42,6 +42,9 @@ class PPAuxRelay:
         self,
         spec: AuxCaptureSpec,
         target_model: torch.nn.Module,
+        max_rows: int,
+        device: torch.device,
+        dtype: torch.dtype,
     ) -> None:
         pp = get_pp_group()
         layers = _resolve_decoder_layers(target_model)
@@ -61,20 +64,28 @@ class PPAuxRelay:
         )
         self.outgoing_ids = () if pp.is_last_rank else self.incoming_ids + self.own_ids
 
-        # The send payload, allocated per forward at its row count (a resident
-        # max_num_batched_tokens buffer is ~0.5 GB per rank) by the lowest own
-        # tap, which fires first; every own tap captures into its columns and
-        # pack() copies the received taps into the leading ones. The last
-        # stage's hooks write into the drafter's own buffers instead.
-        # The write reads no bookkeeping: inside the compiled forward Dynamo
-        # freezes it to the warmup trace.
-        # shortcut: a recorded graph would bake the capture-time buffer, so
-        # this holds only while PP stages run their target eagerly.
-        self._send: torch.Tensor | None = None
+        # The send payload: one resident [max_rows, outgoing columns] buffer
+        # every own tap captures into at the forward's rows, and pack() copies
+        # the received taps into the leading columns of. Resident because a
+        # recorded graph replays its copies into the addresses it was recorded
+        # with and runs no hook, and allocated now, before the compiled forward
+        # traces the hooks. One buffer serves every forward_vars slot: the send
+        # copies it out in stream order before the next forward writes it. The
+        # last stage's hooks write into the drafter's own buffers instead.
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
+        self._send = (
+            torch.empty(
+                max_rows,
+                len(self.outgoing_ids) * spec.hidden_size,
+                device=device,
+                dtype=dtype,
+            )
+            if self.own_ids and self.outgoing_ids
+            else None
+        )
 
     @classmethod
-    def build(cls, config, target_model) -> "PPAuxRelay | None":
+    def build(cls, config, target_model, device) -> "PPAuxRelay | None":
         """This stage's armed relay, or None when no tap crosses a PP boundary.
 
         Every stage takes the drafter class's config-only spec, so all agree on
@@ -85,7 +96,13 @@ class PPAuxRelay:
         spec = drafter_class(config).aux_capture_spec(config)
         if spec is None:
             return None
-        relay = cls(spec, target_model)
+        relay = cls(
+            spec,
+            target_model,
+            config.max_num_batched_tokens,
+            device,
+            config.torch_dtype,
+        )
         if not relay.incoming_ids and not relay.outgoing_ids:
             return None
         relay.arm(target_model)
@@ -109,18 +126,11 @@ class PPAuxRelay:
         )
 
     def _capture_into(self, lid):
-        h, col = self.spec.hidden_size, self._col[lid]
-        width = len(self.outgoing_ids) * h
-
-        opens = lid == self.own_ids[0]
+        h, col, send = self.spec.hidden_size, self._col[lid], self._send
 
         def write(tensor, _tokens):
             # TBO is refused under PP, so a forward is never split into ubatches.
-            if opens:
-                self._send = torch.empty(
-                    tensor.shape[0], width, device=tensor.device, dtype=tensor.dtype
-                )
-            self._send[:, col * h : (col + 1) * h].copy_(tensor)
+            send[: tensor.shape[0], col * h : (col + 1) * h].copy_(tensor)
 
         return write
 
@@ -132,11 +142,8 @@ class PPAuxRelay:
             self._check_received(received)
             if not self.own_ids:
                 return received[:num_tokens]
-        # Hand the step's buffer over: the send path copies it into its resident buffer.
-        send, self._send = self._send, None
-        assert (
-            send is not None and send.shape[0] == num_tokens
-        ), f"PPAuxRelay: no capture of {num_tokens} rows to send"
+        # The send path copies this view into its own resident buffer.
+        send = self._send[:num_tokens]
         if self.incoming_ids:
             send[:, : received.shape[-1]].copy_(received[:num_tokens])
         return send
