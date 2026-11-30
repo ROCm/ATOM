@@ -70,9 +70,7 @@ def projection(monkeypatch):
     writer_path = root / "atom/model_ops/mla_fused/q_out_writer.py"
     writer_tree = ast.parse(writer_path.read_text(encoding="utf-8"))
     writer_body = [
-        n
-        for n in writer_tree.body
-        if not isinstance(n, (ast.Import, ast.ImportFrom))
+        n for n in writer_tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))
     ]
     writers = {
         "torch": torch,
@@ -81,7 +79,9 @@ def projection(monkeypatch):
         "q_nope_prestored_supported": lambda: True,
     }
     exec(  # noqa: S102 - checked-in production module body
-        compile(ast.Module(body=writer_body, type_ignores=[]), str(writer_path), "exec"),
+        compile(
+            ast.Module(body=writer_body, type_ignores=[]), str(writer_path), "exec"
+        ),
         writers,
     )
     namespace["writers"] = writers
