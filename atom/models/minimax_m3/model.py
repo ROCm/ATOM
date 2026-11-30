@@ -61,6 +61,13 @@ from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
 from atom.utils.region_graph import token_graph
 
+try:  # aiter with the grouped MoE output epilogue (ROCm/aiter#8429)
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        moe_output_epilogue as _moe_output_epilogue,
+    )
+except ImportError:  # older aiter: the routed scale and shared add stay separate
+    _moe_output_epilogue = None
+
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
     return config.text_config if hasattr(config, "text_config") else config
@@ -372,21 +379,57 @@ class MiniMaxM3MoE(nn.Module):
             ):
                 self._use_dual_stream = True
                 atom_config.compilation_config.static_forward_context[prefix] = self
+        # The routed scale and the shared add folded into the routed MoE's
+        # gather-reduce. Python-side state, so only the paths that run eagerly
+        # inside the dual-stream custom op take it.
+        self._glue_epilogue = _moe_output_epilogue if self._use_dual_stream else None
+
+    def _routed_scale(self) -> float:
+        if self.fuse_shared_experts:
+            return 1.0
+        return float(self.routed_scaling_factor)
+
+    def _routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The routed experts' TP-partial output, before the routed scale."""
+        router_logits = self.gate(hidden_states)
+        return self.experts(hidden_states=hidden_states, router_logits=router_logits)
 
     def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run the routed E128/top-4 branch and keep its TP-partial output."""
-        router_logits = self.gate(hidden_states)
-        routed_output = self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-        )
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
-            routed_output = routed_output * self.routed_scaling_factor
-        return routed_output
+        routed_output = self._routed_experts(hidden_states)
+        scale = self._routed_scale()
+        return routed_output if scale == 1.0 else routed_output * scale
+
+    def _routed_plus_shared(
+        self,
+        hidden_states: torch.Tensor,
+        shared_output: torch.Tensor,
+        before_add=None,
+    ) -> torch.Tensor:
+        """`routed_expert_forward(hidden_states) + shared_output`, the scale and
+        the add in the routed MoE's gather-reduce when aiter takes the epilogue.
+        `before_add` (the wait for the stream producing `shared_output`) runs
+        right before that launch, or before the separate add."""
+        scale = self._routed_scale()
+        with self._glue_epilogue(shared_output, scale, before=before_add) as epilogue:
+            routed_output = self._routed_experts(hidden_states)
+        if epilogue.consumed:
+            return routed_output
+        if before_add is not None:
+            before_add()
+        if scale != 1.0:
+            routed_output = routed_output * scale
+        return routed_output + shared_output
 
     def single_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
+        if self._glue_epilogue is not None:
+            # Eager: reached from the dual-stream op only (`_glue_epilogue`).
+            shared_output = self.shared_experts(hidden_states)
+            return self._routed_plus_shared(hidden_states, shared_output).view(
+                orig_shape
+            )
         routed_output = self.routed_expert_forward(hidden_states)
         if self.shared_experts is not None:
             routed_output = routed_output + self.shared_experts(hidden_states)
@@ -403,10 +446,20 @@ class MiniMaxM3MoE(nn.Module):
         with torch.cuda.stream(alt_stream):
             shared_output = self.shared_experts(hidden_states)
 
-        routed_output = self.routed_expert_forward(hidden_states)
-        current_stream.wait_stream(alt_stream)
+        def join() -> None:
+            current_stream.wait_stream(alt_stream)
+
+        if self._glue_epilogue is not None:
+            # The join moves to right before the gather-reduce that adds it.
+            output = self._routed_plus_shared(
+                hidden_states, shared_output, before_add=join
+            )
+        else:
+            output = self.routed_expert_forward(hidden_states)
+            join()
+            output = output + shared_output
         shared_output.record_stream(current_stream)
-        return (routed_output + shared_output).view(orig_shape)
+        return output.view(orig_shape)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._use_dual_stream:

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import _ExternalModuleLoader, atom_under_stubs
+from torch import nn
 
 
 class _FlyDSLStub(importlib.abc.MetaPathFinder):
@@ -64,24 +65,89 @@ def _fake_streams(monkeypatch, log):
     return Stream("alt")
 
 
+def _moe(model, **attrs):
+    """A MiniMaxM3MoE holding only what its forward paths read."""
+    moe = model.MiniMaxM3MoE.__new__(model.MiniMaxM3MoE)
+    nn.Module.__init__(moe)
+    defaults = {
+        "_glue_epilogue": None,
+        "fuse_shared_experts": False,
+        "routed_scaling_factor": 1.0,
+    }
+    for name, value in {**defaults, **attrs}.items():
+        setattr(moe, name, value)
+    return moe
+
+
 def test_dual_stream_matches_single_stream(m3, monkeypatch):
     model, _ = m3
     log = []
-    moe = SimpleNamespace(
+    moe = _moe(
+        model,
         alt_stream=_fake_streams(monkeypatch, log),
         shared_experts=lambda h: (log.append("shared"), h * 2)[1],
         routed_expert_forward=lambda h: (log.append("routed"), h + 1)[1],
     )
     x = torch.randn(2, 3, 8)
 
-    dual = model.MiniMaxM3MoE.dual_stream_moe_forward(moe, x)
+    dual = moe.dual_stream_moe_forward(x)
 
     assert log == ["alt waits main", "enter alt", "shared", "leave alt"] + [
         "routed",
         "main waits alt",
         "record main",
     ]
-    assert torch.equal(dual, model.MiniMaxM3MoE.single_stream_moe_forward(moe, x))
+    assert torch.equal(dual, moe.single_stream_moe_forward(x))
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_glue_epilogue_matches_the_separate_scale_and_add(m3, monkeypatch, taken):
+    """aiter's moe_output_epilogue adds `routed * scale + shared` in the routed
+    gather-reduce (the join right before it) when it takes it; else the
+    scale and the add run separately after the join. Same output."""
+    model, _ = m3
+    log = []
+
+    @contextmanager
+    def epilogue(addend, scale, before=None):
+        handle = SimpleNamespace(
+            addend=addend, scale=scale, before=before, consumed=False
+        )
+        epilogue.open = handle
+        yield handle
+        log.append("epilogue closed")
+
+    def experts(hidden_states, router_logits):
+        log.append("routed")
+        out = hidden_states + 1
+        if not taken:
+            return out
+        handle = epilogue.open
+        if handle.before is not None:
+            handle.before()
+        handle.consumed = True
+        return out * handle.scale + handle.addend
+
+    moe = _moe(
+        model,
+        alt_stream=_fake_streams(monkeypatch, log),
+        _glue_epilogue=epilogue,
+        routed_scaling_factor=2.0,
+        gate=lambda h: None,
+        experts=experts,
+        shared_experts=lambda h: (log.append("shared"), h * 3)[1],
+    )
+    x = torch.randn(2, 3, 8)
+    expected = (x + 1) * 2.0 + x * 3
+
+    assert torch.equal(moe.dual_stream_moe_forward(x), expected)
+    head = ["alt waits main", "enter alt", "shared", "leave alt", "routed"]
+    if taken:
+        tail = ["main waits alt", "epilogue closed", "record main"]
+    else:
+        tail = ["epilogue closed", "main waits alt", "record main"]
+    assert log == head + tail
+    assert torch.equal(moe.single_stream_moe_forward(x), expected)
 
 
 @pytest.mark.parametrize("tbo", [False, True])
@@ -117,6 +183,7 @@ def test_dual_stream_dispatch(m3, monkeypatch, tbo):
     moe.single_stream_moe_forward = lambda h: "single"
 
     assert moe._use_dual_stream is not tbo
+    assert (moe._glue_epilogue is not None) is not tbo
     if tbo:
         assert moe.forward(torch.empty(4, 8)) == "single"
     else:
