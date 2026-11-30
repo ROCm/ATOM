@@ -205,6 +205,45 @@ def _prefill_reuse_impl():
     return {"impl": impl, "v2": opts}
 
 
+@functools.cache
+def _pa_takes_head_major() -> bool:
+    """Whether aiter's paged decode can dispatch (row, KV head) sequences
+    head-major (``pa_decode(head_rows=, head_kv=)``)."""
+    import inspect
+
+    from aiter.ops.flydsl.pa_decode import pa_decode
+
+    return "head_rows" in inspect.signature(pa_decode).parameters
+
+
+def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
+    """The plan-free launch's XCD placement: a request's rows (all its KV
+    heads) on one XCD; with several KV heads a row, head-major and an equal
+    contiguous share an XCD instead, so a (request, KV head)'s rows share an
+    XCD without padding the grid -- one request's 4 KV heads x 8 rows would
+    otherwise put 32 sequences (256 cluster CTAs) on one XCD and pad the grid
+    to all eight. Placement only: the same bytes."""
+    from aiter.jit.utils.chip_info import get_num_xcds
+
+    seqs = rows * num_kv_heads
+    xcds = get_num_xcds()
+    if (
+        num_kv_heads > 1
+        and rows_per_request > 1
+        and rows % rows_per_request == 0
+        and cluster_rows == 1
+        and xcds > 1
+        and seqs % xcds == 0
+        and _pa_takes_head_major()
+    ):
+        return {
+            "xcd_rows": seqs // xcds,
+            "head_rows": rows_per_request,
+            "head_kv": num_kv_heads,
+        }
+    return {"xcd_rows": rows_per_request * num_kv_heads}
+
+
 def _flydsl_attention(
     q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
     plan_step_owner, plan_cache_owner,
@@ -394,10 +433,10 @@ def _flydsl_attention(
         **(
             {
                 "page_groups": page_groups,
-                # No plan lookups; a request's rows (which share most selected
-                # pages) dispatch on one XCD.
+                # No plan lookups; rows that share most selected pages
+                # dispatch on one XCD (_pa_placement).
                 "plan_free": True,
-                "xcd_rows": rows_per_request * num_kv_heads,
+                **_pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows),
                 "cluster_rows": cluster_rows,
             }
             if page_groups
