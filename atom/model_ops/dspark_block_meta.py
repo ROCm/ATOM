@@ -121,6 +121,24 @@ def _block_meta_kernel(
         tl.store(bt16_flat_ptr + r * P + cc, own.to(tl.int32), mask=cm)
 
 
+def pack_page_counts(pages) -> tuple[int, int]:
+    """Up to `PACKED_MAX_ROWS` page counts, each below 2**16, as the kernel's
+    two int64 scalars: requests 0-3 in the first, 4-7 in the second, 16 bits
+    each."""
+    assert len(pages) <= PACKED_MAX_ROWS
+    lo = hi = 0
+    for r, n in enumerate(pages):
+        assert 0 <= n < 1 << 16
+        if r < 4:
+            lo |= n << (16 * r)
+        else:
+            hi |= n << (16 * (r - 4))
+    # as int64 kernel arguments
+    lo -= (lo >> 63) << 64
+    hi -= (hi >> 63) << 64
+    return lo, hi
+
+
 def block_meta(
     anchor_positions,  # [rb] int64
     offsets,  # [T] int64, 1..T
@@ -149,16 +167,8 @@ def block_meta(
     packed = not isinstance(alloc_pages, torch.Tensor)
     lo = hi = 0
     if packed:
-        assert len(alloc_pages) == rb <= PACKED_MAX_ROWS
-        for r, n in enumerate(alloc_pages):
-            assert 0 <= n < 1 << 16
-            if r < 4:
-                lo |= n << (16 * r)
-            else:
-                hi |= n << (16 * (r - 4))
-        # as int64 kernel arguments
-        lo -= (lo >> 63) << 64
-        hi -= (hi >> 63) << 64
+        assert len(alloc_pages) == rb
+        lo, hi = pack_page_counts(alloc_pages)
     _block_meta_kernel[(rb * T, triton.cdiv(P, _BLOCK))](
         anchor_positions,
         offsets,

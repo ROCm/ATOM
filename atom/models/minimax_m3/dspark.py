@@ -613,7 +613,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         if running_bs <= PACKED_MAX_ROWS and W < 1 << 16:
             # A few requests: their page counts (each at most W) go in as kernel
             # scalars, with no staging copy.
-            alloc = AllocationCap.page_counts(allocated_pages, scheduled_bs, running_bs)
+            alloc = AllocationCap.page_counts(
+                allocated_pages, scheduled_bs, running_bs
+            ).tolist()
         else:
             alloc = self._alloc_cap.stage(allocated_pages, scheduled_bs, running_bs)
         rows = running_bs * T

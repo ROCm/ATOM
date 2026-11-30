@@ -34,6 +34,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -436,23 +437,23 @@ class AllocationCap:
         self._alloc_copied = torch.cuda.Event()
 
     @staticmethod
-    def page_counts(allocated_pages, scheduled_bs: int, running_bs: int) -> list:
-        """The pages each of ``running_bs`` rows holds, as ``apply`` counts
-        them: pad rows and the warmup batch address page 0 by convention and
-        read one page; every row at least one."""
+    def page_counts(allocated_pages, scheduled_bs: int, running_bs: int) -> np.ndarray:
+        """The pages each of ``running_bs`` rows holds, ``[running_bs]`` int32
+        on the host: pad rows and the warmup batch address page 0 by
+        convention and read one page; every row at least one."""
+        pages = np.ones(running_bs, dtype=np.int32)
         n = min(len(allocated_pages), scheduled_bs)
-        return [max(int(p), 1) for p in allocated_pages[:n]] + [1] * (running_bs - n)
+        pages[:n] = allocated_pages[:n]
+        return pages.clip(min=1, out=pages)
 
     def stage(self, allocated_pages, scheduled_bs: int, running_bs: int):
         """``page_counts`` on the device: ``[running_bs]`` int32, in pages."""
         # The host can run a step ahead of the device: the previous copy must
         # have read the pinned buffer before it is rewritten.
         self._alloc_copied.synchronize()
-        pages = self._alloc_host.numpy()[:running_bs]
-        n = min(len(allocated_pages), scheduled_bs)
-        pages[:n] = allocated_pages[:n]
-        pages[n:] = 1
-        pages.clip(min=1, out=pages)
+        self._alloc_host.numpy()[:running_bs] = self.page_counts(
+            allocated_pages, scheduled_bs, running_bs
+        )
         alloc = self._alloc[:running_bs]
         alloc.copy_(self._alloc_host[:running_bs], non_blocking=True)
         self._alloc_copied.record()
