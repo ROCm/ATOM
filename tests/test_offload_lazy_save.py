@@ -2387,6 +2387,88 @@ def test_without_exclusive_a_load_ships_no_cold_chunks(lmcache):
     assert sched.build_connector_meta().tier_cold_chunks == []
 
 
+# ------------------------------------------- duplicate-first tier eviction
+def _dups(lmcache, monkeypatch, *, dup_first="1"):
+    """400 blocks (a window of 8): four keyed unsaved blocks coldest, behind
+    the four vacant ones, so one build demotes them (two demotions); then a
+    request's four blocks a load filled from the tier, saved, so both tiers
+    hold them. Returns the scheduler, pool, tier, cold blocks and the
+    duplicates with their chunk hashes."""
+    monkeypatch.setenv("ATOM_OFFLOAD_LAZY_DUP_FIRST", dup_first)
+    sched, pool, tier = _lazy(lmcache, 400)
+    cold_seq = _seq(4)
+    cold = _hold(pool, cold_seq)
+    _finish(sched, pool, cold_seq)
+    dup_seq = _seq(4, base=5_000)
+    dups = _loaded(sched, pool, dup_seq, 0, 4)
+    chain = _chain(dup_seq)
+    _finish(sched, pool, dup_seq)
+    _hold(pool, _seq(400 - 8 - 4, base=10_000))
+    return sched, pool, tier, cold, dups, chain
+
+
+def test_dup_first_reclaims_one_copy_per_two_stored_chunks_most_recent_first(
+    lmcache, monkeypatch
+):
+    sched, _, tier, cold, dups, chain = _dups(lmcache, monkeypatch)
+    assert _saved(sched, dups) == [True] * 4
+    meta = sched.build_connector_meta()
+    # Four chunks stored: two copies reclaimed, the last keyed first, named in
+    # the same build so those stores evict them before a chunk only the tier
+    # holds.
+    assert sorted(b for r in meta.requests for b in r.block_ids) == sorted(cold)
+    assert meta.tier_cold_chunks == [chain[3], chain[2]]
+    assert _saved(sched, dups) == [True, True, False, False]
+    # Their blocks are demoted again only if HBM evicts them.
+    assert [sched._is_dirty(b) for b in dups] == [False, False, True, True]
+    assert sched.get_statistics()["lazy_dups_reclaimed"] == 2
+    _report(sched, meta.requests, tier)
+    assert sched.build_connector_meta().tier_cold_chunks == []
+
+
+def test_dup_first_skips_stale_duplicates_and_owes_nothing_without_any(
+    lmcache, monkeypatch
+):
+    sched, _, _, _, dups, chain = _dups(lmcache, monkeypatch)
+    # dups[3] re-keyed unsaved, dups[2] keyed under a hash it no longer has.
+    sched._block_keys[dups[3]] = (*sched._block_keys[dups[3]][:2], False)
+    sched._block_keys[dups[2]] = (-7, *sched._block_keys[dups[2]][1:])
+    meta = sched.build_connector_meta()
+    assert meta.tier_cold_chunks == [chain[1], chain[0]]
+    # Every duplicate taken: what a later demotion would owe is dropped.
+    assert not sched._dups and sched._dup_owed == 0.0
+
+
+def test_dup_first_reclaims_nothing_while_blocks_are_held(lmcache, monkeypatch):
+    sched, *_, dups, _ = _dups(lmcache, monkeypatch)
+    # The demotions are behind: a reclaim would only add to them.
+    monkeypatch.setattr(BlockPool, "num_held", property(lambda _self: 1))
+    meta = sched.build_connector_meta()
+    assert meta.requests and meta.tier_cold_chunks == []
+    assert _saved(sched, dups) == [True] * 4
+
+
+def test_dup_first_waits_until_the_tier_holds_its_budget(lmcache, monkeypatch):
+    # The tier holds 4 chunks: until demotions stored that many, it has room
+    # and a store would evict nothing.
+    monkeypatch.setattr(offcfg, "lmcache_tier_horizon_tokens", lambda _c: 4 * BLOCK)
+    sched, _, tier, _, dups, _ = _dups(lmcache, monkeypatch)
+    assert sched._tier_room == 4
+    meta = sched.build_connector_meta()
+    assert meta.requests and meta.tier_cold_chunks == []
+    assert _saved(sched, dups) == [True] * 4
+    _report(sched, meta.requests, tier)
+    assert sched._tier_room == 0
+
+
+def test_dup_first_off_keeps_every_copy(lmcache, monkeypatch):
+    sched, *_, dups, _ = _dups(lmcache, monkeypatch, dup_first="0")
+    meta = sched.build_connector_meta()
+    assert meta.requests and meta.tier_cold_chunks == []
+    assert _saved(sched, dups) == [True] * 4
+    assert not sched._dups
+
+
 def _cpu_backend(policy):
     """LMCache's real `LocalCPUBackend` under `policy`, its memory objects
     stood in for."""

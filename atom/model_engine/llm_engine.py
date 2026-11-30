@@ -647,10 +647,12 @@ class LLMEngine:
             "suppressed_load_retries",
             # Lazy demotions (`LazySaveSchedulerMixin`), absent under the eager
             # policy: unsaved blocks HBM evicted for want of a clean one, unsaved
-            # blocks held back from eviction now, demotions reported failed.
+            # blocks held back from eviction now, demotions reported failed, tier
+            # copies of HBM-held chunks reclaimed (duplicate-first).
             "lazy_evicted_unsaved",
             "lazy_held_blocks",
             "lazy_demotions_failed",
+            "lazy_dups_reclaimed",
             # Tier tokens pinned by lookups whose load is not dispatched yet.
             "lookup_pinned_tokens",
         )

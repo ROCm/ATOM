@@ -2098,6 +2098,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evicts it, so a chunk both tiers hold costs the tier no room
     # (lazy_save.py). Off by default.
     "ATOM_OFFLOAD_LAZY_EXCLUSIVE": lambda: _flag_env("ATOM_OFFLOAD_LAZY_EXCLUSIVE"),
+    # save_policy lazy: with the CPU tier full, each demotion also reclaims the
+    # tier's copy of one chunk HBM holds per two chunks it stores, most recently
+    # used first, and keys that block unsaved (lazy_save.py). On by default;
+    # 0 keeps every copy.
+    "ATOM_OFFLOAD_LAZY_DUP_FIRST": lambda: _flag_env(
+        "ATOM_OFFLOAD_LAZY_DUP_FIRST", "1"
+    ),
     # Seconds a KV aggregation may wait on a worker before the manager logs it
     # and dumps the missing workers' and its own thread stacks (once per
     # aggregation). Lower it to catch shorter pipeline stalls.

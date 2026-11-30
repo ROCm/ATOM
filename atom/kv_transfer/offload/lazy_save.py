@@ -38,6 +38,22 @@ own prompt:
   most of its protected half on copies of what HBM holds (M3.1 C192 trace).
   Demotions double (about 1.8x the blocks on that trace), and so do the
   demotion slots: every block a load brought back is dirty.
+* Duplicate-first tier eviction (`ATOM_OFFLOAD_LAZY_DUP_FIRST`, on by
+  default). A saved block a request keyed again (a load filled it, or a
+  request hit it in HBM) is a duplicate: both tiers hold its chunk. Once the
+  tier is full, every demotion also reclaims one duplicate per two chunks it
+  stores (`_DUP_RECLAIM_PER_STORED`), the most recently keyed first: its block
+  is keyed unsaved and its chunk rides the same metadata (`tier_cold_chunks`),
+  so the demotion's store evicts that copy instead of a chunk only the tier
+  holds. The block is demoted again only if HBM evicts it; a duplicate HBM
+  evicts first costs nothing. No reclaim while the pool holds blocks back
+  for demotions (`BlockPool.num_held`): the demotions are behind, and a
+  reclaim only adds to them. M3.1 C192 replay (`capnodisk/sim2.py`): prefix
+  hit 94.35% against 92.65% keeping every copy and 94.72% exclusive, with
+  1.22x the demoted blocks (exclusive 2.7x; reclaiming one per stored chunk,
+  94.80% at 1.95x). Reclaiming the most recently keyed copies is what keeps
+  it cheap: their blocks stay in HBM longest (least recently keyed: 93.14%
+  at 1.6x).
 * Lookup. The tier holds what HBM evicted rather than the prefix HBM still
   has, so a lookup asks only past the HBM hit, which the scheduler probes first
   (`needs_hbm_probe_before_lookup`).
@@ -85,6 +101,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import OrderedDict
 from itertools import chain
 
 from atom.kv_transfer.disaggregation.types import SaveOperationId, req_id_of
@@ -113,6 +130,11 @@ _DEMOTION_REQ_ID = "lmcache-lazy-demotion"
 _MAX_DEMOTIONS_IN_FLIGHT = 4
 # Seconds without a new demotion after one reports a failure.
 _DEMOTION_BACKOFF_S = 1.0
+# Duplicate-first: tier copies of chunks HBM holds reclaimed per chunk a
+# demotion stores (module doc). More reclaims more, and each comes back as a
+# demotion once HBM evicts its block: M3.1 C192 replay, 0.3: 93.59% at 1.12x
+# the demoted blocks, 0.5: 94.35% at 1.22x, 0.7: 94.69% at 1.43x.
+_DUP_RECLAIM_PER_STORED = 0.5
 
 
 class LazySaveSchedulerMixin:
@@ -216,6 +238,25 @@ class LazySaveSchedulerMixin:
         self._max_demotions = (
             _MAX_DEMOTIONS_IN_FLIGHT * (2 if self._exclusive else 1) * pp
         )
+        # ATOM_OFFLOAD_LAZY_DUP_FIRST: saved blocks a request keyed again, least
+        # recently keyed first (entries go stale; checked when taken); the
+        # chunks the tier is known to have stored, until it holds its budget
+        # (`lmcache_tier_horizon_tokens`; unknown: full from the start); and
+        # the fraction of a reclaim owed.
+        self._dup_first = bool(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST)
+        self._dups: OrderedDict[int, None] = OrderedDict()
+        horizon = offcfg.lmcache_tier_horizon_tokens(self._config)
+        self._tier_room = 0 if horizon is None else horizon // chunk
+        self._dup_owed = 0.0
+        self.total_lazy_dups_reclaimed = 0
+        if self._dup_first:
+            logger.info(
+                "LMCache lazy: duplicate-first tier eviction on (%.1f reclaimed "
+                "per stored chunk once the tier holds %d chunks; "
+                "ATOM_OFFLOAD_LAZY_DUP_FIRST=0 keeps every copy)",
+                _DUP_RECLAIM_PER_STORED,
+                self._tier_room,
+            )
 
     def bind_save_abandoned(self, report) -> None:
         """Take the PP head's observer of abandoned saves, called with the
@@ -274,6 +315,7 @@ class LazySaveSchedulerMixin:
         blocks, indexed = pool.blocks, pool.index_get
         keys = self._block_keys
         exclusive = self._exclusive
+        dups = self._dups if self._dup_first else None
         for i, block_id in enumerate(seq.block_table[:n]):
             h = blocks[block_id].hash
             old = keys.get(block_id)
@@ -291,6 +333,9 @@ class LazySaveSchedulerMixin:
                     saved = False
                     self._tier_cold.append(chain[i])
             keys[block_id] = (h, chain[i], saved)
+            if saved and dups is not None:
+                dups[block_id] = None
+                dups.move_to_end(block_id)
 
     def request_finished(self, seq) -> None:
         self._key_blocks(seq)
@@ -329,6 +374,7 @@ class LazySaveSchedulerMixin:
             "lazy_evicted_unsaved": pool.blocks_evicted_dirty if pool else 0,
             "lazy_held_blocks": pool.num_held if pool else 0,
             "lazy_demotions_failed": self.total_lazy_demotions_failed,
+            "lazy_dups_reclaimed": self.total_lazy_dups_reclaimed,
         }
 
     # -- demotion ------------------------------------------------------------
@@ -443,6 +489,8 @@ class LazySaveSchedulerMixin:
             )
             self._demotions[operation] = (block_ids, now)
             self._track_save_statistics(operation, len(block_ids) * chunk)
+        if picked and self._dup_first:
+            self._reclaim_dups(meta, pool, len(picked))
         # A window past the free list's end gains every block freed, and a look
         # with no room for a pin waits for a free: either wants any change, a
         # slot's unpin included. Otherwise the window may slide unseen by what
@@ -464,6 +512,39 @@ class LazySaveSchedulerMixin:
             pool.blocks_evicted,
             slack if inside and budget > 0 else None,
         )
+
+    def _reclaim_dups(self, meta, pool, stored: int) -> None:
+        """Duplicate-first: for a demotion of `stored` chunks, key unsaved the
+        most recently keyed saved blocks HBM holds, and name their chunks in
+        `meta` so that store evicts those copies first (module doc).
+
+        Only dict work here and a reorder under the tier's lock on the worker:
+        nothing waits. A copy the tier keeps anyway (not full yet on some
+        stage, or pinned by a lookup) costs a demotion that skips the store.
+        """
+        if self._tier_room > 0 or pool.num_held:
+            self._dup_owed = 0.0
+            return
+        owed = self._dup_owed + _DUP_RECLAIM_PER_STORED * stored
+        dups, keys = self._dups, self._block_keys
+        blocks, indexed = pool.blocks, pool.index_get
+        cold = meta.tier_cold_chunks
+        while owed >= 1 and dups:
+            block_id, _ = dups.popitem(last=True)
+            key = keys.get(block_id)
+            # Saved, under the hash the block still carries, the copy a lookup
+            # finds: anything else went stale since it was keyed.
+            if key is None or not key[2]:
+                continue
+            h = blocks[block_id].hash
+            if key[0] != h or indexed(h) != block_id:
+                continue
+            keys[block_id] = (h, key[1], False)
+            cold.append(key[1])
+            owed -= 1
+            self.total_lazy_dups_reclaimed += 1
+        # No duplicate left owes nothing.
+        self._dup_owed = owed if dups else 0.0
 
     def _warn_evicted_unsaved(self, pool) -> None:
         """At most one line a minute while dirty blocks are being lost."""
@@ -509,6 +590,7 @@ class LazySaveSchedulerMixin:
             keys = self._block_keys
             for block_id in block_ids:
                 keys[block_id] = (*keys[block_id][:2], True)
+            self._tier_room = max(0, self._tier_room - len(block_ids))
             if self._tier_index is not None:
                 self._tier_index.touch(keys[block_id][1] for block_id in block_ids)
             self._finish_save_statistics(operation)
