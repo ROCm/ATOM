@@ -51,6 +51,8 @@ Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
 The draft ships no embedding or LM head; both are the target's.
 """
 
+import functools
+import inspect
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -147,6 +149,53 @@ def _ar_norm(hidden, residual, norm, consumer):
         return fused_allreduce_gemma_rms_norm_mxfp8_quant(hidden, residual, norm)
     hidden, residual = fused_allreduce_gemma_rms_norm(hidden, residual, norm)
     return hidden, None, residual
+
+
+@functools.cache
+def _tp1_norm_mxfp8_supported() -> bool:
+    """Whether aiter's RMSNorm kernel takes the residual add + Gemma norm + group-32
+    MXFP8 quant in one launch (``fused_qk_rmsnorm_group_quant`` with a residual)."""
+    try:
+        from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
+    except ImportError:
+        return False
+    params = inspect.signature(fused_qk_rmsnorm_group_quant).parameters
+    return all(p in params for p in ("q_res_out", "q_residual", "gemma_norm", "group_size"))
+
+
+def _tp1_norm_mxfp8(hidden, residual, norm):
+    """TP 1: ``norm(hidden, residual)`` and the next MXFP8 linear's own group-32
+    quant of its output in one launch -- bit for bit the norm's bf16 row then
+    ``quantize_fp8`` (the aiter kernel's contract; the target's TP 1 norm uses
+    the same). The kernel takes the norm's weight in the row's dtype (the
+    callers check). Returns ``(E4M3, E8M0 scale, residual)``."""
+    from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
+
+    from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
+
+    shape = hidden.shape
+    x = hidden.view(-1, shape[-1])
+    out_fp8 = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
+    scale = torch.empty(
+        (x.shape[0], shape[-1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
+    residual_out = torch.empty_like(x)
+    fused_qk_rmsnorm_group_quant(
+        out_fp8,
+        scale,
+        x,
+        norm.weight.data,
+        norm.variance_epsilon,
+        q_res_out=residual_out,
+        q_residual=residual.view(-1, shape[-1]),
+        group_size=32,
+        gemma_norm=True,
+    )
+    return (
+        out_fp8.view(shape),
+        scale.view(*shape[:-1], shape[-1] // 32),
+        residual_out.view(shape),
+    )
 
 
 def _draft_rope_theta(config) -> float:
@@ -557,12 +606,37 @@ class M3DSparkDecoderLayer(nn.Module):
     def forward(self, positions, hidden_states, residual=None):
         if _draft_fused_ar():
             return self._forward_fused_ar(positions, hidden_states, residual)
+        # TP 1 (a DP decode rank's draft): a norm in front of an MXFP8 linear
+        # writes that linear's input quantized, in the norm's own launch.
+        from atom.models.minimax_m3.model import _linear_consumes_mxfp8
+
+        tp1_mxfp8 = (
+            get_tensor_model_parallel_world_size() == 1 and _tp1_norm_mxfp8_supported()
+        )
+        x_scale = None
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif (
+            tp1_mxfp8
+            and self.input_layernorm.weight.dtype == hidden_states.dtype
+            and _linear_consumes_mxfp8(self.self_attn.qkv_proj)
+        ):
+            hidden_states, x_scale, residual = _tp1_norm_mxfp8(
+                hidden_states, residual, self.input_layernorm
+            )
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
+        hidden_states = self.self_attn(positions, hidden_states, x_scale=x_scale)
+        if (
+            tp1_mxfp8
+            and self.post_attention_layernorm.weight.dtype == hidden_states.dtype
+            and _linear_consumes_mxfp8(self.mlp.gate_up_proj)
+        ):
+            hidden_states, x_scale, residual = _tp1_norm_mxfp8(
+                hidden_states, residual, self.post_attention_layernorm
+            )
+            return self.mlp(hidden_states, x_scale=x_scale), residual
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         return self.mlp(hidden_states), residual
 
