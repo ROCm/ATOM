@@ -9,10 +9,22 @@ use super::super::types::AdapterError;
 use super::{BackendAdapter, PairCtx};
 use crate::core::Worker;
 
+/// What each ATOM prefill server answers on `/kv_transfer_info`, keyed by
+/// [`AtomPrefillInfo::key`]: the server's URL, not a DP rank's. The router asks
+/// once, when it starts, and a server answers for all its DP ranks, so a rank
+/// the registry adds afterwards finds its server's entry too.
 #[derive(Default)]
 pub struct AtomPrefillInfo {
     pub tp_sizes: HashMap<String, usize>,
     pub chunked_transfer: HashMap<String, Value>,
+}
+
+impl AtomPrefillInfo {
+    /// The key of a prefill worker's server: its URL without the DP rank
+    /// suffix or a trailing slash.
+    pub fn key(prefill: &dyn Worker) -> String {
+        prefill.base_url().trim_end_matches('/').to_string()
+    }
 }
 
 impl std::fmt::Debug for AtomPrefillInfo {
@@ -62,7 +74,7 @@ impl AtomAdapter {
         let tp_size = self
             .prefill_info
             .tp_sizes
-            .get(&ctx.prefill_url)
+            .get(&ctx.prefill_key)
             .copied()
             .ok_or_else(|| AdapterError::TpSizeMissing {
                 prefill_url: ctx.prefill_url.clone(),
@@ -109,6 +121,8 @@ impl AtomAdapter {
 pub struct AtomPairCtx {
     pub transfer_id: String,
     pub prefill_url: String,
+    /// The prefill's [`AtomPrefillInfo::key`].
+    pub prefill_key: String,
     pub prefill_dp_size: usize,
     pub prefill_dp_rank: Option<usize>,
     pub decode_dp_rank: Option<usize>,
@@ -138,6 +152,7 @@ impl BackendAdapter for AtomAdapter {
         Ok(Box::new(AtomPairCtx {
             transfer_id: format!("xfer-{}", Uuid::new_v4()),
             prefill_url: prefill.url().to_string(),
+            prefill_key: AtomPrefillInfo::key(prefill),
             prefill_dp_size: prefill.dp_size().unwrap_or(1),
             prefill_dp_rank: prefill.dp_rank(),
             decode_dp_rank: _decode.dp_rank(),
@@ -151,7 +166,7 @@ impl BackendAdapter for AtomAdapter {
             && self
                 .prefill_info
                 .chunked_transfer
-                .contains_key(&pair.prefill_url);
+                .contains_key(&pair.prefill_key);
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
         obj.insert(
             "kv_transfer_params".to_string(),
@@ -182,7 +197,7 @@ impl BackendAdapter for AtomAdapter {
         if !Self::can_chunk_request(body, pair.carries_media) {
             return Ok(());
         }
-        if let Some(template) = self.prefill_info.chunked_transfer.get(&pair.prefill_url) {
+        if let Some(template) = self.prefill_info.chunked_transfer.get(&pair.prefill_key) {
             let mut kv = template.clone();
             kv["chunked_transfer"] = json!(true);
             kv["do_remote_prefill"] = json!(true);

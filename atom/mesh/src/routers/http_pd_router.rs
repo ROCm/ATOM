@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -736,17 +736,11 @@ impl PDRouter {
 
         let mut tp_sizes = HashMap::new();
         let mut chunked_transfer = HashMap::new();
-        let mut queried_base_urls = HashSet::new();
+        // One answer per server covers all its DP ranks, those the registry
+        // adds after this too.
         for worker in &prefill_workers {
-            let worker_url = worker.url().to_string();
-            let base_url = worker.base_url().trim_end_matches('/').to_string();
-            if !queried_base_urls.insert(base_url.clone()) {
-                if let Some(tp) = tp_sizes.get(&base_url).copied() {
-                    tp_sizes.insert(worker_url.clone(), tp);
-                }
-                if let Some(meta) = chunked_transfer.get(&base_url).cloned() {
-                    chunked_transfer.insert(worker_url, meta);
-                }
+            let base_url = AtomPrefillInfo::key(worker.as_ref());
+            if tp_sizes.contains_key(&base_url) {
                 continue;
             }
             let info_url = format!("{}/kv_transfer_info", base_url);
@@ -780,10 +774,8 @@ impl PDRouter {
             info!("ATOM prefill {} tp_size={}", base_url, tp);
             if let Some(meta) = data.get("chunked_transfer").filter(|v| v.is_object()) {
                 chunked_transfer.insert(base_url.clone(), meta.clone());
-                chunked_transfer.insert(worker_url.clone(), meta.clone());
             }
             tp_sizes.insert(base_url, tp);
-            tp_sizes.insert(worker_url, tp);
         }
         Ok(AtomPrefillInfo {
             tp_sizes,

@@ -1642,6 +1642,7 @@ mod f_atom_adapter {
         let ctx: super::super::backend::PairCtx = Box::new(AtomPairCtx {
             transfer_id: "chunked-id".into(),
             prefill_url: "http://p:8000".into(),
+            prefill_key: "http://p:8000".into(),
             prefill_dp_size: 2,
             prefill_dp_rank: Some(1),
             decode_dp_rank: None,
@@ -1808,6 +1809,7 @@ mod f_atom_adapter {
         let ctx: super::super::backend::PairCtx = Box::new(AtomPairCtx {
             transfer_id: "xfer-test".to_string(),
             prefill_url: "http://p:8000".to_string(),
+            prefill_key: "http://p:8000".to_string(),
             prefill_dp_size: 4,
             prefill_dp_rank: Some(2),
             decode_dp_rank: Some(2),
@@ -1863,6 +1865,7 @@ mod f_atom_adapter {
         let ctx: super::super::backend::PairCtx = Box::new(AtomPairCtx {
             transfer_id: "x".to_string(),
             prefill_url: "http://unknown:8000".to_string(),
+            prefill_key: "http://unknown:8000".to_string(),
             prefill_dp_size: 1,
             prefill_dp_rank: None,
             decode_dp_rank: None,

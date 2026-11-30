@@ -165,7 +165,8 @@ fn dispatch_with_policy(
     let prefill = p.worker.clone();
     let decode = d.worker.clone();
     let mut info = AtomPrefillInfo::default();
-    info.tp_sizes.insert(prefill.url().to_string(), 1);
+    info.tp_sizes
+        .insert(AtomPrefillInfo::key(prefill.as_ref()), 1);
     let atom = Arc::new(AtomAdapter::new(Arc::new(info)));
     let ctx = atom
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -576,6 +577,124 @@ async fn atom_pd_ingress_relays_an_image_chat_without_chunked_transfer() {
         response.into_body().collect().await.unwrap();
     }
     assert_eq!((prefill.worker.load(), decode.worker.load()), (0, 0));
+    assert_eq!(pool.shutdown().await, 0);
+}
+
+/// An ATOM PD router built while its prefill's DP rank 1 is not registered yet, as when the
+/// startup wait ends between two ranks of one server, dispatches a chat placed on that rank as
+/// one placed on rank 0: chunked, with the server's TP size in decode's `kv_transfer_params`.
+#[tokio::test]
+async fn atom_pd_router_chunks_to_a_prefill_dp_rank_registered_after_it_starts() {
+    use std::collections::HashSet;
+
+    use crate::{
+        app_context::AppContext,
+        config::{PolicyConfig, RouterConfig, RoutingMode},
+        core::prepare_pool::PreparePoolRuntime,
+        routers::ingress::InferenceEnvelope,
+    };
+
+    let mut prefill = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut decode = IngressBackend::start(WorkerType::Decode).await;
+    let config = RouterConfig {
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+        },
+        policy: PolicyConfig::RoundRobin,
+        backend: BackendType::Atom,
+        disable_retries: true,
+        ..Default::default()
+    };
+    let mut pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    let prefill_url = prefill.worker.url().to_string();
+    let ranks: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|rank| {
+            let role = WorkerType::Prefill {
+                bootstrap_port: None,
+            };
+            let worker = DPAwareWorkerBuilder::new_with_type(&prefill_url, rank, 2, role)
+                .model_id("pd-ingress-test")
+                .build();
+            Arc::new(worker) as Arc<dyn Worker>
+        })
+        .collect();
+    app.worker_registry.register(ranks[0].clone());
+    app.worker_registry.register(decode.worker.clone());
+    let router = PDRouter::new(&app).await.unwrap();
+    app.worker_registry.register(ranks[1].clone());
+
+    // Round robin places one of the two chats on each rank.
+    let mut served = HashSet::new();
+    for _ in 0..2 {
+        let body = json!({"model": "pd-ingress-test",
+            "messages": [{"role": "user", "content": "Which color is this?"}]});
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let request = InferenceEnvelope::parse(
+            "/v1/chat/completions".parse().unwrap(),
+            headers,
+            Bytes::from(body.to_string()),
+            &app,
+        )
+        .await
+        .unwrap();
+        let (router, app) = (router.clone(), app.clone());
+        let mut task = tokio::spawn(async move { router.route_inference(request, &app).await });
+        let (prefill_body, prefill_reply) = tokio::select! {
+            request = prefill.next_request() => request,
+            // A chat the router fails before dispatching it is answered first.
+            response = &mut task => {
+                let response = response.unwrap();
+                let status = response.status();
+                let code = response.headers().get("x-mesh-error-code").cloned();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                panic!("answered {status} {code:?} before prefill: {body:?}");
+            }
+        };
+        let rank = prefill_body["data_parallel_rank"].clone();
+        let prefill_kv = &prefill_body["kv_transfer_params"];
+        assert_eq!(
+            prefill_kv["chunked_transfer"],
+            json!(true),
+            "{prefill_body}"
+        );
+        let (decode_body, decode_reply) = decode.next_request().await;
+        let decode_kv = &decode_body["kv_transfer_params"];
+        assert_eq!(decode_kv["chunked_transfer"], json!(true), "{decode_body}");
+        assert_eq!(decode_kv["transfer_id"], prefill_kv["transfer_id"]);
+        assert_eq!(
+            decode_kv["remote_host"],
+            json!("127.0.0.1"),
+            "{decode_body}"
+        );
+        assert_eq!(decode_kv["remote_tp_size"], json!(1), "{decode_body}");
+        assert_eq!(decode_kv["remote_dp_size"], json!(2), "{decode_body}");
+        assert_eq!(decode_kv["remote_dp_rank"], rank, "{decode_body}");
+        prefill_reply
+            .send(axum::Json(json!({"choices": []})).into_response())
+            .unwrap();
+        decode_reply
+            .send(axum::Json(json!({"choices": []})).into_response())
+            .unwrap();
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap();
+        served.insert(rank.as_u64().unwrap());
+    }
+    assert_eq!(served, HashSet::from([0, 1]));
+    assert!(ranks.iter().all(|rank| rank.load() == 0));
+    assert_eq!(decode.worker.load(), 0);
     assert_eq!(pool.shutdown().await, 0);
 }
 
