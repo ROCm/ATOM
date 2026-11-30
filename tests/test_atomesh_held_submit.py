@@ -135,7 +135,8 @@ class HeldSubmitTest(unittest.TestCase):
         self.assertIn("[held:1] worker pit2-p03-g02 rank=1", out)
         # A held run never kills what holds the GPUs.
         self.assertIn("preflight pit2-p03-g01 rank=0 kill=0", out)
-        self.assertEqual(self.gpool_calls(), ["status", "acquire", "release"])
+        # One touch as the start-up begins: the pool reclaims idle GPUs.
+        self.assertEqual(self.gpool_calls(), ["status", "acquire", "touch", "release"])
         acquire = self.calls.read_text().splitlines()[1]
         self.assertIn("-n 2 -g 8 --node g01,g02 -t 240m", acquire)
 

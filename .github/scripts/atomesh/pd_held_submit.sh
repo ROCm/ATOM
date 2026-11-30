@@ -199,6 +199,13 @@ held_submit() {
     return 0
   fi
 
+  # The pool takes back GPUs that hold no memory for 30 minutes, and a cell
+  # first pulls its image, builds the router and brings its Store up (19
+  # minutes without GPU memory on the prefill node of a 1 TiB cell). One touch
+  # as the start-up begins, as the pool's rules provide for; no touch loop.
+  if [[ -n "${HELD_LEASE}" ]]; then
+    "${ATOMESH_GPOOL_BIN}" touch "${HELD_LEASE}" >/dev/null 2>&1 || true
+  fi
   echo "=== held job ${JOB_ID}: starting ${NUM_NODES} node worker(s) on ${NODE_LIST} ==="
   for idx in "${!NODE_ARRAY[@]}"; do
     (
