@@ -561,8 +561,10 @@ jobs:
     name: Mooncake RDMA smoke test
     needs: [ci-gate, load-config]
     # Defense-in-depth: the current smoke path is workflow_dispatch-only.
+    # It submits with sbatch, so it is skipped when the cells run on held nodes
+    # (atomesh_held_nodes): there the QOS has no node left for it.
     # Keep forked PRs off ATOMesh self-hosted runners if that changes later.
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke' }}
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) && github.event_name == 'workflow_dispatch' && inputs.suite == 'smoke' && inputs.atomesh_held_nodes == '' }}
     runs-on: ${{ inputs.atomesh_slurm_submit_runner }}
     timeout-minutes: 75
     env:
