@@ -1302,6 +1302,9 @@ class DPEngineCoreProc(EngineCore):
         # self.dp_group = config.parallel_config.stateless_init_dp_group()
         super().__init__(config, input_address, output_address)
         self._shutting_down = False
+        # Unknown until the first vote: a pause(mode="wait") holds the engine only
+        # once the whole group is idle (`busy_loop`), as the hold is group-wide.
+        self._dp_group_idle = False
 
         self._init_prefill_delayer(config, self.dp_group)
         # `share_cache` routing reads each rank's own prefill backlog.
@@ -1309,9 +1312,6 @@ class DPEngineCoreProc(EngineCore):
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
         # Reduced by `_sync_dp_state`: some rank's vote hid unfinished work.
         self._dp_group_hidden_work = False
-        # Unknown until the first vote: a pause(mode="wait") holds the engine only
-        # once the whole group is idle (`busy_loop`), as the hold is group-wide.
-        self._dp_group_idle = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
