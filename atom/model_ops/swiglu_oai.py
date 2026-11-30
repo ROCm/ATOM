@@ -11,12 +11,12 @@ MiniMax-M3 stores dense and expert gate/up activations in split layout:
 with optional clamping.  ATOM only supports this path on AMD GPU, so the
 implementation is Triton-only.
 
-The optional shared-expert path writes native group32 E4M3 values and
-row-major E8M0 scales for ``blockscale.native_quant_linear``. It is a distinct
-kernel, leaving the existing BF16 activation path unchanged.
+``swiglu_oai_split_mxfp8`` serves every MiniMax-M3 MLP whose ``down_proj``
+takes native MXFP8 1x32 (dense MLP, standalone shared expert, DSpark draft
+MLP): it writes group32 E4M3 values and row-major E8M0 scales for
+``blockscale.native_quant_linear``. It is a distinct kernel, leaving the
+existing BF16 activation path unchanged.
 """
-
-import functools
 
 import torch
 import triton
@@ -116,14 +116,25 @@ def _swiglu_oai_mxfp8_kernel(
     )
 
 
-@functools.lru_cache(maxsize=1)
-def swiglu_oai_mxfp8_arch_supported() -> bool:
-    return get_gfx_runtime() == "gfx1250"
+def swiglu_oai_mxfp8_fusable(down_proj: torch.nn.Module) -> bool:
+    """Whether an MLP can feed ``down_proj`` from the fused kernel: gfx1250 and a
+    native MXFP8 1x32 projection that runs in FP8.
+
+    ``LinearBase.__init__`` sets all three attributes, and sets
+    ``native_a8_group_rows`` only for a native ``per_1x32`` source.
+    """
+    return (
+        get_gfx_runtime() == "gfx1250"
+        and down_proj.native_a8_group_rows == 1
+        and down_proj.params_dtype == FP8_DTYPE
+        and not down_proj.runs_bf16
+    )
 
 
 def swiglu_oai_mxfp8_supported(gate_up: torch.Tensor) -> bool:
-    """Return whether ``gate_up`` is eligible for native group32 fusion."""
-    layout_supported = (
+    """Whether ``gate_up`` has the layout the fused kernel reads: a nonempty
+    contiguous BF16 CUDA matrix ``[M, 2I]`` with ``I`` divisible by 32."""
+    return (
         gate_up.is_cuda
         and gate_up.dtype == torch.bfloat16
         and gate_up.ndim == 2
@@ -131,11 +142,6 @@ def swiglu_oai_mxfp8_supported(gate_up: torch.Tensor) -> bool:
         and gate_up.shape[0] > 0
         and gate_up.shape[1] > 0
         and gate_up.shape[1] % 64 == 0
-    )
-    # The model validates the arch once at initialization. Keep native probing
-    # out of a Dynamo full graph; it expands into os.stat/rocminfo calls.
-    return layout_supported and (
-        torch.compiler.is_compiling() or swiglu_oai_mxfp8_arch_supported()
     )
 
 
@@ -198,7 +204,7 @@ def swiglu_oai_split_mxfp8(
     """
     if not swiglu_oai_mxfp8_supported(gate_up):
         raise ValueError(
-            "SwiGLU-OAI MXFP8 requires a nonempty contiguous gfx1250 BF16 "
+            "SwiGLU-OAI MXFP8 requires a nonempty contiguous BF16 CUDA "
             "matrix [M, 2I] with I divisible by 32"
         )
 
