@@ -77,8 +77,9 @@ class PrestoredQOut:
 
 def select_decode_q_writer(layer):
     """The decode q writer for `layer`, decided once at init; None keeps the
-    default path. BF16 absorb (no FP4 BMM) is what gives W_K no scale; aiter's
-    query decides which archs take a prestored q_nope."""
+    default path. BF16 absorb without FP4 BMM is what
+    `MLAAttention.process_weights_after_loading` turns into an unscaled W_K;
+    aiter's query decides which archs take a prestored q_nope."""
     if (
         envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT
         and envs.ATOM_MLA_ABSORB_BF16
