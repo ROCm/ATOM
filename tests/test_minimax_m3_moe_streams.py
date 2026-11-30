@@ -71,6 +71,7 @@ def _moe(model, **attrs):
     nn.Module.__init__(moe)
     defaults = {
         "_glue_epilogue": None,
+        "_fused_router": False,
         "fuse_shared_experts": False,
         "routed_scaling_factor": 1.0,
     }
@@ -166,7 +167,11 @@ def test_dual_stream_dispatch(m3, monkeypatch, tbo):
     monkeypatch.setattr(
         model,
         "FusedMoE",
-        lambda **k: SimpleNamespace(quant_method=None, num_fused_shared_experts=0),
+        lambda **k: SimpleNamespace(
+            quant_method=None,
+            num_fused_shared_experts=0,
+            supports_fused_router=lambda: False,
+        ),
     )
     monkeypatch.setattr(
         model.envs, "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", 4, raising=False
@@ -190,3 +195,85 @@ def test_dual_stream_dispatch(m3, monkeypatch, tbo):
         rows = (4, 5)  # at and past the threshold
         got = [ops.maybe_dual_stream_forward(torch.empty(n, 8), "moe") for n in rows]
         assert got == ["dual", "single"]
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_routed_experts_take_the_fused_router(m3, fused):
+    model, _ = m3
+
+    def gate(h):
+        return "logits"
+
+    def experts(hidden_states, router_logits):
+        return ("experts", router_logits)
+
+    gate.weight = "gate weight"
+    experts.forward_fused_router = lambda h, w: ("fused", w)
+    moe = SimpleNamespace(_fused_router=fused, gate=gate, experts=experts)
+
+    got = model.MiniMaxM3MoE._routed_experts(moe, torch.empty(2, 8))
+
+    assert got == (("fused", "gate weight") if fused else ("experts", "logits"))
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [({}, True), ({"use_grouped_topk": True}, False), ({"op": None}, False)],
+)
+def test_supports_fused_router(m3, monkeypatch, change, expected):
+    moe_ops = importlib.import_module("atom.model_ops.moe")
+    if "op" in change:
+        monkeypatch.setattr(moe_ops, "flydsl_moe_router_topk", change.pop("op"))
+    layer = SimpleNamespace(
+        scoring_func="sigmoid",
+        use_grouped_topk=False,
+        custom_routing_function=None,
+        num_fused_shared_experts=0,
+        balance_router_logits=None,
+    )
+    vars(layer).update(change)
+
+    assert moe_ops.FusedMoE.supports_fused_router(layer) is expected
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_fused_router_hands_aiter_the_layers_topk_gating(m3, monkeypatch, supported):
+    """Where aiter takes the call, its routing (from the layer's topk_gating
+    arguments) goes to forward_impl; else the router GEMM's logits do."""
+    moe_ops = importlib.import_module("atom.model_ops.moe")
+    calls = []
+
+    def record(name, result):
+        return lambda *a, **k: (calls.append((name, a, k)), result)[1]
+
+    monkeypatch.setattr(
+        moe_ops, "flydsl_moe_router_topk_supported", record("supported", supported)
+    )
+    monkeypatch.setattr(moe_ops, "flydsl_moe_router_topk", record("router", "routing"))
+    monkeypatch.setattr(
+        importlib.import_module("aiter.tuned_gemm"),
+        "tgemm",
+        SimpleNamespace(mm=record("mm", "logits")),
+    )
+    monkeypatch.setattr(moe_ops, "pass_scheduled_tokens_gpu", lambda rows: "valid")
+    monkeypatch.setattr(moe_ops, "get_dp_group", lambda: SimpleNamespace(world_size=1))
+    layer = SimpleNamespace(
+        top_k=4,
+        e_score_correction_bias="bias",
+        renormalize=True,
+        scoring_func="sigmoid",
+        sp_mega_moe=None,
+        forward_impl=lambda h, logits, routing=None: (logits, routing),
+    )
+    x = torch.empty(3, 8)
+
+    got = moe_ops.FusedMoE.forward_impl_fused_router(layer, x, "w")
+
+    args = (x, "w", 4, "bias", True, 1.0, "sigmoid")
+    assert calls[0] == ("supported", args, {"num_valid_rows": "valid"})
+    if supported:
+        assert calls[1:] == [("router", args, {"num_valid_rows": "valid"})]
+        assert got == (None, "routing")
+    else:
+        assert [c[0] for c in calls[1:]] == ["mm"]
+        assert got == ("logits", None)

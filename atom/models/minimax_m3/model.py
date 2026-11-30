@@ -355,6 +355,9 @@ class MiniMaxM3MoE(nn.Module):
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # The router GEMM and the top-k in one aiter launch where it takes the
+        # call; FusedMoE says whether this layer's routing is the one it runs.
+        self._fused_router = self.experts.supports_fused_router()
 
         self.shared_experts: MiniMaxM3MLP | None = None
         if getattr(config, "n_shared_experts", 0) and not self.fuse_shared_experts:
@@ -391,6 +394,8 @@ class MiniMaxM3MoE(nn.Module):
 
     def _routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The routed experts' TP-partial output, before the routed scale."""
+        if self._fused_router:
+            return self.experts.forward_fused_router(hidden_states, self.gate.weight)
         router_logits = self.gate(hidden_states)
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
 
