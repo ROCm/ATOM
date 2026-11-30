@@ -188,9 +188,9 @@ class _Group:
 
 
 def test_every_rank_runs_the_same_calls_in_the_same_rounds(monkeypatch):
-    group = _Group(2)
+    dp = _Group(2)
     monkeypatch.setattr(
-        torch.distributed, "all_reduce", lambda t, op=None, group_=None, group=group, **k: group.reduce(t)
+        torch.distributed, "all_reduce", lambda t, op=None, group=None: dp.reduce(t)
     )
     rounds = 8
     # The calls reach the ranks at different rounds, as engines pick commands up

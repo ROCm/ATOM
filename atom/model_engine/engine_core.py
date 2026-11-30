@@ -1393,13 +1393,13 @@ class DPEngineCoreProc(EngineCore):
         self._dp_round_commands.append((cmd, args))
         return True
 
-    def _expire_dp_round_commands(self, now: float) -> None:
+    def _expire_dp_round_commands(self) -> None:
         """Fail the waiting commands whose deadline passed, before the vote that would
         count them: every rank holds the same deadline, so none of them runs it."""
         while self._dp_round_commands:
             cmd, args = self._dp_round_commands[0]
             deadline = args.get("deadline")
-            if deadline is None or now < deadline:
+            if deadline is None or time.time() < deadline:
                 return
             self._dp_round_commands.popleft()
             self.output_queue.put_nowait(
@@ -1486,7 +1486,7 @@ class DPEngineCoreProc(EngineCore):
         self._dp_round_ready = False
         if self._shutting_down:
             return local_has_unfinished, True, local_held
-        self._expire_dp_round_commands(time.time())
+        self._expire_dp_round_commands()
 
         try:
             state_tensor = torch.tensor(
