@@ -1,19 +1,16 @@
 //! With `--kv-events`, the KV event stream of each worker rank is followed from its
 //! registration to its removal, at the endpoint the worker reports for the rank at
-//! `/kv_event_sources` (ROCm/ATOM#3275), or a vLLM rank at the endpoint the router's
-//! flags give, and the rank reads meanwhile the store it reports offloading to.
-
-use std::sync::Arc;
+//! `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it too), and the rank reads meanwhile the store it
+//! reports offloading to.
 
 use async_trait::async_trait;
 use tracing::warn;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
-    config::BackendType,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
-        ConnectionMode, Worker,
+        ConnectionMode,
     },
     kv_events::source,
 };
@@ -51,23 +48,16 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             return Ok(StepResult::Skip);
         };
         let api_key = first.api_key().as_deref();
-        let client = &app_context.client;
-        let sources = match app_context.router_config.backend {
-            BackendType::Vllm => {
-                // A worker that is not DP-aware follows rank 0.
-                let ranks = workers.iter().map(|w| rank_of(w).unwrap_or(0) as u32);
-                let config = &app_context.router_config;
-                source::vllm(client, first.base_url(), api_key, config, ranks).await
-            }
-            _ => source::fetch(client, first.base_url(), api_key).await,
-        };
-        let sources = sources.map_err(|message| {
-            warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
-            WorkflowError::StepFailed {
-                step_id: StepId::new("follow_kv_events"),
-                message,
-            }
-        })?;
+        let backend = app_context.router_config.backend;
+        let sources = source::fetch(&app_context.client, first.base_url(), api_key, backend)
+            .await
+            .map_err(|message| {
+                warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
+                WorkflowError::StepFailed {
+                    step_id: StepId::new("follow_kv_events"),
+                    message,
+                }
+            })?;
         // The answer is all the ranks read now: a store it leaves out is no longer theirs.
         if let Some(storage) = &app_context.kv_storage {
             for worker in workers {
@@ -77,14 +67,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         if sources.is_empty() {
             warn!(
                 worker = first.base_url(),
-                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE), or its publisher is null"
+                "The engine has KV events off (ATOM_KV_EVENTS_ENABLE, vLLM --kv-events-config), or its publisher is null"
             );
             return Ok(StepResult::Skip);
         }
         for worker in workers {
             // Each subscription follows one rank: a DP-aware worker's own, or the only
             // rank of a worker that is not.
-            let source = match rank_of(worker) {
+            let source = match worker.dp_rank().filter(|_| worker.is_dp_aware()) {
                 Some(rank) => sources.get_key_value(&(rank as u32)),
                 None if sources.len() == 1 => sources.first_key_value(),
                 None => {
@@ -115,11 +105,6 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         }
         Ok(StepResult::Success)
     }
-}
-
-/// The DP rank a worker serves alone, if DP-aware.
-fn rank_of(worker: &Arc<dyn Worker>) -> Option<usize> {
-    worker.dp_rank().filter(|_| worker.is_dp_aware())
 }
 
 pub struct StopFollowingKvEventsStep;

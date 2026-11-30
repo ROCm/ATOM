@@ -1,6 +1,5 @@
-//! Where a worker's DP ranks publish KV events: ATOM serves them at
-//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for. vLLM
-//! serves none, so the router's `--kv-events-*` flags mirror its `--kv-events-config`.
+//! Where a worker's DP ranks publish KV events: ATOM and vLLM serve them at
+//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -8,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::RouterConfig,
+    config::BackendType,
     core::worker_manager::{get_text, label_value, samples},
     kv_storage::OffloadReport,
 };
@@ -19,7 +18,8 @@ pub struct KvEventSource {
     pub endpoint: String,
     #[serde(default)]
     pub topic: String,
-    /// Tokens per hashed block.
+    /// Tokens per hashed block; vLLM leaves it out, and its `/metrics` gives it.
+    #[serde(default)]
     pub block_size: u32,
     /// The ZMQ ROUTER endpoint that replays recent batches, if the engine keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,18 +43,6 @@ impl KvEventSource {
     }
 }
 
-/// `endpoint` as vLLM's DP rank `rank` binds it (`ZmqEventPublisher.offset_endpoint_port`):
-/// a TCP port other than 0 moves up by the rank.
-fn offset(endpoint: String, rank: u32) -> String {
-    let bound = endpoint
-        .strip_prefix("tcp://")
-        .and_then(|b| b.rsplit_once(':'));
-    match bound.and_then(|(host, port)| Some((host, port.parse::<u32>().ok()?))) {
-        Some((host, port)) if port != 0 => format!("tcp://{host}:{}", port + rank),
-        _ => endpoint,
-    }
-}
-
 /// `endpoint` with a wildcard host replaced by `host`.
 fn reach(endpoint: String, host: &str) -> String {
     let bound = endpoint.strip_prefix("tcp://");
@@ -69,6 +57,7 @@ pub async fn fetch(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
+    backend: BackendType,
 ) -> Result<BTreeMap<u32, KvEventSource>, String> {
     let url = format!("{}/kv_event_sources", base_url.trim_end_matches('/'));
     let mut request = client.get(&url).timeout(Duration::from_secs(5));
@@ -80,40 +69,30 @@ pub async fn fetch(
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("{url}: {e}"))?;
-    let sources = response.json().await.map_err(|e| format!("{url}: {e}"))?;
+    let mut sources: BTreeMap<String, KvEventSource> =
+        response.json().await.map_err(|e| format!("{url}: {e}"))?;
+    if backend == BackendType::Vllm && !sources.is_empty() {
+        let block_size = vllm_block_size(client, base_url, api_key).await?;
+        sources.values_mut().for_each(|s| s.block_size = block_size);
+    }
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
 }
 
-/// The sources of `ranks` of the vLLM worker at `base_url`, from `config`'s endpoints,
-/// and the block size its `/metrics` reports.
-pub async fn vllm(
+/// The tokens per block the vLLM worker at `base_url` hashes, from its `/metrics`.
+async fn vllm_block_size(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
-    config: &RouterConfig,
-    ranks: impl IntoIterator<Item = u32>,
-) -> Result<BTreeMap<u32, KvEventSource>, String> {
+) -> Result<u32, String> {
     let url = format!("{}/metrics", base_url.trim_end_matches('/'));
     let metrics = get_text(client, &url, api_key)
         .await
         .ok_or_else(|| format!("{url}: unreadable"))?;
-    let block_size = vllm_block_size(&metrics)
-        .ok_or_else(|| format!("{url}: no vllm:cache_config_info block_size"))?;
-    let source = |rank| {
-        let source = KvEventSource {
-            endpoint: offset(config.kv_events_endpoint.clone(), rank),
-            topic: config.kv_events_topic.clone(),
-            block_size,
-            replay_endpoint: (config.kv_events_replay_endpoint.clone()).map(|e| offset(e, rank)),
-            offload: None,
-        };
-        (rank, source.resolve(base_url))
-    };
-    Ok(ranks.into_iter().map(source).collect())
+    block_size_of(&metrics).ok_or_else(|| format!("{url}: no vllm:cache_config_info block size"))
 }
 
 /// The tokens per block of `vllm:cache_config_info`, at least 1.
-fn vllm_block_size(metrics: &str) -> Option<u32> {
+fn block_size_of(metrics: &str) -> Option<u32> {
     samples(metrics, "vllm:cache_config_info")
         .find_map(|(labels, _)| label_value(labels, "block_size")?.parse().ok())
         .filter(|&size| size > 0)
@@ -178,20 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn a_vllm_rank_binds_the_base_port_plus_its_rank() {
-        for (endpoint, rank, want) in [
-            ("tcp://*:5557", 0, "tcp://*:5557"),
-            ("tcp://*:5557", 1, "tcp://*:5558"),
-            ("tcp://10.0.0.1:5567", 3, "tcp://10.0.0.1:5570"),
-            ("tcp://[::]:5557", 2, "tcp://[::]:5559"),
-            ("tcp://*:0", 1, "tcp://*:0"),
-            ("ipc:///tmp/kv", 1, "ipc:///tmp/kv"),
-        ] {
-            assert_eq!(offset(endpoint.into(), rank), want, "{endpoint} {rank}");
-        }
-    }
-
-    #[test]
     fn vllm_block_size_is_the_block_size_label() {
         let info = |labels: &str| format!("vllm:cache_config_info{{{labels}}} 1.0");
         for (labels, want) in [
@@ -201,51 +166,76 @@ mod tests {
             ),
             // Prometheus leaves label order free: look-alikes may come first.
             (
-                r#"hash_block_size="16",mamba_block_size="32",effective_attention_block_size="64", block_size="128""#,
+                r#"hash_block_size="16",mamba_block_size="32", block_size="128""#,
                 Some(128),
             ),
             (r#"hash_block_size="16",engine="0""#, None),
             (r#"block_size="None""#, None),
             (r#"block_size="0""#, None),
         ] {
-            assert_eq!(vllm_block_size(&info(labels)), want, "{labels}");
+            assert_eq!(block_size_of(&info(labels)), want, "{labels}");
         }
         let other = r#"vllm:cache_config_info_total{block_size="16"} 1.0"#;
-        assert_eq!(vllm_block_size(other), None);
+        assert_eq!(block_size_of(other), None);
     }
 
-    #[tokio::test]
-    async fn each_vllm_rank_is_found_from_the_flags() {
-        let metrics =
-            r#"vllm:cache_config_info{block_size="128",engine="0",hash_block_size="None"} 1.0"#;
-        let app = axum::Router::new().route(
-            "/metrics",
-            axum::routing::get(move || async move { metrics }),
+    /// A worker serving `sources` at `/kv_event_sources` and `metrics`, if any, at `/metrics`.
+    async fn serve(sources: serde_json::Value, metrics: Option<&'static str>) -> String {
+        use axum::routing::get;
+        let mut app = axum::Router::new().route(
+            "/kv_event_sources",
+            get(move || async move { axum::Json(sources) }),
         );
+        if let Some(metrics) = metrics {
+            app = app.route("/metrics", get(move || async move { metrics }));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let config = RouterConfig {
-            kv_events_replay_endpoint: Some("tcp://*:5567".into()),
-            kv_events_topic: "kv".into(),
-            ..Default::default()
+        base_url
+    }
+
+    #[tokio::test]
+    async fn each_vllm_rank_is_found_at_its_kv_event_sources() {
+        // vLLM serves each publisher's resolved KVEventsConfig, with no block size.
+        let config = |endpoint, replay| {
+            json!({"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": endpoint,
+                "replay_endpoint": replay, "buffer_steps": 10000, "hwm": 100000,
+                "max_queue_size": 100000, "topic": "kv"})
         };
+        let sources = json!({"0": config("tcp://*:5557", json!("tcp://*:5567")),
+            "1": config("tcp://10.0.0.5:41234", json!(null))});
+        let metrics = r#"vllm:cache_config_info{block_size="128",engine="0"} 1.0"#;
+        let base_url = serve(sources.clone(), Some(metrics)).await;
         let client = reqwest::Client::new();
-        let sources = vllm(&client, &base_url, None, &config, [0, 1])
+        let found = fetch(&client, &base_url, None, BackendType::Vllm)
             .await
             .unwrap();
-        for (rank, port) in [(0, 5557), (1, 5558)] {
-            let want = KvEventSource {
-                endpoint: format!("tcp://127.0.0.1:{port}"),
-                topic: "kv".into(),
-                block_size: 128,
-                replay_endpoint: Some(format!("tcp://127.0.0.1:{}", port + 10)),
-                offload: None,
-            };
-            assert_eq!(sources[&rank], want, "rank {rank}");
-        }
-        let unserved = vllm(&client, "http://127.0.0.1:1", None, &config, [0]).await;
-        assert!(unserved.is_err());
+        let want = |endpoint: &str, replay: Option<&str>| KvEventSource {
+            endpoint: endpoint.into(),
+            topic: "kv".into(),
+            block_size: 128,
+            replay_endpoint: replay.map(Into::into),
+            offload: None,
+        };
+        assert_eq!(
+            found[&0],
+            want("tcp://127.0.0.1:5557", Some("tcp://127.0.0.1:5567"))
+        );
+        assert_eq!(found[&1], want("tcp://10.0.0.5:41234", None));
+        assert_eq!(found.len(), 2);
+        // Another backend reports its block size or none.
+        assert!(fetch(&client, &base_url, None, BackendType::Atom)
+            .await
+            .is_err());
+        let no_metrics = serve(sources, None).await;
+        assert!(fetch(&client, &no_metrics, None, BackendType::Vllm)
+            .await
+            .is_err());
+        // KV events off: nothing to follow, and no block size to read.
+        let off = serve(json!({}), None).await;
+        let off = fetch(&client, &off, None, BackendType::Vllm).await.unwrap();
+        assert!(off.is_empty());
     }
 
     #[test]

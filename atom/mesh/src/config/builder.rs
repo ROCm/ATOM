@@ -384,21 +384,6 @@ impl RouterConfigBuilder {
         self
     }
 
-    pub fn kv_events_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.config.kv_events_endpoint = endpoint.into();
-        self
-    }
-
-    pub fn maybe_kv_events_replay_endpoint(mut self, endpoint: Option<impl Into<String>>) -> Self {
-        self.config.kv_events_replay_endpoint = endpoint.map(Into::into);
-        self
-    }
-
-    pub fn kv_events_topic(mut self, topic: impl Into<String>) -> Self {
-        self.config.kv_events_topic = topic.into();
-        self
-    }
-
     /// Inverse of disable_retries field
     pub fn retries(mut self, enable: bool) -> Self {
         self.config.disable_retries = !enable;

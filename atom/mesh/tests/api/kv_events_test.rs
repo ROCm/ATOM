@@ -187,10 +187,11 @@ async fn a_registered_worker_is_followed_until_removed() {
     worker.stop().await;
 }
 
-/// A vLLM worker serves no `/kv_event_sources`: the router subscribes where the flags
-/// say, with the block size of its `/metrics`.
+/// A vLLM worker serves its publishers' configs at `/kv_event_sources`, with no block
+/// size: the router reads it from `/metrics`. A single-rank server launched as DP rank 1
+/// (`--data-parallel-rank 1`) is followed at that rank's only source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_vllm_worker_is_followed_where_the_flags_say() {
+async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
     let mut publisher = PubSocket::new();
     let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
     let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
@@ -202,28 +203,34 @@ async fn a_vllm_worker_is_followed_where_the_flags_say() {
         fail_rate: 0.0,
     });
     let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"1": source})).await;
     worker
-        .set_metrics(
-            r#"vllm:cache_config_info{block_size="128",engine="0",hash_block_size="None"} 1.0"#,
-        )
+        .set_metrics(r#"vllm:cache_config_info{block_size="128",engine="0"} 1.0"#)
         .await;
     let mut config = TestRouterConfig::random(3994);
     config.backend = BackendType::Vllm;
     config.kv_events = true;
-    config.kv_events_endpoint = format!("tcp://*:{port}");
     let ctx = AppTestContext::new_with_config(config, vec![]).await;
     let app = ctx.create_app().await;
 
     let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
     assert!(status.is_success(), "{status}");
-    let joined = |sources: &Value| sources[0]["batches"].as_u64() > Some(0);
+    // The startup clears published meanwhile are rank 0's: dropped, they show the
+    // subscription receives.
+    let joined = |sources: &Value| sources[0]["dropped_batches"].as_u64() > Some(0);
     let sources = sources_once(&app, Some(&mut publisher), joined).await;
     let want = json!({"worker": url, "endpoint": format!("tcp://127.0.0.1:{port}"),
-        "dp_rank": 0, "block_size": 128, "connected": true});
+        "dp_rank": 1, "block_size": 128, "connected": true});
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&sources[0][key], value, "{key}");
     }
-    publish(&mut publisher, 1, sample("cleared_then_stored_root")).await;
+    // The capture is rank 0's: its last byte, the batch's data_parallel_rank, made 1.
+    let mut payload = sample("cleared_then_stored_root").to_vec();
+    *payload.last_mut().unwrap() = 1;
+    publish(&mut publisher, 1, payload.into()).await;
     let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
     assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
