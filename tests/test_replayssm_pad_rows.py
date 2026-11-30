@@ -16,6 +16,7 @@ from atom.model_ops.fla_ops.fused_sigmoid_gating import (
 )
 from atom.model_ops.fla_ops.replayssm import (
     replayssm_buffer_shapes,
+    replayssm_flush_wait,
     replayssm_gated_delta_rule,
     replayssm_sigmoid_gating_delta_rule,
 )
@@ -92,6 +93,8 @@ def _case(kind, t, route, slots, lengths, device, dtype=torch.bfloat16):
         max_query_len=t,
         use_qk_l2norm_in_kernel=True,
         o=out,
+        flush_arrivals=torch.zeros(NUM_SLOTS, HV, device=device, dtype=torch.int32),
+        flush_wait=replayssm_flush_wait(),
     )
 
     def launch():
