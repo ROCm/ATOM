@@ -835,7 +835,18 @@ def _scores_tp(c, one_row, bid, max_chunks):
 @traced
 def _scores_full(c, one_row, bid, max_chunks):
     a = _stage_args(c)
-    task = _sload4(a["iplan"] + fx.Int64(bid) * 16)
+    if const_expr(c.get("world", 1) == 1 and c.get("full_only", False) and c["S"] > BLOCKS):
+        # the rank-local FULL binary's two descriptors a CTA (plan rows
+        # BLOCKS + bid and 2 BLOCKS + bid)
+        for q in range(1, 3, 1):
+            _score_task(c, one_row, _sload4(a["iplan"] + fx.Int64(bid + q * BLOCKS) * 16),
+                        max_chunks)
+    else:
+        _score_task(c, one_row, _sload4(a["iplan"] + fx.Int64(bid) * 16), max_chunks)
+
+
+@traced
+def _score_task(c, one_row, task, max_chunks):
     if task[1] > 0:
         if const_expr(_single_row_full(c)):
             # qlen=1 pieces need one query's MFMAs, not five repeated

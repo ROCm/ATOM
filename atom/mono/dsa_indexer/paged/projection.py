@@ -35,7 +35,8 @@ def _x_tile(s):
     (4 tiles at parts 2), each tile's MFMAs run a 16-row sub-tile at a time."""
     if s <= 64:
         return TILE
-    return TILE * (-(-(-(-s // 4)) // TILE))
+    # at most 96 rows a tile (LDS): four tiles to 384 rows
+    return min(TILE * (-(-(-(-s // 4)) // TILE)), 96)
 
 
 def token_tiles(s):

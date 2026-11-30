@@ -195,7 +195,8 @@ class MonoIndexer:
         self.kmeta = torch.empty(s, KMETA, device=dev, dtype=torch.int32)
         self.ix_meta = torch.empty(s, 4, device=dev, dtype=torch.int32)
         self.walk_plans = {
-            r: torch.empty(BLOCKS, 4, device=dev, dtype=torch.int32)
+            # (rows BLOCKS .. 3 BLOCKS: the rank-local FULL binary's plan)
+            r: torch.zeros(3 * BLOCKS, 4, device=dev, dtype=torch.int32)
             for r in sorted(
                 {
                     b.attn.spec.ratio

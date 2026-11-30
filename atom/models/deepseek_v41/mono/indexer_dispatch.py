@@ -6,6 +6,8 @@ from torch import nn
 
 from atom.models.deepseek_v41.mono.decode_step import step_supported
 from atom.mono.dsa_indexer.paged.build import MAX_ROWS
+from atom.mono.dsa_indexer.paged.plan import WALK_ROWS
+from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.route import LazyRunner
 from atom.utils.forward_context import get_forward_context
 
@@ -30,6 +32,21 @@ class NativeDecodeModel(nn.Module):
             return super().__getattr__(name)
         except AttributeError:
             return getattr(self.model, name)
+
+
+def pieces_fit(rows):
+    """A step past BLOCKS rows only where its FULL walk pieces (a request's
+    rows, WALK_ROWS a piece) number fewer than BLOCKS: each needs a task of
+    its own (``metadata._walk_tasks``)."""
+    if rows < BLOCKS:
+        return True
+    ctx = get_forward_context()
+    md, run = ctx.attn_metadata, getattr(ctx, "context", None)
+    requests = getattr(run, "running_bs", None) if run is not None else None
+    max_q = getattr(getattr(md, "step", None), "max_q_len", None)
+    if not requests or not max_q:
+        return False
+    return min(rows, requests * -(-max_q // WALK_ROWS)) < BLOCKS
 
 
 class MonoIndexerModel(nn.Module):
@@ -64,9 +81,11 @@ class MonoIndexerModel(nn.Module):
         # the native hook here would allocate and clear an unused second set.
         if self.model.uses_layer_mono(input_ids, inputs_embeds):
             return self.model(input_ids, positions)
-        active = step_supported(
-            input_ids, inputs_embeds, max_rows=MAX_ROWS
-        ) and self._mono.ready(input_ids.numel())
+        active = (
+            step_supported(input_ids, inputs_embeds, max_rows=MAX_ROWS)
+            and pieces_fit(input_ids.numel())
+            and self._mono.ready(input_ids.numel())
+        )
         if active:
             md = get_forward_context().attn_metadata
             self._mono.runner.begin_step(input_ids.numel(), md.cache, md.step)
