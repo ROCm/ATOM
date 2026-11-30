@@ -169,8 +169,9 @@ class Sampler(nn.Module):
         temperatures: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``(target_token_ids, bonus_token_ids)`` of a sampled verify step in
-        one aiter launch: what ``sample_verification_tokens`` and the bonus
-        ``forward`` call return on an unfiltered batch that is not all greedy.
+        one ``aiter.spec_verify_pick`` call: what ``sample_verification_tokens``
+        and the bonus ``forward`` call return on an unfiltered batch that is not
+        all greedy.
 
         The noise is the two calls' own draws, in their order: one
         ``[verification rows, vocab]`` ``exponential_(1)``, then one

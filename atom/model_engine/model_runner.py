@@ -3841,7 +3841,7 @@ class ModelRunner:
                     and target_logits_indices.numel()
                     and self.sampler.fuses_verify_picks(top_ks, top_ps)
                 ):
-                    # Both picks in one launch, on the two calls' own draws.
+                    # Both picks in one aiter call, on the two calls' own draws.
                     target_token_ids, bonus_token_ids = self.sampler.verify_picks(
                         logits,
                         target_logits_indices,
