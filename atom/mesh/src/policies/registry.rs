@@ -351,7 +351,7 @@ impl PolicyRegistry {
 
     /// Remove a worker from the trees of cache-aware and agentic policies.
     /// This should be called when a worker is being removed
-    pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
+    pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
             forget_worker(&policy, worker_url);
         }
@@ -701,7 +701,7 @@ mod tests {
         let branch = || async { policy.select_with_decision(&workers, &info).await.1.branch };
         assert_eq!(branch().await, "text_miss");
         assert_eq!(branch().await, "text_hit");
-        registry.remove_worker_from_cache_aware("m", "http://w:8000");
+        registry.remove_worker_from_trees("m", "http://w:8000");
         assert_eq!(branch().await, "text_miss");
     }
 }
