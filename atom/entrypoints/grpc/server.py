@@ -52,6 +52,7 @@ SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
+ABORTED = "aborted by an Abort for its request_id"
 
 
 class AtomEngineServicer(pb_grpc.AtomEngineServicer):
@@ -61,14 +62,28 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
     def __init__(self, api: ModuleType, model_path: str):
         self.api = api
         self.model_path = model_path  # --model, which the tokenizer loads from
-        self.live: dict[str, set[asyncio.Task]] = {}  # request_id: its Generate calls
+        self.live: dict[str, set[asyncio.Task]] = {}  # request_id: its Generate work
+        self.aborted: set[asyncio.Task] = set()  # the work an Abort cancelled
 
     async def Generate(self, request, context):
         """Admitted as `/v1/completions` admits its ids, plus its chat's structured
         output, and run on the route's engine calls; a refusal answered with its
-        status. n above 1 is served unstreamed only."""
-        api, call = self.api, asyncio.current_task()
-        self.live.setdefault(request.request_id, set()).add(call)
+        status. n above 1 is served unstreamed only. An Abort ends it CANCELLED."""
+        work = asyncio.create_task(self._generate(request, context))
+        self.live.setdefault(request.request_id, set()).add(work)
+        try:
+            await work  # cancelling this call, by its client or shutdown, cancels it
+        except asyncio.CancelledError:
+            if work not in self.aborted:
+                raise
+            # Its seqs are torn down; gRPC sends no status for a cancelled handler.
+            await context.abort(grpc.StatusCode.CANCELLED, ABORTED)
+        finally:
+            self.aborted.discard(work)
+            self._forget(request.request_id, work)
+
+    async def _generate(self, request, context) -> None:
+        api = self.api
         self._log(request.request_id, "request", request)
         try:
             params, kv_transfer_params, stops = self._admission(request)
@@ -117,8 +132,6 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         except Exception as error:  # noqa: BLE001 - answered as `_completions` does
             refusal = pb.GenerateResponse(error=_refusal(error, "Generate"))
             await self._write(context, request, refusal)
-        finally:
-            self._forget(request.request_id, call)
 
     async def _stream(self, context, request, prompt, params, engine_args) -> None:
         """A streamed Generate: HTTP's stream setup and collector, which merges the
@@ -158,10 +171,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             api.cleanup_request(request_id)
 
     async def Abort(self, request, context):
-        """Cancels the request's Generate calls, which end as a cancelled call ends:
-        their seqs aborted. An unknown or finished request_id is no error."""
-        for call in list(self.live.get(request.request_id, ())):
-            call.cancel()
+        """Ends the request's Generate calls as a cancelled call ends, their seqs
+        aborted, then CANCELLED. An unknown or finished request_id is no error."""
+        for work in list(self.live.get(request.request_id, ())):
+            self.aborted.add(work)
+            work.cancel()
         return pb.AbortResponse()
 
     def _admission(self, request):
@@ -222,9 +236,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             data = MessageToDict(message, preserving_proto_field_name=True)
             self.api._log_request_event(kind, request_id, data)
 
-    def _forget(self, request_id: str, call: asyncio.Task) -> None:
+    def _forget(self, request_id: str, work: asyncio.Task) -> None:
         live = self.live.get(request_id, set())
-        live.discard(call)
+        live.discard(work)
         if not live:
             self.live.pop(request_id, None)
 

@@ -24,8 +24,8 @@ service AtomEngine {
   // while the client keeps up), then a complete. Not streaming: one complete per
   // sibling. An error, when there is one, is the last message.
   rpc Generate(GenerateRequest) returns (stream GenerateResponse);
-  // Ends the request's Generate calls as a cancelled call ends them. An unknown
-  // or finished request_id is not an error.
+  // Ends the request's Generate calls, their requests aborted, with the status
+  // CANCELLED. An unknown or finished request_id is not an error.
   rpc Abort(AbortRequest) returns (AbortResponse);
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);

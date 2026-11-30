@@ -105,12 +105,20 @@ class FakeEngine:
             self.flush()
 
 
+class Aborted(Exception):
+    """As grpc.aio's ServicerContext.abort ends a call."""
+
+
 class Context:
     def __init__(self):
-        self.written = []
+        self.written, self.status = [], None
 
     async def write(self, response):
         self.written.append(response)
+
+    async def abort(self, code, details):
+        self.status = (code, details)
+        raise Aborted(details)
 
 
 @pytest.fixture
@@ -278,18 +286,18 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     assert engine.preprocessed == []
 
 
-def _cancelled(servicer, request, until, act):
+def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
     """Runs `request`'s Generate, `act`s once `until` holds, and expects the call
-    to end cancelled; its written answers."""
+    to end with `ending`; its context."""
 
     async def run():
         context = Context()
         call = asyncio.create_task(servicer.Generate(request, context))
         await _until(until)
         await act(call)
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(ending):
             await asyncio.wait_for(call, 10)
-        return context.written
+        return context
 
     return asyncio.run(run())
 
@@ -307,9 +315,12 @@ def test_abort_ends_the_call_and_every_sibling(serve, stream):
     async def abort(call):
         await servicer.Abort(pb.AbortRequest(request_id="r"), None)
 
-    _cancelled(servicer, request, lambda: len(engine.running) == n, abort)
+    running = lambda: len(engine.running) == n
+    context = _ended(servicer, request, running, abort, ending=Aborted)
+    assert context.status == (grpc.StatusCode.CANCELLED, grpc_server.ABORTED)
     assert sorted(engine.aborted) == list(range(1, n + 1))
     assert engine.io_processor.requests == {} and servicer.live == {}
+    assert servicer.aborted == set()
 
 
 def test_a_partly_dispatched_fan_out_aborts_every_sibling(serve):
@@ -398,7 +409,7 @@ def test_a_call_cancelled_during_preprocess_leaves_no_seq(serve, stream):
     async def cancel(call):
         call.cancel()
 
-    _cancelled(servicer, request, lambda: engine.preprocessed, cancel)
+    _ended(servicer, request, lambda: engine.preprocessed, cancel)
     engine.release.set()
 
     async def dropped():
@@ -449,7 +460,9 @@ def test_abort_during_preprocess_keeps_the_request_out_of_the_engine(serve):
         await servicer.Abort(pb.AbortRequest(request_id="r"), None)
         engine.release.set()
 
-    assert _cancelled(servicer, request, lambda: engine.preprocessed, abort) == []
+    preprocessing = lambda: engine.preprocessed
+    context = _ended(servicer, request, preprocessing, abort, ending=Aborted)
+    assert context.written == [] and context.status[0] == grpc.StatusCode.CANCELLED
 
     async def dropped():
         await _until(lambda: engine.made and not engine.io_processor.requests)
@@ -534,7 +547,7 @@ def test_a_generate_cancelled_twice_aborts_once_its_structured_seq_is_enqueued(
         call.cancel()  # as asyncio.run's teardown cancels it again
         threading.Timer(0.3, admit.set).start()
 
-    _cancelled(servicer, request, entered.is_set, cancel_twice)
+    _ended(servicer, request, entered.is_set, cancel_twice)
     assert events[0] == "enqueued" and "aborted" in events, events
 
 
@@ -685,6 +698,26 @@ def test_shutdown_ends_running_calls_before_it_returns(serve):
         with pytest.raises(grpc.RpcError):
             list(call)
     channel.close()
+
+
+def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve):
+    engine = FakeEngine([([5], None)])  # the seq runs on after its first step
+    stop, channel = _listen(serve, engine)
+    stub = pb_grpc.AtomEngineStub(channel)
+    request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
+    try:
+        streaming = stub.Generate(request, timeout=30)
+        assert list(next(streaming).chunk.token_ids) == [5]
+        started = time.monotonic()
+        stub.Abort(pb.AbortRequest(request_id="r"), timeout=10)
+        with pytest.raises(grpc.RpcError) as ended:
+            list(streaming)
+        assert ended.value.code() == grpc.StatusCode.CANCELLED  # not its deadline
+        assert time.monotonic() - started < 10
+    finally:
+        channel.close()
+        stop()
+    assert engine.aborted == [1] and engine.io_processor.requests == {}
 
 
 def test_model_info_leaves_an_absent_chat_template_unset(serve, monkeypatch):
