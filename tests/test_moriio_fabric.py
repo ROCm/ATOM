@@ -60,50 +60,12 @@ def packed_desc(handle: bytes, vpod: int = 16) -> bytes:
     return msgpack.packb(fields + [b"ppod", 0, 4096, {}])
 
 
-class BlockRunsTest(unittest.TestCase):
-    def test_runs_contiguous_on_both_sides_merge(self):
-        self.assertEqual(fabric.block_runs([4, 5, 6], [10, 11, 12]), [(4, 10, 3)])
-
-    def test_a_gap_on_either_side_starts_a_run(self):
-        self.assertEqual(
-            fabric.block_runs([4, 5, 7, 8], [10, 11, 12, 13]),
-            [(4, 10, 2), (7, 12, 2)],
-        )
-        self.assertEqual(
-            fabric.block_runs([1, 2, 3], [5, 9, 10]), [(1, 5, 1), (2, 9, 2)]
-        )
-
-    def test_empty(self):
-        self.assertEqual(fabric.block_runs([], []), [])
-
-
 class RepeatedBlocksTest(unittest.TestCase):
     def test_each_repeated_block_once(self):
         self.assertEqual(fabric.repeated_blocks([7, 3, 7, 5, 3, 7]), [3, 7])
 
     def test_distinct_blocks(self):
         self.assertEqual(fabric.repeated_blocks([4, 1, 9]), [])
-
-
-class PageOffsetsTest(unittest.TestCase):
-    def test_every_region_gets_every_run_at_its_own_offsets(self):
-        local = [(0, 16), (1000, 4)]
-        remote = [(64, 16), (5000, 4)]
-        offs = fabric.page_offsets(local, remote, [(2, 3, 2), (7, 0, 1)])
-        self.assertEqual(
-            offs,
-            (
-                [32, 112, 1008, 1028],
-                [64 + 48, 64, 5012, 5000],
-                [32, 16, 8, 4],
-            ),
-        )
-
-    def test_regions_pair_by_position(self):
-        local = [(0, 8), (100, 8)]
-        remote = [(100, 8), (0, 8)]
-        l, r, _ = fabric.page_offsets(local, remote, [(0, 0, 1)])
-        self.assertEqual((l, r), ([0, 100], [100, 0]))
 
 
 class PoolSpanTest(unittest.TestCase):
@@ -131,50 +93,26 @@ class DescFabricInfoTest(unittest.TestCase):
         self.assertFalse(fabric.desc_fabric_info(packed_desc(b"\x00" * 64, -1))[0])
 
 
-class PageDigestTest(unittest.TestCase):
-    def views(self, seed: int):
-        g = torch.Generator().manual_seed(seed)
-        return [
-            torch.randint(0, 256, (8, 1, unit), dtype=torch.uint8, generator=g)
-            for unit in (16, 4, 16)
-        ]
-
-    def test_same_bytes_in_other_blocks_digest_equal(self):
-        src, dst = self.views(0), self.views(1)
-        for s, d in zip(src, dst):
-            d[[5, 6]] = s[[1, 2]]
-        self.assertEqual(fabric.page_digest(src, [1, 2]), fabric.page_digest(dst, [5, 6]))
-
-    def test_one_stale_region_changes_the_digest(self):
-        src, dst = self.views(0), self.views(1)
-        for s, d in zip(src[:2], dst[:2]):
-            d[[5, 6]] = s[[1, 2]]
-        self.assertNotEqual(
-            fabric.page_digest(src, [1, 2]), fabric.page_digest(dst, [5, 6])
-        )
-
-    def test_swapped_regions_change_the_digest(self):
-        a = torch.arange(32, dtype=torch.uint8).view(2, 1, 16)
-        b = (torch.arange(32, dtype=torch.uint8) + 1).view(2, 1, 16)
-        self.assertNotEqual(fabric.page_digest([a, b], [0]), fabric.page_digest([b, a], [0]))
-
-
 class MetadataTest(unittest.TestCase):
     def test_page_layout_survives_the_handshake_encoding(self):
         meta = MoRIIOAgentMetadata(
             engine_id="e",
             agent_metadata=b"a",
             page_desc=b"d",
-            page_regions=[[0, 16384, "mha.k.layer_0"], [16384, 512, "mha.k_scale"]],
+            region_layout='[["page.0.k", "page", 16, 128, false, 1024]]',
+            page_offsets=[0, 16384],
         )
         decoded = msgspec_roundtrip(meta)
         self.assertEqual(decoded.page_desc, b"d")
-        self.assertEqual(decoded.page_regions, meta.page_regions)
+        self.assertEqual(decoded.region_layout, meta.region_layout)
+        self.assertEqual(decoded.page_offsets, meta.page_offsets)
 
     def test_an_rdma_peer_decodes_without_a_page_layout(self):
-        decoded = msgspec_roundtrip(MoRIIOAgentMetadata(engine_id="e", agent_metadata=b"a"))
+        decoded = msgspec_roundtrip(
+            MoRIIOAgentMetadata(engine_id="e", agent_metadata=b"a")
+        )
         self.assertIsNone(decoded.page_desc)
-        self.assertIsNone(decoded.page_regions)
+        self.assertIsNone(decoded.page_offsets)
 
 
 def msgspec_roundtrip(meta):
@@ -195,6 +133,7 @@ class FabricPoolMemoryTest(unittest.TestCase):
         memory = fabric.FabricPoolMemory()
         self.assertIsInstance(memory, KVPoolMemory)
         self.assertFalse(memory.counted_by_torch)
+        self.assertTrue(memory.transport_only)
         self.assertTrue(memory.single_allocation)
         self.assertFalse(memory.shares_blocks)
 
@@ -231,34 +170,28 @@ class FabricPoolMemoryTest(unittest.TestCase):
         return multi.kv_pool_memory(None, 0)
 
     @staticmethod
-    def shared_pool(fabric: bool):
+    def shared_pool():
         from atom.model_engine.kv_block_pool import KVPoolMemory
 
         class Shared(KVPoolMemory):
             shares_blocks = True
-            exports_fabric = fabric
 
             def allocate(self, nbytes, device):
                 raise AssertionError("not allocated here")
 
         return Shared()
 
-    def test_a_shared_pool_in_fabric_memory_serves_the_fabric_backend(self):
-        # Its arena is fabric memory already, so moriio registers that pool
-        # instead of allocating its own.
-        shared = self.shared_pool(fabric=True)
-        self.assertIs(self.multi_pool_memory(shared), shared)
+    def test_alone_the_fabric_pool_is_used(self):
+        self.assertIsInstance(self.multi_pool_memory(), fabric.FabricPoolMemory)
 
-    def test_a_shared_pool_without_a_fabric_handle_is_refused(self):
-        # umbp_pool today: hipMalloc memory for IPC, which FABRIC cannot move.
-        with self.assertRaisesRegex(ValueError, "needs fabric-exportable memory"):
-            self.multi_pool_memory(self.shared_pool(fabric=False))
+    def test_a_pool_another_sub_provides_wins_over_the_fabric_pool(self):
+        # moriio then checks at registration that FABRIC can move it.
+        shared = self.shared_pool()
+        self.assertIs(self.multi_pool_memory(shared), shared)
 
     def test_two_pools_that_own_their_memory_are_refused(self):
         with self.assertRaisesRegex(ValueError, "at most one"):
-            self.multi_pool_memory(
-                self.shared_pool(fabric=True), self.shared_pool(fabric=True)
-            )
+            self.multi_pool_memory(self.shared_pool(), self.shared_pool())
 
 
 class ConnectorWiringTest(unittest.TestCase):
@@ -294,8 +227,17 @@ class ConnectorWiringTest(unittest.TestCase):
 
     def test_the_peer_layout_is_compared_before_a_session(self):
         body = self.segment("_get_or_build_page_session")
-        self.assertLess(body.index("first difference"), body.index("build_session"))
+        self.assertLess(
+            body.index("self._remote_regions("), body.index("build_session")
+        )
         self.assertIn("our own PAGE descriptor", body)
+
+    def test_a_failed_read_post_leaves_no_stats_behind(self):
+        body = self.segment("_read_blocks")
+        self.assertLess(
+            body.index("self.moriio_wrapper.read_remote_data("),
+            body.index("self._page_reads[request_id] ="),
+        )
 
 
 if __name__ == "__main__":
