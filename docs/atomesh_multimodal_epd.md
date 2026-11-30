@@ -639,12 +639,22 @@ deployment sees neither the field nor a choice-less response: only an
 **D15. `WorkerType::Encode`, `--encode <url>` and `--encode-policy`, in PD
 mode.** *#3408 (declaration), #3409 (dispatch).*
 - Encode workers are declared and registered like prefill and decode
-  workers. Config validation refuses them outside PD mode.
+  workers. Their URLs, policy and timeout sit in PD mode as
+  `RoutingMode::PrefillDecode`'s `encode: EncodeConfig`. Config validation
+  refuses them unless the connection mode is HTTP and the backend is atom,
+  whose PD router is the only one that sends to them.
 - For a chat request with media and at least one available encode worker,
   the PD router selects one under the encode policy and posts it the body,
   non-streaming, before P (`http_pd_router.rs: attach_encode_output`). It
   then runs the existing P-to-D relay with `ec_transfer_params` added to
   P's body.
+- Without `--encode-policy` the encode policy is the main one, as for P
+  and D. Under `cache_aware` that gives E prefix affinity, which buys
+  nothing: E runs the vision encoder on every request
+  (`encoder_only.py: EncoderOnly._encode`) and keeps no output to reuse.
+  The balance thresholds bound the skew it adds, so the affinity is
+  harmless but unintended. A deployment should set `--encode-policy`
+  to `round_robin`, or to `power_of_two` with two or more encode workers.
 - Text requests, and deployments without `--encode`, take today's path.
 - `IngressRouting::candidates` never admits an encode worker as a request
   target.
@@ -655,6 +665,8 @@ mode.** *#3408 (declaration), #3409 (dispatch).*
   easy to reverse.
 - Rejected: a separate E/P/D router. It would duplicate the PD router's
   retry, reservation and load guards.
+- Rejected: `round_robin` as E's default policy. It would make encode the
+  one pool that does not follow the main policy.
 
 **D16. An E failure falls back to PD.** *#3409.* With no available encode
 worker, a failed selection, an E error, a non-success status, a timeout
@@ -783,7 +795,7 @@ All were taken on g15 with M3.1, at the recipe's launch flags.
 | #3407 | `atom/mesh/src/routers/prepare/inference.rs`, `routers/ingress.rs`, `observability/route_trace.rs`, `core/placement/backend/atom.rs` | D1, D2, D3, D7 |
 | #3411 | `atom/ec_transfer/` (`base.py`, `mooncake.py`); `atom/utils/mooncake_hca.py` and the KV connector's use of it; `atom/utils/envs.py` and `docs/environment_variables.md` (`ATOM_EC_LEASE_S`, `ATOM_MOONCAKE_IB_DEVICE`) | D11, D12 |
 | #3412 | `atom/model_engine/encoder_only.py`, `model_runner.py` (the reader per transport, its size and the ranks' agreement), `multimodal_runtime.py`, `arg_utils.py`; `atom/config.py`; `atom/entrypoints/openai/api_server.py` (`--accept-ec-transfer-params`), `protocol.py` | D9, D10, D12, D13 |
-| #3408 | `atom/mesh/src/cliargs.rs`, `config/`, `core/worker.rs`, `core/worker_registry.rs`, `policies/registry.rs`, `routers/factory.rs` | D15 |
+| #3408 | `atom/mesh/src/cliargs.rs`, `config/`, `core/worker.rs`, `core/worker_registry.rs`, `core/job_queue.rs`, `kv_events/monitor.rs`, `policies/registry.rs`, `routers/factory.rs` | D15 |
 | #3409 | `atom/mesh/src/routers/http_pd_router.rs`, `routers/ingress.rs` | D13, D15, D16 |
 | #3415 | `.github/benchmark/models_atomesh.yaml`, `.github/scripts/atomesh/pd_matrix.py`, `pd_server_atom.sh`, `pd_submit.sh`; `tests/test_atomesh_pd_matrix.py` | D19 |
 | Out of tree | the acceptance harness; results on #3407 and #3410 | D8, D17, D18, D20 |
