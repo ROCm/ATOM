@@ -15,20 +15,19 @@ import torch
 from aiter_stub import atom_without_aiter
 from torch import nn
 
-kimi = module_dispatch_ops = kimi_k3_ops = sequence_parallel = ubatching = None
+kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = None
 
 
 @pytest.fixture(scope="module", autouse=True)
 def imported_modules():
-    global kimi, module_dispatch_ops, kimi_k3_ops, sequence_parallel, ubatching
+    global kimi, module_dispatch_ops, kimi_k3_ops, tp_rows
     with atom_without_aiter() as load:
         kimi = load("atom.models.kimi_k3.model")
         module_dispatch_ops = load("atom.model_ops.module_dispatch_ops")
         kimi_k3_ops = load("atom.model_ops.kimi_k3")
-        sequence_parallel = load("atom.distributed.sequence_parallel")
-        ubatching = load("atom.utils.tbo.ubatching")
+        tp_rows = load("atom.distributed.tp_rows")
         yield
-    kimi = module_dispatch_ops = kimi_k3_ops = sequence_parallel = ubatching = None
+    kimi = module_dispatch_ops = kimi_k3_ops = tp_rows = None
 
 
 WORLD, HIDDEN, LATENT, EXPERTS = 8, 16, 8, 4
@@ -71,7 +70,7 @@ def ranks(monkeypatch):
     group = SimpleNamespace(
         reduce_scatter_tensor=reduce_scatter_tensor, all_gather=all_gather
     )
-    monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: group)
     monkeypatch.setattr(kimi, "get_tensor_model_parallel_rank", lambda: local.rank)
     monkeypatch.setattr(
         kimi,
@@ -123,11 +122,6 @@ def stub_block_parts(monkeypatch):
     )
     monkeypatch.setattr(kimi, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(module_dispatch_ops, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(
-        torch.ops.aiter,
-        "maybe_dual_stream_split_forward",
-        module_dispatch_ops.maybe_dual_stream_split_forward,
-    )
     return config
 
 
@@ -197,29 +191,103 @@ def _base_and_op_target(ranks, tokens, target=None):
 
 
 @pytest.mark.parametrize("tokens", [8192, 8197])
-def test_row_sharded_pair_sums_to_the_base_pair(ranks, monkeypatch, tokens):
-    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "4")
-    results = _base_and_op_target(ranks, tokens)
-    for (routed, shared), (summed, zeros), up_rows in results:
-        assert up_rows == [tokens, -(-tokens // WORLD)]
-        assert summed.shape == zeros.shape == (tokens, HIDDEN)
-        assert not zeros.any()
-        assert zeros.data_ptr() != summed.data_ptr()
-        expected = (routed.float() + shared.float()).to(summed.dtype)
-        torch.testing.assert_close(summed, expected)
-
-
-def test_forward_with_dual_stream_off_takes_the_row_sharded_tail(ranks, monkeypatch):
-    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
-    tokens = 8197
-    for (routed, shared), (summed, zeros), up_rows in _base_and_op_target(
+@pytest.mark.parametrize("threshold", ["0", "4"])
+def test_moe_entry_keeps_base_pair_when_decoder_owns_row_sharding(
+    ranks, monkeypatch, tokens, threshold
+):
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", threshold)
+    for (routed, shared), (routed_out, shared_out), up_rows in _base_and_op_target(
         ranks, tokens, lambda block, x: block.forward(x)
     ):
-        assert up_rows == [tokens, -(-tokens // WORLD)]
-        assert not zeros.any()
-        assert zeros.data_ptr() != summed.data_ptr()
-        expected = (routed.float() + shared.float()).to(summed.dtype)
-        torch.testing.assert_close(summed, expected)
+        assert up_rows == [tokens, tokens]
+        assert torch.equal(routed_out, routed) and torch.equal(shared_out, shared)
+
+
+@pytest.mark.parametrize(
+    "dtype,prefix_value,routed_value,shared_value",
+    [
+        (torch.bfloat16, 2**-8, 1.0, 2**-8),
+        (torch.bfloat16, 2**25, -(2**25), 1.0),
+        (torch.float32, 2**25, -(2**25), 1.0),
+    ],
+)
+def test_local_row_sum_matches_prefix_first_fp32_fold(
+    dtype, prefix_value, routed_value, shared_value
+):
+    prefix = torch.full((3, HIDDEN), prefix_value, dtype=dtype)
+    routed = torch.full_like(prefix, routed_value)
+    shared = torch.full_like(prefix, shared_value)
+    before = [x.clone() for x in (prefix, routed, shared)]
+    rows = SimpleNamespace(scatter=lambda x: x, gather=lambda x: x)
+    block = SimpleNamespace(
+        gate=lambda x: None,
+        routed_expert_down_proj=lambda x: x,
+        experts=lambda x, logits: routed,
+        _apply_routed_norm_and_up_proj=lambda x: x,
+        shared_experts=lambda x: shared,
+    )
+    got = kimi.KimiSparseMoeBlock.row_sharded_moe(block, prefix, rows, prefix)
+    expected = ((prefix.float() + routed.float()) + shared.float()).to(dtype)
+    old = (routed + shared) + prefix
+    assert not torch.equal(old, expected)
+    assert torch.equal(got, expected) and got.dtype == dtype
+    assert all(
+        torch.equal(value, copy)
+        for value, copy in zip((prefix, routed, shared), before)
+    )
+    assert got.data_ptr() not in {
+        value.data_ptr() for value in (prefix, routed, shared)
+    }
+
+
+def test_post_attention_and_nested_split_use_direct_eager_callers(monkeypatch):
+    x = torch.ones(2, HIDDEN)
+    block = SimpleNamespace(
+        _use_dual_stream=True,
+        _defer_shared_add=True,
+        _dual_stream_token_threshold=4,
+        _dual_stream_decode_token_threshold=4,
+        prefix="eager.moe",
+        dual_stream_split_moe_forward=lambda x: (x + 2, x + 3),
+        single_stream_split_moe_forward=lambda x: (x + 2, x + 3),
+    )
+    block.forward = MethodType(kimi.KimiSparseMoeBlock.forward, block)
+    layer = SimpleNamespace(post_attention_op=True, layer_name="eager.layer")
+    layer.post_attention_forward = lambda x, prefix, bank: (prefix, *block.forward(x))
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={block.prefix: block, layer.layer_name: layer}
+        )
+    )
+    monkeypatch.setattr(module_dispatch_ops, "get_current_atom_config", lambda: config)
+    # The model's entrypoints must use the returned callers, not torch.ops.
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as prof:
+        got = kimi.KimiDecoderLayer._post_attention(layer, x, x, None)
+    for name in (
+        "aiter::kimi_k3_post_attention_forward",
+        "aiter::maybe_dual_stream_split_forward",
+    ):
+        events = [event for event in prof.events() if event.name == name]
+        assert events and all(event.is_user_annotation for event in events)
+    assert torch.equal(got[0], x) and torch.equal(got[1], x + 2)
+    assert torch.equal(got[2], x + 3)
+
+
+def test_post_attention_caller_keeps_fake_tensor_dispatch(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def no_owner_lookup():
+        pytest.fail("fake dispatch must not inspect a production module")
+
+    monkeypatch.setattr(module_dispatch_ops, "get_current_atom_config", no_owner_lookup)
+    layer = SimpleNamespace(post_attention_op=True, layer_name="unbound.fake.layer")
+    with FakeTensorMode():
+        x = torch.empty(5, HIDDEN)
+        out = kimi.KimiDecoderLayer._post_attention(layer, x, None, None)
+        assert len(out) == 3
+        assert all(value.shape == x.shape and value.dtype == x.dtype for value in out)
 
 
 def test_shared_stream_capability_keeps_short_steps_single_stream(ranks, monkeypatch):
@@ -248,14 +316,14 @@ def test_forward_with_tbo_enabled_keeps_the_base_pair(
 @pytest.mark.parametrize(
     "tokens,sharded", [(8191, False), (8192, True)], ids=["below-floor", "at-floor"]
 )
-def test_row_floor(ranks, monkeypatch, tokens, sharded):
+def test_row_floor(logged, monkeypatch, tokens, sharded):
     monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
-    for (routed, shared), (first, second), up_rows in _base_and_op_target(
-        ranks, tokens, lambda block, x: block.forward(x)
-    ):
-        assert up_rows == [tokens, -(-tokens // WORLD) if sharded else tokens]
-        if not sharded:
-            assert torch.equal(first, routed) and torch.equal(second, shared)
+    layers = _layers(BLOCK + 1)
+    inputs = _inputs(tokens)
+    for _, log in logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs))):
+        launches = [name for name, _ in log]
+        assert launches.count("reduce_scatter") == (3 if sharded else 0)
+        assert launches.count("all_reduce") == (0 if sharded else 3)
 
 
 @pytest.mark.parametrize(
@@ -272,7 +340,7 @@ def test_base_pair_kept_bit_for_bit(ranks, monkeypatch, threshold, capturing, tb
     tokens = 8197
     monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", threshold)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(ubatching, "tbo_active", lambda: tbo_step)
+    monkeypatch.setattr(kimi, "tbo_active", lambda: tbo_step)
     results = _base_and_op_target(ranks, tokens)
     for (routed, shared), (routed_out, shared_out), up_rows in results:
         assert up_rows == [tokens, tokens]
@@ -347,21 +415,16 @@ class _Attention(nn.Module):
 
 @pytest.fixture
 def logged(ranks, monkeypatch):
-    group = sequence_parallel.get_tp_group()
+    group = tp_rows.get_tp_group()
     logged_group = SimpleNamespace(
         reduce_scatter_tensor=_logs("reduce_scatter", group.reduce_scatter_tensor),
         all_gather=_logs("all_gather", group.all_gather),
     )
-    monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: logged_group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: logged_group)
     all_reduce = _logs("all_reduce", kimi.tensor_model_parallel_all_reduce)
     monkeypatch.setattr(kimi, "tensor_model_parallel_all_reduce", all_reduce)
     monkeypatch.setattr(
         kimi_k3_ops, "apply_attn_res", _logs("attn_res", _torch_attn_res)
-    )
-    monkeypatch.setattr(
-        torch.ops.aiter,
-        "kimi_k3_post_attention_forward",
-        module_dispatch_ops.kimi_k3_post_attention_forward,
     )
 
     def run(fn):
@@ -444,12 +507,18 @@ def _base_forward(layer, x, bank, add, add2):
 
 @pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
 @pytest.mark.parametrize("tokens", [8192, 8197])
-def test_row_sharded_layer_sums_to_the_base(logged, tokens, layer_num):
+def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_num):
     layers = _layers(layer_num)
     inputs = _inputs(tokens)
     base = logged(
         lambda rank: _base_forward(layers[rank], *(x.clone() for x in inputs))
     )
+
+    def unexpected_moe_entry(*args, **kwargs):
+        pytest.fail("the admitted decoder path must call the row tail directly")
+
+    for layer in layers:
+        monkeypatch.setattr(layer.block_sparse_moe, "forward", unexpected_moe_entry)
     rows = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
 
     chunk = -(-tokens // WORLD)
@@ -475,10 +544,11 @@ def test_row_sharded_layer_sums_to_the_base(logged, tokens, layer_num):
         assert not routed.any() and not shared.any()
         assert len({t.data_ptr() for t in (residual, routed, shared)}) == 3
         assert torch.equal(bank, want[3])
-        # The row-sharded sum rounds to BF16 twice, the reference once.
-        exact = sum(t.float() for t in want[:3])
-        bound = 3 * 2**-8 * sum(t.float().abs() for t in want[:3])
-        assert ((residual.float() - exact).abs() <= bound).all()
+        # apply_attn_res folds the prefix, then routed, then shared in FP32.
+        exact = ((want[0].float() + want[1].float()) + want[2].float()).to(
+            residual.dtype
+        )
+        torch.testing.assert_close(residual, exact, rtol=0, atol=0)
         assert torch.equal(kimi.KimiDecoderLayer.aux_hidden_state(got), residual)
         cloned = tuple(x.clone() for x in got)
         assert torch.equal(kimi.KimiDecoderLayer.aux_hidden_state(cloned), residual)
@@ -494,7 +564,7 @@ def test_base_kernels_launch_in_order(
     logged, monkeypatch, threshold, capturing, tbo_step, layer_num
 ):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(ubatching, "tbo_active", lambda: tbo_step)
+    monkeypatch.setattr(kimi, "tbo_active", lambda: tbo_step)
     layers = _layers(layer_num)
     # _layers disables streams when constructing blocks for CPU execution.
     for layer in layers:
@@ -563,6 +633,8 @@ def test_row_gate_caches_stream_threshold_at_construction(
     [
         (WORLD, LATENT, 1, False, True),
         (1, LATENT, 1, False, False),
+        (2, LATENT, 1, False, False),
+        (4, LATENT, 1, False, False),
         (WORLD, None, 1, False, False),
         (WORLD, LATENT, 0, False, False),
         (WORLD, LATENT, 1, True, False),
@@ -577,7 +649,52 @@ def test_constructor_limits_row_dispatch(
     monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: world)
     stub_block_parts.enable_tbo = tbo
     block = kimi.KimiSparseMoeBlock(config, prefix="scope", alt_stream=object())
-    assert block.row_shardable is eligible and block._use_dispatch_op is eligible
+    assert block.row_shardable is eligible
+    assert not block._use_dual_stream
+    assert "scope" not in stub_block_parts.compilation_config.static_forward_context
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert block.takes_row_tail(8192) is eligible
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_decoder_constructor_preserves_replicated_path_outside_tp8(
+    monkeypatch, stub_block_parts, world
+):
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
+    monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: world)
+    block = _block(_weights(), 0, [])
+    config = block.config
+    config.first_k_dense_replace = 1
+    config.moe_layer_freq = 1
+    config.kimi_kda_layers = [BLOCK + 1]
+    config.attn_res_block_size = BLOCK
+    monkeypatch.setattr(kimi, "KimiSparseMoeBlock", lambda *a, **k: block)
+    monkeypatch.setattr(kimi, "KimiKDAAttention", _Attention)
+    layer = kimi.KimiDecoderLayer(
+        SimpleNamespace(hf_config=config, quant_config=None),
+        prefix="admission.layer",
+        layer_num=BLOCK + 1,
+    )
+    eligible = world == 8
+    assert layer.post_attention_op is eligible
+    assert layer.self_attn.o_proj.reduce_results is not eligible
+    context = stub_block_parts.compilation_config.static_forward_context
+    assert (layer.layer_name in context) is eligible
+    calls = []
+
+    def replicated(*args):
+        calls.append("replicated")
+        return args
+
+    def outer(*args):
+        calls.append("outer")
+        return args[:3]
+
+    monkeypatch.setattr(layer, "_mlp", replicated)
+    monkeypatch.setattr(kimi, "kimi_k3_post_attention_forward_op", outer)
+    inputs = (torch.ones(8192, HIDDEN), None, None)
+    assert layer._post_attention(*inputs) == inputs
+    assert calls == ["outer" if eligible else "replicated"]
 
 
 def test_mono_fallback_uses_post_attention_reduction():

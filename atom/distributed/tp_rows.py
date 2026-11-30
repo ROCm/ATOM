@@ -16,7 +16,7 @@ def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
     return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
 
 
-class SequenceParallel:
+class TpRowShard:
     """Shard rows across TP ranks, gather rows, or scatter partial sums.
 
     Pad to a multiple of the TP size and drop padded rows on gather.

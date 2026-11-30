@@ -10,18 +10,18 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
-qwen4_exp = qwen4_exp_mtp = sequence_parallel = None
+qwen4_exp = qwen4_exp_mtp = tp_rows = None
 
 
 @pytest.fixture(scope="module", autouse=True)
 def imported_models():
-    global qwen4_exp, qwen4_exp_mtp, sequence_parallel
+    global qwen4_exp, qwen4_exp_mtp, tp_rows
     if torch.cuda.is_available():
-        from atom.distributed import sequence_parallel as rows
+        from atom.distributed import tp_rows as rows
         from atom.models import qwen4_exp as target
         from atom.models import qwen4_exp_mtp as draft
 
-        qwen4_exp, qwen4_exp_mtp, sequence_parallel = target, draft, rows
+        qwen4_exp, qwen4_exp_mtp, tp_rows = target, draft, rows
         yield
     else:
         from aiter_stub import atom_without_aiter
@@ -29,9 +29,9 @@ def imported_models():
         with atom_without_aiter() as load:
             qwen4_exp = load("atom.models.qwen4_exp")
             qwen4_exp_mtp = load("atom.models.qwen4_exp_mtp")
-            sequence_parallel = load("atom.distributed.sequence_parallel")
+            tp_rows = load("atom.distributed.tp_rows")
             yield
-    qwen4_exp = qwen4_exp_mtp = sequence_parallel = None
+    qwen4_exp = qwen4_exp_mtp = tp_rows = None
 
 
 class _Collectives:
@@ -69,7 +69,7 @@ def ranks(monkeypatch):
     """`ranks(world, fn)` runs `fn(rank)` on `world` simulated TP ranks; outside
     `ranks` the TP world size is 1."""
     local = threading.local()
-    monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: local.group)
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: local.group)
     monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_rank", lambda: local.rank)
     monkeypatch.setattr(
         qwen4_exp,
@@ -163,7 +163,7 @@ class _FakeAllGatherWriter:
         assert all(a < b for a, b in self.pushed)
         assert all(b0 == a1 for (_, b0), (a1, _) in itertools.pairwise(self.pushed))
         assert self.pushed[0][0] == 0 and self.pushed[-1][1] == self.buf.shape[0]
-        return sequence_parallel.get_tp_group().all_gather(self.buf)[: self.num_tokens]
+        return tp_rows.get_tp_group().all_gather(self.buf)[: self.num_tokens]
 
 
 class _FakeSdma:
@@ -176,13 +176,30 @@ class _FakeSdma:
         return True
 
     def reduce_scatter(self, x, local_rows, chunks):
-        padded = qwen4_exp._pad_rows(x, self.world * local_rows - x.shape[0])
-        summed = sequence_parallel.get_tp_group().reduce_scatter_tensor(padded)
+        padding = x.new_zeros(self.world * local_rows - x.shape[0], *x.shape[1:])
+        padded = torch.cat((x, padding), dim=0)
+        summed = tp_rows.get_tp_group().reduce_scatter_tensor(padded)
         bounds = [local_rows * j // chunks for j in range(chunks + 1)]
         return _pending_reduce_scatter(summed, bounds)
 
     def all_gather(self, local_rows, num_tokens, pushes):
         return _FakeAllGatherWriter(local_rows, num_tokens, pushes, self.hidden)
+
+
+def test_non_sdma_scatter_delegates_to_shared_tp_rows(monkeypatch):
+    monkeypatch.setattr(tp_rows, "get_tp_group", lambda: object())
+    rows = qwen4_exp._SequenceParallel(5, 2, 0)
+    x = torch.randn(5, 3)
+    result = torch.randn(3, 3)
+    calls = []
+
+    def scatter(self, value):
+        calls.append((self, value))
+        return result
+
+    monkeypatch.setattr(tp_rows.TpRowShard, "scatter", scatter)
+    assert rows.scatter(x) is result
+    assert len(calls) == 1 and calls[0][0] is rows and calls[0][1] is x
 
 
 class _FakeHyperConnection:

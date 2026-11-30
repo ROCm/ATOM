@@ -18,7 +18,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from torch import nn
 
 from atom.config import Config, get_current_atom_config
-from atom.distributed.sequence_parallel import SequenceParallel, _pad_rows
+from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.base_attention import LinearAttention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.expert_layout import zero_pad_tail
@@ -760,7 +760,7 @@ class Qwen4ExpLinearAttention(nn.Module):
         return self.out_proj(core_attn_out)
 
 
-class _SequenceParallel(SequenceParallel):
+class _SequenceParallel(TpRowShard):
     """Token sharding of the HC residual streams across the TP ranks.
 
     The four-stream residual and its hyper-connections (grouped norm, two
@@ -788,9 +788,7 @@ class _SequenceParallel(SequenceParallel):
         over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
         if self.sdma is not None:
             return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
-        return self.group.reduce_scatter_tensor(
-            _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
-        )
+        return super().scatter(x)
 
     @staticmethod
     def resolve(pending):

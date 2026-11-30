@@ -20,7 +20,7 @@ the methods listed in each op's docstring.
 
 Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
-  - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared or sum/zeros)
+  - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared)
   - torch.ops.aiter.kimi_k3_post_attention_forward — K3 layer after its attention
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
 """
@@ -103,7 +103,7 @@ def _maybe_dual_stream_forward_fake(
     return torch.empty_like(hidden_states)
 
 
-direct_register_custom_op(
+maybe_dual_stream_forward_op = direct_register_custom_op(
     op_name="maybe_dual_stream_forward",
     op_func=maybe_dual_stream_forward,
     # Op returns a fresh tensor; never writes into `hidden_states`. Declaring
@@ -116,7 +116,7 @@ direct_register_custom_op(
 
 
 # ---------------------------------------------------------------------------
-# Dual-stream MoE dispatch, routed/shared or row-sharded sum/zeros (K3)
+# Dual-stream MoE dispatch, routed/shared returned UNSUMMED (K3)
 # ---------------------------------------------------------------------------
 #
 # Caller contract (the MoE module looked up by `layer_name`):
@@ -133,8 +133,7 @@ direct_register_custom_op(
 # next attn_res folds both addends into its on-load) cannot use it without
 # paying the [T, H] elementwise kernel it is trying to skip.
 #
-# This op returns both branches, or the row-sharded sum and a real zero.
-# Both returns are always real tensors,
+# This op returns both branches instead. Both returns are always real tensors,
 # which the schema does allow; the caller decides whether deferring is legal
 # from its own static config, NOT from anything about these tensors. A model
 # whose branches must be summed before a collective keeps using the op above.
@@ -164,7 +163,7 @@ def _maybe_dual_stream_split_forward_fake(
     return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
 
 
-direct_register_custom_op(
+maybe_dual_stream_split_forward_op = direct_register_custom_op(
     op_name="maybe_dual_stream_split_forward",
     op_func=maybe_dual_stream_split_forward,
     mutates_args=(),
@@ -203,7 +202,7 @@ def _kimi_k3_post_attention_forward_fake(
     )
 
 
-direct_register_custom_op(
+kimi_k3_post_attention_forward_op = direct_register_custom_op(
     op_name="kimi_k3_post_attention_forward",
     op_func=kimi_k3_post_attention_forward,
     mutates_args=(),

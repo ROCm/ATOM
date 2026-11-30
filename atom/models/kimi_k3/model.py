@@ -22,11 +22,7 @@ from einops import rearrange
 from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
-
-# Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`, the
-# Dynamo-opaque custom op that dispatches the MoE between single- and dual-stream
-# forwards (shared with deepseek_v2/v4). Imported for the registration only.
-from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
+from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import MLAModules, qrep_tp_override
 from atom.model_ops.attention_residual import AttnRes
 from atom.model_ops.base_attention import Attention
@@ -53,6 +49,11 @@ from atom.model_ops.linear import (
 from atom.model_ops.mamba_ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
+)
+from atom.model_ops.module_dispatch_ops import (
+    kimi_k3_post_attention_forward_op,
+    maybe_dual_stream_forward_op,
+    maybe_dual_stream_split_forward_op,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
@@ -81,8 +82,9 @@ from atom.utils.region_graph import (
     prefill_token_graph_capture,
     token_graph,
 )
+from atom.utils.tbo.ubatching import tbo_active
 
-# Keep the conservative floor: the sharded tail changes BF16 addition order.
+# Retain the current row floor while TP8 performance qualification is pending.
 _MOE_ROW_SHARD_MIN_TOKENS = 8192
 
 
@@ -454,24 +456,22 @@ class KimiSparseMoeBlock(nn.Module):
         # provides its own overlap, so the two are mutually exclusive.
         self._dual_stream_token_threshold = envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD
         self._dual_stream_decode_token_threshold = self._dual_stream_token_threshold
-        tbo_active = get_current_atom_config().enable_tbo
+        tbo_enabled = get_current_atom_config().enable_tbo
         self._use_dual_stream = (
             self.shared_experts is not None
             and self.alt_stream is not None
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
-            and not tbo_active
+            and not tbo_enabled
             and self.experts.allows_concurrent_shared_stream
         )
-        # The split op's single-stream target row-shards a large step's latent
-        # tail, so a latent block with TP takes the op with dual-stream off too.
+        # The decoder owns row sharding of the post-attention residual and tail.
         self.row_shardable = (
             self.use_latent_moe
             and self.shared_experts is not None
-            and self.tp_size > 1
-            and not tbo_active
+            and self.tp_size == 8
+            and not tbo_enabled
         )
-        self._use_dispatch_op = self._use_dual_stream or self.row_shardable
-        if self._use_dispatch_op:
+        if self._use_dual_stream:
             # Register self so `maybe_dual_stream_split_forward` can look this module up
             # by prefix from static_forward_context (the op is Dynamo-opaque).
             cc = get_current_atom_config().compilation_config
@@ -526,9 +526,9 @@ class KimiSparseMoeBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Returns ``(first, shared)``, where ``shared`` may be None.
 
-        Replicated steps return routed/shared tensors; the row tail returns
-        sum/zero. The next apply_attn_res folds both into its prefix. Deferring
-        the replicated add removes a [T, H] kernel and its HBM round-trip.
+        When both tensors are present, the next apply_attn_res folds them
+        into its prefix. Deferring that add removes a [T, H] kernel and its
+        HBM round-trip.
 
         When ``shared`` is None, ``first`` is the module's *complete* output --
         either because there are no shared experts, or because the two branches
@@ -537,22 +537,18 @@ class KimiSparseMoeBlock(nn.Module):
         therefore treat ``first`` as the whole result and not as a routed
         partial that is still owed a shared add.
         """
-        if self._use_dispatch_op:
+        if self._use_dual_stream:
             if self._defer_shared_add:
                 # maybe_dual_stream_split_forward hands both branches back unsummed,
                 # so the deferral survives the custom-op boundary and the next
                 # layer's attn_res absorbs the add. (The single-tensor op cannot:
                 # torch's schema inference has no representation for the
                 # optional second tensor, which is why this second op exists.)
-                return torch.ops.aiter.maybe_dual_stream_split_forward(
-                    hidden_states, self.prefix
-                )
+                return maybe_dual_stream_split_forward_op(hidden_states, self.prefix)
             # Nothing to defer -- either no shared branch, or the branches must
             # be summed before their collective. Both dispatch targets of the
             # single-tensor op sum internally.
-            summed = torch.ops.aiter.maybe_dual_stream_forward(
-                hidden_states, self.prefix
-            )
+            summed = maybe_dual_stream_forward_op(hidden_states, self.prefix)
             return summed, None
         return self.split_moe_forward(hidden_states)
 
@@ -598,57 +594,38 @@ class KimiSparseMoeBlock(nn.Module):
         it has to defer exactly like the dual-stream target -- otherwise the
         deferral would silently stop above the threshold, where the [T, H] add
         it saves is largest.
-
-        On a step `takes_row_tail` admits, the latent tail runs on this rank's
-        rows instead (`_row_sharded_split_moe_forward`).
         """
-        if self.takes_row_tail(hidden_states.shape[0]):
-            return self._row_sharded_split_moe_forward(hidden_states)
         return self._assert_split(self.split_moe_forward(hidden_states))
 
     def takes_row_tail(self, num_tokens: int) -> bool:
-        """Row-shard with TP outside capture/TBO, above the stream threshold
-        and at least the row floor. Attention residual uses the same gate."""
-        from atom.utils.tbo.ubatching import tbo_active
-
+        """Row-shard eligible TP8 blocks outside capture/TBO, above the stream threshold
+        and at least the row floor, for the decoder's post-attention path."""
         return (
-            self.tp_size > 1
+            self.row_shardable
             and num_tokens > self._dual_stream_token_threshold
             and num_tokens >= _MOE_ROW_SHARD_MIN_TOKENS
             and not torch.cuda.is_current_stream_capturing()
             and not tbo_active()
         )
 
-    def _row_sharded_split_moe_forward(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`row_sharded_moe` over this step's rows. The second return is zeros:
-        the op's schema has no optional tensor."""
-        from atom.distributed.sequence_parallel import SequenceParallel
-
-        rows = SequenceParallel(
-            hidden_states.shape[0], self.tp_size, get_tensor_model_parallel_rank()
-        )
-        output = self.row_sharded_moe(hidden_states, rows)
-        return output, torch.zeros_like(output)
-
     def row_sharded_moe(
         self,
         hidden_states: torch.Tensor,
         rows,
-        prefix_rows: torch.Tensor | None = None,
+        prefix_rows: torch.Tensor,
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
-        add the optional prefix, then gather the sum. Its BF16 rounding differs
-        from the next attn_res's FP32 fold and can move MoE routing."""
+        fold prefix/routed/shared in FP32, then cast once and gather."""
         router_logits = self.gate(hidden_states)
         routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-        output = routed_output + rows.scatter(self.shared_experts(hidden_states))
-        if prefix_rows is not None:
-            output += prefix_rows
-        return rows.gather(output)
+        shared_output = rows.scatter(self.shared_experts(hidden_states))
+        # Match apply_attn_res's order without mutating the caller's prefix.
+        output = prefix_rows.to(dtype=torch.float32, copy=True)
+        output.add_(routed_output)
+        output.add_(shared_output)
+        return rows.gather(output.to(routed_output.dtype))
 
     @staticmethod
     def _assert_split(
@@ -2091,7 +2068,7 @@ class KimiDecoderLayer(nn.Module):
     def _ffn(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Run the FFN, returning split MoE branches or its row-tail sum and zero.
+        """Run the FFN, leaving the MoE's routed/shared add to the caller.
 
         The next apply_attn_res folds a returned second tensor into its prefix
         as ``add_hidden2``. A dense MLP has nothing to defer.
@@ -2123,7 +2100,7 @@ class KimiDecoderLayer(nn.Module):
         """`_mlp` on the attention's output, which is o_proj's partial sum
         on a `post_attention_op` layer."""
         if self.post_attention_op:
-            return torch.ops.aiter.kimi_k3_post_attention_forward(
+            return kimi_k3_post_attention_forward_op(
                 attn_out, prefix_sum, block_residual, self.layer_name
             )
         return self._mlp(attn_out, prefix_sum, block_residual)
@@ -2144,9 +2121,7 @@ class KimiDecoderLayer(nn.Module):
         if not moe.takes_row_tail(attn_partial.shape[0]):
             attn_out = tensor_model_parallel_all_reduce(attn_partial)
             return self._mlp(attn_out, prefix_sum, block_residual)
-        from atom.distributed.sequence_parallel import SequenceParallel
-
-        rows = SequenceParallel(
+        rows = TpRowShard(
             attn_partial.shape[0], moe.tp_size, get_tensor_model_parallel_rank()
         )
         window = self.mlp_attn_res.window(block_residual)
