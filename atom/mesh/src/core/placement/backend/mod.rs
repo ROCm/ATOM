@@ -43,4 +43,11 @@ pub trait BackendAdapter: Send + Sync {
     ) -> Result<(), AdapterError>;
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String>;
+
+    /// The global DP rank the prefill leg must run on, sent to vLLM as
+    /// `X-data-parallel-rank`, when the KV transfer depends on it (MoRI-IO
+    /// WRITE with prefill DP>1). `None` leaves the choice to the worker.
+    fn prefill_dp_rank(&self, _ctx: &PairCtx) -> Option<usize> {
+        None
+    }
 }
