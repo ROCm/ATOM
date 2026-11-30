@@ -333,14 +333,13 @@ def _layer(**over):
 def _step(**over):
     args = {
         "q": torch.zeros(M, H * (P + R)),
-        "q_scale": None,
+        "q_scale": torch.ones(M, 1),
         "k_nope": torch.zeros(M, L),
         "k_rope": torch.zeros(M, R),
         "positions": torch.zeros(M, dtype=torch.int64),
         "kv_cache": torch.empty(16, 1, BS, L + R, dtype=FP8),
         "attn_metadata": SimpleNamespace(dtype_q=FP8, slot_mapping=torch.arange(M)),
         "use_qrep": False,
-        "is_prefill": False,
     }
     args.update(over)
     return args
@@ -355,68 +354,104 @@ def no_launch(monkeypatch):
     return launches
 
 
-def test_eligible_decode_runs_the_fusion_and_skips_rope_cache(no_launch):
+def test_eligible_decode_hands_each_step_tensor_to_the_launch(no_launch):
     step = _step()
     view = step["kv_cache"][:]  # the shuffled block view, a distinct tensor
     pre = W.FusedKupQpe().prepare(_layer(_shuffled_kv_view=lambda c: view), **step)
-    assert pre.rope_cache_done and pre.q_nope is None
+    assert pre.rope_cache_done and pre.q_nope is None and pre.q_rope is None
     assert pre.q_out.shape == (M, H, L + R) and pre.q_out.dtype == FP8
     (launch,) = no_launch
-    assert launch["q_out"] is pre.q_out
-    assert launch["kv_view"] is view
-    assert launch["slot_mapping"] is step["attn_metadata"].slot_mapping
+    expected = {
+        "x": step["q"],
+        "x_scale": step["q_scale"],
+        "k_nope": step["k_nope"],
+        "k_rope": step["k_rope"],
+        "positions": step["positions"],
+        "kv_view": view,
+        "slot_mapping": step["attn_metadata"].slot_mapping,
+        "q_out": pre.q_out,
+    }
+    assert launch.keys() == expected.keys()
+    for name, tensor in expected.items():
+        assert launch[name] is tensor, name
 
 
-@pytest.mark.parametrize("cause", ["prefill", "static", "step"])
+@pytest.mark.parametrize("cause", ["small M", "W_K scale", "slots", "empty cache"])
+def test_an_ineligible_step_keeps_the_default_path(no_launch, monkeypatch, cause):
+    static = []
+    monkeypatch.setattr(W, "kup_qpe_static_reason", lambda **kw: static.append(kw))
+    layer = _layer(W_K_scale=torch.ones(1) if cause == "W_K scale" else None)
+    m = 63 if cause == "small M" else M
+    step = _step(
+        q=torch.zeros(m, H * (P + R)),
+        positions=torch.zeros(m, dtype=torch.int64),
+        attn_metadata=SimpleNamespace(
+            dtype_q=FP8, slot_mapping=torch.arange(m + (cause == "slots"))
+        ),
+        kv_cache=torch.empty(0, dtype=FP8) if cause == "empty cache" else
+        torch.empty(16, 1, BS, L + R, dtype=FP8),
+    )  # fmt: skip
+    assert W.FusedKupQpe().prepare(layer, **step) is None
+    assert not no_launch and not static
+
+
+@pytest.mark.parametrize("cause", ["static", "positions", "qrep"])
 def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     seen = []
 
     def project(x, **kwargs):
-        seen.append(kwargs["q_nope_out"])
+        seen.append(kwargs)
         return kwargs["q_nope_out"], torch.zeros(M, H, R)
 
     layer = _layer(_q_proj_and_k_up_proj=project)
     if cause == "static":
         layer._k_scale = torch.ones(2)
     step = _step(
-        is_prefill=cause == "prefill",
-        positions=torch.zeros(M + (cause == "step"), dtype=torch.int64),
+        positions=torch.zeros(M + (cause == "positions"), dtype=torch.int64),
+        use_qrep=cause == "qrep",
     )
     pre = W.FusedKupQpe().prepare(layer, **step)
     assert not no_launch and not pre.rope_cache_done
-    assert seen[0].data_ptr() == pre.q_out.data_ptr()
+    (kwargs,) = seen
+    assert kwargs["q_nope_out"].data_ptr() == pre.q_out.data_ptr()
+    assert kwargs["group"] is step["use_qrep"]
+    assert kwargs["x_scale"] is step["q_scale"]
 
 
-def test_static_contracts_are_checked_once_per_layer(no_launch, monkeypatch):
+def test_static_contracts_are_checked_once_on_the_shuffled_view(
+    no_launch, monkeypatch
+):
     calls = []
-
-    def static(**kwargs):
-        calls.append(kwargs)
-
-    monkeypatch.setattr(W, "kup_qpe_static_reason", static)
-    writer, layer = W.FusedKupQpe(), _layer()
-    writer.prepare(layer, **_step())
+    monkeypatch.setattr(W, "kup_qpe_static_reason", lambda **kw: calls.append(kw))
+    step = _step()
+    view = step["kv_cache"][:]
+    writer, layer = W.FusedKupQpe(), _layer(_shuffled_kv_view=lambda c: view)
+    writer.prepare(layer, **step)
     writer.prepare(layer, **_step(q=torch.zeros(M + 1, H * (P + R)),
                                   positions=torch.zeros(M + 1, dtype=torch.int64),
                                   attn_metadata=SimpleNamespace(
                                       dtype_q=FP8, slot_mapping=torch.arange(M + 1))))  # fmt: skip
     assert len(calls) == 1 and len(no_launch) == 2
+    assert calls[0]["kv_cache"] is view and calls[0]["k_scale"] is layer._k_scale
+    assert calls[0]["w_k"] is layer.W_K and calls[0]["q_dtype"] is FP8
 
 
 def test_launch_passes_each_tensor_to_its_kernel_argument(monkeypatch):
-    seen = {}
+    seen, scales = {}, []
     fake = types.ModuleType("atom.model_ops.mla_fused.fused_kup_qpe")
     fake.kup_qpe_fused = lambda **kwargs: seen.update(kwargs)
     monkeypatch.setitem(sys.modules, fake.__name__, fake)
-    layer = _layer(q_proj=lambda x, scale: x)
-    x = torch.randn(M, H * (P + R))
+    neox = object()
+    layer = _layer(q_proj=lambda x, scale: scales.append(scale) or x)
+    layer.rotary_emb.is_neox_style = neox
+    x, x_scale = torch.randn(M, H * (P + R)), torch.ones(M, 1)
     k_nope, k_rope = torch.randn(M, L), torch.randn(M, R)
     positions, slots = torch.arange(M), torch.arange(M) + 7
     kv_view, q_out = torch.empty(16, 1, BS, L + R), torch.empty(M, H, L + R)
     W.FusedKupQpe.launch(
         layer,
         x=x,
-        x_scale=None,
+        x_scale=x_scale,
         k_nope=k_nope,
         k_rope=k_rope,
         positions=positions,
@@ -424,6 +459,7 @@ def test_launch_passes_each_tensor_to_its_kernel_argument(monkeypatch):
         slot_mapping=slots,
         q_out=q_out,
     )
+    assert scales == [x_scale]
     q = x.view(M, H, P + R)
     assert torch.equal(seen["q_nope"], q[..., :P].transpose(0, 1))
     assert torch.equal(seen["q_pe"], q[..., P:])
@@ -436,19 +472,19 @@ def test_launch_passes_each_tensor_to_its_kernel_argument(monkeypatch):
     assert seen["positions"] is positions and seen["q_out"] is q_out
     assert seen["cos"] is layer.rotary_emb.cos_cache
     assert seen["sin"] is layer.rotary_emb.sin_cache
-    assert seen["k_scale"] is layer._k_scale and seen["is_neox"] is True
+    assert seen["k_scale"] is layer._k_scale and seen["is_neox"] is neox
 
 
 def test_diagnostics_log_each_reason_once(monkeypatch):
     rows = []
     monkeypatch.setattr(W, "_kup_qpe_logged", set())
     monkeypatch.setattr(W, "logger", SimpleNamespace(info=lambda *a: rows.append(a)))
-    for reason in ("query/cache dtype must be matching FP8", "prefill", "eligible"):
+    for reason in ("query/cache dtype must be matching FP8", "query replication", "eligible"):
         W._log_kup_qpe(reason, 64)
         W._log_kup_qpe(reason, 128)
     assert [row[-1] for row in rows] == [
         "query/cache dtype must be matching FP8",
-        "prefill",
+        "query replication",
         "eligible",
     ]
 

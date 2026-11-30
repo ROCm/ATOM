@@ -120,58 +120,54 @@ class FusedKupQpe(PrestoredQOut):
         kv_cache,
         attn_metadata,
         use_qrep,
-        is_prefill,
     ):
-        reason = "prefill" if is_prefill else None
-        if reason is None and self.eligible(layer, q, kv_cache, attn_metadata):
-            kv_view = layer._shuffled_kv_view(kv_cache)
-            if not self._static_checked:
-                self._static_reason = kup_qpe_static_reason(
-                    q_dtype=attn_metadata.dtype_q,
-                    w_k=layer.W_K,
-                    cos_cache=layer.rotary_emb.cos_cache,
-                    sin_cache=layer.rotary_emb.sin_cache,
-                    rope_dim=layer.qk_rope_head_dim,
-                    kv_cache=kv_view,
-                    k_scale=layer._k_scale,
-                )
-                self._static_checked = True
-            reason = self._static_reason or kup_qpe_step_reason(
-                use_qrep=use_qrep,
-                positions=positions,
-                num_tokens=q.shape[0],
-                q_out_row=layer.num_heads
-                * (layer.kv_lora_rank + layer.qk_rope_head_dim),
+        if not self.eligible(layer, q, kv_cache, attn_metadata):
+            return None
+        kv_view = layer._shuffled_kv_view(kv_cache)
+        if not self._static_checked:
+            self._static_reason = kup_qpe_static_reason(
+                q_dtype=attn_metadata.dtype_q,
+                w_k=layer.W_K,
+                cos_cache=layer.rotary_emb.cos_cache,
+                sin_cache=layer.rotary_emb.sin_cache,
+                rope_dim=layer.qk_rope_head_dim,
+                kv_cache=kv_view,
+                k_scale=layer._k_scale,
             )
-            if reason is None:
-                _log_kup_qpe("eligible", q.shape[0])
-                q_out = self.q_out(layer, q, attn_metadata)
-                self.launch(
-                    layer,
-                    x=q,
-                    x_scale=q_scale,
-                    k_nope=k_nope,
-                    k_rope=k_rope,
-                    positions=positions,
-                    kv_view=kv_view,
-                    slot_mapping=attn_metadata.slot_mapping,
-                    q_out=q_out,
-                )
-                return DecodeQ(None, None, q_out, rope_cache_done=True)
+            self._static_checked = True
+        reason = self._static_reason or kup_qpe_step_reason(
+            use_qrep=use_qrep,
+            positions=positions,
+            num_tokens=q.shape[0],
+            q_out_row=layer.num_heads * (layer.kv_lora_rank + layer.qk_rope_head_dim),
+        )
         if reason is not None:
             _log_kup_qpe(reason, q.shape[0])
-        return super().prepare(
+            return super().prepare(
+                layer,
+                q=q,
+                q_scale=q_scale,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                positions=positions,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                use_qrep=use_qrep,
+            )
+        _log_kup_qpe("eligible", q.shape[0])
+        q_out = self.q_out(layer, q, attn_metadata)
+        self.launch(
             layer,
-            q=q,
-            q_scale=q_scale,
+            x=q,
+            x_scale=q_scale,
             k_nope=k_nope,
             k_rope=k_rope,
             positions=positions,
-            kv_cache=kv_cache,
-            attn_metadata=attn_metadata,
-            use_qrep=use_qrep,
-            is_prefill=is_prefill,
+            kv_view=kv_view,
+            slot_mapping=attn_metadata.slot_mapping,
+            q_out=q_out,
         )
+        return DecodeQ(None, None, q_out, rope_cache_done=True)
 
     @staticmethod
     def launch(

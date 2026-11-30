@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Byte-exact comparisons against the two production calls, on gfx1250.
 
-Run with pytest on the ROCm host. CPU CI reports these as pending/skipped;
+Run with pytest in a gfx1250 container. CPU CI skips them;
 the gate and head-projection tests in the sibling file run on CPU.
 """
 

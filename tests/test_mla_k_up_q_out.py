@@ -318,4 +318,4 @@ def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
     result = layer.forward_impl(x, torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2))
     assert result is q_out
-    assert seen["writer_kwargs"]["is_prefill"] is False
+    assert seen["writer_kwargs"]["attn_metadata"] is metadata
