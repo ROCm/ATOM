@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """``SparseMHAPagedAttentionImpl._fused_index_select``: when a decode step lets the NVFP4
-attention select its own top-16 (ATOM_M3_FUSED_INDEX_SELECT) and when it keeps scorer + selector.
+attention select its own top-16 and when it keeps scorer + selector.
 """
 
 import sys
@@ -17,7 +17,6 @@ try:
     from atom.model_ops import attention_mha
     from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
     from atom.model_ops.minimax_m3 import index_topk
-    from atom.utils import envs
 except ImportError as exc:  # no aiter on a CPU-only runner
     skip_if_dependency_missing(exc, "atom.model_ops.attention_mha")
 
@@ -59,9 +58,8 @@ def _call(impl, rows, md):
     return SparseMHAPagedAttentionImpl._fused_index_select(impl, rows, md)
 
 
-def _probe(monkeypatch, flag=True, supported=True, kv="nvfp4"):
+def _probe(monkeypatch, supported=True, kv="nvfp4"):
     _aiter_module(monkeypatch, supported)
-    monkeypatch.setattr(envs, "ATOM_M3_FUSED_INDEX_SELECT", flag, raising=False)
     return SparseMHAPagedAttentionImpl._probe_decode_select(
         SimpleNamespace(kv_cache_dtype=kv)
     )
@@ -93,7 +91,7 @@ def test_probe_binds_aiter_check(monkeypatch):
 
 @pytest.mark.parametrize(
     "kw",
-    [{"flag": False}, {"supported": False}, {"kv": "fp4"}, {"kv": "bf16"}],
+    [{"supported": False}, {"kv": "fp4"}, {"kv": "bf16"}],
 )
 def test_probe_off(monkeypatch, kw):
     assert _probe(monkeypatch, **kw) is None

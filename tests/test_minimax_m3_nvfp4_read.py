@@ -264,7 +264,7 @@ def test_decode_select_and_attend(lens, S, heads, gs):
     ],
 )
 def test_fused_decode_select_matches_unfused(lens, S, heads):
-    """ATOM_M3_FUSED_INDEX_SELECT: the scorer alone feeding ``sparse_pa_nvfp4_decode(index_score=)``
+    """Fused index select: the scorer alone feeding ``sparse_pa_nvfp4_decode(index_score=)``
     (the producer layer) selects the same blocks and attends to the same output as scorer +
     selector, and the ``topk_idx`` it leaves behind is what a skip-index (reuse) layer attends with.
     """

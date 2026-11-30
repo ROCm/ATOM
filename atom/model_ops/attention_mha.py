@@ -1369,7 +1369,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # The selection's block-table shape follows the KV layout: one page-128 page a
         # block for MXFP4 KV, the page-16 SHUFFLE defaults otherwise.
         self._select_page_kwargs = {}
-        # ATOM_M3_FUSED_INDEX_SELECT: read the flag and probe aiter once here, not per step
+        # Feature-detect aiter's fused NVFP4 decode select once here, not per step
         self._decode_select_supported = self._probe_decode_select()
         if self.kv_cache_dtype == "fp4":
             from atom.model_ops.minimax_m3.mxfp4_pages import Mxfp4KvLayout
@@ -2006,10 +2006,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
     def _probe_decode_select(self):
-        """aiter's ``decode_select_supported`` when ``ATOM_M3_FUSED_INDEX_SELECT`` is set on an
-        NVFP4 KV cache and the installed aiter has the fused selection, else None. Bound once
-        in ``__init__``: the flag and the import are not read on the decode hot path."""
-        if not envs.ATOM_M3_FUSED_INDEX_SELECT or self.kv_cache_dtype != "nvfp4":
+        """aiter's ``decode_select_supported`` on an NVFP4 KV cache when the installed aiter has
+        the fused selection (ROCm/aiter#8575), else None. Default-on and feature-detected: bound
+        once in ``__init__`` (not read on the decode hot path), and an aiter without the op falls
+        back to the scorer + selector chain. The per-step shape gate is ``_fused_index_select``.
+        """
+        if self.kv_cache_dtype != "nvfp4":
             return None
         try:
             from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_decode import (
@@ -2020,9 +2022,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return decode_select_supported
 
     def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
-        """Whether this decode step lets the NVFP4 attention select the top-16 itself
-        (``ATOM_M3_FUSED_INDEX_SELECT``): one-GPU NVFP4 index, a row count aiter measured
-        it at, an aiter that has ``index_score=``. Anything else keeps scorer + selector.
+        """Whether this decode step lets the NVFP4 attention select the top-16 itself:
+        one-GPU NVFP4 index, a row count aiter measured it at, an aiter that has
+        ``index_score=``. Anything else keeps scorer + selector.
         """
         if (
             self._decode_select_supported is None
