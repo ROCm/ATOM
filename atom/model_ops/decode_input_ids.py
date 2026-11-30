@@ -39,9 +39,16 @@ each request's own span keeps that unexpressible.
 import torch
 import triton
 import triton.language as tl
-from aiter.ops.triton.utils.fast_launch import fast_launch
 
 from atom.utils.decorators import mark_trace
+
+try:
+    from aiter.ops.triton.utils.fast_launch import fast_launch
+except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
+
+    def fast_launch(kernel, **_):
+        return kernel
+
 
 NEW_SEQUENCE = -1
 """`src[i]` for a request whose anchor is already staged from the host.

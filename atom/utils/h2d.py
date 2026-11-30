@@ -196,7 +196,7 @@ class PublicationOwner:
                 raise PublicationError("publication on the wrong device")
             # `begin` / `resume` checked that this epoch's stream is not
             # capturing, so a publish only checks it is still on that stream.
-            # The runner seals an epoch (`finish`) before it captures on it.
+            # A capture starts only on a sealed epoch (`check_sealed`).
             if self._get_current_stream is not None:
                 same_stream = (
                     self._get_current_stream(self.device.index)[0] == self._stream_id
@@ -232,6 +232,13 @@ class PublicationOwner:
             group._header_busy = False
             group._after_publish = []
         self._state = "active"
+
+    def check_sealed(self):
+        """Raise inside an open epoch. A graph capture calls it once before it
+        starts: captured there, a publish would record the epoch's host
+        metadata as it stands."""
+        if self._state == "active":
+            raise PublicationError("seal the epoch (finish) before graph capture")
 
     def finish(self):
         """Seal preparation and cover every queued source read."""
