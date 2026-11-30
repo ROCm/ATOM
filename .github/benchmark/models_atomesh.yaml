@@ -2645,7 +2645,12 @@ models:
               ATOM_ENABLE_PREFILL_DELAYER: "0"
             prefill:
               <<: *dsv41f_p_env
-              MOONCAKE_STORE_OWNERS: "1:1024:rdma7"
+              # 1 TiB as two owners of 512 GiB, one a NUMA node: one owner of
+              # 1 TiB bound to NUMA1 could not register its memory on rdma7
+              # (run 46386657944: ENOMEM; a node has about 1.5 TiB a NUMA node
+              # and an owner above 832 GiB may not register on an ionic NIC).
+              # rdma6 and rdma7 are on NUMA1 and no prefill rank uses them.
+              MOONCAKE_STORE_OWNERS: "0:512:rdma6;1:512:rdma7"
             decode: *dsv41f_d_8gpu_dep_env
           decode:
             <<: *dsv41f_d_dep4
