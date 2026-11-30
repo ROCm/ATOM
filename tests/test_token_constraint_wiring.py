@@ -181,7 +181,7 @@ def test_the_argmax_heads_ids_skip_the_sampler(monkeypatch, ids_head):
     runner = _postprocess_runner({10: (3,), 11: (1,)}, None)
     sampler = mock.Mock(return_value=torch.tensor([3, 1], dtype=torch.int32))
     runner.sampler = mod.GreedyIdsOrSample(sampler)
-    prepare = mock.Mock(return_value=({10: (3,), 11: (1,)}, None))
+    prepare = mock.Mock(return_value=({10: (3,), 11: (1,)}, None, None))
     runner.tokenID_processor.prepare_sampled_ids = prepare
     head = torch.tensor([3.0, 1.0, 2.0]) if ids_head else torch.eye(4)[[3, 1, 2]]
     fc = SimpleNamespace(spec_decode_metadata=None)
