@@ -19,8 +19,9 @@ returns None and the caller keeps ``tgemm.mm``. Used by ``ParallelLMHead`` for t
 LM head alike (the draft shares the target's head).
 
 The wide head (kernels/lm_head_wide_gfx1250.hip, ``lm_head_wide_launch``) serves the replicated full-vocabulary head
-of a DP decode rank (TP1) at up to 112 rows (a verify's 8 rows a request, the draft's 7): the same chained-K WMMA
-arithmetic, blocks of 16-row groups of w a wave over 1-7 token tiles of 16, x streamed through a CTA-shared TDM ring.
+of a DP decode rank (TP1) at up to 128 rows (a verify's 8 rows a request, the draft's 7): the same chained-K WMMA
+arithmetic, blocks of 16-row groups of w a wave over 1-7 token tiles of 16 (8 tiles: a wave pair shares a block and
+splits the tiles), x streamed through a CTA-shared TDM ring.
 Served on ``WIDE_SHAPES`` at ``WIDE_ROWS``, where it was checked bit-identical to ``tgemm.mm`` (the gluon a16w16
 kernel there) and measured faster.
 """
@@ -48,9 +49,10 @@ MEASURED_SHAPES = frozenset({(50016, 6144)})
 # The wide head's (N, K) shapes and row range, as measured (MI455X, one run, graphs of 10 interleaved with tgemm.mm and
 # with the gluon config of GEMM-A16W16-N=200064-K=6144.json): bit-identical to tgemm.mm at M = 1..128, faster than
 # that config at M = 1..112 (-28 us at M 1, -53..-78 at 7-16, -89..-115 at 21-32, -69..-87 at 40-64, -154..-159 at
-# 70-80, -102..-108 at 84-96, -80..-85 at 98-112), slower at 128 (+14 us), so M 113..128 keeps tgemm.mm.
+# 70-80, -102..-108 at 84-96, -80..-85 at 98-112); at M 113..128 the wave-pair kernel (11-29) is -34..-49 us
+# against that config.
 WIDE_SHAPES = frozenset({(200064, 6144)})
-WIDE_ROWS = (1, 112)
+WIDE_ROWS = (1, 128)
 # A/B switch (read at call time; a module attribute, not an env flag): False keeps tgemm.mm.
 _STREAM = True
 # Calls served, counted per call (a graph recording counts its captures).

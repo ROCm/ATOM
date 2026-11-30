@@ -220,6 +220,199 @@ __global__ __launch_bounds__((NW + 1) * 32, 1) void lm_head_wide_kernel(const __
   }
 }
 
+// Wave pairs: the two waves of a pair share one block of RG groups (one w ring a pair, each wave streaming half the
+// block's rows into the shared slot) and split the token tiles, wave 2v takes tiles [0, MTA) and wave 2v + 1 tiles
+// [MTA, MT), MTA = (MT + 1) / 2. A wave then reads RG w and about MT / 2 x fragments a 32-wide chunk for RG x MT / 2
+// WMMAs: fewer LDS reads a WMMA at the same accumulators and ring LDS a wave as the RG / 2-group single wave. Every
+// logit is still one f32 chain over K from 0 in 32-wide chunks and one RNE cast: the same bytes.
+template <int MT, int RG, int NW, int WS, int XS>
+struct CfgPair {
+  static constexpr int X_SLOT = MT * 16 * PITCH;
+  static constexpr int W_SLOT = RG * 16 * PITCH;  // a pair's slot
+  static constexpr int LDS = (XS * X_SLOT + (NW / 2) * WS * W_SLOT) * 2;
+  static_assert(NW % 2 == 0 && RG % 2 == 0 && MT >= 2, "pairs of waves over an even group block");
+  static_assert(LDS <= 327680, "LDS");
+};
+
+// One step of a pair wave: its NTT token tiles (x rows from xs, tile 0 = the wave's first) x the block's RG groups
+// (w rows from ws), the fenced read-ahead pipeline of lm_head_wide_kernel.
+template <int NTT, int RG, int PD, int MTA>
+__device__ __forceinline__ void pair_step(f32x8 (&acc)[RG][MTA], const unsigned short* xs, const unsigned short* ws,
+                                          int col) {
+  constexpr int NT = KB / 32 * NTT;
+  constexpr int PE = PD < NTT ? PD : NTT;
+  bf16x16 wb[2][RG], xb[PE + 1];
+  auto read_w = [&](int j) {
+#pragma unroll
+    for (int r = 0; r < RG; ++r)
+      wb[j & 1][r] = make_op(*(const u32x4*)(ws + r * 16 * PITCH + 32 * j),
+                             *(const u32x4*)(ws + r * 16 * PITCH + 32 * j + 16));
+  };
+  auto read_x = [&](int tau) {
+    const unsigned short* xr = xs + ((tau % NTT) * 16 + col) * PITCH + 32 * (tau / NTT);
+    xb[tau % (PE + 1)] = make_op(*(const u32x4*)xr, *(const u32x4*)(xr + 16));
+  };
+  read_w(0);
+#pragma unroll
+  for (int tau = 0; tau < PE; ++tau) read_x(tau);
+  __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+  for (int tau = 0; tau < NT; ++tau) {
+    const int f = tau + PE;
+    if (f < NT) {
+      if (f % NTT == 0) read_w(f / NTT);
+      read_x(f);
+    }
+#pragma unroll
+    for (int r = 0; r < RG; ++r)
+      acc[r][tau % NTT] = __builtin_amdgcn_wmma_f32_16x16x32_bf16(false, wb[(tau / NTT) & 1][r], false,
+                                                                 xb[tau % (PE + 1)], (short)0, acc[r][tau % NTT],
+                                                                 false, false);
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <int MT, int RG, int NW, int WS, int XS, int PD>
+__global__ __launch_bounds__((NW + 1) * 32, 1) void lm_head_wide_pair_kernel(const __bf16* __restrict__ x, int m,
+                                                                             long ldx, const __bf16* __restrict__ w,
+                                                                             int n, int k, __bf16* __restrict__ out,
+                                                                             long ldo) {
+  using C = CfgPair<MT, RG, NW, WS, XS>;
+  constexpr int NP = NW / 2, MTA = (MT + 1) / 2, MTB = MT - MTA, HR = RG / 2;
+  extern __shared__ __attribute__((aligned(16))) char lds[];
+  unsigned short* xl = (unsigned short*)lds;
+  unsigned short* wl = (unsigned short*)(lds + XS * C::X_SLOT * 2);
+  const int tid = threadIdx.x, lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int G = n >> 4;
+  const int cg0 = (int)(((long)blockIdx.x * G) / gridDim.x);
+  const int cg1 = (int)(((long)(blockIdx.x + 1) * G) / gridDim.x);
+  const int cnt = cg1 - cg0;
+  // The CTA's groups in blocks of RG consecutive ones, dealt round-robin to the pairs: pair v's pass p is block
+  // v + p * NP; each wave of the pair streams its half (HR groups) of the block's rows.
+  const bool loader = wave == NW;
+  const int pair = wave >> 1, half = wave & 1;
+  const int nblk = (cnt + RG - 1) / RG;
+  const int passes = (nblk + NP - 1) / NP;
+  const int nkb = k / KB;
+  const int steps = passes * nkb;
+  const unsigned xl_lds = (unsigned)reinterpret_cast<__UINTPTR_TYPE__>(xl);
+  unsigned short* ring = wl + (loader ? 0 : pair) * WS * C::W_SLOT;
+  const unsigned ring_lds = (unsigned)reinterpret_cast<__UINTPTR_TYPE__>(ring + half * HR * 16 * PITCH);
+
+  auto block_g = [&](int p) { return cg0 + (pair + p * NP) * RG; };
+  auto block_n = [&](int p) {
+    const int b = cg1 - block_g(p);
+    return b < 0 ? 0 : (b > RG ? RG : b);
+  };
+  auto half_n = [&](int p) {  // valid groups of this wave's half of block p
+    const int b = block_n(p) - half * HR;
+    return b < 0 ? 0 : (b > HR ? HR : b);
+  };
+  auto issue_x = [&](int s) {
+    WinX<MT * 16> win = opus::make_tdm<WinX<MT * 16>>(xl_lds, x, (opus::u32_t)k, (opus::u32_t)m, (opus::u64_t)ldx,
+                                                      (opus::u32_t)((s % nkb) * KB), 0u);
+    win.set_tile_dim1((opus::u32_t)m);
+    win.async_load((opus::u32_t)((s % XS) * C::X_SLOT));
+  };
+  auto issue_w = [&](int s) {
+    const int p = s / nkb, hn = half_n(p);
+    if (hn == 0) return;
+    WinW<HR * 16> win = opus::make_tdm<WinW<HR * 16>>(ring_lds, w + (size_t)(block_g(p) + half * HR) * 16 * k,
+                                                      (opus::u32_t)k, (opus::u32_t)(hn * 16), (opus::u64_t)k,
+                                                      (opus::u32_t)((s % nkb) * KB), 0u);
+    win.set_tile_dim1((opus::u32_t)(hn * 16));
+    win.async_load((opus::u32_t)((s % WS) * C::W_SLOT));
+  };
+  // A pair's w slot is read by both waves, so (as the loader with x) a wave refills the slot of step s - 1 only
+  // after step s's barrier: at step s's wait it has issued w through max(WS - 1, s + WS - 2).
+  auto issued_after = [&](int s) {
+    if (loader) {
+      int last = s + XS - 2 > XS - 1 ? s + XS - 2 : XS - 1;
+      if (last > steps - 1) last = steps - 1;
+      return last - s;
+    }
+    int last = s + WS - 2 > WS - 1 ? s + WS - 2 : WS - 1;
+    if (last > steps - 1) last = steps - 1;
+    int c = 0;
+    for (int t = s + 1; t <= last; ++t) c += half_n(t / nkb) > 0;
+    return c;
+  };
+
+  if (loader) {
+    for (int s = 0; s < XS && s < steps; ++s) issue_x(s);
+  } else {
+    for (int s = 0; s < WS && s < steps; ++s) issue_w(s);
+  }
+
+  const int col = lane & 15, h = lane >> 4;
+  const int t0 = half ? MTA : 0;  // this wave's first token tile
+  f32x8 acc[RG][MTA];
+#pragma unroll
+  for (int r = 0; r < RG; ++r)
+#pragma unroll
+    for (int t = 0; t < MTA; ++t) acc[r][t] = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+
+  for (int s = 0; s < steps; ++s) {
+    const int after = issued_after(s);
+    if (after >= 2) {
+      __builtin_amdgcn_s_wait_tensorcnt(2);
+    } else if (after == 1) {
+      __builtin_amdgcn_s_wait_tensorcnt(1);
+    } else {
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    }
+    // x slot s and both halves of the pair's w slot s visible; every wave done with step s - 1
+    __syncthreads();
+    if (loader) {
+      if (s >= 1 && s - 1 + XS < steps) issue_x(s - 1 + XS);
+      continue;
+    }
+    if (s >= 1 && s - 1 + WS < steps) issue_w(s - 1 + WS);  // the slot both waves finished at step s - 1
+    const int p = s / nkb, q = s % nkb, nb = block_n(p);
+    if (nb > 0) {
+      const unsigned short* xs = xl + (s % XS) * C::X_SLOT + 8 * h + t0 * 16 * PITCH;
+      const unsigned short* ws = ring + (s % WS) * C::W_SLOT + col * PITCH + 8 * h;
+      // Stale LDS rows (tokens past m, groups past nb) only feed outputs that are never stored.
+      if (half == 0) {
+        pair_step<MTA, RG, PD, MTA>(acc, xs, ws, col);
+      } else {
+        pair_step<MTB, RG, PD, MTA>(acc, xs, ws, col);
+      }
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      if (q == nkb - 1) {
+        const int ntt = half ? MTB : MTA;
+#pragma unroll
+        for (int r = 0; r < RG; ++r) {
+          const int g = block_g(p) + r;
+#pragma unroll
+          for (int t = 0; t < MTA; ++t) {
+            const int tok = (t0 + t) * 16 + col;
+            if (t < ntt && r < nb && tok < m)
+              *(u32x4*)(out + tok * ldo + (long)g * 16 + 8 * h) =
+                  __builtin_bit_cast(u32x4, __builtin_convertvector(acc[r][t], bf16x8));
+            acc[r][t] = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int MT, int RG, int NW, int WS, int XS, int PD>
+static int launch_pair(const void* x, int m, long ldx, const void* w, int n, int k, void* out, long ldo, int ncta,
+                       void* stream) {
+  using C = CfgPair<MT, RG, NW, WS, XS>;
+  static int attr = hipFuncSetAttribute((const void*)lm_head_wide_pair_kernel<MT, RG, NW, WS, XS, PD>,
+                                        hipFuncAttributeMaxDynamicSharedMemorySize, C::LDS) == hipSuccess
+                        ? 0
+                        : -4;
+  if (attr) return attr;
+  hipLaunchKernelGGL((lm_head_wide_pair_kernel<MT, RG, NW, WS, XS, PD>), dim3(ncta), dim3((NW + 1) * 32), C::LDS,
+                     (hipStream_t)stream, (const __bf16*)x, m, ldx, (const __bf16*)w, n, k, (__bf16*)out, ldo);
+  return hipGetLastError() == hipSuccess ? 0 : -5;
+}
+
 template <int MT, int RG, int NW, int WS, int XS, int PD>
 static int launch(const void* x, int m, long ldx, const void* w, int n, int k, void* out, long ldo, int ncta,
                   void* stream) {
@@ -241,8 +434,8 @@ extern "C" int lm_head_wide_launch(const void* x, int m, long ldx, const void* w
                                    int ncta, void* stream) {
   if (m < 1 || m > MMAX || n % 16 || k % KB || k > KMAX || ncta < 1) return -1;
   switch ((m + 15) / 16) {
-    // blocks of 2 groups; 1-5 token tiles over 15-16 waves (4 a SIMD), 6-7 over 11 (registers); 8 tiles: 1 group
-    // over 15 waves (slower than tgemm.mm there: lm_head_stream.py does not serve it)
+    // blocks of 2 groups; 1-5 token tiles over 15-16 waves (4 a SIMD), 6-7 over 11 (registers); 8 tiles over wave
+    // pairs (the single-wave 1-group block was slower than tgemm.mm there)
     case 1: return launch<1, 2, 16, 2, 3, 1>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
     case 2: return launch<2, 2, 16, 2, 3, 2>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
     case 3: return launch<3, 2, 15, 2, 2, 3>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
@@ -250,6 +443,7 @@ extern "C" int lm_head_wide_launch(const void* x, int m, long ldx, const void* w
     case 5: return launch<5, 2, 15, 2, 2, 3>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
     case 6: return launch<6, 2, 11, 2, 2, 5>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
     case 7: return launch<7, 2, 11, 2, 2, 5>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
-    default: return launch<8, 1, 15, 3, 2, 8>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
+    // 8 tiles: wave pairs of one 2-group block over 12 waves, 4 + 4 tiles a pair (lm_head_wide_pair_kernel)
+    default: return launch_pair<8, 2, 12, 2, 2, 3>(x, m, ldx, w, n, k, out, ldo, ncta, stream);
   }
 }
