@@ -49,12 +49,12 @@ class CapabilityProviderMixin:
             features.add("vocab_masking")
         if self._holds_fp8_weights():
             features.add("fp8_weight_update")
-        # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
-        # caller has one place to ask what this ATOM supports.
-        features.add("pause_generation")
         # collective_rpc("model.<method>"): the methods a model class lists in its
         # COLLECTIVE_RPC_METHODS.
         features.add("model_rpc")
+        # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
+        # caller has one place to ask what this ATOM supports.
+        features.add("pause_generation")
         # A weight sync that rewrites this model in place (direct, SHM, IPC),
         # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
         # startup, and refuses a sync these rule out with the reason.
