@@ -26,7 +26,12 @@ def _fused(monkeypatch, impl, *, eplb, switch, transport, backend="auto", ep=Tru
     monkeypatch.setattr(topk.envs, "ATOM_FUSE_SHARED_EXPERT", switch)
     monkeypatch.setattr(topk.envs, "ATOM_DISABLE_MORI_EP", False)
     monkeypatch.setattr(topk.envs, "ATOM_MORI_V2", transport != "v1")
-    monkeypatch.setattr(impl.mori_v2, "_MEGA_STAGE1_FUSED", transport == "v2 compact")
+    # MegaMoE's own answer, stated: its compact plan takes LOCAL_REPLICA rows.
+    monkeypatch.setattr(
+        impl.mori_v2,
+        "accepts_local_replica_shared_expert",
+        lambda: transport == "v2 compact",
+    )
     # Stated, not inherited: the gate asks whether MoRI is importable.
     monkeypatch.setattr(topk, "_has_module", lambda name: True)
     config = atom_config_double(

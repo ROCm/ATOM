@@ -39,6 +39,17 @@ def use_mori_low_latency(requested: bool, internode: bool) -> bool:
     return requested
 
 
+def accepts_local_replica_shared_expert() -> bool:
+    """Whether MoRI's EP dispatch takes a fused LOCAL_REPLICA shared expert's
+    rows. v1's does; under ATOM_MORI_V2 MegaMoE dispatches, and answers."""
+    if not envs.ATOM_MORI_V2:
+        return True
+    # Imported here: the module reads and checks the MegaMoE settings at import.
+    from atom.model_ops.fused_moe import mori_v2_prepare_finalize
+
+    return mori_v2_prepare_finalize.accepts_local_replica_shared_expert()
+
+
 class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
     """
     Prepare/Finalize using MoRI kernels.

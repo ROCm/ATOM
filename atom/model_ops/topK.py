@@ -39,9 +39,8 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # different mechanism, and an explicitly selected RCCL/none backend must
     # not be inferred from the mere presence of the ``mori`` Python package.
     # EPLB always fuses: its shared expert is an ordinary routed expert.
-    # Otherwise it is a LOCAL_REPLICA, fused when the env asks, except on
-    # MegaMoE's MoRI dispatch, which gives wrong output for its rows
-    # (ROCm/aiter#8734); the compact dispatch fuses it.
+    # Otherwise it is a LOCAL_REPLICA, fused when the env asks and the
+    # selected dispatch takes its rows.
     requested_all2all = getattr(config, "moe_all2all_backend", "auto")
     mori_selected = (
         requested_all2all in {"auto", "mori"}
@@ -54,7 +53,10 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         and config.enable_dp_attention
         and config.enable_expert_parallel
         and not getattr(config, "eplb_enable", False)
-        and (not envs.ATOM_FUSE_SHARED_EXPERT or _on_mega_mori_dispatch())
+        and not (
+            envs.ATOM_FUSE_SHARED_EXPERT
+            and _dispatch_accepts_local_replica_shared_expert()
+        )
     ):
         return False
 
@@ -110,16 +112,15 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     return True
 
 
-def _on_mega_mori_dispatch() -> bool:
-    """MoRI v2 with MegaMoE dispatching on mori rather than its compact plan."""
-    if not envs.ATOM_MORI_V2:
-        return False
-    # Imported here: the module reads and checks the MegaMoE settings at import.
-    from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
-        uses_compact_dispatch,
+def _dispatch_accepts_local_replica_shared_expert() -> bool:
+    """Whether the selected EP dispatch (MoRI's: the gate asks only there)
+    takes LOCAL_REPLICA shared-expert rows. The transport answers, imported on
+    that path only."""
+    from atom.model_ops.fused_moe.mori_prepare_finalize import (
+        accepts_local_replica_shared_expert,
     )
 
-    return not uses_compact_dispatch()
+    return accepts_local_replica_shared_expert()
 
 
 @torch_compile_guard()
