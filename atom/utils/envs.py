@@ -248,17 +248,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
     # can receive chunked transfer (`chunked_receive`), so no D gets chunked
     # metadata it cannot serve and no model needs a per-deployment opt-out.
-    # P then answers at DP dispatch with chunked-transfer metadata (line 1 of
-    # an NDJSON body) and ends the body when the prefill ends (line 2), so the
-    # router keeps P's load guard for the whole prefill. Default 0 (never
-    # offer: legacy relay for every pair); the ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE
-    # follow-up turns it on by default with its own GPU A/B.
-    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "0"),
-    # With early handoff: let an early request allocate its source before D's
-    # write request arrives when P's pool provably keeps room for every
-    # registered chunked request (see MooncakeConnectorScheduler.
-    # _may_allocate_before_d). 0 = always wait for D (the D-first gate); kept
-    # for A/B only.
+    # P then answers with chunked-transfer metadata (line 1 of an NDJSON body)
+    # when its scheduler first schedules the request's prefill, not while the
+    # request queues on P, and ends the body when the prefill ends (line 2),
+    # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
+    # never offer (legacy relay for every pair).
+    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # With early handoff: let an early request allocate its source (and so be
+    # answered) before D's write request arrives when P's pool provably keeps
+    # room for every registered chunked request (see MooncakeConnectorScheduler.
+    # _may_allocate_before_d). 0 = always wait for D (the D-first gate, which
+    # answers the request when it first reaches the gate); kept for A/B only.
     "ATOM_PD_EARLY_HANDOFF_SPECULATIVE": lambda: _flag_env(
         "ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "1"
     ),

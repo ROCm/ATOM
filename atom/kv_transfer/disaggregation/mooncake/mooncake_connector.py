@@ -42,6 +42,10 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     chunked_topology_supported,
 )
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
+from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+    EarlyAnswerSender,
+    early_answer_address,
+)
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -450,6 +454,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # (`_chunked_waiting`), as (-prompt pages, id); stale entries are
         # dropped lazily when they reach the top.
         self._waiting_pages: list[tuple[int, Any]] = []
+        # Early requests whose front end was told to answer the router
+        # (`_answer`); from then on D may reserve pages for them.
+        self._answered: set[ReqId] = set()
+        self._early_answer = (
+            EarlyAnswerSender(early_answer_address(self.base_handshake_port))
+            if early_handoff
+            else None
+        )
         self._chunked_receiving: dict[ReqId, Sequence] = {}
         self._chunked_admission_timeout_s = float(
             kv_transfer_config.get("chunked_admission_timeout_s", 300)
@@ -639,6 +651,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if previous_waiting is not None:
             self._chunked_waiting[seq.id] = previous_waiting
             self._note_waiting(seq)
+        elif (
+            not already_claimed
+            and (seq.kv_transfer_params or {}).get("pd_early_handoff")
+            and seq.id in self._answered
+        ):
+            # Answered when this allocation was made, so D may reserve it now:
+            # it waits registered, as a request answered at the gate does.
+            self._register_waiting(seq, time.monotonic())
         if was_ready:
             self._chunked_ready.add(seq.id)
 
@@ -654,6 +674,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                     seq.id in self._chunked_ready,
                 ),
             )
+            if (seq.kv_transfer_params or {}).get(
+                "pd_early_handoff"
+            ) and seq.id not in self._answered:
+                # P schedules its prefill now: answer the router, so D
+                # reserves its pages while P computes.
+                self._answer(seq)
         d_reported = seq.id in self._chunked_ready
         self._chunked_waiting.pop(seq.id, None)
         self._chunked_ready.discard(seq.id)
@@ -766,6 +792,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._chunked_waiting.pop(seq.id, None)
             self._chunked_ready.discard(seq.id)
             self._forget_early_source(seq.id)
+            if params.get("pd_early_handoff"):
+                self._answered.discard(seq.id)
             if aborted:
                 # Its cancellation is queued below. A finished source keeps
                 # its pin until D reaches P or the worker reports it safe.
@@ -893,14 +921,20 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return True  # Already admitted; e.g. resuming a MultiConnector load.
         if seq.status == SequenceStatus.ABORTED:
             return False
+        if params.get("pd_early_handoff") and seq.id not in self._answered:
+            # Not answered yet, so D knows nothing of it: nothing is
+            # registered and no admission clock runs.
+            if self._may_allocate_before_d(seq):
+                return True  # answered once allocated (`update_state_after_alloc`)
+            if self._pins_can_admit(seq):
+                # The rule admits it once this P's own pins drain; D holds
+                # nothing for it meanwhile.
+                return False
+            # The D-first gate: D must learn of it before P allocates it.
+            self._answer(seq)
         now = time.monotonic()
         if seq.id not in self._chunked_waiting:
-            self._chunked_waiting[seq.id] = (
-                seq,
-                now + self._chunked_admission_timeout_s,
-            )
-            self._pending_chunked_admissions[seq.id] = params["transfer_id"]
-            self._note_waiting(seq)
+            self._register_waiting(seq, now)
         _, deadline = self._chunked_waiting[seq.id]
         if self._expire_chunked_admission(seq, deadline, now):
             return False
@@ -911,30 +945,70 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Otherwise it waits for D's write request (the gate).
         return self._may_allocate_before_d(seq)
 
+    def _register_waiting(self, seq: Sequence, now: float) -> None:
+        """Wait for D's write request: start the admission clock and register
+        the transfer with the worker, which reports D's arrival."""
+        self._chunked_waiting[seq.id] = (
+            seq,
+            now + self._chunked_admission_timeout_s,
+        )
+        self._pending_chunked_admissions[seq.id] = seq.kv_transfer_params["transfer_id"]
+        self._note_waiting(seq)
+
+    # ------------------------------------------------- answering at schedule
+    #
+    # P answers the router (NDJSON line 1) for an early request when its
+    # scheduler first schedules the request's prefill, not at DP dispatch: when
+    # it allocates the source (`update_state_after_alloc`), or, where P may not
+    # allocate before D at all, when the D-first gate first holds it. Until
+    # then D knows nothing of the request, so a request queued behind P's own
+    # work makes D reserve no pages and starts neither P's admission clock
+    # (`chunked_admission_timeout_s`) nor the worker's lookup clock
+    # (PREFILL_LOOKUP_TIMEOUT, which starts at D's write request). The answer
+    # itself travels to the front end over `early_answer` (P/D-owned; the
+    # engine loops and the request outputs carry nothing for it).
+
+    def _answer(self, seq: Sequence) -> None:
+        """Let `seq`'s front end answer the router now. The transfer is
+        registered with the worker at once, so D's arrival is reported."""
+        transfer_id = seq.kv_transfer_params["transfer_id"]
+        self._answered.add(seq.id)
+        self._pending_chunked_admissions[seq.id] = transfer_id
+        if self._early_answer is not None:
+            self._early_answer.send(transfer_id)
+
+    def _pins_can_admit(self, seq: Sequence) -> bool:
+        """Whether the rule admits `seq` without D once this P's pins drain:
+        P may allocate before D, and knows its state slots if `seq` needs one.
+        Otherwise only D's write request can admit it (the gate)."""
+        return self._speculative and not (
+            seq.has_per_req_cache and self._state_slots is None
+        )
+
     # ---------------------------------------------- allocation before D's report
     #
-    # An early request is registered like a gated one (the worker reports D's
-    # arrival, and a write request that arrives while P queues is not expired),
-    # but it may allocate its source before D reserved its pages, so P's
-    # prefill overlaps the router->D->P hop. Such a source waits on D. The
-    # danger is a cycle: P's pool full of sources waiting on D while D's pool
-    # holds reservations for requests P has no room for.
+    # An early request may allocate its source before D reserved its pages,
+    # so P's prefill overlaps the router->D->P hop. Such a source waits on D.
+    # The danger is a cycle: P's pool full of sources waiting on D while D's
+    # pool holds reservations for requests P has no room for.
     #
     # Rule: allocate before D only if, afterwards, the pages pinned that way
     # still leave room in P's pool for the largest other registered chunked
     # request:  pinned + pages(seq) + max_{r registered, r != seq} pages(r)
     # <= pool. Why that suffices: D learns of a request only from P's early
-    # answer, and P answers only after it dispatched the request to this rank,
-    # so every request D can hold pages for against this rank is already
-    # registered here (or allocated, and then it progresses). Sources D has
-    # reserved (and every non-P/D allocation) finish and free on their own, so
-    # P's pool eventually holds only pins, and the room above admits whatever
-    # D reserved. Past the rule the request waits for D (the gate), so P falls
-    # back to D's order exactly when D falls behind. Remaining gap: a larger
-    # request registered after the pins were taken, which D reserves ahead of
-    # a pinned one while every D page waits on P; the worker's lookup timeout
-    # (PREFILL_LOOKUP_TIMEOUT) then cancels the oldest pinned source and D
-    # aborts that request.
+    # answer, and P registers a request when it answers it, so every request D
+    # can hold pages for against this rank is registered here (or allocated,
+    # and then it progresses). Sources D has reserved (and every non-P/D
+    # allocation) finish and free on their own, so P's pool eventually holds
+    # only pins, and the room above admits whatever D reserved. A request the
+    # rule refuses is not answered: it waits for the pins to drain (D reaching
+    # them, or the worker's lookup timeout releasing a finished one), and D
+    # holds nothing for it, so nothing waits on it. Since P answers at
+    # allocation, a registered request is one answered at the gate or one
+    # whose allocation was undone; D therefore reserves only requests P has
+    # allocated or registered, and the old gap (a larger request registered
+    # after the pins were taken, reserved by D ahead of a pinned one) cannot
+    # form.
 
     def _prompt_pages(self, seq: Sequence) -> int:
         return -(-seq.num_prompt_tokens // (self.block_size * self.dcp_size))
