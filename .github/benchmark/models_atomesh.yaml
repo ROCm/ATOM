@@ -2634,6 +2634,52 @@ models:
           name: dsv41f-4p8d-dep4-dep8-mcstore-c384
           concurrency: [384]
 
+        # recipes/DeepSeek-V4.1-Flash-PD.md's c768: a 1 TiB Store, the fine
+        # decode capture table and four API servers on the decode side.
+        - &dsv41f_4p8d_dep8_c768
+          <<: *dsv41f_4p8d_dep8
+          name: dsv41f-4p8d-dep4-dep8-mcstore-c768
+          concurrency: [768]
+          env:
+            common:
+              ATOM_ENABLE_PREFILL_DELAYER: "0"
+            prefill:
+              <<: *dsv41f_p_env
+              MOONCAKE_STORE_OWNERS: "1:1024:rdma7"
+            decode: *dsv41f_d_8gpu_dep_env
+          decode:
+            <<: *dsv41f_d_dep4
+            tp: 8
+            cudagraph: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,56,64,72,80,96,128]"
+            extra_args: "--enable-dp-attention --enable-expert-parallel --moe-backend mega --all2all-backend high-throughput --dp-load-balance least_requests --api-server-count 4"
+
+        # The same two points with the router's KV-events cache-aware routing
+        # in place of the engine's own rank placement: agentic picks the
+        # prefill rank by the KV each rank's device holds (a Store load priced
+        # above any prompt, so a request stays where its prefix is), and the
+        # router sees the Store through its admin port. At c32 the decode is
+        # one Mono rank and the router picks the prefill rank only; at c768 it
+        # also picks the decode rank, by in-flight requests.
+        - <<: *dsv41f_4p8d_tp8
+          name: dsv41f-4p8d-dep4-tp8mono-mcstore-kvev-c32
+          display_topology: 1P1D-DEP4-TP8MONO-MCSTORE-KVEV-2N
+          concurrency: [32]
+          router: &dsv41f_kvev_router
+            policy: cache_aware
+            prefill_policy: agentic
+            decode_policy: least_load
+            kv_events: true
+            kv_storage_weight: 0.6
+            kv_storage_load_cost: 262144
+            extra_args: "--dp-aware-prefill-only"
+
+        - <<: *dsv41f_4p8d_dep8_c768
+          name: dsv41f-4p8d-dep4-dep8-mcstore-kvev-c768
+          display_topology: 1P1D-DEP4-DEP8-MEGA-MCSTORE-KVEV-2N
+          router:
+            <<: *dsv41f_kvev_router
+            extra_args: "--least-load-order requests"
+
         - &dsv41f_agg_tp4
           name: dsv41f-agg-tp4-c1
           topology: agg
