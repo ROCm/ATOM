@@ -747,6 +747,23 @@ class DecodeStage(PipelineStage):
         t0 = _sync_now()
         g = batch.require("geometry")
         mean, std = self.pipeline.video_stats
+        dump_dir = os.environ.get("ATOM_H3_DUMP_DECODE_DIR")
+        if dump_dir and getattr(self.pipeline.ulysses, "is_main", True):
+            # Decode inputs, for offline profiling of the tail (VAE decode + mux).
+            os.makedirs(dump_dir, exist_ok=True)
+            torch.save(
+                {
+                    "denoised_video": batch.require("denoised_video"),
+                    "denoised_audio": batch.require("denoised_audio"),
+                    "geometry": {
+                        k: getattr(g, k)
+                        for k in ("latent_t", "latent_h", "latent_w", "height", "width")
+                    },
+                    "video_stats": self.pipeline.video_stats,
+                    "audio_stats": self.pipeline.audio_stats,
+                },
+                os.path.join(dump_dir, f"{batch.job.job_id}_decode_in.pt"),
+            )
         frames = decode_video_rows(
             self.pipeline.component("video_vae"),
             batch.require("denoised_video"),
