@@ -13,7 +13,10 @@ the whole wave active (``atom.mono.runtime.full_wave``).
 
 K1, K2a and K2b of a layer share the scratch: their regions of one name are
 told apart by the tag ranges their launches take (``peer_layout.POST_TAG0`` /
-``MOE_TAG0``), not by address.
+``MOE_TAG0``), not by address. Their every mailbox access carries the step's
+epoch (``check``'s ``require_epoch``): the runner's step begin zeroes their
+buffers only where the epoch wraps. The standalone compressor's scratch is
+zeroed every step, its mailboxes without the epoch.
 
 The builds checked are a few forms at each width (``variant_jobs``) and every
 build each deployment runs (``deployed_jobs``: its plans, made from the HF
@@ -88,6 +91,10 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
         # an ordinary sharded layer's slices put wqkv_a's x8 into every rank's
         # X8G (``attn_pre.slice_direct_pair``); the norm stage does not run
         regions += [RegionDecl("x8g", P, "k1.slice")]
+    if key.tap_plane >= 0:
+        # a sharded tap layer's slices put the tap's columns into every rank's
+        # TAPG (``attn_pre.slice_input`` / ``slice_direct_pair``)
+        regions += [RegionDecl("tapg", P, "k1.slice")]
     if key.tok_par:
         # every rank's q latent and window rows, gathered in the peer buffer
         regions += [
@@ -210,8 +217,9 @@ def k2b_regions(key: MoeBuild) -> list[RegionDecl]:
     intermediate: an exchange), ug, down (pushing the all-reduce's partials),
     reduce. Down by queue units (``RouteShape.down_y``): ug's MID as tagged pairs in
     place of its flags, and down's units putting DY / SDO that its combine
-    polls (an exchange). Down by unit (``moe.down_by_unit``): ug flags a CTA
-    done (UGC) and every down unit a CTA's (DNF), the combine waiting on all."""
+    polls (an exchange). Down by unit (``moe.down_by_unit``): ug flags a (pick
+    tile, part) done (UGF), a down unit waiting on its tiles' alone, and every
+    down unit a CTA's (DNF), the combine waiting on all."""
     if route_shape(key).down_y:
         handoff = [
             RegionDecl("mid", S, "k2b.ug"),
@@ -221,7 +229,7 @@ def k2b_regions(key: MoeBuild) -> list[RegionDecl]:
         ]
     elif down_by_unit(route_shape(key)):
         handoff = [
-            RegionDecl("ugc", S, "k2b.ug"),
+            RegionDecl("ugf", S, "k2b.ug"),
             RegionDecl("dnf", S, "k2b.down", exchange=True),
         ]
     else:
@@ -265,6 +273,15 @@ def k2_regions(key: k2.LayerPostBuild) -> list[RegionDecl]:
         ]
     else:
         gathered = [RegionDecl("xrdy", S, "k2a.norm")]
+    if key.collapse_out:
+        # K2a's seam F slices and FFN gates flag their outputs, K2b's reduce
+        # reads them past the flags and pushes the collapsed pairs into every
+        # rank's CG (the draft head polls them)
+        gathered += [
+            RegionDecl("fsdone", S, "k2a.slice"),
+            RegionDecl("fgdone", S, "k2a.gate"),
+            RegionDecl("cg", P, "k2b.reduce"),
+        ]
     return [*k2a_regions(key_a, key.shard), *k2b_regions(key_b), *gathered]
 
 
@@ -289,13 +306,13 @@ def check_k1(key: k1.AttnPreBuild) -> None:
     """Trace K1 for ``key`` and check its hand-offs (``ContractError``) and its
     whole-wave reductions (``runtime.full_wave``)."""
     launcher = k1.build_attn_pre(key)
-    record = check_traced(launcher, k1.ABI, k1_regions(key))
+    record = check_traced(launcher, k1.ABI, k1_regions(key), require_epoch=True)
     check_full_wave(launcher, record.whole_wave_reductions)
 
 
 def check_k2(key: k2.LayerPostBuild) -> None:
     launcher = k2.build_layer_post(key)
-    record = check_traced(launcher, k2.ABI, k2_regions(key))
+    record = check_traced(launcher, k2.ABI, k2_regions(key), require_epoch=True)
     check_full_wave(launcher, record.whole_wave_reductions)
 
 
@@ -369,7 +386,7 @@ def check_layer(key: kl.LayerBuild) -> None:
     both = names1 & {d.name for d in k2_regions(key.post)}
     launcher = kl.build_layer(key)
     record = layer_record(trace(launcher, kl.ABI), both)
-    check(record, layer_regions(key, both))
+    check(record, layer_regions(key, both), require_epoch=True)
     check_full_wave(launcher, record.whole_wave_reductions)
 
 
@@ -405,8 +422,12 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     ``_rows_build``), each with its check: each distinct K1, K2 and each
     layer kernel build."""
     jobs = [(check_k1, key) for key in sorted(set(plan.layer_keys(s)), key=repr)]
-    jobs.append((check_k2, plan.post_key(s)))
-    fused = sorted(plan.fused_builds(s).values(), key=repr)
+    posts = sorted(set(plan.stage_post_keys(s)), key=repr)
+    jobs += [(check_k2, post) for post in posts]
+    fused = sorted(
+        (b for post in posts for b in plan.fused_builds(s, post=post).values()),
+        key=repr,
+    )
     return jobs + [(check_layer, build) for build in fused]
 
 

@@ -16,7 +16,13 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from atom.mono.device.ops import CM_DEV, CM_SYS, bf16_pair, memrealtime, rsrc, traced
-from atom.mono.plan.layout import DIAG_WORDS, NUMA_RUN, dual_word
+from atom.mono.plan.layout import (
+    DIAG_WORDS,
+    EPOCH_MASK,
+    NUMA_RUN,
+    STATIC_TAG_BITS,
+    dual_word,
+)
 from atom.mono.plan.trace import Space, note
 from atom.mono.polling import POLL_SLEEP_UNITS
 
@@ -207,10 +213,11 @@ def _pair_word(a, i, pairs=1):
     return (w if a.copy is None else dual_word(w) + a.copy) + a.words()
 
 
-def _noted(a, kind):
-    """Region ``a``'s access recorded; its buffer's base (``Addr.words`` the
-    region's place in it)."""
-    note(a.region, a.space, kind)
+def _noted(a, kind, epoch=None):
+    """Region ``a``'s access recorded (``epoch``: whether the mailbox's tag
+    carries the step's epoch); its buffer's base (``Addr.words`` the region's
+    place in it)."""
+    note(a.region, a.space, kind, epoch)
     return a.base
 
 
@@ -219,21 +226,42 @@ class Mailbox:
 
     Every 32-bit value is stored next to this launch's tag; a consumer
     polls the payload until all tags match, so a hand-off costs one round trip
-    (no store drain, no separate flag). The tag is ``layer + 1``: it tells the
-    layers of one step apart, and the runner zeroes every mailbox at a step's
-    start (``StepMailboxes.begin_step``), so a pair from an earlier step never
-    carries a live tag. A launch that no step begin zeroes for tags its pairs
-    with its own launch's tag instead (``of_launch``). Every address is an
-    ``Addr``, which picks the scope (``Addr.cache_modifier``).
+    (no store drain, no separate flag). The static tag is ``layer + 1``: it
+    tells the layers of one step apart. Either the runner zeroes every
+    mailbox at a step's start (``StepMailboxes.begin_step``), so a pair from
+    an earlier step never carries a live tag, or (``epoch``, the step's count
+    as the step begin wrote it) the tag carries the step's epoch past its
+    static bits, and a pair an earlier step left carries another -- the step
+    begin zeroes the mailboxes only where the epoch wraps. A launch that no
+    step begin zeroes for tags its pairs with its own launch's tag instead
+    (``of_launch``). Every address is an ``Addr``, which picks the scope
+    (``Addr.cache_modifier``).
     """
 
-    def __init__(self, layer, diag=None, region_ids=None):
+    def __init__(self, layer, diag=None, region_ids=None, epoch=None):
         """``diag`` (a debug build): the address of the per-CTA wait records, every
         wait bounded (``_spin_bounded``); ``region_ids``: region name -> the id a
-        record names it by."""
-        self.tag = layer + 1
+        record names it by; ``epoch`` (traced Int32): the step's epoch, into
+        the tag past ``STATIC_TAG_BITS`` (``static_tag``: the tag without
+        it)."""
+        self.static_tag = layer + 1
+        assert (
+            epoch is None
+            or not isinstance(layer, int)
+            or (0 < self.static_tag < 1 << STATIC_TAG_BITS)
+        ), f"static tag {self.static_tag} past {STATIC_TAG_BITS} bits"
+        self.epoch = epoch
+        self.tag = (
+            self.static_tag
+            if epoch is None
+            else fx.Int32(self.static_tag)
+            | ((fx.Int32(epoch) & EPOCH_MASK) << STATIC_TAG_BITS)
+        )
         self.diag = diag
         self.region_ids = region_ids or {}
+
+    def _noted(self, a, kind):
+        return _noted(a, kind, self.epoch is not None)
 
     @classmethod
     def of_launch(cls, tag, diag=None, region_ids=None) -> Mailbox:
@@ -247,7 +275,7 @@ class Mailbox:
     def _store(self, a, w, vec):
         """``vec`` at word ``w`` of region ``a``: a dual region's both copies,
         each a 16-byte-aligned store inside one run."""
-        r, cm = rsrc(_noted(a, "put")), a.cache_modifier
+        r, cm = rsrc(self._noted(a, "put")), a.cache_modifier
         if const_expr(a.copy is None):
             bo.buffer_store(vec, r, w + a.words(), cache_modifier=cm)
         else:
@@ -287,7 +315,9 @@ class Mailbox:
         """Raw 32-bit ``word`` at pair i as (word, tag | code << 16): a 16-bit
         ``code`` in the tag's high half, taken with the word by one
         ``poll_coded`` (no second pair, no second wait). The tag must fit 16
-        bits: a layer's (``layer + 1``), not a launch counter's."""
+        bits: a layer's (``layer + 1``, with the step's epoch past
+        ``STATIC_TAG_BITS``: ``STATIC_TAG_BITS + EPOCH_BITS`` = 16), not a
+        launch counter's."""
         vals = [fx.Int32(word), fx.Int32(self.tag) | (code << 16)]
         self._store(a, _word(a, i, 1), fx.Vector.from_elements(vals, fx.Int32))
 
@@ -305,7 +335,8 @@ class Mailbox:
             v = _spin(load_all, pending)
         else:
             rid = self.region_ids.get(a.region, -1)
-            v = _spin_bounded(load_all, pending, self.diag, rid, index, self.tag)
+            # the record names the wait by the static tag (``static_tag``)
+            v = _spin_bounded(load_all, pending, self.diag, rid, index, self.static_tag)
         if const_expr(between is not None):
             return v, between()
         return v
@@ -317,7 +348,7 @@ class Mailbox:
         launch's in VGPRs and compares once (``poll``'s compare a tag, a lane
         mask each, would hold a large batch's SGPRs)."""
         cms = [a.cache_modifier for a, _, _ in specs]
-        bases = [_noted(a, "poll") for a, _, _ in specs]
+        bases = [self._noted(a, "poll") for a, _, _ in specs]
         tag = self.tag
 
         def load_all():
@@ -371,7 +402,7 @@ class Mailbox:
         lives = [spec[3] if len(spec) > 3 else None for spec in specs]
         specs = [spec[:3] for spec in specs]
         cms = [a.cache_modifier for a, _, _ in specs]
-        bases = [_noted(a, "poll") for a, _, _ in specs]
+        bases = [self._noted(a, "poll") for a, _, _ in specs]
         tag = self.tag
 
         def load_all():

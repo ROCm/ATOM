@@ -46,9 +46,18 @@ def test_tp4_layer_kernel_widths(flash_config, s):
     assert _plan(flash_config, 4).tok_par(s) == (s >= 12 and s % 4 == 0)
 
 
-@pytest.mark.parametrize("tp", [2, 8])
-def test_other_tp_sizes_unchanged(flash_config, tp):
-    # token parallel never paid at TP2; TP8 has no layer-kernel threshold
-    assert tp not in bp.LAYER_TOK_PAR_FROM
-    plan = _plan(flash_config, tp)
+def test_tp2_never_runs_token_parallel(flash_config):
+    # token parallel never paid at TP2
+    assert 2 not in bp.LAYER_TOK_PAR_FROM
+    plan = _plan(flash_config, 2)
     assert not any(plan.tok_par(s) for s in TARGET_WIDTHS if s <= plan.max_rows)
+
+
+@pytest.mark.parametrize("s", range(1, 49))
+def test_tp8_token_parallel_from_its_threshold(flash_config, s):
+    # a multiple of the TP size from the threshold runs token parallel and so
+    # does not shard; of the served widths only 48 rows
+    plan = _plan(flash_config, 8)
+    want = s >= bp.LAYER_TOK_PAR_FROM[8] and s % 8 == 0
+    assert plan.tok_par(s) == want
+    assert plan.shard(s) == (not want)

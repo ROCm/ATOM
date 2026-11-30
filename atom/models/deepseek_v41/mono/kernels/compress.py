@@ -721,6 +721,8 @@ def build_compress(key: CompressBuild):
             "r_w": rsrc(w, key.cols * HIDDEN * 2),
             "r_x": rsrc(x, key.rows * HIDDEN * 2),
             "r_parts": rsrc(parts, parts_bytes(key.rows)),
+            # no epoch: this launch's scratch is zeroed every step (it has no
+            # peer buffer to read the epoch from; ``StepPlan.every_step``)
             "mb": Mailbox(layer),
             "cpf": sreg(scratch, regions["cpf"], "cpf"),
             "css": sreg(scratch, regions["css"], "css"),

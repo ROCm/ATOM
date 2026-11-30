@@ -17,14 +17,24 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     TOPK,
     Dims,
 )
+from atom.mono.device.ops import ld_i32, uniform
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import PeerLayout
 from atom.mono.runtime.step_begin import ZERO_ALIGN
 
 SLICE_COLS = 32  # ``attn_pre.COLS``
-# ``col_gather``'s planes a row: the residual's HC streams, then up to 4 taps
-CG_PLANES = HC + 4
+# ``col_gather``'s planes a row: the residual's HC streams at most
+CG_PLANES = HC
+# TAPG's planes: the DSpark taps a sharded step pushes where they are made
+# (``AttnPreBuild.tap_plane``), at most this many
+TAP_PLANES = 3
 SLICE_PART = 4 * (4 + 2) + 1  # ``attn_pre.PART``: the mixes, then the squares
+
+
+def tapg_pair(plane, tokens: int, t, col):
+    """TAPG's pair of tap ``plane``, row t of ``tokens``, columns col, col +
+    1 (ints or traced values alike)."""
+    return ((plane * tokens + t) * HIDDEN + col) // 2
 
 
 def x8_copy_bytes(tokens: int) -> int:
@@ -35,8 +45,10 @@ def x8_copy_bytes(tokens: int) -> int:
 
 class PeerGroup(Enum):
     """The peer regions by the builds that land pairs in them, in layout
-    order: a step zeroes the regions up to its last group's (``peer_extent``).
-    STEP: every step's; MOE: the mono MoE's (none under ``experts_mega``);
+    order: a step without the epoch (``begin_step``'s ``epoch`` None) zeroes
+    the regions up to its last group's (``peer_extent``); the runner's step
+    zeroes them whole only where the epoch wraps.
+    STEP: every step's, the epoch word first (``EPOCH_AT``); MOE: the mono MoE's (none under ``experts_mega``);
     SHARD: a column-sharded seam's and residual's; TOK_PAR: token-parallel
     K1's; PLAIN: plain words, never zeroed (past every tagged region, so no
     step's zeroed range reaches them, and no tagged pair lies in them)."""
@@ -111,6 +123,9 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
         return pairs if served else 0
 
     return [
+        # the step's epoch word, written by the step begin into this rank's
+        # buffer (``step_epoch``), first: at offset 0 at every width
+        (G.STEP, "epoch", 1, W.SELF),
         # the attention partials, [source] of ``attn_sources`` (a TP rank's
         # parts each); put by the TP ranks, a rank's parts all from this GPU
         (G.STEP, "attn", a.attn_sources * row, W.ATTN),
@@ -148,9 +163,15 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
         # slices' MXFP8 words of x (bf16(x w), no rstd), each word's tag
         # carrying its 32 columns' E8M0 code (``Mailbox.put_coded``)
         (G.SHARD, "x8g", only(not dpa, tokens * HIDDEN // 4), W.ATTN),
-        # a sharded residual's columns gathered (``col_gather``): [row]
-        # [plane][hidden / 2]
+        # a sharded residual's columns gathered (``col_gather``; the draft
+        # head's collapsed rows in plane 0, ``draft_head.gathered_row``, put
+        # by the head or the last stage's K2, ``LayerPostBuild.collapse_out``):
+        # [row][plane][hidden / 2]
         (G.SHARD, "cg", only(not dpa, tokens * CG_PLANES * HIDDEN // 2), W.ATTN),
+        # the DSpark taps of a sharded step, each rank's columns pushed by its
+        # tap layer's seam (``attn_pre.slice_input`` / ``slice_direct_pair``):
+        # [plane][row][hidden / 2] (``tapg_pair``)
+        (G.SHARD, "tapg", only(not dpa, TAP_PLANES * row), W.ATTN),
         (G.TOK_PAR, "qg", only(not dpa, tokens * Q_RANK // 4), W.ATTN),
         (G.TOK_PAR, "qgs", only(not dpa, tokens * Q_RANK // 32), W.ATTN),
         (G.TOK_PAR, "kg", only(not dpa, tokens * KV_DIM // 2), W.ATTN),
@@ -184,8 +205,9 @@ def peer_layout(pk: PeerKey) -> PeerLayout:
     seam A's and seam F's (``attn_pre.shard_seam``); X8G: an ordinary layer's
     seam A's x for wqkv_a as MXFP8 words, each tagged with its code
     (``AttnPreBuild.slice_x8``). CG: a sharded residual's
-    columns gathered (``col_gather``). Then a token-parallel step's gathers,
-    [token][..] each: QG / QGS the q latent's MXFP8 words / codes and KG the
+    columns gathered (``col_gather``). TAPG: a sharded step's DSpark taps,
+    every rank's columns, put by the tap layers' seams (``tapg_pair``). Then
+    a token-parallel step's gathers, [token][..] each: QG / QGS the q latent's MXFP8 words / codes and KG the
     window row (K1); NBG the normed rows (the compressor's) and IWG the head
     weights (an indexer layer's K1)."""
     groups = {group: pk.ranks(group) for group in WriterGroup}
@@ -209,11 +231,28 @@ def peer_extent(pk: PeerKey, groups: set[PeerGroup]) -> int:
 
 
 PEER_REGIONS = tuple(peer_layout(PeerKey.of(1, 1)))
+# the epoch word's byte offset in a rank's buffer (``StepMailboxes``'
+# ``begin_step``'s ``epoch``), at every deployment's layout
+EPOCH_AT = peer_layout(PeerKey.of(1, 1)).offset("epoch")
+assert EPOCH_AT == 0
+
+
+def step_epoch(sym):
+    """The step's epoch (traced Int32, wave-uniform: its tags in SGPRs), as
+    the step begin wrote it into this rank's buffer ``sym``: every V4.1
+    mailbox's tag carries it (``Mailbox``'s ``epoch``). Read once a launch,
+    every mailbox of the launch handed the one value."""
+    return uniform(ld_i32(sym + EPOCH_AT, 0))
+
 
 # the launches' mailbox tags: a layer's K1 its layer id, its K2a and K2b past
-# every layer's K1 and K2a
+# every layer's K1 and K2a; the draft head's past every layer's K1 / K2a /
+# K2b, also its rows' columns a ``collapse_out`` K2 pushes into CG
 POST_TAG0 = 64
 MOE_TAG0 = 128
+HEAD_TAG = 192
+# TAPG's pairs, every tap layer's (each its own plane): past every other tag
+TAP_TAG = 250
 
 
 def peer_bytes(pk: PeerKey) -> int:

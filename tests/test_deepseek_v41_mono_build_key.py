@@ -22,6 +22,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
 from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild
 from atom.mono.runtime.compile import compile_only
 
@@ -36,7 +37,7 @@ BUILDS = {
         {"tokens": 24, "fold": False, "feeds_index": True, "index_fp4": True,
          "aux": True, "tp": 2, "timeline": True, "diag_off": DIAG,
          "tok_par": True, "kv_fp8": True, "numa": NUMA % "lin",
-         "shard": True, "embed_in": True},
+         "shard": True, "embed_in": True, "tap_plane": 1},
     ),
     "k2a": (
         k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
@@ -59,12 +60,11 @@ BUILDS = {
          "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
          "block_rows": 5, "staged_answer": True,
-         "experts_mega": True, "attn_mla_rowgroup": True},
+         "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True},
     ),
     "cg": (
-        # taps a settle's pushes fill whole waves with (``ColGatherBuild``)
-        cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6, taps=4),
-        {"rows": 12, "taps": 2, "state": cg.State.SETTLE, "tp": 2},
+        cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6),
+        {"rows": 12, "state": cg.State.SETTLE, "tp": 2, "taps": 2},
     ),
     "eg": (
         eg.build_engram, eg.ABI, eg.EngramBuild(rows=6, tp=4, eps=1e-20),
@@ -80,14 +80,15 @@ BUILDS = {
         dh.build_draft_head, dh.ABI,
         dh.DraftHeadBuild(requests=1, positions=5, vocab=2048, hidden=4096, rank_r=256),
         {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
-         "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True, "eps": 1e-5,
+         "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True,
+         "gather_cols": True, "layer_pushes": True, "eps": 1e-5,
          "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
     ),
     "dc": (
         dc.build_draft_ctx, dc.ABI,
         dc.DraftCtxBuild(rows=6, tp=8, mnorm_eps=1e-20, kv_eps=1e-20),
         {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6, "ep": 2,
-         "moe_tp": 2},
+         "moe_tp": 2, "taps_from_peers": True},
     ),
 }  # fmt: skip
 CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)]
@@ -152,6 +153,14 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
         # the epsilon is code only in a build that makes its rows, and the
         # confidence head reads a row its CTA made
         base = dataclasses.replace(base, from_state=True)
+    if (build, name) == ("dh", "gather_cols"):
+        # the tail's rows gathered through CG, laid out at the model's width
+        base = dataclasses.replace(base, from_state=True, hidden=HIDDEN)
+    if (build, name) == ("dh", "layer_pushes"):
+        # the last stage's pushes landed as gathered columns
+        base = dataclasses.replace(
+            base, from_state=True, hidden=HIDDEN, gather_cols=True
+        )
     if name == "staged_answer":
         # code only where the FULL layers' long rows split over the ranks
         base = dataclasses.replace(
@@ -161,9 +170,18 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if name == "experts_mega":
         # MegaMoE is expert parallel (``LayerPostBuild.experts_mega``)
         base = dataclasses.replace(base, ep=8)
+    if name == "collapse_out":
+        # a sharded residual's own columns (``LayerPostBuild.collapse_out``)
+        base = dataclasses.replace(base, tp=4, shard=True)
     if build in ("dh", "dc") and name in ("ep", "moe_tp"):
         # the MoE's ranks under DP attention: attention TP 1 (``PeerKey.of``)
         base = dataclasses.replace(base, tp=1)
+    if (build, name) == ("k1", "tap_plane"):
+        # a sharded tap layer pushes its tap (``AttnPreBuild.tap_plane``)
+        base = dataclasses.replace(base, aux=True, shard=True)
+    if (build, name) == ("cg", "taps"):
+        # the taps landed alone (``ColGatherBuild.taps``)
+        base = dataclasses.replace(base, state=cg.State.NONE, taps=3)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)

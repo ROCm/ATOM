@@ -40,6 +40,7 @@ from atom.models.deepseek_v41.mono.weights import (
     refuse_mixed_moe,
     refuse_unsorted_experts,
 )
+from atom.mono.runtime.aux_taps import AuxTaps
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
@@ -71,6 +72,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             raise MonoUnsupported(f"{keys} draft attention keys a row")
         self.model = draft
         self._bind_rank()
+        # no stage taps its residual: a column gather carries none
+        self.aux = AuxTaps((), ())
         refuse_mixed_moe(draft.mtp)
         config = copy(draft.config)
         config.n_routed_experts = config.dspark_n_routed_experts
@@ -93,8 +96,11 @@ class DraftMonoRunner(V41MonoDecodeRunner):
 
     def _bind_head(self, draft) -> None:
         """The draft head (``kernels.draft_head``: the last stage's owed post,
-        collapse and final norm, the LM head and the Markov sampler in one
-        launch) at every request count; none where the draft's head is not
+        collapse and final norm -- a sharded step's columns gathered from
+        their owners, or from the last stage's pushes where it collapses
+        out (``StepPlan.collapse_out``) -- the LM head and the Markov sampler
+        in one launch) at
+        every request count; none where the draft's head is not
         the vocab-sharded greedy one or its final norm not the plain RMSNorm,
         and at a request count its build refuses (``DraftHeadBuild.refusal``)."""
         head, norm = draft.head, draft.mtp[-1].norm
@@ -120,6 +126,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         )
         heads = {}
         for requests in range(1, self.plan.max_rows // self.width + 1):
+            rows = requests * self.width
             key = dh.DraftHeadBuild(
                 requests=requests,
                 positions=self.width,
@@ -128,6 +135,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
                 rank_r=w1.shape[1],
                 tp=self.tp,
                 from_state=True,
+                gather_cols=self.plan.shard(rows),
+                layer_pushes=self.plan.collapse_out(rows),
                 eps=norm.eps,
                 confidence=confidence,
                 ep=self.ep,
@@ -197,9 +206,12 @@ class DraftMonoRunner(V41MonoDecodeRunner):
 
     def normed_rows(self, state, requests):
         """``backbone``'s last-stage state finished as the original draft
-        does (collapse, then the final norm): (normed [B width, dim], the
-        collapsed rows [B, width, dim])."""
-        hidden = state.collapse().view(requests, self.width, -1)
+        does (collapse, every column gathered where the step is sharded, then
+        the final norm): (normed [B width, dim], the collapsed rows [B,
+        width, dim])."""
+        rows = requests * self.width
+        hidden = self._collapsed(rows, state, len(self.layers))
+        hidden = hidden.view(requests, self.width, -1)
         return self.model.mtp[-1].norm(hidden).flatten(0, 1), hidden
 
     def _rope_positions(self, cache, step) -> torch.Tensor:
@@ -220,7 +232,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         scheduled_tokens_gpu = pass_scheduled_tokens_gpu(rows)
         assert scheduled_tokens_gpu is not None
         self._use_rows(rows)
-        self.mailboxes.begin_step(self._zero_extents(rows))
+        self.mailboxes.begin_step(*self._step_clear(rows))
         # the requests' blocks as one step's rows, request after request
         if self.embed_peer is not None:
             # each block's rows (the anchor, then the noise token) straight
@@ -255,9 +267,10 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             self.ring_rel,
             self.key_meta,
         )
-        for block, shape, weights, key in zip(
-            draft.mtp, self.plan.layers, self.layers, self.build.keys
-        ):
+        for block, shape, weights, key, k2_key in zip(
+            draft.mtp, self.plan.layers, self.layers, self.build.keys,
+            self.build.post_keys,
+        ):  # fmt: skip
             spec = block.attn.spec
             # a stage's K1 and K2 in one launch (``kernels.layer``) where the
             # build has it, else apart -- the target's ``forward``
@@ -268,6 +281,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
                     block,
                     weights,
                     key,
+                    k2_key,
                     shape.compress_ratio,
                     state,
                     cache,
@@ -279,8 +293,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
                     spec, key, weights, state, cache, None, draft.rope
                 )
                 self._layer_post(
-                    spec, block, weights, residual, gates, None, cache, draft.rope
-                )
+                    spec, block, weights, residual, gates, None, cache, draft.rope,
+                    k2_key,
+                )  # fmt: skip
             pre, post, comb = self.gates_ffn
             state = SinglePassHCState(self.res_ffn, pre, self.ffn_out, post, comb)
         self._raise_on_given_up_waits(rows)

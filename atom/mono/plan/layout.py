@@ -14,6 +14,11 @@ NUMA_RUN = 8192
 # a debug build's wait record, one a CTA: flag, region id, pair index, tag,
 # seen tag, CTA, clock, pad (``atom.mono.device.sync._spin_bounded``)
 DIAG_WORDS = 8
+# a mailbox tag's bits: its static part (a launch's ``layer + 1``), then the
+# step's epoch mod 2 ** EPOCH_BITS (``atom.mono.device.sync.Mailbox``)
+STATIC_TAG_BITS = 8
+EPOCH_BITS = 8
+EPOCH_MASK = (1 << EPOCH_BITS) - 1
 
 
 def pair_layout(items, align: int = PAIR_BYTES, start: int = 0) -> dict:

@@ -47,9 +47,12 @@ class ContractError(Exception):
     """A traced kernel breaks its hand-off contract."""
 
 
-def check(record: Record, decls: list[RegionDecl]) -> None:
+def check(record: Record, decls: list[RegionDecl], require_epoch: bool = False) -> None:
     """Raise ``ContractError`` listing every breach of ``record`` against
-    ``decls``."""
+    ``decls``. ``require_epoch``: a kernel whose step begin no longer zeroes
+    its mailboxes (``StepMailboxes`` with an epoch word): every mailbox access
+    must carry the step's epoch in its tag, else a pair an earlier step left
+    passes for this one's."""
     by_name = {d.name: d for d in decls}
     first = {}
     for i, stage in enumerate(record.stages):
@@ -66,6 +69,11 @@ def check(record: Record, decls: list[RegionDecl]) -> None:
             problems.append(f"{a.kind} of undeclared region {a.region} in {a.stage}")
             continue
         used.add(a.region)
+        if require_epoch and a.epoch is False:
+            problems.append(
+                f"{a.kind} of {a.region} in {a.stage} by a mailbox without the "
+                "step's epoch"
+            )
         if a.space is not d.space:
             problems.append(
                 f"{a.kind} of {a.region} in {a.stage} as {a.space.value}, declared {d.space.value}"

@@ -126,6 +126,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
 )
 from atom.models.deepseek_v41.mono.kernels.token_par import own_view
 from atom.models.deepseek_v41.mono.sources import SOURCES
@@ -1261,8 +1262,8 @@ def attn_post_context(
             "out": at.at_out.ptr, "score_kv": sc.sc_kv.ptr, "score_q": sc.sc_q.ptr,
         },
         "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
-        "poll": mb.poll, "bases": bases, "rank": rank, "sym": sym, "peer": peer,
-        "fold": True, "index": False, "aux": False, "ffn": True,
+        "poll": mb.poll, "epoch": mb.epoch, "bases": bases, "rank": rank,
+        "sym": sym, "peer": peer, "fold": True, "index": False, "aux": False, "tap_plane": -1, "ffn": True,
         "index_fp4": key.index_fp4, "index_mfma": key.index_mfma,
         "index_split": key.index_split, "staged_answer": key.staged_answer,
         "index_prefilter": key.index_prefilter,
@@ -1277,6 +1278,9 @@ def attn_post_context(
         "fused": False,
         # a sharded seam F (``layer``): its outputs' every rank's copy (``put_out``)
         "shard_f": False, "fan": {}, "dst": None,
+        # its slices' and gates' outputs flagged for K2b's reduce
+        # (``layer_post.bind_collapse_out``)
+        "collapse_out": False,
     }  # fmt: skip
     c.update(region_addrs(scratch, layout, key.numa, args["numa_word"]))
     if const_expr(key.tok_par and key.index_bound_max > 0):
@@ -1474,6 +1478,7 @@ def run_attn_post(
     # a sharded seam: a task a (slice of this rank's, destination rank)
     units = own * d.tp if shard else k1.SLICES
     rot = seam_rot(s, d, wob_to_owner(co), key.score0)
+    collapse_out = co["collapse_out"]
     if const_expr(shard):
         # at most a task a CTA: its destination set outside the task's region
         unit = round_unit(bid, rot, units)
@@ -1481,6 +1486,10 @@ def run_attn_post(
         task = co["rank"] * own + unit % own
         if unit < units:
             seam_f_task(co, task)
+            if const_expr(collapse_out):
+                # K2b's reduce reads this task's R_new columns
+                publish(co["put"], co["fsdone"], task, 1,
+                        (tid == 0) & (co["dst"] == co["rank"]))  # fmt: skip
         co["dst"] = None
     else:
         for task in range(first_task(bid, rot), units, BLOCKS):
@@ -1528,14 +1537,18 @@ def await_seam_inputs(c, task):
 @traced
 def run_gates(c, key, bid, base=None):
     """The FFN seam's gates (``stage_gate``) -> the next layer's post / comb /
-    pre: nothing in this launch waits on them. From CTA ``base`` (default
-    past the seam's slices)."""
+    pre: nothing in this launch waits on them but a ``collapse_out`` K2b's
+    reduce (each token's flagged, FGDONE). From CTA ``base`` (default past
+    the seam's slices)."""
     co = own_view(c, K2A_OWN) if const_expr(key.tok_par) else c
+    collapse_out = co["collapse_out"]
     if const_expr(base is None):
         base = GATE0 + seam_rot(key.tokens, c["d"], wob_to_owner(c), key.score0)
     enter_stage("k2a.gate")
     for t in range(first_task(bid, base), co["S"], BLOCKS):
         stage_gate(co, [t])
+        if const_expr(collapse_out):
+            publish(co["put"], co["fgdone"], t, 1, co["tid"] == 0)
 
 
 def build_attn_post(key: AttnPostBuild):
@@ -1607,7 +1620,8 @@ def build_attn_post(key: AttnPostBuild):
         args["numa_word"] = numa_word
         bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = attn_post_context(
-            key, s, lds, mailbox(layer, scratch, key.diag_off, layout),
+            key, s, lds,
+            mailbox(layer, scratch, key.diag_off, layout, step_epoch(sym)),
             bases, peer, layout, scratch, args, rank, sym,
         )  # fmt: skip
         stamp_begin(timeline, tls, tid, TL_POINTS)

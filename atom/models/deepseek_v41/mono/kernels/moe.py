@@ -33,7 +33,7 @@ Stages, with TP4's task counts:
             clamp, silu x up, bf16,
             and the stage-2 input quant to MXFP8 (amax floored AMAX_FLOOR, the
             ceil code) -> MID (plain words at device scope, then the task's
-            flag, UGF; down by unit: the CTA's after its last task, UGC;
+            flag, UGF: down by unit a flag a (pick tile, part) it computed;
             ``RouteShape.down_y``: tagged pairs, no flag)
     down    (``RouteShape.down_y``: ``run_down_y`` -- queue units of the
             shared expert's and the slots' tasks, each pick's bf16
@@ -102,6 +102,7 @@ from atom.models.deepseek_v41.mono.kernels.moe_shape import (
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     WriterGroup,
     peer_layout,
+    step_epoch,
     x8_copy_bytes,
 )
 from atom.models.deepseek_v41.mono.kernels.token_par import own_view
@@ -262,7 +263,8 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         # a pick a row, in the slot order (``RouteShape.order0``)
         "mid": rs.picks * d.mid_words,
         "mids": rs.picks * d.inter // 32,
-        # an ug task's done flag (``stage_ug``)
+        # a (unit, part)'s ug done flag (``moe_plan.ug_flag``): ``stage_ug``'s,
+        # down by unit a by-XCD task's parts' (``ug_part_flags``)
         "ugf": (rs.max_tiles if rs.multi else rs.max_u) * rs.ug_parts,
         # down by unit: each pick's bf16 contribution [pick][HIDDEN] (packed
         # pairs), and a CTA's units-done flag (``down_units``)
@@ -273,8 +275,6 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         "dy": rs.picks * HIDDEN // 2,
         "sdo": DOWN_TASKS * tokens * ROWS // 2,
         "dnf": BLOCKS,
-        # down by unit: a CTA's ug-tasks-done flag (``down_by_unit``)
-        "ugc": BLOCKS,
     }
     return pair_layout(pairs.items())
 
@@ -1182,16 +1182,17 @@ def take_ug_task(c):
     return take_launch_queue(c, "ugq")
 
 
-# past one token tile, down by unit: the ug tasks part-major (a slot's tiles of
-# one part adjacent: they read the same w13 rows), in XCDS contiguous ranges,
-# range x taken by the CTAs of XCD x from its own queue (``ugx<x>``): a hot
-# slot's tiles reread a part's weights from their XCD's L2, not from HBM / MALL;
-# a CTA past its range does not take the other XCDs'. The down
-# units likewise, block-major over every pick tile (a hidden block's w2 rows
-# adjacent), in XCDS ranges (``down_units``).
-# the CTAs of an XCD: its range's first round placed (task bid / XCDS), the
-# rest from its queue
-XCD_CTAS = BLOCKS // XCDS
+# past one token tile, down by unit: the ug tasks numbered part-major (run of
+# parts, then pick tile), in XCDS contiguous ranges, range x taken by the CTAs
+# of XCD x from its own queue (``ugx<x>``): an XCD reads its parts' w13 rows
+# alone, a hot slot's tiles rereading them from its L2, not from HBM / MALL; a
+# CTA past its range does not take the other XCDs'. The down units likewise,
+# numbered block-major (hidden block, then pick tile: an XCD reads its blocks'
+# w2 rows alone), in XCDS ranges (``down_units``). Each XCD takes its range
+# tile by tile (``moe_plan.tile_major``), so the tiles complete in order and a
+# down unit waits only on its tile's ug flags (``moe_plan.unit_flags``), not on
+# every CTA's ug. An XCD's first round placed (task bid / XCDS), the rest from
+# its queue (``moe_plan.XCD_CTAS`` a round)
 # by XCD, an ug task's adjacent parts of one pick tile, its x gathered once
 # (from uncached X8D: once a part cost the hot rank's ug)
 UG_XCD_PARTS = 2
@@ -1202,13 +1203,6 @@ def step_tiles(c):
     its slots, ``RouteShape.tile_first``); wave-uniform."""
     rs = c["rs"]
     return uniform(rs.tile_first(c["tab"], rs.n_union(c["tab"], c["S"])))
-
-
-def xcd_range(total, xcd):
-    """XCD ``xcd``'s contiguous range of ``total`` tasks: (first, count)."""
-    per = (total + XCDS - 1) // XCDS
-    lo = xcd * per
-    return lo, fx.max(fx.min(per, total - lo), fx.Int32(0))
 
 
 def ug_xcd_parts(rs) -> int:
@@ -1223,48 +1217,45 @@ def ug_xcd_range(c, xcd):
     held through the task loop they pushed the K2's long-lived values out
     (spills)."""
     rs = c["rs"]
-    return xcd_range(step_tiles(c) * (rs.ug_parts // ug_xcd_parts(rs)), xcd)
-
-
-def xcd_tail(runs, p):
-    """Of an XCD's ``runs`` (``p`` pieces each), the last ones split into a
-    task a piece: about a piece a CTA of the XCD, the stage's last round (a
-    run each left the CTAs a run apart, and the next stage waits on every
-    CTA)."""
-    return fx.min(runs, fx.Int32(XCD_CTAS // p)) if p > 1 else fx.Int32(0)
-
-
-def xcd_tasks(runs, p):
-    """An XCD's queue length: its whole runs, then its tail's pieces."""
-    return runs + xcd_tail(runs, p) * (p - 1)
-
-
-def xcd_task(j, runs, p):
-    """An XCD's task j (``xcd_tasks``): (run, piece, whole) -- a whole run j,
-    or past them piece ``piece`` of a tail run."""
-    assert p & (p - 1) == 0
-    head = runs - xcd_tail(runs, p)
-    tail = j >= head
-    s = fx.max(j - head, fx.Int32(0))
-    run = tail.select(head + (s >> (p.bit_length() - 1)), j)
-    return run, tail.select(s & (p - 1), fx.Int32(0)), j < head
+    return mplan.xcd_range(step_tiles(c) * (rs.ug_parts // ug_xcd_parts(rs)), xcd)
 
 
 def ug_xcd_tasks(c, xcd):
-    """XCD ``xcd``'s ug queue length (``xcd_tasks``)."""
-    return xcd_tasks(ug_xcd_range(c, xcd)[1], ug_xcd_parts(c["rs"]))
+    """XCD ``xcd``'s ug queue length (``moe_plan.xcd_tasks``)."""
+    return mplan.xcd_tasks(ug_xcd_range(c, xcd)[1], ug_xcd_parts(c["rs"]))
 
 
 @traced
 def ug_xcd_next(c, j):
-    """This CTA's XCD's ug task j: a whole run (part-major run lo + j,
-    ``ug_tile_coords``), or one part of a tail run (``xcd_task``); then the
-    XCD's next past the placed first round (``XCD_CTAS``)."""
+    """This CTA's XCD's ug task j: its j-th run taken tile by tile
+    (``moe_plan.tile_major``; a run's number ``ug_tile_coords``), whole, or
+    one part of a tail run (``moe_plan.xcd_task``), then the flags of the
+    parts it computed; then the XCD's next past the placed first round."""
+    rs = c["rs"]
     xcd = c["bid"] % XCDS
     lo, runs = ug_xcd_range(c, xcd)
-    run, off, whole = xcd_task(j, runs, ug_xcd_parts(c["rs"]))
-    ug_tile_run(c, lo + run, off, whole)
-    return take_xcd_queue(c, "ugx", xcd) + XCD_CTAS
+    p = ug_xcd_parts(rs)
+    run, off, whole = mplan.xcd_task(j, runs, p)
+    task = mplan.tile_major(run, lo, runs, step_tiles(c))
+    ug_tile_run(c, task, off, whole)
+    tile, part = ug_tile_coords(c, task)
+    ug_part_flags(c, tile, mplan.run_parts(part, off, whole, p))
+    return take_xcd_queue(c, "ugx", xcd) + mplan.XCD_CTAS
+
+
+@traced
+def ug_part_flags(c, tile, parts):
+    """The UGF pairs of ``tile``'s ``parts`` (``moe_plan.run_parts``: those
+    live), once every wave's MID stores of them drained: a down unit of the
+    tile waits on them (``down_unit_lead``)."""
+    rs = c["rs"]
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if c["tid"] == 0:
+        c["put"](c["ugf"], mplan.ug_flag(tile, parts[0][0], rs.ug_parts), 1)
+        for k in range_constexpr(1, len(parts)):
+            if parts[k][1]:
+                c["put"](c["ugf"], mplan.ug_flag(tile, parts[k][0], rs.ug_parts), 1)
 
 
 @traced
@@ -1305,8 +1296,8 @@ def stage_ug(c, task):
         count = c["rs"].slot_first(tab, u + 1) - first
         pick = c["rs"].pick_at(tab, first + fx.min(lane % 16, count - 1))
         ug_pass(c, e, task % ug_parts * rs.ug_groups, first, count, pick // rs.topk)
-        # (down by unit: the CTA's flag after its last task, ``run_moe``)
-        if const_expr(not down_by_unit(rs) and not rs.down_y):
+        # (its flag: the slot's tile, ``moe_plan.ug_flag``)
+        if const_expr(not rs.down_y):
             publish(c["put"], c["ugf"], task, 1, tid == 0)
     gpu.barrier()
 
@@ -1384,32 +1375,36 @@ def stage_ug_tile(c, task, total):
 
 @traced
 def ug_tile_run(c, task, off=0, whole=True):
-    """Past one token tile, ug task ``task``'s pass, or by XCD its run's
-    parts' passes on one gather (``ug_xcd_parts``), or (not ``whole``) its
-    part ``off`` alone (``ug_xcd_next``) (and its flag)."""
+    """Past one token tile, ug task ``task``'s passes (``moe_plan.run_parts``):
+    by XCD its run's parts on one x, or (not ``whole``) its part ``off``
+    alone (``ug_xcd_next``); else its one part (and its flag). The x a
+    column reads: its pick's token's row resident in LDS
+    (``ug_x_resident``), else its pick's row gathered once for the passes."""
     tid, lane, rs = c["tid"], c["lane"], c["rs"]
     e, part0, first, count = ug_tile_task(c, task)
     if const_expr(ug_x_resident(c["S"], rs.own_routes)):
-        # every token's row in LDS (``run_ug``): a column reads its pick's
-        pick = rs.pick_at(c["tab"], first + fx.min(lane % 16, count - 1))
-        ug_pass(c, e, part0, first, count, pick // rs.topk)
-    elif const_expr(down_by_unit(rs)):
-        # by XCD: the run's parts on one gather (``ug_xcd_parts``), or one
-        part0 = part0 + off * rs.ug_groups
-        gather_x8r(c, first, count)
-        ug_pass(c, e, part0, first, count, fx.min(lane % 16, count - 1))
-        for k in range_constexpr(1, ug_xcd_parts(rs)):
-            if whole:
-                ug_pass(
-                    c, e, part0 + k * rs.ug_groups, first, count,
-                    fx.min(lane % 16, count - 1),
-                )  # fmt: skip
+        tok = rs.pick_at(c["tab"], first + fx.min(lane % 16, count - 1)) // rs.topk
+
+        def col():
+            return tok
+
     else:
         gather_x8r(c, first, count)
-        ug_pass(c, e, part0, first, count, fx.min(lane % 16, count - 1))
+
+        def col():
+            # (formed at each pass, as before the passes were one loop: the
+            # same code for the builds without resident x)
+            return fx.min(lane % 16, count - 1)
+
+    n = ug_xcd_parts(rs) if down_by_unit(rs) else 1
+    passes = mplan.run_parts(part0, off, whole, n, rs.ug_groups)
+    ug_pass(c, e, passes[0][0], first, count, col())
+    for k in range_constexpr(1, n):
+        if passes[k][1]:
+            ug_pass(c, e, passes[k][0], first, count, col())
     if const_expr(not down_by_unit(rs) and not rs.down_y):
         # the epilogue's MID stores done before the task's flag (down by unit:
-        # the CTA's flag after its last task, ``run_moe``)
+        # ``ug_xcd_next``'s, a flag a part)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -1648,21 +1643,20 @@ def down_by_unit(rs) -> bool:
     """Whether the down stage runs by unit (``down_by_units``): K past one pass
     (``DOWN_PASS_STEPS``: expert parallel's whole intermediate), in parts
     (``down_parts``), at every width -- ``stage_down``'s column tasks would
-    each walk every unit of the rank. It waits for every ug task at once, so
-    the ug stage flags a CTA (UGC), not a task."""
+    each walk every unit of the rank. A unit waits on its pick tiles' ug flags
+    alone (``moe_plan.unit_flags``)."""
     return rs.dims.inter // 128 > DOWN_PASS_STEPS
 
 
 @traced
 def down_by_units(c, tasks, after_units):
-    """Down with K in parts: once every CTA's ug tasks are done
-    (UGC), the units of every CTA (``down_units``), ``after_units()``, the
-    shared expert's rows of the CTA's ``tasks`` (in the time it would wait for
-    the other CTAs' units: its input ready long before), then those tasks
-    combined (``down_units_combine``)."""
+    """Down with K in parts: the units (``down_units``), each once its tiles'
+    ug tasks are done, ``after_units()``, the shared expert's rows of the
+    CTA's ``tasks`` (in the time it would wait for the other CTAs' units: its
+    input ready long before), then those tasks combined
+    (``down_units_combine``)."""
     nu = c["rs"].n_union(c["tab"], c["S"])
-    for f in range(c["tid"], BLOCKS, THREADS):
-        c["poll"]([(c["ugc"], f, 1)])
+    # the ug stage's LDS reads done before a unit's stores
     gpu.barrier()
     down_units(c, nu)
     after_units()
@@ -1688,7 +1682,7 @@ def down_units(c, nu):
     total = c["rs"].tile_first(c["tab"], nu) * DOWN_UNIT_BLOCKS
     # this CTA's XCD's range of the block-major units: the first round
     # placed, then a take a unit (``down_xcd_next``)
-    count = xcd_range(total, c["bid"] % XCDS)[1]
+    count = mplan.xcd_range(total, c["bid"] % XCDS)[1]
     j = c["bid"] // XCDS
     while j < count:
         j = down_xcd_next(c, j, sl, parts, nst, total)
@@ -1697,11 +1691,13 @@ def down_units(c, nu):
 
 @traced
 def down_xcd_next(c, j, sl, parts, nst, total):
-    """This CTA's XCD's down unit j: block-major unit lo + j
-    (``down_unit``), then the XCD's next past the placed first round."""
+    """This CTA's XCD's down unit j, its range taken tile by tile
+    (``moe_plan.tile_major``; a unit's number ``down_unit``), then the XCD's
+    next past the placed first round."""
     xcd = c["bid"] % XCDS
-    down_unit(c, xcd_range(total, xcd)[0] + j, sl, parts, nst)
-    return take_xcd_queue(c, "dnx", xcd) + XCD_CTAS
+    lo, count = mplan.xcd_range(total, xcd)
+    down_unit(c, mplan.tile_major(j, lo, count, step_tiles(c)), sl, parts, nst)
+    return take_xcd_queue(c, "dnx", xcd) + mplan.XCD_CTAS
 
 
 @traced
@@ -1731,16 +1727,25 @@ def down_unit(c, unit, sl, parts, nst):
 @traced
 def down_unit_lead(c, v, block, u, tile0, sl, parts, nst):
     """``down_unit`` of a group's first pick tile ``v`` (of slot ``u``, its
-    hidden block ``block``): its expert's scale block, then the group's picks,
-    as one 16-pick group where they are at most 16."""
-    tab, rs = c["tab"], c["rs"]
+    hidden block ``block``): once the group's tiles' ug flags are in
+    (``moe_plan.unit_flags``: a thread one, its scale block's loads issued
+    under the wait), its expert's scale block, then the group's picks, as one
+    16-pick group where they are at most 16."""
+    tab, rs, tid = c["tab"], c["rs"], c["tid"]
     task0 = (block * WAVES + c["wave"]) * DOWN_WAVE_TASKS
     first = mplan.tile_pick0(rs.slot_first(tab, u), v, tile0)
     count = rs.slot_first(tab, u + 1) - first
     e = local_expert(c, rs.union_expert(tab, c["S"], u))
-    sv = scale_block_loads(
-        c, c["args"]["w2_s"], e * HIDDEN + task0 * 16, c["d"].down_scale_cols
+    flag0, flags = mplan.unit_flags(v, count, rs.ug_parts, DOWN_TILE_GROUP)
+    _, sv = c["poll"](
+        [(c["ugf"], flag0 + fx.min(tid, flags - 1), 1, tid < flags)],
+        batch=1,
+        between=lambda: scale_block_loads(
+            c, c["args"]["w2_s"], e * HIDDEN + task0 * 16, c["d"].down_scale_cols
+        ),
     )
+    # every thread's flags in before any reads the tiles' MID
+    gpu.barrier()
     scale_block_store(c, sv, sl)
     wide = fx.min(fx.Int32(DOWN_TILE_GROUP * TILE), count)
     if count > TILE:
@@ -2729,12 +2734,16 @@ def stage_reduce(c, task):
 
 @traced
 def reduce_pair(c, task, idx):
-    """Thread ``idx``'s column pair of token idx / 64."""
+    """Thread ``idx``'s column pair of token idx / 16 (the ``collapse``
+    hooks around it)."""
     s, tp = c["S"], c["d"].ranks
     a = c["args"]
+    hooks = c["collapse"]
     if idx < s * RED_COLS // 2:
         t = idx // (RED_COLS // 2)
         col = task * RED_COLS + 2 * (idx % (RED_COLS // 2))
+        if const_expr(hooks is not None):
+            got = hooks["loads"](task, t, col)
         own = preg(c["sym"], c["peer"], "ffn")
         acc0, acc1 = sum_partials(
             c["poll"], own, lambda src: region_pair(src, t, s, col), tp
@@ -2742,6 +2751,8 @@ def reduce_pair(c, task, idx):
         # the pair one word (col even: word-aligned)
         word = bf16_pair(acc0, acc1).bitcast(fx.Int32)
         bo.buffer_store(word, rsrc(a["out"]), (t * HIDDEN + col) // 2)
+        if const_expr(hooks is not None):
+            hooks["push"](idx, t, col, word, got)
 
 
 def moe_smem(s, rs):
@@ -2851,6 +2862,10 @@ def moe_context(
         "wave": tid // 64,
         # a sharded residual (``layer``): the output reduce-scattered
         "shard_f": False,
+        # the reduce's hooks on each pair it reduces (``loads`` before its
+        # partials' wait, ``push`` after its store), or None
+        # (``layer_post.bind_collapse_out``)
+        "collapse": None,
         "red": lds.red.ptr, "tab": lds.tab.ptr, "pair": lds.pair.ptr,
         "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
         "poll": mb.poll, "bases": bases,
@@ -2896,7 +2911,8 @@ def x8_dispatch(s, mb, bases, sym, peer) -> dict:
     CTAs' stores spread over the links at once, where one order for all put
     every CTA's on one link at a time (``tep/xgmi_write.py``)."""
     copy = x8_copy_bytes(s)
-    at = fx.Int64(mb.tag & 1) * copy
+    # the layer's parity: its static tag's (never the epoch's)
+    at = fx.Int64(mb.static_tag & 1) * copy
     bid = fx.block_idx.x
 
     def rows(base):
@@ -3042,10 +3058,6 @@ def moe_tail(c, key, bid, tls, tl0):
                 load_route(c, c["tab"])
             loaded = fx.Int32(1)
             stage_ug(cu, task)
-    if const_expr(down_by_unit(c["rs"])):
-        # down by unit waits for every CTA's ug tasks at once: a CTA's flag
-        # after its last (``down_by_units``)
-        publish(c["put"], c["ugc"], bid, 1, tid == 0)
     stamp(timeline, tls, tid, tl0 + 5)
     enter_stage("k2b.down")
     assert BLOCKS < DOWN_TASKS <= 2 * BLOCKS
@@ -3215,7 +3227,8 @@ def build_moe(key: MoeBuild):
         args["numa_word"] = numa_word
         bases, rank, _ = group_view(peers, sym, rank, moe_ranks)
         c = moe_context(
-            s, rs, lds, mailbox(layer, scratch, key.diag_off, layout),
+            s, rs, lds,
+            mailbox(layer, scratch, key.diag_off, layout, step_epoch(sym)),
             bases, peer, layout, scratch, args, rank, sym, key.numa,
         )  # fmt: skip
         stamp_begin(timeline, tls, tid, TL_POINTS)

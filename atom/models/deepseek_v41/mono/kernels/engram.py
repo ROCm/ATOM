@@ -47,6 +47,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.gemv import acc_sum
@@ -444,7 +445,7 @@ def build_engram(key: EngramBuild):
                 "res": res, "sub": sub, "post": post, "comb": comb, "emb": emb,
                 "w": w, "ws": ws, "gate_w": gate_w, "out": out, "parts": parts,
             },
-            "mb": Mailbox(layer),
+            "mb": Mailbox(layer, epoch=step_epoch(sym)),
             "epf": preg(sym, peer, "epf"),
             "eng": preg(sym, peer, "eng"),
             "eng_fan": [preg(base, peer, "eng") for base in bases],

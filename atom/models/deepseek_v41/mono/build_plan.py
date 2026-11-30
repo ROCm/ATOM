@@ -34,13 +34,14 @@ from atom.models.deepseek_v41.mono.config import (
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import col_gather as cg
+from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims
 from atom.models.deepseek_v41.mono.kernels.moe_shape import EXPERTS, TOPK
-from atom.models.deepseek_v41.mono.kernels.peer_layout import PeerKey
+from atom.models.deepseek_v41.mono.kernels.peer_layout import TAP_PLANES, PeerKey
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.runtime.debug import DIAG_BYTES
@@ -49,19 +50,43 @@ from atom.mono.runtime.debug import DIAG_BYTES
 # size: the sublayers' all-reduces become reduce-scatters, the per-token stages
 # run on each rank's own tokens. Below it the gather's extra hop costs more than
 # a rank's few tokens save; a TP size not here (TP 2) runs without it
-TOK_PAR_FROM = {4: 12}
+TOK_PAR_FROM = {4: 12, 8: 40}
 # ... where the layer kernel serves the step (``layer_capable``): below it the
 # layer kernel's seams fold a rank's columns instead (``shard``). TP4 from 12:
 # the sharded 12-row K1 (``attn_pre_s12_..._sh1``) spills 68 B of scratch a
 # lane, which the runner's ``_lean_rows`` cannot leave out, so the whole width
-# was refused; token parallel 12 rows build as 24-48 do
-LAYER_TOK_PAR_FROM = {4: 12}
+# was refused; token parallel 12 rows build as 24-48 do. TP8: below it a
+# step is no faster token parallel -- its layers gain little on a rank's few
+# rows, while a compressing layer's compressor leaves the launch and an Engram
+# layer's gate runs on every column of the rank's rows (the whole wkv)
+LAYER_TOK_PAR_FROM = {4: 12, 8: 40}
 # the widths below which the layer kernel serves an index-only layer
-# (``fuses``): the layer build with the indexer uses scratch at TP4 from 24
-# rows, at TP8 at 30 (25..29, no served width, never built: kept out); under
-# DP attention it is no slower than K1 then K2 at every width; a TP size not
-# here runs those layers as K1 then K2
-INDEX_LAYER_BELOW = {1: MAX_ROWS + 1, 4: 24, 8: 25}
+# (``fuses``): the layer build with the indexer uses scratch at TP2 from 26
+# rows (a FULL layer's, its compressor in the launch), at TP4 from 24, at TP8
+# at 30 (25..29, no served width, never built: kept out); under DP attention,
+# and at TP2 below it, it is faster than K1 then K2 at every width; a TP size
+# not here runs those layers as K1 then K2
+INDEX_LAYER_BELOW = {1: MAX_ROWS + 1, 2: 26, 4: 24, 8: 25}
+# the TP sizes whose DSpark draft keeps its residual column-sharded (its head
+# gathering the columns, ``DraftHeadBuild.gather_cols``): at TP2 a rank's half
+# of the columns saves less seam work than the reduce-scatter and the head's
+# gather cost, so the draft is slower sharded there at every block count but
+# the smallest; a TP size not here keeps the draft's residual replicated
+DRAFT_SHARD_TPS = (4, 8)
+# the DSpark draft's request counts at which its last stage pushes every
+# rank's collapsed columns of the step's last state to every rank right after
+# its MoE reduce (``LayerPostBuild.collapse_out``), by TP size: the draft head
+# then lands the rows without a hop of its own (``DraftHeadBuild.layer_pushes``).
+# A TP size not here, or a request count not listed, leaves the collapse to the
+# head (``DraftHeadBuild.gather_cols``)
+COLLAPSE_OUT_REQUESTS = {4: range(1, MAX_REQUESTS + 1), 8: range(1, MAX_REQUESTS + 1)}
+# the widths from which a step's seams stop folding a rank's columns
+# (``shard``), by TP size: at TP2 the sharded seam pays only while its
+# slices hand wqkv_a its x themselves (``AttnPreBuild.slice_x8``); past
+# those rows a rank's half of the columns saves less than the reduce-scatter
+# costs, so the replicated seams are faster. A TP size not here shards at
+# every width
+UNSHARDED_FROM = {2: k1.SLICE_X8_MAX_TOKENS + 1}
 
 # the layers whose attention norm has other readers (the compressor, the indexer)
 FEEDS_INDEX = (AttentionMode.FULL, AttentionMode.REINDEX)
@@ -218,25 +243,41 @@ class StepPlan:
 
     def shard(self, s: int) -> bool:
         """Whether an s-row step's seams fold a rank's columns (``shards``):
-        not token parallel (rows split instead), nor in check mode, which
-        compares each kernel's whole outputs, nor at a TP size whose slices a
-        rank are not whole gate blocks (``attn_pre.seam_shardable``)."""
+        below the TP size's ``UNSHARDED_FROM``, not token parallel (rows
+        split instead), nor in check mode, which compares each kernel's whole
+        outputs, nor at a TP size whose slices a rank are not whole gate
+        blocks (``attn_pre.seam_shardable``)."""
         return (
             self.shards
             and k1.seam_shardable(self.tp)
+            and s < UNSHARDED_FROM.get(self.tp, self.max_rows + 1)
             and not self.split_k2
             and not self.tok_par(s)
         )
 
+    def collapse_out(self, s: int) -> bool:
+        """Whether an s-row step's last stage pushes its collapsed columns
+        (``LayerPostBuild.collapse_out``): the DSpark draft's, sharded, at a
+        request count of its TP size's ``COLLAPSE_OUT_REQUESTS``."""
+        return (
+            self.draft
+            and self.shard(s)
+            and s // self.block_rows in COLLAPSE_OUT_REQUESTS.get(self.tp, ())
+        )
+
+    @property
+    def ffn_state_in_launch(self) -> bool:
+        """Whether a launch reads the FFN seam's residual and gates that the
+        same launch wrote (``collapse_out`` at some width): their buffers
+        then uncached, as K1's hand-offs to K2 under the layer kernel."""
+        return any(self.collapse_out(s) for s in range(1, self.max_rows + 1))
+
     def layer_capable(self) -> bool:
         """Whether the layer kernel (K1 and K2 in one launch) covers these
         layers at some width: not under the check's split K2, where every
-        layer runs K1 then K2, nor the draft's under DP attention (its layer
-        kernel there is not the target's, never built), nor under the MoE TP
-        over the DP ranks (its layer kernel never built: K1 then K2)."""
-        return (
-            not self.split_k2 and not (self.draft and self.dp > 1) and self.moe_tp == 1
-        )
+        layer runs K1 then K2, nor under the MoE TP over the DP ranks (its
+        layer kernel never built: K1 then K2)."""
+        return not self.split_k2 and self.moe_tp == 1
 
     def layer_serves(self, s: int) -> bool:
         """Whether an s-row step's layers may run as one launch (``fuses``),
@@ -258,6 +299,11 @@ class StepPlan:
                 feeds_index=shape.mode in FEEDS_INDEX,
                 index_fp4=self.index_fp4,
                 aux=shape.layer_id in self.aux_layer_ids,
+                tap_plane=(
+                    self.aux_layer_ids.index(shape.layer_id)
+                    if self.pushes_taps(s) and shape.layer_id in self.aux_layer_ids
+                    else -1
+                ),
                 tp=self.tp,
                 timeline=self.timeline,
                 diag_off=self.diag_off,
@@ -284,52 +330,91 @@ class StepPlan:
                 embed_in=i == 0 and self.embed_peer,
                 # K2's dual table (``post_key``): one layout in the layer kernel
                 numa=self.numa(s) if numa else "",
+                shard=self.shard(s),
             )
             for i in range(len(self.layers))
         ]
 
+    def pushes_taps(self, s: int) -> bool:
+        """Whether an s-row step's DSpark tap layers push the taps into every
+        rank's TAPG (``AttnPreBuild.tap_plane``): a sharded step's, which
+        leaves each rank its own columns alone; else the taps are whole on
+        every rank."""
+        return self.shard(s) and bool(self.aux_layer_ids)
+
+    def col_gathers(self, s: int) -> dict:
+        """An s-row step's column gathers (``col_gather``), none unsharded:
+        the step's end (collapsed), before an Engram layer the settle, and
+        the DSpark taps landed from TAPG into the drafter's buffers
+        (``State.NONE``) for a step whose context the draft writes on its own
+        (``runner.write_context``)."""
+        if not self.shard(s):
+            return {}
+        out = {
+            cg.State.COLLAPSE: cg.ColGatherBuild(
+                rows=s, state=cg.State.COLLAPSE, tp=self.tp
+            )
+        }
+        if any(shape.engram for shape in self.layers):
+            out[cg.State.SETTLE] = cg.ColGatherBuild(
+                rows=s, state=cg.State.SETTLE, tp=self.tp
+            )
+        if self.pushes_taps(s):
+            out[cg.State.NONE] = cg.ColGatherBuild(
+                rows=s, state=cg.State.NONE, tp=self.tp, taps=len(self.aux_layer_ids)
+            )
+        return out
+
     def numa(self, s: int) -> str:
         """The s-row step's regions kept in two copies, one on each I/O die
         (``numa_plan``), in the dual area from ``numa_start``: none without
-        one, nor token parallel (its seam regions per owner), DP attention
-        (its routes in peer regions) or K2 split (K2b's scratch its own
-        launch's)."""
-        if self.numa_start < 0 or self.tok_par(s) or self.dp > 1 or self.split_k2:
+        one, nor under DP attention (its routes in peer regions) or K2 split
+        (K2b's scratch its own launch's). Token parallel keeps them: its
+        regions are this GPU's hand-offs as well, a CTA's poll then the near
+        copy's round trip."""
+        if self.numa_start < 0 or self.dp > 1 or self.split_k2:
             return ""
         return numa_table(self.numa_layouts(s), self.numa_start)[0]
 
     def numa_layouts(self, s: int) -> tuple:
-        """The s-row step's scratch layouts: K1's and K2's, and every layer
-        kernel build of the step's (``fused_builds``: an indexing or
-        compressing one places its flags past a plain one's)."""
-        fused = self.fused_builds(s, numa=False).values()
+        """The s-row step's scratch layouts: K1's, each distinct K2's
+        (``stage_post_keys``), and every layer kernel build of the step's
+        (``fused_builds``: an indexing or compressing one places its flags
+        past a plain one's)."""
+        posts = set(self.stage_post_keys(s, False))
+        fused = [b for p in posts for b in self.fused_builds(s, False, p).values()]
         return (
             k1.scratch_layout(s),
-            k2.scratch_layout(self.post_key(s, False)),
+            *(k2.scratch_layout(post) for post in posts),
             *(layout for build in fused for layout in kl.scratch_layouts(build)),
         )
 
-    def fused_builds(self, s: int, numa: bool = True) -> dict:
-        """The layer kernel builds an s-row step runs, keyed (K1 key, the
-        compressor's ratio): one a distinct layer that fuses (``fuses``).
-        ``numa`` False: before the step's dual table. Empty where the layer
-        kernel does not serve the step: K1 then K2 (the runner's ``_layer``
-        finds no build)."""
+    def fused_builds(self, s: int, numa: bool = True, post=None) -> dict:
+        """The layer kernel builds an s-row step runs over K2 build ``post``
+        (default ``post_key``), keyed (K1 key, the compressor's ratio): one a
+        distinct layer of that K2 (``stage_post_keys``) that fuses
+        (``fuses``). ``numa`` False: before the step's dual table. Empty
+        where the layer kernel does not serve the step: K1 then K2 (the
+        runner's ``_layer`` finds no build)."""
         if not self.layer_serves(s):
             return {}
+        post = self.post_key(s, numa) if post is None else post
         return {
             (key, shape.compress_ratio): self.layer_build(
-                s, key, numa, shape.compress_ratio
+                s, key, numa, shape.compress_ratio, post
             )
-            for shape, key in zip(self.layers, self.layer_keys(s, numa))
-            if self.fuses(s, shape, key)
+            for shape, key, stage_post in zip(
+                self.layers, self.layer_keys(s, numa), self.stage_post_keys(s, numa)
+            )
+            if stage_post == post and self.fuses(s, shape, key)
         }
 
-    def layer_build(self, s: int, pre, numa: bool = True, ratio: int = 0):
-        """The layer kernel over K1 build ``pre`` at s rows: K2's build with
-        the indexer where K1 feeds one, else without; ``ratio``: a compressing
-        layer's compressor in the launch (``LayerBuild.compress_ratio``)."""
-        post = self.post_key(s, numa)
+    def layer_build(self, s: int, pre, numa: bool = True, ratio: int = 0, post=None):
+        """The layer kernel over K1 build ``pre`` and K2 build ``post``
+        (default ``post_key``) at s rows: K2's build with the indexer where K1
+        feeds one, else without; ``ratio``: a compressing layer's compressor
+        in the launch (``LayerBuild.compress_ratio``)."""
+        post = self.post_key(s, numa) if post is None else post
         if not pre.feeds_index:
             post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
         if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
@@ -393,6 +478,15 @@ class StepPlan:
         )
         return self.dp_attention(s, post)
 
+    def stage_post_keys(self, s: int, numa: bool = True) -> list:
+        """K2's build of every layer for an s-row step: ``post_key``, the
+        last stage's pushing its collapsed columns where ``collapse_out``."""
+        post = self.post_key(s, numa)
+        keys = [post] * len(self.layers)
+        if self.collapse_out(s):
+            keys[-1] = replace(post, collapse_out=True)
+        return keys
+
     def dp_attention(self, s: int, post: k2.LayerPostBuild) -> k2.LayerPostBuild:
         """DP attention's attention core, one build for the selecting and the
         other layers: ``sparse_mla_rowgroup``'s units in K2 where they serve
@@ -430,19 +524,38 @@ class StepPlan:
         (``experts_mega``)."""
         return experts_mega(s * self.dp, self.mega_moe)
 
+    def every_step_clear(self, s: int) -> dict[str, int]:
+        """What an s-row step zeroes every step though its mailboxes carry the
+        step's epoch (``StepMailboxes.begin_step``'s ``epoch``): the words no
+        tag guards, by buffer -> bytes. ``queue``: the K2b task queues'
+        counters (``moe.QUEUES``, atomically added); ``compress``: the
+        standalone compressor launch's flags (it reads no epoch: no peer
+        buffer); ``diag``: a debug build's wait records (one step's each)."""
+        out = {"queue": k2b.QUEUE_BYTES}
+        if self.compress_eps:
+            out["compress"] = cp.scratch_bytes(s)
+        if self.diag_off >= 0:
+            out["diag"] = DIAG_BYTES
+        return out
+
     def scratch_need(self, s: int) -> int:
         """The step scratch's regions an s-row step's kernels use."""
         post_key = self.post_key(s)
         key_a, key_b = post_key.halves()
+        posts = set(self.stage_post_keys(s, False))
         return max(
             k1.scratch_bytes(s),
             k2a.scratch_bytes(key_a),
             # an ``experts_mega`` step writes no K2b region
             0 if post_key.experts_mega else k2b.scratch_bytes(key_b),
-            k2.scratch_bytes(post_key),
+            *(k2.scratch_bytes(post) for post in posts),
             # the layer kernel's hand-over flags past both, an indexing or
             # compressing build's past a plain one's
-            *(kl.scratch_bytes(b) for b in self.fused_builds(s, numa=False).values()),
+            *(
+                kl.scratch_bytes(b)
+                for post in posts
+                for b in self.fused_builds(s, False, post).values()
+            ),
         )
 
     def with_scratch_placed(self) -> "StepPlan":
@@ -519,8 +632,9 @@ def _target(shapes, eps, deploy: Deploy) -> StepPlan:
         max_rows=max_rows,
         tok_par_from=max_rows + 1,
         # every layer's residual column-sharded, gathered by column where a
-        # reader needs every column (one ``col_gather``, the taps included)
-        shards=tp > 1 and dp == 1 and len(deploy.aux_ids) <= cg.MAX_TAPS,
+        # reader needs every column (``col_gathers``); its DSpark taps pushed
+        # by their layers into TAPG (``pushes_taps``)
+        shards=tp > 1 and dp == 1 and len(deploy.aux_ids) <= TAP_PLANES,
         check=deploy.check,
         # check mode compares K2a's and K2b's outputs: two launches
         split_k2=deploy.check,
@@ -563,8 +677,10 @@ def _draft(shapes, width, experts, topk, deploy: Deploy) -> StepPlan:
         topk=topk,
         max_rows=max_rows,
         tok_par_from=max_rows + 1,
-        # the backbone's output is read whole (no column gather): replicated
-        shards=False,
+        # every stage's residual column-sharded where it pays
+        # (``DRAFT_SHARD_TPS``), its columns gathered by the draft head
+        # (``DraftHeadBuild.gather_cols``) or a column gather
+        shards=tp in DRAFT_SHARD_TPS and dp == 1,
         check=False,
         split_k2=False,
         timeline=False,

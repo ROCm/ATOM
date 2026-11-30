@@ -1572,10 +1572,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TBO_TP_AR_MODE": lambda: os.getenv("ATOM_TBO_TP_AR_MODE", "overlap"),
     # --- NUMA binding ---
     # Master switch: pin each GPU worker to its GPU-local NUMA node's CPU cores
-    # and preferred memory. Default off so baseline/pinned A/B stays clean.
-    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "0") == "1",
+    # and preferred memory. Default on: an unbound worker lands on either
+    # socket, and the ranks on the far one launch late every step.
+    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "1") == "1",
     # Auto-detect the GPU->NUMA-node mapping (amdsmi first, sysfs fallback).
-    # Default on, so `ATOM_NUMA_BIND=1` alone is zero-config.
+    # Default on, so binding needs no configuration.
     "ATOM_AUTO_NUMA_BIND": lambda: os.getenv("ATOM_AUTO_NUMA_BIND", "1") == "1",
     # Explicit per-global-rank node ids (comma separated), overriding auto, e.g.
     # ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A single value applies to all ranks.

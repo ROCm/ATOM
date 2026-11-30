@@ -17,6 +17,10 @@ from atom.mono.plan.execution import BLOCKS
 # a token's window key metadata words: first window position, window count,
 # block table offset, slot row base
 KMETA = 4
+# programs a ratio's walk plan is split over, each laying out BLOCKS / WALK_PARTS
+# CTAs' tasks: one program's [BLOCKS, rows] task table grew with the rows on a
+# single CU (the fastest of 1 / 4 / 8 / 16 parts measured at every width)
+WALK_PARTS = 16
 
 
 @triton.jit
@@ -44,10 +48,12 @@ def _walk_plan(
     lo,
     hi,
     rank,
+    part,
     RATIO: tl.constexpr,
     TP: tl.constexpr,
     SPLIT: tl.constexpr,
     CTAS: tl.constexpr,
+    PART_CTAS: tl.constexpr,
     WALK_ROWS: tl.constexpr,
     TOPK: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -70,7 +76,9 @@ def _walk_plan(
     ``plan`` [CTAS + rows, 4] gets a (lead, span, ch0, ch1) a task, piece after
     piece, zeros past the last, then from row ``SHARE0`` a row's (first column,
     ``share_word``, 0, 0), and word ``PREFILTER_AT`` the step's
-    ``index_plan.prefilter_step`` (``index_plan.fill_shares``)."""
+    ``index_plan.prefilter_step`` (``index_plan.fill_shares``). Program
+    ``part`` writes the tasks of CTAs part PART_CTAS .. (part + 1) PART_CTAS,
+    part 0 the shares and the prefilter word too."""
     t = lo + tl.arange(0, BLOCK)
     m = t < hi
     owner = tl.load(batch_ids + t, mask=m, other=0)
@@ -103,12 +111,13 @@ def _walk_plan(
         | ((hi - lo) * segs > CTAS)
         | (longest > PREFILTER_LONG)
     )
-    share = (SHARE0 + t) * 4
-    tl.store(plan + share, col0, mask=m)
-    tl.store(plan + share + 1, cols | (split.to(tl.int32) << SPLIT_BIT), mask=m)
-    for w in tl.static_range(2, 4):
-        tl.store(plan + share + w, 0, mask=m & (share + w != PREFILTER_AT))
-    tl.store(plan + PREFILTER_AT, prefilter.to(tl.int32))
+    if part == 0:
+        share = (SHARE0 + t) * 4
+        tl.store(plan + share, col0, mask=m)
+        tl.store(plan + share + 1, cols | (split.to(tl.int32) << SPLIT_BIT), mask=m)
+        for w in tl.static_range(2, 4):
+            tl.store(plan + share + w, 0, mask=m & (share + w != PREFILTER_AT))
+        tl.store(plan + PREFILTER_AT, prefilter.to(tl.int32))
     inside = (t[None, :] >= t[:, None]) & (t[None, :] < end[:, None])
     top = tl.max(tl.where(inside, bound[None, :], 0), 1)
     top_cols = tl.max(tl.where(inside, cols[None, :], 0), 1)
@@ -121,16 +130,18 @@ def _walk_plan(
         width += 1
     k = (need + width - 1) // width
     first = tl.cumsum(k, 0) - k
-    s = tl.arange(0, CTAS)[:, None]
+    # this part's CTA rows of the task table
+    cta = part * PART_CTAS + tl.arange(0, PART_CTAS)
+    s = cta[:, None]
     hit = (s >= first[None, :]) & (s < (first + k)[None, :])
     task_lead = tl.sum(tl.where(hit, t[None, :], 0), 1)
     task_span = tl.sum(tl.where(hit, (end - t)[None, :], 0), 1)
     task_need = tl.sum(tl.where(hit, need[None, :], 0), 1)
     task_k = tl.maximum(tl.sum(tl.where(hit, k[None, :], 0), 1), 1)
     task_chunk = tl.sum(tl.where(hit, first_chunk[None, :], 0), 1)
-    i = tl.arange(0, CTAS) - tl.sum(tl.where(hit, first[None, :], 0), 1)
+    i = cta - tl.sum(tl.where(hit, first[None, :], 0), 1)
     live = tl.sum(hit.to(tl.int32), 1) > 0
-    row = plan + tl.arange(0, CTAS) * 4
+    row = plan + cta * 4
     tl.store(row, tl.where(live, task_lead, 0))
     tl.store(row + 1, tl.where(live, task_span, 0))
     tl.store(row + 2, tl.where(live, task_chunk + i * task_need // task_k, 0))
@@ -158,6 +169,7 @@ def _step_meta_kernel(
     TP: tl.constexpr,
     SPLITS: tl.constexpr,
     CTAS: tl.constexpr,
+    PARTS: tl.constexpr,
     WALK_ROWS: tl.constexpr,
     TOPK: tl.constexpr,
     CHUNK: tl.constexpr,
@@ -174,9 +186,12 @@ def _step_meta_kernel(
     BLOCK_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # program 0 the per-token integers, program 1 + r ratio r's walk plan
+    # program 0 the per-token integers; programs 1 + r PARTS .. ratio r's walk
+    # plan, each its CTAS / PARTS rows of the task table
+    # (program 0's -1 would divide to ratio 0 too: integer division truncates)
+    walk = tl.program_id(0) - 1
     for r in tl.static_range(len(RATIOS)):
-        if tl.program_id(0) == r + 1:
+        if (walk >= r * PARTS) & (walk < (r + 1) * PARTS):
             _walk_plan(
                 walk_plans[r],
                 batch_ids,
@@ -184,10 +199,12 @@ def _step_meta_kernel(
                 walk_lo,
                 walk_hi,
                 rank,
+                walk % PARTS,
                 RATIOS[r],
                 TP,
                 SPLITS[r],
                 CTAS,
+                CTAS // PARTS,
                 WALK_ROWS,
                 TOPK,
                 CHUNK,
@@ -243,7 +260,7 @@ def write_step_meta(
     assert n < BLOCKS or not walk_plans, n
     assert all(p.shape[0] >= BLOCKS + n for p in walk_plans.values())
     ratios = tuple(walk_plans)
-    _step_meta_kernel[(1 + len(ratios),)](
+    _step_meta_kernel[(1 + len(ratios) * WALK_PARTS,)](
         step.batch_ids,
         step.slots,
         step.positions,
@@ -263,6 +280,7 @@ def write_step_meta(
         TP=tp,
         SPLITS=tuple(ip.splits(tp, r) for r in ratios),
         CTAS=BLOCKS,
+        PARTS=WALK_PARTS,
         WALK_ROWS=ip.WALK_ROWS,
         TOPK=ip.TOPK,
         CHUNK=ip.CHUNK,

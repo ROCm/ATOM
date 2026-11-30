@@ -392,7 +392,7 @@ NUMA-blind `ATOM_CPU_AFFINITY` linear slice.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ATOM_NUMA_BIND` | `0` (off) | Master switch; `=1` enables binding |
+| `ATOM_NUMA_BIND` | `1` (on) | Master switch; `=0` disables binding |
 | `ATOM_NUMA_NODE` | empty (auto) | Explicit node id(s); empty = auto-detect (amdsmi → sysfs) |
 | `ATOM_AUTO_NUMA_BIND` | `1` | Auto-detect toggle (rarely changed) |
 | `ATOM_CRASH_ON_NUMA_BIND_FAILURE` | `0` | Raise instead of warn on bind failure |

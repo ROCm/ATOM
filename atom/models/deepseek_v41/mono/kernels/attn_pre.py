@@ -78,9 +78,13 @@ from atom.models.deepseek_v41.mono.kernels.index_query import (
     scratch_pairs as indexer_pairs,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    TAP_PLANES,
+    TAP_TAG,
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
+    tapg_pair,
 )
 from atom.models.deepseek_v41.mono.kernels.token_par import (
     EMBED_ROW_BYTES,
@@ -141,7 +145,7 @@ from atom.mono.device.ring_gemv import (
     ring_layout,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import POLL_MAX, Quad, preg, publish, shift
+from atom.mono.device.sync import POLL_MAX, Mailbox, Quad, preg, publish, shift
 from atom.mono.plan.arith import sel
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task, round_unit
@@ -331,6 +335,11 @@ class AttnPreBuild:
     index_fp4: bool = False
     # DSpark tap: the mean over the hc copies of the settled residual -> ``aux``
     aux: bool = False
+    # a sharded tap layer's (``aux`` and ``shard``) TAPG plane, its index among
+    # the tap layers: the seam also puts this rank's columns of the tap into
+    # every rank's TAPG plane (``TAP_TAG``), so no gather at the step's end
+    # carries them; -1: none
+    tap_plane: int = -1
     # the TP size: every width a rank holds (``Dims``)
     tp: int = 4
     timeline: bool = field(default=False, metadata={"sym": "tl"})
@@ -384,6 +393,9 @@ class AttnPreBuild:
     def __post_init__(self):
         assert not (self.shard and self.tok_par), "a seam is sharded by columns or rows"
         assert not (self.embed_in and self.fold), "the embedding owes no post"
+        assert self.tap_plane < 0 or (
+            self.aux and self.shard and self.tap_plane < TAP_PLANES
+        ), "taps are pushed by a sharded tap layer, into TAPG's planes"
         assert not self.shard or seam_shardable(
             self.tp
         ), f"TP{self.tp}: a rank's slices are not whole gate blocks"
@@ -565,6 +577,12 @@ def put_out(c, kind, name, idx, v):
         c[kind](c[name], idx, v)
 
 
+def tap_at(c, t, col):
+    """Row t's tap at column col in TAPG: the first element (a pair's word)
+    of this layer's plane (``AttnPreBuild.tap_plane``)."""
+    return 2 * tapg_pair(c["tap_plane"], c["S"], t, col)
+
+
 @traced
 def slice_input(c, task, idx):
     """Thread ``idx``'s pair of the layer input (token idx / 16, columns
@@ -591,15 +609,17 @@ def slice_input(c, task, idx):
             put_out(c, "put", "lssq", t * SLICES + task, sq)
         if const_expr(c["aux"]):
             # the drafter's tap: torch mean over the bf16 streams (sum in order, / 4)
+            taps = []
             for d in range_constexpr(2):
                 acc = fx.Float32(0.0)
                 for h in range_constexpr(HC):
                     acc = acc + fx.ptr_load(rl + (t * KT_ROW + h * COLS + cc + d))
+                taps.append(acc * fx.Float32(1.0 / HC))
                 bo.buffer_store(
-                    (acc * fx.Float32(1.0 / HC)).to(fx.BFloat16),
-                    rsrc(a["aux"]),
-                    t * HIDDEN + c0 + cc + d,
+                    taps[d].to(fx.BFloat16), rsrc(a["aux"]), t * HIDDEN + c0 + cc + d
                 )
+            if const_expr(c["tap_plane"] >= 0):
+                put_out(c, "tap_put_bf", "tapg", tap_at(c, t, c0 + cc), taps)
 
 
 def slice_direct(c) -> bool:
@@ -718,11 +738,13 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 acc = fx.Float32(0.0)
                 for h in range_constexpr(HC):
                     acc = acc + from_lane(new[h % own][d], h // own)
-                taps.append(acc)
+                taps.append(acc * fx.Float32(1.0 / HC))
         # the next column pair's values (its group's lanes, ``split`` on): an
         # even pair's first lane puts the 4 columns, one 16-byte put (a quad:
         # an even pair's column a multiple of 4)
         nxt = [xshfl(v, split) for v in outs]
+        if const_expr(c["tap_plane"] >= 0):
+            taps_nxt = [xshfl(v, split) for v in taps]
         if const_expr(slice_x8):
             # x as wqkv_a takes it: bf16(LIN w), no rstd; the group's 32
             # columns' amax (the squares' strides) -> ATOM's quantize_fp8 code
@@ -746,12 +768,15 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 c["put_coded"](c["x8_dst"], t * X8_WORDS + col // 4, word, code)
             else:
                 put_out(c, "put_bf", "lin", Quad((t * HIDDEN + col) // 4), outs + nxt)
+            if const_expr(c["tap_plane"] >= 0):
+                put_out(
+                    c, "tap_put_bf", "tapg", Quad(tap_at(c, t, col) // 4),
+                    taps + taps_nxt,
+                )  # fmt: skip
         if g == 0:
             for d in range_constexpr(len(taps)):
                 bo.buffer_store(
-                    (taps[d] * fx.Float32(1.0 / HC)).to(fx.BFloat16),
-                    rsrc(a["aux"]),
-                    t * HIDDEN + col + d,
+                    taps[d].to(fx.BFloat16), rsrc(a["aux"]), t * HIDDEN + col + d
                 )
         if const_expr(not slice_x8):  # noqa: SIM102
             if q % (COLS // 2 * split) == 0:
@@ -3071,7 +3096,7 @@ def attn_pre_context(
         "fan": {}, "shard_f": False, "dst": None,  # outputs put locally (``put_out``)
         "args": args,
         "fold": key.fold, "index": key.feeds_index, "aux": key.aux, "ffn": False,
-        "embed_in": key.embed_in,
+        "tap_plane": key.tap_plane, "embed_in": key.embed_in,
         "d": dims, "tok_par": False, "kv_fp8": key.kv_fp8,
         # the layer kernel (``layer``): its attention follows in this launch
         "fused": fused,
@@ -3090,6 +3115,12 @@ def attn_pre_context(
             # a Quad of X8G's pairs 16-byte aligned (``load_slice_x8``)
             assert peer.offset("x8g") % 16 == 0
             c["x8g"] = preg(sym, peer, "x8g")
+        if const_expr(key.tap_plane >= 0):
+            # a TAPG pair Quad 16-byte aligned (``slice_direct_pair``), put
+            # at the taps' own tag
+            assert peer.offset("tapg") % 16 == 0
+            c["fan"]["tapg"] = [preg(b, peer, "tapg") for b in bases]
+            c["tap_put_bf"] = Mailbox(TAP_TAG - 1, epoch=mb.epoch).put_bf
     if const_expr(not key.tok_par):
         return c, c
     bases, _, _ = group_view(peers, sym, rank, key.peer.ranks(WriterGroup.ATTN))
@@ -3150,6 +3181,8 @@ def build_attn_pre(key: AttnPreBuild):
     class Stamps:
         tls: fx.Array[fx.Int64, TL_POINTS if key.timeline else 1, 16]
 
+    # a tap layer's TAPG plane is code: its builds named apart
+    marks = {"tg": key.tap_plane} if key.tap_plane >= 0 else {}
     name = kernel_symbol(
         "v41_attn_pre",
         s=s,
@@ -3161,6 +3194,7 @@ def build_attn_pre(key: AttnPreBuild):
         tpar=int(key.tok_par),
         sh=int(key.shard),
         e=int(key.embed_in),
+        **marks,
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -3191,7 +3225,7 @@ def build_attn_pre(key: AttnPreBuild):
         )  # fmt: skip
         args["numa_word"] = numa_word
         c, co = attn_pre_context(
-            key, lds, mailbox(layer, scratch, key.diag_off, layout),
+            key, lds, mailbox(layer, scratch, key.diag_off, layout, step_epoch(sym)),
             layout, scratch, args, rank, sym, peers,
         )  # fmt: skip
         stamp_begin(key.timeline, tls, tid, TL_POINTS)

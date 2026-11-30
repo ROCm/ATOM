@@ -17,13 +17,15 @@ from atom.mono.runtime.debug import region_ids, region_namer
 OTHER_REGIONS = (*PEER_REGIONS, "xrdy")
 
 
-def mailbox(layer, scratch, diag_off, regions) -> Mailbox:
-    """The kernel's mailbox for tag ``layer``: bounded waits recording into
-    ``scratch`` at ``diag_off`` in a debug build (``diag_off`` >= 0)."""
+def mailbox(layer, scratch, diag_off, regions, epoch) -> Mailbox:
+    """The kernel's mailbox for tag ``layer``, the step's ``epoch``
+    (``peer_layout.step_epoch``, read once a launch) in its tag: bounded
+    waits recording into ``scratch`` at ``diag_off`` in a debug build
+    (``diag_off`` >= 0)."""
     if diag_off < 0:
-        return Mailbox(layer)
+        return Mailbox(layer, epoch=epoch)
     ids = region_ids((*regions, *OTHER_REGIONS))
-    return Mailbox(layer, scratch + fx.Int64(diag_off), ids)
+    return Mailbox(layer, scratch + fx.Int64(diag_off), ids, epoch=epoch)
 
 
 def region_names(regions):

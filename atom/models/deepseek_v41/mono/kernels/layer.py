@@ -53,7 +53,6 @@ from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
-from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
     attn_post_args,
     attn_post_context,
@@ -76,8 +75,10 @@ from atom.models.deepseek_v41.mono.kernels.index_query import IQ_GROUPS, iq_in_p
 from atom.models.deepseek_v41.mono.kernels.layer_post import (
     LayerPostBuild,
     attention_normed,
+    bind_collapse_out,
     bind_pad_row,
     group_views,
+    half_layouts,
     moe_handoff,
     seam_dot_norm,
 )
@@ -92,6 +93,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     MOE_TAG0,
     POST_TAG0,
     peer_layout,
+    step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.code_warm import warm_code
@@ -280,8 +282,7 @@ def build_layer(key: LayerBuild):
     key_a, key_b = post.halves()
     rs = route_shape(key_b)
     layout_1, layout = scratch_layouts(key)
-    layout_a = {n: layout[n] for n in k2a.scratch_layout(key_a)}
-    layout_b = {n: layout[n] for n in (*k2b.scratch_layout(key_b), "xrdy")}
+    layout_a, layout_b = half_layouts(post, layout)
     peer = peer_layout(post.peer)
     keyed = key_tuple(key, SOURCES)
     members_1 = attn_pre_smem(pre, fused=True)
@@ -313,6 +314,14 @@ def build_layer(key: LayerBuild):
         marks["mtp"] = post.moe_tp
     if post.experts_mega:
         marks["mg"] = 1
+    if not pre.fold:
+        # a settled residual's seam (layer 0, an Engram layer) is other code
+        marks["f"] = 0
+    if post.collapse_out:
+        marks["co"] = 1
+    if pre.tap_plane >= 0:
+        # a tap layer's TAPG plane is code (``AttnPreBuild.tap_plane``)
+        marks["tg"] = pre.tap_plane
     name = kernel_symbol(
         "v41_layer", s=s, a=int(pre.aux), tl=int(timeline),
         ix=int(post.index_bound_max > 0), i4=int(post.index_fp4),
@@ -404,7 +413,8 @@ def build_layer(key: LayerBuild):
             queue_words,
         )  # fmt: skip
         args_1["numa_word"] = args_a["numa_word"] = args_b["numa_word"] = numa_word
-        mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1)
+        epoch = step_epoch(sym)
+        mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1, epoch)
         c1, co1 = attn_pre_context(
             pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers, fused=True
         )
@@ -412,7 +422,8 @@ def build_layer(key: LayerBuild):
             # the compressor reads K1's normed rows in this launch
             c1["normed_cm"] = co1["normed_cm"] = CM_DEV
         ca = attn_post_context(
-            key_a, s, lds, mailbox(layer + POST_TAG0, scratch, post.diag_off, layout),
+            key_a, s, lds,
+            mailbox(layer + POST_TAG0, scratch, post.diag_off, layout, epoch),
             bases_a, peer, layout_a, scratch, args_a, rank_a, sym,
         )  # fmt: skip
         ca["normed_cm"] = CM_DEV
@@ -429,7 +440,7 @@ def build_layer(key: LayerBuild):
             ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, c_ncap, c1["crdy"]
         cb = moe_context(
             post.moe_tokens, rs, lds["moe"],
-            mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout),
+            mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout, epoch),
             bases, peer, layout_b, scratch, args_b, rank_b, sym, key_b.numa,
         )  # fmt: skip
         cb["x_cm"], cb["x_ready"] = CM_DEV, True
@@ -438,6 +449,7 @@ def build_layer(key: LayerBuild):
         # rank's columns only
         cb["shard_f"] = pre.shard
         assert key_b.after_seam != pre.tok_par
+        bind_collapse_out(post, ca, cb, peer, bases_a)
         after_norm = moe_handoff(post, ca, cb)
         if const_expr(rs.router_reads_seam):
             cb["dot_norm"] = seam_dot_norm(ca)

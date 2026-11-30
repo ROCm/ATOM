@@ -103,7 +103,10 @@ Key entry points:
   (`runtime/`: TP consensus and a runner's bind-then-agree construction
   (`consensus.bind_agreed`), peer memory and its owned buffer (`lifecycle`),
   the step's mailbox zeroing and peer fence, one FlyDSL launch
-  (`mailboxes.StepMailboxes.begin_step` -> `step_begin`), per-width builds (`widths`), the routing wrapper's
+  (`mailboxes.StepMailboxes.begin_step` -> `step_begin`; with an epoch word,
+  V4.1's: the step's epoch written into the peer buffer and carried in every
+  mailbox tag, the buffers zeroed only where it wraps, the untagged counters
+  every step, `StepPlan.every_step_clear`), per-width builds (`widths`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code
@@ -142,8 +145,17 @@ Key entry points:
   the runner's once at install, `runner.target_plan` / `draft_runner.draft_plan`,
   the routing wrapper's row bound its `max_rows`); K1 and
   K2 of a layer in one launch (`kernels/layer.py`), a column-sharded residual's
-  gather (`kernels/col_gather.py`), K2a's attention core as a stage of K2's or the
-  layer kernel's launch where it serves (`kernels/mla_rowgroup_stage.py`,
+  gather (`kernels/col_gather.py`, keyed by `StepPlan.col_gathers`; the
+  DSpark draft's residual sharded too at the TP sizes of
+  `build_plan.DRAFT_SHARD_TPS`, its draft head gathering the columns in its own
+  tail: `DraftHeadBuild.gather_cols`, or at the request counts of
+  `build_plan.COLLAPSE_OUT_REQUESTS` its last stage's K2 pushing them past its
+  reduce, `LayerPostBuild.collapse_out` / `DraftHeadBuild.layer_pushes`; a
+  step's K2 build a layer: `StepPlan.stage_post_keys`; a sharded target step's
+  DSpark taps pushed by their layers' seams into every rank's TAPG,
+  `AttnPreBuild.tap_plane`, read there by the draft context write,
+  `DraftCtxBuild.taps_from_peers`, landed by a `col_gather` only where the
+  draft writes its context itself), K2a's attention core as a stage of K2's or the  layer kernel's launch where it serves (`kernels/mla_rowgroup_stage.py`,
   `attention_plan.uses_mla_rowgroup`: the units of
   `kernels/sparse_mla_rowgroup.py`, their device helpers in
   `kernels/sparse_mla_rowgroup_ops.py`; under DP attention wherever they fit); under DP attention the MoE expert parallel or TP over the DP

@@ -72,6 +72,19 @@ def test_plain_words_lie_past_every_zeroed_range(pl):
             pl.peer_extent(pk, {pl.PeerGroup.PLAIN})
 
 
+def test_the_epoch_word_opens_every_layout(pl):
+    # the step begin writes it at one offset, the kernels read it there
+    assert pl.EPOCH_AT == 0
+    for pk in _keys(pl):
+        assert pl.peer_layout(pk).offset("epoch") == pl.EPOCH_AT, pk
+        assert pl._regions(pk)[0][:2] == (pl.PeerGroup.STEP, "epoch")
+
+
+def test_every_static_tag_fits_below_the_epoch(pl):
+    bits = sys.modules["atom.mono.plan.layout"].STATIC_TAG_BITS
+    assert pl.POST_TAG0 < pl.MOE_TAG0 < pl.HEAD_TAG < pl.TAP_TAG < 1 << bits
+
+
 def test_a_wider_step_lays_every_region_no_earlier(pl):
     # one buffer serves every width: its narrower layouts lie inside it
     for tp, ep, moe_tp in DEPLOYMENTS:

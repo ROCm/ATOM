@@ -20,7 +20,10 @@ groups of 16, a wave each); every task resident, each waits on all of them:
 0. ``from_state``: CTA t < rows makes row t of x from the backbone's last
    stage (``tail_row``: the owed post, the collapse and the final norm, each
    rounded as the original) and flags it; the other rows are awaited past
-   each CTA's first weight loads;
+   each CTA's first weight loads. A column-sharded residual
+   (``gather_cols``): each rank's CTA t collapses its own columns of row t
+   and puts them to every rank's CG (``layer_pushes``: the last stage's K2
+   put them already), then lands the whole row from there;
 1. the dot, a block at a time: x [rows, K] (``x``, plain bf16, every
    request's positions) in LDS -- whole, or in ``kparts`` K slices landed in
    turn -- the wave's 16 W rows streamed over K in units of 128 elements
@@ -51,15 +54,19 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from atom.models.deepseek_v41.mono.kernels import col_gather as cg
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
 from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
-    collapsed8,
+    collapsed,
     seam_mixes,
     settled8,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    HEAD_TAG,
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
@@ -97,9 +104,6 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.runtime.abi import KernelAbi
 
 _CURRENT_STREAM = fx.Stream(None)
-
-# the head launch's mailbox tag: past every layer's K1 / K2a / K2b
-HEAD_TAG = 192
 
 # ``confidence``'s arguments ``cw`` / ``conf``: the confidence head's weight
 # [hidden + r] (bf16, no bias) and [rows] its fp32 output. Else 0.
@@ -140,6 +144,13 @@ class DraftHeadBuild:
     # x from the backbone's last stage (``tail_row``: its owed post settled,
     # the streams collapsed, the final RMSNorm with epsilon ``eps``), not given
     from_state: bool = False
+    # ``from_state`` of a column-sharded residual (``StepPlan.shard``): a
+    # row's columns each settled and collapsed by its owner and gathered
+    # through every rank's CG (``push_own_quad``, ``gathered_row``)
+    gather_cols: bool = False
+    # ``gather_cols`` with every rank's columns pushed by the last stage's K2
+    # (``LayerPostBuild.collapse_out``): the tail only lands them
+    layer_pushes: bool = False
     eps: float = 0.0
     # the confidence head after the last position (``confidence_row``):
     # sigmoid(cw . [hidden ; embeds]) a row, from ``from_state``'s rows
@@ -173,6 +184,12 @@ class DraftHeadBuild:
             return "a tail_row thread 8 columns a round, a tail row a CTA"
         if self.confidence and not self.from_state:
             return "a row's hidden on its CTA"
+        if self.gather_cols and (
+            not self.from_state or self.hidden != HIDDEN or self.peer.dp_attention
+        ):
+            return "gathered columns: the tail's, the model's width, CG's ranks"
+        if self.layer_pushes and not self.gather_cols:
+            return "the last stage's pushes are gathered columns"
         return None
 
     @property
@@ -183,6 +200,16 @@ class DraftHeadBuild:
     def tail_rounds(self) -> int:
         """``tail_row``'s rounds of 8 columns a thread."""
         return -(-self.hidden // (8 * THREADS))
+
+    @property
+    def own_quads(self) -> int:
+        """``gather_cols``: a row's 8-column quads this rank owns."""
+        return self.hidden // (8 * self.tp)
+
+    @property
+    def own_rounds(self) -> int:
+        """``push_own_quad``'s rounds of a quad a thread."""
+        return -(-self.own_quads // THREADS)
 
     @property
     def blocks(self) -> int:
@@ -298,21 +325,63 @@ def tail_row(c, t):
     """``from_state``: row t of the backbone's last stage -> its owed post
     settled and the streams collapsed (``mhc_cols``, to ``hidden``) and the
     final RMSNorm (bf16((h rstd) w), to x at device scope), then the row's
-    flag. A thread 8 columns a round (``cols``)."""
+    flag. A thread 8 columns a round (``cols``); ``gather_cols``: each
+    column collapsed by its owner rank (``push_own_quad``; ``layer_pushes``:
+    by the last stage's K2) and gathered (``gathered_row``)."""
     p, tid = c["key"], c["tid"]
-    a = c["args"]
-    mix = seam_mixes(a["post"], a["comb"], a["pre"], t)
     cols = [tid * 8 + 8 * THREADS * k for k in range(p.tail_rounds)]
     lives = [col < p.hidden for col in cols]
     cols = [fx.min(col, fx.Int32(p.hidden - 8)) for col in cols]
-    hss = [
-        collapsed8(settled8(a["res"], a["sub"], p.hidden, t, col, mix), mix)
-        for col in cols
-    ]
+    if const_expr(p.gather_cols and not p.layer_pushes):
+        for k in range_constexpr(p.own_rounds):
+            push_own_quad(c, t, tid + THREADS * k)
+    hss = gathered_row(c, t, cols) if p.gather_cols else collapsed_row(c, t, cols)
     rstd = row_rstd(c, hss, lives)
     for k in range_constexpr(p.tail_rounds):
         tail_out(c, t, cols[k], lives[k], hss[k], rstd)
     publish(c["mb"].put, c["hxr"], t, 1, tid == 0)
+
+
+def collapsed_row(c, t, cols):
+    """Row t's columns ``cols`` (8 each): the owed post settled, the streams
+    collapsed (``mhc_cols``), f32 each bf16-rounded."""
+    p, a = c["key"], c["args"]
+    mix = seam_mixes(a["post"], a["comb"], a["pre"], t)
+    return [
+        collapsed(settled8(a["res"], a["sub"], p.hidden, t, col, mix), mix)
+        for col in cols
+    ]
+
+
+@traced
+def push_own_quad(c, t, q):
+    """``gather_cols``: row t's own quad q (``own_quads``) collapsed
+    (``collapsed_row``) and put to every rank's CG, plane 0 (``cg_pair``)."""
+    p = c["key"]
+    if q < p.own_quads:
+        col = c["rank"] * (p.hidden // p.tp) + 8 * q
+        w = bf16_words(collapsed_row(c, t, [col])[0])
+        at = cg.cg_pair(t, 0, col)
+        for dst in c["cg_fan"]:
+            c["mb"].put_words(dst, at, [w[0], w[1]])
+            c["mb"].put_words(dst, at + 2, [w[2], w[3]])
+
+
+def gathered_row(c, t, cols):
+    """``gather_cols``: row t's collapsed columns ``cols`` (8 each) from their
+    owners' pushes into this rank's CG, one batched poll; f32 as
+    ``collapsed_row`` made them."""
+    specs = []
+    for col in cols:
+        at = cg.cg_pair(t, 0, col)
+        specs += [(c["cg"], at, 2), (c["cg"], at + 2, 2)]
+    got = c["mb"].poll(specs)
+    out = []
+    for k in range(len(cols)):
+        lo, hi = got[2 * k], got[2 * k + 1]
+        words = [lo[0], lo[1], hi[0], hi[1]]
+        out.append([bf2_f32(words[e // 2])[e % 2] for e in range(8)])
+    return out
 
 
 @traced
@@ -636,6 +705,10 @@ def build_draft_head(key: DraftHeadBuild):
         tls: fx.Array[fx.Int64, points if key.timeline else 1, 16]
 
     marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    if key.gather_cols:
+        marks["gc"] = 1
+    if key.layer_pushes:
+        marks["lp"] = 1
     name = kernel_symbol(
         "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab, tp=key.tp,
         fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
@@ -663,12 +736,15 @@ def build_draft_head(key: DraftHeadBuild):
                      "hidden": hidden, "cw": cw, "conf": conf},
             "r_w": rsrc(w, key.vocab * key.hidden * 2),
             "r_w2": rsrc(w2),
-            "mb": Mailbox(HEAD_TAG),
+            "mb": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
             "mtop": preg(sym, peer, "mtop"),
             "mrank": preg(sym, peer, "mrank"),
             "mrank_fan": [preg(base, peer, "mrank") for base in bases],
             "hxr": preg(sym, peer, "hxr"),
         }  # fmt: skip
+        if const_expr(key.gather_cols):
+            c["cg"] = preg(sym, peer, "cg")
+            c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
         c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
         stamp_begin(key.timeline, tls, tid, points)
         if const_expr(key.from_state):

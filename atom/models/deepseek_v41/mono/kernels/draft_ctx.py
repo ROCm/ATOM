@@ -9,7 +9,9 @@ in one launch, after the target's mono step, on the step's rows:
    its own rows). A CTA task is 8 row groups of the rank's columns (a wave
    each) x a K slice; it quantizes the slice of the taps it reads (MXFP8,
    group 32, ``quantize_fp8``) into LDS a 16-row block at a time and writes
-   its fp32 partials to PARTS [slice][row][column], then its flag (PF).
+   its fp32 partials to PARTS [slice][row][column], then its flag (PF). A
+   sharded target step's taps (``taps_from_peers``) it polls from TAPG, where
+   their layers' seams put every rank's columns (``tap_words``).
 2. ``reduce``: a 16-row block x 128 columns: the slices' partials summed,
    rounded to bf16 (the GEMM's output), pushed to every group rank's CX as
    tagged pairs.
@@ -33,7 +35,7 @@ from dataclasses import dataclass
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono.kernels.attn_pre import (
@@ -46,9 +48,13 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 )
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    TAP_PLANES,
+    TAP_TAG,
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
+    tapg_pair,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.lane_max import lane_amax
@@ -113,10 +119,15 @@ class DraftCtxBuild:
     # layout's, every rank's rows
     ep: int = 1
     moe_tp: int = 1
+    # a sharded target step's (``StepPlan.pushes_taps``): its tap layers'
+    # seams pushed every rank's columns of the taps into this rank's TAPG --
+    # the taps polled from there; else read from the tap buffers, whole
+    taps_from_peers: bool = False
 
     def __post_init__(self):
         assert self.rows > 0 and self.tp in (1, 2, 4, 8)
         assert self.groups % SETS == 0
+        assert not self.taps_from_peers or TAPS <= TAP_PLANES
 
     @property
     def peer(self) -> PeerKey:
@@ -259,11 +270,29 @@ def _acc(c, k, ops, rows):
     return acc
 
 
+def tap_words(c, tap, t, col):
+    """Row t of tap ``tap`` at columns col .. + 31: 16 bf16 pair words, from
+    the tap's buffer, or (``taps_from_peers``) its TAPG plane, polled at the
+    taps' tag (every rank's columns arrive there from its tap layer)."""
+    p, a = c["key"], c["args"]
+    if const_expr(not p.taps_from_peers):
+        src = rsrc(pick([a["tap0"], a["tap1"], a["tap2"]], tap))
+        at = (t * HIDDEN + col) // 2
+        words = []
+        for w in range_constexpr(4):
+            v = fx.Vector(bo.buffer_load(src, at + 4 * w, vec_width=4, dtype=T.i32))
+            words += [v[e] for e in range(4)]
+        return words
+    at = tapg_pair(tap, p.rows, t, col)
+    got = c["tap_mb"].poll([(c["tapg"], at + 2 * k, 2) for k in range(8)])
+    return [w for pair in got for w in pair]
+
+
 @traced
 def quant_taps(c, b, n, q):
     """Rows 16 b .. + n of the taps, K slice q: MXFP8 into LDS, a 32-col
     group a thread."""
-    p, a, tid = c["key"], c["args"], c["tid"]
+    p, tid = c["key"], c["tid"]
     per = p.slice_steps * KSTEP // 32
     for it in range_constexpr(-(-RG * per // THREADS)):
         i = tid + it * THREADS
@@ -271,13 +300,9 @@ def quant_taps(c, b, n, q):
         if i < n * per:
             kk = (q * per + g) * 32
             tap, col = kk // HIDDEN, kk % HIDDEN
-            src = rsrc(pick([a["tap0"], a["tap1"], a["tap2"]], tap))
-            at = ((b * RG + r) * HIDDEN + col) // 2
             vs = []
-            for w in range_constexpr(4):
-                v = fx.Vector(bo.buffer_load(src, at + 4 * w, vec_width=4, dtype=T.i32))
-                for e in range_constexpr(4):
-                    vs += list(bf2_f32(v[e]))
+            for word in tap_words(c, tap, b * RG + r, col):
+                vs += list(bf2_f32(word))
             code, words = _mx_words(vs)
             xl = c["xl"] + (r * p.x_words + g * 8)
             fx.ptr_store(fx.Vector.from_elements(words[0:4], fx.Int32), xl)
@@ -509,6 +534,8 @@ def build_draft_ctx(key: DraftCtxBuild):
     peer = peer_layout(key.peer)
     attn_ranks = key.peer.ranks(WriterGroup.ATTN)
     marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    if key.taps_from_peers:
+        marks["tg"] = 1
     name = kernel_symbol("v41_draft_ctx", s=key.rows, tp=key.tp, **marks)
     wkv_words = lds_row(WKV_SLICE_STEPS * KSTEP // 4)
     wkv_codes = lds_row(WKV_SLICE_STEPS * KSTEP // 32)
@@ -534,6 +561,8 @@ def build_draft_ctx(key: DraftCtxBuild):
         xsl = lds + RG * key.x_words
         bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         dsts = [preg(base, peer, "cx") for base in bases]
+        # the target step's epoch: its buffers, after its step begin
+        epoch = step_epoch(sym)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "rank": rank,
@@ -550,11 +579,13 @@ def build_draft_ctx(key: DraftCtxBuild):
                 "max_pos": max_pos,
             },
             "r_parts": rsrc(parts), "r_h8": rsrc(h8), "r_kvp": rsrc(kvp),
-            "mb": Mailbox(CTX_TAG - 1),
+            "mb": Mailbox(CTX_TAG - 1, epoch=epoch),
             "pf": sreg(scratch, regions["pf"], "pf"),
             "hf": sreg(scratch, regions["hf"], "hf"),
             "wf": sreg(scratch, regions["wf"], "wf"),
             "cx": preg(sym, peer, "cx"), "cx_dsts": dsts,
+            "tapg": preg(sym, peer, "tapg"),
+            "tap_mb": Mailbox(TAP_TAG - 1, epoch=epoch),
             "kx_words": wkv_words, "kx_codes": wkv_codes,
         }  # fmt: skip
         cta = fx.block_idx.x

@@ -64,11 +64,14 @@ def trace(launcher, abi) -> Record:
     return rec
 
 
-def check_traced(launcher, abi, decls: list[RegionDecl]) -> Record:
+def check_traced(
+    launcher, abi, decls: list[RegionDecl], require_epoch: bool = False
+) -> Record:
     """``trace`` ``launcher`` and ``check`` its hand-offs against ``decls``
-    (raises ``plan.check.ContractError``); returns the trace."""
+    (raises ``plan.check.ContractError``; ``require_epoch``: ``check``'s);
+    returns the trace."""
     rec = trace(launcher, abi)
-    check(rec, decls)
+    check(rec, decls, require_epoch)
     return rec
 
 

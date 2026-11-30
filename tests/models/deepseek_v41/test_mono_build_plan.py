@@ -7,6 +7,7 @@ deploys them. The model is DeepSeek-V4.1-Flash's real topology on the meta
 device, its attention modules (indexers, compressors) real."""
 
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,10 @@ from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41 import attention, dspark, model
 from atom.models.deepseek_v41.mono import build_plan as bp
 from atom.models.deepseek_v41.mono import contract
+from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
+from atom.models.deepseek_v41.mono.kernels import col_gather as cg
+from atom.models.deepseek_v41.mono.kernels import compress as cp
+from atom.models.deepseek_v41.mono.kernels import moe as k2b
 
 FLASH = "/mnt/DeepSeek-V4.1-Flash"
 
@@ -94,6 +99,106 @@ def test_draft_plan_from_config_is_the_models(flash_config, real_attention):
         assert bp.of_draft_config(flash_config, deploy) == bp.of_draft(
             draft, deploy
         ), deploy
+
+
+@pytest.mark.parametrize(
+    "deploy", [*DRAFT_DEPLOYS, bp.Deploy(tp=8, kv_fp8=True, embed_peer=True)]
+)
+def test_the_draft_shards_its_residual_where_it_pays(flash_config, deploy):
+    """A draft step's seams fold a rank's columns at a TP size of
+    ``DRAFT_SHARD_TPS`` (TP4 / TP8, not TP2) without DP attention, K1 and K2
+    alike; its one gather is the collapse without taps (``normed_rows``: the
+    head gathers its own)."""
+    plan = bp.of_draft_config(flash_config, deploy)
+    shards = deploy.tp in (4, 8) and deploy.dp == 1
+    assert shards == (deploy.tp in bp.DRAFT_SHARD_TPS and deploy.dp == 1)
+    collapse = cg.State.COLLAPSE
+    for s in range(plan.block_rows, plan.max_rows + 1, plan.block_rows):
+        assert plan.shard(s) == shards
+        assert all(key.shard == shards for key in plan.layer_keys(s))
+        assert plan.post_key(s).shard == shards
+        gathers = plan.col_gathers(s)
+        assert set(gathers) == ({collapse} if shards else set())
+        if shards:
+            assert gathers[collapse].taps == 0
+
+
+@pytest.mark.parametrize(
+    "deploy", [*DRAFT_DEPLOYS, bp.Deploy(tp=8, kv_fp8=True, embed_peer=True)]
+)
+def test_the_draft_last_stage_collapses_out_where_listed(flash_config, deploy):
+    """A sharded draft step's last stage alone pushes its collapsed columns
+    (``LayerPostBuild.collapse_out``) at the request counts its TP size lists
+    (``COLLAPSE_OUT_REQUESTS``); its layer kernel build is keyed by that K2,
+    apart from the other stages' over the same K1, and the FFN state's buffers
+    are uncached wherever some width collapses out."""
+    plan = bp.of_draft_config(flash_config, deploy).with_scratch_placed()
+    listed = bp.COLLAPSE_OUT_REQUESTS.get(deploy.tp, ())
+    for s in range(plan.block_rows, plan.max_rows + 1, plan.block_rows):
+        out = plan.shard(s) and s // plan.block_rows in listed
+        assert plan.collapse_out(s) == out
+        posts = plan.stage_post_keys(s)
+        base = plan.post_key(s)
+        assert posts[:-1] == [base] * (len(posts) - 1)
+        assert posts[-1] == replace(base, collapse_out=out)
+        last = plan.fused_builds(s, post=posts[-1])
+        assert all(b.post.collapse_out == out for b in last.values())
+        if out:
+            assert len(last) == 1
+        assert plan.scratch_need(s) <= plan.scratch_bytes
+    assert plan.ffn_state_in_launch == any(
+        plan.collapse_out(s) for s in range(1, plan.max_rows + 1)
+    )
+
+
+@pytest.mark.parametrize("deploy", TARGET_DEPLOYS + DRAFT_DEPLOYS)
+def test_every_step_clear_is_the_words_no_tag_guards(flash_config, deploy):
+    """``StepPlan.every_step_clear``: the K2b queue counters always, the
+    compressor launch's flags where the plan runs it (not the draft, not
+    check mode: the original compressor), a debug build's wait records inside
+    the placed scratch."""
+    draft = deploy in DRAFT_DEPLOYS
+    of = bp.of_draft_config if draft else bp.of_target_config
+    plan = of(flash_config, deploy).with_scratch_placed()
+    compresses = not (draft or deploy.check)
+    assert bool(plan.compress_eps) == compresses
+    for s in (plan.block_rows or 1, plan.max_rows):
+        every = plan.every_step_clear(s)
+        assert every["queue"] == k2b.QUEUE_BYTES
+        assert ("compress" in every) == compresses
+        if compresses:
+            assert every["compress"] == cp.scratch_bytes(s)
+        assert ("diag" in every) == deploy.debug
+        if deploy.debug:
+            assert plan.diag_off + every["diag"] <= plan.scratch_bytes
+
+
+@pytest.mark.parametrize("deploy", TARGET_DEPLOYS)
+def test_the_target_never_collapses_out(flash_config, deploy):
+    plan = bp.of_target_config(flash_config, deploy)
+    assert not plan.ffn_state_in_launch
+    for s in (1, 6, 24, plan.max_rows):
+        assert plan.stage_post_keys(s) == [plan.post_key(s)] * len(plan.layers)
+
+
+@pytest.mark.parametrize("tp", [2, 8])
+def test_the_target_shards_below_its_tp_threshold(flash_config, tp):
+    """A target step's seams fold a rank's columns below the TP size's
+    ``UNSHARDED_FROM`` (TP2: the rows ``slice_x8`` serves), at every width
+    at a TP size without one but a token-parallel one; K1 and K2 alike.
+    TP2's switch lies between the measured 12 and 18 rows: with DSpark 5 a
+    target step is 6 rows a request, so 13..17 are never served."""
+    plan = bp.of_target_config(
+        flash_config, bp.Deploy(tp=tp, kv_fp8=True, max_model_len=65536)
+    )
+    limit = bp.UNSHARDED_FROM.get(tp, plan.max_rows + 1)
+    if tp == 2:
+        assert limit == k1.SLICE_X8_MAX_TOKENS + 1
+    for s in range(1, plan.max_rows + 1):
+        want = s < limit and not plan.tok_par(s)
+        assert plan.shard(s) == want, s
+        assert all(key.shard == want for key in plan.layer_keys(s))
+        assert plan.post_key(s).shard == want
 
 
 @pytest.mark.parametrize("deploy", TARGET_DEPLOYS[:2])

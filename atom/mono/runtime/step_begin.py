@@ -11,6 +11,15 @@ So each rank writes its step epoch into its slot at every rank's buffer tail
 (never zeroed; the epoch only grows) and waits until all of its own slots reach
 it. The waits are FlyDSL's: Triton 3.7 compiled this poll into a loop whose one
 reloading lane was masked off, a fence that could spin for ever.
+
+With an epoch word (``step_begin``'s ``epoch``) the zeroing goes where the
+epoch wraps (the first step, then every ``EPOCH_MASK`` + 1): a pair a step
+left matches no later step's tag before the next zeroing. The step's epoch is
+written into the rank's own peer data, its mailboxes carry it in their tags
+(``device.sync.Mailbox``), and only the words no tag guards (task counters)
+are zeroed every step. The fence stays:
+a rank pushes a step's first pair only once every rank finished the step
+before, so none overwrites a pair a slower rank still reads.
 """
 
 import functools
@@ -38,6 +47,7 @@ from atom.mono.device.ops import (
 from atom.mono.device.sync import DIAG_TICKS
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.layout import EPOCH_MASK
 from atom.mono.polling import POLL_SLEEP_UNITS
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -48,6 +58,9 @@ FENCE_BYTES = FENCE_SLOTS * 8
 # the scratch ranges a step zeroes, at most (its peer data besides): a
 # runner's buffers whole, or the parts of them its step's width uses
 MAX_SCRATCH = 4
+# the ranges an epoch-tagged step zeroes every step (``step_begin``'s
+# ``epoch``): the words no tag guards
+EVERY_STEP = 3
 # a lane zeroes 16 B a store: every buffer's size is a multiple
 ZERO_ALIGN = 16
 # the step begin's own int64 words (``state``): its epoch, a debug build's
@@ -160,16 +173,25 @@ def _build(key: StepBeginBuild):
     def step_begin(
         s0: Int64, n0: Int64, s1: Int64, n1: Int64, s2: Int64, n2: Int64,
         s3: Int64, n3: Int64, peers: Int64, peer_n: Int64, fence_off: Int64,
-        rank: Int32, state: Int64,
+        rank: Int32, state: Int64, a0: Int64, m0: Int64, a1: Int64, m1: Int64,
+        a2: Int64, m2: Int64, epoch_off: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         lane0, stride = bid * THREADS + tid, BLOCKS * THREADS
         # this step's epoch: CTA 0 stores it only once every CTA flagged
         e = _ld64(rsrc(state), EPOCH) + 1
+        # an epoch word (``epoch_off`` >= 0): the mailboxes' tags carry the
+        # epoch, so the peer data and scratch ranges are zeroed only where it
+        # wraps: the first step (nothing zeroed them yet) and every
+        # ``EPOCH_MASK`` + 1 steps on; a0 .. a2, words no tag guards
+        # (counters), every step
+        wraps = (fx.Int32((e - 1) & 0xFFFFFFFF) & EPOCH_MASK) == 0
+        whole = (epoch_off < 0) | wraps
+        zero_n = lambda n: whole.select(n, fx.Int64(0))
         # the peer data first (``peer_n`` of it: what the step uses), at system
         # scope: in memory before the epoch announces it to a peer
-        _zero(load_ptr64(peers, rank), peer_n, lane0, stride, CM_SYS)
+        _zero(load_ptr64(peers, rank), zero_n(peer_n), lane0, stride, CM_SYS)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if (bid != 0) & (tid == 0):
@@ -181,43 +203,71 @@ def _build(key: StepBeginBuild):
         # the others zero the scratch, this rank's alone
         if (bid == 0) & (tid < 64):
             _wait_arrived(state, e)
+            # the epoch word, after every CTA zeroed the peer data: the step's
+            # kernels read it at their start
+            if (tid == 0) & (epoch_off >= 0):
+                bo.buffer_store(
+                    fx.Int32(e & 0xFFFFFFFF),
+                    rsrc(load_ptr64(peers, rank) + epoch_off), 0,
+                    cache_modifier=CM_DEV,
+                )  # fmt: skip
             _fence(peers, fence_off, rank, state, e, tp, debug)
-        _zero(s0, n0, lane0, stride)
-        _zero(s1, n1, lane0, stride)
-        _zero(s2, n2, lane0, stride)
-        _zero(s3, n3, lane0, stride)
+        _zero(s0, zero_n(n0), lane0, stride)
+        _zero(s1, zero_n(n1), lane0, stride)
+        _zero(s2, zero_n(n2), lane0, stride)
+        _zero(s3, zero_n(n3), lane0, stride)
+        _zero(a0, m0, lane0, stride)
+        _zero(a1, m1, lane0, stride)
+        _zero(a2, m2, lane0, stride)
 
     @launcher(name)
     def launch(
         s0: Int64, n0: Int64, s1: Int64, n1: Int64, s2: Int64, n2: Int64,
         s3: Int64, n3: Int64, peers: Int64, peer_n: Int64, fence_off: Int64,
-        rank: Int32, state: Int64, stream: fx.Stream = _CURRENT_STREAM,
+        rank: Int32, state: Int64, a0: Int64, m0: Int64, a1: Int64, m1: Int64,
+        a2: Int64, m2: Int64, epoch_off: Int64, stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         step_begin(
-            s0, n0, s1, n1, s2, n2, s3, n3, peers, peer_n, fence_off, rank, state
-        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+            s0, n0, s1, n1, s2, n2, s3, n3, peers, peer_n, fence_off, rank, state,
+            a0, m0, a1, m1, a2, m2, epoch_off,
+        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     return launch
 
 
-def step_begin(scratch, peers, state: torch.Tensor, debug: bool, extents=None) -> None:
+def step_begin(
+    scratch, peers, state: torch.Tensor, debug: bool, extents=None, epoch=None
+) -> None:
     """Zero the scratch and the data region of ``peers`` (a ``PeerBuffer``),
     then the fence: one launch on the current stream (a graph records it).
     ``scratch``: tensors zeroed whole; ``extents``: instead, (the peer data's
     bytes to zero from its start, [(address, bytes), ..] of scratch ranges) --
     what a step of one width uses, every range it may find a stale pair in.
-    At most MAX_SCRATCH ranges. ``state``: STATE_WORDS int64, zero at first."""
+    At most MAX_SCRATCH ranges. ``state``: STATE_WORDS int64, zero at first.
+
+    ``epoch``: (the epoch word's byte offset in the peer data, [(address,
+    bytes), ..] of at most EVERY_STEP ranges): the step's epoch written there
+    for the step's mailboxes' tags (``device.sync.Mailbox``'s ``epoch``), the
+    extents zeroed only where the epoch wraps -- then they must be every
+    range any width may leave a pair in -- and the given ranges (the words
+    no tag guards) every step."""
     if extents is None:
         extents = (peers.bytes.nbytes, [(b.data_ptr(), b.nbytes) for b in scratch])
     peer_n, ranges = extents
+    epoch_off, every = (-1, []) if epoch is None else epoch
     assert len(ranges) <= MAX_SCRATCH and peer_n <= peers.bytes.nbytes
-    sizes = [peer_n] + [n for _, n in ranges]
+    assert len(every) <= EVERY_STEP and epoch_off < peers.bytes.nbytes
+    sizes = [peer_n] + [n for _, n in ranges + every]
     assert all(n % ZERO_ALIGN == 0 for n in sizes), sizes
     args = []
     for at, n in ranges:
         args += [at, n]
     args += [0, 0] * (MAX_SCRATCH - len(ranges))
+    tail = []
+    for at, n in every:
+        tail += [at, n]
+    tail += [0, 0] * (EVERY_STEP - len(every))
     _run_compiled(
         _build(StepBeginBuild(peers.addresses.numel(), debug)),
         *args,
@@ -227,5 +277,7 @@ def step_begin(scratch, peers, state: torch.Tensor, debug: bool, extents=None) -
         peers.bytes.nbytes,
         peers.rank,
         state.data_ptr(),
+        *tail,
+        epoch_off,
         torch.cuda.current_stream(),
     )

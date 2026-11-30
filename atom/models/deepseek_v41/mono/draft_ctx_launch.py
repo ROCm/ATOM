@@ -135,8 +135,9 @@ class MonoDraftContext:
         ]
         return next((why for ok, why in checks if not ok), None)
 
-    def build(self, rows: int):
-        """An S-row step's launcher."""
+    def build(self, rows: int, taps_from_peers: bool):
+        """An S-row step's launcher; ``taps_from_peers``: its taps polled
+        from TAPG (``StepPlan.pushes_taps``)."""
         key = dc.DraftCtxBuild(
             rows=rows,
             tp=self.tp,
@@ -144,6 +145,7 @@ class MonoDraftContext:
             kv_eps=self.kv_eps,
             ep=self.ep,
             moe_tp=self.moe_tp,
+            taps_from_peers=taps_from_peers,
         )
         return dc.build_draft_ctx(key)
 

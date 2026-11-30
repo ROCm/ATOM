@@ -24,6 +24,13 @@ publishes the rank's rows as rows ``rank tokens ..`` of the MoE's ``ep tokens``
 and pushes them to the other ranks as token parallel does; K2b runs on every
 rank's rows and reduce-scatters into the rank's own step (``out`` from row 0).
 
+The DSpark draft's last stage (``collapse_out``, a sharded residual) finishes
+the step's state in the reduce: K2a's seam F slices and FFN gates flag their
+outputs (FSDONE / FGDONE), and each reduced pair, its residual streams and
+its token's gates loaded past those flags, is settled and collapsed and pushed
+to every rank's CG, where the draft head lands the rows
+(``DraftHeadBuild.layer_pushes``).
+
 Each half keeps its own mailbox tag and its scratch regions, K2b's past K2a's
 (K2a's gate may still poll its partials while another CTA is past the norm).
 Their LDS is one union: a CTA runs K2a's stages, then K2b's, with a barrier
@@ -40,6 +47,7 @@ from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono.config import MAX_MOE_BUILD_ROWS
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
+from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
     attn_post_args,
@@ -50,9 +58,15 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import (
     run_gates,
 )
 from atom.models.deepseek_v41.mono.kernels.attn_pre import shard_seam
+from atom.models.deepseek_v41.mono.kernels.col_gather import cg_pair
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import SORT_NETS, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import HC, SORT_NETS, Dims
 from atom.models.deepseek_v41.mono.kernels.index_score import await_candidates
+from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
+    collapsed,
+    seam_mixes,
+    settled_words,
+)
 from atom.models.deepseek_v41.mono.kernels.moe import (
     moe_args,
     moe_context,
@@ -66,19 +80,31 @@ from atom.models.deepseek_v41.mono.kernels.moe_shape import (
     route_shape,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    HEAD_TAG,
     MOE_TAG0,
     POST_TAG0,
     PeerKey,
     WriterGroup,
     peer_layout,
+    step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, rsrc, traced
+from atom.mono.device.ops import (
+    CM_DEV,
+    bf16_words,
+    kernel_symbol,
+    launcher,
+    rsrc,
+    traced,
+    words4,
+    xshfl,
+)
 from atom.mono.device.ranks import group_view
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import preg, publish
+from atom.mono.device.sync import Mailbox, preg, publish
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.shard import own_count
 from atom.mono.runtime.abi import KernelAbi
 
@@ -138,11 +164,19 @@ class LayerPostBuild:
     # this launch): this launch K2a and the FFN gates alone, its norm's rows
     # the FFN's input (``ffn_normed``); no K2b region written (``scratch_bytes``)
     experts_mega: bool = False
+    # the step's last state collapsed past the reduce: each reduced column
+    # pair of this rank's settled into the residual streams and collapsed by
+    # the next pre, pushed to every rank's CG plane 0 at the draft head's tag
+    # (``DraftHeadBuild.layer_pushes``)
+    collapse_out: bool = False
 
     def __post_init__(self):
         assert not (
             self.shard and (self.tok_par or self.dp_ranks > 1)
         ), "a seam is sharded by columns or rows"
+        assert (
+            not self.collapse_out or self.shard and not self.experts_mega
+        ), "collapse_out pushes a sharded residual's own columns past its reduce"
         assert not self.experts_mega or self.ep > 1, "experts_mega is expert parallel"
         assert self.attn_sel or not self.index_bound_max, "window-only keys select none"
         assert 1 <= self.moe_tokens <= MAX_MOE_BUILD_ROWS, self.moe_tokens
@@ -231,15 +265,40 @@ ABI = KernelAbi(
 )  # fmt: skip
 
 
+# ``collapse_out``'s flags, K2a's writes K2b's reduce reads: FSDONE a seam F
+# slice task's R_new columns (``res_out``), FGDONE a token's FFN gates
+# (``post_out`` / ``comb_out`` / ``pre_out``)
+COLLAPSE_FLAGS = ("fsdone", "fgdone")
+
+
+def collapse_flag_pairs(key: LayerPostBuild) -> tuple:
+    """(flag, pairs) of ``COLLAPSE_FLAGS``: a slice task's, a token's."""
+    return tuple(zip(COLLAPSE_FLAGS, (k1.SLICES, key.tokens), strict=True))
+
+
 def scratch_layout(key: LayerPostBuild) -> dict[str, tuple[int, int]]:
-    """K2a's regions, XRDY (a token's normed row written), then K2b's."""
+    """K2a's regions, XRDY (a token's normed row written), K2b's, then
+    (``collapse_out``) its flags."""
     key_a, key_b = key.halves()
     out = dict(k2a.scratch_layout(key_a))
     out["xrdy"] = (k2a.scratch_bytes(key_a), XRDY_BYTES)
     base = moe_base(key_a)
     for name, (off, n) in k2b.scratch_layout(key_b).items():
         out[name] = (base + off, n)
+    if key.collapse_out:
+        end = max(o + n for o, n in out.values())
+        out |= pair_layout(collapse_flag_pairs(key), start=end)
     return out
+
+
+def half_layouts(key: LayerPostBuild, layout: dict) -> tuple[dict, dict]:
+    """(K2a's regions, K2b's) of the launch's ``layout``: K2a's own and
+    ``collapse_out``'s flags it writes; K2b's own and XRDY."""
+    key_a, key_b = key.halves()
+    flags = COLLAPSE_FLAGS if key.collapse_out else ()
+    layout_a = {n: layout[n] for n in (*k2a.scratch_layout(key_a), *flags)}
+    layout_b = {n: layout[n] for n in (*k2b.scratch_layout(key_b), "xrdy")}
+    return layout_a, layout_b
 
 
 def scratch_bytes(key: LayerPostBuild) -> int:
@@ -379,6 +438,60 @@ def moe_handoff(key: LayerPostBuild, ca, cb):
     return lambda t: publish_x(ca, cb, t)
 
 
+def bind_collapse_out(key: LayerPostBuild, ca, cb, peer, bases):
+    """``collapse_out``: K2a's seam F slices and FFN gates flag their
+    outputs (``COLLAPSE_FLAGS``, at K2a's tag) and K2b's reduce settles and
+    collapses the pairs it reduced from them (``collapse_loads`` /
+    ``collapse_push``), pushing them to every rank's CG at the draft head's
+    tag."""
+    if not key.collapse_out:
+        return
+    a = ca["args"]
+    ca["collapse_out"] = True
+    co = {
+        "res": a["res_out"], "post": a["post_out"], "comb": a["comb_out"],
+        "pre": a["pre_out"], "poll": ca["poll"], "fsdone": ca["fsdone"],
+        "fgdone": ca["fgdone"],
+        "mb": Mailbox(HEAD_TAG, epoch=ca["epoch"]),
+        "cg_fan": [preg(base, peer, "cg") for base in bases],
+    }  # fmt: skip
+    cb["collapse"] = {
+        "loads": lambda task, t, col: collapse_loads(co, task, t, col),
+        "push": lambda idx, t, col, word, got: collapse_push(
+            co, idx, t, col, word, got
+        ),
+    }
+
+
+def collapse_loads(co, task, t, col):
+    """Reduce task ``task``'s pair of token t at ``col``: its seam F slice's
+    and its token's FFN gates' flags awaited, then its quad's residual
+    streams and the token's mixes loaded (before the partials' wait: they
+    do not depend on it)."""
+    co["poll"]([(co["fsdone"], task, 1), (co["fgdone"], t, 1)])
+    quad = col - col % 8
+    rw = [words4(co["res"], ((t * HC + h) * HIDDEN + quad) // 2) for h in range(HC)]
+    return rw, seam_mixes(co["post"], co["comb"], co["pre"], t)
+
+
+@traced
+def collapse_push(co, idx, t, col, word, got):
+    """Thread ``idx``'s reduced pair ``word`` (token t, columns col, col + 1;
+    its quad's four pairs on lanes idx .. idx + 3): on the quad's first lane
+    settled into the streams and collapsed (``mhc_cols``, as the draft head's
+    ``collapsed_row``) and put to every rank's CG plane 0 (``cg_pair``)."""
+    w1 = xshfl(word, 1)
+    w2 = xshfl(word, 2)
+    w3 = xshfl(w1, 2)
+    if idx % 4 == 0:
+        rw, mix = got
+        out = bf16_words(collapsed(settled_words(rw, [word, w1, w2, w3], mix, 8), mix))
+        at = cg_pair(t, 0, col)
+        for dst in co["cg_fan"]:
+            co["mb"].put_words(dst, at, [out[0], out[1]])
+            co["mb"].put_words(dst, at + 2, [out[2], out[3]])
+
+
 def build_layer_post(key: LayerPostBuild):
     s, sm = key.tokens, key.moe_tokens
     timeline = key.timeline
@@ -388,8 +501,7 @@ def build_layer_post(key: LayerPostBuild):
     rs = route_shape(key_b)
     assert rs.experts // 64 in SORT_NETS
     layout = scratch_layout(key)
-    layout_a = {n: layout[n] for n in k2a.scratch_layout(key_a)}
-    layout_b = {n: layout[n] for n in (*k2b.scratch_layout(key_b), "xrdy")}
+    layout_a, layout_b = half_layouts(key, layout)
     peer = peer_layout(key.peer)
     keyed = key_tuple(key, SOURCES)
     # K2a's stages, then K2b: one union (``attn_post_smem``)
@@ -409,6 +521,8 @@ def build_layer_post(key: LayerPostBuild):
         marks["mg"] = 1
     if key.attn_mla_rowgroup:
         marks["mr"] = 1
+    if key.collapse_out:
+        marks["co"] = 1
 
     @fx.struct
     class Stamps:
@@ -467,15 +581,18 @@ def build_layer_post(key: LayerPostBuild):
             queue_words,
         )  # fmt: skip
         args_a["numa_word"] = args_b["numa_word"] = numa_word
+        epoch = step_epoch(sym)
         ca = attn_post_context(
-            key_a, s, lds_a, mailbox(layer, scratch, key.diag_off, layout),
+            key_a, s, lds_a, mailbox(layer, scratch, key.diag_off, layout, epoch),
             bases_a, peer, layout_a, scratch,
             args_a, rank_a, sym,
         )  # fmt: skip
         ca["normed_cm"] = CM_DEV
         cb = moe_context(
             sm, rs, lds_b,
-            mailbox(layer + (MOE_TAG0 - POST_TAG0), scratch, key.diag_off, layout),
+            mailbox(
+                layer + (MOE_TAG0 - POST_TAG0), scratch, key.diag_off, layout, epoch
+            ),
             bases, peer, layout_b, scratch,
             args_b, rank, sym, key_b.numa,
         )  # fmt: skip
@@ -484,6 +601,7 @@ def build_layer_post(key: LayerPostBuild):
         if const_expr(key.shard):
             shard_seam(ca, peer, bases_a, sym, "pmixgf")
             cb["shard_f"] = True
+        bind_collapse_out(key, ca, cb, peer, bases_a)
         after_norm = moe_handoff(key, ca, cb)
         if const_expr(rs.router_reads_seam):
             cb["dot_norm"] = seam_dot_norm(ca)

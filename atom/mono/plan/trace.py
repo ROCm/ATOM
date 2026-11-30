@@ -31,6 +31,9 @@ class Access:
     region: str
     space: Space
     kind: str  # "put" | "poll"
+    # a mailbox access: whether its tag carries the step's epoch
+    # (``device.sync.Mailbox``'s ``epoch``); None: not a mailbox's
+    epoch: bool | None = None
 
 
 @dataclass
@@ -66,9 +69,9 @@ def _stage() -> str:
     return _record.stages[-1] if _record.stages else "<before any stage>"
 
 
-def note(region: str, space: Space, kind: str) -> None:
+def note(region: str, space: Space, kind: str, epoch: bool | None = None) -> None:
     if _record is not None:
-        _record.accesses.append(Access(_stage(), region, space, kind))
+        _record.accesses.append(Access(_stage(), region, space, kind, epoch))
 
 
 def note_whole_wave_reduction() -> None:
