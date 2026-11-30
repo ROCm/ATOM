@@ -2116,6 +2116,300 @@ def test_pp_stage_relayouts_kv_and_splits_kda_state_for_a_dcp_tp_consumer():
     assert (nic.mem[~written] == before[~written]).all()
 
 
+# ---------------------------------------------------------------------------
+# Staging on the slot path: a PP stage gathers a DCP rank's MLA rows and its
+# KDA state shard before the RDMA. The direct path is the byte reference.
+# ---------------------------------------------------------------------------
+
+_STATE_STAGING = 49152  # in `_PtrNic.mem`, past every region below
+
+
+class _PtrNic(_ByteNic):
+    """A `_ByteNic` that also takes real addresses, which a torch staging slot
+    or landing pool names its bytes by: an address past ``mem`` is a pointer.
+    Counts descriptors per write label."""
+
+    def __init__(self):
+        np = pytest.importorskip("numpy")
+        self.mem = np.random.default_rng(31).integers(0, 256, 1 << 16, dtype=np.uint8)
+        self.descriptors = {}
+
+    def ptr(self, addr):
+        return self.mem.ctypes.data + addr if addr < self.mem.size else addr
+
+    def tensor(self, start, stop):
+        torch = pytest.importorskip("torch")
+        return torch.from_numpy(self.mem[start:stop])
+
+    def write(
+        self, _target, src, dst, sizes, _req_id, label, *, engine=None, deadline=None
+    ):
+        import ctypes
+
+        for s, d, n in zip(src, dst, sizes):
+            ctypes.memmove(self.ptr(int(d)), self.ptr(int(s)), int(n))
+        self.descriptors[label] = self.descriptors.get(label, 0) + len(src)
+        return True
+
+    def compared(self):
+        """Sources, then every destination a transfer writes."""
+        np = pytest.importorskip("numpy")
+        return np.concatenate(
+            [self.mem[:4096], self.mem[8192:12288], self.mem[16384:23552]]
+        )
+
+
+def _arm_state_staging(mc, nic, connector, *, slot_bytes=64):
+    """One KDA state staging slot over ``nic`` and views of the slot regions."""
+    connector._state_staging = nic.tensor(
+        _STATE_STAGING, _STATE_STAGING + slot_bytes
+    ).view(1, slot_bytes)
+    connector._state_staging_slots = mc.SlotPool(1)
+    connector._state_region_views = [
+        nic.tensor(base, base + _SRC_SLOTS * bps).view(_SRC_SLOTS, bps)
+        for base, bps in connector._slot_regions
+    ]
+    connector._send_worker_stream = MagicMock()
+
+
+@pytest.mark.parametrize(
+    "slot_bytes, dcp, ready, staged",
+    [
+        (64, 2, True, {"staged-kv": 1, "staged-state": 3}),
+        # The 24-byte state shard does not fit: it keeps the direct writes.
+        (16, 2, True, {"staged-kv": 1}),
+        # No DCP: whole MLA blocks, direct state.
+        (64, 1, True, {}),
+        # The gather could read KV the forward is still writing.
+        (64, 2, False, {}),
+    ],
+)
+def test_a_pp_stage_stages_rows_and_state_only_where_it_may(
+    _no_cuda_stream, slot_bytes, dcp, ready, staged
+):
+    """Staged or not, the decode receives the direct path's bytes."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+
+    def run(nic, arm):
+        connector = _pp_stage_connector(mc, nic)
+        if arm:
+            _arm_state_staging(mc, nic, connector, slot_bytes=slot_bytes)
+            connector._kv_staging = nic.tensor(32768, 32768 + 64).view(1, 64)
+            connector._kv_staging_slots = mc.SlotPool(1)
+            connector._kv_source_views = {0: nic.tensor(_MLA_SRC, _MLA_SRC + 4 * _BPB)}
+        request = _dcp_tp_request()
+        request["consumer_dcp_size"] = dcp
+        request["consumer_dcp_rank"] = dcp - 1
+        assert mc.MooncakeConnector._execute_block_slot_transfer(
+            connector,
+            request,
+            "consumer:1234",
+            [0, 1, 2, 3],
+            [1, 2] if dcp > 1 else [0, 1, 2, 3],
+            {"slot_index": 5},
+            "req-1",
+            kv_cache_ready_event=object() if ready else None,
+        )
+        return connector
+
+    oracle = _PtrNic()
+    run(oracle, arm=False)
+    nic = _PtrNic()
+    connector = run(nic, arm=True)
+
+    assert (nic.mem[:16384] == oracle.mem[:16384]).all()
+    assert {k: v for k, v in nic.descriptors.items() if "staged" in k} == staged
+    assert connector._send_worker_stream().wait_event.call_count == len(staged)
+    assert connector._state_staging_slots.free == [0]
+    assert connector._kv_staging_slots.free == [0]
+
+
+# Kimi-K3.1's geometry: a target MLA row, a DSpark draft row and one index
+# layer at a 16-token block, after `_pp_stage_connector`'s KDA slots. Five
+# source pages are 80 tokens, so each of two DCP ranks owns 40: two full
+# destination pages and half a third.
+_K_BLOCK = 16
+_K_ROW = 8  # one MLA row
+_K_IDX_ROW = 4  # one index row
+_K_MLA_PAGE = _K_BLOCK * _K_ROW
+_K_IDX_PAGE = _K_BLOCK * _K_IDX_ROW
+_K_SRC_PAGES = 6
+_K_MLA_SRC = (1024, 2048)
+_K_IDX_SRC = 3072
+_K_SRC_BLOCKS = (4, 1, 5, 2, 0)
+# The PP=1 peer: three MLA rows, two index layers and the KDA slots.
+_K_DST_MLA = [8192 + i * 1024 for i in range(3)]
+_K_DST_IDX = [11264 + i * 512 for i in range(2)]
+_K_DST_SLOT = [16384 + i * 1024 for i in range(7)]
+_K_DST_BLOCKS = (6, 2, 3)
+_K_IDX_STAGING = 24576
+_K_KV_STAGING = 32768
+
+
+def _kimi_stage(mc, nic, *, slot_bytes=None):
+    """A Kimi-K3.1 PP stage on ``nic``. ``slot_bytes`` arms MLA staging with
+    two slots of that size; without it the rows go per token."""
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    connector = _pp_stage_connector(mc, nic)
+    connector.pp_rank = 1
+    connector.block_size = _K_BLOCK
+    bases = [*_K_MLA_SRC, _K_IDX_SRC]
+    widths = [_K_MLA_PAGE, _K_MLA_PAGE, _K_IDX_PAGE]
+    connector._block_regions = list(zip(bases, widths))
+    connector._per_block_bytes_list = widths
+    connector._block_region_roles = [MLA_KV_ROLE, MLA_KV_ROLE, INDEX_CACHE_ROLE]
+    connector._block_head_major_runs = [None] * 3
+    connector._block_region_consumer_indices = [1, 2, 4]
+    connector._send_worker_stream = MagicMock()
+    # The backend packs a rank's index rows into preshuffled 16-row tiles; this
+    # stand-in packs them row by row, enough to see them reach the peer.
+    connector._index_staging_chunk_pages = 256
+    connector._index_staging_slots = mc.SlotPool(1)
+    connector._prepare_sharded_index = lambda plan: plan.source_token_per_dst_token()
+
+    def gather(region, tokens, _pool_idx):
+        base = connector._block_regions[region][0]
+        for j, token in enumerate(tokens):
+            src = base + int(token) * _K_IDX_ROW
+            dst = _K_IDX_STAGING + j * _K_IDX_ROW
+            nic.mem[dst : dst + _K_IDX_ROW] = nic.mem[src : src + _K_IDX_ROW]
+        return _K_IDX_STAGING, len(tokens) // _K_BLOCK
+
+    connector._gather_sharded_index = gather
+    if slot_bytes is not None:
+        connector._kv_staging = nic.tensor(
+            _K_KV_STAGING, _K_KV_STAGING + 2 * slot_bytes
+        ).view(2, slot_bytes)
+        connector._kv_staging_slots = mc.SlotPool(2)
+        connector._kv_source_views = {
+            i: nic.tensor(base, base + _K_SRC_PAGES * _K_MLA_PAGE)
+            for i, base in enumerate(_K_MLA_SRC)
+        }
+    return connector
+
+
+def _kimi_request(dcp_rank):
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    request = _dcp_tp_request()
+    request.update(
+        consumer_block_base_addrs=_K_DST_MLA + _K_DST_IDX,
+        consumer_block_bpb=[_K_MLA_PAGE] * 3 + [_K_IDX_PAGE] * 2,
+        consumer_region_roles=[MLA_KV_ROLE] * 3 + [INDEX_CACHE_ROLE] * 2,
+        consumer_slot_base_addrs=_K_DST_SLOT,
+        consumer_dcp_rank=dcp_rank,
+    )
+    return request
+
+
+def _kimi_transfer(mc, connector, request):
+    return mc.MooncakeConnector._execute_block_slot_transfer(
+        connector,
+        request,
+        "consumer:1234",
+        list(_K_SRC_BLOCKS),
+        list(_K_DST_BLOCKS),
+        {"slot_index": 5},
+        "req-1",
+        kv_cache_ready_event=object(),
+    )
+
+
+def _kimi_oracle(mc, dcp_rank):
+    """Today's path: no MLA staging, so the rows go one token per descriptor."""
+    nic = _PtrNic()
+    assert _kimi_transfer(mc, _kimi_stage(mc, nic), _kimi_request(dcp_rank))
+    assert "staged-kv" not in nic.descriptors
+    return nic
+
+
+@pytest.mark.parametrize("dcp_rank", [0, 1])
+def test_kimi_staged_mla_rows_match_the_per_token_path(_no_cuda_stream, dcp_rank):
+    """One slot holds both rows' 40 tokens, so each goes out as one descriptor
+    per run of adjacent destination pages instead of one per token."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    oracle = _kimi_oracle(mc, dcp_rank)
+    nic = _PtrNic()
+    before = nic.mem.copy()
+    connector = _kimi_stage(mc, nic, slot_bytes=1024)
+
+    assert _kimi_transfer(mc, connector, _kimi_request(dcp_rank))
+
+    assert (nic.compared() == oracle.compared()).all()
+    # Row j of the rank is global token 2j + rank, worked out apart from
+    # either plan, at token j % 16 of destination page j // 16.
+    owned = range(dcp_rank, len(_K_SRC_BLOCKS) * _K_BLOCK, 2)
+    for src_base, dst_base, row in (
+        (_K_MLA_SRC[0], _K_DST_MLA[1], _K_ROW),
+        (_K_MLA_SRC[1], _K_DST_MLA[2], _K_ROW),
+        (_K_IDX_SRC, _K_DST_IDX[1], _K_IDX_ROW),
+    ):
+        for j, token in enumerate(owned):
+            src = src_base + (_K_SRC_BLOCKS[token // _K_BLOCK] * _K_BLOCK) * row
+            src += (token % _K_BLOCK) * row
+            page = _K_DST_BLOCKS[j // _K_BLOCK]
+            dst = dst_base + (page * _K_BLOCK + j % _K_BLOCK) * row
+            assert (nic.mem[dst : dst + row] == before[src : src + row]).all()
+    # Two rows x 40 tokens before; pages 6 and 2-3 of each row now.
+    assert oracle.descriptors["block"] == 80
+    assert nic.descriptors["staged-kv"] == 4
+    assert "block" not in nic.descriptors
+    # Index pages and KDA state still take their own paths.
+    assert nic.descriptors["staged-index"] == oracle.descriptors["staged-index"]
+    assert nic.descriptors["slot"] == oracle.descriptors["slot"]
+    # The rows and the index pages both wait for this prefill's KV.
+    assert connector._send_worker_stream().wait_event.call_count == 2
+    assert sorted(connector._kv_staging_slots.free) == [0, 1]
+
+
+def test_only_kimi_slot_backends_build_mla_staging():
+    """The pool covers the MLA rows alone; any other slot backend keeps none."""
+    torch = pytest.importorskip("torch")
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.types import (
+        INDEX_CACHE_ROLE,
+        MLA_KV_ROLE,
+        KVTransferRegion,
+    )
+
+    class _DeviceView:
+        # What a GPU PAGE view reports, backed by host memory here.
+        is_cuda = True
+        dtype = torch.uint8
+        device = torch.device("cpu")
+
+        def is_contiguous(self):
+            return True
+
+    roles = [MLA_KV_ROLE, MLA_KV_ROLE, INDEX_CACHE_ROLE]
+    tt = SimpleNamespace(
+        block_regions=[
+            KVTransferRegion(4096 * i, 8 * 9216, 9216, semantic_role=role)
+            for i, role in enumerate(roles)
+        ],
+        block_tensor_views=[_DeviceView() for _ in roles],
+    )
+    for kimi in (True, False):
+        conn = object.__new__(mc.MooncakeConnector)
+        conn._has_slot_regions = True
+        conn._slot_mla_rows = kimi
+        conn._page_staging_enabled = False
+        conn._num_send_workers = 2
+        conn._kv_staging_reserve = 2 * (8 << 20)
+        assert (conn._build_kv_staging(tt) is not None) is kimi
+        assert (conn._kv_staging is not None) is kimi
+        if kimi:
+            # The index layer keeps its own staging pool.
+            assert list(conn._kv_source_views) == [0, 1]
+
+
 @pytest.mark.parametrize(
     "producer_tp, consumer_tp, consumer_rank, ssm_segments, match",
     [

@@ -75,10 +75,19 @@ from atom.kv_transfer.disaggregation.sharded_transfer import (
     consumer_head_slices,
 )
 from atom.kv_transfer.disaggregation.staging_config import (
+    kimi_mla_admitted,
+    kimi_state_staging_reserve_bytes,
+    kv_staging_reserve_bytes,
     landing_reserve_bytes,
     landing_spec,
     minimax_page_staging,
     staging_reserve_bytes,
+)
+from atom.kv_transfer.disaggregation.state_gather import (
+    STATE_SLOT_BYTES,
+    StateShard,
+    copy_state_pieces,
+    plan_state_shard,
 )
 from atom.kv_transfer.disaggregation.transfer_plan import (
     PAGE_UNITS,
@@ -1270,8 +1279,15 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_staging: torch.Tensor | None = None
         self._kv_staging_slots = SlotPool()
         self._kv_source_views = {}
-        self._kv_staging_reserve = staging_reserve_bytes(config)
+        # The KV pool's share only: the KDA state pool is reserved apart.
+        self._kv_staging_reserve = kv_staging_reserve_bytes(config)
+        # Kimi-K3 registers slot regions, yet its MLA rows stage.
+        self._slot_mla_rows = kimi_mla_admitted(config)
         self._page_staging_enabled = minimax_page_staging(config)
+        self._state_staging: torch.Tensor | None = None
+        self._state_staging_slots = SlotPool()
+        self._state_region_views = None
+        self._state_staging_reserve = kimi_state_staging_reserve_bytes(config)
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
         self._landing_spec = landing_spec(config)
@@ -1410,7 +1426,11 @@ class MooncakeConnector(KVConnectorBase):
     # Class-level so a connector built without __init__ keeps the per-token
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
+    _slot_mla_rows = False
     _landing: LandingReceiver | None = None
+    _state_staging: torch.Tensor | None = None
+    _state_staging_reserve = 0
+    _state_region_views = None
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
         """Units per MR chunk of a region registered by ``_rdma_chunk_sizes``.
@@ -1599,6 +1619,9 @@ class MooncakeConnector(KVConnectorBase):
         staging_region = self._build_kv_staging(tt)
         if staging_region is not None:
             all_regions.append(staging_region)
+        state_staging = self._build_state_staging(tt)
+        if state_staging is not None:
+            all_regions.append(state_staging)
         self._landing = self._build_landing()
         if self._landing is not None:
             all_regions.append(self._landing.region())
@@ -1714,8 +1737,14 @@ class MooncakeConnector(KVConnectorBase):
         self._await_listener()
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
-        """One bounded pool for every eligible byte-layout adapter on this P rank."""
-        if not self._kv_staging_reserve or self._has_slot_regions:
+        """One bounded pool for every eligible byte-layout adapter on this P rank.
+
+        A slot backend stages only Kimi-K3's MLA rows; its index pages and KDA
+        slots have pools of their own.
+        """
+        if not self._kv_staging_reserve or (
+            self._has_slot_regions and not self._slot_mla_rows
+        ):
             return None
         views = tt.block_tensor_views
         if len(views) != len(tt.block_regions):
@@ -1813,6 +1842,36 @@ class MooncakeConnector(KVConnectorBase):
         )
         return receiver
 
+    def _build_state_staging(self, tt) -> KVTransferRegion | None:
+        """One pool a KDA producer gathers a decode rank's state shard into."""
+        views = getattr(tt, "slot_region_views", None)
+        if not self._state_staging_reserve or not views:
+            return None
+        assert len(views) == len(tt.slot_regions), "one view per slot region"
+        # A nonzero reserve is at least one slot (one per send worker).
+        slots = self._state_staging_reserve // STATE_SLOT_BYTES
+        self._state_staging = torch.empty(
+            (slots, STATE_SLOT_BYTES),
+            dtype=torch.uint8,
+            device=views[0].device,
+        )
+        self._state_staging_slots = SlotPool(slots)
+        self._state_region_views = list(views)
+        logger.info(
+            "PD state staging: %d slots x %.1f MiB for %d KDA regions, held "
+            "back from the KV cache. A shard larger than one slot keeps the "
+            "direct path; set ATOM_PD_MLA_STAGING=0 to keep it for every request",
+            slots,
+            STATE_SLOT_BYTES / (1 << 20),
+            len(views),
+        )
+        return KVTransferRegion(
+            base_addr=self._state_staging.data_ptr(),
+            total_bytes=slots * STATE_SLOT_BYTES,
+            unit_bytes=STATE_SLOT_BYTES,
+            semantic_role="kv.state_staging",
+        )
+
     # -----------------------------------------------------------------
     # KVConnectorBase: start_load_kv
     # -----------------------------------------------------------------
@@ -1835,7 +1894,11 @@ class MooncakeConnector(KVConnectorBase):
         """Record when this prefill batch's KV writes become visible to staging."""
         if (
             not self.is_producer
-            or (self._index_staging_pool_size == 0 and self._kv_staging is None)
+            or (
+                self._index_staging_pool_size == 0
+                and self._kv_staging is None
+                and self._state_staging is None
+            )
             or not req_ids
         ):
             return
@@ -3552,9 +3615,17 @@ class MooncakeConnector(KVConnectorBase):
         regions: list[int],
         *,
         token_ownership: DCPShardPlan | None = None,
+        consumer_addrs: list[int] | None = None,
     ) -> TransferPlan:
-        """Resolve rank ownership before byte addressing; no attention-family dispatch."""
+        """Resolve rank ownership before byte addressing; no attention-family dispatch.
+
+        ``consumer_addrs`` are the consumer's PAGE region bases, which a slot
+        request sends under its own key; a block-only one's are the default.
+        """
         widths = request.get("consumer_block_bpb")
+        bases = (
+            request["consumer_base_addrs"] if consumer_addrs is None else consumer_addrs
+        )
         layouts = []
         for region in regions:
             consumer = cmap[region]
@@ -3563,7 +3634,7 @@ class MooncakeConnector(KVConnectorBase):
                 RegionLayout(
                     region,
                     consumer,
-                    request["consumer_base_addrs"][consumer],
+                    bases[consumer],
                     width,
                     widths[consumer] if widths is not None else width,
                 )
@@ -4024,6 +4095,7 @@ class MooncakeConnector(KVConnectorBase):
         sharded_plan = None
         sharded_runs = None
         stages_sharded_index = False
+        stages_token_units = False
         if consumer_dcp_size > 1 and self.dcp_size == 1:
             sharded_plan = self._consumer_dcp_plan(
                 request_data, src_block_ids, dst_block_ids
@@ -4032,7 +4104,13 @@ class MooncakeConnector(KVConnectorBase):
             stages_sharded_index = self._stages_sharded_index(
                 request_data.get("consumer_dcp_interleave", 1)
             )
+            # As on the block-only path: without the ready event the gather
+            # could read KV still being written, so the rows go per token.
+            stages_token_units = (
+                self._kv_staging is not None and kv_cache_ready_event is not None
+            )
         staged_index_regions: list[tuple[int, int, int]] = []
+        staged_token_regions: list[int] = []
         deadline = request_data.get("_deadline")
         batch = _RdmaBatch(
             lambda srcs, dsts, lens: self._rdma_write(
@@ -4062,6 +4140,11 @@ class MooncakeConnector(KVConnectorBase):
             ):
                 staged_index_regions.append((region_idx, dst_base, bpb))
                 continue
+            elif stages_token_units and region_idx in self._kv_source_views:
+                # Validate only: _make_staging_plan addresses its tokens.
+                self._dcp_token_unit(region_idx, bpb)
+                staged_token_regions.append(region_idx)
+                continue
             else:
                 srcs, dsts, lens = self._dcp_token_descriptors(
                     region_idx, src_base, dst_base, bpb, sharded_runs
@@ -4073,9 +4156,9 @@ class MooncakeConnector(KVConnectorBase):
         if blocks_only:
             # Unreachable: the chunked path refuses a slot transfer to a DCP
             # consumer (`has_slot_regions` with `consumer_dcp_size > 1`).
-            if staged_index_regions:
+            if staged_index_regions or staged_token_regions:
                 raise RuntimeError(
-                    "staged DSA index regions in a chunked slot transfer"
+                    "staged MLA or DSA index regions in a chunked slot transfer"
                 )
             return batch.flush()
 
@@ -4117,6 +4200,24 @@ class MooncakeConnector(KVConnectorBase):
         if not batch.flush():
             logger.error("[PRODUCER] block transfer failed for req %s", req_id)
             return False
+        # MLA rows, then index pages, then KDA state: all before write-done.
+        if staged_token_regions and not self._execute_staged_transfer(
+            request_data,
+            target,
+            self._make_staging_plan(
+                request_data,
+                src_block_ids,
+                dst_block_ids,
+                block_cmap,
+                staged_token_regions,
+                token_ownership=sharded_plan,
+                consumer_addrs=consumer_block_addrs,
+            ),
+            req_id,
+            kv_cache_ready_event,
+            engine=engine,
+        ):
+            return False
         if staged_index_regions and not self._execute_staged_index_regions(
             target,
             sharded_plan,
@@ -4153,9 +4254,43 @@ class MooncakeConnector(KVConnectorBase):
         slot_dst: list[int] = []
         slot_sizes: list[int] = []
 
-        # Phase 2a: slot-indexed state, written direct (no staging). Every
-        # unit and split was checked before Phase 1.
-        for region_idx, (src_base, bps) in enumerate(self._slot_regions):
+        # Gather the TP shard into one staging slot when it fits. None keeps
+        # the direct descriptors below. False means the staged write failed.
+        # The pool is reserved for DCP decodes; any other consumer keeps the
+        # direct writes its recipe was validated with.
+        staged = None
+        if (
+            self._state_staging is not None
+            and kv_cache_ready_event is not None
+            and consumer_dcp_size > 1
+        ):
+            shard = plan_state_shard(
+                src_units=[bps for _, bps in self._slot_regions],
+                dst_bases=consumer_slot_addrs,
+                dst_units=consumer_slot_bps,
+                tp_segments=tp_segments or [None] * len(self._slot_regions),
+                tp_replicated=tp_replicated,
+                slot_map=slot_cmap,
+                tp_ratio=tp_ratio if split else 1,
+                tp_part=tp_part,
+                dst_slot=dst_slot,
+            )
+            staged = self._try_staged_state(
+                request_data,
+                target,
+                src_slot,
+                shard,
+                req_id,
+                kv_cache_ready_event,
+                engine=engine,
+                deadline=deadline,
+            )
+        if staged is False:
+            return False
+        # Phase 2a: slot-indexed state, written direct unless staged above.
+        # Every unit and split was checked before Phase 1.
+        direct = self._slot_regions if staged is None else []
+        for region_idx, (src_base, bps) in enumerate(direct):
             cidx = slot_cmap[region_idx]
             dst_base = consumer_slot_addrs[cidx]
             dst_bps = consumer_slot_bps[cidx]
@@ -4216,6 +4351,55 @@ class MooncakeConnector(KVConnectorBase):
         if producer_pool_idx >= 0:
             self._staging_slots.release(producer_pool_idx)
         return bool(slot_ok)
+
+    def _try_staged_state(
+        self,
+        request_data: dict,
+        target: str,
+        src_slot: int,
+        shard: StateShard,
+        req_id: str,
+        kv_cache_ready_event,
+        *,
+        engine=None,
+        deadline: float | None = None,
+    ) -> bool | None:
+        """Gather one decode rank's KDA shard and write it.
+
+        Returns None when this request keeps the direct descriptors, True
+        once the staged write completed, and False when it failed.
+        """
+        staging = self._state_staging
+        if shard.total == 0 or shard.total > staging.shape[1]:
+            return None
+        pool_idx = self._state_staging_slots.acquire()
+        try:
+            stream = self._send_worker_stream()
+            stream.wait_event(kv_cache_ready_event)
+            slot = staging[pool_idx]
+            with torch.cuda.stream(stream):
+                copy_state_pieces(
+                    slot, self._state_region_views, src_slot, shard.pieces
+                )
+            stream.synchronize()
+            base = slot.data_ptr()
+            written = self._rdma_write(
+                target,
+                [base + offset for _, offset, _, _ in shard.segments],
+                [dst for _, _, dst, _ in shard.segments],
+                [n for *_, n in shard.segments],
+                req_id,
+                "staged-state",
+                engine=engine,
+                deadline=deadline,
+            )
+            if not written:
+                logger.error(
+                    "[PRODUCER] staged-state transfer failed for req %s", req_id
+                )
+            return bool(written)
+        finally:
+            self._state_staging_slots.release(pool_idx)
 
     def _wait_for_prefill_data(self, req_id: str) -> dict | None:
         """Wait until prefill data is available for this request.
