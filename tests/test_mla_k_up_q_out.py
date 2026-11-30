@@ -15,8 +15,12 @@ from typing import NamedTuple
 
 import pytest
 import torch
-
-from test_mla_decode_min_heads import _layer, aiter_shape, attention_mla, native  # noqa: F401
+from test_mla_decode_min_heads import (
+    _layer,
+    aiter_shape,  # noqa: F401
+    attention_mla,
+    native,  # noqa: F401
+)
 
 
 @pytest.fixture
@@ -281,7 +285,7 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     assert select(layer) is None
 
 
-def test_init_binds_the_selected_writer(native, monkeypatch):
+def test_init_binds_the_selected_writer(native, monkeypatch):  # noqa: F811
     writer = object()
     monkeypatch.setattr(attention_mla, "select_decode_q_writer", lambda layer: writer)
     assert _layer(native)._decode_q_writer is writer

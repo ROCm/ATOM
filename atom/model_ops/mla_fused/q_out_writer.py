@@ -76,7 +76,6 @@ class PrestoredQOut:
         return DecodeQ(q_nope, q_rope, q_out)
 
 
-
 def select_decode_q_writer(layer):
     """The decode q writer for `layer`, decided once at init; None keeps the
     default path. aiter's query decides which archs take a prestored q_nope."""
