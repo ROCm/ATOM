@@ -2303,6 +2303,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     4. Managing transfer_id <-> request_id mappings.
     """
 
+    # Set in `__init__` (`_keeps_region_prefix`).
+    _keeps_region_prefix = False
+    _receive_tally: list[int] | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -2322,13 +2326,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Tokens one block-table entry covers, the unit of the reused prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
         self.transfer_mode = MoRIIOConnector._transfer_mode_from(kv_transfer_config)
-        # Only a push skips the prefix a consumer holds, and not for a model the
-        # workers move as transfer regions: only Kimi-K3 has a GPU run of it.
+        # Only a push skips the prefix a consumer holds. For a model the
+        # workers move as transfer regions that is opt-in, and DeepSeek-V4.1's
+        # alone (`ATOM_PD_RECEIVE_KEEPS_PREFIX`): its PAGE units past the hit
+        # and its STATE slot whole (`MoRIIOConnector._region_plan`).
+        self._keeps_region_prefix = _keeps_region_prefix(config.hf_config)
         self.may_receive_suffix_and_state = (
             not self.is_producer
             and self.transfer_mode == "write"
-            and not _moves_transfer_regions(config.hf_config)
+            and (
+                not _moves_transfer_regions(config.hf_config)
+                or self._keeps_region_prefix
+            )
         )
+        # Receives, those that kept a prefix, and pages held, copied in and
+        # sent since the last summary line (`_note_receive`); None until the
+        # first.
+        self._receive_tally: list[int] | None = None
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2378,10 +2392,17 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         return 0, False
 
     def receive_rewrites_prefix(self, seq: Sequence) -> bool:
-        # A receive pairs the request's whole block table with the producer's
-        # and writes all of it, the blocks of a cached prefix included.
+        # A receive pairs the request's block table with the producer's and
+        # writes it: all of it, the blocks of a cached prefix included, unless
+        # the push skips the prefix this consumer holds
+        # (`receives_suffix_and_state`). The worker then moves the blocks past
+        # it or fails the receive, never the whole table (`_request_write`).
         params = seq.kv_transfer_params or {}
-        return not self.is_producer and bool(params.get("do_remote_prefill"))
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return False
+        return not (
+            self.may_receive_suffix_and_state and self.receives_suffix_and_state(seq)
+        )
 
     def build_connector_meta(self) -> ConnectorMetadata:
         """Build a metadata snapshot of pending receive requests.
@@ -2467,12 +2488,60 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 params["num_computed_blocks"] = (
                     seq.num_cached_tokens // self.hash_block_size if keeps_prefix else 0
                 )
+                if self._keeps_region_prefix:
+                    self._note_receive(seq, params["num_computed_blocks"])
             params["do_remote_prefill"] = False
             logger.debug(
                 "Queued req %s for remote KV loading (%d blocks)",
                 seq.id,
                 len(seq.block_table),
             )
+
+    #: Receives a summary line covers (`_note_receive`).
+    _RECEIVE_SUMMARY_EVERY = 256
+
+    def _note_receive(self, seq: Sequence, kept: int) -> None:
+        """Log what one receive keeps and what the producer sends: one line a
+        request, and a summary every `_RECEIVE_SUMMARY_EVERY`. Only with
+        `ATOM_PD_RECEIVE_KEEPS_PREFIX`, so the log of a run without it is
+        unchanged.
+
+        Of the `kept` pages, those this rank's pool held when the request
+        first asked other pools for its prefix (`Sequence.
+        shared_prefix_local_blocks`) were here already; the rest of the hit
+        was copied in from another pool.
+        """
+        pages = len(seq.block_table)
+        local = getattr(seq, "shared_prefix_local_blocks", -1)
+        held = kept if local < 0 else min(kept, local)
+        copied = kept - held
+        sent = pages - kept
+        logger.info(
+            "PD receive req %s: %s, %d of %d pages kept (%d held here, %d "
+            "copied from other pools), %d from the producer",
+            seq.id,
+            "prefix kept" if kept else "whole",
+            kept,
+            pages,
+            held,
+            copied,
+            sent,
+        )
+        tally = self._receive_tally
+        if tally is None:
+            tally = self._receive_tally = [0, 0, 0, 0, 0]
+        tally[0] += 1
+        tally[1] += bool(kept)
+        tally[2] += held
+        tally[3] += copied
+        tally[4] += sent
+        if tally[0] >= self._RECEIVE_SUMMARY_EVERY:
+            logger.info(
+                "PD receives, last %d: %d kept a prefix; pages held here %d, "
+                "copied from other pools %d, from the producer %d",
+                *tally,
+            )
+            self._receive_tally = None
 
     def request_finished(self, seq: Sequence) -> None:
         """Populate KV transfer output metadata when a request completes.
@@ -2646,6 +2715,15 @@ def _moves_transfer_regions(hf_config: Any) -> bool:
     their KV and state as transfer regions (`MoRIIOConnector._register_regions`)."""
     arches = getattr(hf_config, "architectures", None) or []
     return any(str(a).startswith("DeepseekV4") for a in arches)
+
+
+def _keeps_region_prefix(hf_config: Any) -> bool:
+    """Whether a model moved as transfer regions has its consumer keep the
+    prefix it holds: DeepSeek-V4.1 with `ATOM_PD_RECEIVE_KEEPS_PREFIX`."""
+    arches = getattr(hf_config, "architectures", None) or []
+    return bool(envs.ATOM_PD_RECEIVE_KEEPS_PREFIX) and any(
+        str(a).startswith("DeepseekV41") for a in arches
+    )
 
 
 def _zmq_ctx(socket_type: int, addr: str):

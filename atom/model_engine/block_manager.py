@@ -1482,6 +1482,11 @@ class BlockManager:
         connector is told of the allocation, so every probe of one admission
         agrees with its `allocate`; from then on the request holds its blocks,
         which is what `_fetch_shared_prefix` goes by.
+
+        Not so where the producer pushes only the pages past the hit
+        (`MoRIIOConnectorScheduler.receives_suffix_and_state`): the connector
+        answers that nothing is rewritten, and the request takes its prefix
+        hit and its copy from other pools like any other.
         """
         asks = self._receive_rewrites_prefix
         return bool(
@@ -1548,6 +1553,7 @@ class BlockManager:
         local = 0
         while local < n and get(chain[local]) is not None:
             local += 1
+        seq.shared_prefix_local_blocks = local
         if local and self._refresh_local_prefix and self.copies_shared_prefixes:
             # The copy below needs room, and so do the copies of other waiting
             # requests: what this rank already holds of the prefix is the

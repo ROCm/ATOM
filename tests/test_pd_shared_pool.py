@@ -44,6 +44,7 @@ from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.sampling_params import SamplingParams
+from atom.utils import envs
 
 l1 = umbp_tests.l1
 
@@ -84,6 +85,16 @@ def moriio(monkeypatch):
         from atom.kv_transfer.disaggregation.moriio import moriio_connector
     monkeypatch.setattr(moriio_connector, "get_open_port", lambda: 30000)
     monkeypatch.setattr(moriio_connector, "get_ip", lambda: "127.0.0.1")
+    # The stand-in model is one MoRI-IO moves as transfer regions, like
+    # DeepSeek-V4.1, the one model the pool serves: its decode keeps a prefix
+    # only with `ATOM_PD_RECEIVE_KEEPS_PREFIX`. (`_keeps_region_prefix` by
+    # architecture name has its own test.)
+    monkeypatch.setattr(moriio_connector, "_moves_transfer_regions", lambda _: True)
+    monkeypatch.setattr(
+        moriio_connector,
+        "_keeps_region_prefix",
+        lambda _: bool(envs.ATOM_PD_RECEIVE_KEEPS_PREFIX),
+    )
     return moriio_connector
 
 
@@ -783,6 +794,310 @@ class TestPrefillEngine:
         )
         producer = engine(multi("kv_producer", "p"), speculative_config=spec)
         assert not producer.use_spec and producer.mtp_k == 0
+
+
+KEEPS = "ATOM_PD_RECEIVE_KEEPS_PREFIX"
+
+
+def receive_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("PD receive req ")
+    ]
+
+
+class TestDecodeEngineKeepsItsPrefix:
+    """`multi[moriio kv_consumer, umbp_pool]` with
+    `ATOM_PD_RECEIVE_KEEPS_PREFIX=1`: a request with per-request state keeps
+    the prefix this rank holds, copies in what other pools hold of the rest,
+    and is pushed the pages past that, with its state slot."""
+
+    @pytest.fixture
+    def decode(self, engine, monkeypatch):
+        monkeypatch.setenv(KEEPS, "1")
+        return engine(multi("kv_consumer", "d"))
+
+    def admit(self, decode, seq):
+        """Passes until `seq` is parked for its receive; the batch of the pass
+        that parked it. A copy that outlasts a pass's wait lands between two."""
+        bm = decode.block_manager
+        decode.add(seq)
+        deadline = time.monotonic() + 10
+        while True:
+            batch, _ = decode.schedule()
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                return batch
+            assert time.monotonic() < deadline, "never parked for its receive"
+            land(bm, seq)
+
+    def test_the_prefix_held_here_is_kept_and_the_rest_is_sent(
+        self, decode, received, seq_factory, caplog
+    ):
+        bm = decode.block_manager
+        # The previous turn left its blocks cached here; no other pool holds
+        # more of this prompt.
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+
+        # The four blocks cached here are this request's prefix, claimed and
+        # not written: the producer is told to start past them.
+        assert seq.num_cached_tokens == 16
+        assert list(seq.block_table[:4]) == mine
+        assert all(bm.kv.is_used(block_id) for block_id in mine)
+        assert len(seq.block_table) == 7
+        assert not set(seq.block_table[4:]) & set(mine)
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 4
+        # The worker slices the table it is handed by that offset.
+        assert list(meta.local_block_ids) == list(seq.block_table)
+        assert bm.kv.umbp.blocks_fetched == 0
+        (line,) = receive_lines(caplog)
+        assert line == (
+            f"PD receive req {seq.id}: prefix kept, 4 of 7 pages kept (4 held "
+            "here, 0 copied from other pools), 3 from the producer"
+        )
+
+    def test_what_the_prefill_rank_holds_is_copied_in_not_sent(
+        self, decode, engine, received, seq_factory, caplog
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        # The prefill rank that ran this request published its whole prompt.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        asked = []
+        count_fetches(bm, asked)
+
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+
+        # Asked for the two blocks past the four held here, never the last.
+        assert asked == [2] and bm.kv.umbp.blocks_fetched == 2
+        assert seq.shared_prefix_local_blocks == 4
+        assert seq.num_cached_tokens == 24
+        assert list(seq.block_table[:4]) == mine
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 6
+        # One page is left for the producer: the prompt's last, which no walk
+        # matches, and the state slot with it.
+        assert len(seq.block_table) - meta.num_computed_blocks == 1
+        (line,) = receive_lines(caplog)
+        assert "6 of 7 pages kept (4 held here, 2 copied from other pools)" in line
+        assert line.endswith("1 from the producer")
+
+    def test_a_prompt_new_to_this_rank_comes_from_the_pool(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS)
+        batch = self.admit(decode, seq)
+        assert bm.kv.umbp.blocks_fetched == 6
+        assert seq.num_cached_tokens == 24
+        assert recv_meta(batch, seq).num_computed_blocks == 6
+
+    def test_a_prompt_nobody_holds_is_received_whole(self, decode, received, caplog):
+        seq = received(TOKENS)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            batch = self.admit(decode, seq)
+        assert seq.num_cached_tokens == 0
+        meta = recv_meta(batch, seq)
+        assert meta.num_computed_blocks == 0
+        (line,) = receive_lines(caplog)
+        assert f"PD receive req {seq.id}: whole, 0 of 7 pages kept" in line
+        assert line.endswith("7 from the producer")
+
+    def test_what_arrived_decodes_on_the_kept_prefix(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        copied = list(seq.block_table[4:6])
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        batch, _ = decode.schedule()
+
+        # Its first decode, on the STATE slot the producer filled: no prefill
+        # forward ran here and nothing replays over it, hit or no hit.
+        assert seq.id in batch.req_ids and batch.total_tokens_num_prefill == 0
+        assert seq.replay is None and not batch.replaying
+        assert seq.state_slot >= 0
+        assert seq.token_ids[len(TOKENS)] == 42
+        # The prompt's blocks are indexed once each, where they were: the four
+        # held here, the two copied in. Nothing was published a second time.
+        chain = umbp_pool_hashes(bm, seq)
+        assert [bm.kv.lookup(h) for h in chain] == mine + copied
+        assert list(seq.block_table[:6]) == mine + copied
+
+    def test_parked_for_its_receive_it_copies_nothing_more(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        asked = []
+        count_fetches(bm, asked)
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        assert asked == [6]
+        # Holding its blocks, the request asks the pool for nothing on the
+        # passes it waits through, and is not held back for a copy afterwards.
+        for _ in range(3):
+            decode.schedule()
+        assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        assert asked == [6] and not bm.shared_prefix_pending(seq)
+        decode._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={seq.id})
+        )
+        batch, _ = decode.schedule()
+        assert seq.id in batch.req_ids
+        assert asked == [6] and bm.kv.umbp.blocks_fetched == 6
+
+    def test_the_reported_hit_stays_the_prefills(
+        self, decode, engine, received, seq_factory
+    ):
+        # The prefill computed this prompt in full; its pages are copied in
+        # here from the prefill rank's pool, which is not a cache hit to report.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        compute(prefill, seq_factory(TOKENS, block_size=BLOCK))
+        seq = received(TOKENS, prefix_cache_hit_tokens=0)
+        assert seq.prefix_cache_hit_tokens == 0
+        self.admit(decode, seq)
+        assert seq.num_cached_tokens == 24
+        assert seq.prefix_cache_hit_tokens == 0
+
+    def test_engines_that_page_kv_differently_receive_whole(
+        self, decode, received, seq_factory
+    ):
+        bm = decode.block_manager
+        mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        # A block offset means nothing between two pagings: every page is
+        # pushed, so in this pool the request takes no hit and fresh blocks.
+        seq = received(TOKENS, block_size=2 * BLOCK)
+        batch = self.admit(decode, seq)
+        assert seq.num_cached_tokens == 0
+        assert not set(seq.block_table) & set(mine)
+        assert recv_meta(batch, seq).num_computed_blocks == 0
+
+    def test_another_rank_reads_the_prefix_while_it_is_kept(
+        self, decode, engine, received, seq_factory
+    ):
+        bm = decode.block_manager
+        compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
+        seq = received(TOKENS)
+        self.admit(decode, seq)
+        # Parked for its receive, the request holds the four published blocks
+        # and nothing writes them: another rank copies them out meanwhile.
+        prefill = engine(multi("kv_producer", "p")).block_manager
+        nxt = seq_factory(TOKENS[:16] + [100, 101], block_size=BLOCK)
+        assert prefill.shared_prefix_pending(nxt)
+        land(prefill, nxt)
+        assert prefill.can_allocate(nxt) == 4
+
+
+class TestWhichModelsKeepAPrefix:
+    """The MoRI-IO leg's own answers, by model and switch."""
+
+    def leg(self, moriio, arch, mode="write", role="kv_consumer"):
+        return moriio.MoRIIOConnectorScheduler(
+            MockConfig(
+                kv_cache_block_size=BLOCK,
+                tensor_parallel_size=1,
+                decode_context_parallel_size=1,
+                state_transfer_slots=0,
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=1, data_parallel_rank=0
+                ),
+                hf_config=SimpleNamespace(architectures=[arch]),
+                kv_transfer_config={**pd_leg(role), "moriio_mode": mode},
+            )
+        )
+
+    @pytest.fixture
+    def by_name(self, moriio, monkeypatch):
+        """The connector's real rules, by architecture name."""
+        monkeypatch.undo()
+        with stubbed_aiter():
+            from atom.kv_transfer.disaggregation.moriio import moriio_connector
+        monkeypatch.setattr(moriio_connector, "get_open_port", lambda: 30000)
+        monkeypatch.setattr(moriio_connector, "get_ip", lambda: "127.0.0.1")
+        return moriio_connector
+
+    @pytest.mark.parametrize(
+        "arch, switch, keeps",
+        [
+            ("DeepseekV41ForCausalLM", "1", True),
+            ("DeepseekV41ForCausalLM", "0", False),
+            # DeepSeek-V4 has no run of it: not even with the switch.
+            ("DeepseekV4ForCausalLM", "1", False),
+            # A model moved by layer keeps its prefix as before, switch or not.
+            ("KimiK3ForCausalLM", "0", True),
+            ("KimiK3ForCausalLM", "1", True),
+        ],
+    )
+    def test_by_model_and_switch(
+        self, by_name, monkeypatch, received, arch, switch, keeps
+    ):
+        monkeypatch.setenv(KEEPS, switch)
+        leg = self.leg(by_name, arch)
+        assert leg.may_receive_suffix_and_state is keeps
+        seq = received(range(20))
+        # In a pool other pools read: the receive writes over a prefix exactly
+        # where it does not keep one.
+        assert leg.receive_rewrites_prefix(seq) is not keeps
+        seq.block_table = [0, 1, 2, 3, 4]
+        seq.num_cached_tokens = 12
+        leg.update_state_after_alloc(seq)
+        assert seq.kv_transfer_params.get("num_computed_blocks", 0) == (
+            3 if keeps else 0
+        )
+        assert not leg.receive_rewrites_prefix(seq)
+
+    def test_a_read_keeps_nothing(self, by_name, monkeypatch, received):
+        monkeypatch.setenv(KEEPS, "1")
+        leg = self.leg(by_name, "DeepseekV41ForCausalLM", mode="read")
+        assert not leg.may_receive_suffix_and_state
+        assert leg.receive_rewrites_prefix(received(range(20)))
+
+    def test_a_producer_receives_nothing(self, by_name, monkeypatch, received):
+        monkeypatch.setenv(KEEPS, "1")
+        leg = self.leg(by_name, "DeepseekV41ForCausalLM", role="kv_producer")
+        assert not leg.may_receive_suffix_and_state
+        assert not leg.receive_rewrites_prefix(received(range(20)))
+
+    def test_a_summary_line_every_so_many_receives(
+        self, by_name, received, monkeypatch, caplog
+    ):
+        monkeypatch.setenv(KEEPS, "1")
+        leg = self.leg(by_name, "DeepseekV41ForCausalLM")
+        monkeypatch.setattr(type(leg), "_RECEIVE_SUMMARY_EVERY", 2)
+        with caplog.at_level(logging.INFO, logger="atom"):
+            for cached in (12, 0, 8):
+                seq = received(range(20))
+                seq.block_table = [0, 1, 2, 3, 4]
+                seq.num_cached_tokens = cached
+                leg.update_state_after_alloc(seq)
+        summaries = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("PD receives, last ")
+        ]
+        # Never asked of other pools (no pool here): all of a hit was held.
+        assert summaries == [
+            "PD receives, last 2: 1 kept a prefix; pages held here 3, copied "
+            "from other pools 0, from the producer 7"
+        ]
+        assert len(receive_lines(caplog)) == 3
 
 
 class TestShareGroup:

@@ -436,7 +436,9 @@ def validate_runtime_config(config):
             # either side: a producer's prefill takes a prefix another rank
             # holds from the pool and replays the STATE; a consumer receives
             # its PAGEs and its STATE slot whole and takes no prefix from the
-            # pool (`BlockManager._lands_whole_in_shared_pool`). Mooncake P/D
+            # pool (`BlockManager._lands_whole_in_shared_pool`), or with
+            # `ATOM_PD_RECEIVE_KEEPS_PREFIX` keeps the prefix it holds or
+            # copies from the pool and receives the PAGEs past it. Mooncake P/D
             # over the pool stays refused: a receive into a pool other pools
             # read has to say what it writes over
             # (`KVConnectorSchedulerBase.receive_rewrites_prefix`), and only

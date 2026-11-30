@@ -47,6 +47,7 @@ class RemotePrefillLookupTest(unittest.TestCase):
             dcp_size=1,
             hash_block_size=4,
             _same_page_geometry=lambda params: True,
+            _keeps_region_prefix=False,
         )
         seq = types.SimpleNamespace(
             id=7,

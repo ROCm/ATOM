@@ -491,7 +491,9 @@ exactly those two, for either `kv_role`; the decode's leg needs
 prefill engine copies a prefix another rank holds, a decode
 rank's included, and rebuilds the request state by replay; the decode engine
 receives each request whole from its producer, takes no prefix from the pool
-for it, and publishes what it received and what it generates.
+for it, and publishes what it received and what it generates. With
+`ATOM_PD_RECEIVE_KEEPS_PREFIX` the decode engine instead keeps the prefix it
+holds or copies from the pool and receives the pages past it.
 
 The variables below apply only with a pool the DP ranks share. A prefix another
 rank holds is copied into this rank's pool in the background while the request
@@ -817,6 +819,7 @@ layout selects bytes.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
+| **ATOM_PD_RECEIVE_KEEPS_PREFIX** | bool | 0 | MoRIIO P/D in write mode, set on the decode (`kv_consumer`), DeepSeek-V4.1. The decode rank keeps the prompt prefix its pool already holds, copies in what the other pools of a shared pool (`umbp_pool`) hold of the rest, the prefill rank's included, and asks the prefill for the pages past that hit only; the request's state slot travels whole whatever the hit. The kept pages are claimed and not written, so in a shared pool another rank may copy them out meanwhile; the prompt's last page is never part of a hit, so at least one page is always pushed. Where the two engines page KV differently the request is received whole as with 0, and a decode worker whose producer names too few source pages fails that receive instead of writing every page. The hit this leaves on the decode side is not the request's reported cache hit, which stays the prefill's. With it the decode logs one line a receive (`PD receive req N: prefix kept, K of M pages kept (H held here, C copied from other pools), S from the producer`) and a summary every 256. 0 = every page of the request is pushed, into fresh pages in a shared pool, and the log is unchanged. Models MoRIIO moves by layer (Kimi-K3) keep their prefix without it. **No effect on a Mooncake hand-off.** |
 | **ATOM_MORIIO_MODE** | str | "" | Decode (`kv_consumer`) only; a prefill serves both modes. `read` pulls the KV with RDMA reads; `write` sends the prefill the decode's block ids and has it push the KV with RDMA writes. Unset uses `moriio_mode` from `--kv-transfer-config`, else `read`. |
 | **ATOM_MORIIO_HANDSHAKE_TIMEOUT_S** | float | 300 | How long a request waits for the handshake with its peer (the prefill, in read mode; the decode, for a prefill in write mode) before it fails. A single handshake gives up after at most 30 s without a reply, so a peer that is gone cannot hold up the others, which share one thread. |
 | **ATOM_MORIIO_WRITE_TIMEOUT_S** | float | 600 | Write mode. A prefill starts no push this many seconds after the decode asked for it and reports it failed instead. A decode that never hears back fails the request `ATOM_PD_FAILED_WRITE_HOLD_S` after that deadline and holds its blocks until then, so a push started just in time can finish. The deadline is wall-clock, so prefill and decode clocks must agree to well within that hold. |
