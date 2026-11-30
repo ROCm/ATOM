@@ -63,14 +63,15 @@ logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "WARN"))
 
 @torch.no_grad()
 def _clip_cpu_sharded_grad_norm_(
-    model: nn.Module, max_norm: float, device: torch.device
+    model: nn.Module, max_norm: float, device: torch.device, group: dist.ProcessGroup
 ) -> torch.Tensor:
-    params = list(model.parameters())
-    grads = [param.grad.to_local() for param in params if param.grad is not None]
+    grads = [
+        param.grad.to_local() for param in model.parameters() if param.grad is not None
+    ]
     local_norm = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
     # The gradients live on CPU, but their mesh's process group uses the GPU.
     total_norm = local_norm.to(device).square_()
-    dist.all_reduce(total_norm, group=params[0].device_mesh.get_group())
+    dist.all_reduce(total_norm, group=group)
     total_norm.sqrt_()
     if grads:
         clip_coef = (max_norm / (total_norm.cpu() + 1e-6)).clamp_(max=1.0)
@@ -129,7 +130,9 @@ class FSDP2Engine(BaseEngine):
     @property
     def is_param_offload_enabled(self) -> bool:
         # Without a process group the backend returns an unsharded model.
-        return self.engine_config.param_offload and not self.uses_fsdp2_cpu_offload_policy
+        return (
+            self.engine_config.param_offload and not self.uses_fsdp2_cpu_offload_policy
+        )
 
     @property
     def uses_fsdp2_cpu_offload_policy(self) -> bool:
@@ -638,11 +641,16 @@ class FSDP2Engine(BaseEngine):
 
         if self.uses_fsdp2_cpu_offload_policy:
             grad_norm = _clip_cpu_sharded_grad_norm_(
-                self.module, clip, torch.device("cuda", torch.cuda.current_device())
+                self.module,
+                clip,
+                torch.device("cuda", torch.cuda.current_device()),
+                self.get_data_parallel_group(),
             )
         else:
             try:
-                grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=clip)
+                grad_norm = fsdp2_clip_grad_norm_(
+                    self.module.parameters(), max_norm=clip
+                )
             except RuntimeError:
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     self.module.parameters(), max_norm=clip
@@ -756,15 +764,17 @@ class FSDP2Engine(BaseEngine):
     # Weight sync
     # ------------------------------------------------------------------
 
-    def get_per_tensor_param(self, **kwargs):
+    def get_per_tensor_param(self, *, stage_on_gpu: bool = True, **kwargs):
         assert self.module is not None
         if self.uses_fsdp2_cpu_offload_policy:
+            params = self.module.state_dict().items()
+            if not stage_on_gpu:
+                return params, None
             device = torch.device("cuda", torch.cuda.current_device())
             # Stage one shard at a time for GPU-mesh collectives. The training
             # parameter and its optimizer state stay on the CPU.
             return (
-                (name, param.to(device, non_blocking=True))
-                for name, param in self.module.state_dict().items()
+                (name, param.to(device, non_blocking=True)) for name, param in params
             ), None
         load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()

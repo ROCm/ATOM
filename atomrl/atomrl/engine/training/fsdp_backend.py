@@ -440,8 +440,7 @@ def _apply_fsdp2_sharding(
     """
     import torch.distributed as dist
 
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    local_device = torch.device(f"cuda:{local_rank}")
+    local_device = torch.device("cuda")
 
     if not dist.is_initialized():
         # No process group: no sharding, but the model still has to live on the
@@ -619,7 +618,7 @@ class FSDP2Backend:
         device = (
             torch.device("cpu")
             if fsdp_config.get("param_offload", False)
-            else torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
+            else torch.device("cuda", torch.cuda.current_device())
         )
         load_cpu_parameter_shards(model, sources, device)
         logger.info("Loaded FSDP2 parameter shards from initialized CPU weights.")

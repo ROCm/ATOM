@@ -179,10 +179,11 @@ def test_fsdp2_cpu_offload_runtime_is_independent_of_weight_loading(
     engine.to("cpu", optimizer=False)
     assert not move_calls
 
-    def clip_cpu_shards(model, max_norm, device):
+    def clip_cpu_shards(model, max_norm, device, group):
         assert model is engine.module
         assert max_norm == engine.optimizer_config.clip_grad
         assert device == torch.device("cuda", 0)
+        assert group is engine.get_data_parallel_group()
         return torch.tensor(2.0)
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -208,8 +209,26 @@ def test_offload_clips_local_gradients_with_global_norm(tmp_path, monkeypatch):
             value.add_(16.0)
 
         monkeypatch.setattr(dist, "all_reduce", sum_squared_norms)
-        norm = _clip_cpu_sharded_grad_norm_(model, 2.5, torch.device("cpu"))
+        norm = _clip_cpu_sharded_grad_norm_(
+            model, 2.5, torch.device("cpu"), mesh.get_group()
+        )
         torch.testing.assert_close(norm, torch.tensor(5.0))
         torch.testing.assert_close(model.weight.grad.to_local(), torch.tensor([[1.5]]))
     finally:
         dist.destroy_process_group()
+
+
+def test_offload_rank_without_gradients_still_reduces(monkeypatch):
+    from atomrl.engine.training.fsdp_engine import _clip_cpu_sharded_grad_norm_
+
+    group = object()
+
+    def sum_squared_norms(value, *, group):
+        torch.testing.assert_close(value, torch.tensor(0.0))
+        value.fill_(16.0)
+
+    monkeypatch.setattr(dist, "all_reduce", sum_squared_norms)
+    norm = _clip_cpu_sharded_grad_norm_(
+        torch.nn.Identity(), 2.5, torch.device("cpu"), group
+    )
+    torch.testing.assert_close(norm, torch.tensor(4.0))

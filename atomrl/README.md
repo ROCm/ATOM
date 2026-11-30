@@ -106,6 +106,10 @@ contiguous floating-point parameters. In distributed FSDP2,
 When both options are enabled, the loader fills the CPU-local parameter shards
 directly.
 
+This option applies to the actor in the synchronous FSDP2 training paths. The
+critic, async actor, and OPD student continue to use their existing model
+initialization.
+
 ## Installation
 
 AtomRL and Lumen are a separate `atomrl` distribution. They are not part of

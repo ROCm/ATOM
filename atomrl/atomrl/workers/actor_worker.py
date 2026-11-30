@@ -1637,7 +1637,9 @@ class AtomActorWorker(BaseWorker):
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        params, _ = self._engine.get_per_tensor_param(stack_experts=stack_experts)
+        params, _ = self._engine.get_per_tensor_param(
+            stack_experts=stack_experts, stage_on_gpu=False
+        )
         gather_s = 0.0
 
         def _gen():
@@ -1649,7 +1651,12 @@ class AtomActorWorker(BaseWorker):
                     name, param = next(it)
                 except StopIteration:
                     break
-                full = param.full_tensor() if isinstance(param, DTensor) else param
+                if isinstance(param, DTensor):
+                    if param.device.type != param.device_mesh.device_type:
+                        param = param.to("cuda", non_blocking=True)
+                    full = param.full_tensor()
+                else:
+                    full = param
                 full = full.detach()
                 if full.dtype == torch.float32 and not keep_fp32:
                     full = full.to(torch.bfloat16)
