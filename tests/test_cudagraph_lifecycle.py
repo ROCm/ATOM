@@ -119,7 +119,7 @@ def _decode_uses_a_graph(runner):
         has_prefill=False,
         total_tokens_num=2,
         total_seqs_num=2,
-        final_prefill_requests=lambda: [],
+        final_prefill_requests=lambda: 0,
     )
     mode = ForwardMode.decide(
         batch=batch,
