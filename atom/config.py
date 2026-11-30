@@ -2468,10 +2468,6 @@ class Config:
 
     # only use for plugin mode
     plugin_config: PluginConfig | None = None
-    # --plugin-config: plain JSON data of the loaded extension plugins
-    # (`atom/extensions`), normalized by their `plugin_config_parsed` handlers.
-    # ATOM carries it to every process and never reads it.
-    extension_config: dict[str, Any] | None = None
     # only for quark_online_quantization
     online_quant_config: dict | None = None
     hf_overrides: dict[str, Any] | None = None
@@ -4040,13 +4036,20 @@ class Config:
         # between runs would otherwise show up only as a cold compile, with no
         # error; logged at debug so two runs can be diffed.
         logger.debug("Compile cache HF architecture factor: %s", architecture_factor)
-        # Loaded plugins and their config can change the traced graph. Nothing is
-        # appended without them, so the key of a run without plugins is unchanged.
+        # Loaded extensions, and the factors they supply for what they change in the
+        # graph. Nothing is appended without either, so a run without extensions
+        # keeps its key.
         from atom import extensions
 
-        extension_factor = extensions.cache_key(self)
-        if extension_factor is not None:
-            factors.append(("extensions", extension_factor))
+        loaded = extensions.loaded_extensions()
+        if loaded or _COMPILE_CACHE_FACTORS:
+            factors.append(
+                (
+                    "extensions",
+                    sorted(loaded.items()),
+                    sorted(_COMPILE_CACHE_FACTORS.items()),
+                )
+            )
 
         hash_str = hashlib.md5(
             str(factors).encode(), usedforsecurity=False
@@ -4071,6 +4074,35 @@ def local_device_index(config: Config, rank: int) -> int:
 
 
 _current_atom_config: Config | None = None
+
+# Factors an extension supplies for the compile-cache key (`set_compile_cache_factor`).
+_COMPILE_CACHE_FACTORS: dict[str, str] = {}
+
+
+def set_compile_cache_factor(name: str, value: str | None) -> None:
+    """Key the compile cache on ``value`` (a digest of what the extension ``name``
+    changes in the traced graph); ``None`` removes it. An extension calls it from
+    its ``load()`` for configuration that changes the graph.
+
+    ``compute_hash`` runs once per process, when the first graph compiles, and
+    fixes the cache directory for the process; artifacts are found by (shape, graph
+    index) in that directory, not by the graph's content. A factor that changes
+    *after* that (an extension that switches what it serves in process) would
+    otherwise recompile against the old recipe's artifacts and write the new ones
+    where a later start with the old recipe loads them. So the derived directory is
+    forgotten here and the next compile derives a new one; a directory the user fixed
+    cannot follow and raises ``ValueError``.
+    """
+    if _COMPILE_CACHE_FACTORS.get(name) == value:
+        return
+    if _current_atom_config is not None:
+        from atom.utils.backends import forget_derived_cache_dir
+
+        forget_derived_cache_dir(_current_atom_config.compilation_config)
+    if value is None:
+        _COMPILE_CACHE_FACTORS.pop(name, None)
+    else:
+        _COMPILE_CACHE_FACTORS[name] = value
 
 
 def set_current_atom_config(atom_config: Config):

@@ -2000,3 +2000,20 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
     loop.probes = [(True, [])]
     assert isinstance(_from_cache(client), _Model)
     assert client.daemon_load_extra() == 7 << 20
+
+
+def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path):
+    from atom import extensions
+
+    extensions._loaded.clear()
+    try:
+        native = key.compute_key(_key_config(tmp_path), 0)
+        assert "extensions" not in native  # the key is what it was
+        extensions._loaded["ext"] = "1.0"
+        a = key.compute_key(_key_config(tmp_path), 0)
+        assert a["extensions"] == {"ext": "1.0"}
+        extensions._loaded["ext"] = "1.1"
+        b = key.compute_key(_key_config(tmp_path), 0)
+        assert key._diff_key(a, b) == ["extensions.ext: daemon=1.0 client=1.1"]
+    finally:
+        extensions._loaded.clear()

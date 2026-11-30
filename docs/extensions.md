@@ -1,68 +1,54 @@
-# Extension points
+# Extensions
 
-A plugin is a Python package that extends ATOM through the points listed here
-and nothing else: no ATOM source is patched, and ATOM's classes carry no field
-or branch for any plugin. Without a plugin loaded ATOM does what it did before
-(`ATOM_PLUGINS` unset: no scan, no import, no handler; every point is reached at
-startup or capture time, never per step).
+An extension is an out-of-tree Python package ATOM loads into its processes, the way
+vLLM loads its general plugins. It is not a framework: it calls ATOM's own public
+functions, each in the module that owns the thing it changes (a registry's
+`register_*`, a hook list next to the code that runs it), and keeps its own
+configuration (its own environment variable or file, read in `load()`). ATOM carries
+none of it.
 
-## Loading (`atom.extensions.load_plugins`)
+("Plugin" in ATOM already means ATOM running inside vLLM / SGLang: `atom/plugin/`,
+`Config.plugin_config`, `ATOM_DISABLE_VLLM_PLUGIN`. Extensions are another thing.)
 
-A plugin declares an entry point in the group `atom.general_plugins`:
+## Loading (`atom/extensions.py`)
 
 ```toml
-[project.entry-points."atom.general_plugins"]
-myplugin = "mypackage.atom_ext:load"
+[project.entry-points."atom.extensions"]
+myextension = "mypackage.ext:load"
 ```
 
-`load(api)` receives an `ExtensionAPI` (`api.name`, `api.role`, `api.on(...)`).
+`load()` takes no argument and runs once per process.
 
-`ATOM_PLUGINS` is an allow-list of entry point names, loaded in that order;
-`*` or `all` loads every installed plugin. Unset or empty loads nothing. A name
-that is not installed, a name two packages provide, a load function that raises
-and a handler that raises refuse the start (`PluginLoadError`, `HookError`); ATOM
-never falls back to running without the plugin.
+`ATOM_EXTENSIONS` is an allow-list of entry point names, loaded in that order; `*` or
+`all` loads every installed extension. Unset or empty loads nothing and does not scan
+the installed packages. A named extension that is not installed, a name two packages
+provide, and a `load` that raises refuse the start (`ExtensionLoadError`): ATOM never
+runs without an extension that was asked for.
 
-Processes are spawned and inherit nothing from each other except the
-environment, so each calls `load_plugins(role)` itself (a repeated call is a no-op):
+This differs from aiter's `AITER_PLUGINS`, which *disables* aiter's kernel plugins
+when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called `0`
+and refuses the start.
 
-| role | process | where |
-| --- | --- | --- |
-| `engine` | the process that builds the `Config` | `prepare_config` |
-| `worker` | a model runner | first statement of `ModelRunner.__init__` |
-| `daemon` | a weight-cache rank (`ATOM_PRELOAD`) | `_serve_rank` |
+Processes are spawned and share only the environment, so each loads the extensions
+itself: a model runner (`ModelRunner.__init__`), a weight-cache rank (`_serve_rank`)
+and the API server, its main process and each front-end worker
+(`atom/entrypoints/openai/api_server.py`; a route an extension adds to `app` is
+served there). The engine core processes load none. A program that uses `LLMEngine`
+without the API server calls `atom.extensions.load_extensions()` itself. An extension
+is installed on every node that runs a rank.
 
-A plugin is installed on every node that runs a rank.
+## Keys
 
-## Plugin config (`--plugin-config`, `Config.extension_config`)
+The compile cache (`Config.compute_hash`) and the weight cache
+(`weight_cache/key.py: compute_key`) both include the loaded extensions (name,
+version), and nothing when there are none: the keys of a run without extensions are
+what they were.
 
-`--plugin-config` takes a JSON object or the path of a JSON file holding one. ATOM
-carries it to every process in `Config.extension_config` (a plain dict, pickled
-with the `Config`) and never reads it. It is part of the compile-cache key
-(`atom.extensions.cache_key`: a digest of the config and of the loaded plugins'
-names and versions); with neither, the key is what it was without this feature.
-
-The event `plugin_config_parsed` (a filter: `fn(extension_config, engine_kwargs)
--> extension_config`) runs in the process that builds the `Config`, before it
-exists. A plugin validates its config there (a bad one refuses the start before
-any worker exists), sets the environment the workers inherit, and returns the
-normalized data every process will see (`None`: nothing, nothing is keyed).
-
-## Events and the other extension points
-
-Handlers run in registration order in the process that reaches the event. The
-code that reaches an event declares it (`atom.extensions.declare_event`), so
-`atom.extensions.EVENTS` lists exactly the events this ATOM has. This core has one:
-
-| event | kind | reached | arguments |
-| --- | --- | --- | --- |
-| `plugin_config_parsed` | filter | `prepare_config`, before the `Config` exists | `extension_config`, engine kwargs |
-
-Every other extension point is a module of its own, `atom.extensions.<point>`,
-with its own page `docs/extensions_<point>.md`. It declares its events, adds its
-methods to the `ExtensionAPI` a plugin receives (`atom.extensions.api_method`) and
-the rollback of a failed load (`atom.extensions.register_owner_dropper`), so the
-points share no table and are reviewed and merged one by one. `load_plugins`
-imports them all before a plugin loads, so the plugin sees the methods of the
-points this ATOM has (`api.<method>` raises an `AttributeError` that says so
-otherwise).
+An extension whose configuration changes the traced graph supplies a factor,
+`atom.config.set_compile_cache_factor(name, value)`: a digest of what it changes. Call
+it from `load()` (the graphs are compiled later). `compute_hash` is evaluated once per
+process, when the first graph compiles, and fixes the cache directory; artifacts are
+found by (shape, graph index) in it, not by the graph's content. So a factor changed
+*after* that (an extension that switches what it serves in process) forgets the
+derived directory and the next compile derives a new one; with a directory the user
+fixed it raises `ValueError`, because the new artifacts would share it with the old.

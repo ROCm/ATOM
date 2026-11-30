@@ -87,7 +87,7 @@ Key entry points:
 - Ops: `atom/model_ops/` — AITER kernel wrappers (linear, attention, fused_moe)
 - Structured output: `atom/structured_output/` — request validation, schema compilation, grammar state and asynchronous token/mask transfers
 - Config: `atom/config.py` (Config, KVCacheConfig, CompilationConfig)
-- Extension points: `atom/extensions/` — what a plugin package may use (`ATOM_PLUGINS` loading, events, `--plugin-config`); `docs/extensions.md`. No plugin-specific field or branch on the scheduler, runner or engine
+- Extensions: `atom/extensions.py` — out-of-tree packages loaded through the entry point group `atom.extensions` (`ATOM_EXTENSIONS`); they call ATOM's own public functions, no framework in ATOM; `docs/extensions.md`
 - Env vars: `atom/utils/envs.py` (all `ATOM_*` variable definitions)
 - Pipeline parallel: `atom/model_engine/pp_engine_core.py` (head / downstream stage
   loops) over `atom/distributed/pp_transport.py`; dynamic chunked PP prefill in
@@ -229,7 +229,7 @@ Key entry points:
 | Compilation & CUDAGraph | `docs/compilation_cudagraph_guide.md` |
 | Model support | `docs/model_support_guide.md` |
 | Structured output | `docs/structured_output_capabilities.md` |
-| Extension points (plugins) | `docs/extensions.md` |
+| Extensions | `docs/extensions.md` |
 | Model ops (AITER kernels) | `docs/model_ops_guide.md` |
 | Scheduling & KV cache | `docs/scheduling_kv_cache_guide.md` |
 | Serving & benchmarking | `docs/serving_benchmarking_guide.md` |

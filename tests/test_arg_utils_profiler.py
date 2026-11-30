@@ -95,35 +95,3 @@ def test_empty_cli_directory_is_not_treated_as_none(monkeypatch, tmp_path):
     parser = EngineArgs.add_cli_args(argparse.ArgumentParser())
     args = EngineArgs.from_cli_args(parser.parse_args(["--torch-profiler-dir", ""]))
     assert args._get_engine_kwargs()["torch_profiler_dir"] == ""
-
-
-def test_plugin_config_handoff(tmp_path):
-    from atom.extensions import hooks
-
-    seen = []
-
-    def normalize(cfg, kwargs):
-        seen.append(cfg)
-        return {**cfg, "normalized": True}
-
-    hooks._reset_for_testing()
-    hooks.on("plugin_config_parsed", normalize, owner="test")
-    try:
-        engine = _create_engine(
-            ["--model", "test-model", "--plugin-config", '{"recipe": "r"}']
-        )
-    finally:
-        hooks._reset_for_testing()
-    # The event sees the parsed dict and what it returns is the Config's field.
-    assert seen == [{"recipe": "r"}]
-    assert engine.config.extension_config == {"recipe": "r", "normalized": True}
-    engine.close()
-    path = tmp_path / "plugin.json"
-    path.write_text('{"x": 1}')
-    engine = _create_engine(["--model", "test-model", "--plugin-config", str(path)])
-    assert engine.config.extension_config == {"x": 1}
-    engine.close()
-    # Not given: the field stays None.
-    engine = _create_engine(["--model", "test-model"])
-    assert engine.config.extension_config is None
-    engine.close()

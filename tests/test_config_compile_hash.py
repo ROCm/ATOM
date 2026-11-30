@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.config import Config
 
 
@@ -72,15 +74,79 @@ def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
 
 
-def test_hash_without_extensions_is_what_it_was():
-    # No plugin config and no plugin loaded: nothing is appended to the key.
-    assert _hash(extension_config=None) == _hash()
-    assert _hash(extension_config={}) == _hash()
+# -- extensions ---------------------------------------------------------------------
 
 
-def test_hash_changes_with_the_plugin_config():
+@pytest.fixture
+def no_extension_state():
+    from atom import config as config_module
+    from atom import extensions
+
+    extensions._loaded.clear()
+    config_module._COMPILE_CACHE_FACTORS.clear()
+    yield config_module
+    extensions._loaded.clear()
+    config_module._COMPILE_CACHE_FACTORS.clear()
+
+
+def test_hash_without_extensions_is_unchanged_by_their_support(no_extension_state):
     base = _hash()
-    a = _hash(extension_config={"recipe": "a"})
-    assert a != base
-    assert a == _hash(extension_config={"recipe": "a"})
-    assert a != _hash(extension_config={"recipe": "b"})
+    assert _hash() == base  # nothing loaded, no factor: nothing is appended
+
+
+def test_hash_follows_the_loaded_extensions_and_their_factors(no_extension_state):
+    from atom import extensions
+
+    base = _hash()
+    extensions._loaded["ext"] = "1.0"
+    with_ext = _hash()
+    assert with_ext != base
+    extensions._loaded["ext"] = "1.1"  # another version of it
+    assert _hash() not in (base, with_ext)
+    extensions._loaded["ext"] = "1.0"
+    no_extension_state.set_compile_cache_factor("ext", "recipe-a")
+    a = _hash()
+    assert a not in (base, with_ext)
+    no_extension_state.set_compile_cache_factor("ext", "recipe-b")
+    assert _hash() not in (base, with_ext, a)
+    no_extension_state.set_compile_cache_factor("ext", None)
+    assert _hash() == with_ext
+
+
+def test_a_factor_that_changes_after_the_cache_dir_was_derived_derives_it_again(
+    monkeypatch, no_extension_state
+):
+    from aiter_stub import atom_without_aiter
+
+    compilation = SimpleNamespace(cache_dir="/cache/derived-1")
+    monkeypatch.setattr(
+        no_extension_state,
+        "_current_atom_config",
+        SimpleNamespace(compilation_config=compilation),
+    )
+    with atom_without_aiter():
+        from atom.utils import backends
+
+        backends._DERIVED_CACHE_DIRS.update({"/cache/derived-1", "/cache/derived-2"})
+        try:
+            no_extension_state.set_compile_cache_factor("ext", "recipe-a")
+            assert compilation.cache_dir == ""  # the next compile derives a new one
+            compilation.cache_dir = "/cache/derived-2"
+            no_extension_state.set_compile_cache_factor("ext", "recipe-a")  # same
+            assert compilation.cache_dir == "/cache/derived-2"
+            compilation.cache_dir = "/cache/fixed-by-the-user"
+            with pytest.raises(ValueError, match="fixed"):
+                no_extension_state.set_compile_cache_factor("ext", "recipe-b")
+            assert no_extension_state._COMPILE_CACHE_FACTORS == {"ext": "recipe-a"}
+        finally:
+            backends._DERIVED_CACHE_DIRS.difference_update(
+                {"/cache/derived-1", "/cache/derived-2"}
+            )
+
+
+def test_a_factor_set_before_any_config_exists_forgets_nothing(
+    monkeypatch, no_extension_state
+):
+    monkeypatch.setattr(no_extension_state, "_current_atom_config", None)
+    no_extension_state.set_compile_cache_factor("ext", "recipe-a")
+    assert no_extension_state._COMPILE_CACHE_FACTORS == {"ext": "recipe-a"}

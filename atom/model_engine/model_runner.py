@@ -903,8 +903,8 @@ class ModelRunner:
     spec_status_deferred = False
 
     def __init__(self, rank: int, config: Config):
-        # This process was spawned: it loads the plugins (ATOM_PLUGINS) itself.
-        extensions.load_plugins("worker")
+        # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
+        extensions.load_extensions()
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None

@@ -1179,12 +1179,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
     ),
-    # Plugins loaded into every ATOM process (`atom/extensions`, entry point group
-    # `atom.general_plugins`): a comma-separated allow-list of entry point names
-    # loaded in that order, `*` or `all` for every installed one. Unset or empty
-    # loads nothing (and does not scan the installed packages). Read at process
-    # start by `atom.extensions.load_plugins`, not through this table.
-    "ATOM_PLUGINS": lambda: os.getenv("ATOM_PLUGINS", ""),
+    # Extensions (`atom/extensions.py`, entry point group `atom.extensions`) loaded
+    # into the runners, the weight-cache ranks and the API server: a comma-separated
+    # allow-list of entry point names in load order, `*` or `all` for every installed
+    # one; unset or empty loads nothing.
+    "ATOM_EXTENSIONS": lambda: os.getenv("ATOM_EXTENSIONS", ""),
     # --- Plugin Mode ---
     "ATOM_DISABLE_VLLM_PLUGIN": lambda: (
         os.getenv("ATOM_DISABLE_VLLM_PLUGIN", "0").lower() == "1"

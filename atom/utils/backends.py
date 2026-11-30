@@ -452,6 +452,22 @@ VLLM_CACHE_ROOT = os.path.expanduser("~/.cache/atom")
 _DERIVED_CACHE_DIRS: set[str] = set()
 
 
+def forget_derived_cache_dir(compilation_config) -> None:
+    """Make the next compile derive its cache directory again (from the config
+    key, which has changed). A directory the user set cannot follow a changed key."""
+    cache_dir = compilation_config.cache_dir
+    if not cache_dir:
+        return
+    if cache_dir not in _DERIVED_CACHE_DIRS:
+        raise ValueError(
+            f"the compile cache directory is fixed ({cache_dir}), so a change of the "
+            "compile-cache key has nowhere safe to write: artifacts of both keys "
+            "would share it. Leave the directory to ATOM, or do not change the key "
+            "in process."
+        )
+    compilation_config.cache_dir = ""
+
+
 def _hash_traced_files(files) -> str:
     """md5 over the paths and contents of the files Dynamo traced; the code
     factor of a graph's compile-cache key."""

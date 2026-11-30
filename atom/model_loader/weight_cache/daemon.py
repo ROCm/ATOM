@@ -157,7 +157,7 @@ def _serve_rank(rank: int, config, ready, index: int, all_serving) -> None:
     from atom.utils.numa_utils import numa_bind_to_node
 
     enable_orphan_reaping()  # dies with the daemon's main process
-    extensions.load_plugins("daemon")  # spawned: loads the plugins itself
+    extensions.load_extensions()  # spawned: loads the extensions itself
     set_process_title(f"WeightCache_{worker_process_name(config, rank)}")
     tune_gc()
     gpu = torch.device("cuda", local_device_index(config, rank))
