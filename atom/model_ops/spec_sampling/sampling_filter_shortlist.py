@@ -25,10 +25,24 @@ its cut, which each read the whole row:
 - `_ratio_shortlist_floor_kernel`, one row: the bisection, then ``row_floor``
   and ``row_inv_z`` as the cut writes them, and the row marked resolved.
 
-A row the shortlist cannot take (no top-p; a tile with more than
-`_SHORTLIST_TILE_CAP` ids on it; nothing on it; NaN statistics) stays
-unresolved and the descent's launches find its floor exactly as before; they
-skip resolved rows. Fixed-order reductions, no atomics: TP ranks agree.
+A tile with more than `_SHORTLIST_TILE_CAP` ids on the shortlist keeps only
+its highest that fit (`_drop_level`, by levels below the tile max) and records
+``d``, the highest key it dropped: it keeps every id keyed above ``d``. Above
+the highest such ``d`` of the row (``d*``) every shortlisted id is kept, so
+every count and mass the bisection weighs at a key at or above ``d*`` is the
+whole shortlist's; below it they can only fall short, which can only make a
+key look alive that is not. So a bisection that ends above ``d*`` took the
+whole shortlist's path to the true floor (and its kept mass, at or above the
+floor, is whole too); one that ends at or below it is not trusted. A served
+target row's floor sits far above the bar, so this resolves rows whose
+shortlist runs to thousands of ids in the tail but whose floor is among a few
+per tile.
+
+A row the shortlist cannot take (no top-p; a floor at or below ``d*``;
+nothing on it; NaN statistics) stays unresolved and the descent's launches
+find its floor exactly as before; they skip resolved rows. A row no tile of
+which drops anything is weighed exactly as before. Fixed-order reductions, no
+atomics: TP ranks agree.
 """
 
 import torch
@@ -53,6 +67,12 @@ _SHORTLIST_MARGIN = 4.0
 # A row whose widest tile has at most this many shortlisted ids bisects over
 # a narrow [tiles, SMALL] block instead of [tiles, _SHORTLIST_TILE_CAP].
 _SHORTLIST_SMALL_CAP = 16
+# A tile with more shortlisted ids than it can keep keeps the highest by
+# levels of 1/_DROP_LEVELS_PER_NAT nat below its max, up to _DROP_LEVELS
+# (`_drop_level`).
+_DROP_LEVEL_BITS = tl.constexpr(8)
+_DROP_LEVELS = tl.constexpr(1 << 8)
+_DROP_LEVELS_PER_NAT = tl.constexpr(8.0)
 
 
 @triton.jit
@@ -76,6 +96,30 @@ def _shortlist_bar(top_p, inv_z, vocab_size, MARGIN: tl.constexpr):
     return tl.log(delta) - tl.log(inv_z)
 
 
+@triton.jit
+def _drop_level(x, on, level, CAP: tl.constexpr, KEY_BITS: tl.constexpr):
+    """For a tile with more than ``CAP`` ``on`` lanes: ``(levels, dropped
+    key, kept)``, keeping the ``on`` lanes of ``level`` below ``levels``, the
+    most levels from the top whose ids together fit in ``CAP`` (a bisection
+    over the level count; 0 always fits), and the highest key of the rest.
+
+    A lane's level (its gap below the tile max) is a monotone function of
+    its logit, so the kept ids are every id keyed above the dropped key,
+    which is all the floor's bisection needs of them. Scalars only, so the
+    caller's lanes keep their layout through the branch."""
+    lo = tl.full((), 0, tl.int32)
+    hi = tl.full((), _DROP_LEVELS, tl.int32)
+    for _ in range(_DROP_LEVEL_BITS):
+        mid = (lo + hi + 1) // 2
+        fits = tl.sum((on & (level < mid)).to(tl.int32), axis=0) <= CAP
+        lo = tl.where(fits, mid, lo)
+        hi = tl.where(fits, hi, mid - 1)
+    gone = on & (level >= lo)
+    dropped = tl.max(tl.where(gone, _logit_key(x, KEY_BITS), 0), axis=0)
+    kept = tl.sum((on & (level < lo)).to(tl.int32), axis=0)
+    return lo, dropped, kept
+
+
 @triton.jit(do_not_specialize=_BATCH_COUNTS + ["top_k_val", "search_steps"])
 def _ratio_shortlist_kernel(
     logits_ptr,  # [num_tokens, V] raw target logits
@@ -90,6 +134,7 @@ def _ratio_shortlist_kernel(
     part_max_ptr,  # [n_tiles, num_tokens] fp32, each tile's max of logits / T
     count_ptr,  # [num_tokens, n_tiles] int32 out
     shortlist_ptr,  # [num_tokens, n_tiles, CAP] fp32 out
+    dropped_ptr,  # [num_tokens, n_tiles] int32 out: dropped key bits, or 0
     num_tokens,
     vocab_size,
     logits_row_stride,
@@ -102,9 +147,11 @@ def _ratio_shortlist_kernel(
     K_PER_ROW: tl.constexpr,
     P_PER_ROW: tl.constexpr,
     COUNTED: tl.constexpr,
+    KEY_BITS: tl.constexpr,
 ):
-    """One (draft row, stats tile): how many of the tile's ids are on the
-    row's shortlist, and (up to ``CAP`` of them) their logits in id order.
+    """One (draft row, stats tile): how many of the tile's ids it keeps on
+    the row's shortlist and their logits, in id order: every id on it, or,
+    past ``CAP``, those `_drop_level` keeps (and the highest key it drops).
 
     The stats pass's tile max of ``l / T`` bounds every id's ``l / T - max``
     from above (the same fp32 ops, monotone), so a tile whose max misses the
@@ -122,6 +169,7 @@ def _ratio_shortlist_kernel(
         row_max = tl.load(row_max_ptr + row)
         bar = _shortlist_bar(top_p, tl.load(row_inv_z_ptr + row), vocab_size, MARGIN)
         count = 0
+        dropped = tl.full((), 0, tl.uint32)
         tile_max = tl.load(part_max_ptr + tile * num_tokens + row)
         if ~(tile_max - row_max < bar):
             offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
@@ -135,11 +183,23 @@ def _ratio_shortlist_kernel(
             # exponent, so the bar sorts ids as their p does.
             on = vmask & (x / temp - row_max >= bar)
             count = tl.sum(on.to(tl.int32), axis=0)
-            if (count > 0) & (count <= CAP):
+            # Levels of 1/_DROP_LEVELS_PER_NAT nat below the tile max, the
+            # last one everything farther (or NaN); a tile that fits keeps
+            # every level.
+            gap = (tile_max - x / temp) * _DROP_LEVELS_PER_NAT
+            level = tl.where(gap < _DROP_LEVELS, gap, _DROP_LEVELS).to(tl.int32)
+            levels = _DROP_LEVELS + 1
+            if count > CAP:
+                levels, dropped, count = _drop_level(x, on, level, CAP, KEY_BITS)
+            on = on & (level < levels)
+            if count > 0:
                 slot = tl.cumsum(on.to(tl.int32), axis=0) - 1
                 cell = (row * n_tiles + tile).to(tl.int64) * CAP
                 tl.store(shortlist_ptr + cell + slot, x, mask=on)
         tl.store(count_ptr + row * n_tiles + tile, count)
+        tl.store(
+            dropped_ptr + row * n_tiles + tile, dropped.to(tl.int32, bitcast=True)
+        )
 
 
 @triton.jit
@@ -153,6 +213,7 @@ def _shortlist_floor(
     inv_z,
     top_k,
     top_p,
+    drop_max,
     BLOCK_TILE: tl.constexpr,
     CAP: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -168,7 +229,12 @@ def _shortlist_floor(
     KEY_BITS steps. It changes only at a shortlisted key, so it is one.
     ``ok`` is false when even the lowest key's ids are all alive -- the mass
     off the shortlist cannot make that so, so it means NaN or a degenerate
-    row, which the descent then takes."""
+    row, which the descent then takes -- and when the ids above ``drop_max``
+    (``d*``, 0 when no tile dropped ids) are all alive: the floor is then at
+    or below it, among ids a tile dropped. Either way the bisection is
+    skipped. Past that check every key at or below ``d*`` is dead (its ids
+    above include all of ``d*``'s), so the bisection ends above it.
+    """
     tiles = tl.arange(0, BLOCK_TILE)
     slots = tl.arange(0, WIDTH)
     on = (tiles < n_tiles)[:, None] & (slots[None, :] < counts[:, None])
@@ -178,20 +244,25 @@ def _shortlist_floor(
     key = _logit_key(x, KEY_BITS)
     lo = tl.min(tl.min(tl.where(on, key, 0xFFFFFFFF), axis=1), axis=0)
     hi = tl.max(tl.max(tl.where(on, key, 0), axis=1), axis=0)
-    n_all = tl.sum(tl.sum(on.to(tl.int32), axis=1), axis=0)
-    p_all = tl.sum(tl.sum(p, axis=1), axis=0)
+    # Alive above ``d*`` (whole there): the floor is at or below it, and the
+    # row is the descent's. With nothing dropped (``d*`` 0, below every key)
+    # these are the whole shortlist's count and mass.
+    above_drop = on & (key > drop_max)
+    n_all = tl.sum(tl.sum(above_drop.to(tl.int32), axis=1), axis=0)
+    p_all = tl.sum(tl.sum(tl.where(above_drop, p, 0.0), axis=1), axis=0)
     ok = ~((n_all < top_k) & (p_all < top_p))
-    for _ in range(KEY_BITS):
-        mid = lo + (hi - lo) // 2
-        above = on & (key > mid)
-        n_above = tl.sum(tl.sum(above.to(tl.int32), axis=1), axis=0)
-        p_above = tl.sum(tl.sum(tl.where(above, p, 0.0), axis=1), axis=0)
-        alive = (n_above < top_k) & (p_above < top_p)
-        # Converged (lo == hi), mid is hi, which stays alive.
-        hi = tl.where(alive, mid, hi)
-        lo = tl.where(alive, lo, mid + 1)
+    if ok:
+        for _ in range(KEY_BITS):
+            mid = lo + (hi - lo) // 2
+            above = on & (key > mid)
+            n_above = tl.sum(tl.sum(above.to(tl.int32), axis=1), axis=0)
+            p_above = tl.sum(tl.sum(tl.where(above, p, 0.0), axis=1), axis=0)
+            alive = (n_above < top_k) & (p_above < top_p)
+            # Converged (lo == hi), mid is hi, which stays alive.
+            hi = tl.where(alive, mid, hi)
+            lo = tl.where(alive, lo, mid + 1)
     kept = tl.sum(tl.sum(tl.where(on & (key >= hi), p, 0.0), axis=1), axis=0)
-    return ok, _key_logit(hi, KEY_BITS), kept
+    return ok & (hi > drop_max), _key_logit(hi, KEY_BITS), kept
 
 
 @triton.jit(do_not_specialize=_BATCH_COUNTS + ["top_k_val", "search_steps", "n_tiles"])
@@ -207,6 +278,7 @@ def _ratio_shortlist_floor_kernel(
     row_floor_ptr,  # [num_tokens] fp32 out: the lowest surviving logit
     count_ptr,  # [num_tokens, n_tiles] int32
     shortlist_ptr,  # [num_tokens, n_tiles, CAP] fp32
+    dropped_ptr,  # [num_tokens, n_tiles] int32, a uint32 key's bits
     resolved_ptr,  # [num_tokens] int32 out: 1 where this found the floor
     num_tokens,
     vocab_size,
@@ -242,6 +314,12 @@ def _ratio_shortlist_floor_kernel(
         if (tl.sum(counts, axis=0) > 0) & (widest <= CAP):
             row_max = tl.load(row_max_ptr + row)
             inv_z = tl.load(row_inv_z_ptr + row)
+            drop_max = tl.max(
+                tl.load(
+                    dropped_ptr + row * n_tiles + tiles, mask=tiles < n_tiles, other=0
+                ).to(tl.uint32, bitcast=True),
+                axis=0,
+            )
             if widest <= SMALL_CAP:
                 ok, floor, kept = _shortlist_floor(
                     shortlist_ptr,
@@ -253,6 +331,7 @@ def _ratio_shortlist_floor_kernel(
                     inv_z,
                     top_k,
                     top_p,
+                    drop_max,
                     BLOCK_TILE,
                     CAP,
                     SMALL_CAP,
@@ -269,6 +348,7 @@ def _ratio_shortlist_floor_kernel(
                     inv_z,
                     top_k,
                     top_p,
+                    drop_max,
                     BLOCK_TILE,
                     CAP,
                     CAP,
@@ -319,6 +399,7 @@ def shortlist_floor(
         part_max,
         shortlist.count,
         shortlist.logits,
+        shortlist.dropped,
         num_tokens,
         vocab_size,
         target_logits.stride(0),
@@ -329,6 +410,7 @@ def shortlist_floor(
         CAP=_SHORTLIST_TILE_CAP,
         MARGIN=_SHORTLIST_MARGIN,
         **batch,
+        KEY_BITS=filters.key_bits,
         num_warps=8,
     )
     _ratio_shortlist_floor_kernel[(num_tokens,)](
@@ -340,6 +422,7 @@ def shortlist_floor(
         row_floor,
         shortlist.count,
         shortlist.logits,
+        shortlist.dropped,
         shortlist.resolved,
         num_tokens,
         vocab_size,

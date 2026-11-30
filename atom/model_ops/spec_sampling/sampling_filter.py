@@ -239,12 +239,15 @@ class CountRuns(NamedTuple):
 
 class Shortlist(NamedTuple):
     """A top-p row's shortlist (`sampling_filter_shortlist`): per stats tile,
-    how many of its ids can reach the floor and their logits, and whether the
-    shortlist resolved the row (else the radix descent finds its floor)."""
+    how many of its ids it keeps and their logits, the key at or below which
+    a tile with more than it can keep dropped its ids (0: none dropped), and
+    whether the shortlist resolved the row (else the radix descent finds its
+    floor)."""
 
     count: torch.Tensor  # [rows, stats tiles] int32
     logits: torch.Tensor  # [rows, stats tiles, _SHORTLIST_TILE_CAP] fp32
     resolved: torch.Tensor  # [rows] int32
+    dropped: torch.Tensor  # [rows, stats tiles] int32, a uint32 key's bits
 
 
 class FilterScratch(NamedTuple):
@@ -259,8 +262,9 @@ class FilterScratch(NamedTuple):
     shortlist: Shortlist
 
 
-# Logits one stats tile may put on a row's shortlist; a tile with more sends
-# the row down the radix descent instead (`sampling_filter_shortlist`).
+# Logits one stats tile may put on a row's shortlist; a tile with more keeps
+# its highest this many and drops the rest, and the row resolves only if its
+# floor lies above every dropped id (`sampling_filter_shortlist`).
 _SHORTLIST_TILE_CAP = 128
 
 
@@ -282,5 +286,6 @@ def filter_scratch(
             Region((num_tokens, stats_tiles), i32),
             Region((num_tokens, stats_tiles, _SHORTLIST_TILE_CAP), f32),
             Region((num_tokens,), i32),
+            Region((num_tokens, stats_tiles), i32),
         ),
     )
