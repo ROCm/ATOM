@@ -54,6 +54,7 @@ class Leg:
     def __init__(self, matched=True, whole=True, is_offload=False):
         self.matched, self.whole, self.is_offload = matched, whole, is_offload
         self.may_receive_suffix_and_state = whole
+        self.cancels_undispatched_loads = False
 
     def get_num_new_matched_tokens(self, seq):
         return (len(seq.prompt_token_ids), True) if self.matched else (0, False)
