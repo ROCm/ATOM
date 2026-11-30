@@ -253,6 +253,7 @@ def test_fused_router_hands_aiter_the_layers_topk_gating(m3, monkeypatch, suppor
         moe_ops, "flydsl_moe_router_topk_supported", record("supported", supported)
     )
     monkeypatch.setattr(moe_ops, "flydsl_moe_router_topk", record("router", "routing"))
+    monkeypatch.setattr(moe_ops, "router_quant_rows_buffers", None)
     monkeypatch.setattr(
         importlib.import_module("aiter.tuned_gemm"),
         "tgemm",
@@ -370,3 +371,56 @@ def test_tail_in_ar_only_where_nothing_else_reads_the_output(m3, monkeypatch):
         assert not moe._defer_tail_now(rows)
         handle.remove()
     assert moe._defer_tail_now(rows)
+
+
+@pytest.mark.parametrize("buffers", [True, False])
+def test_fused_router_hands_its_mxfp4_rows_to_the_experts(m3, monkeypatch, buffers):
+    """With aiter's row buffers the router also writes the MXFP4 rows, and the
+    experts run inside moe_router_quant_rows (after the routed-first hook)."""
+    moe_ops = importlib.import_module("atom.model_ops.moe")
+    log = []
+    held = SimpleNamespace(quant_rows="mxfp4 rows")
+
+    @contextmanager
+    def hand_off(topk_ids, quant_rows):
+        log.append(("rows for", topk_ids, quant_rows is held))
+        yield
+        log.append("rows released")
+
+    monkeypatch.setattr(
+        moe_ops, "flydsl_moe_router_topk_supported", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
+        moe_ops,
+        "flydsl_moe_router_topk",
+        lambda *a, **k: (log.append(("router", k)), ("weights", "ids"))[1],
+    )
+    monkeypatch.setattr(
+        moe_ops, "router_quant_rows_buffers", lambda *a, **k: held if buffers else None
+    )
+    monkeypatch.setattr(moe_ops, "moe_router_quant_rows", hand_off)
+    monkeypatch.setattr(moe_ops, "pass_scheduled_tokens_gpu", lambda rows: "valid")
+    monkeypatch.setattr(moe_ops, "get_dp_group", lambda: SimpleNamespace(world_size=1))
+    layer = SimpleNamespace(
+        top_k=4,
+        e_score_correction_bias=None,
+        renormalize=True,
+        scoring_func="sigmoid",
+        sp_mega_moe=None,
+        forward_impl=lambda h, logits, routing=None: log.append(("experts", routing)),
+    )
+
+    with moe_ops.moe_after_router_hook(lambda: log.append("hook")):
+        moe_ops.FusedMoE.forward_impl_fused_router(layer, torch.empty(16, 8), "w")
+
+    experts = ("experts", ("weights", "ids"))
+    if buffers:
+        assert log == [
+            ("router", {"num_valid_rows": "valid", "quant_rows": "mxfp4 rows"}),
+            "hook",
+            ("rows for", "ids", True),
+            experts,
+            "rows released",
+        ]
+    else:
+        assert log == [("router", {"num_valid_rows": "valid"}), "hook", experts]

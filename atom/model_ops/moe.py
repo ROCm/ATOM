@@ -129,6 +129,13 @@ try:  # aiter with the router GEMM + top-k in one launch (ROCm/aiter#8431)
     )
 except ImportError:  # older aiter: the router GEMM and the top-k stay separate
     flydsl_moe_router_topk = flydsl_moe_router_topk_supported = None
+try:  # aiter whose decode GEMM1 gathers the router's MXFP4 rows (ROCm/aiter#8461)
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        moe_router_quant_rows,
+        router_quant_rows_buffers,
+    )
+except ImportError:  # older aiter: the A1 route/quant launch quantizes
+    moe_router_quant_rows = router_quant_rows_buffers = None
 
 logger = logging.getLogger("atom")
 
@@ -5792,9 +5799,27 @@ class FusedMoE(torch.nn.Module):
             and get_dp_group().world_size == 1
             and flydsl_moe_router_topk_supported(*args, num_valid_rows=num_valid_rows)
         ):
-            routing = flydsl_moe_router_topk(*args, num_valid_rows=num_valid_rows)
+            # The router also writes the input as token-major MXFP4 rows, which
+            # the experts' decode GEMM1 gathers in place of the A1 route/quant
+            # launch (aiter gives no buffers where it would not take them).
+            quant_rows = (
+                router_quant_rows_buffers(
+                    rows, hidden_states.shape[1], hidden_states.device, topk=self.top_k
+                )
+                if router_quant_rows_buffers is not None
+                else None
+            )
+            extra = {} if quant_rows is None else {"quant_rows": quant_rows.quant_rows}
+            routing = flydsl_moe_router_topk(
+                *args, num_valid_rows=num_valid_rows, **extra
+            )
             _run_after_router_hook()
-            return self.forward_impl(hidden_states, None, routing=routing)
+            with (
+                contextlib.nullcontext()
+                if quant_rows is None
+                else moe_router_quant_rows(routing[1], quant_rows)
+            ):
+                return self.forward_impl(hidden_states, None, routing=routing)
         from aiter.tuned_gemm import tgemm
 
         router_logits = tgemm.mm(hidden_states, gate_weight, None, otype=dtypes.bf16)
