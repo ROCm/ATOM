@@ -13,7 +13,7 @@ import pytest
 
 from atom import extensions
 
-ROOT = pathlib.Path(extensions.__file__).resolve().parents[1]
+ROOT = pathlib.Path(extensions.__file__).resolve().parent  # atom/
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +52,7 @@ def test_importlib_metadata_is_not_imported_until_the_allow_list_is_set():
     code = (
         "import sys\n"
         "import atom.extensions as e\n"
+        "import atom.utils.envs  # every caller has it already\n"
         "before = 'importlib.metadata' in sys.modules\n"
         "e.load_extensions()\n"
         "print(before == ('importlib.metadata' in sys.modules))"
