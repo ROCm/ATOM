@@ -240,6 +240,7 @@ def test_saturated_cached_sparse_prefill_plans_at_the_default_cap(
         "pa_decode_default_workgroup_budget",
         lambda device, **kw: budget_shapes.append(kw) or 512,
     )
+    sparse_attn._default_plan_budget.cache_clear()  # ask the stand-in, not a cache
     monkeypatch.setattr(
         ba, "run_pa_decode", lambda **kw: caps.append(kw["plan_partition_cap"])
     )
