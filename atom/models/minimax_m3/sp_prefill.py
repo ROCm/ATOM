@@ -301,11 +301,6 @@ def plan_model(model: nn.Module, num_tokens: int) -> SeqShard | None:
 
 def _set_up(model: nn.Module, state: SpState) -> None:
     """On the first SP-sized step: which MoE layers run the chain, its bounds."""
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
-        MIN_PREFILL_TOKENS,
-        max_prefill_tokens,
-    )
-
     layers = model.layers[model.start_layer : model.end_layer]
     state.supported = not any(x._forward_pre_hooks for x in layers)
     state.chain = tuple(
@@ -313,6 +308,11 @@ def _set_up(model: nn.Module, state: SpState) -> None:
     )
     chains = [x.block_sparse_moe for x, c in zip(layers, state.chain) if c]
     if chains:
+        from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+            MIN_PREFILL_TOKENS,
+            max_prefill_tokens,
+        )
+
         state.chain_min_tokens = MIN_PREFILL_TOKENS
         state.max_tokens = min(
             max_prefill_tokens(m.experts.w2_weight.shape[1], m.experts.top_k)

@@ -513,6 +513,16 @@ def test_sp_stays_within_the_chains_bound(sp, tp4, run_as, chain_limits, prefill
             assert (sp.plan_model(model, n) is not None) is runs_sp
 
 
+def test_no_chain_needs_no_chain_module(sp, tp4, run_as, prefill_model, monkeypatch):
+    """With no layer on the chain (``ATOM_M3_SP_FLYDSL_MOE=0``) SP plans without
+    importing aiter's prefill module."""
+    monkeypatch.setitem(sys.modules, CHAIN, None)
+    model = prefill_model(chain=False)
+    run_as(None)
+    assert sp.plan_model(model, 8192).num_tokens == 8192
+    assert model.sp_state.chain == (False, False)
+
+
 @pytest.mark.parametrize("chain", [True, False])
 def test_chain_bounds_apply_only_where_a_layer_runs_it(
     sp, tp4, run_as, chain_limits, prefill_model, monkeypatch, chain
