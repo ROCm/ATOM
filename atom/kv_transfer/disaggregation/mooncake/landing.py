@@ -272,7 +272,7 @@ class _Request:
     reported: bool = False
     stall_logged: bool = False
     # A stage may have written its pages: a failure then holds them.
-    wrote: bool = False
+    started_writes: bool = False
 
 
 @dataclass
@@ -313,7 +313,7 @@ class LandingReceiver:
     """A decode rank's landing pool, request bookkeeping and scatter thread.
 
     ``send(addr, parts)`` sends a ZMQ message to a prefill stage endpoint;
-    ``finish(req_id, failed, wrote)`` reports a request to the connector. Both are
+    ``finish(req_id, failed, started_writes)`` reports a request to the connector. Both are
     called without this object's lock held.
     """
 
@@ -617,7 +617,7 @@ class LandingReceiver:
         nonce: int,
         success: bool,
         landed_slots: list[int] | None,
-        wrote: bool = True,
+        started_writes: bool = True,
     ) -> bool:
         """Record a stage's write-done; False if this request is not tracked.
 
@@ -628,7 +628,7 @@ class LandingReceiver:
         that disagrees with the READYs that arrived, fails the request and
         returns nothing. ``None`` comes from a stage that cannot land, which
         never takes a credit, so its partition goes back to the pool.
-        ``wrote=False`` says the stage never started writing the request.
+        ``started_writes=False`` says the stage never started writing the request.
         """
         outcome = None
         lost: dict[int, int] = {}
@@ -684,7 +684,7 @@ class LandingReceiver:
                     if seq not in stage.seen
                 }
             stage.done = True
-            request.wrote |= wrote
+            request.started_writes |= started_writes
             # Returned here: a lost READY that a reconnect reordered behind
             # this write-done is then a duplicate.
             stage.seen.update(lost)
@@ -757,7 +757,7 @@ class LandingReceiver:
                 ):
                     request.expired, request.expired_at = True, now
                     # Its silent stages acknowledged, so they may be writing.
-                    request.wrote = True
+                    request.started_writes = True
                     self._fail_locked(request)
                     expired.append((req_id, list(silent)))
                     outcome = self._settle_locked(req_id, request)
@@ -1048,7 +1048,7 @@ class LandingReceiver:
         request.reported = True
         if ended:
             self._retire_locked(req_id, request)
-        return request.failed, request.wrote
+        return request.failed, request.started_writes
 
     def _retire_locked(self, req_id: str, request: _Request) -> None:
         del self._requests[req_id]

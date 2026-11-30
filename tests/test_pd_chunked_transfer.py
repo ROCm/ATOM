@@ -99,7 +99,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c._pending_recv_stall_watch = {}
     c._held_failures = {}
     c._pending_recv_failed = set()
-    c._pending_recv_wrote = set()
+    c._pending_recv_started_writes = set()
     c.done_sending = set()
     c.done_recving = set()
     c.failed_recving = set()
@@ -258,15 +258,54 @@ def test_fanout_and_duplicate_write_request_keep_independent_cursors():
     assert c.get_finished().connector_completions
 
 
-def test_bad_prompt_or_block_geometry_fails_before_writing():
-    for override in ({"prompt_digest": "different"}, {"dst_block_ids": [2]}):
-        c, state, req, _, _ = producer()
-        req.update(override)
-        publish(state, 10)
-        state.finish({"first_token_id": 42})
-        dispatch(c, req)
-        assert c.transfer_engine.writes.empty()
-        c._notify_transfer_result.assert_called_once_with(req, success=False)
+def real_write_done(connector):
+    """Run the real ``_notify_transfer_result``, recording the write-done."""
+    del connector._notify_transfer_result
+    connector._kv_staging = None
+    connector._send_write_done = MagicMock()
+
+
+def failure_holds(connector, monkeypatch):
+    """Feed the producer's failure write-done to a decode; whether it holds."""
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    (call,) = connector._send_write_done.call_args_list
+    assert call.kwargs["success"] is False
+    d = consumer(1)
+    started_writes = call.kwargs["started_writes"]
+    d._record_write_done(21, 0, 0, 3, success=False, started_writes=started_writes)
+    assert len(d.failed_recving) + len(d._held_failures) == 1
+    return bool(d._held_failures)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"prompt_digest": "different"},
+        {"dst_block_ids": [2]},
+        {"has_slot_regions": True, "consumer_dcp_size": 2},
+    ],
+    ids=["digest", "block-count", "slot-dcp"],
+)
+def test_bad_prompt_or_block_geometry_fails_before_writing(monkeypatch, override):
+    c, state, req, _, _ = producer()
+    real_write_done(c)
+    req.update(override)
+    publish(state, 10)
+    state.finish({"first_token_id": 42})
+    dispatch(c, req)
+    assert c.transfer_engine.writes.empty()
+    # Nothing was posted, so D need not hold the pages.
+    assert not failure_holds(c, monkeypatch)
+
+
+def test_a_chunked_failure_after_a_posted_write_keeps_the_hold(monkeypatch):
+    c, state, req, _, _ = producer()
+    real_write_done(c)
+    c.transfer_engine.batch_transfer_sync_write = lambda *_args: -1
+    publish(state, 10)
+    state.finish({"first_token_id": 42})
+    dispatch(c, req)
+    assert failure_holds(c, monkeypatch)
 
 
 def consumer(expected=2):
@@ -293,7 +332,7 @@ def consumer(expected=2):
     c._pending_recv_stall_watch = {}
     c._held_failures = {}
     c._pending_recv_failed = set()
-    c._pending_recv_wrote = set()
+    c._pending_recv_started_writes = set()
     c._fence_lock = threading.Lock()
     c._pending_recv_expected = {21: expected}
     c._pending_recv_stages = {}
@@ -402,7 +441,7 @@ def land(connector):
     return dest.recv
 
 
-@pytest.mark.parametrize("wire", ["current", "without_wrote"])
+@pytest.mark.parametrize("wire", ["current", "without_started_writes"])
 @pytest.mark.parametrize("landing", [False, True])
 def test_retired_unwritten_pp_receive_fails_without_hold(monkeypatch, landing, wire):
     import msgpack
@@ -432,15 +471,15 @@ def test_retired_unwritten_pp_receive_fails_without_hold(monkeypatch, landing, w
         dispatch(p, request)
         assert p.transfer_engine.writes.empty()
     assert len(sent) == 4
-    if wire == "without_wrote":  # a producer that predates the field
+    if wire == "without_started_writes":  # a producer that predates the field
         for parts in sent:
             data = msgpack.loads(parts[1])
-            del data["wrote"]
+            del data["started_writes"]
             parts[1] = msgpack.dumps(data)
     listen(d, sent[:3], monkeypatch)
     assert not d.failed_recving and not d._held_failures
     listen(d, sent[3:], monkeypatch)
-    if wire == "without_wrote":
+    if wire == "without_started_writes":
         assert set(d._held_failures) == {21} and not d.failed_recving
     else:
         assert d.failed_recving == {21} and not d._held_failures
@@ -454,7 +493,7 @@ def test_a_stage_that_wrote_keeps_the_failed_write_hold(monkeypatch, landing):
         land(d)
     # Stage 0 failed mid-write; the later stages never started.
     for pp in range(4):
-        d._record_write_done(21, pp, 0, 3, success=False, wrote=pp == 0)
+        d._record_write_done(21, pp, 0, 3, success=False, started_writes=pp == 0)
     assert set(d._held_failures) == {21} and not d.failed_recving
 
 
@@ -465,7 +504,9 @@ def test_an_expired_landing_receive_keeps_the_failed_write_hold(monkeypatch):
     # Stage 0 acknowledged and went silent past its window; it may be writing.
     assert recv.stage_acked(21, 0, 3, time.monotonic() - 1)
     for pp in range(1, 4):
-        assert not d._record_write_done(21, pp, 0, 3, success=False, wrote=False)
+        assert not d._record_write_done(
+            21, pp, 0, 3, success=False, started_writes=False
+        )
     assert not d._held_failures and not d.failed_recving
     recv.sweep()
     assert set(d._held_failures) == {21} and not d.failed_recving
@@ -1198,7 +1239,7 @@ def test_idle_write_listener_expires_unadmitted_chunk_request(monkeypatch):
         with pytest.raises(StopListener):
             p._write_listener()
     p._notify_transfer_result.assert_called_once_with(
-        request, success=False, wrote=False
+        request, success=False, started_writes=False
     )
     assert request["transfer_id"] in p._retired_chunked_transfers
     assert not p._pending_chunked_requests
@@ -1395,7 +1436,7 @@ def test_late_metadata_cannot_resurrect_retired_source():
     assert not worker._chunked_prefills and worker.get_finished().is_empty()
     dispatch(worker, wire)
     worker._notify_transfer_result.assert_called_once_with(
-        wire, success=False, wrote=False
+        wire, success=False, started_writes=False
     )
     assert worker.transfer_engine.writes.empty()
 
@@ -2213,13 +2254,13 @@ def test_ready_but_capacity_blocked_timeout_preserves_decode_write_safety(
     for rank, worker in enumerate(workers):
         worker.start_load_kv(registration)
         worker._notify_transfer_result.side_effect = (
-            lambda data, success, wrote=True, rank=rank: dw._record_write_done(
+            lambda data, success, started_writes=True, rank=rank: dw._record_write_done(
                 data["request_id"],
                 rank,
                 0,
                 data["write_nonce"],
                 success=success,
-                wrote=wrote,
+                started_writes=started_writes,
             )
         )
     dw._send_on_socket.side_effect = lambda _addr, message: [

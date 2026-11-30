@@ -1394,7 +1394,7 @@ def _make_connector(**overrides):
     conn._received_handoffs = {}
     conn._pending_recv_stages = {}
     conn._pending_recv_failed = set()
-    conn._pending_recv_wrote = set()
+    conn._pending_recv_started_writes = set()
     conn._pending_recv_nonce = {}
     conn._pending_recv_acks = {}
     conn._pending_recv_stall_watch = {}
@@ -1524,6 +1524,94 @@ def test_slot_transfer_refuses_only_a_sharded_producer_of_another_dcp(
 
     assert len(captured) == int(sent)
     assert ("does not support asymmetric DCP" in caplog.text) != sent
+
+
+def _decode_holds(monkeypatch, send_write_done):
+    """Feed the producer's one failure write-done to a decode; whether it holds."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    (call,) = send_write_done.call_args_list
+    assert call.kwargs["success"] is False
+    decode = _make_connector(_staging_slots=mc.SlotPool(), _landing=None)
+    decode._pending_recv_expected["r1"] = 1
+    decode._pending_recv.add("r1")
+    started_writes = call.kwargs["started_writes"]
+    assert decode._record_write_done(
+        "r1", 0, 0, 0, success=False, started_writes=started_writes
+    )
+    assert len(decode.failed_recving) + len(decode._held_failures) == 1
+    return "r1" in decode._held_failures
+
+
+def _slot_write(conn, ret):
+    """Make the slot transfer one real ``_rdma_write`` on an engine returning ``ret``."""
+    engine = MagicMock()
+    engine.batch_transfer_sync_write.return_value = ret
+    conn._execute_block_slot_transfer = (
+        lambda request, target, *_args, **_kwargs: conn._rdma_write(
+            target,
+            [1],
+            [2],
+            [4],
+            request["request_id"],
+            "test",
+            engine=engine,
+            deadline=request.get("_deadline"),
+        )
+    )
+    return engine
+
+
+def _asymmetric_dcp(conn, request):
+    conn.pp_size, conn.dcp_size = 2, 2
+    request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
+
+
+_PRE_WRITE_FAILURES = {
+    "missing-final-slot": lambda conn, request: request.update(src_slot_index=-1),
+    "prefill-data-timeout": lambda conn, request: setattr(
+        conn, "_wait_for_prefill_data", lambda _transfer_id: None
+    ),
+    "pp-missing-src-blocks": lambda conn, request: setattr(conn, "pp_size", 2),
+    "block-count-mismatch": lambda conn, request: request.update(dst_block_ids=[9, 10]),
+    "asymmetric-dcp": _asymmetric_dcp,
+    "deadline-before-post": lambda conn, request: request.update(_deadline=0),
+}
+
+
+@pytest.mark.parametrize("case", list(_PRE_WRITE_FAILURES))
+def test_a_transfer_failing_before_any_write_skips_the_hold(monkeypatch, case):
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    # An earlier transfer on this worker posted a write and failed.
+    _slot_write(conn, -1)
+    conn._execute_transfer(_stateful_write_request())
+    conn._send_write_done.reset_mock()
+    engine = _slot_write(conn, 0)
+    request = _stateful_write_request()
+    _PRE_WRITE_FAILURES[case](conn, request)
+
+    conn._execute_transfer(request)
+
+    engine.batch_transfer_sync_write.assert_not_called()
+    assert not _decode_holds(monkeypatch, conn._send_write_done)
+
+
+def test_a_transfer_failing_after_a_posted_write_keeps_the_hold(monkeypatch):
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    engine = _slot_write(conn, -1)
+
+    conn._execute_transfer(_stateful_write_request())
+
+    engine.batch_transfer_sync_write.assert_called_once()
+    assert _decode_holds(monkeypatch, conn._send_write_done)
 
 
 def test_write_done_correct_nonce_accepted():

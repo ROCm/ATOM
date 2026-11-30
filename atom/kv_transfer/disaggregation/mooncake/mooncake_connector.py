@@ -1584,7 +1584,7 @@ class MooncakeConnector(KVConnectorBase):
         self._pending_recv_failed: set[ReqId] = set()
         # Requests a producer rank may have written (any write-done but one
         # saying it never started): only their failures hold the pages.
-        self._pending_recv_wrote: set[ReqId] = set()
+        self._pending_recv_started_writes: set[ReqId] = set()
         # Per-request nonce for write-done corruption detection.
         self._pending_recv_nonce: dict[ReqId, int] = {}
         # Producer ranks that acknowledged a request, and when each one's write
@@ -1677,6 +1677,10 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     _MAX_RDMA_CHUNK_BYTES = 2 * 1024 * 1024 * 1024 - 64 * 1024
     _MAX_RDMA_ENTRIES_PER_BATCH = 4096
+    # Whether the send worker's current transfer posted an RDMA write, set only
+    # while one runs. A send worker runs one transfer at a time, so per thread
+    # is per transfer.
+    _send_transfer = threading.local()
     # Class-level so a connector built without __init__ keeps the per-token
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
@@ -2983,6 +2987,7 @@ class MooncakeConnector(KVConnectorBase):
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
+        self._send_transfer.posted = False
         try:
             req_id = request_data["request_id"]
             transfer_id = request_data.get("transfer_id", req_id)
@@ -3216,6 +3221,8 @@ class MooncakeConnector(KVConnectorBase):
                 logger.exception(
                     "[PRODUCER] failed to notify consumer of transfer failure"
                 )
+        finally:
+            del self._send_transfer.posted
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict
@@ -3323,7 +3330,7 @@ class MooncakeConnector(KVConnectorBase):
         for data in failures:
             # None of these started a write, so D need not hold its pages.
             self._send_executor.submit(
-                self._notify_transfer_result, data, success=False, wrote=False
+                self._notify_transfer_result, data, success=False, started_writes=False
             )
         for data, state in submissions:
             self._send_executor.submit(self._execute_chunked_transfer, data, state)
@@ -3332,6 +3339,7 @@ class MooncakeConnector(KVConnectorBase):
         self, request_data: dict, state: ChunkedPrefill
     ) -> None:
         """Send an already-claimed source; only the dispatcher admits readers."""
+        self._send_transfer.posted = False
         try:
             # The admission deadline covers waiting for P capacity. Start the
             # write window only once a send worker actually starts this reader.
@@ -3441,6 +3449,7 @@ class MooncakeConnector(KVConnectorBase):
             )
             self._notify_transfer_result(request_data, success=False)
         finally:
+            del self._send_transfer.posted
             state.release()
 
     def _consumer_region_map(
@@ -4583,6 +4592,7 @@ class MooncakeConnector(KVConnectorBase):
                     PD_TRANSFER_DEADLINE_S,
                 )
                 return None
+            self._send_transfer.posted = True
             started = time.monotonic()
             try:
                 ret = engine.batch_transfer_sync_write(
@@ -4653,8 +4663,17 @@ class MooncakeConnector(KVConnectorBase):
                 raise
 
     def _notify_transfer_result(
-        self, request_data: dict, *, success: bool, wrote: bool = True
+        self,
+        request_data: dict,
+        *,
+        success: bool,
+        started_writes: bool | None = None,
     ) -> None:
+        """Send this rank's write-done. A failure says whether it started
+        writing: by default, whether this send worker's transfer posted any
+        RDMA write; outside a transfer, that it may have."""
+        if started_writes is None:
+            started_writes = success or getattr(self._send_transfer, "posted", True)
         host = request_data.get("notify_host")
         port = request_data.get("notify_port")
         req_id = request_data.get("request_id")
@@ -4677,7 +4696,7 @@ class MooncakeConnector(KVConnectorBase):
                 else None
             ),
             handoff=request_data.get("prefill_handoff"),
-            wrote=wrote,
+            started_writes=started_writes,
         )
 
     def _send_write_done(
@@ -4691,7 +4710,7 @@ class MooncakeConnector(KVConnectorBase):
         success: bool = True,
         landed_slots: list[int] | None = None,
         handoff: dict | None = None,
-        wrote: bool = True,
+        started_writes: bool = True,
     ) -> None:
         """Send write-done notification to consumer via persistent socket.
 
@@ -4700,7 +4719,7 @@ class MooncakeConnector(KVConnectorBase):
         echoed from the write request. The consumer dedups by distinct
         producer rank and validates the nonce, so duplicates are harmless
         (see _record_write_done). ``success=False`` unblocks the consumer
-        without treating the KV as ready; ``wrote=False`` says this stage
+        without treating the KV as ready; ``started_writes=False`` says this stage
         never started writing it.
         """
         path = make_zmq_path("tcp", host, port)
@@ -4713,7 +4732,7 @@ class MooncakeConnector(KVConnectorBase):
                 "success": success,
                 "landed_slots": landed_slots,
                 "prefill_handoff": handoff,
-                "wrote": wrote,
+                "started_writes": started_writes,
             }
         )
         self._send_on_socket(path, [MSG_WRITE_DONE, notification], repeat=3)
@@ -4755,7 +4774,7 @@ class MooncakeConnector(KVConnectorBase):
                                 landed_slots=data.get("landed_slots"),
                                 handoff=data.get("prefill_handoff"),
                                 # Missing from an older producer: it may have.
-                                wrote=data.get("wrote", True),
+                                started_writes=data.get("started_writes", True),
                             )
                         except Exception:
                             # Every later receive on this rank needs this thread.
@@ -4806,7 +4825,7 @@ class MooncakeConnector(KVConnectorBase):
         success: bool = True,
         landed_slots: list[int] | None = None,
         handoff: dict | None = None,
-        wrote: bool = True,
+        started_writes: bool = True,
     ) -> bool:
         """Register a producer rank's write-done for ``req_id``.
 
@@ -4821,7 +4840,7 @@ class MooncakeConnector(KVConnectorBase):
         slot scatter / block fence and marks the request done, or failed if
         any rank reported a failure: an earlier failure would let the
         scheduler reuse pages a rank still running then writes. A failure
-        skips the failed-write hold only when no rank wrote (``wrote``).
+        skips the failed-write hold only when every rank reported no ``started_writes``.
         Returns True when this was that final message.
 
         A request with MLA landing slots settles in ``LandingReceiver``
@@ -4846,7 +4865,7 @@ class MooncakeConnector(KVConnectorBase):
                     pending.stages.add(pp_rank)
                     success = pending.fold(req_id, success, handoff)
         if landing is not None and landing.stage_done(
-            req_id, pp_rank, write_nonce, success, landed_slots, wrote
+            req_id, pp_rank, write_nonce, success, landed_slots, started_writes
         ):
             return False
         with self._completion_lock:
@@ -4863,8 +4882,8 @@ class MooncakeConnector(KVConnectorBase):
                     write_nonce,
                 )
                 return False
-            if wrote:
-                self._pending_recv_wrote.add(req_id)
+            if started_writes:
+                self._pending_recv_started_writes.add(req_id)
             pending_handoff = self._pending_handoffs.get(req_id)
             if pending_handoff is not None:
                 stages = self._pending_recv_stages.setdefault(req_id, set())
@@ -4901,10 +4920,10 @@ class MooncakeConnector(KVConnectorBase):
             self._pending_recv_stall_watch.pop(req_id, None)
             failed = req_id in self._pending_recv_failed
             self._pending_recv_failed.discard(req_id)
-            wrote = req_id in self._pending_recv_wrote
-            self._pending_recv_wrote.discard(req_id)
+            started_writes = req_id in self._pending_recv_started_writes
+            self._pending_recv_started_writes.discard(req_id)
 
-        self._complete_recv(req_id, failed, wrote)
+        self._complete_recv(req_id, failed, started_writes)
         return True
 
     def _record_write_ack(self, data: dict) -> None:
@@ -4987,7 +5006,7 @@ class MooncakeConnector(KVConnectorBase):
                 self._pending_recv_stages.pop(req_id, None)
                 self._pending_recv_nonce.pop(req_id, None)
                 self._pending_recv_failed.discard(req_id)
-                self._pending_recv_wrote.discard(req_id)
+                self._pending_recv_started_writes.discard(req_id)
                 self._pending_recv_stall_watch.pop(req_id, None)
         for req_id, waited, reported, expected, unacked in stalled:
             (logger.error if unacked > 0 else logger.warning)(
@@ -5019,7 +5038,9 @@ class MooncakeConnector(KVConnectorBase):
                 # The other expired requests still have to be reported.
                 logger.exception("[CONSUMER] reporting expired req %s failed", req_id)
 
-    def _complete_recv(self, req_id: str, failed: bool, wrote: bool = True) -> None:
+    def _complete_recv(
+        self, req_id: str, failed: bool, started_writes: bool = True
+    ) -> None:
         """Publish a finished receive and let stage-0 free its page table.
 
         A failure is reported only ``ATOM_PD_FAILED_WRITE_HOLD_S`` later
@@ -5028,13 +5049,13 @@ class MooncakeConnector(KVConnectorBase):
         the request's pages, which the scheduler frees once it hears of the
         failure (it aborts the request). The staging row and stage-0's page
         table stay held as long. A failure no producer stage wrote any of
-        (``wrote=False``) is reported at once.
+        (``started_writes=False``) is reported at once.
         """
         with self._completion_lock:
             pending_handoff = self._pending_handoffs.pop(req_id, None)
         if failed:
             hold_s = envs.ATOM_PD_FAILED_WRITE_HOLD_S
-            if hold_s > 0 and wrote:
+            if hold_s > 0 and started_writes:
                 with self._completion_lock:
                     self._held_failures[req_id] = time.monotonic() + hold_s
                 logger.warning(
