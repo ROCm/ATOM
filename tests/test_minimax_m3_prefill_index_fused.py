@@ -184,7 +184,7 @@ def _chunk_lists(score, starts, prefix, init, local, chunk):
 @pytest.mark.parametrize("dist", ["gauss", "ties", "inf_nan"])
 @pytest.mark.parametrize("pins", [(0, 1), (2, 3), (0, 0)])
 def test_merge_of_chunk_lists_is_the_packed_selection(dist, pins):
-    """Chunk lists merged with CHUNK_BLOCKS: the packed selector's top-k, table
+    """Chunk lists merged with chunk_blocks: the packed selector's top-k, table
     and lengths (lists past a row's chunks are never read: poisoned here)."""
     init, local = pins
     chunk, heads, PPB = 64, 2, m.PAGES_PER_SPARSE_BLOCK

@@ -1260,13 +1260,23 @@ def _prefill_topk_block_size_k(max_block: int) -> int:
     )
 
 
-@triton.jit
+# Ints that follow the batch or the context: none keys a compile.
+@triton.jit(
+    do_not_specialize=[
+        "chunk_blocks",
+        "stride_p_h",
+        "stride_p_n",
+        "stride_ti_h",
+        "stride_bt_b",
+    ]
+)
 def _prefill_merge_topk_kernel(
     partial_key_ptr,
     topk_ptr,
     row_starts,
     row_prefix,
     topk,
+    chunk_blocks,  # blocks a list of BLOCK_SIZE_T keys covers
     stride_p_h,
     stride_p_n,
     stride_p_k,
@@ -1281,13 +1291,15 @@ def _prefill_merge_topk_kernel(
     NUM_KV_HEADS: tl.constexpr,
     SPARSE_BLOCK: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
-    MERGE_SIZE: tl.constexpr,
+    MERGE_TILE: tl.constexpr,
     pages_per_block: tl.constexpr,
     block_page_stride: tl.constexpr,
-    CHUNK_BLOCKS: tl.constexpr,  # blocks a list of BLOCK_SIZE_T keys covers
 ):
     """A row's top-k of its lists of `_pack_score_key` keys (aiter's fused
-    prefill scorer + top-16 writes one list a chunk it reaches), and the emit."""
+    prefill scorer + top-16 writes one list a chunk it reaches), and the emit.
+    The lists are read MERGE_TILE keys at a time, each tile's top-k joining the
+    running one: the keys are unique past the zero padding, so the result is
+    the one top-k of the whole row, in the same order."""
     pid_q = tl.program_id(0)
     pid_b = tl.program_id(1)
     pid_h = tl.program_id(2)
@@ -1297,18 +1309,17 @@ def _prefill_merge_topk_kernel(
         return
     prefix_len = tl.load(row_prefix + pid_b)
     valid_blocks = (prefix_len + pid_q + SPARSE_BLOCK) // SPARSE_BLOCK
-    num_partial = (valid_blocks + CHUNK_BLOCKS - 1) // CHUNK_BLOCKS * BLOCK_SIZE_T
+    num_partial = (valid_blocks + chunk_blocks - 1) // chunk_blocks * BLOCK_SIZE_T
 
-    cols = tl.arange(0, MERGE_SIZE)
-    keys = tl.load(
-        partial_key_ptr
-        + pid_h * stride_p_h
-        + (seq_start + pid_q) * stride_p_n
-        + cols * stride_p_k,
-        mask=cols < num_partial,
-        other=0,
-    )
+    row = partial_key_ptr + pid_h * stride_p_h + (seq_start + pid_q) * stride_p_n
+    cols = tl.arange(0, MERGE_TILE)
+    keys = tl.load(row + cols * stride_p_k, mask=cols < num_partial, other=0)
     winners = tl.topk(keys, BLOCK_SIZE_T)
+    for start in range(MERGE_TILE, num_partial, MERGE_TILE):
+        cols = start + tl.arange(0, MERGE_TILE)
+        keys = tl.load(row + cols * stride_p_k, mask=cols < num_partial, other=0)
+        both = tl.join(winners, tl.topk(keys, BLOCK_SIZE_T))
+        winners = tl.topk(tl.reshape(both, [2 * BLOCK_SIZE_T]), BLOCK_SIZE_T)
     slots = tl.arange(0, BLOCK_SIZE_T)
     topk_idx = (winners & 0xFFFF).to(tl.int32) - 1
     topk_idx = tl.where(slots < tl.minimum(topk, valid_blocks), topk_idx, -1)
@@ -1338,17 +1349,11 @@ def _prefill_merge_topk_kernel(
     )
 
 
-def _prefill_merge_size(num_partial: int) -> int:
-    """The merge width: the next power of four from 256 that holds every list
-    entry. ``MERGE_SIZE`` is a compile-time constant, so a power-of-two width
-    compiled a kernel for each new one as contexts grew (num_partial rises with
-    the context and 4x with the 256-block selector tile); the wider tile reads
-    only padding (masked to key 0, below every real key), so the top-k is the
-    same bit for bit."""
-    size = 256
-    while size < num_partial:
-        size *= 4
-    return size
+# Keys the merge reads at a time. A loop with runtime bounds, not one tile of
+# the whole row: a width that follows the context is a compile-time constant
+# and compiled a kernel for each new one while serving (about 104 in one C64
+# run).
+PREFILL_MERGE_TILE = 256
 
 
 def _launch_prefill_merge(
@@ -1367,7 +1372,7 @@ def _launch_prefill_merge(
     """Each row's top-k of its lists ``[heads, total_q, lists * 16]`` (a list
     covers ``chunk_blocks`` blocks; only those a row reaches are read), and the
     emission."""
-    num_idx_heads, _, num_partial = partial_keys.shape
+    num_idx_heads = partial_keys.shape[0]
     batch = row_starts.shape[0] - 1
     sparse_bt, sparse_ctx, stride_bt_b, stride_sbt_n = emit_args
     _prefill_merge_topk_kernel[(rows_per_req, batch, num_idx_heads)](
@@ -1376,6 +1381,7 @@ def _launch_prefill_merge(
         row_starts,
         row_prefix,
         topk,
+        chunk_blocks,
         *partial_keys.stride(),
         *topk_idx.stride(),
         block_table,
@@ -1386,10 +1392,9 @@ def _launch_prefill_merge(
         NUM_KV_HEADS=num_idx_heads,
         SPARSE_BLOCK=SPARSE_BLOCK_SIZE,
         BLOCK_SIZE_T=triton.next_power_of_2(topk),
-        MERGE_SIZE=_prefill_merge_size(num_partial),
+        MERGE_TILE=PREFILL_MERGE_TILE,
         pages_per_block=pages_per_block,
         block_page_stride=block_page_stride,
-        CHUNK_BLOCKS=chunk_blocks,
         num_warps=1,
     )
 
