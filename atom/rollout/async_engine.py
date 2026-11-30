@@ -165,14 +165,19 @@ class AsyncLLMEngine(LLMEngine):
         logger.info("AsyncLLMEngine wake_up: completed")
 
     def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:
-        """Hold every engine until ``resume_generation``.
+        """Hold every engine until ``resume_generation``; a second call while paused
+        does nothing.
 
         ``"keep"``: schedule nothing now. What is running waits; a weight update in
         between preempts it, and once resumed it recomputes its context on the new
-        weights. ``"wait"`` (as vLLM): the running requests finish first, new ones
-        are held, and this returns when every engine is idle; an engine that cannot
-        (a P/D instance, pipeline parallelism, held already) refuses.
+        weights; new requests queue. ``"wait"``: the running requests finish first
+        and this returns when every engine (every DP engine) is idle; new requests
+        are held, not rejected (vLLM's ``"wait"`` rejects them with
+        ``RetryableRequestError``) and queue once the engines are held. An engine
+        that cannot (a P/D instance, pipeline parallelism, held already) refuses.
         """
+        if self._pause_id is not None:
+            return
         self._pause_id = self.core_mgr.pause_generation(mode, timeout)
 
     def resume_generation(self, timeout: float = 300.0) -> None:

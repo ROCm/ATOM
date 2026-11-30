@@ -63,6 +63,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._pause_id = None
     engine._pause_wait = None
     engine._held_reqs = []
+    engine._dp_group_idle = True
     engine._ingested_seqs = 0
     engine._wake_event = threading.Event()
     engine.input_queue = queue.Queue()
@@ -257,6 +258,20 @@ def test_a_later_pp_stage_keeps_forwarding_what_the_head_sent():
     assert not engine._generation_paused and not engine._is_engine_held()
 
 
+def test_the_pp_head_has_one_owner_too():
+    engine = _pp_engine(True, [], completes=True)
+
+    assert "error" not in _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "A"})
+    refused = _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "B"})
+
+    assert "another caller" in refused["error"]
+    assert engine._pause_id == "A"
+    assert "another caller" in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "B"})["error"]
+    assert engine._generation_paused, "B's resume reopened nothing of A's hold"
+    assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "A"})
+    assert not engine._generation_paused
+
+
 # ── the API ────────────────────────────────────────────────────────────────
 
 
@@ -273,6 +288,22 @@ def test_async_llm_engine_pauses_and_resumes_every_engine():
     assert sent[0][1]["mode"] == "keep"
     # the resume carries the id of the pause it undoes
     assert sent[1][1]["pause_id"] == sent[0][1]["pause_id"] is not None
+
+
+def test_a_second_pause_generation_of_the_same_engine_does_nothing():
+    sent = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine._pause_id = None
+    engine.core_mgr = _manager(sent)
+
+    engine.pause_generation()
+    engine.pause_generation()
+    engine.pause_generation(mode="wait")
+
+    assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD], "one pause, one id"
+    engine.resume_generation()
+    engine.pause_generation()  # after the resume it pauses again
+    assert [c for c, _ in sent].count(PAUSE_GENERATION_CMD) == 2
 
 
 # ── mode="wait": the running requests finish, new ones are held ─────────────

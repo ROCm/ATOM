@@ -178,6 +178,9 @@ class EngineCore:
         self._pause_id: str | None = None
         self._pause_wait: _PauseWait | None = None
         self._held_reqs: list[Sequence] = []
+        # Whether the engines of the DP group are known idle (`DPEngineCoreProc`
+        # sets it from its vote); a lone engine has no peer to wait for.
+        self._dp_group_idle = True
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the
@@ -565,9 +568,7 @@ class EngineCore:
         """
         if mode not in ("keep", "wait"):
             raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'wait'")
-        held_by = self._pause_id
-        if pause_id is not None and held_by is not None and pause_id != held_by:
-            raise RuntimeError("generation is already paused by another caller")
+        held_by = self._check_pause_owner(pause_id)
         if self._pause_wait is not None:
             raise RuntimeError("a pause is waiting for the running requests")
         if mode == "keep":
@@ -585,7 +586,15 @@ class EngineCore:
         self._pause_wait = _PauseWait(deadline, request_id)
         return False
 
-    def resume_generation(self, pause_id: str | None = None) -> None:
+    def _check_pause_owner(self, pause_id: str | None) -> str | None:
+        """The id of the pause that holds the engine (None: none does); raises when
+        *pause_id* is another caller's."""
+        held_by = self._pause_id
+        if pause_id is not None and held_by is not None and pause_id != held_by:
+            raise RuntimeError("generation is already paused by another caller")
+        return held_by
+
+    def resume_generation(self, pause_id: str | None = None) -> int:
         """Let the engine schedule again; it reopens only the pause ``pause_id``
         opened (no id: whatever holds it). The requests held during a wait go to
         the scheduler."""
@@ -635,12 +644,18 @@ class EngineCore:
         return False
 
     def _service_pause_wait(self, now: float) -> None:
-        """Hold the engine once the scheduler has no request left and no KV
-        transfer is pending; fail the wait at its deadline."""
+        """Hold the engine once the scheduler has no request left, no KV transfer is
+        pending and, under DP, no engine of the group has work (the hold is
+        group-wide: a rank that held early would stop its peers' running requests);
+        fail the wait at its deadline."""
         wait = self._pause_wait
         if wait is None:
             return
-        if self.scheduler.is_finished() and not self.has_pending_kv_work():
+        if (
+            self._dp_group_idle
+            and self.scheduler.is_finished()
+            and not self.has_pending_kv_work()
+        ):
             self._pause_wait = None
             self._generation_paused = True
             released = self._release_held_requests()
@@ -1294,6 +1309,9 @@ class DPEngineCoreProc(EngineCore):
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
         # Reduced by `_sync_dp_state`: some rank's vote hid unfinished work.
         self._dp_group_hidden_work = False
+        # Unknown until the first vote: a pause(mode="wait") holds the engine only
+        # once the whole group is idle (`busy_loop`), as the hold is group-wide.
+        self._dp_group_idle = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1418,6 +1436,13 @@ class DPEngineCoreProc(EngineCore):
                         False,
                         False,
                     )
+                # What a pause(mode="wait") reads in the next round's pull: the group
+                # voted idle on this (syncing) round, so every rank holds together.
+                self._dp_group_idle = (
+                    sync_now
+                    and not global_has_unfinished
+                    and not self._dp_group_hidden_work
+                )
 
                 if global_shutdown and not global_has_unfinished:
                     if self._dp_group_hidden_work:

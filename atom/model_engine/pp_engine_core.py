@@ -148,8 +148,9 @@ class PPEngineCoreProc(EngineCore):
             raise RuntimeError(self._pause_wait_refusal())
         if not self.is_head:
             return True
+        held_by = self._check_pause_owner(pause_id)
         self._generation_paused = True
-        self._pause_id = pause_id
+        self._pause_id = pause_id if held_by is None else held_by
         try:
             self._drain_pipeline(deadline)
         except RuntimeError:
