@@ -3,9 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """MiniMax-M3 prefill token graphs: the rows of a prefill its sparse
-attention impl runs, the impl its dense layers name and, from the attention
+attention impl runs and the impl its dense layers name; from the attention
 builder's side, the deployments that record them, the dummy prefill a bucket
-is recorded on and which live prefills still run eagerly.
+is recorded on and which live prefills still run eagerly; and the EAGLE draft
+KV pass over a padded middle chunk.
 
 The impl and the builders are made with ``__new__`` and given only the state
 each method reads, so no device is needed: on a host without a usable AITER
@@ -32,6 +33,7 @@ def m():
         yield SimpleNamespace(
             load=load,
             attention_mha=load("atom.model_ops.attention_mha"),
+            eagle_proposer=load("atom.spec_decode.eagle_proposer"),
         )
 
 
@@ -205,3 +207,52 @@ def test_a_prefill_carrying_images_stays_eager(
         total_tokens_num_prefill=prefill_tokens, multimodal_data=images
     )
     assert _builder(aa, sparse=enabled).step_needs_eager(batch) is eager
+
+
+@pytest.mark.parametrize("padding", [0, 5])
+@pytest.mark.parametrize("mrope", [False, True])
+def test_a_padded_middle_chunk_drafts_its_scheduled_rows(
+    monkeypatch, m, padding, mrope
+):
+    """EAGLE's draft KV pass on a pure middle chunk: a token-graph replay
+    hands it the whole bucket's hidden rows and positions, and the draft
+    model gets the chunk's scheduled rows of each."""
+    eagle_proposer = m.eagle_proposer
+    tokens, anchor = 3, torch.tensor([99])
+    positions = torch.arange(tokens + padding) + 16
+    if mrope:
+        positions = positions + torch.tensor([[0], [20], [40]])
+    hidden = torch.randn(tokens + padding, 4)
+    context = SimpleNamespace(
+        scheduled_bs=1,
+        scheduled_tokens=tokens,
+        is_draft=False,
+        draft_anchor_overrides=anchor,
+    )
+    monkeypatch.setattr(
+        eagle_proposer, "get_forward_context", lambda: SimpleNamespace(context=context)
+    )
+    monkeypatch.setattr(eagle_proposer, "_pcp_active_for_draft_model", lambda _: False)
+    seen = []
+
+    def draft_model(input_ids, positions, hidden_states):
+        assert context.is_draft
+        seen.append((input_ids.clone(), positions, hidden_states))
+
+    drafter = SimpleNamespace(
+        model=draft_model,
+        prepare_inputs=lambda _: torch.tensor([tokens - 1]),
+        aux_for=lambda _: None,
+        runner=SimpleNamespace(
+            tokenID_processor=SimpleNamespace(
+                input_ids=SimpleNamespace(gpu=torch.arange(tokens + padding + 1))
+            )
+        ),
+    )
+    eagle_proposer.EagleProposer.compute_draft_kv(drafter, positions, hidden, [99])
+
+    ((input_ids, draft_positions, draft_hidden),) = seen
+    assert input_ids.tolist() == [1, 2, 99]  # the stream shifted by one, the anchor
+    torch.testing.assert_close(draft_positions, positions[..., :tokens] + 1)
+    torch.testing.assert_close(draft_hidden, hidden[:tokens])
+    assert not context.is_draft
