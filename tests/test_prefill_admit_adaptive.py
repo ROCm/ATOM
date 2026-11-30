@@ -17,6 +17,7 @@ from atom.model_engine.prefill_delayer import (
     _FIXED_SLOTS,
     _MIN_TICKS,
     PrefillDelayer,
+    PrefillProbe,
     _EwFit,
 )
 
@@ -229,7 +230,8 @@ def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
             kv_usage=kv_usage,
             waiting_requests=5,
             admittable_requests=5,
-            full_chunk=full,
+            free_slots=5,
+            probe=lambda: PrefillProbe(True, 16384 if full else 0, int(full), False),
             prefill_budget=16384,
         ).allow
 
@@ -274,13 +276,13 @@ def test_initial_ramp_ends_when_a_rank_cannot_fill():
     _rent_or_buy_cycle(d, sibling=full)
     _rent_or_buy_cycle(d, running=0, sibling=full)
     assert d._stat_fire_ramp == 1 and d._stat_fire_adaptive == 3
-    # The whole group runs out of decode: the ramp re-arms for the next burst
-    # and releases at once, ahead of the no-decode bound.
+    # The whole group runs out of decode: the ramp re-arms for the next burst.
+    # The no-decode bound releases this tick, the ramp the next ones.
     assert _tick(d, running=0, sibling=_sibling(running=0))
-    assert d._stat_fire_ramp == 2 and d.ramp_active
-    assert d._stat_fire_nodecode == 0
+    assert d._stat_fire_ramp == 1 and d.ramp_active
+    assert d._stat_fire_nodecode == 1
     assert _tick(d, sibling=full)
-    assert d._stat_fire_ramp == 3
+    assert d._stat_fire_ramp == 2
 
 
 def test_initial_ramp_ends_on_kv_high():

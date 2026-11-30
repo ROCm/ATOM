@@ -68,7 +68,6 @@ def test_schedule_passes_reserved_limits_to_every_prefill_probe(monkeypatch, pro
         sched.cost_balance = probe == "_estimate_prefill_chunk_cost"
         sched.prefill_delayer = SimpleNamespace(
             protects_decode=lambda count: False,
-            prefill_ramp=False,
             max_queue_ms=None,
             should_allow_prefill=lambda **kw: PrefillDecision(
                 allow=False, prefillable_ranks=1
@@ -97,7 +96,7 @@ def test_all_prefill_probes_protect_decode_pages(prefix):
     sched.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
     assert sched._probe_hbm_prefix(waiting).num_cached_blocks == -1
     assert not sched._can_admit_head_prefill()
-    assert sched._probe_local_prefill_work(limits) == (False, 0)
+    assert sched._probe_local_prefill_work(limits)[:2] == (False, 0)
     assert sched._estimate_prefill_chunk_cost(limits) == 0
     # The prefix walk may stay cached; reservation-sensitive fit must not.
     sched.block_manager.reserved_decode_blocks = 0

@@ -147,7 +147,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
 
@@ -276,6 +276,18 @@ class PrefillDecision(NamedTuple):
 
     allow: bool
     prefillable_ranks: int
+
+
+class PrefillProbe(NamedTuple):
+    """What the scheduler's admission probe counts this tick: whether this
+    rank has prefill to admit, the tokens of its next chunk, the fresh requests
+    it counted into free seq slots, and whether it stopped because the batch
+    budget could not take the next request."""
+
+    prefillable: bool
+    tokens: int
+    fresh: int
+    budget_stopped: bool
 
 
 class PrefillDelayer:
@@ -455,7 +467,7 @@ class PrefillDelayer:
         #                                denominator. Below max_num_batched_tokens
         #                                when mixed batching reserves decode rows)
         #   slot 13 = full_chunk flag   (SUM → n_full; written only when the
-        #                                ramp is armed: `Scheduler._ramp_full_chunk`)
+        #                                ramp is armed: `_ramp_full_chunk`)
         # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
         #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
         #                → every rank's cost), read back as rank_prefill_costs
@@ -583,6 +595,36 @@ class PrefillDelayer:
         (or stops because the batch budget cannot take the next request)."""
         return self.prefill_ramp and not self._ramp_done
 
+    def _ramp_full_chunk(
+        self,
+        prefillable: bool,
+        running_decode_batch: int,
+        free_slots: int,
+        probe: Callable[[], PrefillProbe] | None,
+        prefill_budget: int,
+    ) -> bool:
+        """The initial ramp's signal for this rank: admission's own probe
+        counts at least one fresh request into a free seq slot, and fills
+        target_fill of this step's prefill budget (after mixed decode
+        reservations) or stops because what is left of it cannot take the next
+        request (without chunked prefill whole prompts rarely pack to
+        target_fill). Resumable partials that fill the chunk with no fresh
+        request counted do not: that is one long prompt, not empty slots.
+        With no free slot, an ended ramp, or a local delayer with no decode (it
+        fires anyway), the probe is skipped."""
+        if (
+            not prefillable
+            or not self.ramp_active
+            or free_slots == 0
+            or probe is None
+            or (self.is_local and not running_decode_batch)
+        ):
+            return False
+        found = probe()
+        return found.fresh > 0 and (
+            found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
+        )
+
     def protects_decode(self, running_decode_batch: int) -> bool:
         """Whether the local decision can skip the prefillable probe during
         protection (an active initial ramp still probes its own fill)."""
@@ -612,7 +654,9 @@ class PrefillDelayer:
         arrived_requests: int = 0,
         next_completion_steps: int | None = None,
         admittable_requests: int | None = None,
-        full_chunk: bool = False,
+        free_slots: int = 0,
+        probe: Callable[[], PrefillProbe] | None = None,
+        read_kv_usage: Callable[[], float] | None = None,
         *,
         prefill_budget: int,
     ) -> PrefillDecision:
@@ -662,15 +706,23 @@ class PrefillDelayer:
                 FIRE could put into this rank's decode batch now: resumable
                 partials plus waiting heads that fit the free seq slots.
                 None falls back to `waiting_requests`.
-            full_chunk: (prefill ramp) admission's probe counts a fresh request
-                into a free seq slot and fills `target_fill` of
-                `prefill_budget`, or stops because the batch budget
-                cannot take the next request (`Scheduler._ramp_full_chunk`).
+            free_slots: free seq slots on this rank (read by the prefill ramp).
+            probe: runs admission's probe of this rank's prefill work; called
+                only while the prefill ramp is active (`_ramp_full_chunk`).
+            read_kv_usage: reads the KV usage where the caller passed 0.0 for
+                its decode-protection window; the active ramp still ends on
+                high KV there.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
                 Required even when this rank has no prefillable work.
         """
+        if (
+            self.ramp_active
+            and read_kv_usage is not None
+            and self.protects_decode(running_decode_batch)
+        ):
+            kv_usage = read_kv_usage()
         # KV + queue-age bounds are gated on this rank actually having prefill to
         # push (firing when this rank can't admit anything would be a no-op).
         low = self.token_usage_low_watermark
@@ -715,7 +767,10 @@ class PrefillDelayer:
         self._reduce_np[11] = 1 if self._prefill_only_since_last_decision else 0
         self._reduce_np[12] = int(prefill_budget) if prefillable else 0
         if self.prefill_ramp:
-            self._reduce_np[13] = 1 if prefillable and full_chunk else 0
+            full = self._ramp_full_chunk(
+                prefillable, running_decode_batch, free_slots, probe, prefill_budget
+            )
+            self._reduce_np[13] = 1 if full else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
             self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)

@@ -53,7 +53,7 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -1091,11 +1091,6 @@ class Scheduler:
         # hash. Keyed on advance_on_schedule, which only PP sets. Only a class
         # that must file at retire lands here; see `_finalize_prefill_chunk`.
         self._checkpoint_holds: dict[int, int] = {}
-        # What the last `_probe_local_prefill_work` found for the initial ramp:
-        # whether it stopped because the batch budget could not take the next
-        # request, and how many fresh requests it counted.
-        self._probe_filled_budget = False
-        self._probe_fresh = 0
 
         if self._connector_flag("cancels_undispatched_loads"):
             # Only such a connector changes the abort path; any other keeps
@@ -1350,6 +1345,10 @@ class Scheduler:
 
     def _local_prefill_pending_work(self, limits: PrefillLimits) -> tuple[bool, int]:
         """Count probed work; a bounded scan never invents fill for unseen work."""
+        found = self._local_prefill_probe(limits)
+        return found.prefillable, found.tokens
+
+    def _local_prefill_probe(self, limits: PrefillLimits) -> PrefillProbe:
         # The probe sizes the chunks admission is about to size; only
         # admission's outcomes belong in the sizing report.
         counts = self._dynamic_chunking_counts.copy()
@@ -1358,11 +1357,10 @@ class Scheduler:
         finally:
             self._dynamic_chunking_counts = counts
 
-    def _probe_local_prefill_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _probe_local_prefill_work(self, limits: PrefillLimits) -> PrefillProbe:
         budget = limits.tokens
         pending = 0
-        self._probe_filled_budget = False
-        self._probe_fresh = 0
+        fresh = 0
         if self._partial_prefill_count:
             for seq in self.running:
                 if not seq.is_partial_prefill:
@@ -1388,7 +1386,7 @@ class Scheduler:
                     break
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
-            return prefillable, min(pending, budget)
+            return PrefillProbe(prefillable, min(pending, budget), 0, False)
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
@@ -1433,24 +1431,23 @@ class Scheduler:
             )
             if chunk is None or (atomic and chunk < remaining):
                 # What the batch budget has left cannot take this request.
-                self._probe_filled_budget = True
-                break
+                return PrefillProbe(prefillable, pending, fresh, True)
             if self._waits_below_resume(seq, cached, chunk, resume):
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
             pending += chunk
-            self._probe_fresh += 1
+            fresh += 1
             slots -= 1
             # The resume just consumed its virtual running slot; do not also
             # reserve that same request in the fresh-admission parked count.
             if offload_resume and getattr(seq, "_counted_as_inflight_load", False):
                 parked -= 1
             if pending >= budget:
-                return True, budget
+                return PrefillProbe(True, budget, fresh, False)
             if slots == 0:
                 break
-        return prefillable, pending
+        return PrefillProbe(prefillable, pending, fresh, False)
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -1648,42 +1645,6 @@ class Scheduler:
             elif remote_ready is False:
                 self.waiting.append(seq)
         return PrefillLimits(limits.tokens, blocks, count)
-
-    def _ramp_full_chunk(
-        self,
-        prefillable: bool,
-        running_decode_batch: int,
-        free_slots: int,
-        probed_tokens: int | None,
-        limits: PrefillLimits,
-    ) -> bool:
-        """The initial ramp's signal for this rank: admission's own probe
-        (`_probe_local_prefill_work`: checkpoint holds, atomic heads, in-flight
-        prefixes and parking as admission sees them) counts at least one fresh
-        request into a free seq slot, and fills target_fill of this step's
-        prefill budget (`limits.tokens`, after mixed decode reservations) or
-        stops because what is left of it cannot take the next request (without
-        chunked prefill whole prompts rarely pack to target_fill). Resumable
-        partials that fill the chunk with no fresh request counted do not:
-        that is one long prompt, not empty slots.
-        ``probed_tokens`` is the probe's count where this tick already ran it.
-        With no free slot or no waiting request, or a local delayer with no
-        decode (it fires anyway), the probe is skipped."""
-        delayer = self.prefill_delayer
-        if (
-            not prefillable
-            or not delayer.ramp_active
-            or free_slots == 0
-            or (delayer.is_local and not running_decode_batch)
-            or next(self._waiting_prefills(), None) is None
-        ):
-            return False
-        if probed_tokens is None:
-            probed_tokens = self._local_prefill_pending_work(limits)[1]
-        return self._probe_fresh > 0 and (
-            self._probe_filled_budget
-            or probed_tokens >= delayer.target_fill * limits.tokens
-        )
 
     def _estimate_prefill_chunk_cost(self, limits: PrefillLimits) -> float:
         """Cost of the chunk this rank would prefill with its prefill budget
@@ -2766,17 +2727,13 @@ class Scheduler:
             running_decode_batch = max(
                 0, len(self.running) - self._partial_prefill_count
             )
-            # The tokens admission's probe counts this tick, where it ran.
-            probed_tokens = None
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
-                # Existence is sufficient for prefillable during the hard
-                # protection window: fit probes cannot change the interval's
-                # HOLD (an active initial ramp probes its own fill, below).
-                # Coalescer hold bounds start afterwards. With no decode,
-                # admission proceeds directly.
+                # Existence is sufficient during the hard protection window:
+                # fit probes cannot change its decision. Coalescer hold bounds
+                # start afterwards. With no decode, admission proceeds directly.
                 prefillable = (
                     self._partial_prefill_count > 0
                     or next(self._waiting_prefills(), None) is not None
@@ -2784,7 +2741,6 @@ class Scheduler:
                 pending_tokens = 0
             elif self._local_prefill_coalescing:
                 prefillable, pending_tokens = self._local_prefill_pending_work(limits)
-                probed_tokens = pending_tokens
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
                 pending_tokens = min(
@@ -2811,16 +2767,7 @@ class Scheduler:
                 # which are NOT decode load — counting them would defeat the
                 # coalescer's "no decode → fire" fast path.
                 running_decode_batch=running_decode_batch,
-                # The ramp ends on high KV, protection window or not.
-                kv_usage=(
-                    0.0
-                    if protects_decode
-                    and not (
-                        self.prefill_delayer.prefill_ramp
-                        and self.prefill_delayer.ramp_active
-                    )
-                    else self._kv_usage()
-                ),
+                kv_usage=0.0 if protects_decode else self._kv_usage(),
                 has_partial=self._partial_prefill_count > 0,
                 oldest_waiting_age_ms=(
                     self._oldest_waiting_prefill_age_ms()
@@ -2841,10 +2788,9 @@ class Scheduler:
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
                 + min(len(self.waiting), free_slots),
-                full_chunk=self.prefill_delayer.prefill_ramp
-                and self._ramp_full_chunk(
-                    prefillable, running_decode_batch, free_slots, probed_tokens, limits
-                ),
+                free_slots=free_slots,
+                probe=lambda: self._local_prefill_probe(limits),
+                read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )
         else:

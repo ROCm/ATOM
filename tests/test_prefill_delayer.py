@@ -17,6 +17,7 @@ from aiter_stub import stubbed_aiter
 from atom.model_engine.prefill_delayer import (
     _FIXED_SLOTS,
     PrefillDelayer,
+    PrefillProbe,
     _Gate,
 )
 
@@ -94,8 +95,13 @@ def call(
     oldest_waiting_age_ms=0.0,
     prefill_budget=MAX_BATCHED,
     reduce=_noop_all_reduce,
+    full_chunk=False,
     **kw,
 ):
+    # The ramp reads admission's probe: a fresh request filling the budget, or none.
+    found = PrefillProbe(True, MAX_BATCHED if full_chunk else 0, int(full_chunk), False)
+    kw.setdefault("free_slots", 1)
+    kw.setdefault("probe", lambda: found)
     with mock.patch("torch.distributed.all_reduce", reduce):
         return d.should_allow_prefill(
             prefillable=prefillable,
@@ -789,12 +795,13 @@ class TestPrefillDecodeInterval:
         # KV runs high before the batch fills: the ramp ends, the interval holds.
         assert call(d, running_decode_batch=50, kv_usage=0.95, **full) is False
         assert d._stat_fire_ramp == 0
-        # A group with no decode re-arms the ramp for the next burst.
+        # A group with no decode re-arms the ramp for the next burst: the
+        # no-decode bound releases this tick, the ramp the next ones.
         assert call(d, running_decode_batch=0, **full) is True
-        assert d._stat_fire_ramp == 1 and d.ramp_active
+        assert d._stat_fire_ramp == 0 and d.ramp_active
         d.notify_prefill_executed()
         assert call(d, running_decode_batch=50, **full) is True
-        assert d._stat_fire_ramp == 2
+        assert d._stat_fire_ramp == 1
 
     @pytest.mark.parametrize(
         "kw, armed",
@@ -933,8 +940,50 @@ def test_host_writes_and_collective_share_storage_across_ticks(exchange_costs):
     assert [row[0] for row in snapshots] == [1, 1]
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+@pytest.mark.parametrize(
+    "kw", [{"prefill_decode_interval": 0}, {"prefill_ramp": False}, {"ended": True}]
+)
+def test_the_probe_runs_only_while_the_ramp_is_active(kw):
+    """Unarmed (interval 0, or the flag off) or ended: the delayer never calls
+    the scheduler's probe."""
+    ended = kw.pop("ended", False)
+    d = make_delayer(**{"prefill_decode_interval": 3, "prefill_ramp": True, **kw})
+    skip_first(d)
+    if ended:
+        d._ramp_done = True
+
+    def probe():
+        raise AssertionError("probed")
+
+    call(d, pending_tokens=MAX_BATCHED, running_decode_batch=5, probe=probe)
+    assert d._reduce_buf[FULL_CHUNK] == 0
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_the_active_ramp_reads_kv_inside_the_protection_window(active):
+    """The scheduler passes 0.0 for KV inside the protection window, as on main;
+    an active ramp reads the real usage there and ends on high KV."""
+    d = make_delayer(prefill_decode_interval=3, prefill_ramp=True)
+    skip_first(d)
+    d._ramp_done = not active
+    d.notify_prefill_executed()
+    reads = []
+
+    def read_kv_usage():
+        reads.append(1)
+        return 0.95
+
+    assert d.protects_decode(5)
+    call(
+        d,
+        pending_tokens=MAX_BATCHED,
+        running_decode_batch=5,
+        kv_usage=0.0,
+        full_chunk=True,
+        read_kv_usage=read_kv_usage,
+    )
+    assert reads == ([1] if active else [])
+    assert not d.ramp_active
 
 
 @pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
@@ -956,3 +1005,7 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     )
     EngineCore._init_prefill_delayer(engine, config)
     assert delayers[0].prefill_ramp is armed
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
