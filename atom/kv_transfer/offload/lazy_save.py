@@ -42,13 +42,15 @@ own prompt:
   default). A saved block a request keyed again (a load filled it, or a
   request hit it in HBM) is a duplicate: both tiers hold its chunk. Once the
   tier is full, every demotion also reclaims one duplicate per two chunks it
-  stores (`_DUP_RECLAIM_PER_STORED`), the most recently keyed first: its block
+  stores (`ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE`), the most recently keyed first: its block
   is keyed unsaved and its chunk rides the same metadata (`tier_cold_chunks`),
   so the demotion's store evicts that copy instead of a chunk only the tier
   holds. The block is demoted again only if HBM evicts it; a duplicate HBM
-  evicts first costs nothing. No reclaim while the pool holds blocks back
-  for demotions (`BlockPool.num_held`): the demotions are behind, and a
-  reclaim only adds to them. M3.1 C192 replay (`capnodisk/sim2.py`): prefix
+  evicts first costs nothing. No reclaim while more than a quarter of the
+  pool is held back for demotions (`BlockPool.num_held`,
+  `_DUP_RECLAIM_HELD_SHARE`): the demotions are behind, and a reclaim only
+  adds to them. (Gating on any held block reclaimed almost nothing on the
+  M3.1 PP4 prefill node, where a few blocks are held most of the time.) M3.1 C192 replay (`capnodisk/sim2.py`): prefix
   hit 94.35% against 92.65% keeping every copy and 94.72% exclusive, with
   1.22x the demoted blocks (exclusive 2.7x; reclaiming one per stored chunk,
   94.80% at 1.95x). Reclaiming the most recently keyed copies is what keeps
@@ -130,11 +132,9 @@ _DEMOTION_REQ_ID = "lmcache-lazy-demotion"
 _MAX_DEMOTIONS_IN_FLIGHT = 4
 # Seconds without a new demotion after one reports a failure.
 _DEMOTION_BACKOFF_S = 1.0
-# Duplicate-first: tier copies of chunks HBM holds reclaimed per chunk a
-# demotion stores (module doc). More reclaims more, and each comes back as a
-# demotion once HBM evicts its block: M3.1 C192 replay, 0.3: 93.59% at 1.12x
-# the demoted blocks, 0.5: 94.35% at 1.22x, 0.7: 94.69% at 1.43x.
-_DUP_RECLAIM_PER_STORED = 0.5
+# Duplicate-first reclaims (`ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE` per stored
+# chunk, module doc) only while at most this share of the pool is held.
+_DUP_RECLAIM_HELD_SHARE = 0.25
 
 
 class LazySaveSchedulerMixin:
@@ -243,20 +243,16 @@ class LazySaveSchedulerMixin:
         # chunks the tier is known to have stored, until it holds its budget
         # (`lmcache_tier_horizon_tokens`; unknown: full from the start); and
         # the fraction of a reclaim owed.
-        self._dup_first = bool(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST)
+        # The rate: more reclaims more, and each comes back as a demotion once
+        # HBM evicts its block. M3.1 C192 replay, 0.3: 93.59% at 1.12x the
+        # demoted blocks, 0.5: 94.35% at 1.22x, 0.7: 94.69% at 1.43x.
+        self._dup_rate = float(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE)
+        self._dup_first = bool(envs.ATOM_OFFLOAD_LAZY_DUP_FIRST) and self._dup_rate > 0
         self._dups: OrderedDict[int, None] = OrderedDict()
         horizon = offcfg.lmcache_tier_horizon_tokens(self._config)
         self._tier_room = 0 if horizon is None else horizon // chunk
         self._dup_owed = 0.0
         self.total_lazy_dups_reclaimed = 0
-        if self._dup_first:
-            logger.info(
-                "LMCache lazy: duplicate-first tier eviction on (%.1f reclaimed "
-                "per stored chunk once the tier holds %d chunks; "
-                "ATOM_OFFLOAD_LAZY_DUP_FIRST=0 keeps every copy)",
-                _DUP_RECLAIM_PER_STORED,
-                self._tier_room,
-            )
 
     def bind_save_abandoned(self, report) -> None:
         """Take the PP head's observer of abandoned saves, called with the
@@ -268,6 +264,16 @@ class LazySaveSchedulerMixin:
         if not block_manager.enable_prefix_caching:
             raise ValueError("save_policy 'lazy' keys blocks by prefix-cache hash")
         super().bind_block_manager(block_manager)
+        if self._dup_first:
+            logger.info(
+                "LMCache lazy: duplicate-first tier eviction on (%.2f reclaimed "
+                "per stored chunk once the tier holds %d chunks, while at most "
+                "%d blocks are held; ATOM_OFFLOAD_LAZY_DUP_FIRST=0 keeps every "
+                "copy)",
+                self._dup_rate,
+                self._tier_room,
+                int(_DUP_RECLAIM_HELD_SHARE * block_manager.kv.num_blocks),
+            )
         block_manager.kv.set_write_back(self._is_dirty)
 
     def _is_dirty(self, block_id: int) -> bool:
@@ -375,6 +381,7 @@ class LazySaveSchedulerMixin:
             "lazy_held_blocks": pool.num_held if pool else 0,
             "lazy_demotions_failed": self.total_lazy_demotions_failed,
             "lazy_dups_reclaimed": self.total_lazy_dups_reclaimed,
+            "lazy_tier_room": self._tier_room,
         }
 
     # -- demotion ------------------------------------------------------------
@@ -522,10 +529,14 @@ class LazySaveSchedulerMixin:
         nothing waits. A copy the tier keeps anyway (not full yet on some
         stage, or pinned by a lookup) costs a demotion that skips the store.
         """
-        if self._tier_room > 0 or pool.num_held:
+        if self._tier_room > 0:
             self._dup_owed = 0.0
             return
-        owed = self._dup_owed + _DUP_RECLAIM_PER_STORED * stored
+        if pool.num_held > _DUP_RECLAIM_HELD_SHARE * pool.num_blocks:
+            self._perf_bump("lazy_dup_held_skips")
+            self._dup_owed = 0.0
+            return
+        owed = self._dup_owed + self._dup_rate * stored
         dups, keys = self._dups, self._block_keys
         blocks, indexed = pool.blocks, pool.index_get
         cold = meta.tier_cold_chunks
@@ -535,14 +546,18 @@ class LazySaveSchedulerMixin:
             # Saved, under the hash the block still carries, the copy a lookup
             # finds: anything else went stale since it was keyed.
             if key is None or not key[2]:
+                self._perf_bump("lazy_dup_stale")
                 continue
             h = blocks[block_id].hash
             if key[0] != h or indexed(h) != block_id:
+                self._perf_bump("lazy_dup_stale")
                 continue
             keys[block_id] = (h, key[1], False)
             cold.append(key[1])
             owed -= 1
             self.total_lazy_dups_reclaimed += 1
+        if owed >= 1:
+            self._perf_bump("lazy_dup_none_left")
         # No duplicate left owes nothing.
         self._dup_owed = owed if dups else 0.0
 

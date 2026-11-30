@@ -2439,13 +2439,29 @@ def test_dup_first_skips_stale_duplicates_and_owes_nothing_without_any(
     assert not sched._dups and sched._dup_owed == 0.0
 
 
-def test_dup_first_reclaims_nothing_while_blocks_are_held(lmcache, monkeypatch):
+@pytest.mark.parametrize("held, reclaimed", [(100, 2), (101, 0)])
+def test_dup_first_reclaims_nothing_while_a_quarter_of_the_pool_is_held(
+    lmcache, monkeypatch, held, reclaimed
+):
     sched, *_, dups, _ = _dups(lmcache, monkeypatch)
-    # The demotions are behind: a reclaim would only add to them.
-    monkeypatch.setattr(BlockPool, "num_held", property(lambda _self: 1))
+    # Past a quarter of the 400 blocks the demotions are behind: a reclaim
+    # would only add to them. A few held blocks are normal under PP.
+    monkeypatch.setattr(BlockPool, "num_held", property(lambda _self: held))
     meta = sched.build_connector_meta()
-    assert meta.requests and meta.tier_cold_chunks == []
-    assert _saved(sched, dups) == [True] * 4
+    assert meta.requests and len(meta.tier_cold_chunks) == reclaimed
+    assert _saved(sched, dups).count(False) == reclaimed
+    assert sched._perf_counters["lazy_dup_held_skips"] == (reclaimed == 0)
+
+
+@pytest.mark.parametrize("rate, reclaimed", [("1", 4), ("0.25", 1), ("0", 0)])
+def test_dup_first_rate_is_reclaims_per_stored_chunk(
+    lmcache, monkeypatch, rate, reclaimed
+):
+    monkeypatch.setenv("ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE", rate)
+    sched, *_, chain = _dups(lmcache, monkeypatch)
+    meta = sched.build_connector_meta()
+    assert meta.tier_cold_chunks == chain[::-1][:reclaimed]
+    assert sched.get_statistics()["lazy_dups_reclaimed"] == reclaimed
 
 
 def test_dup_first_waits_until_the_tier_holds_its_budget(lmcache, monkeypatch):
