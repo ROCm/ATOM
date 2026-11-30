@@ -116,6 +116,16 @@ The `CUDAGraphMode` enum provides several helper methods for runtime dispatch:
 
 CUDA graph capture is handled by `ModelRunner.capture_cudagraph()` in `atom/model_engine/model_runner.py`. This method is called at startup (under `@torch.inference_mode()`) to pre-capture graphs for a set of batch sizes.
 
+### Rebuilding the graphs
+
+A graph replays the addresses and kernels it recorded. `ModelRunner.rebuild_cudagraphs()` drops every
+graph and records them again over what the runner holds now (the release and the recapture a sleep / wake
+cycle performs, `rollout/memory_manager.py` `release_cudagraphs` / `recapture_cudagraphs`, without the
+memory moving). It is open to `collective_rpc("rebuild_cudagraphs")`; the engine must not be stepping, so
+call it with generation paused (`CoreManager.pause_generation`), and under data parallelism with
+`dp_sync` (the recording's collectives need every engine). A failed recapture raises with the graphs
+dropped: the runner serves eagerly until the next rebuild.
+
 ### Capture flow
 
 ```text

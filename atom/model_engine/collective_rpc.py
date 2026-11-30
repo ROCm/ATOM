@@ -41,6 +41,8 @@ COLLECTIVE_RPC_METHODS = frozenset(
     {
         # hidden-state extraction
         "configure_hidden_states",
+        # Drop the CUDA graphs and record them again (ModelRunner.rebuild_cudagraphs).
+        "rebuild_cudagraphs",
         # capability discovery itself
         "get_worker_capabilities",
         # Request admission; compilation only, no GPU work or collectives.
