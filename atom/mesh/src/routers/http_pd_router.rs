@@ -26,7 +26,7 @@ use tracing::{debug, error, info, warn};
 use crate::routers::prepare::inference::InferenceMetadata;
 
 use crate::{
-    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig},
+    config::types::{AtomPdRankMappingPolicy, BackendType, EncodeConfig, RetryConfig, RoutingMode},
     core::{
         placement::{
             backend::{
@@ -475,7 +475,10 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             atom_adapter,
-            encode_timeout: Duration::from_secs(ctx.router_config.encode_timeout_secs),
+            encode_timeout: Duration::from_secs(match &ctx.router_config.mode {
+                RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+                RoutingMode::Regular { .. } => EncodeConfig::default().timeout_secs,
+            }),
         })
     }
 
@@ -2855,6 +2858,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             ..Default::default()
         };
@@ -3060,6 +3064,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             ..Default::default()
         };

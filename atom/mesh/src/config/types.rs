@@ -72,15 +72,6 @@ pub struct RouterConfig {
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
-    /// Encode workers; valid only in PD mode
-    #[serde(default)]
-    pub encode_urls: Vec<String>,
-    /// Encode worker policy (falls back to `policy` when unset)
-    #[serde(default)]
-    pub encode_policy: Option<PolicyConfig>,
-    /// How long P waits for E before encoding the media itself
-    #[serde(default = "default_encode_timeout_secs")]
-    pub encode_timeout_secs: u64,
     /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
@@ -320,7 +311,39 @@ pub enum RoutingMode {
         prefill_policy: Option<PolicyConfig>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_policy: Option<PolicyConfig>,
+        #[serde(default, skip_serializing_if = "EncodeConfig::is_empty")]
+        encode: EncodeConfig,
     },
+}
+
+/// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncodeConfig {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Falls back to the main policy when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
+}
+
+impl EncodeConfig {
+    /// Neither an encode worker nor an encode policy is set
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.policy.is_none()
+    }
 }
 
 impl RoutingMode {
@@ -334,8 +357,17 @@ impl RoutingMode {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
-            } => prefill_urls.len() + decode_urls.len(),
+            } => prefill_urls.len() + decode_urls.len() + encode.urls.len(),
+        }
+    }
+
+    /// Encode workers; empty outside PD mode
+    pub fn encode_urls(&self) -> &[String] {
+        match self {
+            RoutingMode::PrefillDecode { encode, .. } => &encode.urls,
+            RoutingMode::Regular { .. } => &[],
         }
     }
 
@@ -356,6 +388,17 @@ impl RoutingMode {
         match self {
             RoutingMode::PrefillDecode { decode_policy, .. } => {
                 decode_policy.as_ref().unwrap_or(main_policy)
+            }
+            _ => main_policy,
+        }
+    }
+
+    /// Get the effective encode policy for PD mode
+    /// Falls back to the main policy if no specific encode policy is set
+    pub fn get_encode_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
+        match self {
+            RoutingMode::PrefillDecode { encode, .. } => {
+                encode.policy.as_ref().unwrap_or(main_policy)
             }
             _ => main_policy,
         }
@@ -568,9 +611,6 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
-            encode_urls: vec![],
-            encode_timeout_secs: default_encode_timeout_secs(),
-            encode_policy: None,
             atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,
@@ -891,6 +931,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert!(pd.is_pd_mode());
     }
@@ -918,6 +959,7 @@ mod tests {
             ],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert_eq!(pd.worker_count(), 5);
 
@@ -941,6 +983,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         let json = serde_json::to_string(&pd).unwrap();
         assert!(json.contains("\"type\":\"prefill_decode\""));
@@ -1244,6 +1287,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1272,6 +1316,7 @@ mod tests {
                 max_tree_size: 1000,
             }),
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::RoundRobin;
@@ -1296,6 +1341,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1318,6 +1364,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::CacheAware {

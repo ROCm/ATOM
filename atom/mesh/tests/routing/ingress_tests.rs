@@ -312,6 +312,7 @@ async fn preparation_test_router(
             decode_urls: vec![],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
     }
     let app = Arc::new(
@@ -982,6 +983,7 @@ async fn blocked_encode_keeps_tokio_responsive(pd: bool) {
             decode_urls: vec![],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
     }
     let context = Arc::new(
@@ -1498,6 +1500,7 @@ async fn tokens_cache_aware_wants_carry_the_special_tokens_in_any_pair() {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             kv_events,
             ..Default::default()
@@ -2012,6 +2015,7 @@ async fn ingress_prepares_routing_only_for_http_routers() {
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     let grpc = ConnectionMode::Grpc { port: None };
     // The production AppState routes through RouterManager, so the decision

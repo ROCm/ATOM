@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::ConnectionMode;
 
 /// Configuration validator
 pub(crate) struct ConfigValidator;
@@ -56,6 +57,7 @@ impl ConfigValidator {
                 decode_urls,
                 prefill_policy,
                 decode_policy,
+                ..
             } => {
                 // Allow empty URLs even without service discovery to support dynamic worker addition
                 // URLs will be validated if provided
@@ -92,23 +94,32 @@ impl ConfigValidator {
     }
 
     fn validate_encode(config: &RouterConfig) -> ConfigResult<()> {
-        if !config.mode.is_pd_mode() {
-            if !config.encode_urls.is_empty() || config.encode_policy.is_some() {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "Encode workers require prefill-decode mode".to_string(),
-                });
-            }
+        let RoutingMode::PrefillDecode { encode, .. } = &config.mode else {
+            return Ok(());
+        };
+        if encode.is_empty() {
             return Ok(());
         }
-        Self::validate_urls(&config.encode_urls)?;
-        if let Some(policy) = &config.encode_policy {
+        // Only the HTTP PD router of the atom backend sends to encode workers; under
+        // any other they would register, pass health checks and never get a request.
+        if !matches!(config.connection_mode, ConnectionMode::Http)
+            || config.backend != BackendType::Atom
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "Encode workers require HTTP prefill-decode mode with --backend atom"
+                    .to_string(),
+            });
+        }
+        Self::validate_urls(&encode.urls)?;
+        if let Some(policy) = &encode.policy {
             Self::validate_policy(policy)?;
-            if matches!(policy, PolicyConfig::PowerOfTwo { .. }) && config.encode_urls.len() < 2 {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "Power-of-two policy for encode requires at least 2 encode workers"
-                        .to_string(),
-                });
-            }
+        }
+        if encode.timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "encode_timeout_secs".to_string(),
+                value: encode.timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
         }
         Ok(())
     }
@@ -204,14 +215,6 @@ impl ConfigValidator {
             return Err(ConfigError::InvalidValue {
                 field: "request_timeout_secs".to_string(),
                 value: config.request_timeout_secs.to_string(),
-                reason: "Must be > 0".to_string(),
-            });
-        }
-
-        if config.encode_timeout_secs == 0 {
-            return Err(ConfigError::InvalidValue {
-                field: "encode_timeout_secs".to_string(),
-                value: config.encode_timeout_secs.to_string(),
                 reason: "Must be > 0".to_string(),
             });
         }
@@ -390,22 +393,25 @@ impl ConfigValidator {
                 decode_urls,
                 prefill_policy,
                 decode_policy,
+                encode,
             } = &config.mode
             {
-                if let Some(PolicyConfig::PowerOfTwo { .. }) = prefill_policy {
-                    if prefill_urls.len() < 2 {
+                // A pool's own policy, or the main one it inherits once it has workers.
+                for (pool, workers, policy) in [
+                    ("prefill", prefill_urls.len(), prefill_policy),
+                    ("decode", decode_urls.len(), decode_policy),
+                    ("encode", encode.urls.len(), &encode.policy),
+                ] {
+                    let resolved = match policy {
+                        Some(policy) => policy,
+                        None if workers > 0 => &config.policy,
+                        None => continue,
+                    };
+                    if matches!(resolved, PolicyConfig::PowerOfTwo { .. }) && workers < 2 {
                         return Err(ConfigError::IncompatibleConfig {
-                            reason: "Power-of-two policy for prefill requires at least 2 prefill workers".to_string(),
-                        });
-                    }
-                }
-
-                if let Some(PolicyConfig::PowerOfTwo { .. }) = decode_policy {
-                    if decode_urls.len() < 2 {
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason:
-                                "Power-of-two policy for decode requires at least 2 decode workers"
-                                    .to_string(),
+                            reason: format!(
+                                "Power-of-two policy for {pool} requires at least 2 {pool} workers"
+                            ),
                         });
                     }
                 }
@@ -637,6 +643,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );
@@ -653,6 +660,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::RoundRobin,
         );
@@ -670,6 +678,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::CacheAware {
                 cache_threshold: 0.5,
@@ -725,6 +734,7 @@ mod tests {
                 decode_policy: Some(PolicyConfig::PowerOfTwo {
                     load_check_interval_secs: 60,
                 }),
+                encode: Default::default(),
             },
             PolicyConfig::Random, // Main policy as fallback
         );
@@ -746,6 +756,7 @@ mod tests {
                     load_check_interval_secs: 60,
                 }), // Requires 2+ workers
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );
@@ -759,40 +770,95 @@ mod tests {
 
     #[test]
     fn test_validate_encode_urls() {
-        let pd = || RoutingMode::PrefillDecode {
-            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
-            decode_urls: vec!["http://decode:8000".to_string()],
-            prefill_policy: None,
-            decode_policy: None,
+        let urls = |pool: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("http://{pool}{i}:8000")).collect()
         };
-        let mut config = RouterConfig::new(pd(), PolicyConfig::Random);
-        config.encode_urls = vec!["http://encode:8000".to_string()];
-        config.encode_policy = Some(PolicyConfig::RoundRobin);
-        assert!(ConfigValidator::validate(&config).is_ok());
-
-        config.encode_urls = vec!["encode:8000".to_string()];
-        assert!(ConfigValidator::validate(&config).is_err());
-
-        config.encode_urls = vec!["http://encode:8000".to_string()];
-        config.encode_policy = Some(PolicyConfig::PowerOfTwo {
+        let config = |prefills: usize, encode: EncodeConfig, policy: PolicyConfig| {
+            let mode = RoutingMode::PrefillDecode {
+                prefill_urls: urls("prefill", prefills)
+                    .into_iter()
+                    .map(|url| (url, None))
+                    .collect(),
+                decode_urls: urls("decode", 2),
+                prefill_policy: None,
+                decode_policy: None,
+                encode,
+            };
+            let mut config = RouterConfig::new(mode, policy);
+            config.backend = BackendType::Atom;
+            config
+        };
+        let encode = |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig {
+            urls,
+            policy,
+            ..Default::default()
+        };
+        let power_of_two = || PolicyConfig::PowerOfTwo {
             load_check_interval_secs: 60,
-        });
-        let err = ConfigValidator::validate(&config).unwrap_err();
-        assert!(err.to_string().contains("encode requires at least 2"));
+        };
+        let error =
+            |config: &RouterConfig| ConfigValidator::validate(config).unwrap_err().to_string();
 
-        let mut regular = RouterConfig::new(
-            RoutingMode::Regular {
-                worker_urls: vec!["http://worker:8000".to_string()],
-            },
+        let ok = config(
+            2,
+            encode(urls("encode", 1), Some(PolicyConfig::RoundRobin)),
             PolicyConfig::Random,
         );
-        regular.encode_urls = vec!["http://encode:8000".to_string()];
-        let err = ConfigValidator::validate(&regular).unwrap_err();
-        assert!(err.to_string().contains("prefill-decode mode"));
+        assert!(ConfigValidator::validate(&ok).is_ok());
 
-        regular.encode_urls.clear();
-        regular.encode_policy = Some(PolicyConfig::RoundRobin);
-        assert!(ConfigValidator::validate(&regular).is_err());
+        let malformed = config(
+            2,
+            encode(vec!["encode:8000".to_string()], None),
+            PolicyConfig::Random,
+        );
+        assert!(ConfigValidator::validate(&malformed).is_err());
+
+        let mut no_timeout = ok.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut no_timeout.mode {
+            encode.timeout_secs = 0;
+        }
+        assert!(error(&no_timeout).contains("encode_timeout_secs"));
+
+        // Power-of-two needs 2 workers in a pool, its own policy or the main one it inherits.
+        let own = config(
+            2,
+            encode(urls("encode", 1), Some(power_of_two())),
+            PolicyConfig::Random,
+        );
+        assert!(error(&own).contains("encode requires at least 2"));
+        let inherited = config(2, encode(urls("encode", 1), None), power_of_two());
+        assert!(error(&inherited).contains("encode requires at least 2"));
+        assert!(ConfigValidator::validate(&config(
+            2,
+            encode(urls("encode", 2), None),
+            power_of_two()
+        ))
+        .is_ok());
+        assert!(error(&config(1, EncodeConfig::default(), power_of_two()))
+            .contains("prefill requires at least 2"));
+        assert!(
+            ConfigValidator::validate(&config(2, EncodeConfig::default(), power_of_two())).is_ok()
+        );
+
+        // Only the HTTP PD router of the atom backend sends to encode workers.
+        for backend in [BackendType::Sglang, BackendType::Vllm] {
+            let mut other = ok.clone();
+            other.backend = backend;
+            assert!(error(&other).contains("--backend atom"));
+        }
+        let mut policy_only = config(
+            2,
+            encode(Vec::new(), Some(PolicyConfig::RoundRobin)),
+            PolicyConfig::Random,
+        );
+        policy_only.backend = BackendType::Vllm;
+        assert!(error(&policy_only).contains("--backend atom"));
+        let mut grpc = ok.clone();
+        grpc.connection_mode = ConnectionMode::Grpc { port: None };
+        assert!(error(&grpc).contains("--backend atom"));
+        let mut no_encode = config(2, EncodeConfig::default(), PolicyConfig::Random);
+        no_encode.backend = BackendType::Vllm;
+        assert!(ConfigValidator::validate(&no_encode).is_ok());
     }
 
     #[test]
@@ -804,6 +870,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );

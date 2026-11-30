@@ -228,7 +228,7 @@ mod epd_routing_tests {
 
     use http_body_util::BodyExt;
     use mesh::{
-        config::BackendType,
+        config::{BackendType, EncodeConfig, RoutingMode},
         core::{prepare_pool::PreparePoolRuntime, BasicWorkerBuilder, ConnectionMode, Job},
         routers::RouterFactory,
     };
@@ -265,13 +265,18 @@ mod epd_routing_tests {
             .host("127.0.0.1")
             .max_payload_size(256 * 1024 * 1024)
             .request_timeout_secs(30)
-            .encode_timeout_secs(1)
             .worker_startup_timeout_secs(5)
             .worker_startup_check_interval_secs(1)
             .max_concurrent_requests(64)
             .queue_timeout_secs(60)
             .build_unchecked();
-        config.encode_urls = vec![encode.url.clone()];
+        if let RoutingMode::PrefillDecode { encode: e, .. } = &mut config.mode {
+            *e = EncodeConfig {
+                urls: vec![encode.url.clone()],
+                policy: None,
+                timeout_secs: 1,
+            };
+        }
 
         let (app_context, prepare) = create_test_context(config.clone()).await;
         app_context
