@@ -138,10 +138,6 @@ def test_pause_generation_is_asked_for_where_every_feature_is():
     assert "pause_generation" in _Runner().get_worker_capabilities()["features"]
 
 
-def test_model_rpc_is_reported_as_a_feature():
-    assert "model_rpc" in _Runner().get_worker_capabilities()["features"]
-
-
 def test_fp8_is_claimed_by_the_weights_not_by_the_helper():
     """The helper's existence was the test, and every runner has it, so every
     BF16 runner advertised FP8 weight updates it does not do."""
@@ -287,3 +283,7 @@ def test_negotiation_types_import_without_aiter():
     for name in ("atom.model_engine.capabilities", "atom.rollout.capabilities"):
         assert name in sys.modules
         assert not hasattr(sys.modules[name], "MessageQueue")
+
+
+def test_model_rpc_is_reported_as_a_feature():
+    assert "model_rpc" in _Runner().get_worker_capabilities()["features"]
