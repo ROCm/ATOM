@@ -36,14 +36,13 @@ class PrestoredQOut:
     """BF16 absorb with shuffled KV (ATOM_MLA_ABSORB_BF16_FUSE_QOUT): the K-up
     GEMM stores q_nope, cast to the q dtype, straight into q_out[..., :L], so
     the RoPE/cache kernel (`q_nope_prestored=True`) skips the K-up buffer write
-    and re-read. An FP8 q_out rounds through BF16. M >= 64 is provisional,
-    pending an isolated GPU sweep."""
+    and re-read. An FP8 q_out rounds through BF16. The M >= 64 floor has not
+    been swept."""
 
     @staticmethod
-    def eligible(layer, q, kv_cache, attn_metadata) -> bool:
+    def eligible(q, kv_cache, attn_metadata) -> bool:
         return (
-            layer.W_K_scale is None
-            and q.shape[0] >= 64
+            q.shape[0] >= 64
             and kv_cache.numel() > 0
             and attn_metadata.slot_mapping.numel() == q.shape[0]
         )
@@ -69,7 +68,7 @@ class PrestoredQOut:
         attn_metadata,
         use_qrep,
     ):
-        if not self.eligible(layer, q, kv_cache, attn_metadata):
+        if not self.eligible(q, kv_cache, attn_metadata):
             return None
         q_out = self.q_out(layer, q, attn_metadata)
         q_nope, q_rope = layer._q_proj_and_k_up_proj(
@@ -121,7 +120,7 @@ class FusedKupQpe(PrestoredQOut):
         attn_metadata,
         use_qrep,
     ):
-        if not self.eligible(layer, q, kv_cache, attn_metadata):
+        if not self.eligible(q, kv_cache, attn_metadata):
             return None
         kv_view = layer._shuffled_kv_view(kv_cache)
         if not self._static_checked:
@@ -199,12 +198,14 @@ class FusedKupQpe(PrestoredQOut):
 
 def select_decode_q_writer(layer):
     """The decode q writer for `layer`, decided once at init; None keeps the
-    default path. aiter's query decides which archs take a prestored q_nope."""
+    default path. BF16 absorb (no FP4 BMM) is what gives W_K no scale; aiter's
+    query decides which archs take a prestored q_nope."""
     fuse = envs.ATOM_MLA_FUSED_KUP_QPE
     prestored = (
         envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT
-        and layer.kv_shuffled
+        and envs.ATOM_MLA_ABSORB_BF16
         and not envs.ATOM_USE_TRITON_MXFP4_BMM
+        and layer.kv_shuffled
         and q_nope_prestored_supported()
     )
     if fuse:
@@ -220,9 +221,7 @@ def select_decode_q_writer(layer):
         if not prestored:
             reasons.append("no prestored q_out writer (FP4 BMM or aiter query)")
         _log_kup_qpe(
-            "; ".join(reasons)
-            if reasons
-            else "waiting for pure decode M>=64 with unscaled BF16 W_K"
+            "; ".join(reasons) if reasons else "waiting for pure decode with M>=64"
         )
         if prestored and arch_info.is_tdm_avail():
             return FusedKupQpe()

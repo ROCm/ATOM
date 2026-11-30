@@ -192,7 +192,7 @@ def test_default_bf16_k_up_keeps_mains_transposed_output(projection, noncontiguo
         "off",
         "small",
         "unsupported",
-        "scaled_weight",
+        "absorb_off",
         "unshuffled",
         "fp4",
         "seg",
@@ -219,8 +219,8 @@ def test_forward_selects_prestored_only_for_supported_decode(
     layer.use_seg_mla = case == "seg"
     layer._fused_q_head_pad = case == "head_pad"
     layer.dcp_world_size = 2 if case == "dcp" else 1
-    if case == "scaled_weight":
-        layer.W_K_scale = torch.ones(3)
+    if case == "absorb_off":
+        monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "0")
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     # Chosen once at init; forward does not decide it again.
     writers["select_decode_q_writer"] = lambda layer: pytest.fail("chosen twice")
@@ -285,10 +285,11 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     assert namespace["_mla_absorb_bf16_enabled"]() is False
     assert select(layer) is None
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "1")
-    assert select(layer) is not None
+    assert select(layer) is None  # no BF16 absorb: W_K keeps its scale
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "1")
-    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     assert namespace["_mla_absorb_bf16_enabled"]() is True
+    assert select(layer) is not None
+    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     assert select(layer) is None
 
 
@@ -329,7 +330,8 @@ def test_prestored_prepare_passes_scale_group_and_q_dtype(projection):
 
 
 def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
-    """A writer reporting `rope_cache_done` skips the projection and the
+    """forward_impl hands the writer each step tensor; one reporting
+    `rope_cache_done` skips the projection and the
     RoPE/cache call: its q_out goes to `_forward_decode`."""
     layer, namespace, seen = projection
     tokens = 64
@@ -352,12 +354,32 @@ def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
     metadata = SimpleNamespace(
         slot_mapping=torch.arange(tokens), dtype_q=torch.bfloat16, run_sparse=True
     )
+    cache = torch.empty(tokens, 1, 10)
     namespace["get_forward_context"] = lambda: SimpleNamespace(
         attn_metadata=metadata,
         context=SimpleNamespace(is_prefill=False, is_dummy_run=False),
-        kv_cache_data={"layer_0": SimpleNamespace(k_cache=torch.empty(tokens, 1, 10))},
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=cache)},
     )
+    # DCP query replication on: the writer must get the step's verdict.
+    namespace["qrep_for_step"] = lambda *args: True
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
-    result = layer.forward_impl(x, torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2))
-    assert result is q_out
-    assert seen["writer_kwargs"]["attn_metadata"] is metadata
+    k_nope, k_rope = torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2)
+    positions, q_scale = torch.arange(tokens), torch.ones(tokens, 1)
+    layer._forward_decode = lambda *args: args
+    result = layer.forward_impl(x, k_nope, k_rope, positions, q_scale)
+    assert len(result) == 3
+    assert result[0] is q_out and result[1] is cache and result[2] is metadata
+    expected = {
+        "q": x,
+        "q_scale": q_scale,
+        "k_nope": k_nope,
+        "k_rope": k_rope,
+        "positions": positions,
+        "kv_cache": cache,
+        "attn_metadata": metadata,
+        "use_qrep": True,
+    }
+    kwargs = seen["writer_kwargs"]
+    assert kwargs.keys() == expected.keys()
+    for name, value in expected.items():
+        assert kwargs[name] is value, name

@@ -376,11 +376,11 @@ def test_eligible_decode_hands_each_step_tensor_to_the_launch(no_launch):
         assert launch[name] is tensor, name
 
 
-@pytest.mark.parametrize("cause", ["small M", "W_K scale", "slots", "empty cache"])
+@pytest.mark.parametrize("cause", ["small M", "slots", "empty cache"])
 def test_an_ineligible_step_keeps_the_default_path(no_launch, monkeypatch, cause):
     static = []
     monkeypatch.setattr(W, "kup_qpe_static_reason", lambda **kw: static.append(kw))
-    layer = _layer(W_K_scale=torch.ones(1) if cause == "W_K scale" else None)
+    layer = _layer()
     m = 63 if cause == "small M" else M
     step = _step(
         q=torch.zeros(m, H * (P + R)),
@@ -416,6 +416,16 @@ def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     assert kwargs["q_nope_out"].data_ptr() == pre.q_out.data_ptr()
     assert kwargs["group"] is step["use_qrep"]
     assert kwargs["x_scale"] is step["q_scale"]
+
+
+def test_step_contracts_get_the_steps_rows_and_q_out_row(no_launch, monkeypatch):
+    calls = []
+    monkeypatch.setattr(W, "kup_qpe_step_reason", lambda **kw: calls.append(kw))
+    step = _step(use_qrep=False)
+    W.FusedKupQpe().prepare(_layer(), **step)
+    (kwargs,) = calls
+    assert kwargs["q_out_row"] == H * (L + R) and kwargs["num_tokens"] == M
+    assert kwargs["positions"] is step["positions"] and kwargs["use_qrep"] is False
 
 
 def test_static_contracts_are_checked_once_on_the_shuffled_view(no_launch, monkeypatch):
@@ -522,7 +532,6 @@ def test_selection_names_prerequisites(monkeypatch, cause):
     writer = W.select_decode_q_writer(_layer(kv_shuffled=cause != "shuffled"))
     expected_writer = {
         "waiting": W.FusedKupQpe,
-        "absorb": W.FusedKupQpe,  # BF16 absorb is checked per step (W_K_scale)
         "tdm": W.PrestoredQOut,
         "off": W.PrestoredQOut,
     }.get(cause)
