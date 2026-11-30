@@ -314,7 +314,7 @@ def test_forward_with_tbo_enabled_keeps_the_base_pair(
 
 
 @pytest.mark.parametrize(
-    "tokens,sharded", [(8191, False), (8192, True)], ids=["below-floor", "at-floor"]
+    "tokens,sharded", [(4095, False), (4096, True)], ids=["below-floor", "at-floor"]
 )
 def test_row_floor(logged, monkeypatch, tokens, sharded):
     monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
@@ -506,7 +506,7 @@ def _base_forward(layer, x, bank, add, add2):
 
 
 @pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
-@pytest.mark.parametrize("tokens", [8192, 8197])
+@pytest.mark.parametrize("tokens", [4096, 4101])
 def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_num):
     layers = _layers(layer_num)
     inputs = _inputs(tokens)
@@ -556,7 +556,7 @@ def test_row_sharded_layer_sums_to_the_base(logged, monkeypatch, tokens, layer_n
 
 @pytest.mark.parametrize(
     "threshold,capturing,tbo_step",
-    [("8197", False, False), ("4", True, False), ("4", False, True)],
+    [("4096", False, False), ("4", True, False), ("4", False, True)],
     ids=["at-threshold", "graph-capture", "tbo-step"],
 )
 @pytest.mark.parametrize("layer_num", [4, 5], ids=["block-closes", "mid-block"])
@@ -569,21 +569,21 @@ def test_base_kernels_launch_in_order(
     # _layers disables streams when constructing blocks for CPU execution.
     for layer in layers:
         layer.block_sparse_moe._dual_stream_token_threshold = int(threshold)
-    inputs = _inputs(8197)
+    inputs = _inputs(4096)
     base = logged(
         lambda rank: _base_forward(layers[rank], *(x.clone() for x in inputs))
     )
     got = logged(lambda rank: layers[rank](None, *(x.clone() for x in inputs)))
     for (want, want_log), (out, log) in zip(base, got):
         assert log == want_log
-        assert log.count(("all_reduce", 8197)) == 3
+        assert log.count(("all_reduce", 4096)) == 3
         assert all(torch.equal(a, b) for a, b in zip(out, want))
 
 
 def test_below_row_floor_all_reduces(logged, monkeypatch):
     monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "0")
     layers = _layers(BLOCK + 1)
-    inputs = _inputs(8191)
+    inputs = _inputs(4095)
     base = logged(
         lambda rank: _base_forward(layers[rank], *(x.clone() for x in inputs))
     )
@@ -596,8 +596,8 @@ def test_below_row_floor_all_reduces(logged, monkeypatch):
 @pytest.mark.parametrize(
     "tokens,threshold,expected",
     [
-        (8191, None, False),
-        (8192, None, True),
+        (4095, None, False),
+        (4096, None, True),
         (8192, "8192", False),
         (8193, "8192", True),
     ],
@@ -613,7 +613,7 @@ def test_row_gate_intersects_floor_and_strict_stream_threshold(
     assert block.takes_row_tail(tokens) is expected
 
 
-@pytest.mark.parametrize("threshold,first_row_tail", [(8192, 8193), (4, 8192)])
+@pytest.mark.parametrize("threshold,first_row_tail", [(8192, 8193), (4, 4096)])
 def test_row_gate_caches_stream_threshold_at_construction(
     ranks, monkeypatch, threshold, first_row_tail
 ):
@@ -653,7 +653,7 @@ def test_constructor_limits_row_dispatch(
     assert not block._use_dual_stream
     assert "scope" not in stub_block_parts.compilation_config.static_forward_context
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    assert block.takes_row_tail(8192) is eligible
+    assert block.takes_row_tail(4096) is eligible
 
 
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
@@ -692,7 +692,7 @@ def test_decoder_constructor_preserves_replicated_path_outside_tp8(
 
     monkeypatch.setattr(layer, "_mlp", replicated)
     monkeypatch.setattr(kimi, "kimi_k3_post_attention_forward_op", outer)
-    inputs = (torch.ones(8192, HIDDEN), None, None)
+    inputs = (torch.ones(4096, HIDDEN), None, None)
     assert layer._post_attention(*inputs) == inputs
     assert calls == ["outer" if eligible else "replicated"]
 

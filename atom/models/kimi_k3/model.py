@@ -84,8 +84,10 @@ from atom.utils.region_graph import (
 )
 from atom.utils.tbo.ubatching import tbo_active
 
-# Retain the current row floor while TP8 performance qualification is pending.
-_MOE_ROW_SHARD_MIN_TOKENS = 8192
+# TP8/gfx950 Kimi-K3.1-Pro at C1: 4K was the lowest tested prefill with
+# lower first-choices-chunk TTFT (4K/8K/12K/16K tested). Below 4K is unmeasured;
+# this floor does not locate the exact crossover.
+_MOE_ROW_SHARD_MIN_TOKENS = 4096
 
 
 def _text_config(config):
