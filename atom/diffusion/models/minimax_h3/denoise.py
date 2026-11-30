@@ -526,6 +526,12 @@ def run_denoise_loop(
         refiner_cu = torch.tensor(
             [0, refined_prompt_embeds_length], dtype=torch.int32, device=device
         )
+        # The embedding layout's index tensors are built on the host; the DiT
+        # moves them to the device in every forward (pageable copies: a sync
+        # each, and not capturable). Move them once.
+        layout = {
+            k: (v.to(device) if torch.is_tensor(v) else v) for k, v in layout.items()
+        }
         _DEFERRED.active, _DEFERRED.flag, _DEFERRED.names = True, None, set()
 
     graph_runner = (
