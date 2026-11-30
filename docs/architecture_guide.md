@@ -249,6 +249,15 @@ late reply is dropped rather than becoming the next utility caller's answer.
 Worker exceptions are returned as `RpcResult.error`, preserving successful
 rank results as well.
 
+Under data parallelism each engine runs a call when its own busy loop gets to it, so a target that
+runs a collective across the DP engines would deadlock against the loop's DP state all-reduce.
+`collective_rpc(..., dp_sync=True)` lifts that: the engine holds the call back
+(`EngineCore.defer_to_dp_round`), the same all-reduce carries one more flag, "this rank has no
+`dp_sync` call waiting" (`_sync_dp_state`), and when no rank lacks one all of them run the oldest call in
+the same round (`_run_dp_round_command`). `CoreManager` sends `dp_sync` calls one at a time, so every
+engine holds the same call first; a call that is not on every engine by its deadline fails on all of them
+and runs on none. A lone engine just runs it.
+
 The API is synchronous and intended for control messages, not bulk tensor
 transfer. A target returns plain data -- `None`, `bool`, `int`, `float`, `str`
 and `bytes`, in lists, tuples and dicts -- since its reply is unpickled in
