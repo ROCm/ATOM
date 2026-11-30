@@ -223,10 +223,12 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 Prefill entries may include an optional bootstrap port (e.g. for Mooncake KV cache transfer).
 
 For E/P/D, add encode-only ATOM workers with `--encode <url>` (repeatable) and
-pick their policy with `--encode-policy` (defaults to `--policy`):
+pick their policy with `--encode-policy` (defaults to `--policy`). Encode
+workers need HTTP workers and `--backend atom`, whose PD router is the only
+one that sends to them:
 
 ```bash
-./target/release/atomesh launch --pd-disaggregation \
+./target/release/atomesh launch --pd-disaggregation --backend atom \
   --prefill http://prefill1:30001 \
   --decode http://decode1:30011 \
   --encode http://encode1:30021 \
