@@ -285,6 +285,11 @@ class MoRIIOConnector(KVConnectorBase):
         # per-layer block caches, e.g. DeepSeek-V4). None until registered.
         self._regions: list[_Region] | None = None
         self._region_sessions: dict[EngineId, dict[tuple[int, int, int], Any]] = {}
+        # Region mode, consumer, a layout whose SLOT regions are live request
+        # slots (`KVTransferTensors.slot_regions`): each WRITE_REQ waits for
+        # the device (`_fence_write_requests`). (fence, request id, meta).
+        self._fences_write_requests = False
+        self._fenced_writes: list[tuple[Any, ReqId, ReqMeta]] = []
 
     def register_kv_caches(
         self,
@@ -431,6 +436,13 @@ class MoRIIOConnector(KVConnectorBase):
         cut into unit-aligned chunks under the ``ibv_reg_mr`` limit, so no unit
         straddles two registrations. The compressor-only staging pool is not
         registered: a full SLOT already carries the compressor state.
+
+        A backend that keeps a request's whole state in the slot the request
+        runs on publishes that slot as ``slot_regions`` (DeepSeek-V4.1): one
+        unit a slot in every region, moved straight across like a full SLOT.
+        Being live slots, a consumer's are written by its own forwards until
+        the previous tenant's last one has run, so its requests are fenced
+        (`_fence_write_requests`).
         """
         tt = transfer_tensors
         if tt is None or not tt.block_regions:
@@ -443,18 +455,28 @@ class MoRIIOConnector(KVConnectorBase):
                 "MoRIIO transfer regions are only moved in write mode; set "
                 "moriio_mode=write (or ATOM_MORIIO_MODE=write) on the consumer"
             )
-        if tt.slot_regions or self._verify_kv:
+        live_slots = list(tt.slot_regions)
+        # A slot region cut by TP rank or placed by index, or one beside a
+        # full SLOT or a staging pool, is a codec this mode does not read.
+        partial_slots = live_slots and (
+            tt.swa_block_regions
+            or tt.staging_region is not None
+            or tt.slot_region_tp_segments is not None
+            or tt.slot_region_consumer_indices is not None
+        )
+        if partial_slots or self._verify_kv:
             raise NotImplementedError(
                 "MoRIIO region mode moves PAGE and full SLOT regions only, "
                 "without ATOM_MORIIO_VERIFY"
             )
+        self._fences_write_requests = bool(live_slots) and not self.is_producer
 
         regions = [
             _Region.of(f"page.{i}.{p.region.semantic_role}", "page", p.region)
             for i, p in enumerate(tt.pages)
         ] + [
             _Region.of(f"slot.{i}.{r.semantic_role}", "slot", r)
-            for i, r in enumerate(tt.swa_block_regions)
+            for i, r in enumerate(list(tt.swa_block_regions) + live_slots)
         ]
         device_id = tt.pages[0].view.device.index
         local_meta: dict[str, list[bytes]] = {}
@@ -647,6 +669,9 @@ class MoRIIOConnector(KVConnectorBase):
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
         if self.transfer_mode == "write":
+            if self._fences_write_requests:
+                self._fence_write_requests(metadata.reqs_to_recv)
+                return
             for req_id, meta in metadata.reqs_to_recv.items():
                 self._request_write(req_id, meta)
             return
@@ -669,6 +694,39 @@ class MoRIIOConnector(KVConnectorBase):
                 meta,
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def _fence_write_requests(self, reqs_to_recv: dict[ReqId, ReqMeta]) -> None:
+        """Hold these receives' WRITE_REQs until this device has run what was
+        launched on it so far (`_issue_fenced_writes`).
+
+        A slot or block handed to a new request may have just been freed by
+        one whose last forward is still running -- with deferred output the
+        engine learns a request finished one forward late -- and that forward
+        writes it. The producer's RDMA is ordered against no stream here, so
+        it could land first and be overwritten. This is called on the
+        runner's stream ahead of the step's forward, so an event recorded now
+        fires after every forward that could still write these slots.
+        """
+        if not reqs_to_recv:
+            return
+        import torch
+
+        fence = torch.cuda.Event()
+        fence.record()
+        self._fenced_writes.extend(
+            (fence, req_id, meta) for req_id, meta in reqs_to_recv.items()
+        )
+
+    def _issue_fenced_writes(self) -> None:
+        """Ask for the pushes whose fence has fired. On the worker thread, from
+        ``get_finished``, which the engine keeps calling while a receive waits."""
+        waiting = []
+        for fence, req_id, meta in self._fenced_writes:
+            if fence.query():
+                self._request_write(req_id, meta)
+            else:
+                waiting.append((fence, req_id, meta))
+        self._fenced_writes = waiting
 
     def _locate_transfer_slots(self) -> None:
         """A producer's transfer slots are the top `state_transfer_slots` of its
@@ -2133,6 +2191,8 @@ class MoRIIOConnector(KVConnectorBase):
             self._service_write_requests()
         else:
             self._issue_ready_reads()
+            if self._fenced_writes:
+                self._issue_fenced_writes()
         done_recving, failed_reads = self._pop_done_transfers()
         for req_id in failed_reads:
             self._hold_failure(req_id)

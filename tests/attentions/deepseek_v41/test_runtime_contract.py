@@ -210,7 +210,7 @@ def test_unimplemented_modes_fail_before_loading(override):
         validate_runtime_config(runtime_config(**override))
 
 
-def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
+def test_mp_store_mooncake_and_moriio_are_the_kv_transfers_admitted():
     validate_runtime_config(
         runtime_config(kv_transfer_config={"kv_connector": "lmcache_mp"})
     )
@@ -251,15 +251,38 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
-    for connector in ("lmcache_offload", "moriio"):
-        with pytest.raises(
-            ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-            "umbp_pool",
-        ):
-            validate_runtime_config(
-                runtime_config(kv_transfer_config={"kv_connector": connector})
+    # MoRI-IO P/D moves the same PAGE units and STATE slot as Mooncake's.
+    for role in ("kv_producer", "kv_consumer"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={"kv_connector": "moriio", "kv_role": role}
             )
+        )
+    with pytest.raises(ValueError, match="without an explicit kv_role"):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={"kv_connector": "moriio"})
+        )
+    with pytest.raises(
+        ValueError,
+        match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+        "moriio or umbp_pool",
+    ):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={"kv_connector": "lmcache_offload"})
+        )
+    # Under `multi` the P/D leg is still Mooncake's alone.
+    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "moriio", "kv_role": "kv_producer"},
+                        {"kv_connector": "lmcache_mp"},
+                    ],
+                }
+            )
+        )
     # `multi` is admitted only as mooncake plus one offload tier.
     with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
         validate_runtime_config(

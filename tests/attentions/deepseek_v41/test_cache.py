@@ -255,9 +255,11 @@ def test_lmcache_mp_aliases_the_checkpoint_image_in_state_copies_order(
     assert builder.get_kv_transfer_tensors() is None
 
 
+@pytest.mark.parametrize("connector", ["mooncake", "moriio"])
 @pytest.mark.parametrize("dtype", ["bf16", "fp4", "fp8"])
-def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
-    """Mooncake P/D: PAGE units plus the whole STATE slot, slot-indexed.
+def test_pd_transfer_publishes_the_state_slot(small_config, dtype, connector):
+    """Mooncake or MoRI-IO P/D: PAGE units plus the whole STATE slot,
+    slot-indexed.
 
     The connector writes `src_slot * unit` to `dst_slot * unit`, and sends the
     consumer's slot only when `slot_regions` is non-empty. Encoder bounded
@@ -273,7 +275,7 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
-            kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+            kv_transfer_config={"kv_connector": connector, "kv_role": "kv_consumer"},
             tensor_parallel_size=2,
         ),
         state_runtime=SimpleNamespace(checkpoint_spec=None),
@@ -281,6 +283,9 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
     builder.cache = cache
     transfer = builder.get_kv_transfer_tensors()
     assert not transfer.swa_block_regions and transfer.staging_region is None
+    # Plain whole-slot regions: what MoRI-IO's region mode takes as live slots.
+    assert transfer.slot_region_tp_segments is None
+    assert transfer.slot_region_consumer_indices is None
     assert transfer.num_slots == 4
     assert sum(region.unit_bytes for region in transfer.slot_regions) == geo.state_bytes
     for region, (_, view) in zip(transfer.slot_regions, cache.state_regions):

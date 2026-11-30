@@ -425,18 +425,27 @@ def validate_runtime_config(config):
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
             # copies; Mooncake P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
+            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO P/D
+            # moves the same PAGE units and STATE slot, pushed by the producer
+            # (`moriio_mode=write`; `MoRIIOConnector._register_regions`).
+            # In-process offload reads SLOT codecs this runtime does not publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone.
             (
-                "KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-                "umbp_pool (multi: mooncake plus one offload tier)"
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+                "moriio or umbp_pool (multi: mooncake plus one offload tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store", "umbp_pool")
+                name
+                not in (
+                    "lmcache_mp",
+                    "mooncake",
+                    "mooncake_store",
+                    "moriio",
+                    "umbp_pool",
+                )
                 for name in names
             )
             or (
@@ -446,13 +455,13 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
+            # A P/D leg defaults a missing role to producer, but producer
             # detection (`kv_config_has_producer`) reads only an explicit one:
             # an implicit producer would keep deferred output and decode T0
             # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            "Mooncake or MoRI-IO P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in ("mooncake", "moriio")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()
