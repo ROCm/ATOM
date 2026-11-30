@@ -171,5 +171,13 @@ class PipelineRunner:
                 elapsed,
                 job.peak_memory_mb or 0.0,
             )
+            line = getattr(self.pipeline, "stage_timing_line", None)
+            if line is not None:
+                logger.info(
+                    "H3TIMING job=%s world=%d %s",
+                    job.job_id,
+                    self.ulysses.world_size,
+                    line(),
+                )
             logger.debug("%s", self.pipeline.stage_timing_report())
         return batch

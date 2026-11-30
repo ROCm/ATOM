@@ -12,6 +12,7 @@ fails at the boundary rather than as a ``None`` several stages later.
 """
 
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -134,6 +135,10 @@ class PipelineStage(ABC):
 
 
 logger = logging.getLogger(__name__)
+
+# Synchronise the device at every stage boundary so stage times are GPU times.
+# Costs one sync per stage (a handful per request), never one per step.
+_SYNC_TIMING = os.environ.get("ATOM_DIFFUSION_SYNC_TIMING", "0") == "1"
 
 
 class ComposedPipeline(ABC):
@@ -291,9 +296,24 @@ class ComposedPipeline(ABC):
                     batch.tensors.update(payload)
                 stage.verify_outputs(batch)
 
+            if _SYNC_TIMING:
+                # Stage boundaries are where GPU work is attributed: without a
+                # sync, an async stage reports its launch time and the next
+                # stage absorbs its kernels.
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
             self.last_stage_times[stage.name] = time.perf_counter() - t0
 
         return batch
+
+    def stage_timing_line(self) -> str:
+        """One parsable line: ``total=<s> <stage>=<s> ...`` in stage order."""
+        total = sum(self.last_stage_times.values())
+        parts = [f"total={total:.3f}"]
+        parts += [f"{name}={secs:.3f}" for name, secs in self.last_stage_times.items()]
+        return " ".join(parts)
 
     def stage_timing_report(self) -> str:
         """Human-readable per-stage timing from the last ``forward``."""

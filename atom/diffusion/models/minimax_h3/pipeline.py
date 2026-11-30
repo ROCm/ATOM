@@ -22,6 +22,7 @@ import contextlib
 import logging
 import math
 import os
+import time
 from typing import ClassVar
 
 import torch
@@ -374,11 +375,18 @@ class PlanStage(PipelineStage):
         duration = float(target.get("duration_seconds", 5.0))
         fps = int(target.get("fps", 24))
         text_len = int(batch.require("prompt_embeds").shape[0])
+        frame_count = round(duration * fps)
+        if os.environ.get("ATOM_H3_SNAP_AUDIO_TO_FRAMES", "0") == "1":
+            # Video snaps up to the 17n+5 lattice (5 s -> 124 frames); audio is
+            # sized from the duration. Snap that too, so a 5 s request carries
+            # the 124/24 s of audio the delivered clip holds (207 latents, the
+            # 414 audio tokens of VideoGenX's h3-v2 workload) instead of 200.
+            duration = align_frame_count(frame_count) / fps
 
         geometry = MiniMaxH3Geometry.resolve(
             height=height,
             width=width,
-            frame_count=round(duration * fps),
+            frame_count=frame_count,
             duration_seconds=duration,
             text_len=text_len,
         )
@@ -729,6 +737,14 @@ class DecodeStage(PipelineStage):
         self.pipeline = pipeline
 
     def forward(self, batch: DiffusionBatch, config: DiffusionConfig):
+        timed = os.environ.get("ATOM_DIFFUSION_SYNC_TIMING", "0") == "1"
+
+        def _sync_now() -> float:
+            if timed and torch.cuda.is_available():
+                torch.cuda.synchronize()
+            return time.perf_counter()
+
+        t0 = _sync_now()
         g = batch.require("geometry")
         mean, std = self.pipeline.video_stats
         frames = decode_video_rows(
@@ -743,6 +759,7 @@ class DecodeStage(PipelineStage):
             std=std,
         )
         batch.set("frames", frames)
+        t1 = _sync_now()
         audio_vae = self.pipeline.components.get("audio_vae")
         if audio_vae is not None:
             a_mean, a_std = self.pipeline.audio_stats or (None, None)
@@ -755,6 +772,9 @@ class DecodeStage(PipelineStage):
                     std=a_std,
                 ),
             )
+        t2 = _sync_now()
+        if timed and audio_vae is not None:
+            logger.info("H3DECODE video_s=%.3f audio_s=%.3f", t1 - t0, t2 - t1)
         return batch
 
 
@@ -765,7 +785,20 @@ class PresentationStage(PipelineStage):
     def forward(self, batch: DiffusionBatch, config: DiffusionConfig):
         os.makedirs(config.output_dir, exist_ok=True)
         path = os.path.join(config.output_dir, f"{batch.job.job_id}.mp4")
-        write_video_with_audio(path, batch.require("frames"), batch.get("audio"))
+        target = batch.job.target or {}
+        # Per request first (the VideoGenX client sends both), then a
+        # server-wide default, then libx264's own.
+        preset = target.get("x264_preset") or os.environ.get(
+            "ATOM_DIFFUSION_X264_PRESET"
+        )
+        crf = target.get("x264_crf", os.environ.get("ATOM_DIFFUSION_X264_CRF"))
+        write_video_with_audio(
+            path,
+            batch.require("frames"),
+            batch.get("audio"),
+            x264_preset=preset or None,
+            x264_crf=int(crf) if crf not in (None, "") else None,
+        )
         batch.job.output_path = path
         return batch
 
@@ -867,6 +900,17 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             "audio_vae",
             load_checkpoint_vae(os.path.join(root, "audio_vae"), device=device),
         )
+        if os.environ.get("ATOM_H3_TEXT_ENCODER_RESIDENT", "0") == "1":
+            # A 432 GB card holds DiT + encoder + VAEs with room to spare, so
+            # keep the encoder resident: no per-request upload, no pinned copy.
+            # encode_device stays None, which makes TextEncodingStage use the
+            # encoder where it is.
+            encoder = MiniMaxH3TextEncoder.from_pretrained(
+                os.path.join(root, "text_encoder"), device=device, dtype=torch.bfloat16
+            )
+            self.register_component("text_encoder", encoder)
+            logger.info("MiniMax-H3 text encoder resident on %s", device)
+            return
         # Staged on the host: it is used once per request and is the largest
         # single component, so co-residency with the DiT is what overflows the
         # card. TextEncodingStage swaps it in for the encode.

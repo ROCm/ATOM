@@ -3,7 +3,9 @@
 
 """MiniMax-H3 denoise loop and its rectified-flow sampler."""
 
+import logging
 import math
+import os
 from collections.abc import Callable
 
 import torch
@@ -17,6 +19,36 @@ from atom.diffusion.models.minimax_h3.layout import (
     build_local_embedding_layout,
     scatter_rows_into_packed,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _step_timing_enabled(device) -> bool:
+    return (
+        os.environ.get("ATOM_H3_STEP_TIMING", "0") == "1"
+        and torch.cuda.is_available()
+        and str(device).startswith("cuda")
+    )
+
+
+def _report_step_times(events: list) -> None:
+    """Log per-step GPU times from consecutive CUDA events (one sync, at the end)."""
+    if len(events) < 2:
+        return
+    events[-1].synchronize()
+    ms = [a.elapsed_time(b) for a, b in zip(events[:-1], events[1:])]
+    steady = sorted(ms[1:]) if len(ms) > 1 else ms
+    p50 = steady[len(steady) // 2]
+    logger.info(
+        "H3STEPS n=%d total_ms=%.1f first_ms=%.1f steady_p50_ms=%.1f "
+        "steady_min_ms=%.1f steady_max_ms=%.1f",
+        len(ms),
+        sum(ms),
+        ms[0],
+        p50,
+        steady[0],
+        steady[-1],
+    )
 
 
 def _check_finite(t: torch.Tensor, name: str) -> None:
@@ -323,7 +355,11 @@ def run_denoise_loop(
     )
 
     num_steps = len(video_sigmas) - 1
+    step_events: list | None = [] if _step_timing_enabled(device) else None
     for step in range(num_steps):
+        if step_events is not None:
+            step_events.append(torch.cuda.Event(enable_timing=True))
+            step_events[-1].record()
         v_sig, v_next = video_sigmas[step], video_sigmas[step + 1]
         a_sig, a_next = audio_sigmas[step], audio_sigmas[step + 1]
         v_t, a_t = 1.0 - v_sig, 1.0 - a_sig
@@ -408,4 +444,8 @@ def run_denoise_loop(
         if progress is not None:
             progress(step + 1, num_steps)
 
+    if step_events is not None:
+        step_events.append(torch.cuda.Event(enable_timing=True))
+        step_events[-1].record()
+        _report_step_times(step_events)
     return video_rows, audio_rows

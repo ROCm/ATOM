@@ -44,6 +44,82 @@ class VideoCreateRequest(BaseModel):
     num_inference_steps: int = 50
     seed: int | None = None
     seconds: float | None = None
+    # SGLang-shaped fields the VideoGenX client sends (InferenceX
+    # video-generation/evaluator/runner.py). Unknown fields are otherwise
+    # dropped silently by pydantic, which is how a request could ask for a
+    # flow shift or an encoder setting and never get it.
+    flow_shift: float | None = None
+    audio_flow_shift: float | None = None
+    x264_preset: str | None = None
+    # SGLang has no CRF field: crf = int((1 - output_compression / 100) * 51).
+    output_compression: int | None = None
+    crf: int | None = None
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def steps_are_updates() -> bool:
+    """Whether ``num_inference_steps`` counts denoising *updates*.
+
+    ATOM's pipeline counts sigma points (50 points -> 49 updates), the Diffusers
+    convention. SGLang and vLLM-Omni count updates, and VideoGenX sends 49 to
+    mean 49 updates (its spec asserts denoising_updates == num_inference_steps).
+    With this on, the API adds the terminal sigma point.
+    """
+    return _env_flag("ATOM_DIFFUSION_STEPS_ARE_UPDATES")
+
+
+def resolve_canvas(
+    aspect_ratio: str, short_edge: int, *, stride: int = 32
+) -> tuple[int, int]:
+    """``"16:9"`` + short edge -> ``(width, height)``, long edge floored to ``stride``.
+
+    The stride is the VAE's spatial compression (16) times the DiT patch (2), so
+    every canvas this returns patchifies. 16:9 at 768 -> 1344x768, the H3 cell.
+    """
+    try:
+        a, b = (float(part) for part in str(aspect_ratio).split(":"))
+    except ValueError as exc:
+        raise ValueError(
+            f"aspect_ratio must look like 'W:H', got {aspect_ratio!r}"
+        ) from exc
+    if a <= 0 or b <= 0 or short_edge <= 0 or short_edge % stride:
+        raise ValueError(
+            f"bad canvas request: aspect_ratio={aspect_ratio!r} short_edge={short_edge}"
+        )
+    long_edge = int(short_edge * max(a, b) / min(a, b) // stride) * stride
+    return (long_edge, short_edge) if a >= b else (short_edge, long_edge)
+
+
+def request_target(body: "VideoCreateRequest") -> dict[str, Any]:
+    """The pipeline's ``target`` dict, with the SGLang-shaped fields folded in."""
+    target = dict(body.target)
+    if body.seconds is not None:
+        target.setdefault("duration_seconds", float(body.seconds))
+    for name in ("flow_shift", "audio_flow_shift"):
+        value = getattr(body, name)
+        if value is not None:
+            target.setdefault(name, float(value))
+    if (
+        "width" not in target
+        and "height" not in target
+        and target.get("aspect_ratio")
+        and target.get("short_edge")
+    ):
+        width, height = resolve_canvas(
+            target["aspect_ratio"], int(target["short_edge"])
+        )
+        target["width"], target["height"] = width, height
+    if body.x264_preset:
+        target["x264_preset"] = str(body.x264_preset)
+    crf = body.crf
+    if crf is None and body.output_compression is not None:
+        crf = int((1 - float(body.output_compression) / 100) * 51)
+    if crf is not None:
+        target["x264_crf"] = int(crf)
+    return target
 
 
 class VideoResponse(BaseModel):
@@ -82,16 +158,26 @@ def get_engine(request: Request) -> DiffusionEngine:
 @router.post("/v1/videos", response_model=VideoResponse, status_code=202)
 def create_video(body: VideoCreateRequest, request: Request) -> VideoResponse:
     engine = get_engine(request)
-    target = dict(body.target)
-    if body.seconds is not None:
-        target.setdefault("duration_seconds", float(body.seconds))
+    try:
+        target = request_target(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    steps = body.num_inference_steps + (1 if steps_are_updates() else 0)
     job = DiffusionJob(
         prompt=body.prompt,
         task=body.task,
         conditions=body.conditions,
         target=target,
-        num_inference_steps=body.num_inference_steps,
+        num_inference_steps=steps,
         seed=body.seed,
+    )
+    logger.info(
+        "accepted %s: task=%s seed=%s sigma_points=%d target=%s",
+        job.job_id,
+        job.task,
+        job.seed,
+        steps,
+        {k: target[k] for k in sorted(target)},
     )
     try:
         engine.submit(job)
