@@ -3,6 +3,8 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import contextlib
+import weakref
 from typing import ClassVar
 
 import torch
@@ -15,6 +17,7 @@ from aiter.dist.parallel_state import (
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from aiter.rotary_embedding import get_rope
 from torch import nn
+from torch.nn.modules import module as nn_module
 from transformers import PretrainedConfig
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
@@ -44,7 +47,7 @@ from atom.model_ops.linear import (
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
 )
-from atom.model_ops.moe import FusedMoE
+from atom.model_ops.moe import FusedMoE, moe_after_router_hook
 from atom.model_ops.swiglu_oai import swiglu_oai_split
 from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
@@ -67,6 +70,14 @@ try:  # aiter with the grouped MoE output epilogue (ROCm/aiter#8429)
     )
 except ImportError:  # older aiter: the routed scale and shared add stay separate
     _moe_output_epilogue = None
+try:  # aiter with the routed MoE tail deferred into the next all-reduce
+    from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
+except ImportError:  # older aiter: the gather-reduce runs in the MoE
+    _moe_defer_tail = None
+
+# The largest MoE call whose gather-reduce is left to the next all-reduce (the
+# one-shot decode all-reduce's row cap).
+_TAIL_IN_AR_MAX_ROWS = 256
 
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
@@ -386,6 +397,20 @@ class MiniMaxM3MoE(nn.Module):
         # gather-reduce. Python-side state, so only the paths that run eagerly
         # inside the dual-stream custom op take it.
         self._glue_epilogue = _moe_output_epilogue if self._use_dual_stream else None
+        # With the glue epilogue, the gather-reduce (+ routed scale + shared
+        # add) may be left to the all-reduce + RMSNorm that reads this layer's
+        # output (aiter moe_defer_tail); `_owner_layer`, set by the decoder
+        # layer, tells whether anything else reads it.
+        self._tail_in_ar = (
+            self._glue_epilogue is not None
+            and _moe_defer_tail is not None
+            and tp_size > 1
+            and get_pp_group().world_size == 1
+        )
+        self._owner_layer = None
+        # The router launches before the shared MLP's kernels, so the routed
+        # chain is not queued behind them.
+        self._routed_first = self._glue_epilogue is not None and self._fused_router
 
     def _routed_scale(self) -> float:
         if self.fuse_shared_experts:
@@ -405,19 +430,56 @@ class MiniMaxM3MoE(nn.Module):
         scale = self._routed_scale()
         return routed_output if scale == 1.0 else routed_output * scale
 
+    def _defer_tail_now(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this call's gather-reduce may go to the next all-reduce: a
+        decode-sized call, and nothing but the next layer's input all-reduce
+        (or the final norm's) reads this layer's output: no forward hook on
+        this layer, no forward pre-hook on the next one (DSpark / Eagle3
+        taps), no global module hook."""
+        if not self._tail_in_ar or hidden_states.shape[0] > _TAIL_IN_AR_MAX_ROWS:
+            return False
+        if nn_module._global_forward_hooks or nn_module._global_forward_pre_hooks:
+            return False
+        owner = self._owner_layer() if self._owner_layer is not None else None
+        if owner is None or owner._forward_hooks:
+            return False
+        nxt = getattr(owner, "_next_layer", None)
+        nxt = nxt() if nxt is not None else None
+        return nxt is None or not nxt._forward_pre_hooks
+
     def _routed_plus_shared(
         self,
         hidden_states: torch.Tensor,
-        shared_output: torch.Tensor,
+        shared_output: torch.Tensor | None,
         before_add=None,
+        launch_shared=None,
     ) -> torch.Tensor:
         """`routed_expert_forward(hidden_states) + shared_output`, the scale and
         the add in the routed MoE's gather-reduce when aiter takes the epilogue.
         `before_add` (the wait for the stream producing `shared_output`) runs
-        right before that launch, or before the separate add."""
+        right before that launch, or before the separate add.
+
+        `launch_shared` (with `shared_output` None) launches the shared MLP and
+        returns its output, right after the router launch (or after the routed
+        MoE when no router hook ran it). Where `_defer_tail_now`, the
+        gather-reduce is left to the all-reduce that reads the returned (then
+        unwritten) tensor."""
         scale = self._routed_scale()
         with self._glue_epilogue(shared_output, scale, before=before_add) as epilogue:
-            routed_output = self._routed_experts(hidden_states)
+            with contextlib.ExitStack() as stack:
+                if launch_shared is not None:
+
+                    def after_router() -> None:
+                        epilogue.addend = launch_shared()
+
+                    stack.enter_context(moe_after_router_hook(after_router))
+                if self._defer_tail_now(hidden_states):
+                    stack.enter_context(_moe_defer_tail())
+                routed_output = self._routed_experts(hidden_states)
+            if launch_shared is not None:
+                if epilogue.addend is None:
+                    epilogue.addend = launch_shared()
+                shared_output = epilogue.addend
         if epilogue.consumed:
             return routed_output
         if before_add is not None:
@@ -447,12 +509,31 @@ class MiniMaxM3MoE(nn.Module):
         current_stream = torch.cuda.current_stream()
         alt_stream = self.alt_stream
 
+        def join() -> None:
+            current_stream.wait_stream(alt_stream)
+
+        if self._routed_first:
+            # The shared MLP forks here as before but launches after the
+            # router, so the router is the fork's first dependent launch.
+            fork = torch.cuda.Event()
+            fork.record(current_stream)
+            launched = []
+
+            def launch_shared() -> torch.Tensor:
+                alt_stream.wait_event(fork)
+                with torch.cuda.stream(alt_stream):
+                    launched.append(self.shared_experts(hidden_states))
+                return launched[0]
+
+            output = self._routed_plus_shared(
+                hidden_states, None, before_add=join, launch_shared=launch_shared
+            )
+            launched[0].record_stream(current_stream)
+            return output.view(orig_shape)
+
         alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(alt_stream):
             shared_output = self.shared_experts(hidden_states)
-
-        def join() -> None:
-            current_stream.wait_stream(alt_stream)
 
         if self._glue_epilogue is not None:
             # The join moves to right before the gather-reduce that adds it.
@@ -754,6 +835,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.block_sparse_moe",
                 alt_stream=alt_stream,
             )
+            # Asked by the deferred MoE tail whether anything (forward hooks)
+            # reads this layer's output besides the next all-reduce.
+            self.block_sparse_moe._owner_layer = weakref.ref(self)
         else:
             self.mlp = MiniMaxM3MLP(
                 config=config,
@@ -890,6 +974,10 @@ class MiniMaxM3Model(nn.Module):
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
         )
+        # Deferred MoE tail: a layer's output is the next layer's input, which
+        # its forward pre-hooks read too.
+        for idx in range(self.start_layer, self.end_layer - 1):
+            self.layers[idx]._next_layer = weakref.ref(self.layers[idx + 1])
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)

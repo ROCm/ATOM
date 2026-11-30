@@ -4,7 +4,8 @@
 import importlib.abc
 import importlib.util
 import sys
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,8 @@ def _moe(model, **attrs):
     defaults = {
         "_glue_epilogue": None,
         "_fused_router": False,
+        "_routed_first": False,
+        "_tail_in_ar": False,
         "fuse_shared_experts": False,
         "routed_scaling_factor": 1.0,
     }
@@ -277,3 +280,93 @@ def test_fused_router_hands_aiter_the_layers_topk_gating(m3, monkeypatch, suppor
     else:
         assert [c[0] for c in calls[1:]] == ["mm"]
         assert got == ("logits", None)
+
+
+def test_routed_first_launches_the_shared_mlp_after_the_router(m3, monkeypatch):
+    """The shared MLP waits for the fork (the MoE input) only, but launches
+    right after the router (moe_after_router_hook), before the experts; its
+    output is the epilogue's addend, joined right before the gather-reduce."""
+    model, _ = m3
+    moe_ops = importlib.import_module("atom.model_ops.moe")
+    log = []
+    alt = _fake_streams(monkeypatch, log)
+    alt.wait_event = lambda event: log.append(f"alt waits {event.name}")
+    fork = SimpleNamespace(name="fork")
+    fork.record = lambda stream: log.append(f"fork on {stream.name}")
+    monkeypatch.setattr(torch.cuda, "Event", lambda: fork)
+
+    @contextmanager
+    def epilogue(addend, scale, before=None):
+        handle = SimpleNamespace(
+            addend=addend, scale=scale, before=before, consumed=False
+        )
+        epilogue.open = handle
+        yield handle
+
+    def fused_router(h, w):
+        log.append("router")
+        moe_ops._run_after_router_hook()
+        log.append("experts")
+        handle = epilogue.open
+        handle.before()
+        handle.consumed = True
+        return (h + 1) * handle.scale + handle.addend
+
+    moe = _moe(
+        model,
+        alt_stream=alt,
+        _glue_epilogue=epilogue,
+        _fused_router=True,
+        _routed_first=True,
+        routed_scaling_factor=2.0,
+        gate=SimpleNamespace(weight="w"),
+        experts=SimpleNamespace(forward_fused_router=fused_router),
+        shared_experts=lambda h: (log.append("shared"), h * 3)[1],
+    )
+    x = torch.randn(2, 3, 8)
+
+    assert torch.equal(moe.dual_stream_moe_forward(x), (x + 1) * 2.0 + x * 3)
+    assert log == ["fork on main", "router", "alt waits fork"] + [
+        "enter alt",
+        "shared",
+        "leave alt",
+        "experts",
+        "main waits alt",
+        "record main",
+    ]
+
+
+def test_tail_in_ar_only_where_nothing_else_reads_the_output(m3, monkeypatch):
+    model, _ = m3
+    log = []
+
+    @contextmanager
+    def defer():
+        log.append("defer")
+        yield
+        log.append("deferred")
+
+    monkeypatch.setattr(model, "_moe_defer_tail", defer)
+    owner, nxt = nn.Module(), nn.Module()
+    owner._next_layer = weakref.ref(nxt)
+    moe = _moe(
+        model,
+        _tail_in_ar=True,
+        _owner_layer=weakref.ref(owner),
+        _glue_epilogue=lambda *a, **k: nullcontext(SimpleNamespace(consumed=True)),
+        gate=lambda h: None,
+        experts=lambda **k: log.append("experts") or "unwritten",
+    )
+    rows = torch.empty(model._TAIL_IN_AR_MAX_ROWS, 8)
+
+    assert moe._routed_plus_shared(rows, "shared") == "unwritten"
+    assert log == ["defer", "experts", "deferred"]
+    assert not moe._defer_tail_now(torch.empty(len(rows) + 1, 8))
+    for register in (
+        owner.register_forward_hook,  # a DSpark tap on this layer's output
+        nxt.register_forward_pre_hook,  # a tap on the next layer's input
+    ):
+        handle = register(lambda *a: None)
+        assert not moe._defer_tail_now(rows)
+        handle.remove()
+    assert moe._defer_tail_now(rows)

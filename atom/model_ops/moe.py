@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextlib
 import logging
+import threading
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -129,6 +131,28 @@ except ImportError:  # older aiter: the router GEMM and the top-k stay separate
     flydsl_moe_router_topk = flydsl_moe_router_topk_supported = None
 
 logger = logging.getLogger("atom")
+
+_AFTER_ROUTER_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def moe_after_router_hook(fn: Callable[[], None]):
+    """Run `fn` once, right after the router launch of the routed MoE called
+    inside the block (`forward_impl_fused_router`; eager callers only, e.g.
+    the dual-stream op). A caller that sees `fn` not run runs it itself."""
+    prev = getattr(_AFTER_ROUTER_TLS, "fn", None)
+    _AFTER_ROUTER_TLS.fn = fn
+    try:
+        yield
+    finally:
+        _AFTER_ROUTER_TLS.fn = prev
+
+
+def _run_after_router_hook() -> None:
+    fn = getattr(_AFTER_ROUTER_TLS, "fn", None)
+    if fn is not None:
+        _AFTER_ROUTER_TLS.fn = None
+        fn()
 
 
 class MoEActivationQuant(Enum):
@@ -5769,10 +5793,12 @@ class FusedMoE(torch.nn.Module):
             and flydsl_moe_router_topk_supported(*args, num_valid_rows=num_valid_rows)
         ):
             routing = flydsl_moe_router_topk(*args, num_valid_rows=num_valid_rows)
+            _run_after_router_hook()
             return self.forward_impl(hidden_states, None, routing=routing)
         from aiter.tuned_gemm import tgemm
 
         router_logits = tgemm.mm(hidden_states, gate_weight, None, otype=dtypes.bf16)
+        _run_after_router_hook()
         return self.forward_impl(hidden_states, router_logits)
 
     def combine_accepts_shared(self, rows: int) -> bool:
