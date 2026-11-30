@@ -41,6 +41,7 @@ else:
             sys.modules[_name] = _mod
             _stubbed.append(_name)
 
+from atom.kv_transfer.disaggregation import kv_ready
 from atom.kv_transfer.disaggregation.port_offset import (
     consumer_region_indices,
     side_channel_port_offset,
@@ -2410,7 +2411,7 @@ def test_ready_events_no_transfer_takes_are_freed_after_their_ttl(monkeypatch):
     first = connector._kv_cache_ready_events["a"]
     clock[0] += 10
     connector.record_kv_cache_ready(["b"])  # recorded again, by a later batch
-    clock[0] += mc.KV_CACHE_READY_EVENT_TTL_S - 5
+    clock[0] += kv_ready.KV_CACHE_READY_EVENT_TTL_S - 5
     connector.record_kv_cache_ready(["c"])
     # The first batch aged out: "a" holds the shared stand-in (that batch's
     # own event, complete long ago); "b" keeps its later event.
@@ -2432,7 +2433,7 @@ def test_ready_events_age_out_while_prefill_is_idle(monkeypatch):
         setattr(connector, name, value)
     connector.done_sending = set()
     connector.record_kv_cache_ready(["a"])
-    clock[0] += mc.KV_CACHE_READY_EVENT_TTL_S + 1
+    clock[0] += kv_ready.KV_CACHE_READY_EVENT_TTL_S + 1
     connector.get_finished()
     assert not connector._kv_cache_ready_batches
     assert list(connector._kv_ready_expired) == ["a"]
@@ -2442,10 +2443,10 @@ def test_requests_whose_event_aged_out_are_remembered_up_to_a_cap(monkeypatch):
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
-    monkeypatch.setattr(mc, "KV_CACHE_READY_EXPIRED_MAX", 2)
+    monkeypatch.setattr(kv_ready, "KV_CACHE_READY_EXPIRED_MAX", 2)
     connector, clock = _ready_event_producer(mc, monkeypatch)
     connector.record_kv_cache_ready(["a", "b", "c"])
-    clock[0] += mc.KV_CACHE_READY_EVENT_TTL_S + 1
+    clock[0] += kv_ready.KV_CACHE_READY_EVENT_TTL_S + 1
     connector.record_kv_cache_ready(["d"])
     assert list(connector._kv_ready_expired) == ["b", "c"]
     assert connector._get_kv_cache_ready_event("a") is None
