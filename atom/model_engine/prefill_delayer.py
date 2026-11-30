@@ -147,7 +147,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Callable, NamedTuple
+from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 

@@ -22,9 +22,12 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
-from atom.model_engine.prefill_delayer import PrefillDecision, PrefillDelayer, PrefillProbe
+from atom.model_engine.prefill_delayer import (
+    PrefillDecision,
+    PrefillDelayer,
+    PrefillProbe,
+)
 from atom.model_engine.scheduler import (
-    PrefillLimits,
     ScheduledBatch,
     ScheduledBatchOutput,
     Scheduler,
