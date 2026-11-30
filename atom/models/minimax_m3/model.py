@@ -673,6 +673,17 @@ class MiniMaxM3MLP(nn.Module):
         return self.down_proj(x)
 
 
+def _register_ep_combine_tail() -> None:
+    """EP (aiter MegaMoE fused-scatter combine): the combine barrier + reduce +
+    the routed scale + the shared add in one launch
+    (mono/gfx1250/ep_combine_tail)."""
+    from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+        register_ep_combine_tail,
+    )
+
+    register_ep_combine_tail()
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
 
@@ -800,6 +811,9 @@ class MiniMaxM3MoE(nn.Module):
             and tp_size > 1
             and get_pp_group().world_size == 1
         )
+        if self._glue_epilogue is not None and getattr(self.experts, "use_ep", False):
+            # EP decode: the glue epilogue's scale + add go into MegaMoE's combine launch
+            _register_ep_combine_tail()
         self._owner_layer = None
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
         # MLP's kernels (dual stream + glue epilogue + fused router only).
