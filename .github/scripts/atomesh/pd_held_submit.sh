@@ -201,23 +201,44 @@ held_submit() {
   for idx in "${!NODE_ARRAY[@]}"; do
     (
       set -o pipefail
+      rank_rc=0
       "${HELD_SSH[@]}" "${NODE_ARRAY[$idx]}" \
         "${remote}; SPUR_TASK_OFFSET=${idx} bash $(printf '%q' "${JOB_SCRIPT}") --spur-worker" \
-        2>&1 | tee "${SLURM_STATUS_DIR}/held-rank-${idx}.out" | sed -u "s/^/[held:${idx}] /"
+        2>&1 | tee "${SLURM_STATUS_DIR}/held-rank-${idx}.out" | sed -u "s/^/[held:${idx}] /" || rank_rc=$?
+      # The submitter reads each rank's code from here: `wait -n` loses the
+      # code of a rank that ended before it was called.
+      printf '%s\n' "${rank_rc}" > "${SLURM_STATUS_DIR}/held-rank-${idx}.rc.tmp"
+      mv "${SLURM_STATUS_DIR}/held-rank-${idx}.rc.tmp" "${SLURM_STATUS_DIR}/held-rank-${idx}.rc"
     ) &
     HELD_WORKER_PIDS+=("$!")
   done
   # srun --kill-on-bad-exit: the first failed rank ends the others.
-  local left="${#HELD_WORKER_PIDS[@]}"
-  while (( left > 0 )); do
-    rc=0; wait -n "${HELD_WORKER_PIDS[@]}" 2>/dev/null || rc=$?
-    left=$((left - 1))
-    if (( rc != 0 && rc != 127 )); then
-      (( worker_rc == 0 )) && worker_rc="${rc}"
-      if (( left > 0 )); then
-        echo "=== held job ${JOB_ID}: a rank failed rc=${rc}; stopping the others ===" >&2
-        held_stop_workers
+  local done_ranks=0 stopped=0
+  while (( done_ranks < NUM_NODES )); do
+    done_ranks=0
+    for idx in "${!NODE_ARRAY[@]}"; do
+      [[ -f "${SLURM_STATUS_DIR}/held-rank-${idx}.rc" ]] || continue
+      done_ranks=$((done_ranks + 1))
+      rc="$(cat "${SLURM_STATUS_DIR}/held-rank-${idx}.rc")"
+      if [[ "${rc}" != "0" && "${worker_rc}" == "0" ]]; then
+        worker_rc="${rc}"
       fi
+    done
+    if (( worker_rc != 0 && stopped == 0 && done_ranks < NUM_NODES )); then
+      echo "=== held job ${JOB_ID}: a rank failed rc=${worker_rc}; stopping the others ===" >&2
+      held_stop_workers
+      stopped=1
+    fi
+    if (( done_ranks < NUM_NODES )); then
+      # A rank whose subshell died without writing its code must not hang the cell.
+      # `jobs -pr` also reaps: `kill -0` still answers for an unreaped child.
+      if [[ -z "$(jobs -pr)" ]] && ! compgen -G "${SLURM_STATUS_DIR}/held-rank-*.rc.tmp" >/dev/null; then
+        sleep 1
+        for idx in "${!NODE_ARRAY[@]}"; do
+          [[ -f "${SLURM_STATUS_DIR}/held-rank-${idx}.rc" ]] || { (( worker_rc == 0 )) && worker_rc=1; printf '1\n' > "${SLURM_STATUS_DIR}/held-rank-${idx}.rc"; }
+        done
+      fi
+      sleep "${ATOMESH_HELD_POLL_SECONDS:-2}"
     fi
   done
   wait 2>/dev/null || true
