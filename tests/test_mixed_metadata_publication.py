@@ -312,6 +312,8 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda mode, batch: mode
     runner._verify_spans = lambda batch: None
+    # A mixed batch never takes the previous verdict on the device.
+    runner._device_verdict_eligible = lambda batch, mode: False
     runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
     runner.enforce_eager = True
     runner.capture_sizes_np = np.array([], dtype=np.int32)
