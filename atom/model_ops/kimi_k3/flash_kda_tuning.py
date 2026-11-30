@@ -14,7 +14,7 @@ import torch
 _FLASH_KDA_PACKAGE = "aiter.ops.triton._triton_kernels.kimi_delta_attn"
 
 #: Every FlashKDA name the Kimi-K3 KDA prefill reads, calls or rebinds (here,
-#: in `kda_ckpt_split` and in the model), by module of
+#: in `kda_ckpt_split` and in the model) on every arch, by module of
 #: ``aiter.ops.triton._triton_kernels.kimi_delta_attn``. None of them is
 #: public aiter API; `check_flash_kda_names` makes a renamed one fail at model
 #: build instead of at the first prefill. The follow-up is a public aiter
@@ -23,16 +23,11 @@ _FLASH_KDA_PACKAGE = "aiter.ops.triton._triton_kernels.kimi_delta_attn"
 FLASH_KDA_NAMES = {
     "flash_kda": (
         "AITER_FDA_ENABLE",
-        "AITER_FDA_SCAN_PREFETCH",
         "DEVICE_ARCH",
         "FLASH_KDA_CHUNK",
-        "_K2_GLUON_FALLBACK",
-        "_SCAN_PREFETCH",
         "_SEG_MIN_CHUNKS",
         "_choose_chunks_per_seg",
-        "_k2_gluon_schedule",
         "_seq_bounds",
-        "chunk_delta_attn_tuned_config",
         "flash_kda_fwd",
         "flash_kda_supported",
         "get_num_sms",
@@ -40,6 +35,15 @@ FLASH_KDA_NAMES = {
     ),
     "chunk_fwd": ("prepare_chunk_indices",),
 }
+#: The ``flash_kda`` names `apply_flash_kda_schedules` reads only on gfx950;
+#: checked only there.
+FLASH_KDA_GFX950_NAMES = (
+    "AITER_FDA_SCAN_PREFETCH",
+    "_K2_GLUON_FALLBACK",
+    "_SCAN_PREFETCH",
+    "_k2_gluon_schedule",
+    "chunk_delta_attn_tuned_config",
+)
 
 
 def _aiter_version() -> str:
@@ -53,7 +57,9 @@ def _aiter_version() -> str:
 
 @functools.cache
 def check_flash_kda_names() -> None:
-    """Raise if this aiter lacks a FlashKDA name in `FLASH_KDA_NAMES`.
+    """Raise if this aiter lacks a FlashKDA name the prefill reads on this
+    arch: `FLASH_KDA_NAMES`, plus `FLASH_KDA_GFX950_NAMES` when FlashKDA's
+    ``DEVICE_ARCH`` is gfx950.
 
     Raises:
         RuntimeError: Naming each missing module or attribute and the aiter
@@ -67,6 +73,9 @@ def check_flash_kda_names() -> None:
         except ImportError as error:
             missing.append(f"{qualified} ({error})")
             continue
+        arch = getattr(module, "DEVICE_ARCH", None)
+        if module_name == "flash_kda" and arch == "gfx950":
+            names = (*names, *FLASH_KDA_GFX950_NAMES)
         missing += [f"{qualified}.{n}" for n in names if not hasattr(module, n)]
     if missing:
         raise RuntimeError(

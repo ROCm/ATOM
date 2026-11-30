@@ -73,13 +73,17 @@ def test_left_to_flash_kda(fk, lens):
 
 @pytest.fixture
 def flash_kda_modules(monkeypatch):
-    """Stand-in FlashKDA modules holding every name in `FLASH_KDA_NAMES`."""
+    """Stand-in FlashKDA modules holding every name the check can require, on
+    gfx950."""
     tuning.check_flash_kda_names.cache_clear()
     modules = {}
     for module_name, names in tuning.FLASH_KDA_NAMES.items():
+        if module_name == "flash_kda":
+            names = (*names, *tuning.FLASH_KDA_GFX950_NAMES)
         module = SimpleNamespace(**dict.fromkeys(names, object()))
         modules[module_name] = module
         monkeypatch.setitem(sys.modules, f"{PACKAGE}.{module_name}", module)
+    modules["flash_kda"].DEVICE_ARCH = "gfx950"
     yield modules
     tuning.check_flash_kda_names.cache_clear()
 
@@ -88,11 +92,30 @@ def test_the_flash_kda_names_are_all_there(flash_kda_modules):
     tuning.check_flash_kda_names()
 
 
-def test_a_missing_flash_kda_name_fails_the_model_build(flash_kda_modules, monkeypatch):
-    del flash_kda_modules["flash_kda"]._k2_gluon_schedule
+@pytest.mark.parametrize("name", ["_seq_bounds", "_k2_gluon_schedule"])
+def test_a_missing_flash_kda_name_fails_the_model_build_on_gfx950(
+    flash_kda_modules, monkeypatch, name
+):
+    delattr(flash_kda_modules["flash_kda"], name)
     monkeypatch.setattr(tuning, "_aiter_version", lambda: "9.9.9")
     with pytest.raises(RuntimeError) as error:
         tuning.check_flash_kda_names()
     message = str(error.value)
-    assert f"{PACKAGE}.flash_kda._k2_gluon_schedule" in message
+    assert f"{PACKAGE}.flash_kda.{name}" in message
     assert "aiter 9.9.9" in message
+
+
+def test_gfx942_does_not_need_the_gfx950_schedule_names(flash_kda_modules):
+    fk = flash_kda_modules["flash_kda"]
+    fk.DEVICE_ARCH = "gfx942"
+    for name in tuning.FLASH_KDA_GFX950_NAMES:
+        delattr(fk, name)
+    tuning.check_flash_kda_names()
+
+
+def test_gfx942_still_needs_the_names_every_arch_reads(flash_kda_modules):
+    fk = flash_kda_modules["flash_kda"]
+    fk.DEVICE_ARCH = "gfx942"
+    del fk.flash_kda_fwd
+    with pytest.raises(RuntimeError, match=r"flash_kda\.flash_kda_fwd"):
+        tuning.check_flash_kda_names()
