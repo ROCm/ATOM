@@ -183,7 +183,11 @@ class HeldSubmitTest(unittest.TestCase):
         self.assertEqual(held["default"], "")
         text = WORKFLOW.read_text()
         self.assertIn("inputs.atomesh_held_nodes != '' && 'held' || 'sbatch'", text)
-        self.assertIn("ATOMESH_HELD_NODES: ${{", text)
+        # Set on the matrix step alone: the config tests expand every suite.
+        self.assertNotIn("ATOMESH_HELD_NODES", workflow["env"])
+        steps = workflow["jobs"]["load-config"]["steps"]
+        matrix = next(step for step in steps if step.get("id") == "matrix")
+        self.assertIn("inputs.atomesh_held_nodes", matrix["env"]["ATOMESH_HELD_NODES"])
         template = TEMPLATE.read_text()
         self.assertIn("ATOMESH_SUBMIT_MODE: ${{ inputs.submit_mode }}", template)
         self.assertIn("inputs.submit_mode != 'held' && '1' || '0'", template)

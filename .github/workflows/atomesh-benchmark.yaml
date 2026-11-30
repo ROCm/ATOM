@@ -235,7 +235,6 @@ on:
 
 env:
   ATOMESH_SINGLE_NODE: ${{ github.event_name == 'workflow_dispatch' && inputs.atomesh_single_node || 'auto' }}
-  ATOMESH_HELD_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.atomesh_held_nodes || '' }}
   # TW submits only as amd-atom on amd-spur; Crusoe v2 forces amd-aifw-dev on its
   # default partition and MI350 sends neither.
   ATOMESH_SLURM_ACCOUNT: ${{ (github.event_name == 'workflow_dispatch' && inputs.atomesh_slurm_submit_runner || (github.event_name == 'schedule' && 'atomesh-cicd-mi350' || 'atomesh-cicd')) == 'atomesh-cicd' && 'amd-atom' || '' }}
@@ -420,6 +419,9 @@ jobs:
           RUN_ALL_MODELS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all_models || github.event_name != 'workflow_dispatch' }}
           MODEL_NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.model_names || '' }}
           CASE_NAMES: ${{ github.event_name == 'workflow_dispatch' && inputs.case_names || '' }}
+          # Only here: the config tests above expand every suite and must not
+          # be handed one dispatch's node list.
+          ATOMESH_HELD_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.atomesh_held_nodes || '' }}
           EVENT_SCHEDULE: ${{ github.event_name == 'schedule' && github.event.schedule || '' }}
           ATOMESH_IMAGE: ${{ steps.image.outputs.image }}
           ATOMESH_BENCHMARK_CONCURRENCY: ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark_concurrency || '' }}
