@@ -296,7 +296,7 @@ def consumer(expected=2):
     c._pending_recv_blocks = {21: [2, 9, 4]}
     c._pending_recv_slots = {}
     c._swa_block_regions = []
-    c._pending_handoffs = {21: {"failed": False, "metadata": None}}
+    c._pending_handoffs = {21: mc._PendingHandoff()}
     c._release_targets = {}
     c._blocks_pending_fence = []
     c.done_recving = set()
@@ -1930,7 +1930,7 @@ def test_last_unadmitted_cancel_reaches_worker_despite_idle_throttle(
         dispatch(worker, request)
     assert p.abort_request(seq.id)
     core = EngineCore.__new__(EngineCore)
-    core._kv_progress_event = threading.Event()
+    core._wake_event = threading.Event()
     core.input_queue = queue.Queue()
     core.utility_queue = queue.Queue()
     core.scheduler = p

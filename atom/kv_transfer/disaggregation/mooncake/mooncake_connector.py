@@ -19,8 +19,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, astuple, dataclass
-from pathlib import Path
+from dataclasses import asdict, astuple, dataclass, field
 from typing import Any
 
 import msgpack
@@ -41,7 +40,7 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     PrefillHandoff,
     chunked_topology_supported,
 )
-from atom.kv_transfer.disaggregation.gather import gather_units
+from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -77,14 +76,18 @@ from atom.kv_transfer.disaggregation.sharded_transfer import (
 from atom.kv_transfer.disaggregation.staging_config import (
     landing_reserve_bytes,
     landing_spec,
+    minimax_page_staging,
     staging_reserve_bytes,
 )
 from atom.kv_transfer.disaggregation.transfer_plan import (
+    PAGE_UNITS,
     TOKEN_UNITS,
+    PlannedRegion,
     RegionLayout,
     TransferPlan,
     TransferTopology,
     build_transfer_plan,
+    page_transfer_plan,
 )
 from atom.kv_transfer.disaggregation.types import (
     INDEX_CACHE_FP4_PREFIX,
@@ -102,8 +105,9 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.models.utils import get_pp_indices
-from atom.utils import envs, get_open_port, make_zmq_path, zmq_socket_ctx
+from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
+from atom.utils.pci_topology import gpu_pci_bdf
 
 logger = logging.getLogger("atom")
 
@@ -152,7 +156,6 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # Requests whose ready event aged out are remembered up to this many, oldest
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
-_IB_SYSFS_ROOT = Path("/sys/class/infiniband")
 
 
 class SlotPool:
@@ -243,59 +246,6 @@ def _swa_ring_ids(seq) -> list[int]:
     return [int(slot)] if slot is not None and slot >= 0 else []
 
 
-def _ib_device_exists(device_name: str) -> bool:
-    return (_IB_SYSFS_ROOT / device_name).exists()
-
-
-def _auto_select_ib_device(phys_idx: int) -> str:
-    # Older environments expose paired HCAs as rdmaN. Spur MI350 fabric exposes
-    # them as ionic_N, so try ionic_N only when rdmaN is not present.
-    rdma_device = f"rdma{phys_idx}"
-    if _ib_device_exists(rdma_device):
-        return rdma_device
-    ionic_device = f"ionic_{phys_idx}"
-    if _ib_device_exists(ionic_device):
-        return ionic_device
-    return rdma_device
-
-
-def _parse_ib_devices(configured_devices: str) -> list[str]:
-    """Normalize a comma-separated Mooncake RDMA device filter."""
-    return list(
-        dict.fromkeys(
-            device.strip() for device in configured_devices.split(",") if device.strip()
-        )
-    )
-
-
-def _select_ib_devices(
-    protocol: str,
-    configured_devices: str,
-    phys_idx: int | None,
-    *,
-    enable_alternate_hca: bool = False,
-    hca_count: int = 8,
-) -> list[str]:
-    """Resolve the HCAs on which Mooncake registers this rank's GPU memory."""
-    if protocol.strip().lower() == "tcp":
-        return []
-    if configured_devices:
-        return _parse_ib_devices(configured_devices)
-    if phys_idx is None:
-        raise ValueError("physical GPU index is required for RDMA device selection")
-
-    primary = _auto_select_ib_device(phys_idx)
-    devices = [primary]
-    if enable_alternate_hca:
-        if hca_count <= 0:
-            raise ValueError("ib_hca_count must be a positive integer")
-        for idx in range(hca_count):
-            device = _auto_select_ib_device(idx)
-            if device not in devices and _ib_device_exists(device):
-                devices.append(device)
-    return devices
-
-
 def _discover_active_matched_rails(primary_device: str) -> list[str]:
     """Discover active HCAs in the primary's numbered device-name family."""
     family = re.fullmatch(r"(.*\D)(\d+)", primary_device)
@@ -306,10 +256,10 @@ def _discover_active_matched_rails(primary_device: str) -> list[str]:
         )
     pattern = re.compile(re.escape(family[1]) + r"(\d+)")
     try:
-        devices = list(_IB_SYSFS_ROOT.iterdir())
+        devices = list(mooncake_hca.IB_SYSFS_ROOT.iterdir())
     except OSError as exc:
         raise ValueError(
-            f"Cannot discover RDMA HCAs in {_IB_SYSFS_ROOT}; "
+            f"Cannot discover RDMA HCAs in {mooncake_hca.IB_SYSFS_ROOT}; "
             "set ATOM_MOONCAKE_MATCHED_RAILS to an explicit HCA list"
         ) from exc
 
@@ -355,7 +305,7 @@ def _resolve_matched_rails(
             )
         rails = _discover_active_matched_rails(ib_devices[0])
     else:
-        rails = _parse_ib_devices(value)
+        rails = mooncake_hca.parse_ib_devices(value)
     _validate_matched_rails(protocol, ib_devices, rails)
     return rails
 
@@ -373,36 +323,11 @@ def _validate_matched_rails(
             "disable ib_enable_alternate_hca and use at most one ib_device"
         )
     if ib_devices[0] not in matched_rails or any(
-        not _ib_device_exists(device) for device in matched_rails
+        not mooncake_hca.ib_device_exists(device) for device in matched_rails
     ):
         raise ValueError(
             "Matched rails must name existing local HCAs including the primary HCA"
         )
-
-
-def _select_ib_device(
-    protocol: str, configured_device: str, phys_idx: int | None
-) -> str:
-    """Resolve the Mooncake device filter without enabling RDMA for TCP.
-
-    Mooncake's TCP transport requires an empty device list. Passing a usable
-    HCA alongside ``protocol=tcp`` allows the transfer engine to activate RDMA
-    as an alternate path, which violates the caller's explicit transport
-    choice. RDMA-family transports retain the existing configured/automatic
-    device selection.
-    """
-    return ",".join(_select_ib_devices(protocol, configured_device, phys_idx))
-
-
-def _configure_mooncake_transport(protocol: str) -> None:
-    """Make Mooncake honor ATOM's explicit transport selection.
-
-    Legacy TransferEngine builds auto-discover installed HCAs independently
-    of the device filter. ``MC_FORCE_TCP`` is Mooncake's supported override
-    for preventing that implicit RDMA transport from being installed.
-    """
-    if protocol.strip().lower() == "tcp":
-        os.environ["MC_FORCE_TCP"] = "true"
 
 
 # ZMQ side-channel message types
@@ -501,9 +426,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
 
-        # Pending requests: req_id -> (Sequence, block_table)
-        self._reqs_need_recv: dict[ReqId, tuple[Any, list[int]]] = {}
-        self._reqs_need_save: dict[ReqId, tuple[Any, list[int]]] = {}
+        # Pending requests: req_id -> (Sequence, block ids, state slot).
+        # Recv and chunked save entries hold the full block table; build_connector_meta
+        # trims chunked saves to the prompt's pages (_prompt_block_ids). A non-chunked
+        # save is queued already trimmed.
+        self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
+        self._reqs_need_save: dict[ReqId, tuple[Any, list[int], int]] = {}
 
         # Source-block ownership: the scheduler frees a finished request's HBM
         # only once every connector stops claiming it. Claimed in
@@ -589,12 +517,22 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         params = seq.kv_transfer_params or {}
 
-        if params.get("do_remote_prefill") and not getattr(
-            seq, "kv_async_tagged", False
-        ):
+        if params.get("do_remote_prefill"):
             return len(seq.prompt_token_ids), True
 
         return 0, False
+
+    def _prompt_block_ids(self, seq: Sequence, block_ids: list[int]) -> list[int]:
+        """The pages of `block_ids` that hold `seq`'s prompt, all D allocates.
+
+        P can hold more: MTP lookahead pages, and with deferred output the page
+        a finished prefill's one extra step takes when the prompt fills its
+        last page. D computes the first token's KV itself, and the producer
+        aborts the send unless D's destination page count equals
+        ceil(source pages / src_block_skip_factor).
+        """
+        page_tokens = self.block_size * self.dcp_size
+        return block_ids[: -(-seq.num_prompt_tokens // page_tokens)]
 
     def build_connector_meta(self) -> ConnectorMetadata:
         # Sweep even behind a capacity-blocked head, and on idle PP ticks.
@@ -623,12 +561,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             assert req.kv_transfer_params is not None
             req.kv_transfer_params["local_slot_index"] = slot_idx
             if req.kv_transfer_params.get("chunked_transfer"):
-                # MTP owns lookahead pages beyond the prompt on P. D reserves
-                # only prompt pages; keep the extra pages pinned on the sequence
-                # but leave them out of both initial and final transfer metadata.
-                page_tokens = self.block_size * self.dcp_size
-                prompt_blocks = (req.num_prompt_tokens + page_tokens - 1) // page_tokens
-                block_ids = block_ids[:prompt_blocks]
+                # Pages past the prompt stay pinned on the sequence, but out
+                # of both initial and final transfer metadata.
+                block_ids = self._prompt_block_ids(req, block_ids)
             meta.add_new_req_to_save(
                 request_id=req_id,
                 local_block_ids=block_ids,
@@ -805,6 +740,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             seq.kv_transfer_params_output = None
             return
 
+        # On D the live table, only copied into the output below; P queues a
+        # list of its own.
+        prefill_block_ids = seq.block_table
+        if self.is_producer:
+            prefill_block_ids = self._prompt_block_ids(seq, list(prefill_block_ids))
+
         # Claim iff we will send: the same `do_remote_decode` gate that fills
         # `_reqs_need_save`.
         if self.is_producer and (getattr(seq, "kv_transfer_params", None) or {}).get(
@@ -817,7 +758,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             # aborted load releases the allocation.
             self._reqs_need_save[seq.id] = (
                 seq,
-                list(seq.block_table),
+                prefill_block_ids,
                 seq.state_slot,
             )
 
@@ -830,7 +771,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         seq.kv_transfer_params_output = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
-            "remote_block_ids": list(seq.block_table),
+            "remote_block_ids": list(prefill_block_ids),
             # The consumer's SWA ring slot; the producer keys the SWA region
             # transfer by it. Empty for backends with no SWA state.
             "remote_swa_block_ids": _swa_ring_ids(seq),
@@ -978,9 +919,36 @@ class _UnitPlan:
     """Where a producer's PAGE regions land on one consumer rank."""
 
     cmap: list[int]
-    # Per region, when cutting heads: (consumer block bytes, slice rows).
-    cuts: list[tuple[int, np.ndarray]] | None
+    # Per region, when cutting heads: (consumer block bytes, slice rows, their
+    # staged gather).
+    cuts: list[tuple[int, np.ndarray, GatherLayout]] | None
     num_consumer_regions: int = 0
+
+
+@dataclass
+class _PendingHandoff:
+    """A chunked receive's prefill handoff, which every PP stage must agree on."""
+
+    metadata: dict | None = None
+    failed: bool = False
+    # A landing receive settles in LandingReceiver, outside the write-done
+    # tables, so its stages are counted here before their handoffs fold in.
+    landing_nonce: int | None = None
+    expected: int = 0
+    stages: set[int] = field(default_factory=set)
+
+    def fold(self, req_id: ReqId, success: bool, handoff: dict | None) -> bool:
+        """Fold one stage's result in; returns whether the receive still holds."""
+        if success:
+            try:
+                PrefillHandoff.from_wire(req_id, handoff)
+            except (TypeError, ValueError):
+                success = False
+        if not success or (self.metadata is not None and self.metadata != handoff):
+            self.failed = True
+        else:
+            self.metadata = handoff
+        return not self.failed
 
 
 class _RdmaBatch:
@@ -1092,39 +1060,25 @@ class MooncakeConnector(KVConnectorBase):
         # Determine which RDMA device this TP rank should use. TCP is
         # intentionally initialized with an empty device filter so Mooncake
         # cannot activate an available HCA as an alternate path.
-        # AMD GPU nodes pair GPU N with NIC N, but the HCA name is cluster
-        # dependent: Spur MI350 exposes ionic_N while older setups used rdmaN.
-        # By default, register only with the local NIC. Alternate-HCA mode
-        # registers a single engine on multiple NICs. On rail-isolated fabrics,
+        # By default, register only with the GPU's PCIe-local NIC. Alternate-HCA
+        # mode registers a single engine on multiple NICs. On rail-isolated fabrics,
         # matched-rail mode instead selects a single-HCA engine per request.
-        _configure_mooncake_transport(self.protocol)
-        configured_ib_device = kv_transfer_config.get(
-            "ib_device", ""
-        ) or os.environ.get("ATOM_MOONCAKE_IB_DEVICE", "")
+        mooncake_hca.configure_transport(self.protocol)
+        configured_ib_device = (
+            kv_transfer_config.get("ib_device", "") or envs.ATOM_MOONCAKE_IB_DEVICE
+        )
         enable_alternate_hca = bool(
             kv_transfer_config.get("ib_enable_alternate_hca", False)
         )
         hca_count = int(kv_transfer_config.get("ib_hca_count", 8))
-        phys_idx: int | None = None
+        gpu_bdf: str | None = None
         if self.protocol.strip().lower() != "tcp" and not configured_ib_device:
-            visible_idx = torch.cuda.current_device()
-            # ROCR first, for the reason in numa_utils._physical_index: it
-            # filters before HIP, so a ROCR-only mask must not fall through to
-            # the identity mapping.
-            visible_env = (
-                os.environ.get("ROCR_VISIBLE_DEVICES")
-                or os.environ.get("HIP_VISIBLE_DEVICES")
-                or os.environ.get("CUDA_VISIBLE_DEVICES")
-            )
-            if visible_env:
-                visible_list = [d for d in visible_env.split(",") if d != ""]
-                phys_idx = int(visible_list[visible_idx])
-            else:
-                phys_idx = visible_idx
-        ib_devices = _select_ib_devices(
+            # The GPU this rank drives, whatever *_VISIBLE_DEVICES masks it.
+            gpu_bdf = gpu_pci_bdf(torch.cuda.current_device())
+        ib_devices = mooncake_hca.select_ib_devices(
             self.protocol,
             configured_ib_device,
-            phys_idx,
+            gpu_bdf,
             enable_alternate_hca=enable_alternate_hca,
             hca_count=hca_count,
         )
@@ -1141,11 +1095,9 @@ class MooncakeConnector(KVConnectorBase):
             logger.info("Mooncake TCP selected; RDMA device selection is disabled")
         elif not configured_ib_device:
             logger.info(
-                "Auto-selecting RDMA devices %s for physical GPU %d "
-                "(visible_idx=%d, tp_rank=%d)",
+                "Auto-selecting RDMA devices %s for GPU %s (tp_rank=%d)",
                 ib_device,
-                phys_idx,
-                visible_idx,
+                gpu_bdf,
                 self.tp_rank,
             )
 
@@ -1200,7 +1152,7 @@ class MooncakeConnector(KVConnectorBase):
         self._block_region_roles: list[str | None] = []
         # Per PAGE region: its head runs, and its spec where the backend names
         # its units (MHA); `_unit_layout` is the three packed for a producer.
-        self._block_head_major_runs: tuple[tuple[int, int] | None, ...] = ()
+        self._block_head_major_runs: tuple[tuple[int, tuple[int, ...]] | None, ...] = ()
         self._block_unit_specs: tuple[PageUnitSpec, ...] | None = None
         self._unit_layout: bytes | None = None
         self._unit_plans: dict[tuple, _UnitPlan] = {}
@@ -1241,6 +1193,7 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_staging_slots = SlotPool()
         self._kv_source_views = {}
         self._kv_staging_reserve = staging_reserve_bytes(config)
+        self._page_staging_enabled = minimax_page_staging(config)
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
         self._landing_spec = landing_spec(config)
@@ -1267,7 +1220,7 @@ class MooncakeConnector(KVConnectorBase):
         self._retired_chunked_transfers: OrderedDict[ReqId, None] = OrderedDict()
         self._pending_chunked_requests: list[tuple[dict, float]] = []
         self._received_handoffs: dict[ReqId, PrefillHandoff] = {}
-        self._pending_handoffs: dict[ReqId, dict] = {}
+        self._pending_handoffs: dict[ReqId, _PendingHandoff] = {}
         self._chunked_admissions: dict[ReqId, TransferId] = {}
         self._admission_results: set[ConnectorCompletion] = set()
         self._transfer_refcount: dict[ReqId, int] = {}
@@ -1399,25 +1352,14 @@ class MooncakeConnector(KVConnectorBase):
         block/slot reaches; that degenerate case is logged and left unaligned.
         """
         mc = self._MAX_RDMA_CHUNK_BYTES
-        sizes: list[int] = []
-        offset = 0
-        while offset < total_bytes:
-            remaining = total_bytes - offset
-            chunk = min(mc, remaining)
-            if chunk < remaining and unit_bytes > 0:
-                aligned = chunk - (chunk % unit_bytes)
-                if aligned > 0:
-                    chunk = aligned
-                else:
-                    logger.warning(
-                        "RDMA unit_bytes=%d exceeds max chunk %d; a block will "
-                        "straddle an MR boundary and its transfer may fail",
-                        unit_bytes,
-                        mc,
-                    )
-            sizes.append(chunk)
-            offset += chunk
-        return sizes
+        if total_bytes > mc and unit_bytes > mc:
+            logger.warning(
+                "RDMA unit_bytes=%d exceeds max chunk %d; a block will "
+                "straddle an MR boundary and its transfer may fail",
+                unit_bytes,
+                mc,
+            )
+        return KVTransferRegion.chunk_sizes(total_bytes, unit_bytes, mc)
 
     @classmethod
     def kv_budget_reserve_bytes(cls, config) -> int:
@@ -1703,15 +1645,19 @@ class MooncakeConnector(KVConnectorBase):
         eligible = {
             i: view
             for i, (region, view) in enumerate(zip(tt.block_regions, views))
-            if region.semantic_role == MLA_KV_ROLE
+            if (self._page_staging_enabled or region.semantic_role == MLA_KV_ROLE)
             and view.is_cuda
             and view.dtype == torch.uint8
             and view.is_contiguous()
         }
-        if not eligible:
+        if not eligible or (self._page_staging_enabled and len(eligible) != len(views)):
             return None
         widest = max(tt.block_regions[i].unit_bytes for i in eligible)
-        slot_bytes = max(widest, STAGING_SLOT_BYTES // widest * widest)
+        slot_bytes = (
+            STAGING_SLOT_BYTES
+            if self._page_staging_enabled
+            else max(widest, STAGING_SLOT_BYTES // widest * widest)
+        )
         slots = staging_slot_count(
             self._num_send_workers, slot_bytes, reserve_bytes=self._kv_staging_reserve
         )
@@ -1722,14 +1668,21 @@ class MooncakeConnector(KVConnectorBase):
         )
         self._kv_staging_slots = SlotPool(slots)
         self._kv_source_views = eligible
+        hint = (
+            "Only transfers to TP-sharded decode ranks use it; set "
+            "ATOM_PD_MINIMAX_LANDING=0 if no decode is TP-sharded"
+            if self._page_staging_enabled
+            else "Only transfers to DCP decode ranks use it; set "
+            "ATOM_PD_MLA_STAGING=0 if no decode runs DCP"
+        )
         logger.info(
             "PD KV staging: %d slots x %.1f MiB for %d regions, %d send workers, "
-            "held back from the KV cache. Only transfers to DCP decode ranks use "
-            "it; set ATOM_PD_MLA_STAGING=0 if no decode runs DCP",
+            "held back from the KV cache. %s",
             slots,
             slot_bytes / (1 << 20),
             len(eligible),
             self._num_send_workers,
+            hint,
         )
         return KVTransferRegion(
             base_addr=self._kv_staging.data_ptr(),
@@ -1743,7 +1696,9 @@ class MooncakeConnector(KVConnectorBase):
         if spec is None or self._has_slot_regions:
             return None
         regions = [
-            i for i, role in enumerate(self._block_region_roles) if role == MLA_KV_ROLE
+            i
+            for i, role in enumerate(self._block_region_roles)
+            if spec.wire_layout == PAGE_UNITS or role == MLA_KV_ROLE
         ]
         if not regions:
             return None
@@ -1760,15 +1715,23 @@ class MooncakeConnector(KVConnectorBase):
             finish=self._complete_recv,
             table_segments=spec.table_segments,
         )
+        hint = (
+            "Only TP1 MiniMax-M3 prefills land; set ATOM_PD_MINIMAX_LANDING=0 if "
+            "none does"
+            if spec.wire_layout == PAGE_UNITS
+            else "Only non-DCP MLA prefills with MLA staging on land; set "
+            "ATOM_PD_MLA_LANDING=0 if none does"
+        )
         logger.info(
             "PD KV landing: %d slots x %.1f MiB for %d regions, %s, %d units/PAGE, "
-            "held back from the KV cache. Only non-DCP MLA prefills with MLA "
-            "staging on land; set ATOM_PD_MLA_LANDING=0 if none does",
+            "chunk=%s, held back from the KV cache. %s",
             LANDING_POOL_SLOTS,
             LANDING_SLOT_BYTES / (1 << 20),
             len(regions),
             spec.wire_layout,
             spec.units_per_page,
+            spec.supports_chunks,
+            hint,
         )
         return receiver
 
@@ -2094,10 +2057,24 @@ class MooncakeConnector(KVConnectorBase):
             # landing partition it may write (see landing.py).
             stage_requests: dict[int, bytes] = {}
             landing = self._landing
-            if landing is not None and not meta.chunked_transfer:
+            if landing is not None and (
+                not meta.chunked_transfer
+                or (
+                    self._landing_spec is not None
+                    and self._landing_spec.supports_chunks
+                )
+            ):
                 for stage, addr in stage_addrs.items():
                     advertised = landing.advertise(addr, remote_pp_size)
                     if advertised is not None:
+                        if (
+                            self._landing_spec is not None
+                            and self._landing_spec.wire_layout != TOKEN_UNITS
+                        ):
+                            advertised = {
+                                **advertised,
+                                "layout": self._landing_spec.wire_layout,
+                            }
                         stage_requests[stage] = msgpack.dumps(
                             {**request_body, "mla_landing": advertised}
                         )
@@ -2108,6 +2085,11 @@ class MooncakeConnector(KVConnectorBase):
             # reclaim them. A landing request settles in the receiver instead
             # of the write-done tables.
             if stage_requests:
+                if meta.chunked_transfer:
+                    with self._completion_lock:
+                        self._pending_handoffs[req_id] = _PendingHandoff(
+                            landing_nonce=write_nonce, expected=remote_pp_size
+                        )
                 landing.begin(req_id, write_nonce, dst_block_ids, stage_addrs)
             else:
                 with self._completion_lock:
@@ -2115,10 +2097,7 @@ class MooncakeConnector(KVConnectorBase):
                     self._pending_recv_nonce[req_id] = write_nonce
                     self._pending_recv_stall_watch[req_id] = time.monotonic()
                     if meta.chunked_transfer:
-                        self._pending_handoffs[req_id] = {
-                            "failed": False,
-                            "metadata": None,
-                        }
+                        self._pending_handoffs[req_id] = _PendingHandoff()
             self._pending_recv.add(req_id)
             # Only delta blocks need fencing; reused prefix blocks are coherent.
             self._pending_recv_blocks[req_id] = list(dst_block_ids)
@@ -2432,6 +2411,22 @@ class MooncakeConnector(KVConnectorBase):
                             request_data.get("consumer_host"),
                             request_data.get("consumer_rpc_port"),
                         )
+                        landing = request_data.get("mla_landing")
+                        if landing is not None:
+                            # Adopt the partition before any worker needs it,
+                            # chunked PAGE transfers included.
+                            try:
+                                self._landing_credits.sync(
+                                    f"{request_data['consumer_host']}:"
+                                    f"{request_data['consumer_rpc_port']}",
+                                    landing,
+                                )
+                            except Exception:
+                                # Not adopted: the transfer finds no credit and
+                                # stages its units, or fails on the same field.
+                                logger.exception(
+                                    "[PRODUCER] adopting a landing partition failed"
+                                )
                         if request_data.get("chunked_transfer"):
                             with self._completed_prefills_lock:
                                 self._pending_chunked_requests.append(
@@ -2439,21 +2434,6 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             self._dispatch_ready_chunked_requests()
                         else:
-                            landing = request_data.get("mla_landing")
-                            if landing is not None:
-                                # Adopt the partition before any worker needs it.
-                                try:
-                                    self._landing_credits.sync(
-                                        f"{request_data['consumer_host']}:"
-                                        f"{request_data['consumer_rpc_port']}",
-                                        landing,
-                                    )
-                                except Exception:
-                                    # Not adopted: the transfer finds no credit and
-                                    # stages its MLA rows, or fails on the same field.
-                                    logger.exception(
-                                        "[PRODUCER] adopting a landing partition failed"
-                                    )
                             self._send_executor.submit(
                                 self._execute_transfer, request_data
                             )
@@ -2941,6 +2921,7 @@ class MooncakeConnector(KVConnectorBase):
                 chunk_dst_block_ids = dst_block_ids[
                     dst_block_offset : dst_block_offset + num_chunk_dst_blocks
                 ]
+                request_data["_transfer_dst_offset"] = dst_block_offset
                 if has_slots:
                     ok = self._execute_block_slot_transfer(
                         request_data,
@@ -3131,7 +3112,8 @@ class MooncakeConnector(KVConnectorBase):
         """Pair our units with consumer rank `rank` of `tp` by spec, and cut
         heads where that rank holds fewer than we do."""
         specs = [PageUnitSpec(*unit[:5]) for unit in layout]
-        runs = [None if unit[5] is None else tuple(unit[5]) for unit in layout]
+        # msgpack hands back lists; head runs compare as `(heads, widths)` tuples.
+        runs = [None if u[5] is None else (u[5][0], tuple(u[5][1])) for u in layout]
         widths = [unit[6] for unit in layout]
         end = None
         if self.pp_rank < self.pp_size - 1:
@@ -3152,15 +3134,13 @@ class MooncakeConnector(KVConnectorBase):
                 f"DCP; got producer TP {self.tp_size} DCP {self.dcp_size}, "
                 f"consumer TP {tp} DCP {dcp}"
             )
-        cuts = [
-            (
-                widths[c],
-                consumer_head_slices(
-                    ours[i][1], widths[c], ours[i][0], runs[c], rank, tp, str(specs[c])
-                ),
+        cuts = []
+        for i, c in enumerate(cmap):
+            rows = consumer_head_slices(
+                ours[i][1], widths[c], ours[i][0], runs[c], rank, tp, str(specs[c])
             )
-            for i, c in enumerate(cmap)
-        ]
+            gather = GatherLayout.from_slices(ours[i][1], widths[c], rows)
+            cuts.append((widths[c], rows, gather))
         return _UnitPlan(cmap, cuts, len(specs))
 
     def _consumer_dcp_plan(
@@ -3289,6 +3269,21 @@ class MooncakeConnector(KVConnectorBase):
 
         staged_regions: list[tuple[int, int, int]] = []
         staged_token_regions: list[int] = []
+        # `plan` already holds the validated head cuts; stage them as whole
+        # destination PAGEs, or write them with the descriptors below.
+        if (
+            plan.cuts is not None
+            and self._kv_staging is not None
+            and kv_cache_ready_event is not None
+        ):
+            return self._execute_staged_transfer(
+                request_data,
+                target,
+                self._make_page_plan(request_data, plan, src_block_ids, dst_block_ids),
+                req_id,
+                kv_cache_ready_event,
+                engine=engine,
+            )
         source_blocks = np.asarray(src_block_ids, dtype=np.int64)
         destination_blocks = np.asarray(dst_block_ids, dtype=np.int64)
         for region_idx in range(num_regions):
@@ -3298,7 +3293,7 @@ class MooncakeConnector(KVConnectorBase):
             role = self._block_region_roles[region_idx]
             if plan.cuts is not None:
                 # Write this consumer's heads of every head-major run.
-                dst_bpb, cuts = plan.cuts[region_idx]
+                dst_bpb, cuts, _ = plan.cuts[region_idx]
                 src = source_blocks[:, None] * bpb + cuts[:, 0]
                 dst = destination_blocks[:, None] * dst_bpb + cuts[:, 1]
                 if not batch.add(
@@ -3403,6 +3398,28 @@ class MooncakeConnector(KVConnectorBase):
                         return False
         return True
 
+    def _make_page_plan(
+        self,
+        request: dict,
+        plan: _UnitPlan,
+        src_pages: list[int],
+        dst_pages: list[int],
+    ) -> TransferPlan:
+        """`plan`'s head cuts as one staged write of whole destination PAGEs."""
+        bases = request["consumer_base_addrs"]
+        return self._check_staging_sources(
+            page_transfer_plan(
+                [
+                    PlannedRegion(region, consumer, bases[consumer], gather)
+                    for region, (consumer, (_, _, gather)) in enumerate(
+                        zip(plan.cmap, plan.cuts)
+                    )
+                ],
+                src_pages,
+                dst_pages,
+            )
+        )
+
     def _make_staging_plan(
         self,
         request: dict,
@@ -3430,10 +3447,6 @@ class MooncakeConnector(KVConnectorBase):
             )
         plan = build_transfer_plan(
             TransferTopology(
-                source_tp=self.tp_size,
-                source_dcp=self.dcp_size,
-                target_tp=request.get("consumer_tp_size", self.tp_size),
-                target_tp_rank=request.get("consumer_tp_rank", 0),
                 target_dcp=request.get("consumer_dcp_size", 1),
                 target_dcp_rank=request.get("consumer_dcp_rank", 0),
                 interleave=request.get("consumer_dcp_interleave", 1),
@@ -3444,6 +3457,10 @@ class MooncakeConnector(KVConnectorBase):
             self.block_size,
             token_ownership=token_ownership,
         )
+        return self._check_staging_sources(plan)
+
+    def _check_staging_sources(self, plan: TransferPlan) -> TransferPlan:
+        """`plan`, once every source unit it gathers is inside its staged view."""
         last_source_unit = int(plan.source_units.max(initial=-1))
         for region in plan.regions:
             view = self._kv_source_views[region.source_region]
@@ -3529,7 +3546,10 @@ class MooncakeConnector(KVConnectorBase):
                                         "pp_rank": self.pp_rank,
                                         "seq": seq,
                                         "slot": credit,
-                                        "items": plan.ready_items(items),
+                                        "items": plan.ready_items(
+                                            items,
+                                            request.get("_transfer_dst_offset", 0),
+                                        ),
                                     }
                                 ),
                             ],
@@ -4333,6 +4353,20 @@ class MooncakeConnector(KVConnectorBase):
         window fail it (``_expire_pending_recvs``).
         """
         landing = self._landing
+        if landing is not None:
+            with self._completion_lock:
+                pending = self._pending_handoffs.get(req_id)
+                if pending is not None and pending.landing_nonce is not None:
+                    # Fold the handoff in before the receiver hears of the
+                    # stage: a misrouted or repeated one must not count.
+                    if (
+                        pending.landing_nonce != write_nonce
+                        or not 0 <= pp_rank < pending.expected
+                        or pp_rank in pending.stages
+                    ):
+                        return False
+                    pending.stages.add(pp_rank)
+                    success = pending.fold(req_id, success, handoff)
         if landing is not None and landing.stage_done(
             req_id, pp_rank, write_nonce, success, landed_slots
         ):
@@ -4353,30 +4387,18 @@ class MooncakeConnector(KVConnectorBase):
                 return False
             pending_handoff = self._pending_handoffs.get(req_id)
             if pending_handoff is not None:
-                if success:
-                    try:
-                        PrefillHandoff.from_wire(req_id, handoff)
-                    except (TypeError, ValueError):
-                        success = False
-                        handoff = None
                 stages = self._pending_recv_stages.setdefault(req_id, set())
-                stage = (pp_rank, tp_rank)
                 if not 0 <= pp_rank < expected or any(
                     rank[0] == pp_rank for rank in stages
                 ):
                     return False
-                stages.add(stage)
-                pending_handoff["failed"] |= not success or handoff is None
-                if handoff is not None:
-                    previous = pending_handoff["metadata"]
-                    if previous is not None and previous != handoff:
-                        pending_handoff["failed"] = True
-                    pending_handoff["metadata"] = handoff
+                stages.add((pp_rank, tp_rank))
+                pending_handoff.fold(req_id, success, handoff)
                 # A failure cannot let D reuse memory while another PP stage
                 # still writes it. Wait for every stage's terminal result.
                 if len(stages) < expected:
                     return False
-                success = not pending_handoff["failed"]
+                success = not pending_handoff.failed
             if not success:
                 self._pending_recv_failed.add(req_id)
             stages = self._pending_recv_stages.setdefault(req_id, set())
@@ -4552,7 +4574,7 @@ class MooncakeConnector(KVConnectorBase):
                 self._blocks_pending_fence.extend(dst_blocks)
         with self._completion_lock:
             if pending_handoff is not None:
-                info = pending_handoff["metadata"]
+                info = pending_handoff.metadata
                 self._received_handoffs[req_id] = PrefillHandoff.from_wire(req_id, info)
             self.done_recving.add(req_id)
             self._pending_recv.discard(req_id)
