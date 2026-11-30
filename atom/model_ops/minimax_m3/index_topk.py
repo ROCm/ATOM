@@ -1264,6 +1264,19 @@ def _launch_parallel_prefill_selector(
     )
 
 
+def _prefill_merge_size(num_partial: int) -> int:
+    """The merge width: the next power of four from 256 that holds every list
+    entry. ``MERGE_SIZE`` is a compile-time constant, so a power-of-two width
+    compiled a kernel for each new one as contexts grew (num_partial rises with
+    the context and 4x with the 256-block selector tile); the wider tile reads
+    only padding (masked to key 0, below every real key), so the top-k is the
+    same bit for bit."""
+    size = 256
+    while size < num_partial:
+        size *= 4
+    return size
+
+
 def _launch_prefill_merge(
     partial_keys,
     topk_idx,
@@ -1300,7 +1313,7 @@ def _launch_prefill_merge(
         NUM_KV_HEADS=num_idx_heads,
         SPARSE_BLOCK=SPARSE_BLOCK_SIZE,
         BLOCK_SIZE_T=triton.next_power_of_2(topk),
-        MERGE_SIZE=triton.next_power_of_2(num_partial),
+        MERGE_SIZE=_prefill_merge_size(num_partial),
         pages_per_block=pages_per_block,
         block_page_stride=block_page_stride,
         CHUNK_BLOCKS=chunk_blocks,
