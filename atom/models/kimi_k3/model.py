@@ -179,8 +179,10 @@ _RMS_FUSABLE_QUANT_TYPES = (
 )
 
 
-# Legacy TP8 threshold; the current runtime crossover remains unqualified.
-_KDA_IN_PROJ_SPLIT_MIN_TOKENS = 8192
+# gfx950/AITER g898, TP8-local N6284/K7168, complete projection arms:
+# Split latency: 12K +4.41%, 16K -17.98%, 32K -0.53% (near-flat).
+# One 16K floor excludes the 12K regression, foregoing the measured 8K win.
+_KDA_IN_PROJ_SPLIT_MIN_TOKENS = 16384
 
 
 def _is_e8m0_blockscale(
@@ -1259,10 +1261,10 @@ class KimiKDAAttention(nn.Module):
         the same launch.
 
         Fused output width is ``4*local_proj + num_local_heads + head_dim``. The
-        two small tails (``b`` = num_local_heads, ``f_a`` = head_dim) make N a
-        non-multiple of the GEMM tile, so the fused shape may fall back to an
-        untuned tgemm config until one is tuned for it; the saved launches
-        dominate on the launch-bound decode path.
+        two small tails (``b`` = num_local_heads, ``f_a`` = head_dim) make N
+        non-tile-aligned. AITER can tune the fused shape to torch while the
+        aligned main rows can use its plain gfx950 BF16 ASM GEMM. Splitting
+        exposes that aligned width; small steps keep the fused launch savings.
 
         Assumes bf16 (unquantized) attention weights, which the Kimi-K3
         checkpoint guarantees (``re:.*self_attn.*`` is in the quant ignore
@@ -1316,18 +1318,21 @@ class KimiKDAAttention(nn.Module):
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         # Keep wrappers/subclasses outside the inherited native-only scope.
+        if type(self) is not __class__:
+            return False
+        qkvg_rows = 4 * self.local_proj_size
+        weight = self.in_proj.weight
         return (
-            type(self) is __class__
             # Child post-load hooks may quantize the fused BF16 weight later.
-            and effective_layer_quant(self.in_proj.quant_config, self.in_proj.prefix)[0]
+            effective_layer_quant(self.in_proj.quant_config, self.in_proj.prefix)[0]
             == QuantType.No
-            and self.tp_size == 8
-            and self.hidden_size == 7168
-            and self.local_proj_size == 1536
-            and self.num_local_heads == 12
-            and self.head_dim == 128
-            and self.in_proj.weight.dtype == torch.bfloat16
-            and self.in_proj.weight.shape == (6284, 7168)
+            and weight.dtype == torch.bfloat16
+            and weight.shape
+            == (qkvg_rows + self.num_local_heads + self.head_dim, self.hidden_size)
+            # Target the tuned gfx950 256x256 BF16 ASM tile: N256 and K64.
+            and qkvg_rows % 256 == 0
+            and weight.shape[0] % 256 != 0
+            and weight.shape[1] % 64 == 0
             and get_gfx_runtime() == "gfx950"
         )
 

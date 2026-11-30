@@ -31,11 +31,13 @@ def modules():
         ({}, "gfx950", True),
         ({}, "gfx942", False),
         ({}, "gfx1250", False),
-        ({"tp_size": 4}, "gfx950", False),
-        ({"hidden_size": 4096}, "gfx950", False),
-        ({"local_proj_size": 3072}, "gfx950", False),
-        ({"num_local_heads": 24}, "gfx950", False),
-        ({"head_dim": 64}, "gfx950", False),
+        ({"tp_size": 4, "num_local_heads": 24}, "gfx950", True),
+        ({"hidden_size": 4096}, "gfx950", True),
+        ({"num_local_heads": 16}, "gfx950", True),
+        ({"head_dim": 64}, "gfx950", True),
+        ({"num_local_heads": 3, "head_dim": 32}, "gfx950", False),
+        ({"num_local_heads": 128}, "gfx950", False),
+        ({"hidden_size": 7170}, "gfx950", False),
         ({"dtype": torch.float16}, "gfx950", False),
         ({"dtype": torch.float32}, "gfx950", False),
         ({"shape": (6285, 7168)}, "gfx950", False),
@@ -49,7 +51,7 @@ def modules():
         ({"online_type": "per_1x32"}, "gfx950", False),
     ],
 )
-def test_only_supported_native_geometry_is_enabled(
+def test_split_admission_uses_native_tile_geometry(
     modules, monkeypatch, override, arch, accepted
 ):
     cls = (
@@ -68,11 +70,11 @@ def test_only_supported_native_geometry_is_enabled(
     for name, value in {
         "tp_size": 8,
         "hidden_size": 7168,
-        "local_proj_size": 1536,
         "num_local_heads": 12,
         "head_dim": 128,
     }.items():
         setattr(attn, name, override.get(name, value))
+    attn.local_proj_size = attn.num_local_heads * attn.head_dim
     # Parent KDA fuses BF16 before the child can apply its online target.
     quant_config = None
     prefix = "layers.0.self_attn.in_proj"
@@ -100,7 +102,13 @@ def test_only_supported_native_geometry_is_enabled(
         prefix=prefix,
         weight=SimpleNamespace(
             dtype=override.get("dtype", torch.bfloat16),
-            shape=override.get("shape", (6284, 7168)),
+            shape=override.get(
+                "shape",
+                (
+                    4 * attn.local_proj_size + attn.num_local_heads + attn.head_dim,
+                    attn.hidden_size,
+                ),
+            ),
         ),
     )
     monkeypatch.setattr(modules.chip, "get_gfx_runtime", lambda: arch)
@@ -245,15 +253,25 @@ def _attention(modules, monkeypatch, tokens):
     return attn, meta, row_views, qualifications
 
 
-@pytest.mark.parametrize("tokens,padded", [(1, 1), (8191, 8192), (8192, 8192)])
+@pytest.mark.parametrize(
+    "tokens,padded",
+    [
+        (1, 1),
+        (8192, 8192),
+        (12288, 12288),
+        (16383, 16384),
+        (16384, 16384),
+        (32768, 32768),
+    ],
+)
 @torch.inference_mode()
 def test_real_prefill_matches_fused_projection(modules, monkeypatch, tokens, padded):
     attn, _, views, qualifications = _attention(modules, monkeypatch, tokens)
     x = torch.randn(padded, HIDDEN).bfloat16()
     got = attn._forward_impl(x)
     weights = [view.weight for view in views if view.calls]
-    assert len(attn.in_proj.calls) == (tokens < 8192)
-    assert len(weights) == (2 if tokens >= 8192 else 0)
+    assert len(attn.in_proj.calls) == (tokens < 16384)
+    assert len(weights) == (2 if tokens >= 16384 else 0)
     if weights:
         assert [tuple(w.shape) for w in weights] == [
             (4 * LP, HIDDEN),
@@ -282,8 +300,8 @@ def test_real_prefill_matches_fused_projection(modules, monkeypatch, tokens, pad
 
 @torch.inference_mode()
 def test_cached_row_views_follow_inplace_weight_updates(modules, monkeypatch):
-    attn, _, views, _ = _attention(modules, monkeypatch, 8192)
-    x = torch.randn(8192, HIDDEN).bfloat16()
+    attn, _, views, _ = _attention(modules, monkeypatch, 16384)
+    x = torch.randn(16384, HIDDEN).bfloat16()
     before = attn._forward_impl(x)
     cached = attn._in_proj_views
     attn.in_proj.weight.add_(0.125)
@@ -300,19 +318,19 @@ def test_cached_row_views_follow_inplace_weight_updates(modules, monkeypatch):
 def test_unsupported_inputs_call_the_original_projection(
     modules, monkeypatch, fallback
 ):
-    attn, meta, views, _ = _attention(modules, monkeypatch, 8192)
-    x = torch.zeros(8193, HIDDEN, dtype=torch.bfloat16)
+    attn, meta, views, _ = _attention(modules, monkeypatch, 16384)
+    x = torch.zeros(16385, HIDDEN, dtype=torch.bfloat16)
     scale = None
     if fallback == "disabled":
         attn._split_in_proj = False
     elif fallback == "decode":
         meta.num_prefills = 0
     elif fallback == "scale":
-        scale = torch.ones(8193, 1)
+        scale = torch.ones(16385, 1)
     elif fallback == "dtype":
         x = x.float()
     elif fallback == "strided":
-        x = torch.zeros(8193, HIDDEN * 2, dtype=torch.bfloat16)[:, ::2]
+        x = torch.zeros(16385, HIDDEN * 2, dtype=torch.bfloat16)[:, ::2]
     calls = []
 
     class ProjectionReached(Exception):
@@ -326,9 +344,9 @@ def test_unsupported_inputs_call_the_original_projection(
     with pytest.raises(ProjectionReached):
         attn._forward_impl(x, scale)
     assert len(calls) == 1 and not any(view.calls for view in views)
-    assert torch.equal(calls[0][0], x[:8192])
+    assert torch.equal(calls[0][0], x[:16384])
     assert calls[0][0].stride() == x.stride()
     if scale is not None:
-        assert torch.equal(calls[0][1], scale[:8192])
+        assert torch.equal(calls[0][1], scale[:16384])
     else:
         assert calls[0][1] is None
