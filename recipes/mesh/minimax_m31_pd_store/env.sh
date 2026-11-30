@@ -1,8 +1,22 @@
 # Shared settings of the M3.1 1P1D recipe, sourced inside each container.
 export MODEL=${MODEL:-/share_nfs/models/amd/MiniMax-M3.1-Flash-Quark-MXFP4}
 # The address on the interface that owns the default route (eno0 on pit2-p03; eno1 is firewalled).
-export NODE_IP=${NODE_IP:-$(ip route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}')}
-NODE_IF=$(ip -o -4 addr show | awk -v ip="${NODE_IP}" '{split($4, a, "/")} a[1] == ip {print $2; exit}')
+# Read with Python's socket calls: the image ships no iproute2. A UDP connect sends nothing; it
+# picks the source address the kernel would route 1.1.1.1 from, as `ip route get` reports it.
+export NODE_IP=${NODE_IP:-$(python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("1.1.1.1", 80))
+print(s.getsockname()[0])')}
+NODE_IF=$(python3 -c 'import fcntl, socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _, name in socket.if_nameindex():
+    try:
+        addr = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))[20:24]
+    except OSError:
+        continue
+    if socket.inet_ntoa(addr) == sys.argv[1]:
+        print(name)
+        break' "${NODE_IP}")
 export ATOM_HOST_IP=${NODE_IP}
 export GLOO_SOCKET_IFNAME=${NODE_IF} MORI_SOCKET_IFNAME=${NODE_IF} NCCL_SOCKET_IFNAME=${NODE_IF}
 # Both roles sit on one node: RCCL needs no IB (its probe of the host's ionic provider can fault).

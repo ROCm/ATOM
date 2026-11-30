@@ -66,8 +66,10 @@ start() {
   done
   local deadline=$((SECONDS + COMPACT_TIMEOUT + 600)) have=0
   while :; do
+    # The master opens its metrics port about a second after its metadata port: a refused
+    # poll reads as no capacity yet, not as a failed start.
     have=$(curl -s --max-time 5 "http://${NODE_IP}:${STORE_METRICS_PORT}/metrics" \
-      | awk '$1 == "master_total_capacity_bytes" {print int($2)}')
+      | awk '$1 == "master_total_capacity_bytes" {print int($2)}' || true)
     [[ -n "${have}" && "${have}" -ge "${want}" ]] && break
     if grep -l -E 'Failed to setup client|Failed to mount|Check failed|FATAL' "${LOG}"/owner*.log 2>/dev/null; then
       echo "[store][FAIL] an owner failed, see ${LOG}" >&2; exit 1
