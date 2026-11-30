@@ -127,7 +127,8 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.shutdown_kv_events()
             self.scheduler.close_kv_connector()
 
-    _pause_wait_refusal = "pipeline parallelism cannot pause with mode='wait'"
+    def _pause_wait_refusal(self) -> str:
+        return "pipeline parallelism cannot pause with mode='wait'"
 
     def pause_generation(
         self,
@@ -144,7 +145,7 @@ class PPEngineCoreProc(EngineCore):
         *deadline*. Only ``mode="keep"``.
         """
         if mode != "keep":
-            raise RuntimeError(self._pause_wait_refusal)
+            raise RuntimeError(self._pause_wait_refusal())
         if not self.is_head:
             return True
         self._generation_paused = True

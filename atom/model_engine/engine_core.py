@@ -544,8 +544,9 @@ class EngineCore:
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
-    # Why this engine class cannot pause with mode="wait" (None: it can).
-    _pause_wait_refusal: str | None = None
+    def _pause_wait_refusal(self) -> str | None:
+        """Why this engine class cannot pause with mode="wait" (None: it can)."""
+        return None
 
     def pause_generation(
         self,
@@ -573,8 +574,8 @@ class EngineCore:
             self._generation_paused = True
             self._pause_id = pause_id if held_by is None else held_by
             return True
-        if self._pause_wait_refusal is not None:
-            raise RuntimeError(self._pause_wait_refusal)
+        if (refusal := self._pause_wait_refusal()) is not None:
+            raise RuntimeError(refusal)
         if self._is_engine_held():
             raise RuntimeError(
                 "the engine is held already (paused, weights offloaded or a weight "
@@ -1587,9 +1588,8 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
-    _pause_wait_refusal = (
-        "a prefill instance of a P/D pair cannot pause with mode='wait'"
-    )
+    def _pause_wait_refusal(self) -> str:
+        return "a prefill instance of a P/D pair cannot pause with mode='wait'"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
 
@@ -1832,9 +1832,8 @@ class DecodeEngineCore(EngineCore):
     - Runs normal CUDA-graph-accelerated decode.
     """
 
-    _pause_wait_refusal = (
-        "a decode instance of a P/D pair cannot pause with mode='wait'"
-    )
+    def _pause_wait_refusal(self) -> str:
+        return "a decode instance of a P/D pair cannot pause with mode='wait'"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment
