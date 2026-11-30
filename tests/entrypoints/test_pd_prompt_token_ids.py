@@ -395,8 +395,8 @@ def test_chunked_transfer_discovery_advertises_pp_and_page_geometry(
         kv_cache_block_size=64,
         decode_context_parallel_size=2,
     )
-    # Router-chunked discovery alone; early handoff (on by default) has its
-    # own coverage in tests/test_pd_early_handoff.py.
+    # Router-chunked discovery alone; early handoff has its own coverage in
+    # tests/test_pd_early_handoff.py.
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
     monkeypatch.setattr(api_server, "_early_handoff_endpoint_cache", [])
     monkeypatch.setattr(api_server, "engine", SimpleNamespace(config=config))
