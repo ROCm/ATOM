@@ -392,7 +392,6 @@ def test_static_contracts_are_checked_once_per_layer(no_launch, monkeypatch):
 
     def static(**kwargs):
         calls.append(kwargs)
-        return None
 
     monkeypatch.setattr(W, "kup_qpe_static_reason", static)
     writer, layer = W.FusedKupQpe(), _layer()
@@ -429,7 +428,9 @@ def test_launch_passes_each_tensor_to_its_kernel_argument(monkeypatch):
     assert torch.equal(seen["q_nope"], q[..., :P].transpose(0, 1))
     assert torch.equal(seen["q_pe"], q[..., P:])
     assert seen["w_k"] is layer.W_K
-    assert seen["k_nope"].shape == (M, 1, L) and torch.equal(seen["k_nope"][:, 0], k_nope)
+    assert seen["k_nope"].shape == (M, 1, L) and torch.equal(
+        seen["k_nope"][:, 0], k_nope
+    )
     assert seen["k_pe"].shape == (M, 1, R) and torch.equal(seen["k_pe"][:, 0], k_rope)
     assert seen["kv_cache"] is kv_view and seen["slot_mapping"] is slots
     assert seen["positions"] is positions and seen["q_out"] is q_out
