@@ -249,6 +249,13 @@ late reply is dropped rather than becoming the next utility caller's answer.
 Worker exceptions are returned as `RpcResult.error`, preserving successful
 rank results as well.
 
+`collective_rpc` runs the `ModelRunner` methods in `COLLECTIVE_RPC_METHODS`, and the
+methods of the model a model class lists in its own class attribute
+`COLLECTIVE_RPC_METHODS`, called as `"model.<method>"` on each rank's `runner.model`
+(`declared_model_method`). The engine core builds no model, so it forwards any
+`model.<identifier>` name and the worker answers, or says the class does not list it.
+`get_worker_capabilities` reports the feature `model_rpc`.
+
 The API is synchronous and intended for control messages, not bulk tensor
 transfer. A target returns plain data -- `None`, `bool`, `int`, `float`, `str`
 and `bytes`, in lists, tuples and dicts -- since its reply is unpickled in

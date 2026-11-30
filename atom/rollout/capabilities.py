@@ -52,6 +52,9 @@ class CapabilityProviderMixin:
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
+        # collective_rpc("model.<method>"): the methods a model class lists in its
+        # COLLECTIVE_RPC_METHODS.
+        features.add("model_rpc")
         # A weight sync that rewrites this model in place (direct, SHM, IPC),
         # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
         # startup, and refuses a sync these rule out with the reason.

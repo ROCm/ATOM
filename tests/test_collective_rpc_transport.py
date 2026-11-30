@@ -1069,3 +1069,83 @@ def test_rpc_output_addr_is_keyword_only_on_the_worker():
         n for n, p in sig.parameters.items() if p.kind is p.VAR_POSITIONAL
     )
     assert names.index("rpc_output_addr") > names.index(var_positional)
+
+
+# ── "model.<method>": the model's own methods, opened by its class ──────────
+
+
+class _Model:
+    COLLECTIVE_RPC_METHODS = frozenset({"rebind", "sees_args"})
+
+    def __init__(self):
+        self.rebound = 0
+
+    def rebind(self):
+        self.rebound += 1
+        return self.rebound
+
+    def sees_args(self, a, b=0):
+        return a + b
+
+    def private_state(self):
+        return "not listed"
+
+
+class _ModelRunner(_Runner):
+    def __init__(self, model):
+        self.model = model
+
+
+def _model_proc():
+    model = _Model()
+    return _proc(runners=[_ModelRunner(model)]), model
+
+
+def test_a_model_method_its_class_lists_runs_on_the_model():
+    proc, model = _model_proc()
+
+    first = proc._run_generic_rpc(
+        proc.runners[0], "model.rebind", (), {}, RpcPayload(request_id="m1")
+    )
+    args = proc._run_generic_rpc(
+        proc.runners[0], "model.sees_args", (2,), {"b": 3}, RpcPayload("m2")
+    )
+
+    assert first.ok and first.value == 1 and model.rebound == 1
+    assert args.ok and args.value == 5
+
+
+def test_a_model_method_its_class_does_not_list_is_refused_with_the_reason():
+    proc, _ = _model_proc()
+
+    out = proc._run_generic_rpc(
+        proc.runners[0], "model.private_state", (), {}, RpcPayload("m3")
+    )
+
+    assert not out.ok
+    assert "_Model does not list 'private_state' in COLLECTIVE_RPC_METHODS" in out.error
+
+
+def test_a_model_without_a_list_opens_nothing():
+    runner = _ModelRunner(SimpleNamespace(rebind=lambda: 1))
+    proc = _proc(runners=[runner])
+
+    out = proc._run_generic_rpc(runner, "model.rebind", (), {}, RpcPayload("m4"))
+
+    assert not out.ok and "does not list 'rebind'" in out.error
+
+
+def test_the_manager_forwards_a_model_name_and_still_refuses_other_unlisted_ones():
+    mgr = _mgr(1)
+    mgr._PUBLIC_RPC_METHODS = COLLECTIVE_RPC_METHODS  # nothing stands in
+
+    _reply(mgr, 0, "mm1", value=7)
+    (reply,) = mgr.collective_rpc("model.rebind", RpcPayload("mm1"), timeout=5)
+    assert reply.value == 7
+    assert mgr.rpc_broadcast_mq.sent, "the worker, which has the model, decides"
+
+    sent = len(mgr.rpc_broadcast_mq.sent)
+    for name in ("model", "model.", "model.not an identifier", "models.rebind"):
+        with pytest.raises(ValueError, match="not open to collective_rpc"):
+            mgr.collective_rpc(name, RpcPayload("mm2"), timeout=5)
+    assert len(mgr.rpc_broadcast_mq.sent) == sent

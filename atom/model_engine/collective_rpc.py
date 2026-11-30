@@ -70,6 +70,33 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
 )
 
 
+# A model class opens methods of its own to collective_rpc by listing them in a class
+# attribute, ``COLLECTIVE_RPC_METHODS``, and they are called as ``"model.<method>"``
+# on every rank's ``runner.model``. The engine core processes build no model, so
+# they cannot check the list: they forward any ``model.<identifier>`` name and the
+# worker, which has the model, answers or refuses it.
+MODEL_RPC_PREFIX = "model."
+
+
+def is_model_rpc_name(name) -> bool:
+    """Whether *name* addresses the model (``"model.<method>"``), not the runner."""
+    return (
+        isinstance(name, str)
+        and name.startswith(MODEL_RPC_PREFIX)
+        and name[len(MODEL_RPC_PREFIX) :].isidentifier()
+    )
+
+
+def declared_model_method(model, name: str):
+    """The bound method ``name`` (``"model.<method>"``) of *model*, or None when the
+    model's class does not list it in ``COLLECTIVE_RPC_METHODS``."""
+    method = name[len(MODEL_RPC_PREFIX) :]
+    # Most models declare none; the attribute is optional by design.
+    if method not in getattr(type(model), "COLLECTIVE_RPC_METHODS", ()):
+        return None
+    return getattr(model, method)
+
+
 def checked_timeout(timeout) -> float:
     """*timeout* in seconds, refusing one no deadline can be built from.
 

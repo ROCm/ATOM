@@ -45,6 +45,8 @@ from atom.model_engine.collective_rpc import (
     RpcResult,
     WeightReloadRefused,
     checked_timeout,
+    declared_model_method,
+    is_model_rpc_name,
     is_plain_rpc_value,
 )
 from atom.utils import (
@@ -393,7 +395,11 @@ class AsyncIOProc:
         instead of the typo.
         """
         try:
-            func = getattr(runner, func_name, None)
+            if is_model_rpc_name(func_name):
+                # "model.<method>": a method the model's class opened to this call.
+                func = declared_model_method(runner.model, func_name)
+            else:
+                func = getattr(runner, func_name, None)
         except Exception as exc:  # noqa: BLE001 - reported to the caller instead
             # getattr's default covers AttributeError only. A non-string name
             # raises TypeError, which would otherwise end this worker's loop.
@@ -401,6 +407,12 @@ class AsyncIOProc:
                 payload,
                 f"cannot look up {func_name!r} on {type(runner).__name__}: "
                 f"{type(exc).__name__}: {exc}",
+            )
+        if func is None and is_model_rpc_name(func_name):
+            return self._failure(
+                payload,
+                f"{type(runner.model).__name__} does not list "
+                f"{func_name[len('model.'):]!r} in COLLECTIVE_RPC_METHODS",
             )
         if func is None:
             return self._failure(
@@ -805,10 +817,15 @@ class AsyncIOProcManager:
         # utility command carried.
         timeout = checked_timeout(timeout)
         if not allow_utility_managed:
-            if func_name not in self._PUBLIC_RPC_METHODS:
+            # A "model.<method>" is the model's to open: the engine core builds no
+            # model, so the worker decides (`declared_model_method`).
+            if func_name not in self._PUBLIC_RPC_METHODS and not is_model_rpc_name(
+                func_name
+            ):
                 raise ValueError(
                     f"{self.label}: {func_name!r} is not open to collective_rpc, "
-                    f"which runs only {sorted(self._PUBLIC_RPC_METHODS)}"
+                    f"which runs only {sorted(self._PUBLIC_RPC_METHODS)} and the "
+                    "'model.<method>' names a model's COLLECTIVE_RPC_METHODS lists"
                 )
         elif func_name in self._PROTOCOL_RPC_NAMES:
             # Each would break the protocol this path goes around. The workers'
