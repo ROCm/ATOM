@@ -31,7 +31,17 @@ import triton.language as tl
 
 from atom.model_ops.triton_fast_launch import FastLaunch
 
+# A program's vocab chunk, and the chunk the noise counters are numbered in:
+# a row's quads are numbered from j * ceil(V / _NOISE_BLOCK) * (_NOISE_BLOCK // 4)
+# whatever the chunk, so every vocab id draws the same noise at any _BLOCK.
 _BLOCK = 4096
+_NOISE_BLOCK = 4096
+_NUM_WARPS = 8
+# Past this many verify rows a launch reads 16K ids a program: a quarter of the
+# programs, each over more ids (measured on gfx1250 at vocab 200064: 46 vs 61 us
+# at 96 rows, 99 vs 151 at 256; byte-identical, the noise being numbered by id).
+_WIDE_BLOCK = 16384
+_WIDE_MIN_ROWS = 16
 _MAX_ROWS = 256
 _KEY_INIT = -(2**63)
 _KEY_INIT_C = tl.constexpr(_KEY_INIT)  # what the kernel resets a row slot to
@@ -48,7 +58,7 @@ def _score_key(score, idx):
     return (hi << 32) | lo
 
 
-@triton.jit(do_not_specialize=["num_tokens", "batch_size", "num_spec_steps", "seed"])
+@triton.jit(do_not_specialize=["num_tokens", "batch_size", "num_spec_steps", "seed", "noise_row"])
 def _spec_verify_kernel(
     logits_ptr,  # [*, V] the step's logits, unit stride along V
     logits_stride,
@@ -69,6 +79,7 @@ def _spec_verify_kernel(
     V,
     seed,
     greedy_eps,
+    noise_row,  # quads a row: ceil(V / _NOISE_BLOCK) * (_NOISE_BLOCK // 4)
     FORCED: tl.constexpr,  # synthetic acceptance: target rows take the argmax
     NEXT_IDS: tl.constexpr,  # write next_ptr (else the caller gathers the next ids)
     GREEDY_NO_NOISE: tl.constexpr,  # greedy rows draw no noise (else every row draws it and greedy rows drop it)
@@ -103,15 +114,15 @@ def _spec_verify_kernel(
             score = x
         else:
             # Gumbel-max: argmax(x / T - log(E)), E ~ Exp(1) = -log(u), u in (0, 1).
-            # Four uniforms a Philox evaluation, one counter per (row, chunk, quad).
-            quad = (j * tl.num_programs(0) + s) * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
+            # Four uniforms a Philox evaluation, one counter per (row, quad of vocab ids).
+            quad = j * noise_row + s * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
             r0, r1, r2, r3 = tl.randint4x(seed, quad)
             r = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (BLOCK,))
             u = ((r >> 8).to(tl.float32) + 0.5) * 5.9604644775390625e-08
             score = x * (1.0 / tl.maximum(t, 1e-5)) - tl.log(-tl.log(u))
     else:
         # rF13b's: every row draws the noise, greedy rows take the logits.
-        quad = (j * tl.num_programs(0) + s) * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
+        quad = j * noise_row + s * (BLOCK // 4) + tl.arange(0, BLOCK // 4)
         r0, r1, r2, r3 = tl.randint4x(seed, quad)
         r = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (BLOCK,))
         u = ((r >> 8).to(tl.float32) + 0.5) * 5.9604644775390625e-08
@@ -247,7 +258,9 @@ def spec_verify(
     next_out = torch.empty(batch_size if next_ids else 1, dtype=torch.int32, device=device)
     forced = cond_rates is not None
     nrows = num_tokens + batch_size
-    grid = (triton.cdiv(V, _BLOCK), nrows)
+    block = _WIDE_BLOCK if nrows > _WIDE_MIN_ROWS else _BLOCK
+    grid = (triton.cdiv(V, block), nrows)
+    noise_row = triton.cdiv(V, _NOISE_BLOCK) * (_NOISE_BLOCK // 4)
     _launch(
         grid,
         logits,
@@ -269,12 +282,13 @@ def spec_verify(
         V,
         seed,
         greedy_eps,
+        noise_row,
         FORCED=forced,
         NEXT_IDS=bool(next_ids),
         GREEDY_NO_NOISE=bool(greedy_no_noise),
-        BLOCK=_BLOCK,
+        BLOCK=block,
         ROWS_B=max(16, triton.next_power_of_2(nrows)),
         BS_B=max(16, triton.next_power_of_2(batch_size)),
-        num_warps=8,
+        num_warps=_NUM_WARPS,
     )
     return out, verdict, (next_out if next_ids else None)
