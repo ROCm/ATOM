@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter, stubbed_aiter
+from aiter_stub import atom_without_aiter
 from conftest import gpu_stack_import
 from torch import nn
 
@@ -178,9 +178,13 @@ def test_an_implementation_swapped_in_the_tables_changes_the_key(tmp_path, monke
 
 
 def test_the_drafts_class_is_in_the_key(tmp_path, monkeypatch):
-    with stubbed_aiter():
-        from atom.spec_decode import drafter
-
+    # The real table is in a module that needs AITER; a stand-in with its name.
+    table = {"ToyMTPModel": "a.Draft"}
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.spec_decode.drafter",
+        types.SimpleNamespace(support_draft_model_arch_dict=table),
+    )
     config = _key_config(
         tmp_path,
         speculative_config=SimpleNamespace(
@@ -189,9 +193,8 @@ def test_the_drafts_class_is_in_the_key(tmp_path, monkeypatch):
             draft_model_hf_config=SimpleNamespace(architectures=["ToyMTPModel"]),
         ),
     )
-    monkeypatch.setitem(drafter.support_draft_model_arch_dict, "ToyMTPModel", "a.Draft")
     before = key.compute_key(config, 0)
-    monkeypatch.setitem(drafter.support_draft_model_arch_dict, "ToyMTPModel", "b.Draft")
+    table["ToyMTPModel"] = "b.Draft"
 
     assert key._diff_key(before, key.compute_key(config, 0)) == [
         "implementations.draft: daemon=a.Draft client=b.Draft"
