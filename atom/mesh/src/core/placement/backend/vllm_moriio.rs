@@ -1,24 +1,58 @@
 //! Native vLLM MoRI-IO READ using explicit, producer-returned metadata.
+//!
+//! The prefill leg runs on whichever DP rank vLLM's internal load balancer picks
+//! and returns that rank (`remote_dp_rank`, global, `remote_dp_rank_override`)
+//! in its `kv_transfer_params` (`moriio_connector.py` `request_finished`). The
+//! decode consumer then handshakes every prefill rank `0..remote_dp_size` at
+//! `remote_host` and reads/releases rank `r` at `base + r*tp + tp_rank`, with no
+//! pod folding (`_eager_handshake_all_dp_ranks`, `_read_blocks`). Prefill DP>1
+//! therefore works only for a pool on one node (`remote_dp_size_local` equal to
+//! `remote_dp_size`, or the `0` external-DP sentinel); a pool spanning nodes or
+//! per-rank external-LB servers (`remote_dp_size_local == 1`) is rejected.
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::types::AdapterError;
 use super::{vllm::inject_prefill, BackendAdapter, PairCtx};
+use crate::config::{
+    moriio_peers::{group_moriio_peers, moriio_tp_compatible, peer_url_key, MoriioPeerPool},
+    VllmMoriioPeer,
+};
 use crate::core::Worker;
 
-#[derive(Debug)]
-pub struct VllmMoriioAdapter;
+/// Optional static peers (`--vllm-moriio-peers`) only cross-check the topology.
+#[derive(Debug, Default)]
+pub struct VllmMoriioAdapter {
+    pools: HashMap<String, Arc<MoriioPeerPool>>,
+}
 
 #[derive(Debug)]
 struct MoriioPairCtx {
     transfer_id: String,
+    /// The selected prefill's declared pool, when peers were given.
+    prefill: Option<Arc<MoriioPeerPool>>,
+    /// The selected decode's declared TP size, when peers were given.
+    decode_tp_size: Option<usize>,
 }
 
 fn downcast(ctx: &PairCtx) -> Result<&MoriioPairCtx, AdapterError> {
     ctx.downcast_ref().ok_or(AdapterError::CtxTypeMismatch)
 }
 
+fn as_count(kv: &Value, key: &str) -> Option<u64> {
+    kv[key].as_u64()
+}
+
 impl VllmMoriioAdapter {
+    pub fn new(peers: &[VllmMoriioPeer]) -> Result<Self, String> {
+        Ok(Self {
+            pools: group_moriio_peers(peers)?,
+        })
+    }
+
     /// Fail closed before D can fall back to local prefill or read the wrong peer.
     /// Keep the complete object, including grouped/hybrid block IDs and extension fields.
     pub fn validate_decode_kv(kv: &Value, ctx: &PairCtx) -> Result<(), String> {
@@ -50,15 +84,46 @@ impl VllmMoriioAdapter {
                 return Err(format!("invalid MoRI-IO {key}"));
             }
         }
-        if !kv["tp_size"].as_u64().is_some_and(|size| size > 0)
-            || kv["remote_dp_size"].as_u64() != Some(1)
-            || !matches!(kv["remote_dp_size_local"].as_u64(), Some(0 | 1))
-            || kv["remote_dp_rank"].as_u64() != Some(0)
+        let tp_size = as_count(kv, "tp_size").filter(|size| *size > 0);
+        let dp_size = as_count(kv, "remote_dp_size").filter(|size| *size > 0);
+        let (Some(tp_size), Some(dp_size)) = (tp_size, dp_size) else {
+            return Err("MoRI-IO READ requires explicit TP and DP metadata".into());
+        };
+        if as_count(kv, "remote_dp_rank").is_none_or(|rank| rank >= dp_size)
             || kv["remote_dp_rank_override"] != true
         {
             return Err(
-                "MoRI-IO READ requires explicit TP metadata and DP=1 rank ownership".into(),
+                "MoRI-IO READ requires the producer's own DP rank (remote_dp_rank < remote_dp_size, remote_dp_rank_override)".into(),
             );
+        }
+        match as_count(kv, "remote_dp_size_local") {
+            Some(0) => {}
+            Some(local) if local == dp_size || (dp_size == 1 && local == 1) => {}
+            Some(local) => {
+                return Err(format!(
+                    "MoRI-IO READ cannot read from a prefill DP pool that spans nodes or uses \
+                     per-rank servers (remote_dp_size={dp_size}, remote_dp_size_local={local}): \
+                     vLLM's READ consumer addresses every prefill rank at remote_host with \
+                     global-rank ports"
+                ))
+            }
+            None => return Err("MoRI-IO READ requires remote_dp_size_local".into()),
+        }
+        if let Some(pool) = &ctx.prefill {
+            if tp_size != pool.tp_size as u64 || dp_size != pool.dp_size as u64 {
+                return Err(format!(
+                    "MoRI-IO READ prefill reported TP {tp_size}/DP {dp_size}, but its declared \
+                     peer is TP {}/DP {}",
+                    pool.tp_size, pool.dp_size
+                ));
+            }
+        }
+        if let Some(decode_tp) = ctx.decode_tp_size {
+            if !moriio_tp_compatible(tp_size as usize, decode_tp) {
+                return Err(format!(
+                    "MoRI-IO READ cannot pair prefill TP {tp_size} with decode TP {decode_tp}"
+                ));
+            }
         }
         let groups = kv["remote_block_ids"]
             .as_array()
@@ -82,16 +147,17 @@ impl BackendAdapter for VllmMoriioAdapter {
         prefill: &dyn Worker,
         decode: &dyn Worker,
     ) -> Result<PairCtx, AdapterError> {
-        if [prefill, decode]
-            .iter()
-            .any(|w| w.dp_rank().unwrap_or(0) != 0 || w.dp_size().unwrap_or(1) != 1)
-        {
+        // The worker's own internal DP load balancer picks the rank; P reports it.
+        if [prefill, decode].iter().any(|w| w.dp_rank().is_some()) {
             return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires DP=1".into(),
+                "MoRI-IO READ uses vLLM's internal DP load balancing; DP-aware workers are not supported".into(),
             ));
         }
+        let pool = |w: &dyn Worker| self.pools.get(peer_url_key(w.base_url())).cloned();
         Ok(Box::new(MoriioPairCtx {
             transfer_id: format!("xfer-{}", Uuid::new_v4()),
+            prefill: pool(prefill),
+            decode_tp_size: pool(decode).map(|pool| pool.tp_size),
         }))
     }
 
@@ -152,6 +218,8 @@ mod tests {
     fn context() -> PairCtx {
         Box::new(MoriioPairCtx {
             transfer_id: "xfer-test".into(),
+            prefill: None,
+            decode_tp_size: None,
         })
     }
 
@@ -219,7 +287,7 @@ mod tests {
 
     #[test]
     fn moriio_prefill_caps_generation_without_changing_decode() {
-        let adapter = VllmMoriioAdapter;
+        let adapter = VllmMoriioAdapter::default();
         let original = json!({"messages": [{"role":"user","content":"test"}],
             "tools": [{"type":"function"}], "stream": true, "stream_options": {"include_usage":true},
             "max_tokens": 100, "max_completion_tokens": 100, "min_tokens": 10,
@@ -256,5 +324,78 @@ mod tests {
                 .inject_prefill_fields(&mut invalid, &context())
                 .is_err());
         }
+    }
+
+    /// P DEP4 on one node: any rank the producer reports is accepted.
+    #[test]
+    fn moriio_read_accepts_single_node_prefill_dp_pool() {
+        for rank in 0..4 {
+            let mut kv = metadata();
+            kv["remote_dp_size"] = json!(4);
+            kv["remote_dp_size_local"] = json!(4);
+            kv["remote_dp_rank"] = json!(rank);
+            VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap();
+        }
+        let mut kv = metadata();
+        kv["remote_dp_size"] = json!(4);
+        kv["remote_dp_size_local"] = json!(0);
+        kv["remote_dp_rank"] = json!(3);
+        VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap();
+    }
+
+    #[test]
+    fn moriio_read_rejects_spanning_or_external_lb_prefill_and_bad_ranks() {
+        for (dp, local, rank, expected) in [
+            (8, 4, 5, "spans nodes"),
+            (4, 1, 2, "per-rank servers"),
+            (4, 4, 4, "remote_dp_rank < remote_dp_size"),
+        ] {
+            let mut kv = metadata();
+            kv["remote_dp_size"] = json!(dp);
+            kv["remote_dp_size_local"] = json!(local);
+            kv["remote_dp_rank"] = json!(rank);
+            let error = VllmMoriioAdapter::validate_decode_kv(&kv, &context()).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn moriio_read_checks_declared_peers_and_tp_pairing() {
+        let node = |url: &str, tp, dp| VllmMoriioPeer {
+            url: url.into(),
+            host: "h".into(),
+            handshake_port: 7000,
+            notify_port: 7100,
+            tp_size: tp,
+            dp_size: dp,
+            ..Default::default()
+        };
+        let adapter =
+            VllmMoriioAdapter::new(&[node("http://p:8000", 4, 1), node("http://d:8000", 1, 4)])
+                .unwrap();
+        let worker = |url: &str| {
+            crate::core::BasicWorkerBuilder::new(url)
+                .worker_type(crate::core::WorkerType::Decode)
+                .build()
+        };
+        let ctx = adapter
+            .prepare_pair(&worker("http://p:8000"), &worker("http://d:8000"))
+            .unwrap();
+        let transfer = downcast(&ctx).unwrap().transfer_id.clone();
+        let mut kv = metadata();
+        kv["transfer_id"] = json!(transfer);
+        // P TP4 -> D TP1 (DEP4) matches the declared peers.
+        VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).unwrap();
+        kv["tp_size"] = json!(2);
+        let error = VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).unwrap_err();
+        assert!(error.contains("declared"), "{error}");
+
+        let indivisible = Box::new(MoriioPairCtx {
+            transfer_id: "xfer-test".into(),
+            prefill: None,
+            decode_tp_size: Some(3),
+        }) as PairCtx;
+        let error = VllmMoriioAdapter::validate_decode_kv(&metadata(), &indivisible).unwrap_err();
+        assert!(error.contains("cannot pair"), "{error}");
     }
 }

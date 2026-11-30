@@ -215,6 +215,7 @@ fn dispatch_with_policy(
                         placement,
                         Instant::now(),
                         None,
+                        None,
                     )
                     .await
             }
@@ -346,6 +347,42 @@ fn dispatch_moriio_mode(
     route: &'static str,
     write: bool,
 ) -> JoinHandle<Response> {
+    let peers = write.then(|| {
+        vec![
+            moriio_peer(&p.worker, "127.0.0.1", 6300, 1, 1),
+            moriio_peer(&d.worker, "127.0.0.1", 6400, 1, 4),
+        ]
+    });
+    dispatch_moriio_peers(p, d, body, route, write, peers)
+}
+
+fn moriio_peer(
+    worker: &Arc<dyn Worker>,
+    host: &str,
+    port: u16,
+    tp_size: usize,
+    dp_size: usize,
+) -> crate::config::VllmMoriioPeer {
+    crate::config::VllmMoriioPeer {
+        url: worker.base_url().into(),
+        host: host.into(),
+        handshake_port: port,
+        notify_port: port + 100,
+        tp_size,
+        dp_size,
+        ..Default::default()
+    }
+}
+
+/// A MoRI-IO dispatch with explicit `--vllm-moriio-peers` (READ: optional).
+fn dispatch_moriio_peers(
+    p: &IngressBackend,
+    d: &IngressBackend,
+    body: Value,
+    route: &'static str,
+    write: bool,
+    peers: Option<Vec<crate::config::VllmMoriioPeer>>,
+) -> JoinHandle<Response> {
     let mut router = tests::create_test_pd_router();
     router.backend = BackendType::Vllm;
     router.vllm_kv_connector = if write {
@@ -353,21 +390,11 @@ fn dispatch_moriio_mode(
     } else {
         VllmKvConnector::MoriioRead
     };
+    let peers = peers.unwrap_or_default();
     router.adapter = if write {
-        let peer = |worker: &Arc<dyn Worker>, port, dp| crate::config::VllmMoriioPeer {
-            url: worker.base_url().into(),
-            host: "127.0.0.1".into(),
-            handshake_port: port,
-            notify_port: port + 100,
-            tp_size: 1,
-            dp_size: dp,
-        };
-        Arc::new(VllmMoriioWriteAdapter::new(vec![
-            peer(&p.worker, 6300, 1),
-            peer(&d.worker, 6400, 4),
-        ]))
+        Arc::new(VllmMoriioWriteAdapter::new(peers).unwrap())
     } else {
-        Arc::new(VllmMoriioAdapter)
+        Arc::new(VllmMoriioAdapter::new(&peers).unwrap())
     };
     let placement = router
         .reserve_pair(
@@ -1362,4 +1389,171 @@ async fn moriio_write_prefill_failure_cancels_pending_decode_and_releases_load()
     drop(response);
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
+}
+
+/// P DEP4 over WRITE: the prefill leg carries `X-data-parallel-rank` (the
+/// global rank decode will notify), decode does not, and decode's metadata names
+/// that rank with leadership so any decode rank sends the notify.
+#[tokio::test]
+async fn moriio_write_prefill_dep4_pins_prefill_rank_header_and_decode_notify_target() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let peers = vec![
+        moriio_peer(&p.worker, "10.0.0.1", 26000, 1, 4),
+        crate::config::VllmMoriioPeer {
+            dp_size_local: Some(4),
+            dp_start_rank: Some(0),
+            ..moriio_peer(&d.worker, "10.0.0.2", 26004, 1, 8)
+        },
+        crate::config::VllmMoriioPeer {
+            dp_size_local: Some(4),
+            dp_start_rank: Some(4),
+            ..moriio_peer(&d.worker, "10.0.0.3", 26004, 1, 8)
+        },
+    ];
+    let task = dispatch_moriio_peers(
+        &p,
+        &d,
+        json!({"stream":false,"max_tokens":8}),
+        "/v1/chat/completions",
+        true,
+        Some(peers),
+    );
+    let (prefill, p_reply) = p.next_request().await;
+    let (decode, d_reply) = d.next_request().await;
+    let rank = p.headers.lock()[0]["x-data-parallel-rank"]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(rank < 4);
+    assert!(d.headers.lock()[0].get("x-data-parallel-rank").is_none());
+    let (pkv, dkv) = (
+        &prefill["kv_transfer_params"],
+        &decode["kv_transfer_params"],
+    );
+    assert_eq!(dkv["remote_dp_rank"], rank);
+    assert_eq!(dkv["remote_dp_size"], 4);
+    assert_eq!(dkv["remote_hosts"], json!(["10.0.0.1"]));
+    assert_eq!(dkv["is_request_leader"], true);
+    assert_eq!(pkv["remote_hosts"], json!(["10.0.0.2", "10.0.0.3"]));
+    assert_eq!(pkv["remote_dp_size"], 8);
+    assert_eq!(pkv["remote_dp_size_local"], 4);
+    assert_eq!(prefill["request_id"], decode["request_id"]);
+    p_reply
+        .send(axum::Json(json!({"choices":[]})).into_response())
+        .unwrap();
+    d_reply
+        .send(axum::Json(json!({"choices":[{"text":"ok"}]})).into_response())
+        .unwrap();
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+}
+
+/// WRITE with prefill DP=1 sends no rank header (unchanged from #3593).
+#[tokio::test]
+async fn moriio_write_prefill_dp1_sends_no_rank_header() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let task = dispatch_moriio_mode(
+        &p,
+        &d,
+        json!({"stream":false}),
+        "/v1/chat/completions",
+        true,
+    );
+    let (_, p_reply) = p.next_request().await;
+    let (_, d_reply) = d.next_request().await;
+    for server in [&p, &d] {
+        assert!(server.headers.lock()[0]
+            .get("x-data-parallel-rank")
+            .is_none());
+    }
+    p_reply
+        .send(axum::Json(json!({"choices":[]})).into_response())
+        .unwrap();
+    d_reply
+        .send(axum::Json(json!({"choices":[]})).into_response())
+        .unwrap();
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+}
+
+/// READ with P DEP4 on one node: the rank P reports is relayed verbatim; a
+/// prefill pool spanning nodes is rejected before decode.
+#[tokio::test]
+async fn moriio_read_relays_prefill_dp_rank_and_rejects_spanning_prefill_pool() {
+    for (local, ok) in [(4, true), (2, false)] {
+        let mut p = IngressBackend::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+        .await;
+        let mut d = IngressBackend::start(WorkerType::Decode).await;
+        let task = dispatch_moriio(&p, &d, json!({"stream": false}), "/v1/chat/completions");
+        let (prefill, reply) = p.next_request().await;
+        assert!(p.headers.lock()[0].get("x-data-parallel-rank").is_none());
+        let mut kv = moriio_metadata(&prefill);
+        kv["remote_dp_size"] = json!(4);
+        kv["remote_dp_size_local"] = json!(local);
+        kv["remote_dp_rank"] = json!(3);
+        reply
+            .send(axum::Json(json!({"kv_transfer_params": kv})).into_response())
+            .unwrap();
+        if ok {
+            let (decode, reply) = d.next_request().await;
+            assert_eq!(decode["kv_transfer_params"], kv);
+            reply
+                .send(axum::Json(json!({"choices":[]})).into_response())
+                .unwrap();
+            assert_eq!(result(task).await.status(), StatusCode::OK);
+        } else {
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                response.headers()["x-mesh-error-code"],
+                "invalid_moriio_metadata"
+            );
+            assert!(d.requests.try_recv().is_err());
+        }
+        wait_load(&p.worker, 0).await;
+        wait_load(&d.worker, 0).await;
+    }
+}
+
+/// READ with declared peers P TP4 -> D TP1 (DEP4): a producer reporting a TP
+/// size other than the declared one is rejected before decode.
+#[tokio::test]
+async fn moriio_read_with_peers_checks_reported_topology() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let peers = vec![
+        moriio_peer(&p.worker, "127.0.0.1", 6300, 4, 1),
+        moriio_peer(&d.worker, "127.0.0.1", 6400, 1, 4),
+    ];
+    let task = dispatch_moriio_peers(
+        &p,
+        &d,
+        json!({"stream": false}),
+        "/v1/chat/completions",
+        false,
+        Some(peers),
+    );
+    let (prefill, reply) = p.next_request().await;
+    let mut kv = moriio_metadata(&prefill);
+    kv["tp_size"] = json!(1);
+    reply
+        .send(axum::Json(json!({"kv_transfer_params": kv})).into_response())
+        .unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(d.requests.try_recv().is_err());
 }

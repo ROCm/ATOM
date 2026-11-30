@@ -500,7 +500,10 @@ pub struct CliArgs {
     #[arg(long, default_value = "mooncake", value_parser = ["mooncake", "moriio-read", "moriio-write"], help_heading = "Backend")]
     pub vllm_kv_connector: String,
 
-    /// JSON array of HTTP URL, host, handshake_port, notify_port, tp_size and dp_size for MoRIIO WRITE workers.
+    /// JSON array of MoRI-IO peers: one entry per node of each HTTP worker's DP pool
+    /// (url, host, handshake_port, notify_port, tp_size, dp_size, optional
+    /// dp_size_local, dp_start_rank, pp_size). Required for moriio-write, optional
+    /// (topology checks only) for moriio-read.
     #[arg(long, help_heading = "Backend")]
     pub vllm_moriio_peers: Option<String>,
 
@@ -794,6 +797,38 @@ mod tests {
         assert_eq!(config.vllm_moriio_peers[1].dp_size, 4);
         args.vllm_moriio_peers = Some("invalid-json".into());
         assert!(args.to_router_config(urls).is_err());
+    }
+
+    #[test]
+    fn cli_moriio_write_per_node_peers_reach_validated_config() {
+        let node = |host: &str, start: usize| {
+            format!(
+                r#"{{"url":"http://d:8000","host":"{host}","handshake_port":26004,"notify_port":27004,"tp_size":1,"dp_size":8,"dp_size_local":4,"dp_start_rank":{start}}}"#
+            )
+        };
+        let peers = format!(
+            r#"[{{"url":"http://p:8000","host":"p","handshake_port":26000,"notify_port":27000,"tp_size":1,"dp_size":4}},{},{}]"#,
+            node("n2", 0),
+            node("n3", 4)
+        );
+        let args = CliArgs::try_parse_from([
+            "atomesh",
+            "--backend",
+            "vllm",
+            "--pd-disaggregation",
+            "--decode",
+            "http://d:8000",
+            "--vllm-kv-connector",
+            "moriio-write",
+            "--vllm-moriio-peers",
+            &peers,
+        ])
+        .unwrap();
+        let config = args
+            .to_router_config(vec![("http://p:8000".to_string(), None)])
+            .unwrap();
+        assert_eq!(config.vllm_moriio_peers.len(), 3);
+        assert_eq!(config.vllm_moriio_peers[2].dp_start_rank, Some(4));
     }
 
     #[test]
