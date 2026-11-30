@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""MLA decode q writers: strategies that write the decode query straight into
+the RoPE/cache kernel's q_out instead of a separate K-up buffer.
+
+`select_decode_q_writer` picks one per layer at init (None keeps the default
+path); `MLAAttention.forward_impl` calls its `prepare` each step.
+"""
+
+from typing import NamedTuple
+
+import torch
+from aiter.ops.triton.fusions.fused_kv_cache import q_nope_prestored_supported
+
+from atom.utils import envs
+
+
+class DecodeQ(NamedTuple):
+    """What a writer produced: q_out with its NoPE slice written, and the
+    projections the RoPE/cache kernel still takes."""
+
+    q_nope: torch.Tensor
+    q_rope: torch.Tensor
+    q_out: torch.Tensor
+
+
+class PrestoredQOut:
+    """BF16 absorb with shuffled KV (ATOM_MLA_ABSORB_BF16_FUSE_QOUT): the K-up
+    GEMM stores q_nope, cast to the q dtype, straight into q_out[..., :L], so
+    the RoPE/cache kernel (`q_nope_prestored=True`) skips the K-up buffer write
+    and re-read. An FP8 q_out rounds through BF16. M >= 64 is provisional,
+    pending an isolated GPU sweep."""
+
+    def prepare(
+        self,
+        layer,
+        *,
+        q,
+        q_scale,
+        k_nope,
+        k_rope,
+        positions,
+        kv_cache,
+        attn_metadata,
+        use_qrep,
+        is_prefill,
+    ):
+        if (
+            layer.W_K_scale is not None
+            or q.shape[0] < 64
+            or kv_cache.numel() == 0
+            or attn_metadata.slot_mapping.numel() != q.shape[0]
+        ):
+            return None
+        q_out = torch.empty(
+            (q.shape[0], layer.num_heads, layer.kv_lora_rank + layer.qk_rope_head_dim),
+            dtype=attn_metadata.dtype_q,
+            device=q.device,
+        )
+        q_nope, q_rope = layer._q_proj_and_k_up_proj(
+            q,
+            x_scale=q_scale,
+            group=use_qrep,
+            q_nope_out=q_out[..., : layer.kv_lora_rank],
+        )
+        return DecodeQ(q_nope, q_rope, q_out)
+
+
+def select_decode_q_writer(layer):
+    """The decode q writer for `layer`, decided once at init; None keeps the
+    default path. aiter's query decides which archs take a prestored q_nope."""
+    if (
+        envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT
+        and layer.kv_shuffled
+        and not envs.ATOM_USE_TRITON_MXFP4_BMM
+        and q_nope_prestored_supported()
+    ):
+        return PrestoredQOut()
+    return None

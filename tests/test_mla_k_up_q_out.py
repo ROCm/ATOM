@@ -11,6 +11,7 @@ import ast
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -42,39 +43,9 @@ def projection(monkeypatch):
     helpers = [
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "_mla_absorb_bf16_enabled",
-            "_mla_absorb_bf16_fuse_qout_enabled",
-        }
+        if isinstance(n, ast.FunctionDef) and n.name == "_mla_absorb_bf16_enabled"
     ]
     assert {n.name for n in methods} == method_names
-    init = next(
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    static_gate = next(
-        n
-        for n in init.body
-        if isinstance(n, ast.Assign)
-        and any(
-            isinstance(t, ast.Attribute) and t.attr == "_absorb_bf16_fuse_qout"
-            for t in n.targets
-        )
-    )
-    configure = ast.FunctionDef(
-        name="_configure_feature",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg="self")],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[static_gate],
-        decorator_list=[],
-    )
-    methods.append(configure)
     for method in methods:
         method.decorator_list = []
     namespace = {
@@ -95,10 +66,29 @@ def projection(monkeypatch):
         ),
         namespace,
     )
+    # The writer module's production body, with aiter's query stubbed.
+    writer_path = root / "atom/model_ops/mla_fused/q_out_writer.py"
+    writer_tree = ast.parse(writer_path.read_text(encoding="utf-8"))
+    writer_body = [
+        n
+        for n in writer_tree.body
+        if not isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
+    writers = {
+        "torch": torch,
+        "envs": envs,
+        "NamedTuple": NamedTuple,
+        "q_nope_prestored_supported": lambda: True,
+    }
+    exec(  # noqa: S102 - checked-in production module body
+        compile(ast.Module(body=writer_body, type_ignores=[]), str(writer_path), "exec"),
+        writers,
+    )
+    namespace["writers"] = writers
     layer = type(
         "Projection",
         (),
-        {name: namespace[name] for name in method_names | {"_configure_feature"}},
+        {name: namespace[name] for name in method_names},
     )()
     layer.num_heads, layer.num_kv_heads = 3, 1
     layer.qk_nope_head_dim, layer.qk_rope_head_dim, layer.kv_lora_rank = 4, 2, 8
@@ -110,8 +100,7 @@ def projection(monkeypatch):
     layer.q_proj = lambda x, scale=None: x
     layer.layer_num = 0
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
-    layer._q_nope_prestored_supported = True
-    layer._configure_feature()
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.use_seg_mla = layer._fused_q_head_pad = False
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
@@ -208,21 +197,20 @@ def test_forward_selects_prestored_only_for_supported_decode(
     tokens = 63 if case == "small" else 64
     if case == "off":
         monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
-    if case == "unsupported":
-        # aiter's q_nope_prestored_supported() said no (gfx942/950).
-        layer._q_nope_prestored_supported = False
+    if case == "fp4":
+        monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "1")
+    writers = namespace["writers"]
+    # aiter's q_nope_prestored_supported() says no on gfx942/950.
+    writers["q_nope_prestored_supported"] = lambda: case != "unsupported"
     layer.kv_shuffled = case not in ("unshuffled", "seg", "head_pad", "dcp", "prefill")
     layer.use_seg_mla = case == "seg"
     layer._fused_q_head_pad = case == "head_pad"
     layer.dcp_world_size = 2 if case == "dcp" else 1
     if case == "scaled_weight":
         layer.W_K_scale = torch.ones(3)
-    namespace["is_rocm_aiter_fp4bmm_enabled"] = lambda: case == "fp4"
-    layer._configure_feature()
-    # Production initialization reads the flag once; forward must not query it.
-    namespace["_mla_absorb_bf16_fuse_qout_enabled"] = lambda: pytest.fail(
-        "flag read during forward"
-    )
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
+    # Chosen once at init; forward does not decide it again.
+    writers["select_decode_q_writer"] = lambda layer: pytest.fail("chosen twice")
 
     # Observe the real dispatch independently from projection arithmetic.
     def project(x, **kwargs):
@@ -277,14 +265,15 @@ def test_forward_selects_prestored_only_for_supported_decode(
 
 
 def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch):
-    _, namespace, _ = projection
+    layer, namespace, _ = projection
+    select = namespace["writers"]["select_decode_q_writer"]
     monkeypatch.delenv("ATOM_MLA_ABSORB_BF16")
     monkeypatch.delenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT")
     assert namespace["_mla_absorb_bf16_enabled"]() is False
-    assert namespace["_mla_absorb_bf16_fuse_qout_enabled"]() is False
+    assert select(layer) is None
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "1")
-    assert namespace["_mla_absorb_bf16_fuse_qout_enabled"]() is True
+    assert select(layer) is not None
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "1")
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     assert namespace["_mla_absorb_bf16_enabled"]() is True
-    assert namespace["_mla_absorb_bf16_fuse_qout_enabled"]() is False
+    assert select(layer) is None

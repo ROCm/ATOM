@@ -41,9 +41,6 @@ from aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla import (
 from aiter.ops.triton.fusions.fused_kv_cache import (
     fused_qk_rope_cat_and_cache_mla as triton_fused_qk_rope_cat_and_cache_mla,
 )
-from aiter.ops.triton.fusions.fused_kv_cache import (
-    q_nope_prestored_supported,
-)
 from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj
 from aiter.ops.triton.kv_cache import cat_and_cache_mla as triton_cat_and_cache_mla
 from torch import nn
@@ -84,6 +81,7 @@ from atom.model_ops.dcp_ops import (
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
+from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
 from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
@@ -629,13 +627,6 @@ def _mla_absorb_bf16_enabled() -> bool:
     return envs.ATOM_MLA_ABSORB_BF16
 
 
-def _mla_absorb_bf16_fuse_qout_enabled() -> bool:
-    """With BF16 absorb, have the K-up GEMM write q_nope straight into the fused
-    rope kernel's q_out (skipping a BF16 round trip of the K-up result). Opt in
-    with ATOM_MLA_ABSORB_BF16_FUSE_QOUT=1 pending isolated GPU validation."""
-    return envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT
-
-
 def _maybe_view_mxfp4_weight_for_gather(
     kv_b_proj: nn.Module, weight: torch.Tensor
 ) -> torch.Tensor:
@@ -819,6 +810,8 @@ def mla_decode_is_persistent(
 class MLAAttention(nn.Module):
     # (heads, padded heads, floor) already logged, so each decode width logs once.
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
+    # Decode q writer (`mla_fused.q_out_writer`), chosen at init; None: default.
+    _decode_q_writer = None
 
     def __init__(
         self,
@@ -958,14 +951,7 @@ class MLAAttention(nn.Module):
         self.use_seg_mla = (not self.use_triton_mla) and envs.ATOM_MLA_PAGE_SIZE > 1
         # Shuffled KV cache; the decode kernel follows use_triton_mla.
         self.kv_shuffled = bool(envs.ATOM_MLA_KV_SHUFFLED)
-        # aiter owns which archs take q_nope already written into q_out.
-        self._q_nope_prestored_supported = q_nope_prestored_supported()
-        self._absorb_bf16_fuse_qout = (
-            self.kv_shuffled
-            and self._q_nope_prestored_supported
-            and _mla_absorb_bf16_fuse_qout_enabled()
-            and not is_rocm_aiter_fp4bmm_enabled()
-        )
+        self._decode_q_writer = select_decode_q_writer(self)
         self.use_flydsl_gather_kv_b_proj = bool(envs.ATOM_USE_FLYDSL_GATHER_KV_B_PROJ)
         # Resolved on the first gather, when the weights and cache exist; see
         # `_kv_b_proj_gather`. None = not asked yet.
@@ -3759,31 +3745,24 @@ class MLAAttention(nn.Module):
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False
                 )
             elif (
-                self._absorb_bf16_fuse_qout
-                and self.W_K_scale is None
-                and q.shape[0] >= 64
-                and kv_cache.numel() > 0
-                and attn_metadata.slot_mapping.numel() == q.shape[0]
+                self._decode_q_writer is not None
+                and (
+                    pre := self._decode_q_writer.prepare(
+                        self,
+                        q=q,
+                        q_scale=q_scale,
+                        k_nope=k_nope,
+                        k_rope=k_rope,
+                        positions=positions,
+                        kv_cache=kv_cache,
+                        attn_metadata=attn_metadata,
+                        use_qrep=use_qrep,
+                        is_prefill=context.is_prefill,
+                    )
+                )
+                is not None
             ):
-                # BF16 absorb + shuffled-KV fused rope: the K-up GEMM stores q_nope
-                # (cast to the q dtype) straight into q_out[..., :kv_lora_rank], so the
-                # rope kernel skips the q_nope read/rewrite. M>=64 is provisional
-                # pending an isolated GPU sweep; an FP8 q_out rounds through BF16.
-                q_out_prestored = torch.empty(
-                    (
-                        q.shape[0],
-                        self.num_heads,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                    ),
-                    dtype=attn_metadata.dtype_q,
-                    device=q.device,
-                )
-                q_nope, q_rope = self._q_proj_and_k_up_proj(
-                    q,
-                    x_scale=q_scale,
-                    group=use_qrep,
-                    q_nope_out=q_out_prestored[..., : self.kv_lora_rank],
-                )
+                q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
             else:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep
