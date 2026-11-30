@@ -3,10 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """MiniMax-M3 prefill token graphs: the rows of a prefill its sparse
-attention impl runs and the impl its dense layers name; from the attention
-builder's side, the deployments that record them, the dummy prefill a bucket
-is recorded on and which live prefills still run eagerly; and the EAGLE draft
-KV pass over a padded middle chunk.
+attention impl runs; from the attention builder's side, the deployments that
+record them, the dummy prefill a bucket is recorded on and which live
+prefills still run eagerly; the EAGLE draft KV pass over a padded middle
+chunk; and its attention regions (BF16 and FP8 output) on a padded prefill
+against the unpadded one, sparse layers (the impl's kernels replaced by
+references) and dense ones.
 
 The impl and the builders are made with ``__new__`` and given only the state
 each method reads, so no device is needed: on a host without a usable AITER
@@ -15,7 +17,7 @@ each method reads, so no device is needed: on a host without a usable AITER
 import ast
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -33,7 +35,11 @@ def m():
         yield SimpleNamespace(
             load=load,
             attention_mha=load("atom.model_ops.attention_mha"),
+            base=load("atom.model_ops.base_attention"),
             eagle_proposer=load("atom.spec_decode.eagle_proposer"),
+            forward_context=load("atom.utils.forward_context"),
+            index_topk=load("atom.model_ops.minimax_m3.index_topk"),
+            sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
         )
 
 
@@ -256,3 +262,335 @@ def test_a_padded_middle_chunk_drafts_its_scheduled_rows(
     torch.testing.assert_close(draft_positions, positions[..., :tokens] + 1)
     torch.testing.assert_close(draft_hidden, hidden[:tokens])
     assert not context.is_draft
+
+
+def _kernels(monkeypatch, m, slots):
+    """The cache writes (aiter's fused one, ATOM's Triton one of a top-k
+    reusing layer), the index top-k and the sparse attention (BF16 and
+    per-token FP8 output) as references. The writes take every row of the
+    layer and, as the kernels, write no cache row for a -1 slot; what they
+    leave in their outputs for such a row is NaN here, so a pad row that
+    reaches the top-k or the attention shows. Those two refuse a launch not
+    sized to the rows the metadata covers. The top-k's per-row weight stands
+    in for its sparse block table. Fresh buffers come back non-zero, so a row
+    nothing wrote shows."""
+
+    def write(qkv, *args, **kwargs):
+        position, slot_mapping, k_cache, v_cache, index_cache = args[3], *args[11:15]
+        q_out, index_q = args[16], args[17]
+        # as aiter: an output row for each row of qkv, a position and a slot
+        n = qkv.shape[0]
+        assert n == q_out.shape[0] == index_q.shape[0]
+        assert n == position.shape[-1] == slot_mapping.shape[0]
+        real = slot_mapping >= 0
+        q, k, v, iq, ik = (qkv * (position[:, None] + 1)).split(
+            [H * D, D, D, D, D], dim=-1
+        )
+        q_out.copy_(q)
+        index_q.copy_(iq)
+        q_out[~real] = index_q[~real] = float("nan")
+        k_cache.view(-1, D)[slot_mapping[real]] = k[real]
+        v_cache.view(-1, D)[slot_mapping[real]] = v[real]
+        index_cache[slot_mapping[real]] = ik[real]
+
+    def write_triton(q, k, v, positions, *, k_cache, v_cache, slot_mapping, **kwargs):
+        assert q.shape[0] == positions.shape[-1] == slot_mapping.shape[0]
+        real = slot_mapping >= 0
+        scale = positions[:, None] + 1
+        k_cache.view(-1, D)[slot_mapping[real]] = (k * scale)[real]
+        v_cache.view(-1, D)[slot_mapping[real]] = (v * scale)[real]
+        q_out, k_out = q * scale, k * scale
+        q_out[~real] = k_out[~real] = float("nan")
+        return q_out, k_out
+
+    def top_k(index_q, *args, **kwargs):
+        assert index_q.shape[0] == slots.shape[0]
+        return None, index_q.float().sum((-2, -1)), None
+
+    def attend(q, k_cache, v_cache, weight, out):
+        assert q.shape[0] == out.shape[0] == weight.shape[0] == slots.shape[0]
+        kv = k_cache.view(-1, D)[slots] + v_cache.view(-1, D)[slots]
+        # causal over the cache
+        out.copy_(q.float() * weight[:, None, None] + kv.cumsum(0)[:, None, :])
+
+    def attend_bf16(q, k_cache, v_cache, *args, sparse_bt, **kwargs):
+        attend(q, k_cache, v_cache, sparse_bt, args[-1])
+
+    def attend_fp8(q, k_cache, v_cache, weight, *args, **kwargs):
+        # as aiter: q's rows quantized per token, the rows past them FP8 zeros
+        # with a unit descale (`quantized_pad_rows`)
+        out, scale = args[-2:]
+        o = torch.zeros(q.shape)
+        attend(q, k_cache, v_cache, weight, o)
+        n = q.shape[0]
+        scale[:n] = o.abs().amax((-2, -1))[:, None] / torch.finfo(out.dtype).max
+        out[:n] = (o / scale[:n, :, None]).to(out.dtype)
+        out[n:], scale[n:] = 0, 1
+
+    monkeypatch.setattr(m.attention_mha.aiter, "fused_qknorm_idxrqknorm", write, False)
+    writer = m.load("atom.model_ops.triton_fused_qkv_norm_rope_cache")
+    monkeypatch.setattr(writer, "triton_fused_norm_rope_cache", write_triton)
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_topk", top_k)
+    monkeypatch.setattr(
+        m.sparse_attn, "minimax_m3_sparse_attn_prefill_asm", attend_bf16
+    )
+    monkeypatch.setattr(m.sparse_attn, "sparse_pa_fp8_per_row", attend_fp8)
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: torch.full(*a, 7.0, **kw))
+    monkeypatch.setattr(
+        torch, "empty_like", lambda t, **kw: torch.full_like(t, 7.0, **kw)
+    )
+
+
+def _model_stub(monkeypatch, m):
+    """What `rope_cache` imports at call time, without the model (FlyDSL
+    kernels included) or a page-16 cache: the caches pass as they are."""
+    model = ModuleType("atom.models.minimax_m3.model")
+    model._minimax_m3_cos_sin_cache = lambda *args: None
+    monkeypatch.setitem(sys.modules, model.__name__, model)
+    monkeypatch.setattr(m.sparse_attn, "to_page16_shuffle", lambda *caches: caches)
+
+
+def _prefill_metadata(rows):
+    """The sparse metadata of one request's ``rows``-token prefill."""
+    prefill = SimpleNamespace(
+        cu_seqlens_q=None,
+        seq_lens=torch.tensor([rows]),
+        context_lens=None,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        max_query_len=rows,
+        max_seq_len=rows,
+        qo_indptr=torch.arange(rows),
+    )
+    return SimpleNamespace(prefill=prefill, n_valid_column_per_row=None)
+
+
+def _step(monkeypatch, m, metadata, layers=1, scheduled=0):
+    """A live step's forward context over fresh K/V caches for ``layers``
+    layers, a prefill when ``metadata`` has a prefill part."""
+    caches = {
+        f"layer_{i}": SimpleNamespace(
+            k_cache=torch.zeros(16, 1, 1, D),
+            v_cache=torch.zeros(16, 1, 1, D),
+            k_scale=None,
+            v_scale=None,
+        )
+        for i in range(layers)
+    }
+    step = SimpleNamespace(
+        is_prefill=metadata.prefill is not None,
+        is_dummy_run=False,
+        scheduled_tokens=scheduled,
+    )
+    ctx = SimpleNamespace(
+        context=step,
+        attn_metadata=metadata,
+        kv_cache_data=caches,
+        tr_graph=None,
+        in_hipgraph=False,
+        main_stream=None,
+    )
+    monkeypatch.setattr(m.forward_context, "_forward_context", ctx)
+    return ctx
+
+
+def _layers(monkeypatch, m, impls):
+    """``impls`` as the attention layers the ops look up, "0", "1", ..."""
+    layers = {str(i): SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
+    compilation = SimpleNamespace(static_forward_context=layers)
+    monkeypatch.setattr(
+        m.base,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(compilation_config=compilation),
+    )
+
+
+@pytest.mark.parametrize("fp8_out", [False, True], ids=["bf16_out", "fp8_out"])
+@pytest.mark.parametrize("bucket", [5, 8])
+def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
+    monkeypatch, m, bucket, fp8_out
+):
+    """M3's attention regions on a prefill padded to its token-graph bucket,
+    against the same prefill unpadded, over a layer that selects its top-k
+    and one that reuses it: the same output rows (and FP8 descales), zeros
+    (unit descales) past them, the same KV and index cache. The cache writes
+    take the bucket's rows, the pads on -1 slots; the top-k and the attention
+    are sized to the rows the metadata covers. The FP8 output is the op's
+    (`unified_attention_fp8`)."""
+    base = m.base
+    rows, slots = 5, torch.tensor([9, 2, 7, 4, 11])
+    _kernels(monkeypatch, m, slots)
+    _model_stub(monkeypatch, m)
+    impls = [_m3_impl(m.attention_mha), _m3_impl(m.attention_mha)]
+    impls[1].skip_index_topk, impls[1].layer_num = True, 1
+    impls[0].index_topk_cache_state = impls[1].index_topk_cache_state = {}
+    _layers(monkeypatch, m, impls)
+    torch.manual_seed(3)
+    qkv = torch.randn(bucket, (H + 4) * D)
+    qkv[rows:] = 1e4  # pad rows: they must reach neither the output nor a cache
+    positions = torch.arange(bucket) + 7
+
+    def run(n):
+        metadata = _prefill_metadata(rows)
+        # the builder's slot mapping: the step's rows, -1 for the padding
+        metadata.slot_mapping = torch.cat([slots, slots.new_full((n - rows,), -1)])
+        ctx = _step(monkeypatch, m, metadata, layers=2)
+        impls[0].index_cache = torch.zeros(16, D)
+        q, k, v, _, _ = qkv[:n].split([H * D, D, D, D, D], dim=-1)
+        outs = []
+        for layer in ("0", "1"):
+            if fp8_out:
+                scale = torch.full((n, 1), float("nan"))
+                out = base.unified_attention_fp8(
+                    q, k, v, positions[:n], layer, qkv[:n], scale
+                )
+                outs += [out.float(), scale]
+            else:
+                outs.append(
+                    base._attention_region(
+                        q, None, k, v, positions[:n], layer, False, qkv[:n]
+                    )
+                )
+        caches = [c for kv in ctx.kv_cache_data.values() for c in vars(kv).values()]
+        return outs, [impls[0].index_cache, *caches[:2], *caches[4:6]]
+
+    eager, eager_caches = run(rows)
+    padded, padded_caches = run(bucket)
+
+    assert all(out.abs().sum() > 0 for out in eager)
+    for got, want in zip(padded, eager):
+        assert got.shape == (bucket, *want.shape[1:])
+        torch.testing.assert_close(got[:rows], want, rtol=0, atol=0)
+        # an output's rows past the metadata's are zeros, a descale's ones
+        assert (got[rows:] == (got.shape[1] == 1)).all()
+    for got, want in zip(padded_caches, eager_caches):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("step", ["decode", "prefill", "padded prefill"])
+def test_the_cache_write_gets_the_layers_tensors_whatever_the_step(
+    monkeypatch, m, step
+):
+    """`rope_cache` asks nothing about the step: a decode step (here with no
+    step context at all), a prefill and a padded prefill hand the fused write
+    the layer's tensors as they came, every row of them."""
+    rows = 8
+    impl = _m3_impl(m.attention_mha)
+    seen = []
+    monkeypatch.setattr(
+        m.attention_mha.aiter,
+        "fused_qknorm_idxrqknorm",
+        lambda *args, **kw: seen.extend(args),
+        False,
+    )
+    _model_stub(monkeypatch, m)
+    covered = {"decode": None, "prefill": rows, "padded prefill": 5}[step]
+    metadata = _prefill_metadata(covered) if covered else SimpleNamespace(prefill=None)
+    metadata.slot_mapping = torch.arange(rows)
+    ctx = _step(monkeypatch, m, metadata)
+    if step == "decode":
+        del ctx.context
+    impl.index_cache = torch.zeros(16, D)
+    qkv, positions = torch.randn(rows, (H + 4) * D), torch.arange(rows)
+
+    q = impl.rope_cache(None, None, None, qkv, positions, ctx)[0]
+
+    assert seen[0] is qkv and seen[4] is positions
+    assert seen[12] is metadata.slot_mapping and seen[19] is metadata.slot_mapping
+    assert seen[17].data_ptr() == q.data_ptr() and seen[17].shape == (rows, H * D)
+    assert seen[18].shape == (rows, D)
+
+
+def _dense_impl(monkeypatch, m, backend):
+    """M3's dense impl over references of the shared impl's parts: a cache
+    write that passes the layer's rows through, and the prefill ``backend``
+    the dispatch picks, whose output rows each depend on that row alone. The
+    calls of both are kept."""
+    shared = m.attention_mha.PagedAttentionImpl
+    writes, attends = [], []
+
+    def rope_cache(self, q, k, v, qkv, position, fwd_ctx):
+        writes.append(q.shape[0])
+        return q, k, v, "k_cache", "v_cache", "k_scale", "v_scale"
+
+    def attend(self, q, k, v, *args):
+        attends.append((q, k, v, *args))
+        assert q.shape[0] == k.shape[0] == v.shape[0]
+        return q * 2 + k.sum((-2, -1), keepdim=True) + v.sum((-2, -1), keepdim=True)
+
+    monkeypatch.setattr(shared, "rope_cache", rope_cache)
+    monkeypatch.setattr(shared, backend, attend)
+    monkeypatch.setattr(
+        shared, "dispatch_backend", lambda self, *args: getattr(self, backend)
+    )
+    impl = object.__new__(m.attention_mha.MiniMaxM3DenseAttentionImpl)
+    torch.nn.Module.__init__(impl)
+    impl.num_heads, impl.num_kv_heads, impl.head_dim = H, 1, D
+    return impl, writes, attends
+
+
+_DENSE_BACKENDS = ["prefill_attention", "prefill_attention_triton"]
+
+
+@pytest.mark.parametrize("backend", _DENSE_BACKENDS)
+@pytest.mark.parametrize("bucket", [5, 8])
+def test_a_padded_m3_prefill_attends_a_dense_layer_on_its_scheduled_rows(
+    monkeypatch, m, bucket, backend
+):
+    """A dense layer of M3 (its original checkpoints have them) through the
+    attention region: the shared cache write takes the bucket's rows, the
+    shared prefill attention the scheduled ones, and the bucket comes back
+    with zeros past them."""
+    rows = 5
+    impl, writes, attends = _dense_impl(monkeypatch, m, backend)
+    _layers(monkeypatch, m, [impl])
+    ctx = _step(monkeypatch, m, _prefill_metadata(rows), scheduled=rows)
+    qkv = torch.randn(bucket, (H + 2) * D)
+    qkv[rows:] = float("nan")  # a pad row must not reach the output
+    q, k, v = qkv.split([H * D, D, D], dim=-1)
+    positions = torch.arange(bucket) + 7
+
+    def run(n):
+        args = q[:n], None, k[:n], v[:n], positions[:n], "0", False, qkv[:n]
+        return m.base._attention_region(*args)
+
+    eager, padded = run(rows), run(bucket)
+
+    assert writes == [rows, bucket]
+    assert [call[0].shape[0] for call in attends] == [rows, rows]
+    assert attends[1][3:] == ("k_cache", "v_cache", "k_scale", "v_scale", ctx)
+    assert padded.shape == (bucket, H * D)
+    torch.testing.assert_close(padded[:rows], eager, rtol=0, atol=0)
+    assert torch.count_nonzero(padded[rows:]) == 0
+
+
+@pytest.mark.parametrize("backend", _DENSE_BACKENDS)
+@pytest.mark.parametrize(
+    "scheduled",
+    [
+        8,  # a prefill with nothing padded
+        16,  # a PCP rank's shard of the scheduled rows
+        0,  # a rank with nothing scheduled
+    ],
+)
+def test_a_dense_layer_with_nothing_padded_attends_the_rows_it_was_handed(
+    monkeypatch, m, backend, scheduled
+):
+    impl, _, attends = _dense_impl(monkeypatch, m, backend)
+    ctx = _step(monkeypatch, m, _prefill_metadata(8), scheduled=scheduled)
+    q, k, v = torch.randn(8, H, D), torch.randn(8, 1, D), torch.randn(8, 1, D)
+    args = (q, k, v, "k_cache", "v_cache", "k_scale", "v_scale", ctx)
+
+    out = getattr(impl, backend)(*args)
+
+    ((call),) = attends
+    assert all(got is want for got, want in zip(call, args, strict=True))
+    assert out.shape == q.shape
+
+
+def test_a_decode_step_runs_a_dense_layer_through_the_shared_impl_alone(m):
+    """The dense impl overrides the two prefill backends and nothing else: a
+    decode step, which the dispatch never hands them, runs the shared impl's
+    own functions."""
+    dense = m.attention_mha.MiniMaxM3DenseAttentionImpl
+    own = {name for name in vars(dense) if not name.startswith("__")}
+    assert own == {*_DENSE_BACKENDS, "_attend_scheduled_rows"}
