@@ -217,7 +217,9 @@ internal load balancer picks the rank and the producer reports it
 relays. The pool must sit on one node: vLLM's READ consumer handshakes every
 prefill rank at `remote_host` with global-rank ports, so metadata with
 `remote_dp_size_local` below `remote_dp_size` (a pool spanning nodes, or
-per-rank external-LB servers) fails with `invalid_moriio_metadata`. P and D TP
+per-rank external-LB servers) fails with `invalid_moriio_metadata`, and later
+requests to that prefill fail with `unsupported_pd_topology` before dispatch
+(the rejected prefill already holds its blocks until READ's abort timeout). P and D TP
 sizes may differ when one is a multiple of the other (P DEP4 -> D TP8,
 P TP4 -> D DEP4); decode may use any DP pool, including one spanning nodes.
 `--vllm-moriio-peers` is optional for READ; when given, it must describe every
@@ -267,6 +269,12 @@ Decode DEP8 over two 4-GPU nodes and prefill DEP4:
 
 Optional fields default to the single-node form: `dp_size_local` = `dp_size`,
 `dp_start_rank` = 0, `pp_size` = 1 (`pp_size` only sizes the port range).
+For a worker described by one entry without `dp_size_local`/`dp_start_rank`
+(the original single-node form) the router sends no `remote_hosts`, so a
+`remote_hosts`/`remote_dp_size_local` pair in the peer's vLLM
+`kv_connector_extra_config` still applies. A pool that spans nodes must be
+described by one entry per node (or by that serve config); a single entry for
+it would address every rank on its one host.
 vLLM addresses rank `r` of a pool at `hosts[r / dp_size_local]`, port
 `base + (r % dp_size_local) * tp_size + tp_rank`, with one base port pair for
 all nodes. Every node entry of a worker must therefore declare the same ports,
