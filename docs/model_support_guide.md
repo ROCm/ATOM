@@ -334,6 +334,13 @@ support_model_arch_dict = {
 
 The key must exactly match the `architectures` field in the HuggingFace model's `config.json`.
 
+These tables are also how code outside the tree (an [extension](extensions.md)) brings its own
+implementation: it assigns an entry in `support_model_arch_dict`, in `support_draft_model_arch_dict`
+(`atom/spec_decode/drafter.py`) or in `mono_decode_installers` from its `load()`, which runs before
+the model is built (`ModelRunner.__init__`, and a weight-cache rank). The weight-cache key carries
+the three classes it resolves to (`weight_cache/key.py`, `implementations`), so a daemon that holds
+weights loaded into one class never serves another.
+
 ### Step 5: Handle weight loading
 
 Ensure your `packed_modules_mapping` correctly maps all checkpoint weight names that differ from ATOM's internal names. Common patterns:

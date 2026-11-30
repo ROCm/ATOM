@@ -128,6 +128,28 @@ def _setting(config, name: str) -> str:
     return str(config)
 
 
+def _implementations(config) -> dict:
+    """The classes that build, install and (for a drafter) build the draft of this
+    launch's model: what the architecture tables name now. An entry changed there
+    (``support_model_arch_dict``, ``support_draft_model_arch_dict``,
+    ``mono_decode_installers``: how an extension swaps an implementation) must not be
+    served weights the daemon loaded into another class."""
+    from atom.models.registry import mono_decode_installers, support_model_arch_dict
+
+    arch = config.hf_config.architectures[0]
+    implementations = {
+        "model": support_model_arch_dict.get(arch),
+        "installer": mono_decode_installers.get(arch),
+    }
+    spec = config.speculative_config
+    if spec:
+        from atom.spec_decode.drafter import support_draft_model_arch_dict
+
+        draft_arch = spec.draft_model_hf_config.architectures[0]
+        implementations["draft"] = support_draft_model_arch_dict.get(draft_arch)
+    return implementations
+
+
 def compute_key(config, rank: int) -> dict:
     """Which checkpoint, drafter and shard, and the listed settings. Taken
     before a load, by the daemon and by a server alike: files that change
@@ -155,6 +177,7 @@ def compute_key(config, rank: int) -> dict:
             else None
         ),
         "hf_config": hashlib.sha256(_json(hf_dict).encode()).hexdigest(),
+        "implementations": _implementations(config),
         "rank": rank,
         # The shard a rank holds depends on the whole layout (EP spans DP).
         "parallel": {
