@@ -1231,7 +1231,7 @@ class ModelRunner:
         drafter = getattr(self, "drafter", None)
         if drafter is not None:
             drafter.arm_aux_capture(self.model)
-        self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
+        self.pp_aux_relay = PPAuxRelay.build(self.config, self.model, self.device)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
