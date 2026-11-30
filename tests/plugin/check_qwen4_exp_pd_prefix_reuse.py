@@ -30,6 +30,49 @@ def post(port, endpoint, payload, timeout=300):
         return body
 
 
+def make_prompts(tok, prefix_tokens=5000, long_input_tokens=12000):
+    marker = "UNIQUE_PREFIX_INSERTION_POINT"
+    template = tok.apply_chat_template(
+        [{"role": "user", "content": marker}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    header, footer = template.split(marker)
+    filler = "\n".join(f"Record {i}: value {(i * 7919) % 10007}." for i in range(3000))
+    shared = tok.encode(header + filler, add_special_tokens=False)[:prefix_tokens]
+    assert len(shared) == prefix_tokens
+
+    def encode(text):
+        return tok.encode(text, add_special_tokens=False)
+
+    long_tail = encode(
+        "\nIgnore the records. Output only the result of 19 * 31." + footer
+    )
+    extra = encode("\nAdditional unrelated background record." * long_input_tokens)
+    extra_length = long_input_tokens - len(shared) - len(long_tail)
+    if extra_length < 64:
+        raise ValueError(
+            "long-input-tokens must exceed prefix-tokens plus the question"
+        )
+    prompts = {
+        "math": shared
+        + encode("\nIgnore the records. Output only the result of 17 * 23." + footer),
+        "capital": shared
+        + encode(
+            "\nIgnore the records. What is the capital of France? City name only."
+            + footer
+        ),
+        "code": shared
+        + encode(
+            "\nIgnore the records. Write a Python function add(a,b). Code only."
+            + footer
+        ),
+        "long": shared + extra[:extra_length] + long_tail,
+    }
+    return shared, prompts, footer
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--router-port", type=int, default=7180)
@@ -52,43 +95,16 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-    marker = "UNIQUE_PREFIX_INSERTION_POINT"
-    template = tok.apply_chat_template(
-        [{"role": "user", "content": marker}],
-        tokenize=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    header, footer = template.split(marker)
-    filler = "\n".join(f"Record {i}: value {(i * 7919) % 10007}." for i in range(3000))
-    shared = tok.encode(header + filler, add_special_tokens=False)[: args.prefix_tokens]
-    assert len(shared) == args.prefix_tokens
+    try:
+        shared, prompts, footer = make_prompts(
+            tok, args.prefix_tokens, args.long_input_tokens
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     def encode(text):
         return tok.encode(text, add_special_tokens=False)
 
-    long_tail = encode(
-        "\nIgnore the records. Output only the result of 19 * 31." + footer
-    )
-    extra = encode("\nAdditional unrelated background record." * args.long_input_tokens)
-    extra_length = args.long_input_tokens - len(shared) - len(long_tail)
-    if extra_length < 64:
-        parser.error("long-input-tokens must exceed prefix-tokens plus the question")
-    prompts = {
-        "math": shared
-        + encode("\nIgnore the records. Output only the result of 17 * 23." + footer),
-        "capital": shared
-        + encode(
-            "\nIgnore the records. What is the capital of France? City name only."
-            + footer
-        ),
-        "code": shared
-        + encode(
-            "\nIgnore the records. Write a Python function add(a,b). Code only."
-            + footer
-        ),
-        "long": shared + extra[:extra_length] + long_tail,
-    }
     report = {"config": vars(args), "samples": [], "comparisons": []}
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
