@@ -402,9 +402,7 @@ def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     layer = _layer(_q_proj_and_k_up_proj=project)
     if cause == "static":
         layer._k_scale = torch.ones(2)
-    step = _step(
-        positions=torch.zeros(M + (cause == "positions"), dtype=torch.int64)
-    )
+    step = _step(positions=torch.zeros(M + (cause == "positions"), dtype=torch.int64))
     pre = W.FusedKupQpe().prepare(layer, **step)
     assert not no_launch and not pre.rope_cache_done
     (kwargs,) = seen
