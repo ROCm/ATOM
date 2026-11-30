@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3.1 decode QKV front chain (``ATOM_M3_QKV_CHAIN=1``, default off).
 
-In pure-decode steps of ``MIN_ROWS``..``max_rows()`` rows (17-64: one aiter launch; 65-128 with an aiter that has the split
+In pure-decode steps of ``MIN_ROWS``..``max_rows()`` rows (1-64: one aiter launch; 65-128 with an aiter that has the split
 chain: split-3 GEMM + reduce-insert, two launches) (TP4, NVFP4 K/V and index caches) a sparse attention layer's
 ``qkv_proj`` runs only the MXFP8 activation quantizer (codes in the decode GEMM's (16, 16) tile layout, AITER-shuffled
 E8M0 scales), and the attention op's ``rope_cache`` runs aiter's one-launch ``qkv_chain_cooperative_insert`` (QKV MXFP8
@@ -29,7 +29,7 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 N, K = 2560, 6144
-MIN_ROWS = 17
+MIN_ROWS = 1
 COOP_MAX_ROWS = 64  # the one-launch chain
 SPLIT_MAX_ROWS = (
     128  # the split-3 GEMM + reduce-insert chain (aiter ``qkv_chain_insert``)
@@ -72,11 +72,25 @@ def available() -> bool:
             importlib.util.find_spec(m) is not None
             for m in (
                 "aiter.ops.flydsl.kernels.qkv_chain",
-                "aiter.ops.flydsl.kernels.mxfp8_quant_shuffled",
+                "aiter.ops.quant",
             )
         )
     except ImportError:
         return False
+
+
+def _front_quant(x2: torch.Tensor):
+    """The chain's activation, row-major (E4M3 codes ``[m, K]``, 1x32 E8M0 scales
+    ``[m, K / 32]``) -- the plain-quantizer contract ``qkv_chain_cooperative_insert`` and
+    ``qkv_chain_split_insert`` now read (ROCm/aiter#8607 folded the quantizer away; this is
+    exactly aiter's own ``gemm_a8w8_qkv_front`` call, no (16, 16) shuffle / relayout).
+    """
+    from aiter import dtypes
+    from aiter.ops.quant import per_group_quant_hip
+
+    return per_group_quant_hip(
+        x2, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
+    )
 
 
 @functools.cache
@@ -161,8 +175,8 @@ def aiter_features() -> str:
         have = [n for n in names if hasattr(k, n)]
     except Exception as e:  # noqa: BLE001 - log-only probe, never raises into the step
         return f"unavailable ({type(e).__name__})"
-    if importlib.util.find_spec("aiter.ops.flydsl.kernels.mxfp8_quant_shuffled"):
-        have.append("mxfp8_quantize_shuffled")
+    if importlib.util.find_spec("aiter.ops.quant"):
+        have.append("per_group_quant_hip")
     return ",".join(have) or "none"
 
 
@@ -262,11 +276,7 @@ def qkv_front(
     x2 = x.reshape(-1, K)
     m = x2.shape[0]
     if weight_preshuffled and take(m):
-        from aiter.ops.flydsl.kernels.mxfp8_quant_shuffled import (
-            mxfp8_quantize_shuffled,
-        )
-
-        codes, scales = mxfp8_quantize_shuffled(x2, code_rows(m))
+        codes, scales = _front_quant(x2)
         _set((m, codes, scales, weight, chain_scale))
         return torch.empty((*x.shape[:-1], N), dtype=torch.bfloat16, device=x.device)
     _set(None)
@@ -352,7 +362,6 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     """Eager calls at load (QKV linear prepare): compile the chain's row tiers and create its counter pool outside graph
     capture (a first call inside capture raises). Every slot -1: no page is written."""
     from aiter.ops.flydsl.kernels import qkv_chain as _chain
-    from aiter.ops.flydsl.kernels.mxfp8_quant_shuffled import mxfp8_quantize_shuffled
 
     entry = (
         _chain.qkv_chain_insert
@@ -368,8 +377,8 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     # one row per tier: the one-launch chain (17-64) and, with the split chain, its three 65-128 row configs
     # (80 / 96 / 128 rows of codes), which compile separately
     for m in (MIN_ROWS, 33, 49) + ((65, 81, 97) if split_available() else ()):
-        codes, scales = mxfp8_quantize_shuffled(
-            torch.zeros((m, K), dtype=torch.bfloat16, device=dev), code_rows(m)
+        codes, scales = _front_quant(
+            torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
         )
         pos = torch.zeros(m, dtype=torch.int64, device=dev)
         skip = torch.full((m,), -1, dtype=torch.int64, device=dev)
