@@ -363,14 +363,6 @@ impl RoutingMode {
         }
     }
 
-    /// Encode workers; empty outside PD mode
-    pub fn encode_urls(&self) -> &[String] {
-        match self {
-            RoutingMode::PrefillDecode { encode, .. } => &encode.urls,
-            RoutingMode::Regular { .. } => &[],
-        }
-    }
-
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {

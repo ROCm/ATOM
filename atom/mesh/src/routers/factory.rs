@@ -67,7 +67,9 @@ impl RouterFactory {
         policies.set_decode_policy(PolicyFactory::create_from_config(
             mode.get_decode_policy(main),
         ));
-        if !mode.encode_urls().is_empty() {
+        // Only the HTTP PD router sends to encode workers, those registered later
+        // through the worker API included.
+        if matches!(ctx.router_config.connection_mode, ConnectionMode::Http) {
             policies.set_encode_policy(PolicyFactory::create_from_config(
                 mode.get_encode_policy(main),
             ));
