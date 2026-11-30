@@ -331,7 +331,7 @@ def test_a_wait_answers_when_the_scheduler_is_idle_and_holds_the_new_requests():
 
     assert engine._generation_paused and engine._pause_wait is None
     assert list(engine.scheduler.waiting)[-1] is new, "queued, so counted as waiting"
-    (kind, reply), = _replies(engine)
+    ((kind, reply),) = _replies(engine)
     assert kind == "UTILITY_RESPONSE" and reply["request_id"] == "rid"
     assert reply["cmd"] == PAUSE_GENERATION_CMD and reply["held_requests"] == 1
     assert "error" not in reply
@@ -350,13 +350,15 @@ def test_a_wait_waits_for_pending_kv_transfers_too():
 
 def test_a_wait_that_times_out_fails_and_leaves_the_engine_running():
     engine, handler, out, _, _ = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1", timeout=0)
+    _pause(
+        engine, handler, out, mode="wait", request_id="rid", pause_id="p1", timeout=0
+    )
     new = _new_seq()
     _arrive(engine, new)
 
     engine._service_pause_wait(time.monotonic() + 1)
 
-    (_, reply), = _replies(engine)
+    ((_, reply),) = _replies(engine)
     assert "did not finish in time" in reply["error"] and reply["request_id"] == "rid"
     assert not engine._generation_paused and engine._pause_wait is None
     assert engine._pause_id is None and engine._held_reqs == []
@@ -374,8 +376,10 @@ def test_resume_releases_the_held_requests_and_ends_a_wait_in_progress():
     assert reply == {"cmd": RESUME_GENERATION_CMD}
     assert engine._pause_wait is None and engine._held_reqs == []
     assert new in engine.scheduler.waiting
-    (_, wait_reply), = _replies(engine)
-    assert "resumed before" in wait_reply["error"], "the waiting caller is not left hanging"
+    ((_, wait_reply),) = _replies(engine)
+    assert (
+        "resumed before" in wait_reply["error"]
+    ), "the waiting caller is not left hanging"
 
 
 def test_a_resume_reopens_only_the_pause_it_belongs_to():
@@ -389,7 +393,9 @@ def test_a_resume_reopens_only_the_pause_it_belongs_to():
     assert not engine._generation_paused
 
     _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "A"})
-    assert "error" not in _run(engine, RESUME_GENERATION_CMD)  # no id: whatever holds it
+    assert "error" not in _run(
+        engine, RESUME_GENERATION_CMD
+    )  # no id: whatever holds it
     assert not engine._generation_paused and engine._pause_id is None
 
 
@@ -478,7 +484,9 @@ def test_both_busy_loops_finish_the_held_requests_before_they_exit():
             n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name
         )
         loop = next(
-            n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "busy_loop"
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef) and n.name == "busy_loop"
         )
         calls = {}
         for node in ast.walk(loop):

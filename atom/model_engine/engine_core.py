@@ -643,7 +643,9 @@ class EngineCore:
             self._pause_wait = None
             self._generation_paused = True
             released = self._release_held_requests()
-            logger.info(f"{self.label}: generation paused, {released} request(s) queued")
+            logger.info(
+                f"{self.label}: generation paused, {released} request(s) queued"
+            )
             self._answer_pause_wait(wait, held_requests=released)
         elif now >= wait.deadline:
             self._pause_wait = None
@@ -1584,7 +1586,10 @@ class PrefillEngineCore(EngineCore):
       its forward pass writes directly into decode's GPU buffer.
     - Does NOT sample tokens; completed sequences are discarded here.
     """
-    _pause_wait_refusal = "a prefill instance of a P/D pair cannot pause with mode='wait'"
+
+    _pause_wait_refusal = (
+        "a prefill instance of a P/D pair cannot pause with mode='wait'"
+    )
 
     def __init__(self, config: Config, input_address: str, output_address: str):
 
@@ -1826,7 +1831,10 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
-    _pause_wait_refusal = "a decode instance of a P/D pair cannot pause with mode='wait'"
+
+    _pause_wait_refusal = (
+        "a decode instance of a P/D pair cannot pause with mode='wait'"
+    )
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment

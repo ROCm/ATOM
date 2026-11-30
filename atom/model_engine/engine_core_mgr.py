@@ -2128,7 +2128,7 @@ class CoreManager:
         except Exception:
             try:
                 self.resume_generation(pause_id)
-            except Exception:  # noqa: BLE001 - engines of another pause refuse it, as intended
+            except (RuntimeError, TimeoutError):  # engines of another pause refuse
                 logger.debug("%s: no engine held by pause %s", self.label, pause_id)
             raise
         return pause_id
