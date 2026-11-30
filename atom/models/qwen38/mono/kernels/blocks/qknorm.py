@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``QKNormRope``: per-head q / k RMSNorm (zero-centred ``1 + w``) and partial RoPE of a fused
 attention projection, with the step's K / V appended to Atom's token-major paged cache, for any
 ``AttnGeometry`` with head_dim 256 and a rotary_dim with a power-of-two lane partner

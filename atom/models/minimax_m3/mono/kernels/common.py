@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3's own device helpers: bf16 row loads, the per-token FP8 scale of
 aiter's ``dynamic_per_token_scaled_quant``, and the all-reduce epilogue in the
 order the original path's fused all-reduce + RMSNorm reduces

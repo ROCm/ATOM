@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The block indexer of block-sparse attention (Qwen3.8-Flash-Next's QSA), any
 ``IndexerGeometry`` with ``head_dim`` 128 (``check_geometry``).
 

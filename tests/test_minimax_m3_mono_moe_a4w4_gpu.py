@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono K4's MoE (a4w4 routed experts, the unfused MXFP8 shared expert) against a torch oracle (gfx950; single-rank layer
 kernel, 1 card). Zero attention; the routing computed in torch from the router's inputs (``torch_routing``), the
 kernel's picks (the ``sel`` record it leaves in scratch) held to it as sets per token, either expert of a tie at the

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """One decode step of 1..MAX_TOKENS tokens on the mono kernels (a speculative
 verify's q tokens of a request count as q, see ``token_rows``).
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``GDNCore``: the gated-delta-net mixer between its two linears (Qwen3.8-Flash-Next).
 
 For a ``GDNGeometry`` (``geo``: k_dim = v_dim = 128, a 4-tap conv, fp32 state; k-head ``h // rep``

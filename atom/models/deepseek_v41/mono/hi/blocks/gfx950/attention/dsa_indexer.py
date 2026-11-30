@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``Indexer``: DeepSeek-V4.1's sparse-attention indexer at an index-source layer (checkpoint ``inference/model.py``
 ``Indexer.forward``, decode), per row of the step: the top-512 compressed positions the row's attention reads.
 

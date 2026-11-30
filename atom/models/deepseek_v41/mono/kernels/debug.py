@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``ATOM_MONO_DEBUG`` builds of the V4.1 kernels: every mailbox wait bounded
 (``atom.mono.device.sync._spin_bounded``), a wait that gives up recording its
 region, pair index, tags and CTA in the scratch words at the build's

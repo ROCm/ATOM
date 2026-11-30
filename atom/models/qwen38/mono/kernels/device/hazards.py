@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MFMA srcC hazards the compiler leaves in gfx950 code, checked on the built ISA (``MonoKernel``: ``ResourceError``).
 
 An MFMA whose srcC is exactly the vDst of an earlier MFMA gets the result forwarded, and LLVM inserts no wait states

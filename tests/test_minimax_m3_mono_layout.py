@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MiniMax-M3 mono layer kernel's build-time layout (no GPU, no AITER)."""
 
 from itertools import pairwise

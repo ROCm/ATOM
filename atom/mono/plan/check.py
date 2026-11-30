@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The hand-off contract of a traced kernel, checked at build time.
 
 A mono kernel's CTAs are all co-resident and each walks the program's stages in

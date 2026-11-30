@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The loaded layer tensors the mono kernels read in place.
 
 Nothing is copied or re-laid-out: a kernel reads a tensor where the original

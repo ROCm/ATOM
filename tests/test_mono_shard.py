@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A TP rank's share of a model's widths (``atom.mono.plan.shard``), and V4.1's
 ``Dims`` built on it at every TP size mono serves."""
 

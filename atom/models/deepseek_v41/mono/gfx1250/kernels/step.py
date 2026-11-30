@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The whole decode step as one persistent FlyDSL kernel (4-GPU TP, one build per rank and target width).

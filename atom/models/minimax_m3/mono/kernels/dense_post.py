@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``dense_post``: one MiniMax-M3 dense layer past its attention, o_proj through
 the MLP's FFN reduce.
 

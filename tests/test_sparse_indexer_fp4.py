@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The FP4 sparse indexer: the predicate, the ABI shapes, the KV pool, and one
 component cross-check against the bytes the production writer emits.
 

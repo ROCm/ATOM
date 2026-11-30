@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``LineMoE``: the target's routed + shared experts (gate_up, SwiGLU, down, the weighted combine) as one
 expert-major line of CTAs.
 

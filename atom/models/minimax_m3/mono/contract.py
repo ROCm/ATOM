@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernel's hand-off contract, checked on a build.
 
 Tracing a build (compile-only, no launch, no GPU needed with ``ARCH`` set) records

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``SparseAttnCore``: gated attention over each row's selected key list (block-sparse attention,
 Qwen3.8-Flash-Next's QSA), any ``AttnGeometry`` with head_dim 256 and at most 16 query heads
 per KV head, any ``IndexerGeometry`` (``check_geometry``).

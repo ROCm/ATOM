@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # ruff: noqa
 # fmt: off
 """The DSpark draft's context KV (models/deepseek_v41/dspark.py write_context_kv / project_context /

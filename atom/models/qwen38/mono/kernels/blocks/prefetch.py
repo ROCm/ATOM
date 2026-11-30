@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``Prefetch``: touch the bytes of a buffer a *later launch* reads (the next layer's attention-HC down weight), one
 dword load a 128-byte line with the LRU cache policy, so that launch's own (nontemporal) loads find them in the
 Infinity Cache instead of HBM. It reads no channel and writes nothing (the loads are kept alive by an empty asm use).

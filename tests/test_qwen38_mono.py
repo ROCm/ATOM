@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono: which deployments and steps it serves and its host-side contracts (CPU), the step prep
 launches and the PLE n-gram host table (the GPU tests skip without a GPU or Triton)."""
 

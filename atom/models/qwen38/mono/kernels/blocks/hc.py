@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Hyper-connections: ``HCIn`` (stream norm, low-rank mix, injection weights) and ``HCWrite``,
 the combine of a ``Linear``'s output (or any block's) into every residual stream.
 

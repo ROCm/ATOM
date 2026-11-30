@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 hi programs' hand-off contracts and memory model on real builds (``hi_contract``): traced compile-only
 for gfx950 (no GPU launch), every program of the one-request width (each layer kind, the verify head, the Engram
 token-only launch, the DSpark context write and the draft's one-request plan) checked at every served TP size in

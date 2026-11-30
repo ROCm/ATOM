@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The execution model every mono kernel is written for.
 
 One CTA per CU of an MI355X, all of them co-resident -- a spin wait on another

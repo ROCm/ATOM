@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K1 ``mono_pre``: one MiniMax-M3 sparse layer, input norm through cache insert.
 
 One launch per layer and rank, ``BLOCKS`` CTAs x ``THREADS`` threads, for S =

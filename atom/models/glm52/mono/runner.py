@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The runner: owns the per-(layer, width) GLM-5.2 mono kernel builds and runs
 the forward pass over the layers mono owns.

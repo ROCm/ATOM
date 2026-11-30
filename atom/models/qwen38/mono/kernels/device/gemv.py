@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The W4A8 GEMV engine on gfx950: MXFP4 weights x MXFP8 activations, rows as the MFMA N.
 
 One ``v_mfma_scale_f32_16x16x128_f8f6f4`` multiplies a **unit**: 16 weight rows

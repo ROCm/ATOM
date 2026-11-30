@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The deployments GLM-5.2 mono serves, and why any other is refused.
 
 The kernels themselves live in ``atom/models/glm52/mono/kernels`` and are built

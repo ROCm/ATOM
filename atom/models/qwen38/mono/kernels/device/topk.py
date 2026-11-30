@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Top-k selection on one CTA, and in two levels across CTAs (gfx950).
 
 The ``k`` largest of ``n`` keys, ties to the lower index, output in rank order. Exact: no

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 mono kernels' hand-off contracts on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``contract``'s region tables and every whole-wave reduction against

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A TP group seen from inside a kernel: every rank's peer buffer, and an
 all-reduce's sum of the ranks' partials. ``tp`` is a build-time constant."""
 

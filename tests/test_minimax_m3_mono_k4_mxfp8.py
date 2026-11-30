@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono K4's merge -> per-1x32 MXFP8 quantization -> o_proj over a native MXFP8 weight
 (``attn_mxfp8``; gfx950; a single-rank layer kernel, K1 not fused, the MoE weights zero).
 

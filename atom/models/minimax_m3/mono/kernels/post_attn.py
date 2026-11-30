@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K4 ``mono_post``: one MiniMax-M3 sparse MoE layer, attention through FFN reduce.
 
 One launch per layer and rank, ``BLOCKS`` CTAs x ``THREADS`` threads, for a step of

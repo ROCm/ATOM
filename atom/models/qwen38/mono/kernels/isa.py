@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The final ISA of a built kernel: disassembly, its normalized text, a summary.
 
 Used to check a change on the assembly (did the intended instruction change happen, and did nothing else move:

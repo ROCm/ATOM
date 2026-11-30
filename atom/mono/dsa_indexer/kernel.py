@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A DSA indexer at decode, its keys split over the TP ranks, one launch a
 DSA layer: ``wq_b``, the index cache writer (``_indexer_nope_quant_and_cache``
 without RoPE, ``indexer_qk_rope_quant_and_cache`` with) and the selection of

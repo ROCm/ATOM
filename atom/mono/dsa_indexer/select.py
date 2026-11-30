@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The indexer's rows: a long row's scores and its share of the global top-K
 under DCP, and every row's KV slots at its CSR offset (``kernel`` places
 the stages).

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K4 stages: the split-K sparse attention (one 256-key partition x 16 heads a task);
 the partitions' merge and per-token FP8 quantization; o_proj and the attention
 all-reduce."""

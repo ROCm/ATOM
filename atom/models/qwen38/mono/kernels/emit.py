@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Program -> one resident ``@flyc.kernel`` and its ``@flyc.jit`` launcher.
 
 Kernel ABI (the same for every program):

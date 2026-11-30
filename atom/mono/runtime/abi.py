@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A kernel's argument list, named once.
 
 A FlyDSL kernel and its launcher each spell out their positional parameters, and

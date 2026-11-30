@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Dense-layer stages (``dense_post``): the attention output's per-token FP8, the
 post-attention norm, the MLP's gate / up GEMV + swiglu and its down GEMV.
 

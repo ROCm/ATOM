@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Group-32 MXFP4 arithmetic; cache addresses are OPUS gfx950's, not
 the older FlyDSL DSA preshuffle. The even dimension is the low nibble.
 """

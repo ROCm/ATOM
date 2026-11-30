@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Where the mono layer kernel (K4) puts its tasks and data, per decode token count.
 
 Plain Python, evaluated at build time: which CTA runs each stage's tasks, the

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The Qwen MoE's router and routing: ``Router`` (target and drafter), the routing and expert-addressing device
 helpers ``moe_line.LineMoE`` runs on (its unit plans, ``_GPlan``), and ``moe_blocks`` (the target's MoE: the Router,
 then ``LineMoE``).

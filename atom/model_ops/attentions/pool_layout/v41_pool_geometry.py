@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Owner-only PAGE fields and complete request STATE geometry for CSA2.
 
 A PAGE holds the main latent of every owner; its index rows live in a region

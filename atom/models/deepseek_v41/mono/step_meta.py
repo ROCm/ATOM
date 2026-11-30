@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The per-token integers of a decode step the mono kernels read, each in one
 launch: each token's window ring row (K1 writes its KV row there) and its window key
 metadata (K2a's attention, ``attention._keys``): a target verify step's

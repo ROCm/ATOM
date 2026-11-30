@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """K4 stages: the router GEMV (and the MXFP8 operand helpers the experts share)."""
 
 import flydsl.expr as fx

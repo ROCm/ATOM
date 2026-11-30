@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Adapted from ATOM atom/mono/device/ops.py (MIT, Copyright (C) 2026 Advanced
 # Micro Devices, Inc.), itself ported from the FlyDSL GLM-5 layer kernel.
 """L0 device primitives for gfx950 monokernels: buffer resources, global loads / stores,
