@@ -178,6 +178,14 @@ class _AtomMetricsCollector:
                 dp_router.get("affinity_spill_total", 0),
             ),
             (
+                "atom:dp_affinity_moved",
+                (
+                    "Number of P/D decode sessions moved to the lightest DP rank "
+                    "past the load margin; their prompt is pushed whole."
+                ),
+                dp_router.get("affinity_moved_total", 0),
+            ),
+            (
                 "atom:dp_affinity_parent_ignored",
                 (
                     "Number of new child sessions independently placed instead of "
@@ -231,6 +239,14 @@ class _AtomMetricsCollector:
                 "atom:dp_sessions",
                 "Sticky sessions currently owned by each data-parallel rank.",
                 dp_router.get("session_count_per_rank", []),
+            ),
+            (
+                "atom:dp_inflight_context_tokens",
+                (
+                    "Context tokens of the in-flight requests on each "
+                    "data-parallel rank (P/D decode balance only)."
+                ),
+                dp_router.get("inflight_context_tokens_per_rank", []),
             ),
         ):
             metric = GaugeMetricFamily(name, documentation, labels=["rank"])
