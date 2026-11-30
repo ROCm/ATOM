@@ -19,6 +19,7 @@ from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
 with stubbed_aiter():
+    from atom.model_engine import engine_core
     from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.model_engine.engine_utility import (
@@ -429,8 +430,6 @@ def test_a_wait_is_refused_where_the_engine_is_held_already():
 
 @pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
 def test_a_wait_is_refused_by_the_engines_that_cannot_wait(cls):
-    from atom.model_engine import engine_core
-
     klass = {
         "prefill": engine_core.PrefillEngineCore,
         "decode": engine_core.DecodeEngineCore,
@@ -476,8 +475,6 @@ def test_the_requests_still_held_are_finished_when_the_engine_stops():
 def test_both_busy_loops_finish_the_held_requests_before_they_exit():
     import ast
     import inspect
-
-    from atom.model_engine import engine_core
 
     tree = ast.parse(inspect.getsource(engine_core))
     for cls_name in ("EngineCore", "DPEngineCoreProc"):
