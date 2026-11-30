@@ -17,6 +17,11 @@ from atom.plugin.sglang.qwen4_exp_prefix_cache import (
 )
 
 
+class _TrackingBatch(SimpleNamespace):
+    def mamba_track_aligned_lens(self):
+        return ForwardBatch.mamba_track_aligned_lens(self)
+
+
 def make_case(monkeypatch, device="cpu"):
     from sglang.srt import runtime_context
 
@@ -27,7 +32,7 @@ def make_case(monkeypatch, device="cpu"):
     monkeypatch.setattr(fb_module, "mamba_cache_chunk_size", lambda: 64)
     # Include a branching +1 marker, nonzero cached prefixes, and a masked row
     # whose track length would point outside the packed input if read.
-    batch = SimpleNamespace(
+    batch = _TrackingBatch(
         batch_size=3,
         mamba_prefill_track_mask_cpu=[True, False, True],
         mamba_track_seqlens_cpu=[193, -1, 394],
@@ -37,9 +42,6 @@ def make_case(monkeypatch, device="cpu"):
         mamba_track_indices=torch.tensor([5, -1, 2], device=device),
         mamba_track_seqlens=torch.tensor([193, -1, 394], device=device),
         extend_prefix_lens=torch.tensor([128, 0, 256], device=device),
-    )
-    batch.mamba_track_aligned_lens = lambda: ForwardBatch.mamba_track_aligned_lens(
-        batch
     )
     metadata = SimpleNamespace(
         query_start_loc=torch.tensor(
@@ -100,6 +102,84 @@ def test_masked_batch_does_not_touch_state(monkeypatch):
     assert not hasattr(meta, "sglang_checkpoint_targets")
     write_prefill_ple_checkpoints(ids, z, meta, history_width=2, conv_state_len=9)
     assert torch.all(meta.conv_state == -99)
+
+
+@pytest.mark.parametrize("track_length", [192, 193, 194, 229])
+def test_aligned_marker_and_off_grid_lengths_use_sglang_boundary(
+    monkeypatch, track_length
+):
+    batch, meta, ids, z = make_case(monkeypatch)
+    batch.mamba_track_seqlens_cpu[0] = track_length
+    batch.mamba_track_seqlens[0] = track_length
+    attach_prefill_ple_checkpoint_targets(meta, batch)
+    assert meta.sglang_checkpoint_targets[2].tolist() == [64, 128]
+    write_prefill_ple_checkpoints(ids, z, meta, history_width=2, conv_state_len=9)
+    torch.testing.assert_close(meta.conv_state[5], z[55:64].T)
+    torch.testing.assert_close(meta.ngram_state[5], ids[62:64])
+
+
+@pytest.mark.parametrize("helper_offset", [8, 102])
+def test_validate_helper_result_not_a_separately_derived_offset(
+    monkeypatch, helper_offset
+):
+    batch, meta, _, _ = make_case(monkeypatch)
+    # The old CPU formula would accept 64. The actual helper result is either
+    # too short for history or crosses this row's 101-token extend boundary.
+    monkeypatch.setattr(
+        ForwardBatch,
+        "mamba_track_aligned_lens",
+        lambda self: torch.tensor([helper_offset, -1, 128], device="cpu"),
+    )
+    with pytest.raises(RuntimeError, match=f"offset={helper_offset}"):
+        attach_prefill_ple_checkpoint_targets(meta, batch)
+    assert not hasattr(meta, "sglang_checkpoint_targets")
+    assert torch.all(meta.conv_state == -99)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="GPU required"
+            ),
+        ),
+    ],
+)
+def test_writer_uses_the_checked_helper_result_and_preserves_forward_batch(
+    monkeypatch, device
+):
+    batch, meta, ids, z = make_case(monkeypatch, device)
+    originals = (
+        batch.mamba_track_mask,
+        batch.mamba_track_seqlens,
+        batch.extend_prefix_lens,
+    )
+    calls = []
+
+    def different_boundary(cpu_batch):
+        assert cpu_batch is not batch
+        for field in ("mamba_track_mask", "mamba_track_seqlens", "extend_prefix_lens"):
+            assert getattr(cpu_batch, field).device.type == "cpu"
+        calls.append(cpu_batch)
+        # Emulate a helper policy change: the selected value is valid but is
+        # different from the old locally re-derived 64-token offset.
+        return torch.tensor([66, -999, 128], dtype=torch.int64, device="cpu")
+
+    monkeypatch.setattr(ForwardBatch, "mamba_track_aligned_lens", different_boundary)
+    attach_prefill_ple_checkpoint_targets(meta, batch)
+    assert len(calls) == 1
+    assert batch.mamba_track_mask is originals[0]
+    assert batch.mamba_track_seqlens is originals[1]
+    assert batch.extend_prefix_lens is originals[2]
+    offsets = meta.sglang_checkpoint_targets[2]
+    assert offsets.device == meta.conv_state.device
+    assert offsets.tolist() == [66, 128]
+    write_prefill_ple_checkpoints(ids, z, meta, history_width=2, conv_state_len=9)
+    torch.testing.assert_close(meta.conv_state[5], z[57:66].T)
+    torch.testing.assert_close(meta.ngram_state[5], ids[64:66])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

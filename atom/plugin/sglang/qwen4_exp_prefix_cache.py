@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from copy import copy
+
 import torch
 
 
@@ -24,13 +26,11 @@ def bind_prefill_ple_checkpoints(model) -> None:
 def attach_prefill_ple_checkpoint_targets(metadata, forward_batch) -> None:
     """Use the same boundary and physical track slots as the GDN backend.
 
-    This runs only for eager P prefills. CPU track metadata avoids a device
-    nonzero/synchronize and lets us reject an incomplete history before gather.
-    The +1 used to request an intermediate GDN state is removed by SGLang's
-    mamba_track_aligned_lens(), not by the snapshot writer.
+    This runs only for eager P prefills. Evaluate SGLang's boundary helper on
+    the CPU metadata mirror, validate its result, then transfer those same
+    offsets for the writer. This avoids both a second boundary formula and a
+    device-to-host synchronization. SGLang owns the +1 marker semantics.
     """
-    from sglang.srt.runtime_context import mamba_cache_chunk_size
-
     mask = getattr(forward_batch, "mamba_track_mask", None)
     destinations = getattr(forward_batch, "mamba_track_indices", None)
     if mask is None or destinations is None:
@@ -50,25 +50,37 @@ def attach_prefill_ple_checkpoint_targets(metadata, forward_batch) -> None:
     rows = [i for i in range(bs) if cpu_mask[i]]
     if not rows:
         return
-    chunk = mamba_cache_chunk_size()
+    cpu_batch = copy(forward_batch)
+    cpu_batch.mamba_track_mask = torch.tensor(
+        cpu_mask[:bs], dtype=torch.bool, device="cpu"
+    )
+    cpu_batch.mamba_track_seqlens = torch.tensor(
+        seqs[:bs], dtype=torch.int64, device="cpu"
+    )
+    cpu_batch.extend_prefix_lens = torch.tensor(
+        prefixes[:bs], dtype=torch.int64, device="cpu"
+    )
+    aligned = cpu_batch.mamba_track_aligned_lens()
+    if aligned is None:
+        raise RuntimeError("Native PLE checkpoint boundary is missing")
+    if aligned.device.type != "cpu":
+        raise RuntimeError("Native PLE checkpoint helper must preserve CPU metadata")
+    selected_cpu = torch.tensor(rows, dtype=torch.long, device="cpu")
+    offsets_cpu = aligned.index_select(0, selected_cpu).long()
     history = max(metadata.conv_state.shape[-1], metadata.ngram_state.shape[-1])
-    for row in rows:
-        offset = ((seqs[row] - prefixes[row]) // chunk) * chunk
+    for row, offset in zip(rows, offsets_cpu.tolist()):
         if not history <= offset <= lengths[row]:
             raise RuntimeError(
                 f"Native PLE checkpoint row {row} lacks a complete current-chunk "
                 f"history: offset={offset}, history={history}, extend={lengths[row]}"
             )
-    aligned = forward_batch.mamba_track_aligned_lens()
-    if aligned is None:
-        raise RuntimeError("Native PLE checkpoint boundary is missing")
-    selected = torch.tensor(rows, dtype=torch.long, device=destinations.device)
+    selected = selected_cpu.to(device=destinations.device, non_blocking=True)
     # HybridLinearAttnBackend has already translated mamba_track_indices to
     # physical slots. Do not apply the pool's translation a second time.
     metadata.sglang_checkpoint_targets = (
         selected,
         destinations.index_select(0, selected).long(),
-        aligned.index_select(0, selected).long(),
+        offsets_cpu.to(device=destinations.device, non_blocking=True),
     )
 
 
