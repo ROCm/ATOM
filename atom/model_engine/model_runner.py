@@ -4686,6 +4686,33 @@ class ModelRunner:
             and self._single_group()
         )
 
+    def _draft_kv_warm_supported(self, tr_hybrid: bool) -> bool:
+        """Whether a decode step runs the drafter's target-context KV write
+        (`compute_draft_kv`) after its replay -- the runner's own condition in
+        `forward`, at whole-forward decode graphs -- so the capture warms it.
+        Out of the graph its first call at a row count costs ~0.1-0.3 s (served
+        D: every first-seen batch size stalled every DP rank) and the drafter
+        records its own context graph only at its second call."""
+        drafter = getattr(self, "drafter", None)
+        pp_group = get_pp_group()
+        return (
+            drafter is not None
+            and not tr_hybrid
+            and getattr(drafter, "_captures_aux", False)
+            and not drafter.draft_kv_duplicates_propose
+            and not self.tokenID_processor.is_pd_producer
+            and not (pp_group.world_size > 1 and not pp_group.is_last_rank)
+        )
+
+    def _warm_draft_kv(self, positions, hidden_states, in_graph: bool) -> None:
+        """The draft KV write at this capture size, outside any recording.
+        Recorded into the decode graph, one pass pays its JIT before the capture
+        bakes it in. Run after the replay, a second pass also lets the drafter
+        record its own context graph (`DSparkProposer._context_graph_run`
+        records at a row count's second call), so a served step only replays."""
+        for _ in range(1 if in_graph else 2):
+            self.drafter.compute_draft_kv(positions, hidden_states, None)
+
     def _dspark_capture_q_buckets(self, full_q: int) -> list[int]:
         """DSpark query-length buckets to capture graphs for (paper Phase 2).
 
@@ -4917,6 +4944,8 @@ class ModelRunner:
         # Each decode graph ends with the drafter's target-context KV write.
         draft_kv_in_graph = self._draft_kv_graph_supported(tr_hybrid)
         self._draft_kv_in_graph = False
+        # Decode steps write it in or after the graph: each captured size warms it.
+        draft_kv_warm = draft_kv_in_graph or self._draft_kv_warm_supported(tr_hybrid)
 
         input_ids = self.forward_vars["input_ids"].gpu
         positions = self.forward_vars["positions"].gpu
@@ -5048,13 +5077,14 @@ class ModelRunner:
                         input_ids[:running_tokens], model_positions
                     )
                     outputs[:running_tokens] = model_output
-                    if draft_kv_in_graph:
-                        # Outside the recording: pays the draft KV write's
-                        # JIT before the capture bakes it in. The capture's
-                        # slots are blank (`blank_cache_write_targets`), so
-                        # neither pass stores a row.
-                        self.drafter.compute_draft_kv(
-                            model_positions, outputs[:running_tokens], None
+                    if draft_kv_warm:
+                        # Outside the recording: the draft KV write's first
+                        # use at this row count is paid here, not by the first
+                        # served step of this size. The capture's slots are
+                        # blank (`blank_cache_write_targets`), so no pass stores
+                        # a row.
+                        self._warm_draft_kv(
+                            model_positions, outputs[:running_tokens], draft_kv_in_graph
                         )
                     if bucket_logits:
                         self.model.compute_logits(outputs[:running_tokens])
