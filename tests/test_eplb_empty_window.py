@@ -100,3 +100,110 @@ def test_empty_window_skips_without_counting(monkeypatch):
         _step(mgr)
     assert len(fired) == 1 and mgr.rebalancing_stopped
     assert mgr.rebalance_count == 1
+
+
+def _drain(gen):
+    for _ in gen:
+        pass
+
+
+def test_empty_window_keeps_last_balancedness():
+    mgr, fired = _manager(_monitor(2), interval=4)
+    mgr._last_balancedness = 0.25  # from an earlier loaded window
+    _drain(mgr._rebalance())
+    assert fired == [] and mgr.rebalance_count == 0
+    assert mgr.last_balancedness == 0.25
+
+
+def test_has_load_comes_from_the_reduced_load(monkeypatch):
+    # This rank recorded nothing (local window empty), but the all-reduced
+    # load the gate reads carries another rank's tokens: every rank sees the
+    # same reduced tensor, so every rank rebalances.
+    mon = _monitor(2)
+    mgr, fired = _manager(mon, interval=4)
+    reduced = torch.tensor([[3, 1]], dtype=torch.int32)
+    monkeypatch.setattr(mon, "dump_global_physical_load", lambda: reduced.clone())
+    _drain(mgr._rebalance())
+    assert len(fired) == 1 and mgr.rebalance_count == 1
+    assert mgr.last_balancedness == pytest.approx(2.0 / 3.0)
+    # ...and conversely a reduced all-zero window skips even if this rank's
+    # own window had tokens.
+    _record(mon, [4, 0])
+    monkeypatch.setattr(
+        mon, "dump_global_physical_load", lambda: torch.zeros(1, 2, dtype=torch.int32)
+    )
+    _drain(mgr._rebalance())
+    assert len(fired) == 1 and mgr.rebalance_count == 1
+
+
+class _ReadbackCounter:
+    def __init__(self, monkeypatch):
+        self.calls = []
+        for name in ("cpu", "item", "tolist", "numpy"):
+            orig = getattr(torch.Tensor, name)
+
+            def _wrap(t, *a, _orig=orig, _name=name, **k):
+                if t.device.type != "cpu" or _name != "tolist":
+                    self.calls.append(_name)
+                return _orig(t, *a, **k)
+
+            monkeypatch.setattr(torch.Tensor, name, _wrap)
+
+
+@pytest.mark.parametrize("counts", [[4, 0], [0, 0]])
+def test_one_host_readback_per_check(monkeypatch, counts):
+    mon = _monitor(2, counts)
+    mgr, fired = _manager(mon, interval=4)
+    load = mon.dump_global_physical_load()
+    monkeypatch.setattr(mon, "dump_global_physical_load", lambda: load)
+    counter = _ReadbackCounter(monkeypatch)
+    _drain(mgr._rebalance())
+    # tolist() of the already-CPU stacked tensor is not counted: one .cpu().
+    assert counter.calls == ["cpu"]
+    assert len(fired) == (1 if any(counts) else 0)
+
+
+def _reference_balancedness(load, ep, agg):
+    # The pre-change computation (boolean indexing, two separate readbacks).
+    load_f = load.to(torch.float32)
+    num_l, num_p = load_f.shape
+    if ep <= 0 or num_p % ep != 0:
+        return 0.0
+    perg = load_f.view(num_l, ep, num_p // ep).sum(dim=2)
+    per_layer_max = perg.max(dim=1).values
+    per_layer_mean = perg.mean(dim=1)
+    per_layer_bal = torch.ones_like(per_layer_mean)
+    nonzero = per_layer_max > 0
+    per_layer_bal[nonzero] = per_layer_mean[nonzero] / per_layer_max[nonzero]
+    if agg == "mean":
+        return float(per_layer_bal.mean().item())
+    return float(per_layer_bal.min().item())
+
+
+@pytest.mark.parametrize("agg", ["min", "mean"])
+@pytest.mark.parametrize("ep", [1, 2, 4, 3])
+def test_balancedness_matches_previous_formula(agg, ep):
+    gen = torch.Generator().manual_seed(0)
+    mgr = eplb.EPLBManager(
+        enabled=True,
+        monitor=_monitor(2),
+        rebalance_interval=4,
+        rebalance_min_balancedness=0.5,
+        rebalance_balancedness_agg=agg,
+    )
+    mgr.live_metadata = types.SimpleNamespace(ep_size=ep)
+    for trial in range(20):
+        load = torch.randint(0, 50, (5, 8), generator=gen, dtype=torch.int32)
+        load[trial % 5] = 0  # a layer with zero max
+        if trial % 7 == 0:
+            load[:, : 8 // 2] = 0  # sparse layers
+        ref = _reference_balancedness(load, ep, agg)
+        bal, has_load = mgr._compute_balancedness_stats(load)
+        assert bal == ref
+        assert has_load is bool(load.sum() > 0)
+        assert mgr._compute_balancedness(load) == ref
+    zero = torch.zeros(5, 8, dtype=torch.int32)
+    assert mgr._compute_balancedness_stats(zero) == (
+        _reference_balancedness(zero, ep, agg),
+        False,
+    )
