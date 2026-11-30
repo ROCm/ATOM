@@ -193,6 +193,7 @@ def test_one_held_dp_rank_holds_every_rank():
         _sync_dp_state=sync_dp_state,
         _validate_dp_sync_interval=lambda interval: interval,
         _drain_kv_work_at_exit=lambda: None,
+        _finish_held_requests=lambda: None,
         scheduler=SimpleNamespace(
             heartbeat_throughput=lambda _: None,
             is_finished=lambda: False,  # requests are waiting

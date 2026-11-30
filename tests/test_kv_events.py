@@ -731,6 +731,7 @@ class TestPPLoopPublication:
             _advance_idle_kv_transfer=do_work,
             _wait_for_input=lambda: None,
             _drain_kv_work_at_exit=lambda: None,
+            _finish_held_requests=lambda: None,
             kv_transfer_enabled=False,
             pp_transport=SimpleNamespace(recv_metadata=recv_metadata),
             runner_mgr=SimpleNamespace(call_func=lambda *_, **__: None),

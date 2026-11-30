@@ -165,6 +165,9 @@ class _Engine:
     def _wait_for_input(self):
         pass
 
+    def _finish_held_requests(self):
+        pass
+
     def _drain_kv_work_at_exit(self):
         return None
 
