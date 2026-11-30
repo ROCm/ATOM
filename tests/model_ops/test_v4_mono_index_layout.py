@@ -177,9 +177,7 @@ def test_real_indexer_stages_compile(mfma, rows, qlen, phase):
             index_topk_refresh=True,
         ),
     )
-    n = sum(
-        name != "stream" for name in inspect.signature(launch._original_func).parameters
-    )
+    n = sum(name != "stream" for name in inspect.signature(launch.func).parameters)
     with compile_only():
         launch(*([0] * n))
     assert launcher_resources(launch)
