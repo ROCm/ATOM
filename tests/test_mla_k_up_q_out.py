@@ -17,6 +17,8 @@ from typing import NamedTuple
 import pytest
 import torch
 
+from test_mla_decode_min_heads import _layer, aiter_shape, attention_mla, native  # noqa: F401
+
 from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
 
 
@@ -286,9 +288,45 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     assert select(layer) is None
 
 
+def test_init_binds_the_selected_writer(native, monkeypatch):
+    writer = object()
+    monkeypatch.setattr(attention_mla, "select_decode_q_writer", lambda layer: writer)
+    assert _layer(native)._decode_q_writer is writer
+
+
+def test_prestored_prepare_passes_scale_group_and_q_dtype(projection):
+    layer, namespace, _ = projection
+    tokens, seen = 64, {}
+
+    def project(x, **kwargs):
+        seen.update(kwargs, x=x)
+        return kwargs["q_nope_out"], torch.zeros(tokens, 3, 2)
+
+    layer._q_proj_and_k_up_proj = project
+    q, q_scale, group = torch.zeros(tokens, 18), torch.ones(tokens, 1), object()
+    pre = namespace["writers"]["PrestoredQOut"]().prepare(
+        layer,
+        q=q,
+        q_scale=q_scale,
+        k_nope=None,
+        k_rope=None,
+        positions=None,
+        kv_cache=torch.empty(tokens, 1, 10),
+        attn_metadata=SimpleNamespace(
+            slot_mapping=torch.arange(tokens), dtype_q=torch.float8_e4m3fn
+        ),
+        use_qrep=group,
+    )
+    assert pre.q_out.shape == (tokens, 3, 10)
+    assert pre.q_out.dtype == torch.float8_e4m3fn and not pre.rope_cache_done
+    assert seen["x"] is q and seen["x_scale"] is q_scale and seen["group"] is group
+    assert seen["q_nope_out"].data_ptr() == pre.q_out.data_ptr()
+    assert seen["q_nope_out"].shape == (tokens, 3, 8)
+
+
 def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
-    """A writer reporting `rope_cache_done` (the fused K-up/q_pe kernel) skips
-    the projection and the RoPE/cache call: its q_out goes to `_forward_decode`."""
+    """A writer reporting `rope_cache_done` skips the projection and the
+    RoPE/cache call: its q_out goes to `_forward_decode`."""
     layer, namespace, seen = projection
     tokens = 64
     q_out = torch.empty(tokens, 3, 10)
