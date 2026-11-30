@@ -199,6 +199,7 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
     b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
     b._n_valid_column_per_row_buffer = lambda: None
     b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b._dense_decode_metadata_read = True
     b.max_num_blocks_per_seq = b.block_table_cols = 4
     b.model_runner = types.SimpleNamespace(
         forward_vars={}, config=types.SimpleNamespace()
@@ -256,3 +257,68 @@ def test_the_caller_can_own_the_output(monkeypatch, planned):
     assert (buf[rows:] == -1).all()
     with pytest.raises(ValueError, match="out must be"):
         m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
+
+
+def _m3_text_config(freq):
+    return types.SimpleNamespace(
+        num_hidden_layers=len(freq),
+        sparse_attention_config={"sparse_attention_freq": freq},
+    )
+
+
+@pytest.mark.parametrize(
+    "freq,drafter,read",
+    [
+        ([1, 1, 1], None, False),  # M3.1: every layer sparse, no drafter
+        ([1, 1, 1], "dspark", False),  # a DSpark drafter builds its own
+        ([1, 1, 1], "other", True),  # another drafter may read the target's
+        ([0, 1, 1], None, True),  # M3's original checkpoints: a dense layer
+        ([1, 1], None, True),  # a freq that does not cover every layer
+    ],
+)
+def test_a_decode_step_builds_dense_metadata_only_for_a_reader(
+    mod, load, freq, drafter, read
+):
+    text_config = _m3_text_config(freq)
+    if freq == [1, 1]:
+        text_config.num_hidden_layers = 3
+    if drafter == "dspark":
+        proposer = load("atom.spec_decode.dspark_proposer").DSparkProposer
+        drafter = object.__new__(proposer)
+    elif drafter == "other":
+        drafter = object()
+    assert mod._dense_decode_metadata_read(text_config, drafter) is read
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_finish_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
+    calls = []
+    monkeypatch.setattr(mod, "make_sparse_decode_metadata", lambda **kw: None)
+    monkeypatch.setattr(
+        mod, "kv_indices_generate_triton", lambda *a: calls.append("kv_indices")
+    )
+    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
+    monkeypatch.setattr(base, "finish_decode", lambda self, *a: None)
+    b = object.__new__(mod.AiterAttentionMetadataBuilder)
+    b._index_scorers = {}
+    b._num_idx_heads, b.block_size, b.block_ratio = HEADS, 128, 1
+    b.refresh_flydsl_plan = lambda *_a, **_k: calls.append("plan")
+    b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
+    b._n_valid_column_per_row_buffer = lambda: None
+    b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b._dense_decode_metadata_read = read
+    b.max_num_blocks_per_seq = b.block_table_cols = 4
+    b.model_runner = types.SimpleNamespace(
+        forward_vars={}, config=types.SimpleNamespace()
+    )
+    attn = types.SimpleNamespace(
+        max_seqlen_k=8,
+        block_tables=torch.zeros(8, 4),
+        context_lens=torch.zeros(8),
+        slot_mapping=torch.zeros(8),
+        kv_indices=None,
+        kv_indptr=None,
+        ubatches=None,
+    )
+    b.finish_decode(types.SimpleNamespace(total_seqs_num_decode=8), attn, 8, 8, 1)
+    assert calls == (["kv_indices", "plan"] if read else [])

@@ -49,6 +49,27 @@ from .token_layout.slots import slot_mapping
 logger = logging.getLogger("atom")
 
 
+def _dense_decode_metadata_read(text_config, drafter) -> bool:
+    """Whether a MiniMax-M3 decode step's dense-attention metadata, `kv_indices`
+    and the FlyDSL work plan, has a reader.
+
+    A sparse layer reads neither: its pages come from the indexer's top-k and
+    its FlyDSL plans are its own. M3.1 marks every layer sparse in
+    `sparse_attention_freq`; M3's original checkpoints mark dense layers 0, and
+    those read both. A DSpark drafter builds its block's metadata itself; any
+    other drafter may read the target's.
+    """
+    sparse_cfg = getattr(text_config, "sparse_attention_config", None) or {}
+    freq = sparse_cfg.get("sparse_attention_freq") or ()
+    if len(freq) != getattr(text_config, "num_hidden_layers", None) or not all(freq):
+        return True
+    if drafter is None:
+        return False
+    from atom.spec_decode.dspark_proposer import DSparkProposer
+
+    return not isinstance(drafter, DSparkProposer)
+
+
 def cdiv(a, b):
     return (a + b - 1) // b
 
@@ -213,6 +234,17 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
+        self._dense_decode_metadata_read = (
+            not self._has_sparse_attention
+            or _dense_decode_metadata_read(
+                text_config, getattr(model_runner, "drafter", None)
+            )
+        )
+        if not self._dense_decode_metadata_read:
+            logger.info(
+                "decode steps build no kv_indices / FlyDSL work plan: every "
+                "attention layer is sparse and nothing else reads them"
+            )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
         # `CommonAttentionBuilder` holds it to dividing the scheduler's.
@@ -1104,16 +1136,17 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            max_seqlen_k,
-        )
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens
-        )
+        if self._dense_decode_metadata_read:
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                max_seqlen_k,
+            )
+            attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
+                attn_metadata.context_lens
+            )
         if self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
