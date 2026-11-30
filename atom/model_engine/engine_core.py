@@ -6,6 +6,7 @@ import pickle
 import queue
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 
 import torch
@@ -25,6 +26,7 @@ from atom.model_engine.dynamic_chunking import (
     ChunkSizePredictor,
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
+from atom.model_engine.collective_rpc import COLLECTIVE_RPC_CMD
 from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
@@ -535,6 +537,11 @@ class EngineCore:
         """
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
+
+    def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
+        """Whether *cmd* waits for a DP round the group agrees on. A lone engine has
+        no group: nothing waits, a ``dp_sync`` call just runs."""
+        return False
 
     def pause_generation(self, deadline: float) -> None:
         """Schedule nothing until ``resume_generation``; what runs stays put."""
@@ -1178,6 +1185,10 @@ class DPEngineCoreProc(EngineCore):
         self._dp_group_hidden_work = False
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
+        # `dp_sync` utility commands waiting for every rank to have one
+        # (`defer_to_dp_round`), and whether `_sync_dp_state` found that round.
+        self._dp_round_commands: deque[tuple[str, dict]] = deque()
+        self._dp_round_ready = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1294,6 +1305,8 @@ class DPEngineCoreProc(EngineCore):
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
+                    # Every rank has a dp_sync command: all run it now, paired.
+                    self._run_dp_round_command()
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1372,6 +1385,46 @@ class DPEngineCoreProc(EngineCore):
             finally:
                 tracing.shutdown()
 
+    def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
+        """A ``dp_sync`` collective_rpc waits here, in arrival order, until every DP
+        rank of the group has one (`_sync_dp_state`), and then all run it in the same
+        round (`_run_dp_round_command`): its collectives pair up as the engine's own
+        do. Commands reach every engine in one order (`CoreManager`), so the heads
+        are the same call."""
+        if cmd != COLLECTIVE_RPC_CMD or not args.get("dp_sync"):
+            return False
+        self._dp_round_commands.append((cmd, args))
+        return True
+
+    def _expire_dp_round_commands(self, now: float) -> None:
+        """Fail the waiting commands whose deadline passed, before the vote that would
+        count them: every rank holds the same deadline, so none of them runs it."""
+        while self._dp_round_commands:
+            cmd, args = self._dp_round_commands[0]
+            deadline = args.get("deadline")
+            if deadline is None or now < deadline:
+                return
+            self._dp_round_commands.popleft()
+            self.output_queue.put_nowait(
+                (
+                    "UTILITY_RESPONSE",
+                    {
+                        "cmd": cmd,
+                        "request_id": args.get("request_id"),
+                        "method": args.get("method"),
+                        "error": "not every DP engine had the dp_sync call by its "
+                        "deadline; no engine ran it",
+                    },
+                )
+            )
+
+    def _run_dp_round_command(self) -> None:
+        """Run the head ``dp_sync`` command when `_sync_dp_state` found every rank has
+        one: the same call, in the same round, on every rank."""
+        if self._dp_round_ready:
+            cmd, args = self._dp_round_commands.popleft()
+            self.utility_handler.run_deferred(self, cmd, args)
+
     def _validate_dp_sync_interval(self, interval: int | None) -> int:
         """Reject different sync cadences before any rank enters the busy loop.
 
@@ -1433,8 +1486,10 @@ class DPEngineCoreProc(EngineCore):
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
+        self._dp_round_ready = False
         if self._shutting_down:
             return local_has_unfinished, True, local_held
+        self._expire_dp_round_commands(time.time())
 
         try:
             state_tensor = torch.tensor(
@@ -1444,6 +1499,8 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
+                    # MAX of "has none": zero when every rank has a dp_sync command.
+                    int(not self._dp_round_commands),
                 ],
                 dtype=torch.int64,
                 device="cpu",
@@ -1451,10 +1508,13 @@ class DPEngineCoreProc(EngineCore):
             torch.distributed.all_reduce(
                 state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
             )
-            # One decode for the five flags.
-            unfinished, shutdown, held, hidden, decoding = state_tensor.tolist()
+            # One decode for the six flags.
+            unfinished, shutdown, held, hidden, decoding, none_waiting = (
+                state_tensor.tolist()
+            )
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
+            self._dp_round_ready = none_waiting == 0
             return unfinished == 1, shutdown == 1, held == 1
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")

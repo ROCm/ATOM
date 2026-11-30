@@ -360,6 +360,9 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        # Commands reach every engine in one order: the engines of a DP group run
+        # a dp_sync command together, so each must hold the same one first.
+        self._broadcast_lock = RLock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2116,8 +2119,18 @@ class CoreManager:
         kwargs: dict | None = None,
         barrier: bool = False,
         timeout: float = 300.0,
+        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every DP engine's every TP runner.
+
+        ``dp_sync=True``: the engines of a DP group run it in the same round of
+        their busy loops, after every one of them has it, so *method* may run a
+        collective across the DP engines (a graph recording over a DP-attention
+        or expert-parallel model, a group the engines join together). Without it each
+        engine runs the call when its own loop gets to it, and such a collective
+        deadlocks against the engines' own. Calls with ``dp_sync`` run in the order
+        they were made; a DP engine that does not have the command by the deadline
+        fails it on every engine, none having run it.
 
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
@@ -2151,6 +2164,7 @@ class CoreManager:
                 args=tuple(args),
                 kwargs=dict(kwargs or {}),
                 barrier=bool(barrier),
+                dp_sync=bool(dp_sync),
                 timeout=engine_budget(timeout),
                 deadline=worker_deadline,
             )
@@ -2238,12 +2252,13 @@ class CoreManager:
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
-        for rank in range(len(self.control_sockets)) if _ranks is None else _ranks:
-            logger.debug(
-                f"{self.label}: Broadcast utility command '{cmd}' to DP rank {rank}"
-            )
-            # copy=True: the same buffer is reused for every rank.
-            self._send_control(rank, serialized_payload, copy=True)
+        with self._broadcast_lock:
+            for rank in range(len(self.control_sockets)) if _ranks is None else _ranks:
+                logger.debug(
+                    f"{self.label}: Broadcast utility command '{cmd}' to DP rank {rank}"
+                )
+                # copy=True: the same buffer is reused for every rank.
+                self._send_control(rank, serialized_payload, copy=True)
 
     @contextmanager
     def weight_sync_session(self):

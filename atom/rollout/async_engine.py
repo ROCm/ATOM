@@ -52,6 +52,7 @@ class AsyncLLMEngine(LLMEngine):
         args: tuple = (),
         kwargs: dict | None = None,
         barrier: bool = False,
+        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every model runner across all DP and TP ranks.
 
@@ -71,9 +72,11 @@ class AsyncLLMEngine(LLMEngine):
         Note this stalls the affected DP rank's scheduling for the call's
         duration, since the handler runs in the EngineCore busy loop. That is
         wanted for a weight swap; it is not free for anything else. A target
-        must not perform a cross-DP collective: engines enter this handler
-        independently, while peers may already be in the busy loop's DP state
-        all-reduce, and the two collectives would deadlock.
+        must not perform a cross-DP collective unless ``dp_sync=True``: engines
+        enter the handler independently, while peers may already be in the busy
+        loop's DP state all-reduce, and the two collectives would deadlock.
+        ``dp_sync=True`` runs it on every DP engine in the same round of their
+        busy loops (see `CoreManager.collective_rpc`).
         """
         return self.core_mgr.collective_rpc(
             method,
@@ -81,6 +84,7 @@ class AsyncLLMEngine(LLMEngine):
             kwargs=kwargs,
             barrier=barrier,
             timeout=300.0 if timeout is None else timeout,
+            dp_sync=dp_sync,
         )
 
     def get_capabilities(self, timeout: float = 60.0) -> EngineCapabilities:

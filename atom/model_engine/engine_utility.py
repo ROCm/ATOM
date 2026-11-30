@@ -282,6 +282,8 @@ class EngineUtilityHandler:
         while True:
             try:
                 cmd, args = utility_queue.get_nowait()
+                if engine.defer_to_dp_round(cmd, args):
+                    continue  # run later, by every DP engine in the same round
                 change = kv_change(cmd, args)
                 refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
                     engine, cmd, change, args
@@ -521,6 +523,12 @@ class EngineUtilityHandler:
         if self.scheduler is not None and self.scheduler.block_manager is not None:
             self.scheduler.block_manager.clear_cache()
 
+    def run_deferred(self, engine, cmd: str, args: dict) -> None:
+        """Run a command `EngineCore.defer_to_dp_round` held back, in the round the
+        DP group agreed on."""
+        self.engine = engine
+        self._execute_utility_command(cmd, args)
+
     def _execute_utility_command(self, cmd: str, args: dict) -> dict | None:
         """Run *cmd*'s handler and return what it returned: the weight
         updates hand back the reply they sent."""
@@ -578,6 +586,7 @@ class EngineUtilityHandler:
         """
         method = args.get("method")
         request_id = args.get("request_id")
+        # (dp_sync: `EngineCore.defer_to_dp_round` ran this in the group's round.)
         # Checked here, before the broadcast: every TP worker resolves the name
         # with getattr, which raises TypeError on anything but a string, and the
         # manager's output thread routes replies with the id as a dict key.
