@@ -637,6 +637,15 @@ def layer_part(E, Ly, part):
             return
         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rr_ < TR):
             MS.push_row(cdn, ss_, par * 2 + 1, 2 * Ly + 2)
+        # (tpov2) while the peers' rows are in flight: the FFN mix's Sinkhorn count, then the attention post's TP-independent
+        # loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
+        tq5 = hx.opaque_v(fx.thread_idx.x)
+        if b < FS.NOWN:
+            if tq5 == 0:
+                hx.wait_count(lc + i64(LY.SINK_DONE), 1, 15)
+            hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
+        pld5 = FS.post_loads(dict(t=tq5, b=b, R=fptr(fp, "Rout"), pre=fptr(fp, "npre"), post=fptr(fp, "npost"),
+                                  comb=fptr(fp, "ncomb")), TR)
         if b < FS.NOWN:   # (J) the owner's 32 cols of y2 from the 4 ranks' row partials
             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
@@ -646,13 +655,9 @@ def layer_part(E, Ly, part):
 
         # ---- the attention mHC post of layer Ly + 1 in the 160 owners (-> apflag of Ly + 1); the last layer: xh
         if b < FS.NOWN:
-            tq5 = hx.opaque_v(fx.thread_idx.x)
-            if tq5 == 0:
-                hx.wait_count(lc + i64(LY.SINK_DONE), 1, 15)
-            hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
             FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), ylds=sm + FLO + Y2L,
                                    R=fptr(fp, "Rout"), Rout=fptr(fp, "aRout"), x1g=plog(X1A),
-                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"),
+                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"), pld=pld5,
                                    part2=plog(P2A), cnt=lc + i64(S.LCB + ATT_POST), pflag=apnfl, ptag=apntg,
                                    anw=ltab(fp, Ly, "anw")(), x8a=c["x8"], xsa=c["xs"],
                                    engkv=fptr(fp, "engkv") + (lfl(S.ENG_ENTRY) & (Ly != fx.Int32(S.ENG_ROWS[0]))).select(
