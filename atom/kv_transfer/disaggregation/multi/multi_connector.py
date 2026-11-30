@@ -567,7 +567,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             c.cancels_undispatched_loads for c in self._connectors
         )
         self.may_receive_suffix_and_state = any(
-            c.may_receive_suffix_and_state for c in self._connectors
+            getattr(c, "may_receive_suffix_and_state", False) for c in self._connectors
         )
         self.enable_chunked_transfer = any(
             getattr(c, "enable_chunked_transfer", False) and c.is_producer
