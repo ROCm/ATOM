@@ -20,7 +20,9 @@
 #   ATOMESH_HELD_GPOOL        auto (default): lease the nodes unless the pool
 #                             shows all of them as excluded (an owner's
 #                             exclusive nodes hand out no lease); 0: never lease
-#   ATOMESH_HELD_LEASE_WAIT   how long to queue for the lease (default 3h)
+#   ATOMESH_HELD_LEASE_WAIT   how long to queue for the lease (default 12h: a
+#                             busy pool hands two whole nodes out late, and
+#                             the job itself may run for a day)
 # A held run never kills GPU holders and never stops other jobs' containers: a
 # busy GPU fails the cell in the preflight.
 
@@ -80,10 +82,10 @@ held_acquire_lease() {
     return 2
   fi
   for node in "${NODE_ARRAY[@]}"; do short_nodes+=("${node##*-}"); done
-  held_log "asking the pool for ${NUM_NODES} whole node(s) among ${short_nodes[*]} (queueing up to ${ATOMESH_HELD_LEASE_WAIT:-3h})"
+  held_log "asking the pool for ${NUM_NODES} whole node(s) among ${short_nodes[*]} (queueing up to ${ATOMESH_HELD_LEASE_WAIT:-12h})"
   out="$("${ATOMESH_GPOOL_BIN}" acquire -n "${NUM_NODES}" -g 8 \
     --node "$(IFS=,; echo "${short_nodes[*]}")" -t "$(held_lease_estimate)" \
-    --wait --timeout "${ATOMESH_HELD_LEASE_WAIT:-3h}" \
+    --wait --timeout "${ATOMESH_HELD_LEASE_WAIT:-12h}" \
     -p "atomesh CI ${ATOMESH_CELL_ID} (run ${GITHUB_RUN_ID:-local}, ${GITHUB_ACTOR:-$(id -un)})" 2>&1)" || {
     echo "${out}"
     echo "ERROR: no pool lease for ${NODE_LIST}" >&2
