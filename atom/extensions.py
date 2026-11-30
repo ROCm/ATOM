@@ -25,6 +25,15 @@ extension extends: a model runner (``ModelRunner.__init__``), a weight-cache ran
 worker (``api_server``). Processes are spawned and share only the environment. The
 engine core processes load none. A program that uses ``LLMEngine`` without the API
 server calls it itself.
+
+Caching. An extension may change what ATOM builds (the traced graph, the model that
+fills a weight-cache daemon). The compile-cache key (`Config.compute_hash`) and the
+weight-cache key (`weight_cache.key.compute_key`) both add `cache_key()`: the loaded
+extensions (name, version) and the *factors* they supply with `set_cache_factor`, a
+digest of the configuration the extension itself reads (its own env var or file) that
+changes what is built. A run without extensions has no entry, so its keys are what
+they were. Factors are set from ``load()`` only: a key computed once is fixed for the
+process, and a factor that changes after that raises.
 """
 
 from __future__ import annotations
@@ -38,6 +47,8 @@ ENTRY_POINT_GROUP = "atom.extensions"
 
 _lock = threading.RLock()
 _loaded: dict[str, str] = {}  # entry point name -> version of its distribution
+_factors: dict[str, str] = {}  # extension name -> digest of what it changes
+_keyed = False  # a cache key has been computed from the state above
 
 
 class ExtensionLoadError(RuntimeError):
@@ -87,8 +98,7 @@ def load_extensions() -> tuple[str, ...]:
                 raise ExtensionLoadError(
                     f"extension {name!r} ({point.value}) failed to load: {error!r}"
                 ) from error
-            dist = getattr(point, "dist", None)
-            _loaded[name] = str(getattr(dist, "version", "") or "")
+            _loaded[name] = point.dist.version if point.dist else ""
             logger.info("extensions: loaded %s %s", name, _loaded[name])
         return tuple(_loaded)
 
@@ -96,3 +106,33 @@ def load_extensions() -> tuple[str, ...]:
 def loaded_extensions() -> dict[str, str]:
     """``{name: version}`` of the extensions loaded in this process."""
     return dict(_loaded)
+
+
+def set_cache_factor(name: str, value: str) -> None:
+    """Key the compile and weight caches on ``value``, a digest of the configuration
+    the extension ``name`` reads that changes what is built. Call it from ``load()``.
+    Raises if it would change a factor after a cache key was computed in this
+    process (the key, and the cache directory derived from it, are fixed then)."""
+    if _keyed and _factors.get(name) != value:
+        raise RuntimeError(
+            f"extension {name!r}: the cache factor changes after the cache key was "
+            "computed in this process; set factors from load()"
+        )
+    _factors[name] = value
+
+
+def cache_factors() -> dict[str, str]:
+    """``{name: digest}`` of the factors the extensions loaded here supplied."""
+    return dict(_factors)
+
+
+def cache_key() -> dict | None:
+    """What the extensions add to the compile-cache and weight-cache keys:
+    ``{"loaded": {name: version}, "factors": {name: digest}}`` (sorted), or None
+    when there are neither loaded extensions nor factors. Computing it fixes the
+    factors (`set_cache_factor`)."""
+    global _keyed
+    _keyed = True
+    if not _loaded and not _factors:
+        return None
+    return {"loaded": dict(sorted(_loaded.items())), "factors": dict(sorted(_factors.items()))}

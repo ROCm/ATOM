@@ -78,75 +78,57 @@ def test_hash_changes_with_mixed_prefill_decode():
 
 
 @pytest.fixture
-def no_extension_state():
-    from atom import config as config_module
+def no_extension_state(monkeypatch):
     from atom import extensions
 
-    extensions._loaded.clear()
-    config_module._COMPILE_CACHE_FACTORS.clear()
-    yield config_module
-    extensions._loaded.clear()
-    config_module._COMPILE_CACHE_FACTORS.clear()
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    return extensions
 
 
-def test_hash_without_extensions_is_unchanged_by_their_support(no_extension_state):
-    base = _hash()
-    assert _hash() == base  # nothing loaded, no factor: nothing is appended
+def _hashed_factors(monkeypatch, **overrides):
+    """The factors list `compute_hash` hashes (its md5 input)."""
+    import hashlib
+
+    seen = []
+    real = hashlib.md5
+
+    def spy(data, **kwargs):
+        seen.append(data.decode())
+        return real(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "md5", spy)
+    _hash(**overrides)
+    return seen[-1]
 
 
-def test_hash_follows_the_loaded_extensions_and_their_factors(no_extension_state):
-    from atom import extensions
+def test_a_run_without_extensions_adds_nothing_to_the_hash(
+    monkeypatch, no_extension_state
+):
+    assert "extensions" not in _hashed_factors(monkeypatch)
 
+
+def test_hash_follows_the_loaded_extensions_and_their_factors(
+    monkeypatch, no_extension_state
+):
+    extensions = no_extension_state
     base = _hash()
     extensions._loaded["ext"] = "1.0"
+    assert "extensions" in _hashed_factors(monkeypatch)
     with_ext = _hash()
     assert with_ext != base
     extensions._loaded["ext"] = "1.1"  # another version of it
     assert _hash() not in (base, with_ext)
     extensions._loaded["ext"] = "1.0"
-    no_extension_state.set_compile_cache_factor("ext", "recipe-a")
+    extensions._factors["ext"] = "recipe-a"  # what `set_cache_factor` records
     a = _hash()
     assert a not in (base, with_ext)
-    no_extension_state.set_compile_cache_factor("ext", "recipe-b")
+    extensions._factors["ext"] = "recipe-b"
     assert _hash() not in (base, with_ext, a)
-    no_extension_state.set_compile_cache_factor("ext", None)
-    assert _hash() == with_ext
 
 
-def test_a_factor_that_changes_after_the_cache_dir_was_derived_derives_it_again(
-    monkeypatch, no_extension_state
-):
-    from aiter_stub import atom_without_aiter
-
-    compilation = SimpleNamespace(cache_dir="/cache/derived-1")
-    monkeypatch.setattr(
-        no_extension_state,
-        "_current_atom_config",
-        SimpleNamespace(compilation_config=compilation),
-    )
-    with atom_without_aiter():
-        from atom.utils import backends
-
-        backends._DERIVED_CACHE_DIRS.update({"/cache/derived-1", "/cache/derived-2"})
-        try:
-            no_extension_state.set_compile_cache_factor("ext", "recipe-a")
-            assert compilation.cache_dir == ""  # the next compile derives a new one
-            compilation.cache_dir = "/cache/derived-2"
-            no_extension_state.set_compile_cache_factor("ext", "recipe-a")  # same
-            assert compilation.cache_dir == "/cache/derived-2"
-            compilation.cache_dir = "/cache/fixed-by-the-user"
-            with pytest.raises(ValueError, match="fixed"):
-                no_extension_state.set_compile_cache_factor("ext", "recipe-b")
-            assert no_extension_state._COMPILE_CACHE_FACTORS == {"ext": "recipe-a"}
-        finally:
-            backends._DERIVED_CACHE_DIRS.difference_update(
-                {"/cache/derived-1", "/cache/derived-2"}
-            )
-
-
-def test_a_factor_set_before_any_config_exists_forgets_nothing(
-    monkeypatch, no_extension_state
-):
-    monkeypatch.setattr(no_extension_state, "_current_atom_config", None)
-    no_extension_state.set_compile_cache_factor("ext", "recipe-a")
-    assert no_extension_state._COMPILE_CACHE_FACTORS == {"ext": "recipe-a"}
+def test_a_factor_alone_changes_the_hash(no_extension_state):
+    base = _hash()
+    no_extension_state._factors["ext"] = "recipe-a"
+    assert _hash() != base

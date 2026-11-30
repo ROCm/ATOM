@@ -40,15 +40,14 @@ is installed on every node that runs a rank.
 ## Keys
 
 The compile cache (`Config.compute_hash`) and the weight cache
-(`weight_cache/key.py: compute_key`) both include the loaded extensions (name,
-version), and nothing when there are none: the keys of a run without extensions are
-what they were.
+(`weight_cache/key.py: compute_key`) both add `atom.extensions.cache_key()`: the
+loaded extensions (name, version) and the *factors* they supply. Without either
+there is no entry, so the keys of a run without extensions are what they were.
 
-An extension whose configuration changes the traced graph supplies a factor,
-`atom.config.set_compile_cache_factor(name, value)`: a digest of what it changes. Call
-it from `load()` (the graphs are compiled later). `compute_hash` is evaluated once per
-process, when the first graph compiles, and fixes the cache directory; artifacts are
-found by (shape, graph index) in it, not by the graph's content. So a factor changed
-*after* that (an extension that switches what it serves in process) forgets the
-derived directory and the next compile derives a new one; with a directory the user
-fixed it raises `ValueError`, because the new artifacts would share it with the old.
+An extension whose own configuration (its env var or file, read in `load()`) changes
+what ATOM builds, the traced graph or the model a daemon loads, supplies a factor:
+`atom.extensions.set_cache_factor(name, value)`, a digest of that configuration. Call
+it from `load()` and only there: a key is computed once and fixes the compile-cache
+directory (artifacts are found by (shape, graph index) in it, not by the graph's
+content), so a factor that changes after a key was computed in the process raises
+`RuntimeError`.

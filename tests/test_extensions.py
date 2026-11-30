@@ -5,8 +5,6 @@
 
 import ast
 import pathlib
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -19,9 +17,9 @@ ROOT = pathlib.Path(extensions.__file__).resolve().parent  # atom/
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
-    extensions._loaded.clear()
-    yield
-    extensions._loaded.clear()
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
 
 
 def _point(name, load, value=None, version="1.0"):
@@ -48,23 +46,8 @@ def test_nothing_is_loaded_and_nothing_scanned_without_the_allow_list(monkeypatc
     assert extensions.loaded_extensions() == {}
 
 
-def test_importlib_metadata_is_not_imported_until_the_allow_list_is_set():
-    code = (
-        "import sys\n"
-        "import atom.extensions as e\n"
-        "import atom.utils.envs  # every caller has it already\n"
-        "before = 'importlib.metadata' in sys.modules\n"
-        "e.load_extensions()\n"
-        "print(before == ('importlib.metadata' in sys.modules))"
-    )
-    out = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={"PATH": "", "ATOM_EXTENSIONS": ""},
-    )
-    assert out.stdout.strip() == "True"
+def test_importlib_metadata_is_imported_only_when_the_allow_list_is_set():
+    # `import atom` imports importlib.metadata anyway, so only the source says it.
     tree = ast.parse((ROOT / "extensions.py").read_text(encoding="utf-8"))
     top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     names = {a.name for n in top for a in n.names} | {
@@ -182,3 +165,35 @@ def test_the_processes_that_run_extended_code_load_the_extensions():
     # The engine core processes load none.
     for path in ("model_engine/engine_core.py", "model_engine/engine_utility.py"):
         assert "load_extensions" not in (ROOT / path).read_text(encoding="utf-8")
+
+
+# -- cache factors ------------------------------------------------------------------
+
+
+def test_nothing_loaded_and_no_factor_means_no_cache_key_entry():
+    assert extensions.cache_key() is None
+
+
+def test_the_cache_key_holds_the_loaded_extensions_and_their_factors(monkeypatch):
+    _installed(monkeypatch, _point("a", lambda: extensions.set_cache_factor("a", "x")))
+    monkeypatch.setenv("ATOM_EXTENSIONS", "a")
+    extensions.load_extensions()
+
+    assert extensions.cache_factors() == {"a": "x"}
+    assert extensions.cache_key() == {
+        "loaded": {"a": "1.0"},
+        "factors": {"a": "x"},
+    }
+
+
+def test_a_factor_may_not_change_once_a_key_was_computed():
+    extensions.set_cache_factor("a", "x")
+    extensions.set_cache_factor("a", "y")  # nothing keyed yet: still being set up
+    extensions.cache_key()
+
+    extensions.set_cache_factor("a", "y")  # the same value is not a change
+    with pytest.raises(RuntimeError, match="after the cache key was computed"):
+        extensions.set_cache_factor("a", "z")
+    with pytest.raises(RuntimeError, match="after the cache key was computed"):
+        extensions.set_cache_factor("b", "z")  # a new factor changes the key too
+    assert extensions.cache_factors() == {"a": "y"}

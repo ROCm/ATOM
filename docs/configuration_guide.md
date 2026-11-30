@@ -437,9 +437,9 @@ anything else (including unset) as `False`, unless noted otherwise.
 | `ATOM_DP_RANK` | `int` | `0` | Data-parallel rank of this process |
 | `ATOM_DP_RANK_LOCAL` | `int` | `0` | Local data-parallel rank (for SPMD mode) |
 | `ATOM_DP_SIZE` | `int` | `1` | Total number of data-parallel groups |
-| `ATOM_EXTENSIONS` | `str` | unset | Allow-list of extensions (entry point group `atom.extensions`) the runners, weight-cache ranks and API server load; `*` or `all`: every installed one; unset: none. See [extensions.md](extensions.md) |
 | `ATOM_DP_MASTER_IP` | `str` | `"127.0.0.1"` | IP address of the data-parallel master |
 | `ATOM_DP_MASTER_PORT` | `int` | `29500` | Port of the data-parallel master |
+| `ATOM_EXTENSIONS` | `str` | unset | Allow-list of extensions (entry point group `atom.extensions`) the runners, weight-cache ranks and API server load; `*` or `all`: every installed one; unset: none. See [extensions.md](extensions.md) |
 | `ATOM_DYNAMIC_CHUNKING_SMOOTH_FACTOR` | `float` | `0.75` | Default for `dynamic_chunking_smooth_factor`: `0` keeps the initial chunk, `1` uses the equal-latency chunk |
 | ~~`ATOM_ENFORCE_EAGER`~~ | | | Removed. Use CLI flag `--enforce-eager` instead. |
 | `ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION` | `bool` | `False` | Enable QK-norm + RoPE + cache + quant fusion for Qwen3 dense and MoE models |

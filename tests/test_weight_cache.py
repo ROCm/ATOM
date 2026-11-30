@@ -2002,18 +2002,34 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
     assert client.daemon_load_extra() == 7 << 20
 
 
-def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path):
+def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path, monkeypatch):
     from atom import extensions
 
-    extensions._loaded.clear()
-    try:
-        native = key.compute_key(_key_config(tmp_path), 0)
-        assert "extensions" not in native  # the key is what it was
-        extensions._loaded["ext"] = "1.0"
-        a = key.compute_key(_key_config(tmp_path), 0)
-        assert a["extensions"] == {"ext": "1.0"}
-        extensions._loaded["ext"] = "1.1"
-        b = key.compute_key(_key_config(tmp_path), 0)
-        assert key._diff_key(a, b) == ["extensions.ext: daemon=1.0 client=1.1"]
-    finally:
-        extensions._loaded.clear()
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    native = key.compute_key(_key_config(tmp_path), 0)
+    assert "extensions" not in native  # the key is what it was
+    extensions._loaded["ext"] = "1.0"
+    a = key.compute_key(_key_config(tmp_path), 0)
+    assert a["extensions"] == {"loaded": {"ext": "1.0"}, "factors": {}}
+    extensions._loaded["ext"] = "1.1"
+    b = key.compute_key(_key_config(tmp_path), 0)
+    assert key._diff_key(a, b) == ["extensions.loaded.ext: daemon=1.0 client=1.1"]
+
+
+def test_an_extensions_own_configuration_is_in_the_key(tmp_path, monkeypatch):
+    # A daemon started under recipe A must not serve a server started under B.
+    from atom import extensions
+
+    monkeypatch.setattr(extensions, "_loaded", {"ext": "1.0"})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    extensions.set_cache_factor("ext", "recipe-a")
+    a = key.compute_key(_key_config(tmp_path), 0)
+    monkeypatch.setattr(extensions, "_factors", {"ext": "recipe-b"})
+    b = key.compute_key(_key_config(tmp_path), 0)
+
+    assert key._diff_key(a, b) == [
+        "extensions.factors.ext: daemon=recipe-a client=recipe-b"
+    ]

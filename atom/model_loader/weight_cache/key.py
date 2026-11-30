@@ -172,12 +172,11 @@ def compute_key(config, rank: int) -> dict:
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
     }
-    # What the extensions loaded in this process may change in the model they build
-    # (the daemon and the server compute this after loading them); absent, so the key
-    # is unchanged, when there are none.
-    loaded = extensions.loaded_extensions()
-    if loaded:
-        key["extensions"] = loaded
+    # The extensions loaded in this process and the factors they supply (the daemon
+    # and the server compute this after loading them); absent, so the key is
+    # unchanged, when there are none.
+    if (extension_key := extensions.cache_key()) is not None:
+        key["extensions"] = extension_key
     return key
 
 
