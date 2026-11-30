@@ -249,6 +249,35 @@ def test_prefixed_layout_reads_the_pool_through_the_slot_table(modules, flydsl):
     assert v.data_ptr() == layer.v_cache.data_ptr() and v.shape == (32, 1, 256)
 
 
+@pytest.mark.parametrize("prefix", [0, 5])
+def test_tail_padding_writes_attention_output_in_place(
+    modules, flydsl, monkeypatch, prefix
+):
+    qa = modules.qsa_attention
+    live, padded = 5, 8
+    slots = torch.arange(prefix + live, dtype=torch.int32) if prefix else None
+    qsa = _qsa(modules, tokens=live, prefix=prefix, context_slots=slots)
+    query = torch.full((padded, 12, 256), float("nan"), dtype=torch.bfloat16)
+    query[:live].fill_(2)
+    calls = []
+
+    def compute(q, k, v, indices, *, out, **kwargs):
+        assert q.shape[0] == indices.shape[0] == live
+        assert indices.data_ptr() == qsa.flydsl_prefill.indices.data_ptr()
+        assert out.shape == q.shape
+        if not prefix:
+            assert k.shape[0] == v.shape[0] == live
+        out.copy_(q)
+        calls.append(out)
+        return out
+
+    monkeypatch.setattr(qa, "qsa_sparse_prefill", compute)
+    output = _attend(modules, _layer(), qsa, query)
+    assert output.shape == query.shape
+    assert output.data_ptr() == calls[0].data_ptr()
+    assert bool((output[:live] == 2).all()) and bool((output[live:] == 0).all())
+
+
 def test_draft_rows_trim_drops_the_layout(modules, flydsl):
     """`for_tokens` keeps the layout only when it returns the same rows."""
     qsa = _qsa(modules)

@@ -659,6 +659,74 @@ def test_prefill_layout_upload_is_private_to_its_stream(device):
         torch.testing.assert_close(left, right)
 
 
+@pytest.mark.parametrize(
+    "prefix,count,padding", [(0, 7, 1), (64, 257, 3), (64, 2053, 3)]
+)
+def test_complete_indexer_feeds_padded_flydsl_attention(
+    device, monkeypatch, prefix, count, padding
+):
+    from atom.model_ops.qwen4_exp import qsa_attention as qa
+    from atom.model_ops.qwen4_exp.ops.qsa import qsa_sparse_paged_gqa
+    from atom.plugin.sglang.qwen4_exp_bridge import _flydsl_prefill_layout
+
+    monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
+    monkeypatch.setenv("ATOM_QSA_AITER_SPLIT_INDEXER", "0")
+    h = History(device)
+    if prefix:
+        h.prefill(prefix)
+    total = count + padding
+    qsa = h.qsa(prefix, count, padding)
+    qsa.aiter_indexer = ai.prefill_metadata(
+        qsa, h.requests, h.table, (count,), (prefix,)
+    )
+    batch = SimpleNamespace(
+        extend_seq_lens_cpu=(count,), seq_lens_cpu=(prefix + count,)
+    )
+    qsa.host_lens, qsa.context_slots = _flydsl_prefill_layout(
+        batch, 1, total, h.pages, 64
+    )
+    pages = h.capacity // 64 + 1
+    k = torch.randn(pages, 64, 1, 256, dtype=torch.bfloat16, device=device)
+    v = torch.randn_like(k)
+    layer = SimpleNamespace(
+        indexer=h.indexer,
+        aiter_indexer_state=h.state,
+        k_cache=k,
+        v_cache=v,
+        compressed_key_cache=h.state.compressed.view(pages, 16, 1, 128),
+        k_scale_cache=None,
+        num_heads=12,
+        num_kv_heads=1,
+        head_dim=256,
+        scaling=1 / 16,
+    )
+    query = torch.randn(total, 12, 256, dtype=torch.bfloat16, device=device)
+    query[count:].fill_(float("nan"))
+    plan = qa._FlyDSLPrefill.of(layer, query, qsa)
+    assert plan.ready and plan.live_rows == count
+    buffer = plan.selection_out(device)
+    coords = positions(qsa.logical_positions.clamp_min(0))
+    selected = ai.select_tokens(layer, qsa, h.random(total), coords, out=buffer)
+    assert selected.data_ptr() == buffer.data_ptr()
+    assert bool((selected[count:] == -1).all())
+    slots = qsa.slot_mapping[:count]
+    result = qa.Qwen4ExpAttention._flydsl_attention(
+        layer, query, k.flatten(0, 1)[slots], v.flatten(0, 1)[slots], plan, qsa
+    )
+    expected = qsa_sparse_paged_gqa(
+        query[:count],
+        k,
+        v,
+        selected[:count],
+        h.pages,
+        qsa.token_to_req[:count],
+        softmax_scale=layer.scaling,
+        num_decode_requests=None,
+    )
+    torch.testing.assert_close(result[:count], expected, atol=1.6e-2, rtol=1.6e-2)
+    assert result.shape == query.shape and bool((result[count:] == 0).all())
+
+
 def test_bridge_refreshes_complete_indexer_graph_metadata(device, monkeypatch):
     from atom.plugin.sglang import qwen4_exp_bridge as bridge
 

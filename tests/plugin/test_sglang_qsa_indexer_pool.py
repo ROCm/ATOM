@@ -249,13 +249,31 @@ def test_fixed_budget_includes_draft_once_and_never_scales_with_tp(monkeypatch):
         assert pools._reserve_bytes(kvc, 64 << 30) == expected
 
 
-def test_prefill_padding_lengths_preserve_native_attention_gate():
+def test_prefill_padding_lengths_preserve_strict_helper():
     batch = SimpleNamespace(extend_seq_lens_cpu=(3, 6), seq_lens_cpu=(3, 10))
     assert bridge._packed_prefill_lengths(batch, 2, 16) is None
     assert bridge._packed_prefill_lengths(batch, 2, 16, allow_padding=True) == (
         (3, 6),
         (3, 10),
     )
+
+
+def test_flydsl_prefill_layout_accepts_tail_padding():
+    batch = SimpleNamespace(extend_seq_lens_cpu=(3, 6), seq_lens_cpu=(3, 6))
+    lengths, slots = bridge._flydsl_prefill_layout(batch, 2, 16, None, 64)
+    assert lengths == ((3, 6), (3, 6)) and slots is None
+
+
+def test_flydsl_missing_host_lengths_reports_reason(monkeypatch):
+    from atom.model_ops.qwen4_exp import qsa_attention
+
+    reasons = []
+    monkeypatch.setattr(qsa_attention, "log_flydsl_fallback", reasons.append)
+    assert bridge._flydsl_prefill_layout(SimpleNamespace(), 2, 16, None, 64) == (
+        None,
+        None,
+    )
+    assert len(reasons) == 1 and "2 requests / 16 query rows" in reasons[0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

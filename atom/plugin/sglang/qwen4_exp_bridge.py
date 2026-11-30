@@ -1360,11 +1360,20 @@ def _flydsl_prefill_layout(
 ) -> tuple[tuple | None, torch.Tensor | None]:
     """Host lengths for FlyDSL QSA attention, plus context rows when prefixed.
 
-    Returns (None, None) unless the packed tokens are exactly the scheduled
-    extends, so padded or partial batches keep the native kernel.
+    SGLang packs the scheduled extends contiguously before any tail padding.
+    The attention adapter slices to their live rows; prefixes still address
+    full request contexts. Missing or inconsistent CPU lengths use native.
     """
-    lengths = _packed_prefill_lengths(forward_batch, live_bs, num_tokens)
+    lengths = _packed_prefill_lengths(
+        forward_batch, live_bs, num_tokens, allow_padding=True
+    )
     if lengths is None:
+        from atom.model_ops.qwen4_exp.qsa_attention import log_flydsl_fallback
+
+        log_flydsl_fallback(
+            "missing or inconsistent CPU prefill lengths "
+            f"for {live_bs} requests / {num_tokens} query rows"
+        )
         return None, None
     extends, seqs = lengths
     if all(s == e for e, s in zip(extends, seqs)):

@@ -127,7 +127,14 @@ def test_mixed_prefix_batch_reads_full_contexts_through_the_slot_table(monkeypat
     ],
     ids=["7", "300", "512", "prefix-200+300", "mixed-3-requests", "1000-unpadded"],
 )
-def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
+@pytest.mark.parametrize(
+    "heads,padding",
+    [(6, 0), (12, 0), (12, 3)],
+    ids=["h6-packed", "h12-packed", "h12-tail-padding"],
+)
+def test_short_context_matches_native_kernel(
+    monkeypatch, prefixes, extends, heads, padding
+):
     """Short contexts shrink the selection (its width follows max_seq_len, not
     the budget), so it is padded with -1 to the next FlyDSL width, past the
     budget's own layout. Every row still lists all its complete blocks, then
@@ -143,7 +150,7 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
         pytest.skip("aiter's FlyDSL QSA prefill does not run on this GPU")
     monkeypatch.setenv("ATOM_QSA_FLYDSL_ATTN", "1")
 
-    device, block, ratio, budget, heads, dim = "cuda", 64, 4, 2048, 6, 256
+    device, block, ratio, budget, dim = "cuda", 64, 4, 2048, 256
     gen = torch.Generator(device=device).manual_seed(0)
 
     def randn(*shape):
@@ -171,13 +178,25 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
 
     k_cache, v_cache = randn(pages, block, 1, dim), randn(pages, block, 1, dim)
     query = randn(positions.numel(), heads, dim)
+    if padding:
+        query = torch.cat(
+            (
+                query,
+                torch.full(
+                    (padding, heads, dim),
+                    float("nan"),
+                    dtype=query.dtype,
+                    device=device,
+                ),
+            )
+        )
     slots = (
         tables[token_to_req.long(), positions // block].long() * block
         + positions % block
     )
     batch = SimpleNamespace(extend_seq_lens_cpu=list(extends), seq_lens_cpu=seqs)
     host_lens, context_slots = _flydsl_prefill_layout(
-        batch, len(seqs), positions.numel(), tables, block
+        batch, len(seqs), query.shape[0], tables, block
     )
     layer = _layer(
         compressed,
@@ -198,7 +217,7 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
         torch.tensor(seqs, dtype=torch.int32, device=device),
         budget,
         ratio,
-        out=plan.selection_out(device),
+        out=plan.selection_out(device)[: positions.numel()],
         max_seq_len=max(seqs),
         allow_flydsl=True,
     )
@@ -214,7 +233,7 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
     )
     assert flydsl is not None
     native = qsa_sparse_paged_gqa(
-        query,
+        query[: positions.numel()],
         k_cache,
         v_cache,
         selected,
@@ -223,7 +242,11 @@ def test_short_context_matches_native_kernel(monkeypatch, prefixes, extends):
         softmax_scale=layer.scaling,
         num_decode_requests=None,
     )
-    torch.testing.assert_close(flydsl, native, atol=1.6e-2, rtol=1.6e-2)
+    torch.testing.assert_close(
+        flydsl[: positions.numel()], native, atol=1.6e-2, rtol=1.6e-2
+    )
+    assert flydsl.shape == query.shape
+    assert bool((flydsl[positions.numel() :] == 0).all())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")

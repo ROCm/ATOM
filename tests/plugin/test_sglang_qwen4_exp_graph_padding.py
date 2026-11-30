@@ -1376,8 +1376,8 @@ def test_flydsl_prefill_layout_unprefixed_batch_has_no_context_slots():
 @pytest.mark.parametrize(
     "extends,seqs,live_bs,num_tokens",
     [
-        # CUDA-graph / DP padding: more packed tokens than scheduled extends.
-        ([3, 5], [3, 5], 2, 12),
+        # Truncated batch: live rows cannot exceed the query tensor.
+        ([3, 5], [3, 5], 2, 7),
         # Partial batch: fewer host lengths than live requests.
         ([3], [3], 2, 3),
         # Host lengths missing.
@@ -1386,9 +1386,9 @@ def test_flydsl_prefill_layout_unprefixed_batch_has_no_context_slots():
         # An extend longer than its sequence is not a prefill layout.
         ([3, 5], [3, 4], 2, 8),
     ],
-    ids=["padded-tokens", "partial-batch", "no-extends", "no-seqs", "extend-gt-seq"],
+    ids=["truncated-tokens", "partial-batch", "no-extends", "no-seqs", "extend-gt-seq"],
 )
-def test_flydsl_prefill_layout_falls_back_unless_tokens_are_the_extends(
+def test_flydsl_prefill_layout_falls_back_for_invalid_host_lengths(
     extends, seqs, live_bs, num_tokens
 ):
     assert _flydsl_layout(extends, seqs, live_bs, num_tokens) == (None, None)

@@ -116,7 +116,9 @@ class Qwen4ExpQSAMetadata:
     # Eager prefill only, for the aiter FlyDSL sparse attention: host per-request
     # (query_lens, seq_lens) of the packed tokens, and, when any request has a
     # prefix, the flat token-cache rows of every request's full context in
-    # request-major order (int32, the kernel's slot table). None elsewhere.
+    # request-major order (int32, the kernel's slot table). Additional query
+    # tensor rows must be inert tail padding, never gaps between requests.
+    # None elsewhere.
     host_lens: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     context_slots: torch.Tensor | None = None
     # Host lengths for complete indexer prefill, independent of the K/V gather plan.

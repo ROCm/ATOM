@@ -159,8 +159,9 @@ def _flydsl_call_fallback_reason(query, width, qsa) -> str | None:
         return "graph capture"
     if query.dtype != torch.bfloat16:
         return f"query dtype {query.dtype}"
-    if sum(qsa.host_lens[0]) != query.shape[0]:
-        return "host query lengths do not cover the query rows"
+    live_rows = sum(qsa.host_lens[0])
+    if not 0 < live_rows <= query.shape[0]:
+        return f"host query rows {live_rows} do not fit {query.shape[0]} query rows"
     return None
 
 
@@ -184,6 +185,7 @@ class _FlyDSLPrefill:
         "indices",
         "key",
         "laid_out",
+        "live_rows",
         "prefix_lens",
         "query_lens",
         "reason",
@@ -195,6 +197,7 @@ class _FlyDSLPrefill:
         ratio, topk, heads, kv_heads, head_dim, kv_bf16 = key[:6]
         self.key = key
         self.rows = query.shape[0]
+        self.live_rows = self.rows
         self.laid_out = False
         self.reason = self.width = self.query_lens = self.prefix_lens = None
         self.indices = None
@@ -228,6 +231,7 @@ class _FlyDSLPrefill:
         if reason is None:
             self.width = width
             self.query_lens, seq_lens = qsa.host_lens
+            self.live_rows = sum(self.query_lens)
             self.prefix_lens = tuple(s - q for q, s in zip(self.query_lens, seq_lens))
 
     @property
@@ -754,23 +758,37 @@ class Qwen4ExpAttention(nn.Module):
             log_flydsl_fallback(plan.reason)
             return None
         _log_flydsl_active()
+        rows = plan.live_rows
+        padded = rows < plan.rows
+        if padded:
+            query = query[:rows]
         kv_slots = qsa.context_slots
         if kv_slots is None:
+            if padded:
+                key, value = key[:rows], value[:rows]
             k, v = key.contiguous(), value.contiguous()
         else:
             # With a prefix the kernel reads the context rows in place through
             # the bridge's slot table.
             k, v = self.k_cache.flatten(0, 1), self.v_cache.flatten(0, 1)
-        return qsa_sparse_prefill(
+        out = None
+        if padded:
+            out = torch.empty(
+                (plan.rows, *query.shape[1:]), dtype=query.dtype, device=query.device
+            )
+            out[rows:].zero_()
+        result = qsa_sparse_prefill(
             query.contiguous(),
             k,
             v,
-            plan.indices,
+            plan.indices[:rows] if padded else plan.indices,
             query_lens=plan.query_lens,
             prefix_lens=plan.prefix_lens,
             softmax_scale=self.scaling,
             kv_slots=kv_slots,
+            out=None if out is None else out[:rows],
         )
+        return result if out is None else out
 
     def _profile_attention(self, query, key, value, hidden_states, positions):
         """Exercise real indexer, cache and sparse workspaces before pool sizing.
