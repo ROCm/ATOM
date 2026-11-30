@@ -31,6 +31,52 @@ def _step_timing_enabled(device) -> bool:
     )
 
 
+def _dit_call(dit, kwargs: dict, *, step: int, rank_slice: tuple[int, int]):
+    """One DiT forward, with optional golden dump and one-step profile.
+
+    ATOM_H3_DUMP_DIR + ATOM_H3_DUMP_STEPS=0,24,48: save the exact forward inputs
+    and outputs of those steps (per rank) for offline replay against other
+    kernels. ATOM_H3_PROFILE_STEP=k (+ ATOM_H3_PROFILE_DIR): torch.profiler
+    around step k, writing a chrome trace and a kernel table. Both are for
+    measurement runs only; neither changes the computation.
+    """
+    dump_dir = os.environ.get("ATOM_H3_DUMP_DIR")
+    steps = os.environ.get("ATOM_H3_DUMP_STEPS", "")
+    dump = bool(dump_dir) and str(step) in [s.strip() for s in steps.split(",")]
+    row_start, row_stop = rank_slice
+    rank = row_start // max(row_stop - row_start, 1)
+    tag = f"step{step:02d}_r{rank}"
+    if dump:
+        os.makedirs(dump_dir, exist_ok=True)
+        torch.save(kwargs, os.path.join(dump_dir, f"{tag}_in.pt"))
+    prof_step = int(os.environ.get("ATOM_H3_PROFILE_STEP", "-1"))
+    if step == prof_step:
+        from torch.profiler import ProfilerActivity, profile
+
+        out_dir = os.environ.get("ATOM_H3_PROFILE_DIR", "/tmp/h3_profile")
+        os.makedirs(out_dir, exist_ok=True)
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+            out = dit(**kwargs)
+            torch.cuda.synchronize()
+        prof.export_chrome_trace(os.path.join(out_dir, f"{tag}.trace.json"))
+        with open(os.path.join(out_dir, f"{tag}.kernels.txt"), "w") as f:
+            f.write(
+                prof.key_averages().table(
+                    sort_by="self_device_time_total", row_limit=80
+                )
+            )
+        logger.info("H3PROFILE step=%d rank=%d -> %s", step, rank, out_dir)
+    else:
+        out = dit(**kwargs)
+    if dump:
+        torch.save(
+            {"pred_video": out[0], "pred_audio": out[1]},
+            os.path.join(dump_dir, f"{tag}_out.pt"),
+        )
+    return out
+
+
 def _report_step_times(events: list) -> None:
     """Log per-step GPU times from consecutive CUDA events (one sync, at the end)."""
     if len(events) < 2:
@@ -391,7 +437,7 @@ def run_denoise_loop(
             seq_len=seq_len,
         )
 
-        pred_video, pred_audio = dit(
+        dit_kwargs = dict(
             x=x,
             audio_x=audio_x,
             img_position_ids=img_position_ids.to(device),
@@ -421,6 +467,9 @@ def run_denoise_loop(
             text_pos_info={"position_ids": packed["text_pos"].to(device)},
             img_pos_for_infer_output_info={"position_ids": output_img_pos},
             skip_mask_out_condition=True,
+        )
+        pred_video, pred_audio = _dit_call(
+            dit, dit_kwargs, step=step, rank_slice=rank_slice
         )
 
         if n_cond_audio:
