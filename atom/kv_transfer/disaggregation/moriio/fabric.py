@@ -9,16 +9,16 @@
 - The connector registers the pool once, as one MoRIIO buffer: mori imports and
   maps a peer's whole allocation per registered descriptor, so registering each
   of the model's PAGE regions on its own would map the pool once per region.
-- Every PAGE region is then addressed as (offset in the pool, bytes per block),
-  and a request moves as one batch on the single (local pool, remote pool)
-  session; mori merges segments that are contiguous on both sides and copies
-  up to 512 of them per launch of its fabric copy kernel. Blocks of one batch
-  run concurrently, so a batch's destinations must not overlap: no block may
-  appear twice on the side being written.
+- Every PAGE region is then addressed by its offset in the pool, and a request
+  moves as one batch on the single (local pool, remote pool) session; mori
+  copies up to 512 merged segments per launch of its fabric copy kernel.
+  Blocks of one batch run concurrently, so a batch's destinations must not
+  overlap: no block may appear twice on the side being written.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from typing import Any
@@ -53,12 +53,11 @@ class _FabricBuffer:
         }
 
     def __del__(self) -> None:
-        try:
+        # May run at interpreter exit, where mori and logging may be gone too.
+        with contextlib.suppress(Exception):
             from mori.io import fabric_free
 
             fabric_free(self._ptr)
-        except Exception:
-            pass
 
 
 # The pool this process allocated, as (base, nbytes).
@@ -95,12 +94,13 @@ def allocate_fabric_pool(nbytes: int, device: Any) -> torch.Tensor:
 
 class FabricPoolMemory(KVPoolMemory):
     """The paged KV pool in fabric-exportable memory, outside torch's allocator
-    statistics: one allocation, so the connector registers it once. Under
-    `multi`, a pool another sub provides in fabric memory takes its place,
-    and the connector registers that."""
+    statistics: one allocation, so the connector registers it once.
+
+    `transport_only`: under `multi`, a pool another sub provides is used
+    instead, and the connector refuses it at registration unless it carries a
+    fabric handle."""
 
     counted_by_torch = False
-    exports_fabric = True
     transport_only = True
 
     def allocate(self, nbytes: int, device: Any) -> torch.Tensor:
@@ -146,51 +146,3 @@ def repeated_blocks(block_ids: list[int]) -> list[int]:
             repeated.add(b)
         seen.add(b)
     return sorted(repeated)
-
-
-def block_runs(src: list[int], dst: list[int]) -> list[tuple[int, int, int]]:
-    """``(src_block, dst_block, blocks)`` runs that are contiguous on both sides."""
-    runs: list[tuple[int, int, int]] = []
-    for s, d in zip(src, dst):
-        if runs and s == runs[-1][0] + runs[-1][2] and d == runs[-1][1] + runs[-1][2]:
-            runs[-1] = (runs[-1][0], runs[-1][1], runs[-1][2] + 1)
-        else:
-            runs.append((s, d, 1))
-    return runs
-
-
-def page_offsets(
-    local_regions: list[tuple[int, int]],
-    remote_regions: list[tuple[int, int]],
-    runs: list[tuple[int, int, int]],
-) -> tuple[list[int], list[int], list[int]]:
-    """Pool-relative ``(local offsets, remote offsets, sizes)`` of ``runs`` in
-    every region, regions given as ``(offset in the pool, bytes per block)``
-    and paired by position; each run is ``(local block, remote block, blocks)``."""
-    local_offs: list[int] = []
-    remote_offs: list[int] = []
-    sizes: list[int] = []
-    for (l_off, unit), (r_off, _) in zip(local_regions, remote_regions):
-        for lb, rb, n in runs:
-            local_offs.append(l_off + lb * unit)
-            remote_offs.append(r_off + rb * unit)
-            sizes.append(n * unit)
-    return local_offs, remote_offs, sizes
-
-
-def page_digest(views: list[torch.Tensor], block_ids: list[int]) -> int:
-    """Position-weighted byte digest of ``block_ids`` in every PAGE view.
-
-    Equal on both ends exactly when every region's blocks hold the same bytes
-    in the same order, so producer and consumer digests compare directly.
-    """
-    device = views[0].device
-    idx = torch.as_tensor(block_ids, dtype=torch.int64, device=device)
-    total = torch.zeros((), dtype=torch.int64, device=device)
-    for i, view in enumerate(views):
-        rows = view.index_select(0, idx).reshape(-1).to(torch.int64)
-        weights = (
-            torch.arange(rows.numel(), dtype=torch.int64, device=device) + 7919 * i
-        ) % 65521 + 1
-        total += torch.sum(rows * weights)
-    return int(total.item())

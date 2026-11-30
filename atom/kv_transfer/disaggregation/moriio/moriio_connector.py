@@ -32,23 +32,21 @@ from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
+from atom.kv_transfer.disaggregation.moriio.fabric import (
+    FabricPoolMemory,
+    desc_fabric_info,
+    is_fabric_backend,
+    pool_span,
+    repeated_blocks,
+)
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
     MoRIIOAgentMetadata,
     MoRIIOConstants,
     get_port_offset,
 )
-from atom.kv_transfer.disaggregation.moriio.fabric import (
-    FabricPoolMemory,
-    block_runs,
-    desc_fabric_info,
-    is_fabric_backend,
-    page_digest,
-    page_offsets,
-    pool_span,
-    repeated_blocks,
-)
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
+from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,
@@ -111,6 +109,10 @@ class MoRIIOConnector(KVConnectorBase):
 
     use_fabric = False
     _transfer_stats = False
+
+    @property
+    def _backend_name(self) -> str:
+        return "FABRIC" if self.use_fabric else "RDMA"
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -176,18 +178,19 @@ class MoRIIOConnector(KVConnectorBase):
         else:
             self._create_rdma_backend(kv_transfer_config)
 
-        # PAGE layout (fabric): the one registered buffer's descriptor and,
-        # per PAGE region, (offset in it, bytes per block, semantic role).
+        # PAGE layout (fabric): the one registered buffer's descriptor, its
+        # PAGE regions, and each region's offset in that buffer.
         self._page_desc: bytes | None = None
-        self._page_regions: list[tuple[int, int, str]] = []
+        self._page_regions: list[_Region] = []
+        self._page_offsets: list[int] = []
         self._page_views: list[Any] | None = None
         self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
         # Read mode: (posted, bytes, blocks, segments) per request in flight.
         self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
-        # blocks, and the producer's digest of its source blocks.
+        # blocks, and the producer's digests of its source blocks.
         self._verify_page_dst: dict[ReqId, list[int]] = {}
-        self._write_page_digests: dict[ReqId, int] = {}
+        self._write_page_digests: dict[ReqId, list[int]] = {}
 
         # Per-layer local metadata (populated in register_kv_caches)
         self.layer_name_to_local_kv_cache_metadata: dict[str, list[bytes]] = {}
@@ -476,18 +479,20 @@ class MoRIIOConnector(KVConnectorBase):
 
         The regions all live in the paged KV pool (`kv_pool_memory`), which
         is registered once; each region is then addressed by its offset in the
-        pool and its bytes per block, and the peer gets that table in the
+        pool, and the peer gets the regions' layout and offsets in the
         handshake. mori maps a peer's whole allocation per registered
         descriptor, so one descriptor keeps it to one mapping per peer.
         """
-        pages = list(getattr(transfer_tensors, "pages", None) or ())
+        tt = transfer_tensors
+        pages = list(tt.pages) if tt is not None else []
         if not pages:
             raise NotImplementedError(
                 "moriio_backend fabric moves PAGE regions, and this model "
                 "publishes none"
             )
-        if any(getattr(c, "per_request_state", False) for c in kv_caches.values()) or (
-            getattr(transfer_tensors, "swa_block_regions", None)
+        if (
+            any(getattr(c, "per_request_state", False) for c in kv_caches.values())
+            or tt.swa_block_regions
         ):
             raise NotImplementedError(
                 "moriio_backend fabric moves PAGE regions only, and this model "
@@ -512,26 +517,36 @@ class MoRIIOConnector(KVConnectorBase):
             raise RuntimeError(
                 f"the KV pool at {base:#x} ({size} B) has no fabric handle, so "
                 "FABRIC cannot move it: it was not allocated in fabric memory "
-                "(MoRIIOConnector.kv_pool_memory, or another sub-connector's "
-                "pool with exports_fabric), or the device cannot export fabric "
+                "(MoRIIOConnector.kv_pool_memory, or the pool another "
+                "sub-connector provides), or the device cannot export fabric "
                 "memory"
             )
         self._page_desc = desc
         self._page_regions = [
-            (r.base_addr - base, r.unit_bytes, r.semantic_role or "") for r in regions
+            _Region.of(f"page.{i}.{r.semantic_role}", "page", r)
+            for i, r in enumerate(regions)
         ]
+        self._page_offsets = [int(r.base_addr) - base for r in regions]
         views = [page.view for page in pages]
         self._page_views = views if all(v is not None for v in views) else None
         if self._verify_kv and self._page_views is None:
             logger.warning("ATOM_MORIIO_VERIFY: PAGE regions without views; off")
             self._verify_kv = False
-        self.num_blocks = int(num_blocks or getattr(transfer_tensors, "num_blocks", 0))
+        if self._verify_kv and not self.is_producer and self.transfer_mode == "read":
+            # The producer's source digest rides on WRITE_DONE, which a read
+            # never gets.
+            logger.warning(
+                "ATOM_MORIIO_VERIFY: moriio_backend fabric checks write mode "
+                "only; reads are not verified"
+            )
+            self._verify_kv = False
+        self.num_blocks = int(num_blocks or tt.num_blocks)
         self.block_len = self.kv_cache_block_size
         logger.info(
             "MoRIIO fabric: registered %d PAGE regions (%d B per block) as one "
             "buffer of %.2f GiB at %#x, %d blocks, vPOD %d",
             len(regions),
-            sum(unit for _, unit, _ in self._page_regions),
+            sum(r.unit for r in self._page_regions),
             size / (1 << 30),
             base,
             self.num_blocks,
@@ -543,8 +558,9 @@ class MoRIIOConnector(KVConnectorBase):
             num_blocks=self.num_blocks,
             block_len=self.block_len,
             attn_backend_name="aiter",
+            region_layout=json.dumps([r.layout() for r in self._page_regions]),
             page_desc=desc,
-            page_regions=[list(region) for region in self._page_regions],
+            page_offsets=self._page_offsets,
         )
         self._start_handshake_listener(metadata)
 
@@ -615,8 +631,11 @@ class MoRIIOConnector(KVConnectorBase):
             region_layout=json.dumps([r.layout() for r in regions]),
         )
 
-    def _remote_regions(self, engine_id: EngineId) -> list[_Region]:
-        """The peer's regions, checked against ours."""
+    def _remote_regions(
+        self, engine_id: EngineId, local: list[_Region] | None = None
+    ) -> list[_Region]:
+        """The peer's regions, checked against ``local`` (default: ours)."""
+        local = self._regions if local is None else local
         meta = self.remote_moriio_metadata[engine_id]
         if not meta.region_layout:
             raise ValueError(
@@ -624,10 +643,10 @@ class MoRIIOConnector(KVConnectorBase):
                 "registered transfer regions; P and D must run the same model"
             )
         remote = [_Region.from_layout(e) for e in json.loads(meta.region_layout)]
-        if [r.shape() for r in remote] != [r.shape() for r in self._regions]:
+        if [r.shape() for r in remote] != [r.shape() for r in local]:
             raise ValueError(
                 f"transfer regions differ from {engine_id}: local "
-                f"{[r.layout() for r in self._regions]} vs remote {meta.region_layout}"
+                f"{[r.layout() for r in local]} vs remote {meta.region_layout}"
             )
         return remote
 
@@ -885,9 +904,11 @@ class MoRIIOConnector(KVConnectorBase):
                 self._fail_before_transfer(req_id, meta)
 
     def _issue_read_for_req(self, req_id: str, meta: ReqMeta) -> None:
-        """Issue RDMA reads for a single request."""
+        """Issue the reads (RDMA, or FABRIC with ``moriio_backend`` fabric) for
+        a single request."""
         logger.debug(
-            "Issuing RDMA read for req %s from engine %s (tp_rank=%d, remote_dp_rank=%d)",
+            "Issuing %s read for req %s from engine %s (tp_rank=%d, remote_dp_rank=%d)",
+            self._backend_name,
             req_id,
             meta.remote_engine_id,
             self.tp_rank,
@@ -1275,39 +1296,21 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _get_or_build_page_session(
         self, engine_id: str
-    ) -> tuple[Any, list[tuple[int, int]]]:
-        """The (local pool, remote pool) FABRIC session and the peer's regions.
-
-        The peer's regions come back as ``(offset in its pool, bytes per
-        block)``, paired with ours by position after checking that both ends
-        published the same regions in the same order.
-        """
+    ) -> tuple[Any, list[_Region], list[int]]:
+        """The (local pool, remote pool) FABRIC session, the peer's PAGE
+        regions (checked against ours) and their offsets in its pool."""
         remote = self.remote_moriio_metadata[engine_id]
-        if remote.page_desc is None or remote.page_regions is None:
+        if remote.page_desc is None or remote.page_offsets is None:
             raise ValueError(
                 f"{engine_id} advertised no PAGE layout; both ends need "
                 "moriio_backend fabric"
             )
-        theirs = [(int(o), int(u), str(r)) for o, u, r in remote.page_regions]
+        regions = self._remote_regions(engine_id, self._page_regions)
         if engine_id not in self._built_sessions:
             if remote.page_desc == self._page_desc:
                 raise ValueError(
                     f"{engine_id} advertised our own PAGE descriptor; every "
                     "transfer would copy this rank onto itself"
-                )
-            ours = [(unit, role) for _, unit, role in self._page_regions]
-            if ours != [(unit, role) for _, unit, role in theirs]:
-                first = next(
-                    (
-                        i
-                        for i, (a, b) in enumerate(zip(ours, theirs))
-                        if a != (b[1], b[2])
-                    ),
-                    min(len(ours), len(theirs)),
-                )
-                raise ValueError(
-                    f"{engine_id} published {len(theirs)} PAGE regions to our "
-                    f"{len(ours)}; first difference at region {first}"
                 )
             has_handle, vpod = desc_fabric_info(remote.page_desc)
             if not has_handle:
@@ -1326,15 +1329,16 @@ class MoRIIOConnector(KVConnectorBase):
             logger.info(
                 "MoRIIO fabric: session to %s over %d PAGE regions",
                 engine_id,
-                len(theirs),
+                len(regions),
             )
-        return self._built_sessions[engine_id][0], [(o, u) for o, u, _ in theirs]
+        return self._built_sessions[engine_id][0], regions, remote.page_offsets
 
     def _page_batch(
         self,
         local_block_ids: list[int],
         remote_block_ids: list[int],
-        remote_regions: list[tuple[int, int]],
+        remote_regions: list[_Region],
+        remote_offsets: list[int],
         into_remote: bool,
     ) -> tuple[list[int], list[int], list[int]]:
         """Pool-relative (local offsets, remote offsets, sizes) of one request,
@@ -1347,20 +1351,33 @@ class MoRIIOConnector(KVConnectorBase):
                 f"appear more than once among the {len(written)} a fabric batch "
                 "writes; its copies run concurrently, so they must not overlap"
             )
-        runs = block_runs(local_block_ids, remote_block_ids)
-        local_regions = [(offset, unit) for offset, unit, _ in self._page_regions]
-        return page_offsets(local_regions, remote_regions, runs)
+        local_offs: list[int] = []
+        remote_offs: list[int] = []
+        sizes: list[int] = []
+        for local, peer, l_base, r_base in zip(
+            self._page_regions, remote_regions, self._page_offsets, remote_offsets
+        ):
+            for lb, rb in zip(local_block_ids, remote_block_ids):
+                local_offs.append(l_base + local.offset(lb))
+                remote_offs.append(r_base + peer.offset(rb))
+                sizes.append(local.unit)
+        merged = coalesce_contiguous(
+            np.asarray(local_offs, dtype=np.int64),
+            np.asarray(remote_offs, dtype=np.int64),
+            np.asarray(sizes, dtype=np.int64),
+        )
+        return tuple(a.tolist() for a in merged)
 
     def _write_pages(
         self, request: dict[str, Any], engine_id: str, src: list[int], dst: list[int]
     ) -> list[Any]:
         """Push every PAGE region's source blocks into the consumer's, as one batch."""
-        session, remote_regions = self._get_or_build_page_session(engine_id)
+        session, regions, offsets = self._get_or_build_page_session(engine_id)
         l_offs, r_offs, sizes = self._page_batch(
-            src, dst, remote_regions, into_remote=True
+            src, dst, regions, offsets, into_remote=True
         )
         if self._verify_kv:
-            request["page_digest"] = page_digest(self._page_views, src)
+            request["page_digests"] = self._page_digests(src)
         request["_page_stats"] = (time.monotonic(), sum(sizes), len(dst), len(sizes))
         return [
             self.moriio_wrapper.write_remote_data_status(sizes, l_offs, r_offs, session)
@@ -1375,24 +1392,38 @@ class MoRIIOConnector(KVConnectorBase):
         waited_s: float,
     ) -> None:
         posted, nbytes, blocks, segments = stats
-        write_ms = (time.monotonic() - posted) * 1e3
+        transfer_ms = (time.monotonic() - posted) * 1e3
         logger.info(
             "MoRIIO transfer stats: req=%s protocol=fabric-%s ok=%s blocks=%d "
-            "bytes=%d wait_ms=%.3f write_ms=%.3f gbps=%.1f segments=%d tp=%d",
+            "bytes=%d wait_ms=%.3f transfer_ms=%.3f GBps=%.1f segments=%d tp=%d",
             req,
             mode,
             ok,
             blocks,
             nbytes,
             waited_s * 1e3,
-            write_ms,
-            nbytes / max(write_ms, 1e-6) / 1e6,
+            transfer_ms,
+            nbytes / max(transfer_ms, 1e-6) / 1e6,
             segments,
             self.tp_rank,
         )
 
+    def _page_digests(self, block_ids: list[int]) -> list[int]:
+        """`_byte_digests` of ``block_ids`` in each PAGE region."""
+        import torch
+
+        idx = torch.as_tensor(
+            block_ids, dtype=torch.int64, device=self._page_views[0].device
+        )
+        return _byte_digests(
+            [
+                view.index_select(0, idx).view(torch.uint8).reshape(-1)
+                for view in self._page_views
+            ]
+        )
+
     def _verify_page_landed(self, req_id: ReqId) -> None:
-        """Compare the destination blocks with the producer's source digest."""
+        """Compare the destination blocks with the producer's source digests."""
         dst = self._verify_page_dst.pop(req_id, None)
         with self._write_reports_lock:
             source = self._write_page_digests.pop(req_id, None)
@@ -1400,27 +1431,30 @@ class MoRIIOConnector(KVConnectorBase):
             return
         if source is None:
             logger.error(
-                "[moriio-verify] req %s: the producer sent no PAGE digest", req_id
+                "[moriio-verify] req %s: the producer sent no PAGE digests", req_id
             )
             return
-        landed = page_digest(self._page_views, dst)
-        if landed != source:
+        landed = self._page_digests(dst)
+        differ = [i for i, (a, b) in enumerate(zip(landed, source)) if a != b]
+        if differ or len(landed) != len(source):
             logger.error(
-                "[moriio-verify] req %s: the %d PAGE regions of %d blocks differ "
-                "from the producer's (digest %d, producer %d) -- decode will "
+                "[moriio-verify] req %s: %d of %d PAGE regions of %d blocks differ "
+                "from the producer's (first %s: %d, producer %d) -- decode will "
                 "attend over KV that is not the prompt's",
                 req_id,
-                len(self._page_regions),
+                len(differ),
+                len(landed),
                 len(dst),
-                landed,
-                source,
+                self._page_regions[differ[0]].name if differ else "-",
+                landed[differ[0]] if differ else 0,
+                source[differ[0]] if differ else 0,
             )
         else:
             logger.info(
                 "[moriio-verify] req %s: all %d PAGE regions of %d blocks match "
                 "the producer",
                 req_id,
-                len(self._page_regions),
+                len(landed),
                 len(dst),
             )
 
@@ -1443,39 +1477,24 @@ class MoRIIOConnector(KVConnectorBase):
         return (idx[:, None] * self.kv_cache_block_size + offsets[None, :]).reshape(-1)
 
     def _verify_digest(self, rows: Any) -> dict[str, int]:
-        """Position-weighted byte digest of each layer's destination rows.
-
-        Read as uint8 so the digest is dtype-agnostic, and stacked so all
-        layers cost one device sync rather than one each. Weighted because a
-        reused block still holds an earlier request's KV, and under a plain
-        byte sum new KV with the same total looks like KV that never landed.
-        """
+        """`_byte_digests` of each layer's destination rows."""
         import torch
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
-        sample = self.kv_caches[names[0]].k_cache
-        row_bytes = sample[0].numel() * sample.element_size()
-        # Weights stay below 2**16, so even a full 32k-token prompt sums far
-        # inside int64.
-        weights = (
-            torch.arange(
-                rows.numel() * row_bytes, dtype=torch.int64, device=sample.device
+        return dict(
+            zip(
+                names,
+                _byte_digests(
+                    [
+                        self.kv_caches[name]
+                        .k_cache.index_select(0, rows)
+                        .view(torch.uint8)
+                        .reshape(-1)
+                        for name in names
+                    ]
+                ),
             )
-            % 65521
-            + 1
         )
-        sums = [
-            torch.sum(
-                self.kv_caches[name]
-                .k_cache.index_select(0, rows)
-                .view(torch.uint8)
-                .reshape(-1)
-                .to(torch.int64)
-                * weights
-            )
-            for name in names
-        ]
-        return dict(zip(names, torch.stack(sums).tolist()))
 
     def _verify_landed(self, req_id: ReqId) -> None:
         """Report layers whose destination never changed across the transfer."""
@@ -1509,28 +1528,14 @@ class MoRIIOConnector(KVConnectorBase):
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
-        """Position-weighted byte digest of one slot in every state tensor.
-
-        Weighted like `_verify_digest`, so a slot still holding an earlier
-        request's state with the same byte sum reads as different.
-        """
+        """`_byte_digests` of one slot in every state tensor."""
         import torch
 
         rows = [
             tensor[slot].reshape(-1).view(torch.uint8)
             for _, _, tensor in self._state_tensors.values()
         ]
-        weights = (
-            torch.arange(
-                max(row.numel() for row in rows),
-                dtype=torch.int64,
-                device=rows[0].device,
-            )
-            % 65521
-            + 1
-        )
-        sums = [torch.sum(row.to(torch.int64) * weights[: row.numel()]) for row in rows]
-        return dict(zip(self._state_tensors, torch.stack(sums).tolist()))
+        return dict(zip(self._state_tensors, _byte_digests(rows)))
 
     def _verify_state_landed(self, req_id: ReqId) -> None:
         """Compare the destination slot with the producer's source digest."""
@@ -1578,12 +1583,14 @@ class MoRIIOConnector(KVConnectorBase):
         remote_dp_rank: int = 0,
         remote_tp_size: int = 0,
     ) -> None:
-        """Issue RDMA reads for all layers of a single request.
+        """Issue the reads for all layers of a single request.
 
-        Block pairs are grouped by ``(local_chunk_idx, remote_chunk_idx)``
-        and chunk-relative offsets are computed.  Each group issues a
-        separate RDMA batch read using the matching session from the local x
-        remote chunk grid.
+        With ``moriio_backend`` fabric every PAGE region moves as one FABRIC
+        batch read on the single pool session (`_page_batch`). Over RDMA,
+        block pairs are grouped by ``(local_chunk_idx, remote_chunk_idx)`` and
+        chunk-relative offsets are computed. Each group issues a separate RDMA
+        batch read using the matching session from the local x remote chunk
+        grid.
 
         Transfer statuses are stored for later polling in
         :meth:`_pop_done_transfers`.
@@ -1625,20 +1632,21 @@ class MoRIIOConnector(KVConnectorBase):
         )
 
         if self.use_fabric:
-            session, remote_regions = self._get_or_build_page_session(dp_engine_id)
+            session, regions, offsets = self._get_or_build_page_session(dp_engine_id)
             local = local_block_ids
             l_offs, r_offs, sizes = self._page_batch(
-                local, remote_block_ids[: len(local)], remote_regions, into_remote=False
+                local,
+                remote_block_ids[: len(local)],
+                regions,
+                offsets,
+                into_remote=False,
             )
-            self._page_reads[request_id] = (
-                time.monotonic(),
-                sum(sizes),
-                len(local),
-                len(sizes),
-            )
+            posted = time.monotonic()
             status = self.moriio_wrapper.read_remote_data(
                 sizes, l_offs, r_offs, session
             )
+            # Recorded only once the read is posted: its completion pops it.
+            self._page_reads[request_id] = (posted, sum(sizes), len(local), len(sizes))
             with self.moriio_wrapper.lock:
                 self._recving_transfers[request_id].append(status)
                 self._recving_transfers_callback_addr[request_id] = (
@@ -1935,8 +1943,9 @@ class MoRIIOConnector(KVConnectorBase):
             failed = [status for status in statuses if status.Failed()]
             if failed:
                 logger.error(
-                    "RDMA write failed for transfer %s: %d of %d transfers "
+                    "%s write failed for transfer %s: %d of %d transfers "
                     "failed, first: %s (code %s)",
+                    self._backend_name,
                     transfer_id,
                     len(failed),
                     len(statuses),
@@ -2083,8 +2092,8 @@ class MoRIIOConnector(KVConnectorBase):
         report = {"decode_req_id": request["decode_req_id"], "ok": ok}
         if ok and "state_digest" in request:
             report["state_digest"] = request["state_digest"]
-        if ok and "page_digest" in request:
-            report["page_digest"] = request["page_digest"]
+        if ok and "page_digests" in request:
+            report["page_digests"] = request["page_digests"]
         try:
             self.moriio_wrapper.send_message(
                 [MoRIIOConstants.WRITE_DONE, msgpack.dumps(report)],
@@ -2218,7 +2227,7 @@ class MoRIIOConnector(KVConnectorBase):
                         report = msgpack.loads(parts[2])
                         req_id, ok = report["decode_req_id"], bool(report["ok"])
                         state_digest = report.get("state_digest")
-                        page_digest_ = report.get("page_digest")
+                        page_digests = report.get("page_digests")
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_DONE")
                         continue
@@ -2226,8 +2235,8 @@ class MoRIIOConnector(KVConnectorBase):
                         self._write_reports[req_id] = ok
                         if state_digest is not None and self._verify_kv:
                             self._write_state_digests[req_id] = state_digest
-                        if page_digest_ is not None and self._verify_kv:
-                            self._write_page_digests[req_id] = page_digest_
+                        if page_digests is not None and self._verify_kv:
+                            self._write_page_digests[req_id] = page_digests
 
                 else:
                     logger.error("Unexpected handshake message type: %s", msg)
@@ -2408,8 +2417,9 @@ class MoRIIOConnector(KVConnectorBase):
                 failed = [status for status in status_list if status.Failed()]
                 if failed:
                     logger.error(
-                        "RDMA read failed for req %s: %d of %d transfers "
+                        "%s read failed for req %s: %d of %d transfers "
                         "failed, first: %s (code %s)",
+                        self._backend_name,
                         req_id,
                         len(failed),
                         len(status_list),
@@ -2741,6 +2751,30 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         """No block-lifetime state remains after the send claim is retired."""
 
 
+def _byte_digests(rows: list[Any]) -> list[int]:
+    """Position-weighted digest of each flat uint8 tensor in ``rows``.
+
+    A checksum: equal bytes give equal digests, so a mismatch means the bytes
+    differ, while a match only makes it likely that they are equal. Read as
+    uint8 so it is dtype-agnostic, and stacked so all rows cost one device
+    sync. Weighted because a reused block still holds an earlier request's
+    bytes, and under a plain byte sum new bytes with the same total look like
+    bytes that never landed. Weights stay below 2**16, so even a full
+    32k-token prompt sums far inside int64.
+    """
+    import torch
+
+    weights = (
+        torch.arange(
+            max(row.numel() for row in rows), dtype=torch.int64, device=rows[0].device
+        )
+        % 65521
+        + 1
+    )
+    sums = [torch.sum(row.to(torch.int64) * weights[: row.numel()]) for row in rows]
+    return torch.stack(sums).tolist()
+
+
 @dataclass(frozen=True)
 class _Region:
     """One registered transfer region, as both ends address it.
@@ -2805,13 +2839,15 @@ class _Region:
             offset += size
         return chunks
 
-    def locate(self, index: int) -> tuple[int, int]:
-        """``(chunk, offset within chunk)`` of unit ``index``."""
+    def offset(self, index: int) -> int:
+        """Byte offset of unit ``index`` in the region."""
         if not 0 <= index < self.total // self.unit:
             raise ValueError(f"region {self.name}: unit {index} is out of range")
-        offset = KVTransferRegion.unit_offset(
-            index, self.total, self.unit, self.reverse
-        )
+        return KVTransferRegion.unit_offset(index, self.total, self.unit, self.reverse)
+
+    def locate(self, index: int) -> tuple[int, int]:
+        """``(chunk, offset within chunk)`` of unit ``index``."""
+        offset = self.offset(index)
         return offset // self.chunk_bytes, offset % self.chunk_bytes
 
 

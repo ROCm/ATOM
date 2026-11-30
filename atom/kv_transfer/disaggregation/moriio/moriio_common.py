@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 from enum import Enum
-from typing import Any, Optional
+from typing import Optional
 
 import msgspec
 
@@ -72,10 +72,10 @@ class MoRIIOAgentMetadata(
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
     # PAGE layout (``moriio_backend`` ``fabric``): the packed descriptor of the
-    # one buffer holding every PAGE region, and per region, in publication
-    # order, ``[offset in that buffer, bytes per block, semantic role]``.
+    # one buffer holding every PAGE region (``region_layout`` lists them), and
+    # each region's offset in that buffer.
     page_desc: bytes | None = None
-    page_regions: list[list[Any]] | None = None
+    page_offsets: list[int] | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -291,9 +291,8 @@ class MultiConnector(KVConnectorBase):
     def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
         """The pool memory of whichever sub provides the pool (at most one).
 
-        A `transport_only` pool (moriio fabric's) only asks for memory of a
-        kind; another sub's pool that `serves` it is used instead, and the
-        transport registers that one.
+        A `transport_only` memory gives way to the one sub that provides the
+        pool; its connector checks at registration that it can move that pool.
         """
         provided = [
             memory
@@ -305,15 +304,7 @@ class MultiConnector(KVConnectorBase):
         owners = [m for m in provided if not m.transport_only]
         if len(owners) != 1:
             raise ValueError("at most one sub-connector may provide the KV pool")
-        owner = owners[0]
-        for memory in provided:
-            if memory is not owner and not owner.serves(memory):
-                raise ValueError(
-                    f"{type(memory).__name__} needs fabric-exportable memory, and "
-                    f"{type(owner).__name__}, which provides the pool, does not "
-                    "allocate it"
-                )
-        return owner
+        return owners[0]
 
     def register_kv_caches(
         self,
