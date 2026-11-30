@@ -595,7 +595,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
             == (QuantType.per_Token, dtypes.fp8),
         )
-        # ATOM_M3_QKV_CHAIN (default off): decode rows the chain takes run this qkv linear as MXFP8 quant only and the
+        # M3 QKV chain (default on, feature-detected): decode rows the chain takes run this qkv linear as MXFP8 quant only and the
         # attention op's insert as the fused QKV GEMM + norm/RoPE/NVFP4 insert (decided at run time, qkv_chain.take).
         from atom.model_ops.minimax_m3 import qkv_chain
 

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_M3_QKV_CHAIN: ``qkv_chain.take`` (which decode steps take the chain), ``layer_ok`` (static eligibility) and the
-park / pop hand-off between the qkv linear and the attention op."""
+"""M3 QKV chain (default on, feature-detected): ``qkv_chain.take`` (which decode steps take the chain), ``layer_ok``
+(static eligibility) and the park / pop hand-off between the qkv linear and the attention op.
+"""
 
 from types import SimpleNamespace
 
@@ -28,8 +29,9 @@ def _ctx(monkeypatch, **kw):
 @pytest.mark.parametrize(
     "rows, want",
     [
-        (8, False),
-        (16, False),
+        (1, True),
+        (8, True),
+        (16, True),
         (17, True),
         (40, True),
         (64, True),
@@ -46,7 +48,8 @@ def test_take_row_window(monkeypatch, rows, want):
 @pytest.mark.parametrize(
     "rows, want",
     [
-        (16, False),
+        (1, True),
+        (16, True),
         (17, True),
         (64, True),
         (65, True),
@@ -137,13 +140,15 @@ def test_take_refuses_tr_hybrid_record_and_replay(monkeypatch, tr_graph):
     assert qkv_chain.take(40) is True
 
 
-def test_enabled_needs_gfx950(monkeypatch):
-    monkeypatch.setattr(qkv_chain.envs, "ATOM_M3_QKV_CHAIN", True, raising=False)
+def test_enabled_is_feature_and_arch_detected_no_flag(monkeypatch):
+    # default on: no env flag; enabled() is just aiter-has-the-kernels AND gfx950
     monkeypatch.setattr(qkv_chain, "available", lambda: True)
     monkeypatch.setattr(qkv_chain, "_is_gfx950", lambda: False)
     assert not qkv_chain.enabled()
     monkeypatch.setattr(qkv_chain, "_is_gfx950", lambda: True)
     assert qkv_chain.enabled()
+    monkeypatch.setattr(qkv_chain, "available", lambda: False)
+    assert not qkv_chain.enabled()
 
 
 def test_linear_ok_requires_native_1x32_mxfp8():
@@ -180,10 +185,12 @@ def test_handoff_is_per_thread():
     assert qkv_chain.pop(40)[0] == 40
 
 
-def test_weight_cache_key_tracks_the_chain_flag():
+def test_weight_cache_key_no_longer_tracks_the_removed_flag():
+    # the flag is gone (chain is default-on, feature-detected); the weight layout now varies only by
+    # stable arch / aiter availability, so the cache key must not carry the removed env var.
     from atom.model_loader.weight_cache import key
 
-    assert "ATOM_M3_QKV_CHAIN" in key._ENV_VARS
+    assert "ATOM_M3_QKV_CHAIN" not in key._ENV_VARS
 
 
 def test_one_shot_activity_log(monkeypatch, caplog):
@@ -195,7 +202,7 @@ def test_one_shot_activity_log(monkeypatch, caplog):
     st.update(calls=0, layers_on=3, layers_not_preshuffled=1, done=False)
     monkeypatch.setattr(qkv_chain, "_stats", st)
     monkeypatch.setattr(qkv_chain, "_LOG_AFTER", 5)
-    monkeypatch.setattr(qkv_chain, "split_available", lambda: False)  # the 17-64 window
+    monkeypatch.setattr(qkv_chain, "split_available", lambda: False)  # the 1-64 window
     monkeypatch.setattr(
         qkv_chain, "aiter_features", lambda: "qkv_chain_cooperative_insert"
     )
@@ -216,9 +223,7 @@ def test_one_shot_activity_log(monkeypatch, caplog):
         for c, rows, want in seq:
             monkeypatch.setattr(fc, "get_forward_context", lambda c=c: c)
             assert qkv_chain.take(rows) is want
-    msgs = [
-        r.getMessage() for r in caplog.records if "ATOM_M3_QKV_CHAIN" in r.getMessage()
-    ]
+    msgs = [r.getMessage() for r in caplog.records if "M3 QKV chain" in r.getMessage()]
     assert len(msgs) == 2
     assert "3 layer(s) with the chain" in msgs[0] and "max_rows=64" in msgs[0]
     assert "aiter features: qkv_chain_cooperative_insert" in msgs[0]

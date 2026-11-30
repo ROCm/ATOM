@@ -1471,7 +1471,7 @@ class LinearBase(nn.Module):
                 else:
                     # the chain's GEMM reads the (16, 16)-preshuffled weight layout only
                     logger.warning(
-                        "%s: ATOM_M3_QKV_CHAIN needs a preshuffled MXFP8 weight "
+                        "%s: the M3 QKV chain needs a preshuffled MXFP8 weight "
                         "(ATOM_GROUP32_WEIGHT_PRESHUFFLE); chain off for this layer",
                         self.prefix,
                     )
@@ -1743,7 +1743,7 @@ class LinearBase(nn.Module):
             and x_scale is None
             and self.bias is None
         ):
-            # ATOM_M3_QKV_CHAIN: decode rows the chain takes only quantize here (see minimax_m3/qkv_chain.py)
+            # M3 QKV chain: decode rows the chain takes only quantize here (see minimax_m3/qkv_chain.py)
             from atom.model_ops.minimax_m3 import qkv_chain
 
             y = qkv_chain.qkv_front(

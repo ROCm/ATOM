@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""MiniMax-M3.1 decode QKV front chain (``ATOM_M3_QKV_CHAIN=1``, default off).
+"""MiniMax-M3.1 decode QKV front chain (default on, feature-detected: the installed aiter has the chain ops and the GPU is gfx950).
 
 In pure-decode steps of ``MIN_ROWS``..``max_rows()`` rows (1-64: one aiter launch; 65-128 with an aiter that has the split
 chain: split-3 GEMM + reduce-insert, two launches) (TP4, NVFP4 K/V and index caches) a sparse attention layer's
@@ -23,8 +23,6 @@ import threading
 
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
-
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -49,8 +47,8 @@ def _set(value):
 
 
 def enabled() -> bool:
-    """The flag is on, aiter has the kernels, and the GPU is gfx950 (the only arch the chain kernel supports)."""
-    return bool(envs.ATOM_M3_QKV_CHAIN) and available() and _is_gfx950()
+    """aiter has the kernels and the GPU is gfx950 (the only arch the chain kernel supports); default on, no flag."""
+    return available() and _is_gfx950()
 
 
 @functools.cache
@@ -162,7 +160,7 @@ _stats.update(calls=0, layers_on=0, layers_not_preshuffled=0, done=False)
 
 
 def aiter_features() -> str:
-    """Which chain entries the installed aiter has (stage 1: ``qkv_chain_cooperative_insert``, 17-64 rows; the
+    """Which chain entries the installed aiter has (stage 1: ``qkv_chain_cooperative_insert``, 1-64 rows; the
     65-128 row stage adds ``qkv_chain_insert``), for the one-shot log only."""
     try:
         import aiter.ops.flydsl.kernels.qkv_chain as k
@@ -193,7 +191,7 @@ def _count(reason: str) -> None:
     st["calls"] += 1
     if st["calls"] == 1:
         logger.info(
-            "ATOM_M3_QKV_CHAIN active: %d layer(s) with the chain, %d layer(s) off (weight not preshuffled); "
+            "M3 QKV chain active: %d layer(s) with the chain, %d layer(s) off (weight not preshuffled); "
             "row window %d..%d rows (min_rows=%d, max_rows=%d); aiter features: %s; decode token-graph steps "
             "are skipped",
             st["layers_on"],
@@ -207,7 +205,7 @@ def _count(reason: str) -> None:
     if st["calls"] >= _LOG_AFTER:
         st["done"] = True
         logger.info(
-            "ATOM_M3_QKV_CHAIN decisions over the first %d python-side calls (warm-up/eager/capture; graph "
+            "M3 QKV chain decisions over the first %d python-side calls (warm-up/eager/capture; graph "
             "replays are not counted): %s",
             st["calls"],
             ", ".join(f"{r}={st[r]}" for r in _REASONS),
@@ -374,9 +372,9 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     kv = torch.zeros((1, 2, 128, 72), dtype=torch.uint8, device=dev)
     idx = torch.zeros((1, 128, 72), dtype=torch.uint8, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
-    # one row per tier: the one-launch chain (17-64) and, with the split chain, its three 65-128 row configs
-    # (80 / 96 / 128 rows of codes), which compile separately
-    for m in (MIN_ROWS, 33, 49) + ((65, 81, 97) if split_available() else ()):
+    # one row per code tier: the one-launch chain's four 16-row code tiles (16 / 32 / 48 / 64 codes, from m = 1 / 17 / 33 / 49)
+    # and, with the split chain, its three 65-128 row configs (80 / 96 / 128 rows of codes), which compile separately
+    for m in (MIN_ROWS, 17, 33, 49) + ((65, 81, 97) if split_available() else ()):
         codes, scales = _front_quant(
             torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
         )

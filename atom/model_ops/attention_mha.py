@@ -1591,7 +1591,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return q, k, v, k_cache, v_cache, k_scale, v_scale
 
     def rope_cache_chain(self, q, k, v, pend, position, fwd_ctx: ForwardContext):
-        """ATOM_M3_QKV_CHAIN: QKV MXFP8 GEMM + q / k / index norm + RoPE + NVFP4 K / V / index-K insert in one aiter launch
+        """M3 QKV chain: QKV MXFP8 GEMM + q / k / index norm + RoPE + NVFP4 K / V / index-K insert in one aiter launch
         from the qkv linear's parked codes (``qkv_chain.qkv_front``)."""
         from atom.model_ops.minimax_m3 import qkv_chain
         from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
