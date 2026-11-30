@@ -10,17 +10,18 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
-qwen4_exp = qwen4_exp_mtp = None
+qwen4_exp = qwen4_exp_mtp = sequence_parallel = None
 
 
 @pytest.fixture(scope="module", autouse=True)
 def imported_models():
-    global qwen4_exp, qwen4_exp_mtp
+    global qwen4_exp, qwen4_exp_mtp, sequence_parallel
     if torch.cuda.is_available():
+        from atom.distributed import sequence_parallel as rows
         from atom.models import qwen4_exp as target
         from atom.models import qwen4_exp_mtp as draft
 
-        qwen4_exp, qwen4_exp_mtp = target, draft
+        qwen4_exp, qwen4_exp_mtp, sequence_parallel = target, draft, rows
         yield
     else:
         from aiter_stub import atom_without_aiter
@@ -28,8 +29,9 @@ def imported_models():
         with atom_without_aiter() as load:
             qwen4_exp = load("atom.models.qwen4_exp")
             qwen4_exp_mtp = load("atom.models.qwen4_exp_mtp")
+            sequence_parallel = load("atom.distributed.sequence_parallel")
             yield
-    qwen4_exp = qwen4_exp_mtp = None
+    qwen4_exp = qwen4_exp_mtp = sequence_parallel = None
 
 
 class _Collectives:
@@ -67,7 +69,7 @@ def ranks(monkeypatch):
     """`ranks(world, fn)` runs `fn(rank)` on `world` simulated TP ranks; outside
     `ranks` the TP world size is 1."""
     local = threading.local()
-    monkeypatch.setattr(qwen4_exp, "get_tp_group", lambda: local.group)
+    monkeypatch.setattr(sequence_parallel, "get_tp_group", lambda: local.group)
     monkeypatch.setattr(qwen4_exp, "get_tensor_model_parallel_rank", lambda: local.rank)
     monkeypatch.setattr(
         qwen4_exp,
@@ -161,7 +163,7 @@ class _FakeAllGatherWriter:
         assert all(a < b for a, b in self.pushed)
         assert all(b0 == a1 for (_, b0), (a1, _) in itertools.pairwise(self.pushed))
         assert self.pushed[0][0] == 0 and self.pushed[-1][1] == self.buf.shape[0]
-        return qwen4_exp.get_tp_group().all_gather(self.buf)[: self.num_tokens]
+        return sequence_parallel.get_tp_group().all_gather(self.buf)[: self.num_tokens]
 
 
 class _FakeSdma:
@@ -175,7 +177,7 @@ class _FakeSdma:
 
     def reduce_scatter(self, x, local_rows, chunks):
         padded = qwen4_exp._pad_rows(x, self.world * local_rows - x.shape[0])
-        summed = qwen4_exp.get_tp_group().reduce_scatter_tensor(padded)
+        summed = sequence_parallel.get_tp_group().reduce_scatter_tensor(padded)
         bounds = [local_rows * j // chunks for j in range(chunks + 1)]
         return _pending_reduce_scatter(summed, bounds)
 
