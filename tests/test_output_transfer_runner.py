@@ -15,12 +15,16 @@ runner_module = pytest.importorskip(
 )
 
 
+@pytest.mark.parametrize("late_verdict", [False, True])
 @pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_postprocess_submits_prefill_or_final_broadcast_counts(
-    monkeypatch, verified, pcp_size
+    monkeypatch, verified, pcp_size, late_verdict
 ):
-    """Packing must use the post-broadcast verdict, not stale local counts."""
+    """Packing must use the post-broadcast verdict, not stale local counts.
+    The counts go behind the forward-done event (after the verify, before the
+    draft) unless this step took its own verdict late: then they wait for the
+    next staging flush (`ModelRunner._verify_counts_deferred`)."""
     bs = 2
     verdict = torch.tensor([[1, 2], [4, 3], [91, 92]], dtype=torch.int32)
     broadcast_verdict = torch.tensor([[2, 1], [3, 4], [93, 94]], dtype=torch.int32)
@@ -42,6 +46,8 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
     )
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
+    monkeypatch.setattr(runner_module, "pcp_is_enabled", lambda: pcp_size > 1)
+    monkeypatch.setattr(runner_module, "sp_is_enabled", lambda: False)
     monkeypatch.setattr(
         runner_module,
         "get_pcp_group",
@@ -64,6 +70,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         prev_bonus_num=None,
         prepare_sampled_ids=mock.Mock(return_value=({7: (3,), 8: (5,)}, None)),
         spec_status_queue=SimpleNamespace(send=send_status),
+        _async_status=late_verdict,
     )
     runner = SimpleNamespace(
         tokenID_processor=processor,
@@ -77,6 +84,11 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
     runner._constrain_required_channel = MethodType(
         runner_module.ModelRunner._constrain_required_channel, runner
     )
+    # The fallback sampler + rejection sampler, whose verdict PCP broadcasts.
+    runner._spec_verify_one_launch = lambda *args: None
+    runner._verify_counts_deferred = MethodType(
+        runner_module.ModelRunner._verify_counts_deferred, runner
+    )
     with pytest.raises(StatusSubmitted):
         runner_module.ModelRunner.postprocess(
             runner,
@@ -85,6 +97,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
                 return_logprobs=[False] * bs,
                 required_channel=None,
                 num_spec_step=2 if verified else 0,
+                any_logprobs=False,
             ),
             torch.zeros(4, 8),
             torch.ones(bs),
@@ -103,7 +116,12 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         torch.testing.assert_close(counts, torch.zeros((2, bs), dtype=torch.int32))
         assert counts.data_ptr() == processor.zero_spec_counts.data_ptr()
     assert counts.is_contiguous()
-    assert send_status.call_args.kwargs["ready"] is runner.forward_done_event
+    if late_verdict:
+        assert send_status.call_args.kwargs == {"defer": True}
+        runner.forward_done_event.record.assert_not_called()
+    else:
+        assert send_status.call_args.kwargs["ready"] is runner.forward_done_event
+        runner.forward_done_event.record.assert_called_once()
 
 
 @pytest.mark.parametrize("max_num_seqs", [1, 64])
@@ -153,8 +171,16 @@ def cpu_processor(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", mock.Mock)
     monkeypatch.setattr(torch.cuda, "current_stream", mock.Mock)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: mock.MagicMock())
+    # No HIP runtime here: the plain-memcpy path declines, so `Tensor.copy_` runs.
+    from atom.utils import hip_copy
+
+    monkeypatch.setattr(hip_copy, "copy_async", lambda *args: False)
     processor = object.__new__(runner_module.tokenIDProcessor)
     processor.async_copy_stream = mock.Mock()
+    # What __init__ sets before clean(); one slot leaves the pinned ring unused,
+    # so the fake tensors take the `Tensor.to` copy.
+    processor._ids_pinned_ring = [None]
+    processor._ids_pinned_next = 0
     processor._output_request_capacity = 4
     processor.num_spec_tokens = 2
     processor.clean()

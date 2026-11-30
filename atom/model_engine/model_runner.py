@@ -165,7 +165,16 @@ DECODE_GRAPH_STATS = {"lm_head_in_graph": 0, "hidden_from_graph": 0}
 # Per step, outside the graphs: steps whose drafter anchor ids came from the
 # verify launch, and the deferred D2H copies' flushes, behind the next
 # forward's staging event or (a receive first) an event of their own.
-STEP_STATS = {"verify_next_ids": 0, "d2h_flush_staged": 0, "d2h_flush_on_demand": 0}
+STEP_STATS = {
+    "verify_next_ids": 0,
+    "d2h_flush_staged": 0,
+    "d2h_flush_on_demand": 0,
+    # Steps whose verify counts went down behind an event after the verify: the
+    # next step takes its verdict on time (`ModelRunner._verify_counts_deferred`).
+    "d2h_status_event": 0,
+    # Decode steps that took the previous verdict late (`_async_status_step`).
+    "async_verdict": 0,
+}
 
 
 def decode_graph_stats() -> dict[str, int]:
@@ -3124,6 +3133,8 @@ class ModelRunner:
         self.tokenID_processor._async_status = self._async_status_step(
             batch, forward_mode
         )
+        if self.tokenID_processor._async_status:
+            STEP_STATS["async_verdict"] += 1
         # Stash the DP-wide prefill OR for the EPLB prefill gate; reused free by
         # on_forward_pass_end when the DP group == the migration (EP) group.
         self._eplb_any_rank_has_prefill = forward_mode.sync.any_rank_has_prefill
@@ -3931,9 +3942,14 @@ class ModelRunner:
         # (`TokenIDProcessor.flush_deferred_sends`), which the forward stream
         # records after this step's sampling and drafting anyway.
         defer_d2h = host_nl.on("DEFER_D2H")
-        if not defer_d2h:
+        # The verify counts may not wait as long (`_verify_counts_deferred`).
+        defer_counts = self._verify_counts_deferred(defer_d2h)
+        if not defer_counts:
             self.forward_done_event.record()  # rF13b's
-            host_nl.STATS["nl_off_d2h_event"] += 1
+            if defer_d2h:
+                STEP_STATS["d2h_status_event"] += 1
+            else:
+                host_nl.STATS["nl_off_d2h_event"] += 1
         token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
             batch,
             sampled_tokens,
@@ -3960,7 +3976,7 @@ class ModelRunner:
             if hasattr(self, "drafter"):
                 prev_rejected_num = self.tokenID_processor.prev_rejected_num
                 prev_bonus_num = self.tokenID_processor.prev_bonus_num
-                if defer_d2h:
+                if defer_counts:
                     self.tokenID_processor.spec_status_queue.send(spec_counts, defer=True)
                 else:
                     self.tokenID_processor.spec_status_queue.send(
@@ -4200,8 +4216,9 @@ class ModelRunner:
         requests over from a previous sampled step of this deferred
         speculative runner, replayed from a whole-forward decode graph (whose
         grids do not read the host's lengths), on a builder that can shift its
-        metadata on the device, one engine / stage / PCP group. Anything else
-        takes the verdict before building its metadata, as before."""
+        metadata on the device, one engine or a DP-attention group
+        (`_verdict_group`). Anything else takes the verdict before building its
+        metadata, as before."""
         tp = self.tokenID_processor
         return bool(
             tp.is_deferred_out
@@ -4217,8 +4234,41 @@ class ModelRunner:
             and getattr(
                 self.attn_metadata_builder, "shifts_spec_metadata_on_device", False
             )
-            and self._single_group()
+            # TBO decode micro-batches lay their metadata out per micro-batch
+            # (`finish_ubatch`), which the device shift does not touch.
+            and forward_mode.decode_ubatch_slices is None
+            and self._verdict_group()
         )
+
+    def _verdict_group(self) -> bool:
+        """The deployments the async verdict is written for: one engine, or a
+        DP-attention group. Under DP each rank verifies and shifts its own
+        requests; the group agrees only on widths (`ForwardMode.decide`), and
+        the device shift reads the per-request spans, so a rank padded to the
+        group's bucket or query length shifts its own rows and leaves the pad.
+        A rank with nothing scheduled runs a dummy step, which takes the
+        verdict on time; the step after it carries no request over (the dummy
+        had none), so it shifts nothing and takes the dummy's empty status.
+        Not PP, which does not defer output, nor PCP / SP, whose ranks redo the
+        draft inputs across ranks."""
+        return (
+            self.config.pipeline_parallel_size == 1
+            and get_pcp_world_size() == 1
+            and not sp_is_enabled()
+        )
+
+    def _verify_counts_deferred(self, defer_d2h: bool) -> bool:
+        """Whether this step's verify counts wait for the next forward's
+        staging flush (`flush_deferred_sends`). The next step's input prep
+        receives them: a step that takes its verdict late receives them after
+        that flush, but one that takes it on time receives them first, and a
+        deferred copy then flushes behind everything enqueued so far -- this
+        step's draft included -- so the prep waits for the draft too. So only a
+        step that took its own verdict late defers them (its successor, a
+        decode of the same requests, does too); any other step sends them
+        behind an event recorded after its verify, before the draft."""
+        late = getattr(self.tokenID_processor, "_async_status", False)
+        return defer_d2h and bool(late)
 
     def _early_output_step(self, batch: ScheduledBatch) -> bool:
         """This step sends its output early: a pure decode of a
@@ -4551,10 +4601,11 @@ class ModelRunner:
         return bool(ca.should_custom_ag(shard))
 
     def _single_group(self) -> bool:
-        """One engine, one stage, no PCP / SP: the only deployment the early
-        output and the async verdict are written for. A DP group mirrors dummy forwards,
-        PP moves the drafter to the last stage, and PCP / SP redo the draft
-        inputs across ranks -- each keeps the original step."""
+        """One engine, one stage, no PCP / SP: the deployment the early output
+        and the in-graph draft KV write are written for. A DP group mirrors
+        dummy forwards, PP moves the drafter to the last stage, and PCP / SP
+        redo the draft inputs across ranks -- each keeps the original step.
+        (The async verdict also runs under DP: `_verdict_group`.)"""
         pc = self.config.parallel_config
         return (
             pc.data_parallel_size == 1
