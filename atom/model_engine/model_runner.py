@@ -4557,20 +4557,9 @@ class ModelRunner:
         engine). An eager runner has no graphs. A failed recapture raises, with
         the graphs dropped: the runner serves eagerly until the next rebuild.
         """
-        from atom.rollout.memory_manager import (
-            recapture_cudagraphs,
-            release_cudagraphs,
-        )
+        from atom.rollout.memory_manager import rebuild_cudagraphs
 
-        if self.enforce_eager:
-            return {"rebuilt": False}
-        release_cudagraphs(self)
-        seconds, capture_sizes, _ = recapture_cudagraphs(self)
-        return {
-            "rebuilt": True,
-            "capture_sizes": [int(s) for s in capture_sizes],
-            "seconds": float(seconds),
-        }
+        return rebuild_cudagraphs(self)
 
     @torch.inference_mode()
     def capture_cudagraph(self):

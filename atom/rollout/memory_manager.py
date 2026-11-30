@@ -100,6 +100,20 @@ def recapture_cudagraphs(runner):
     return result
 
 
+def rebuild_cudagraphs(runner) -> dict:
+    """`release_cudagraphs`, then `recapture_cudagraphs`, in one step, over the weights
+    and KV pool *runner* holds now: ``ModelRunner.rebuild_cudagraphs``. Plain data."""
+    if runner.enforce_eager:
+        return {"rebuilt": False}
+    release_cudagraphs(runner)
+    seconds, capture_sizes, _ = recapture_cudagraphs(runner)
+    return {
+        "rebuilt": True,
+        "capture_sizes": [int(s) for s in capture_sizes],
+        "seconds": float(seconds),
+    }
+
+
 def _release_draft_graphs(runner) -> bool:
     """The drafter's recordings, one per captured batch.
 

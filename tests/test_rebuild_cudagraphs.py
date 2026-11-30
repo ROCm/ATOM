@@ -11,13 +11,10 @@ a recorded step reads. Opened to ``collective_rpc`` by name.
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
 
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
 from atom.rollout import memory_manager
 
-with stubbed_aiter():
-    from atom.model_engine.model_runner import ModelRunner
 
 
 class _Buckets:
@@ -35,8 +32,6 @@ class _Buckets:
 
 class _Runner:
     """What `rebuild_cudagraphs` reads of a runner, and what it records."""
-
-    rebuild_cudagraphs = ModelRunner.rebuild_cudagraphs
 
     def __init__(self, *, enforce_eager=False, fail=None):
         self.label = "test"
@@ -64,7 +59,7 @@ def test_the_graphs_are_dropped_and_recorded_again_and_the_reply_is_plain_data()
     runner = _Runner()
     runner._graphs_backup_keys = [9]  # a stale record of an earlier release
 
-    reply = runner.rebuild_cudagraphs()
+    reply = memory_manager.rebuild_cudagraphs(runner)
 
     assert reply == {"rebuilt": True, "capture_sizes": [1, 2], "seconds": 1.5}
     # Released before it recorded: the old buckets were gone when capture ran.
@@ -76,7 +71,7 @@ def test_the_graphs_are_dropped_and_recorded_again_and_the_reply_is_plain_data()
 def test_an_eager_runner_has_no_graphs_to_rebuild():
     runner = _Runner(enforce_eager=True)
 
-    assert runner.rebuild_cudagraphs() == {"rebuilt": False}
+    assert memory_manager.rebuild_cudagraphs(runner) == {"rebuilt": False}
     assert runner.captured == [] and list(runner.req_graph.keys()) == [1, 2]
 
 
@@ -84,7 +79,7 @@ def test_a_failed_recapture_raises_and_leaves_the_graphs_dropped():
     runner = _Runner(fail=RuntimeError("capture faulted"))
 
     with pytest.raises(RuntimeError, match="capture faulted"):
-        runner.rebuild_cudagraphs()
+        memory_manager.rebuild_cudagraphs(runner)
 
     assert list(runner.req_graph.keys()) == []  # eager until the next rebuild
 
@@ -101,6 +96,21 @@ def test_a_wake_and_a_rebuild_share_one_recapture():
     assert not hasattr(runner, "_graphs_backup_keys")
 
 
-def test_collective_rpc_runs_it_by_name():
+def test_the_runner_method_is_this_function_and_collective_rpc_runs_it_by_name():
+    import ast
+    from pathlib import Path
+
     assert "rebuild_cudagraphs" in COLLECTIVE_RPC_METHODS
-    assert callable(ModelRunner.rebuild_cudagraphs)
+    source = Path(memory_manager.__file__).parents[1] / "model_engine/model_runner.py"
+    runner_cls = next(
+        n
+        for n in ast.parse(source.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
+    )
+    method = next(
+        n
+        for n in runner_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "rebuild_cudagraphs"
+    )
+    calls = [ast.unparse(n.func) for n in ast.walk(method) if isinstance(n, ast.Call)]
+    assert calls == ["rebuild_cudagraphs"]
