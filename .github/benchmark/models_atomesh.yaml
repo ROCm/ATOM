@@ -2650,7 +2650,7 @@ models:
               # (run 46386657944: ENOMEM; a node has about 1.5 TiB a NUMA node
               # and an owner above 832 GiB may not register on an ionic NIC).
               # rdma6 and rdma7 are on NUMA1 and no prefill rank uses them.
-              MOONCAKE_STORE_OWNERS: "0:512:rdma6;1:512:rdma7"
+              MOONCAKE_STORE_OWNERS: "0:640:rdma6;1:384:rdma7"
             decode: *dsv41f_d_8gpu_dep_env
           decode:
             <<: *dsv41f_d_dep4
