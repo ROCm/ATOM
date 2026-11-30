@@ -52,6 +52,8 @@ SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
+# Its prefill answers twice, at dispatch and when done, which Generate does not carry.
+EARLY_HANDOFF = "kv_transfer_params.early_handoff (P/D) is not served over gRPC"
 ABORTED = "aborted by an Abort for its request_id"
 
 
@@ -184,6 +186,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         api, sampling = self.api, request.sampling
         kv_transfer_params = _kv_transfer_params(request)
         api._validate_kv_transfer_params(kv_transfer_params)
+        if kv_transfer_params and kv_transfer_params.get("early_handoff"):
+            raise ValueError(EARLY_HANDOFF)
         given = {
             name: getattr(sampling, name)
             for name in SAMPLING_FIELDS
@@ -279,9 +283,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         )
 
     async def GetServerInfo(self, request, context):
+        kv_transfer_info = self.api.kv_transfer_info_body()
+        kv_transfer_info.pop("early_handoff", None)  # `EARLY_HANDOFF`
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
-            kv_transfer_info_json=json.dumps(self.api.kv_transfer_info_body()),
+            kv_transfer_info_json=json.dumps(kv_transfer_info),
             server_info_json=json.dumps(self.api.server_info_body()),
             kv_event_sources_json=json.dumps(self.api.engine.core_mgr.kv_event_sources),
         )
@@ -342,7 +348,7 @@ def _refusal(error: Exception, rpc: str) -> pb.GenerateError:
 def startup_refusal(tokenizer) -> str | None:
     """Why --grpc-port cannot serve with `tokenizer`, or None: GetModelInfo carries
     one chat template, and atomesh's tokenizer reads only one."""
-    template = getattr(tokenizer, "chat_template", None)
+    template = tokenizer.chat_template
     if isinstance(template, dict):
         names = ", ".join(map(str, template))
         return (

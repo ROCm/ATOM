@@ -286,6 +286,25 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     assert engine.preprocessed == []
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_early_handoff_is_a_400(serve, stream):
+    engine = FakeEngine()
+    kv = json.dumps({"do_remote_decode": True, "early_handoff": True})
+    error = _error(_generate(serve(engine), kv_transfer_params_json=kv, stream=stream))
+    assert error.http_status == 400 and error.message == grpc_server.EARLY_HANDOFF
+    assert engine.preprocessed == []
+
+
+def test_server_info_offers_no_early_handoff(serve, monkeypatch):
+    offered = {"tp_size": 1, "early_handoff": {"version": 1}}
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", lambda: dict(offered))
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.kv_transfer_info_json) == {"tp_size": 1}
+
+
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
     """Runs `request`'s Generate, `act`s once `until` holds, and expects the call
     to end with `ending`; its context."""
