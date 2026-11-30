@@ -228,8 +228,8 @@ class UmbpL1Pool(KVBlockPool):
         self.blocks_fetched = 0
         self.bytes_fetched = 0
         self.fetch_seconds = 0.0
-        # owner -> (future, block ids, hashes, tokens_of, start, generation) of a copy
-        # into held blocks (`fetch_async`).
+        # owner -> (future, block ids, hashes, tokens_of, start, generation,
+        # issued pass, asking duration) of a copy into held blocks (`fetch_async`).
         self._fetches: dict = {}
         # Scheduling passes so far (`poll_fetches(new_pass=True)`), which a
         # copy is stamped with when it starts: how many passes later it was
@@ -378,7 +378,9 @@ class UmbpL1Pool(KVBlockPool):
         # Stamped now, which is after every forward that could still be writing
         # these blocks was issued. UMBP leaves them alone until the runner's
         # device has caught up with this instant (`UmbpPoolMemory`).
-        self._client.apply(self.pool_id, kinds, slots, keys, time.monotonic_ns())
+        stamp = time.monotonic_ns()
+        self._client.apply(self.pool_id, kinds, slots, keys, stamp)
+        self.owner_progress_stamp = stamp
 
     # ---------------------------- allocation ------------------------------- #
     def _refill(self, need: int) -> bool:
@@ -590,6 +592,7 @@ class UmbpL1Pool(KVBlockPool):
             raise self._fetch_error
 
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
+        self._check_fetch_state()
         entry = self._fetches.get(owner)
         if entry is None:
             return True
@@ -722,9 +725,15 @@ class UmbpPoolMemory(KVPoolMemory):
         pool_id: str,
         group: str,
         ratio: float,
-        transport: str = "ipc",
         device_offset: int = 0,
+        *,
+        transport: str = "ipc",
     ):
+        if transport == "fabric" and device_offset:
+            raise ValueError(
+                "UMBP FABRIC requires device_offset=0: the worker and L1 "
+                "service must use the same GPU ordering"
+            )
         self._client = client
         self.pool_id = pool_id
         self.group = group
@@ -745,7 +754,7 @@ class UmbpPoolMemory(KVPoolMemory):
         self._watcher: threading.Thread | None = None
         self._closed = False
 
-    def writes_issued(self) -> None:
+    def writes_issued(self) -> int | None:
         if self._closed or self._stopping.is_set():
             if self._native_memory is not None:
                 raise RuntimeError(f"UMBP pool {self.pool_id}: memory is closing")
@@ -769,6 +778,7 @@ class UmbpPoolMemory(KVPoolMemory):
             )
             self._watcher.start()
         self._wake.set()
+        return stamp
 
     def _report_progress(self) -> None:
         """Tell UMBP each time the device finishes another forward's writes."""
@@ -958,8 +968,8 @@ def make_umbp_pool_memory(
         pool_id,
         group,
         settings.share_ratio,
-        settings.transport,
         device_offset=settings.device_offset,
+        transport=settings.transport,
     )
 
 
@@ -1050,6 +1060,10 @@ class UmbpBlockPool(KVBlockPool):
         # Asked of the pool, not of a block: a private block is this rank's
         # alone, but a prefix hit can run on into UMBP's part.
         return self.umbp.read_by_other_pools
+
+    @property
+    def owner_progress_stamp(self) -> int:
+        return self.umbp.owner_progress_stamp
 
     # ------------------------------- counts -------------------------------- #
     @property

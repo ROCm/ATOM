@@ -188,6 +188,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine._process_engine_step = process_step
         engine._execute_dummy_batch = lambda do_step=step: do_step(dummy=True)
         engine.has_pending_kv_work = lambda: False
+        engine._advance_pool_before_idle = lambda: None
         engine._drain_kv_work_at_exit = lambda: None
         engine._report_held_kv_work = lambda: None
         engines.append(engine)

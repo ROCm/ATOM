@@ -3945,6 +3945,18 @@ class ModelRunner:
         if callable(callback):
             callback()
 
+    def record_kv_pool_progress(self, applied_stamp: int) -> int:
+        """Fence scheduler metadata on the owner stream without a forward."""
+        memory = self._kv_pool_memory_provider
+        if memory is None or not memory.shares_blocks:
+            raise RuntimeError("no resident shared KV pool to report progress for")
+        with torch.cuda.device(self.device):
+            stamp = memory.writes_issued()
+        if stamp is None or stamp < applied_stamp:
+            raise RuntimeError("KV pool event did not cover the applied metadata")
+        # The event is queued; the reporter still waits for it before Commit.
+        return stamp
+
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""
         # Before the early return: decodes write the pool too.

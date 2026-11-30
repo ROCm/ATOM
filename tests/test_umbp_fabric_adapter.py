@@ -19,6 +19,13 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 ADDRESS = "unix:///unused-umbp-l1.sock"
 
 
+def test_fabric_rejects_a_different_service_gpu_order():
+    with pytest.raises(ValueError, match="device_offset=0"):
+        UmbpPoolMemory(
+            Mock(), "owner", "group", 1.0, device_offset=1, transport="fabric"
+        )
+
+
 def transfer(**extra):
     return {
         "kv_connector": "umbp_pool",

@@ -27,6 +27,8 @@ The base IPC connector alone is insufficient. The deployment needs:
 The connector supports DeepSeek-V4.1 with one runner per engine rank and
 attention TP=1. Use data-parallel attention; TP/EP collectives for each model
 replica remain local to its tray. IPC remains the default transport.
+FABRIC requires `device_offset=0`: the workers and their L1 service must use
+the same GPU ordering.
 
 ## Configuration
 

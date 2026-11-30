@@ -40,6 +40,7 @@ def engine_step(monkeypatch):
         input_queue=queue.Queue(),
         utility_queue=queue.Queue(),
         _postprocess=Mock(),
+        _advance_pool_before_idle=Mock(),
         label="test",
     )
     engine._wait_for_kv_progress = lambda: engine_core.EngineCore._wait_for_kv_progress(

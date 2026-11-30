@@ -306,6 +306,7 @@ class EngineCore:
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
+        self._last_requested_pool_progress = 0
         if self.kv_transfer_enabled:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
@@ -526,6 +527,7 @@ class EngineCore:
         """
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
+        self._advance_pool_before_idle()
 
     def pause_generation(self, deadline: float) -> None:
         """Schedule nothing until ``resume_generation``; what runs stays put."""
@@ -620,6 +622,7 @@ class EngineCore:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
                         self._advance_idle_kv_transfer()
+                    self._advance_pool_before_idle()
                     yield_gil()
         finally:
             try:
@@ -680,12 +683,14 @@ class EngineCore:
 
         if result is None:
             self._advance_idle_kv_transfer()
+            self._advance_pool_before_idle()
             return False
         scheduled_batch, seqs = result
 
         if scheduled_batch is None:
             logger.debug("%s: No sequences to schedule, skipping forward", self.label)
             self._advance_idle_kv_transfer()
+            self._advance_pool_before_idle()
             return False
 
         # Dispatch KV connector metadata to workers (triggers async KV load)
@@ -722,6 +727,7 @@ class EngineCore:
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
+            self._advance_pool_before_idle()
             if self.kv_transfer_enabled and not kv_progress:
                 self._wait_for_kv_progress()
             return False
@@ -794,6 +800,25 @@ class EngineCore:
         if connector is None or not hasattr(connector, "has_pending_work"):
             return False
         return bool(connector.has_pending_work())
+
+    def _advance_pool_before_idle(self) -> None:
+        """Cover the last Apply even when no further forward will run."""
+        pool = getattr(getattr(self.scheduler, "block_manager", None), "kv", None)
+        if not getattr(pool, "read_by_other_pools", False):
+            return
+        if self._is_rl_weights_offloaded:
+            return
+        # Transfer completion can queue a final Release after the last pass.
+        pool.flush()
+        applied = pool.owner_progress_stamp
+        if applied <= self._last_requested_pool_progress:
+            return
+        recorded = self.runner_mgr.call_func(
+            "record_kv_pool_progress", applied, wait_out=True
+        )
+        if not isinstance(recorded, int) or recorded < applied:
+            raise RuntimeError("owner event did not cover the applied pool metadata")
+        self._last_requested_pool_progress = applied
 
     def _advance_idle_kv_transfer(self, dispatch_new: bool = True) -> None:
         # No forward batch will run this tick, but offload load/save work may
@@ -1314,6 +1339,7 @@ class DPEngineCoreProc(EngineCore):
                         # A request blocked on its tier load is waiting too:
                         # the poll is what settles it.
                         self._advance_idle_kv_transfer()
+                    self._advance_pool_before_idle()
                     if blocked:
                         time.sleep(BLOCKED_IDLE_SLEEP_S)
                     continue

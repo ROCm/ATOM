@@ -84,15 +84,12 @@ def test_ambiguous_fetch_retains_held_slots_and_stops_future_fetches(
     pool, proxy, client = pools
     proxy.fault = fault
     assert pool.fetch_async("request", [101, 102], lambda i: array.array("i", [i]))
-    future, slots, *_ = pool._fetches["request"]
-    try:
-        future.result(timeout=3)
-    except RuntimeError:
-        pass  # The production poller must turn this into quarantine.
+    _, slots, *_ = pool._fetches["request"]
+    assert pool.wait_fetch("request", 3)
     if clear:
         pool.clear_index()
     with pytest.raises(FabricFetchInDoubtError, match="quarantining 2") as caught:
-        pool.poll_fetches()
+        pool.poll_fetches(new_pass=False)
     assert pool.num_used == 2 and pool.num_indexed == 0
     assert all(pool.is_used(slot) for slot in slots)
     assert "request" in pool._fetches
@@ -101,6 +98,7 @@ def test_ambiguous_fetch_retains_held_slots_and_stops_future_fetches(
     for call in (
         pool.flush,
         pool.poll_fetches,
+        lambda: pool.wait_fetch("request", 0),
         lambda: pool.fetch_pending("request"),
         lambda: pool.fetch_async("another", [101], lambda _: array.array("i", [1])),
     ):
@@ -124,10 +122,11 @@ def test_confirmed_prefix_publishes_only_completed_blocks_and_releases_reservati
     pool, proxy, client = pools
     proxy.fault = fault
     assert pool.fetch_async("request", [101, 102], lambda i: array.array("i", [i]))
-    pool._fetches["request"][0].result(timeout=3)
+    assert pool.wait_fetch("request", 3)
     if clear:
         pool.clear_index()
-    pool.poll_fetches()
+    pool.poll_fetches(new_pass=False)
+    assert pool.fetches_indexed == pool.fetches_indexed_same_pass == 1
     assert pool.num_used == 0 and pool.num_indexed == landed
     assert [pool.lookup(h) != -1 for h in (101, 102)] == [i < landed for i in range(2)]
     pool.flush()
