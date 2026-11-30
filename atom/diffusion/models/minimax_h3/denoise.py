@@ -77,6 +77,60 @@ def _dit_call(dit, kwargs: dict, *, step: int, rank_slice: tuple[int, int]):
     return out
 
 
+class _StepGraph:
+    """HIP/CUDA graph of the DiT forward, one per request (ATOM_H3_CUDA_GRAPH=1).
+
+    Needs the sync-free loop: there every request-static tensor is the same
+    object at each step, so the graph can reference it directly, and only the
+    five per-step inputs below change -- they are copied into the captured
+    buffers before each replay. Graphs are keyed on those inputs' shapes: step 0
+    (video t == audio t == 0, one unique timestep) differs from the rest and runs
+    eagerly. Capture happens after an eager step has initialised every kernel and
+    workspace, so no side-stream warmup is needed. The outputs are the graph's
+    own buffers; the scheduler consumes them before the next replay.
+    """
+
+    VARYING = (
+        "x",
+        "audio_x",
+        "unique_timesteps",
+        "inverse_indices",
+        "block_combined_indices",
+    )
+    disabled = False  # set after a capture failure, for the rest of the process
+
+    def __init__(self, dit) -> None:
+        self.dit = dit
+        self.graphs: dict = {}
+        self.pool = None
+        self.captures = 0
+
+    def key(self, kw: dict) -> tuple:
+        return tuple(tuple(kw[k].shape) for k in self.VARYING)
+
+    def __call__(self, kw: dict):
+        key = self.key(kw)
+        entry = self.graphs.get(key)
+        if entry is None:
+            static = {k: kw[k].clone() for k in self.VARYING}
+            call_kw = dict(kw)
+            call_kw.update(static)
+            graph = torch.cuda.CUDAGraph()
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph, pool=self.pool):
+                out = self.dit(**call_kw)
+            if self.pool is None:
+                self.pool = graph.pool()
+            entry = (graph, static, out)
+            self.graphs[key] = entry
+            self.captures += 1
+        graph, static, out = entry
+        for k in self.VARYING:
+            static[k].copy_(kw[k])
+        graph.replay()
+        return out
+
+
 def _report_step_times(events: list) -> None:
     """Log per-step GPU times from consecutive CUDA events (one sync, at the end)."""
     if len(events) < 2:
@@ -474,6 +528,15 @@ def run_denoise_loop(
         )
         _DEFERRED.active, _DEFERRED.flag, _DEFERRED.names = True, None, set()
 
+    graph_runner = (
+        _StepGraph(dit)
+        if sync_free
+        and os.environ.get("ATOM_H3_CUDA_GRAPH", "0") == "1"
+        and not _StepGraph.disabled
+        and torch.cuda.is_available()
+        and str(device).startswith("cuda")
+        else None
+    )
     step_events: list | None = [] if _step_timing_enabled(device) else None
     try:
         for step in range(num_steps):
@@ -559,9 +622,29 @@ def run_denoise_loop(
                 img_pos_for_infer_output_info={"position_ids": output_img_pos},
                 skip_mask_out_condition=True,
             )
-            pred_video, pred_audio = _dit_call(
-                dit, dit_kwargs, step=step, rank_slice=rank_slice
-            )
+            measure_step = step == int(
+                os.environ.get("ATOM_H3_PROFILE_STEP", "-1")
+            ) or str(step) in os.environ.get("ATOM_H3_DUMP_STEPS", "").split(",")
+            if graph_runner is not None and step >= 1 and not measure_step:
+                try:
+                    pred_video, pred_audio = graph_runner(dit_kwargs)
+                except Exception as exc:  # noqa: BLE001 - fall back, keep serving
+                    logger.warning(
+                        "DiT graph capture/replay failed at step %d (%s); "
+                        "running eagerly from here on",
+                        step,
+                        exc,
+                    )
+                    _StepGraph.disabled = True
+                    graph_runner = None
+                    torch.cuda.synchronize()
+                    pred_video, pred_audio = _dit_call(
+                        dit, dit_kwargs, step=step, rank_slice=rank_slice
+                    )
+            else:
+                pred_video, pred_audio = _dit_call(
+                    dit, dit_kwargs, step=step, rank_slice=rank_slice
+                )
 
             if n_cond_audio:
                 # The DiT predicts the reference audio rows too; drop them rather
@@ -598,6 +681,13 @@ def run_denoise_loop(
     if sync_free and flag is not None and not bool(flag.item()):
         raise ValueError(f"non-finite values in the denoise loop (checked: {names})")
 
+    if graph_runner is not None:
+        logger.info(
+            "H3GRAPH captures=%d keys=%s",
+            graph_runner.captures,
+            list(graph_runner.graphs)[:2],
+        )
+        graph_runner.graphs.clear()  # per request: addresses change with the request
     if step_events is not None:
         step_events.append(torch.cuda.Event(enable_timing=True))
         step_events[-1].record()
