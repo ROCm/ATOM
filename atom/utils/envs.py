@@ -1762,6 +1762,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_LAZY_DUP_FIRST": lambda: _flag_env(
         "ATOM_OFFLOAD_LAZY_DUP_FIRST", "1"
     ),
+    # Tier copies of HBM-held chunks that duplicate-first reclaims per chunk a
+    # demotion stores (lazy_save.py); 0 reclaims none.
+    "ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE": lambda: _finite_float_env(
+        "ATOM_OFFLOAD_LAZY_DUP_FIRST_RATE", 0.5, allow_zero=True
+    ),
     # Seconds a KV aggregation may wait on a worker before the manager logs it
     # and dumps the missing workers' and its own thread stacks (once per
     # aggregation). Lower it to catch shorter pipeline stalls.
