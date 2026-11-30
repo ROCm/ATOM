@@ -177,14 +177,6 @@ that outlier; its numeric consistency remains under investigation. GSM8K
 These smoke scores do not replace the unresolved logprob check or a full accuracy
 comparison.
 
-A [shape-matched follow-up](../../tests/plugin/qwen4_exp_prefix_probe/README.md)
-compares a split cold prefill (4992 then 33 tokens in the same request) with a
-4992-token cache hit followed by the same 33-token suffix. With P batches fixed
-at one request, all six code samples passed the fixed 0.06 first-token logprob
-bound (maximum 0.03895); PLE histories and checkpoint restoration passed exact
-state comparisons. This does not reproduce the original unconstrained mixed P
-batch or close that outlier.
-
 ### Hybrid state transfer and verification
 
 ATOM registers the buffers used by Native compute before CUDA graph capture:
