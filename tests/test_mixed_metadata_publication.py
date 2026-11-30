@@ -300,6 +300,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
         running_tokens=batch.total_tokens_num,
         max_seqlen_q=spec + 1,
         decode_ubatch_slices=None,
+        use_cudagraph=False,
     )
     monkeypatch.setattr(model_runner.ForwardMode, "decide", lambda **kwargs: mode)
     runner.config = SimpleNamespace(

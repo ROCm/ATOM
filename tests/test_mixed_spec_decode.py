@@ -141,6 +141,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         ubatch_slices=None,
         pcp_groups=None,
         decode_ubatch_slices=None,
+        use_cudagraph=False,
     )
     monkeypatch.setattr(module.ForwardMode, "decide", lambda **kw: mode)
     captured = {}

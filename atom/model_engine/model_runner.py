@@ -471,6 +471,11 @@ class tokenIDProcessor:
         # (`prepare_input_ids`' `defer_spec_status`), owed until
         # `take_deferred_spec_status`.
         self.spec_status_owed = False
+        # The last sent verify's [bonus, rejected] counts on the device, rows
+        # in `prev_batch`'s order: what a builder that consumes the verdict on
+        # the device shifts the next step's metadata by
+        # (`spec_decode_shift`). None until a step sends one.
+        self.prev_spec_counts_gpu: torch.Tensor | None = None
 
     def verify_ctx_lens(
         self, context_lens: np.ndarray, num_rejected: np.ndarray | None = None
@@ -901,6 +906,10 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # Whether this step replays a whole-forward decode graph, whose grids do
+    # not read the host's lengths (`prepare_model`): a builder may then
+    # consume the previous verdict on the device.
+    decode_replays_graph = False
 
     def __init__(self, rank: int, config: Config):
         self.config = config
@@ -3134,6 +3143,14 @@ class ModelRunner:
             tbo_decode_graphs=self.tbo_decode_graphs,
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
+        # A FULL decode graph replays the whole forward; a token graph runs
+        # eager regions between its segments, and TBO decode micro-batches lay
+        # their metadata out per micro-batch (`finish_ubatch`).
+        self.decode_replays_graph = bool(
+            forward_mode.use_cudagraph
+            and forward_mode.decode_ubatch_slices is None
+            and not self._tr_hybrid_active()
+        )
         # Stash the DP-wide prefill OR for the EPLB prefill gate; reused free by
         # on_forward_pass_end when the DP group == the migration (EP) group.
         self._eplb_any_rank_has_prefill = forward_mode.sync.any_rank_has_prefill
@@ -3957,6 +3974,7 @@ class ModelRunner:
                 self.tokenID_processor.spec_status_queue.send(
                     spec_counts, ready=self.forward_done_event
                 )
+                self.tokenID_processor.prev_spec_counts_gpu = spec_counts
                 self.tokenID_processor.prev_token_ids = next_token_ids
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.

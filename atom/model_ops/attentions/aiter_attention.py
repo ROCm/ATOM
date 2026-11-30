@@ -11,7 +11,8 @@ import triton
 import triton.language as tl
 
 from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
-from atom.distributed.ulysses_sp import local_num_kv_heads
+from atom.distributed.pcp_utils import get_pcp_world_size
+from atom.distributed.ulysses_sp import local_num_kv_heads, sp_is_enabled
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
 from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
@@ -198,6 +199,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
+    # A deferred speculative decode may be laid out before the previous
+    # verdict is in: `stage_decode` derives every length from
+    # `verify_ctx_lens`, and `spec_decode_shift` redoes exactly that on the
+    # device (`consumes_device_verdict`). A subclass that lays a decode out
+    # otherwise sets it False.
+    shifts_spec_metadata_on_device: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -1095,6 +1102,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         running_tokens: int,
         max_seqlen_q: int,
     ) -> None:
+        if getattr(self.model_runner, "spec_status_deferred", False):
+            # Laid out at the reservation (`consumes_device_verdict`): the
+            # previous verdict's rejected counts come off before anything
+            # below reads the lengths.
+            self._shift_spec_metadata(attn_metadata, batch, running_bs, max_seqlen_q)
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
@@ -1151,6 +1163,70 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     else self._index_scorers.get("")
                 ),
             )
+
+    def consumes_device_verdict(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
+        """A pure decode verify of a deferred-output block drafter (DSpark)
+        that carries requests over from the previous step and replays a
+        whole-forward decode graph: its metadata is laid out at the
+        reservation and shifted on the device by the previous verdict
+        (`_shift_spec_metadata`), and the runner takes the host-side status
+        after the target's launch. Each DP rank shifts its own requests. Not
+        PP, PCP or SP, whose ranks redo the draft inputs across ranks; not an
+        EAGLE / MTP drafter, whose draft steps are not covered here."""
+        runner = self.model_runner
+        tp = runner.tokenID_processor
+        drafter = getattr(runner, "drafter", None)
+        return bool(
+            self.shifts_spec_metadata_on_device
+            and max_seqlen_q > 1
+            and tp.is_deferred_out
+            and drafter is not None
+            and drafter.is_block_drafter
+            and not batch.is_dummy_run
+            and batch.total_seqs_num_prefill == 0
+            and batch.total_seqs_num_decode > 0
+            and not getattr(batch, "structured_requests", None)
+            and not runner.use_mrope
+            and runner.decode_replays_graph
+            and tp.prev_batch is not None
+            and tp.prev_spec_counts_gpu is not None
+            and runner.config.pipeline_parallel_size == 1
+            and get_pcp_world_size() == 1
+            and not sp_is_enabled()
+        )
+
+    def _shift_spec_metadata(
+        self,
+        attn_metadata: AttentionMetaData,
+        batch: ScheduledBatch,
+        running_bs: int,
+        max_seqlen_q: int,
+    ) -> None:
+        """The uploaded decode metadata, shifted by the previous verdict's
+        rejected counts (`spec_decode_shift`); a step that carries no request
+        over has nothing to shift."""
+        tp = self.model_runner.tokenID_processor
+        if not tp.carries_over:
+            return
+        from atom.model_ops.spec_decode_shift import shift_decode_metadata
+
+        var = self.model_runner.forward_vars
+        shift_decode_metadata(
+            decode_src=tp.decode_src.gpu,
+            rejected=tp.prev_spec_counts_gpu[1],
+            cu_seqlens_q=var["cu_seqlens_q"].gpu,
+            block_tables=attn_metadata.block_tables,
+            context_lens=attn_metadata.context_lens,
+            positions=var["positions"].gpu,
+            slot_mapping=attn_metadata.slot_mapping,
+            kv_indptr=attn_metadata.kv_indptr,
+            bs=batch.total_seqs_num_decode,
+            running_bs=running_bs,
+            max_q=max_seqlen_q,
+            max_bs=self.max_bs,
+            page_size=self.model_runner.block_size,
+            kv_block_size=self.block_size,
+        )
 
     def finish_ubatch(
         self,
