@@ -11,7 +11,8 @@
 - "1": the same, but a deployment they do not serve is an error (raised, naming why).
 - "0": never.
 
-Decided once, at ``install_mono_decode`` (after ATOM's own mono refusals, ``config.config_refusal``), before anything
+Decided once, at ``install_mono_decode`` (after the refusals mono's two paths share, ``config.config_refusal``; ATOM's
+own kernels' refusals, ``config.atom_refusal``, come after it and leave the hi path alone), before anything
 of the hi path is imported or allocated: this module reads the configuration, the environment and the device's
 properties only. Every configuration field it reads is the value ATOM's ``Config`` settled on (after its own
 overrides: V4.1's KV page is 128 tokens whatever ``--block-size`` says), the one the hook and ATOM's cache use.

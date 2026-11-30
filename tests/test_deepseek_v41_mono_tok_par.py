@@ -6,57 +6,49 @@ the 12-row width runs token parallel, as 24-48 rows do. Sharded, its K1 alone
 spills scratch, which no lean rebuild leaves out, so the width was refused and
 two-request steps took the original path."""
 
-from types import SimpleNamespace
+import os
 
 import pytest
 
 pytest.importorskip("aiter")
 pytest.importorskip("flydsl")
 
-from atom.models.deepseek_v41.mono import runner as mono_runner
-from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
+from atom.config import get_hf_config
+from atom.models.deepseek_v41.mono import build_plan as bp
 
+FLASH = "/mnt/DeepSeek-V4.1-Flash"
 # target verify widths: 1-8 requests of 6 rows (5 draft tokens + 1)
 TARGET_WIDTHS = [6 * n for n in range(1, 9)]
 
 
-def _runner(tp: int, layer_capable: bool = True) -> SimpleNamespace:
-    # tok_par_from as V41MonoDecodeRunner.__init__ sets it
-    from_rows = (
-        mono_runner.LAYER_TOK_PAR_FROM if layer_capable else mono_runner.TOK_PAR_FROM
-    )
-    return SimpleNamespace(
-        tp=tp,
-        dp=1,
-        check=False,
-        split_k2=False,
-        shards=True,
-        max_rows=max(TARGET_WIDTHS),
-        tok_par_from=from_rows.get(tp, max(TARGET_WIDTHS) + 1),
-    )
+@pytest.fixture(scope="module")
+def flash_config():
+    if not os.path.exists(os.path.join(FLASH, "config.json")):
+        pytest.skip(f"{FLASH}/config.json not readable")
+    return get_hf_config(FLASH)
 
 
-def _tok_par(r, s: int) -> bool:
-    return V41MonoDecodeRunner._tok_par(r, s)
+def _plan(config, tp: int) -> bp.StepPlan:
+    return bp.of_target_config(config, bp.Deploy(tp=tp, max_model_len=65536))
 
 
-def test_tp4_layer_kernel_12_rows_run_token_parallel():
-    r = _runner(4)
-    assert _tok_par(r, 12)
+def test_tp4_layer_kernel_12_rows_run_token_parallel(flash_config):
+    plan = _plan(flash_config, 4)
+    assert plan.tok_par(12)
     # and so do not shard: the sharded 12-row K1 is the build that spills
-    r._tok_par = lambda s: _tok_par(r, s)
-    assert not V41MonoDecodeRunner._shard(r, 12)
+    assert not plan.shard(12)
 
 
 @pytest.mark.parametrize("s", TARGET_WIDTHS)
-def test_tp4_layer_kernel_widths(s):
+def test_tp4_layer_kernel_widths(flash_config, s):
     # one request (6 rows) stays sharded; every other width a multiple of
     # the TP size runs token parallel (18, 30, 42 rows are not)
-    assert _tok_par(_runner(4), s) == (s >= 12 and s % 4 == 0)
+    assert _plan(flash_config, 4).tok_par(s) == (s >= 12 and s % 4 == 0)
 
 
 @pytest.mark.parametrize("tp", [2, 8])
-def test_other_tp_sizes_unchanged(tp):
+def test_other_tp_sizes_unchanged(flash_config, tp):
     # token parallel never paid at TP2; TP8 has no layer-kernel threshold
-    assert tp not in mono_runner.LAYER_TOK_PAR_FROM
-    assert not any(_tok_par(_runner(tp), s) for s in TARGET_WIDTHS)
+    assert tp not in bp.LAYER_TOK_PAR_FROM
+    plan = _plan(flash_config, tp)
+    assert not any(plan.tok_par(s) for s in TARGET_WIDTHS if s <= plan.max_rows)

@@ -89,7 +89,7 @@ def _ctx_stash(p, tag, bid, scratch, table, tl):
 def _ctx_load(p):
     """(tag, bid, scratch, table) from the stash: uniform, through an opaque address (one load per stage: LLVM can
     neither CSE them across stages nor hoist them to the kernel top)."""
-    q = p + ops.fresh(fx.Int32(0))
+    q = p + ops.pin_v(fx.Int32(0))
     w = [ops.uniform(fx.ptr_load(q + i)) for i in range(6)]
     return w[0], w[1], _i64(w[2], w[3]), _i64(w[4], w[5])
 
@@ -110,7 +110,7 @@ def _stage_ctx(program: Program, base: SimpleNamespace, stage) -> SimpleNamespac
     t = program.target
     tag, bid, scratch, table = _ctx_load(base.ctx)
     args = {name: _entry(table, program.args.index(name)) for name in stage.args}
-    wave = ops.uniform(ops.fresh(base.tid) // t.wave)
+    wave = ops.uniform(ops.pin_v(base.tid) // t.wave)
     # dual regions through the shared resource: ``Addr.dual`` (the header word; ``mailbox`` picks the CTA's copy at
     # each load, stores both)
     routed = set(program.dual_regions)

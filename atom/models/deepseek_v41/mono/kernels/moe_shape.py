@@ -15,7 +15,8 @@ from atom.models.deepseek_v41.mono import moe_plan as mplan
 from atom.models.deepseek_v41.mono.config import MAX_ROWS
 from atom.models.deepseek_v41.mono.kernels.attn_post import NORM0
 from atom.models.deepseek_v41.mono.kernels.attn_pre import ROWS, TILE, token_tiles
-from atom.models.deepseek_v41.mono.kernels.dims import TOPK, UG_PART, Dims
+from atom.models.deepseek_v41.mono.kernels.dims import SORT_NETS, TOPK, UG_PART, Dims
+from atom.models.deepseek_v41.mono.kernels.peer_layout import PeerKey
 from atom.mono.plan.execution import BLOCKS, WAVES
 
 EXPERTS = 384  # the target's routed experts (a build's: ``MoeBuild``)
@@ -23,13 +24,6 @@ ROUTER0 = 8  # the router's first task: past the xq tasks (a token each)
 # an expert's token bitmap in the route table: words of 32 tokens, at least
 # this many (``RouteShape.mask_words``)
 MASK_WORDS = 2
-# a route lane's experts (EXPERTS / 64) sorted descending, ties kept in index
-# order: the network by their count
-SORT_NETS = {
-    6: [(0, 1), (2, 3), (4, 5), (0, 2), (1, 4), (3, 5), (0, 1), (2, 3), (4, 5),
-        (1, 2), (3, 4), (2, 3)],
-    2: [(0, 1)],
-}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -63,6 +57,17 @@ class MoeBuild:
     # token parallel: the router and route on a rank's own rows (ready with
     # its own norm, not the gather), the routes pushed to every rank's RT
     own_routes: bool = False
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``; in its layer's launch the
+        layer's, ``LayerPostBuild.peer``): under DP attention (TP 1
+        attention) a rank's own rows of the MoE's."""
+        moe = Dims(self.tp, self.ep, self.dp_attention)
+        if not moe.dp_attention:
+            return PeerKey.of(self.tokens, self.tp, self.ep)
+        moe_tp = self.tp if self.dp_attention else 1
+        return PeerKey.of(self.tokens // moe.ranks, 1, self.ep, moe_tp)
 
 
 @dataclass(frozen=True)
@@ -115,9 +120,10 @@ class RouteShape:
         """A CTA's down tasks in one call, a CTA with one task running it twice
         (pushed once): past a step's rows (``MAX_ROWS``: DP attention's MoE
         over every rank's), where a call for one task and one for two kept
-        each other's addresses live (a spill). Below it the repeat costs (TP
-        2, 48 rows +11 us). With K in parts (expert parallel) the call is
-        ``down_by_units``, else ``stage_down``."""
+        each other's addresses live (a spill). Below it the repeat costs.
+        ``stage_down``'s alone: with K in parts (expert
+        parallel) the down stage runs by unit at every width
+        (``moe.down_by_unit``)."""
         return self.tokens > MAX_ROWS
 
     @property
@@ -272,7 +278,7 @@ class RouteShape:
     @property
     def queue0(self) -> int:
         """The ug task this CTA took from the queue (``take_ug_task``)."""
-        return self.mask0 + self.mask_words * self.experts
+        return self.mask0 + self.mask_words * self.local_experts
 
     @property
     def mask_words(self) -> int:
@@ -296,7 +302,9 @@ class RouteShape:
 
     @property
     def mask0(self) -> int:
-        """Each expert's tokens that picked it, a bit a token (``MASK_WORDS``)."""
+        """Each of the rank's experts' tokens that picked it, a bit a token
+        (``MASK_WORDS``), by its local index (``moe.local_expert``): another
+        rank's experts have none (expert parallel)."""
         return self.first0 + self.max_u + 1
 
     @property
@@ -326,9 +334,17 @@ class RouteShape:
         return fx.ptr_load(tab + (self.order0 + i))
 
     def tile_first(self, tab, u):
+        """Slot u's first pick tile (u = the slot count: every slot's tiles).
+        Within one token tile a slot's picks are one tile: its own index, no
+        table (``tab_words``)."""
+        if not self.multi:
+            return u
         return fx.ptr_load(tab + (self.tile_first0 + u))
 
     def tile_slot(self, tab, i):
+        """Pick tile i's slot (within one token tile: tile i is slot i)."""
+        if not self.multi:
+            return i
         return fx.ptr_load(tab + (self.tile_slot0 + i))
 
 

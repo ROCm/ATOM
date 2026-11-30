@@ -10,54 +10,19 @@ waits, cache bits, barriers, spills):
     print(summary(text))
 """
 
-import os
 import re
-import subprocess
-import tempfile
 from collections import Counter
 
-from atom.mono.runtime.compile import _code_object
+from atom.mono.runtime.isa import launcher_code_objects, objdump
 
 
-def _objdump() -> str:
-    """ROCm's llvm-objdump: under ``ROCM_PATH`` (or /opt/rocm when unset: serving environments often don't set it),
-    else the one on ``PATH``."""
-    import shutil
-
-    for root in dict.fromkeys(
-        r for r in (os.environ.get("ROCM_PATH"), "/opt/rocm") if r
-    ):
-        for sub in (("lib", "llvm", "bin"), ("llvm", "bin")):
-            path = os.path.join(root, *sub, "llvm-objdump")
-            if os.path.exists(path):
-                return path
-    found = shutil.which("llvm-objdump")
-    if found is None:
-        raise FileNotFoundError(
-            "llvm-objdump: not under $ROCM_PATH or /opt/rocm ({lib/,}llvm/bin) nor on PATH"
-        )
-    return found
-
-
-def objdump(elf: bytes, mcpu: str, *flags: str) -> str:
-    """``llvm-objdump -d --mcpu=<mcpu> <flags>`` of a code object."""
-    with tempfile.NamedTemporaryFile(suffix=".co") as f:
-        f.write(elf)
-        f.flush()
-        cmd = [_objdump(), "-d", f"--mcpu={mcpu}", *flags, f.name]
-        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
-
-
-def code_object(kern) -> bytes:
-    """The code object of ``kern`` (a ``MonoKernel``)."""
-    return _code_object(next(iter(kern.launcher._mem_cache.values()))._ir_text)
-
-
-def disassemble(kern, mcpu: str | None = None) -> str:
-    """Disassembly of ``kern``'s (a ``MonoKernel``) code object for its program's target
-    (``mcpu``: override)."""
-    return objdump(
-        code_object(kern), mcpu or kern.program.target.mcpu, "--no-show-raw-insn"
+def disassemble(kern) -> str:
+    """Disassembly of every code object of ``kern`` (a ``MonoKernel``), each for its own target, without the
+    encodings (the checks read the code through ``atom.mono.runtime.isa.disassemble``).
+    """
+    return "".join(
+        objdump(elf, "--no-show-raw-insn")
+        for elf in launcher_code_objects(kern.launcher)
     )
 
 

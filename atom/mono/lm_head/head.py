@@ -33,6 +33,7 @@ from atom.mono.lm_head import kernel as lk
 from atom.mono.lm_head.dot import KSTEP, RG, UNIT
 from atom.mono.lm_head.serves import deployment_refusal
 from atom.mono.plan.execution import THREADS
+from atom.mono.runtime.full_wave import compile_checked
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.utils.forward_context import get_forward_context
 
@@ -126,13 +127,26 @@ class MonoLmHead(ShardedPicks):
 
     def build(self, rows: int):
         """An S-row step's launcher (made once a width), None where the
-        launch does not pick its ids (``picks``)."""
+        launch does not pick its ids (``picks``) or its build failed its gate
+        (``_checked_build``)."""
         if not self.picks(rows):
             return None
-        launcher = self.builds.get(rows)
-        if launcher is None:
-            launcher = self.builds[rows] = lk.build_lm_head(self._key(rows))
-            self.verifiers.of(rows)
+        if rows not in self.builds:
+            self.builds[rows] = self._checked_build(rows)
+        return self.builds[rows]
+
+    def _checked_build(self, rows: int):
+        """The S-row launcher, compiled here without a launch and its
+        whole-wave reductions held to the whole wave (``compile_checked``);
+        None, logged, where that fails: the width's steps take the fallback.
+        Every rank builds the same binary, so every rank refuses alike."""
+        launcher = lk.build_lm_head(self._key(rows))
+        try:
+            compile_checked(launcher, lk.ABI)
+        except Exception:
+            logger.exception("mono LM head: the %d-row build failed its gate", rows)
+            return None
+        self.verifiers.of(rows)
         return launcher
 
     def launch(self, launcher, hidden: torch.Tensor) -> VerifyOutput:

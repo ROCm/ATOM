@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The MiniMax-M3 mono layer kernel's build-time layout (no GPU, no AITER)."""
 
+from itertools import pairwise
+
 import pytest
 
 from atom.models.minimax_m3.mono import layout
@@ -19,10 +21,11 @@ TOKEN_COUNTS = range(1, MAX_TOKENS + 1)
 
 
 def _regions(table):
-    """(name, start, end) of a ``_layout`` table in address order."""
-    starts = sorted((off, name) for name, off in table.items() if name != "_bytes")
-    ends = [off for off, _ in starts[1:]] + [table["_bytes"]]
-    return [(name, off, end) for (off, name), end in zip(starts, ends)]
+    """(name, start, end) of a ``PeerLayout`` in address order."""
+    return sorted(
+        ((name, off, off + n) for name, (off, n) in table.items()),
+        key=lambda region: region[1],
+    )
 
 
 @pytest.mark.parametrize(
@@ -31,21 +34,27 @@ def _regions(table):
     ids=["scratch", "scratch_fused_shared", "sym"],
 )
 def test_regions_are_disjoint_nonempty_and_aligned(table):
-    for name, start, end in _regions(table):
+    regions = _regions(table)
+    for name, start, end in regions:
         assert start % 256 == 0, name
         assert end > start, name
+    for (name, _, end), (_, start, _) in pairwise(regions):
+        assert end <= start, name
 
 
 def test_scratch_kinds_overlay_their_moe_regions():
     """Both kinds' tables are the buffer's offsets; each kind's extent (all a step
     zeroes, 16 B stores) ends at its own last region."""
     unfused, fused = layout.SCRATCH_OF[False], layout.SCRATCH_OF[True]
-    for table in (unfused, fused):
-        assert table["_bytes"] % 16 == 0
-        assert all(layout.SCRATCH[n] == o for n, o in table.items() if n != "_bytes")
-    assert layout.SCRATCH["_bytes"] == max(unfused["_bytes"], fused["_bytes"])
-    common = unfused.keys() & fused.keys() - {"_bytes"}
-    moe = lambda t: min(o for n, o in t.items() if n not in common | {"_bytes"})
+    extent = {
+        k: t.extent(t, layout.SCRATCH_ALIGN) for k, t in layout.SCRATCH_OF.items()
+    }
+    for kind, table in layout.SCRATCH_OF.items():
+        assert extent[kind] % 16 == 0
+        assert all(layout.SCRATCH[n] == table.offset(n) for n in table)
+    assert layout.SCRATCH_BYTES == max(extent.values())
+    common = unfused.keys() & fused.keys()
+    moe = lambda t: min(t.offset(n) for n in t if n not in common)
     assert moe(unfused) == moe(fused) >= max(layout.SCRATCH[n] for n in common)
 
 

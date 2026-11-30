@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -31,6 +32,24 @@ def _spin(load_all, pending):
         rocdl.s_sleep(POLL_SLEEP_UNITS)
         v = load_all()
     return v
+
+
+@traced
+def _spin_first(load_all, pending, between):
+    """``_spin`` with ``between()`` (other loads) issued after the first pass
+    and before its check: vmcnt counts in issue order, so the first check
+    waits for the first pass alone, not for ``between``'s loads. The first
+    check stays out of the retry loop (a loop phi of a load still in flight
+    waits for every load). -> (values, ``between()``'s result)."""
+    v = load_all()
+    # side-effecting empty asm on both sides of ``between``: the scheduler
+    # moves no load across it (it hoisted the weights above the first pass)
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    extra = between()
+    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    if pending(v):
+        v = _spin(load_all, pending)
+    return v, extra
 
 
 @traced
@@ -85,31 +104,71 @@ def _spin_bounded(load_all, pending, diag, region_id, index, tag):
 @dataclass(frozen=True)
 class Addr:
     """A mailbox region's address: the region's name and space, recorded when the
-    kernel is traced (``atom.mono.plan``), and the traced address. The space also
-    sets the hand-off's scope: device for SCRATCH, system for PEER."""
+    kernel is traced (``atom.mono.plan``), and where it lies -- byte ``offset``
+    (a multiple of 4) past the buffer ``base``. A hand-off addresses the buffer
+    and adds the offset to its word index, so every region of one buffer shares
+    one buffer resource and none holds a 64-bit address of its own in SGPRs.
+    ``ranks``: how many ranks put pairs into the region (``PeerLayout``; a
+    scratch region's one), which sets the hand-off's scope
+    (``cache_modifier``)."""
 
     region: str
     space: Space
-    value: object
+    base: object
+    offset: object = 0
     # a dual region's (``dreg``): the word offset of the copy this CTA reads
     copy: object = None
+    ranks: int = 1
+
+    @property
+    def cache_modifier(self):
+        """The hand-off's store / load cache policy: system scope for a peer
+        region more than one rank puts into, device scope for any other."""
+        return CM_SYS if self.space is Space.PEER and self.ranks > 1 else CM_DEV
+
+    @property
+    def value(self):
+        """The region's address, for a caller that takes a raw pointer."""
+        if const_expr(isinstance(self.offset, int) and self.offset == 0):
+            return self.base
+        return self.base + fx.Int64(self.offset)
+
+    def words(self):
+        """``offset`` in 32-bit words: a hand-off's index is from it."""
+        if const_expr(isinstance(self.offset, int)):
+            assert self.offset % 4 == 0, f"{self.region}: offset {self.offset}"
+            return self.offset // 4
+        return fx.Int32(self.offset // 4)
+
+    def at(self, word):
+        """The region's 32-bit word ``word`` as an index from ``base``: a plain
+        access takes ``rsrc(base)`` and this (one buffer resource a buffer)."""
+        return word + self.words()
+
+    def limit(self, nbytes):
+        """A buffer resource's bound (bytes from ``base``) that ends ``nbytes``
+        into the region, as one of the region alone would."""
+        return self.offset + nbytes
 
 
 def sreg(base, offset, region):
     """Scratch region ``region`` at byte ``offset`` of ``base``."""
-    return Addr(region, Space.SCRATCH, base + fx.Int64(offset))
+    return Addr(region, Space.SCRATCH, base, offset)
 
 
 def dreg(base, offset, region, copy):
     """Scratch region ``region`` kept in two copies (``plan.layout.dual_layout``)
     at byte ``offset`` of ``base``: a put writes both, a poll reads the one at
     word offset ``copy`` (``device.numa.local_copy``)."""
-    return Addr(region, Space.SCRATCH, base + fx.Int64(offset), copy)
+    return Addr(region, Space.SCRATCH, base, offset, copy=copy)
 
 
-def preg(base, offset, region):
-    """Peer-symmetric region ``region`` at byte ``offset`` of a rank's buffer ``base``."""
-    return Addr(region, Space.PEER, base + fx.Int64(offset))
+def preg(base, layout, region):
+    """Peer-symmetric region ``region`` of a rank's buffer ``base``, where and
+    by how many ranks it is put into as ``layout`` (``PeerLayout``) says."""
+    return Addr(
+        region, Space.PEER, base, layout.offset(region), ranks=layout.ranks(region)
+    )
 
 
 def shift(a, delta):
@@ -117,11 +176,7 @@ def shift(a, delta):
     assert (
         a.copy is None
     ), f"{a.region}: a dual region's copies are laid out from its start"
-    return Addr(a.region, a.space, a.value + delta)
-
-
-# the store / load cache policy of a hand-off in each space
-_SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
+    return Addr(a.region, a.space, a.base, a.offset + delta, ranks=a.ranks)
 
 
 @dataclass(frozen=True)
@@ -147,14 +202,16 @@ def _word(a, i, pairs):
 
 def _pair_word(a, i, pairs=1):
     """The first word of ``pairs`` pairs from ``i`` (``_word``) in the copy
-    of region ``a`` this CTA reads."""
+    of region ``a`` this CTA reads, from its buffer's ``base``."""
     w = _word(a, i, pairs)
-    return w if a.copy is None else dual_word(w) + a.copy
+    return (w if a.copy is None else dual_word(w) + a.copy) + a.words()
 
 
 def _noted(a, kind):
+    """Region ``a``'s access recorded; its buffer's base (``Addr.words`` the
+    region's place in it)."""
     note(a.region, a.space, kind)
-    return a.value
+    return a.base
 
 
 class Mailbox:
@@ -167,7 +224,7 @@ class Mailbox:
     start (``StepMailboxes.begin_step``), so a pair from an earlier step never
     carries a live tag. A launch that no step begin zeroes for tags its pairs
     with its own launch's tag instead (``of_launch``). Every address is an
-    ``Addr``: its space picks the scope.
+    ``Addr``, which picks the scope (``Addr.cache_modifier``).
     """
 
     def __init__(self, layer, diag=None, region_ids=None):
@@ -190,11 +247,11 @@ class Mailbox:
     def _store(self, a, w, vec):
         """``vec`` at word ``w`` of region ``a``: a dual region's both copies,
         each a 16-byte-aligned store inside one run."""
-        r, cm = rsrc(_noted(a, "put")), _SCOPE_CM[a.space]
+        r, cm = rsrc(_noted(a, "put")), a.cache_modifier
         if const_expr(a.copy is None):
-            bo.buffer_store(vec, r, w, cache_modifier=cm)
+            bo.buffer_store(vec, r, w + a.words(), cache_modifier=cm)
         else:
-            at = dual_word(w)
+            at = dual_word(w) + a.words()
             bo.buffer_store(vec, r, at, cache_modifier=cm)
             bo.buffer_store(vec, r, at + NUMA_RUN // 4, cache_modifier=cm)
 
@@ -226,28 +283,40 @@ class Mailbox:
         at = _word(a, i, len(words))
         self._store(a, at, fx.Vector.from_elements(vals, fx.Int32))
 
-    def spin(self, a, index, load_all, pending):
+    def put_coded(self, a, i, word, code):
+        """Raw 32-bit ``word`` at pair i as (word, tag | code << 16): a 16-bit
+        ``code`` in the tag's high half, taken with the word by one
+        ``poll_coded`` (no second pair, no second wait). The tag must fit 16
+        bits: a layer's (``layer + 1``), not a launch counter's."""
+        vals = [fx.Int32(word), fx.Int32(self.tag) | (code << 16)]
+        self._store(a, _word(a, i, 1), fx.Vector.from_elements(vals, fx.Int32))
+
+    def spin(self, a, index, load_all, pending, between=None):
         """Re-issue ``load_all`` until ``pending`` clears: a wait in region
         ``a`` (its word ``index``), bounded and named in a debug build's
         report like every pair's (``poll``). A wait on plain words (counts
-        that say themselves when they are in) comes this way too."""
+        that say themselves when they are in) comes this way too. With
+        ``between``: its loads issued after the first pass, before the first
+        check (``_spin_first``; a debug build issues them after the wait) ->
+        (values, its result)."""
+        if const_expr(between is not None and self.diag is None):
+            return _spin_first(load_all, pending, between)
         if const_expr(self.diag is None):
-            return _spin(load_all, pending)
-        rid = self.region_ids.get(a.region, -1)
-        return _spin_bounded(load_all, pending, self.diag, rid, index, self.tag)
+            v = _spin(load_all, pending)
+        else:
+            rid = self.region_ids.get(a.region, -1)
+            v = _spin_bounded(load_all, pending, self.diag, rid, index, self.tag)
+        if const_expr(between is not None):
+            return v, between()
+        return v
 
-    def poll(self, specs, batch=POLL_MAX):
-        """Batched poll of pairs ``specs`` = [(Addr, pair index, npairs in {1, 2})],
-        each loaded at its own space's scope; two pairs of a dual region at a
-        ``Quad`` (``_word``).
-
-        All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words."""
-        if const_expr(len(specs) == 0):
-            return []
-        if const_expr(len(specs) > batch):
-            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
-        cms = [_SCOPE_CM[a.space] for a, _, _ in specs]
+    def poll_coded(self, specs):
+        """``poll`` of ``specs`` in one batch, pairs ``put_coded`` stored: stale
+        while any tag's low half is not this launch's tag. -> each spec's values
+        and its first pair's code. The stale test ORs every tag's XOR with the
+        launch's in VGPRs and compares once (``poll``'s compare a tag, a lane
+        mask each, would hold a large batch's SGPRs)."""
+        cms = [a.cache_modifier for a, _, _ in specs]
         bases = [_noted(a, "poll") for a, _, _ in specs]
         tag = self.tag
 
@@ -269,18 +338,81 @@ class Mailbox:
         nw = sum(2 * n for _, _, n in specs)
 
         def pending(v):
-            bad = v[1] != tag
+            acc = v[1] ^ tag
             for e in range_constexpr(3, nw, 2):
-                bad = bad | (v[e] != tag)
-            return bad
+                acc = acc | (v[e] ^ tag)
+            return (acc & 0xFFFF) != 0
 
         first = specs[0][1]
         first = first.q * 2 if isinstance(first, Quad) else first
         v = self.spin(specs[0][0], first, load_all, pending)
         outs, e = [], 0
         for _, _, n in specs:
+            outs.append(([v[e + 2 * q] for q in range(n)], v[e + 1] >> 16))
+            e += 2 * n
+        return outs
+
+    def poll(self, specs, batch=POLL_MAX, between=None):
+        """Batched poll of pairs ``specs`` = [(Addr, pair index, npairs in {1, 2})
+        [+ live]], each loaded at its own region's scope; two pairs of a dual
+        region at a ``Quad`` (``_word``). ``live`` (traced): whether the spec's
+        pairs are awaited -- one never written this launch is loaded, not
+        waited on, its words the caller's to ignore.
+
+        All pairs are re-loaded together while any tag is stale, so a batch costs
+        one round trip after its last producer lands. Returns the value words;
+        with ``between`` (one batch) also its result, its loads issued after the
+        first pass (``spin``)."""
+        assert between is None or 0 < len(specs) <= batch
+        if const_expr(len(specs) == 0):
+            return []
+        if const_expr(len(specs) > batch):
+            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
+        lives = [spec[3] if len(spec) > 3 else None for spec in specs]
+        specs = [spec[:3] for spec in specs]
+        cms = [a.cache_modifier for a, _, _ in specs]
+        bases = [_noted(a, "poll") for a, _, _ in specs]
+        tag = self.tag
+
+        def load_all():
+            words = []
+            for b, cm, (a, i, n) in zip(bases, cms, specs):
+                w = fx.Vector(
+                    bo.buffer_load(
+                        rsrc(b),
+                        _pair_word(a, i, n),
+                        vec_width=2 * n,
+                        dtype=T.i32,
+                        cache_modifier=cm,
+                    )
+                )
+                words += [w[e] for e in range(2 * n)]
+            return fx.Vector.from_elements(words, fx.Int32)
+
+        nw = sum(2 * n for _, _, n in specs)
+        word_lives = [live for (_, _, n), live in zip(specs, lives) for _ in range(n)]
+
+        def stale(v, e):
+            live = word_lives[e // 2]
+            return v[e] != tag if live is None else (v[e] != tag) & live
+
+        def pending(v):
+            bad = stale(v, 1)
+            for e in range_constexpr(3, nw, 2):
+                bad = bad | stale(v, e)
+            return bad
+
+        first = specs[0][1]
+        first = first.q * 2 if isinstance(first, Quad) else first
+        v = self.spin(specs[0][0], first, load_all, pending, between)
+        if const_expr(between is not None):
+            v, extra = v
+        outs, e = [], 0
+        for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
             e += 2 * n
+        if const_expr(between is not None):
+            return outs, extra
         return outs
 
 

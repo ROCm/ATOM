@@ -98,7 +98,7 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
 
 
 def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
-    from atom.models.deepseek_v41.mono.config import config_refusal
+    from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
     from atom.mono.runtime import deployment
 
     monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
@@ -113,12 +113,16 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
         is_multinode_tp=False,
     )
     assert config_refusal(config) is None
+    assert atom_refusal(config) is None
     config.eplb_enable = True
     config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     assert config_refusal(config) is None
+    assert atom_refusal(config) is None
+    # ATOM's MoE kernel's constraint alone: the shared premises still hold
     for redundant in (1, 8):
         config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
-        assert config_refusal(config) == "EPLB with redundant experts"
+        assert config_refusal(config) is None
+        assert atom_refusal(config) == "EPLB with redundant experts"
 
 
 def test_production_geometry_has_only_four_global_owners():

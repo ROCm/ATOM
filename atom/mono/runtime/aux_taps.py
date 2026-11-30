@@ -59,6 +59,14 @@ class AuxTaps:
         self.buffers[self.layer_ids.index(layer_id)][: tap.shape[0]].copy_(tap)
 
 
+def aux_tap_layer_ids(drafter) -> tuple[int, ...]:
+    """The target layer ids the drafter armed its hooks from
+    (``DSparkProposer._aux_capture_spec``), unchecked (``bind_aux_taps``
+    checks them against its buffers)."""
+    draft_config = drafter.speculative_config.draft_model_hf_config
+    return tuple(int(i) for i in getattr(draft_config, "dspark_target_layer_ids", ()))
+
+
 def bind_aux_taps(
     drafter, hidden_size: int, kernel_extract: Callable | None = None
 ) -> AuxTaps:
@@ -69,11 +77,7 @@ def bind_aux_taps(
     reproduce. Any other extract the drafter armed is refused, since its
     production steps would then feed the draft a different feature than the
     mono steps do."""
-    # the layer ids the drafter armed its hooks from (DSparkProposer._aux_capture_spec)
-    draft_config = drafter.speculative_config.draft_model_hf_config
-    layer_ids = tuple(
-        int(i) for i in getattr(draft_config, "dspark_target_layer_ids", ())
-    )
+    layer_ids = aux_tap_layer_ids(drafter)
     buffers = tuple(getattr(drafter, "_aux_buffers", ()))
     if not buffers:
         raise MonoUnsupported("the drafter captures no aux hidden states")

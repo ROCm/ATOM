@@ -41,7 +41,7 @@ from atom.models.qwen38.mono.kernels.blocks.base import Block, Channel, Fmt
 from atom.models.qwen38.mono.kernels.blocks.linear import _items, _quant_out, _sum_red
 from atom.models.qwen38.mono.kernels.device import gemv
 from atom.models.qwen38.mono.kernels.device import mailbox as mb
-from atom.models.qwen38.mono.kernels.device.ops import fresh, traced, wave_max
+from atom.models.qwen38.mono.kernels.device.ops import lane_max, pin_v, traced
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
@@ -351,12 +351,12 @@ def _ranges(k, p, t):
     def f(x):
         return (x * w // n - _gu_lo(x, g, n) * p.wg) // p.wd
 
-    lane = fresh(k.lane)
+    lane = pin_v(k.lane)
     m = fx.Int32(0)
     for q in range_constexpr(-(-n // LANES)):
         x = lane + q * LANES
         m = fx.max(m, (x <= t).select(f(x), fx.Int32(0)))
-    m = wave_max(m)
+    m = lane_max(m)
     lo = fx.min(m, d)
     hi = fx.min(fx.max(m, f(t + 1)), d)
     return (_gu_lo(t, g, n), _gu_lo(t + 1, g, n), lo, hi)
@@ -391,7 +391,7 @@ def _line_chunks(k, t, p):
         if const_expr(
             p.chunk_reg == "v"
         ):  # (a VGPR: the composed qsa layer is at its SGPR budget)
-            row0 = fresh(row0)
+            row0 = pin_v(row0)
         _line_chunk(k, t, p, row0)
 
 
@@ -419,7 +419,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     over them, the partials of every unit, then their epilogues. Returns ``dn_issue()`` if it ran (``p.dn_issue``
     "gu": after the MFMAs), else None."""
     gu = p.gu
-    w = fresh(k.wave)
+    w = pin_v(k.wave)
     wr, wk = w // gu.wk, w % gu.wk
     r_w, r_s = M._tensor_rsrc(k, gu)
     units = []
@@ -483,10 +483,11 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     ps_ = replace(gu, g=p.gu_max * gu.g)  # ``_sum_red``'s K-wave stride over every unit
     total = p.gu_max * gu.out_quads
     for ps in range(-(-total // THREADS)):
-        idx = fx.min(fx.Int32(ps * THREADS) + k.tid, fx.Int32(total - 1))
+        tid = pin_v(k.tid)
+        idx = fx.min(fx.Int32(ps * THREADS) + tid, fx.Int32(total - 1))
         j = idx // gu.out_quads
         x = lo + j
-        okj = (x < hi) & (fx.Int32(ps * THREADS) + k.tid < total)
+        okj = (x < hi) & (fx.Int32(ps * THREADS) + tid < total)
         u = _slot_of(k, gu, x // p.nb_gu, okj)
         ok, n, srcs, col, lead_ = _items(gu, x % p.nb_gu, idx % gu.out_quads)
         slot = M._slot(k, gu, u, fx.min(n, fx.Int32(gu.rows - 1)))
@@ -538,7 +539,7 @@ def _down_issue(k, p, lo, hi, lane):
         m,
     ):  # unit m's (union slot, row group, on the range, expert), built at its first use (registers)
         if m not in units:
-            x = lo + fresh(k.wave) + WAVES * m
+            x = lo + pin_v(k.wave) + WAVES * m
             ok = x < hi
             u = _slot_of(k, dn, x // p.nb_dn, ok)
             units[m] = (u, x % p.nb_dn, ok, M._expert(k, dn, u))
@@ -611,7 +612,7 @@ def _act_land(k, p, lo, hi, row0=0):
     for kind, per, n in (("q", words // 2, 2), ("s", codes, 1)):
         total = ACT_SLOTS * dn.rows * per
         for c in range_constexpr(-(-total // THREADS)):
-            i0 = fx.Int32(c * THREADS) + k.tid
+            i0 = fx.Int32(c * THREADS) + pin_v(k.tid)
             i = fx.min(i0, fx.Int32(total - 1))
             w_, r, it = i // (dn.rows * per), (i // per) % dn.rows, i % per
             sl = s0 + w_
@@ -655,7 +656,7 @@ def _combine(k, t, p):
     quads = p.nrows * CG * 4
     h = p.hidden
     for ps in range(-(-quads // THREADS)):
-        idx = fx.Int32(ps * THREADS) + k.tid
+        idx = fx.Int32(ps * THREADS) + pin_v(k.tid)
         ok = idx < quads
         idx = fx.min(idx, fx.Int32(quads - 1))
         r, qd = idx // (CG * 4), idx % (CG * 4)

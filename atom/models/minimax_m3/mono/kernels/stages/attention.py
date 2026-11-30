@@ -27,6 +27,7 @@ from atom.models.minimax_m3.mono.layout import (
     SPLIT_KEYS,
     H,
 )
+from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import (
     FP8_MAX,
     UNIT_SCALE,
@@ -52,7 +53,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
     xshfl,
 )
 from atom.mono.device.ranks import sum_partials
@@ -216,14 +216,14 @@ def split_defs(k4ctx):
                 sc.append(
                     [valid[j].select(qk * c[e], fx.Float32(NEG)) for e in range(4)]
                 )
-            # partition max per head and max v_scale: in-wave butterfly, then LDS
+            # partition max per head and max v_scale: in-wave max, then LDS
             vloc = fx.max(
                 valid[0].select(vss[0], fx.Float32(0.0)),
                 valid[1].select(vss[1], fx.Float32(0.0)),
             )
-            vmax_w = wave_max(vloc)
+            vmax_w = lane_amax(vloc)
             for e in range_constexpr(4):
-                mh = butterfly(fx.max(sc[0][e], sc[1][e]), (8, 4, 2, 1), fx.max)
+                mh = lane_max(fx.max(sc[0][e], sc[1][e]), 16)
                 if l16 == 0:
                     fx.ptr_store(mh, hst + (wave * H + g4 * 4 + e))
             if lane == 0:
@@ -376,7 +376,7 @@ def merge_defs(k4ctx):
     E8M0 under ``attn_mxfp8``)."""
     G = k4ctx["G"]
     attn_mxfp8 = k4ctx["attn_mxfp8"]
-    block_max = k4ctx["block_max"]
+    block_amax = k4ctx["block_amax"]
     lane = k4ctx["lane"]
     mb = k4ctx["mb"]
     mb_poll = k4ctx["mb_poll"]
@@ -440,13 +440,12 @@ def merge_defs(k4ctx):
         a0, a1, a2, a3 = (bf16_round(x) for x in av)
         if const_expr(attn_mxfp8):
             # per 1x32 (the native linear's quantize_fp8): 8 threads share a block
-            am = butterfly(
+            am = lane_amax(
                 fx.max(
                     fx.max(fmath.absf(a0), fmath.absf(a1)),
                     fx.max(fmath.absf(a2), fmath.absf(a3)),
                 ),
-                (1, 2, 4),
-                fx.max,
+                8,
             )
             code = code_ceil(fx.max(am, fx.Float32(1e-10)) * fx.Float32(1.0 / FP8_MAX))
             inv = rcp_pow2(code)
@@ -463,7 +462,7 @@ def merge_defs(k4ctx):
                 ),
                 code,
             )
-        amax = block_max(
+        amax = block_amax(
             fx.max(
                 fx.max(fmath.absf(a0), fmath.absf(a1)),
                 fx.max(fmath.absf(a2), fmath.absf(a3)),
@@ -709,7 +708,7 @@ def o_defs(k4ctx):
                 if (t % W == rank) & (tid < O_ROWS // 2 * tokens):
                     ptk = tid // (O_ROWS // 2)
                     row = t * O_ROWS + (tid % (O_ROWS // 2)) * 2
-                    own = preg(sym, SY["attn"], "attn")
+                    own = preg(sym, SY, "attn")
                     t0, t1 = sum_partials(
                         mb_poll,
                         own,
@@ -720,7 +719,7 @@ def o_defs(k4ctx):
                     )
                     for w in range_constexpr(W):
                         mb_put_bf(
-                            preg(peer_addr(w), SY["a_ag"], "a_ag"),
+                            preg(peer_addr(w), SY, "a_ag"),
                             ptk * HIDDEN + row,
                             [t0, t1],
                         )
@@ -744,7 +743,7 @@ def o_defs(k4ctx):
                             cache_modifier=CM_K1,
                         )
                     )
-                    own = preg(sym, SY["attn"], "attn")
+                    own = preg(sym, SY, "attn")
                     t0, t1 = sum_partials(
                         mb_poll,
                         own,

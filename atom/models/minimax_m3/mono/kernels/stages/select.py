@@ -278,11 +278,11 @@ def select_defs(k4ctx):
             src = shift(iscore, fx.Int64(part // 2) * (MAX_INDEX_BLOCKS // TP * 8))
             slots = [fx.min(b, last) // TP for b in blocks]
             out, out_slot = (
-                preg(peer_addr(part // 2), SY["sel_cp"], "sel_cp"),
+                preg(peer_addr(part // 2), SY, "sel_cp"),
                 2 * rank,
             )
             out_slot = out_slot + part % 2
-            got_from = preg(sym, SY["sel_cp"], "sel_cp")
+            got_from = preg(sym, SY, "sel_cp")
         else:
             span = (n_blk + N_SPLIT - 1) // N_SPLIT
             lo = part * span

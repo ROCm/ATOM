@@ -5,8 +5,9 @@
 import torch
 
 from atom.distributed.group_agreement import group_agree
-from atom.mono.runtime.compile import _SYMBOL_KEY, _code_object
+from atom.mono.runtime.compile import _SYMBOL_KEY
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.isa import launcher_code_objects
 from atom.mono.runtime.uncached import DeviceBytes, alloc_uncached, ipc_heap
 
 
@@ -62,14 +63,11 @@ def require_resident_grid(launcher, grid: int, threads: int) -> None:
         if status:
             raise RuntimeError(f"HIP persistent residency query failed: {status}")
 
-    artifacts = list(launcher._mem_cache.values())
-    if not artifacts:
-        raise RuntimeError("compile before checking persistent residency")
+    elfs = launcher_code_objects(launcher)
     cus = torch.cuda.get_device_properties(
         torch.cuda.current_device()
     ).multi_processor_count
-    for artifact in artifacts:
-        elf = _code_object(artifact._ir_text)
+    for elf in elfs:
         # The metadata's descriptor is '<kernel>.kd'; HIP takes the entry name.
         symbol = _entry_symbol(elf)
         module, function, active = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int()

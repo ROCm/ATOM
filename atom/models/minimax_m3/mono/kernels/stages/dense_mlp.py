@@ -27,6 +27,7 @@ from atom.models.minimax_m3.mono.layout import (
     O_K,
     UG_ROWS,
 )
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP8_MAX, UNIT_SCALE, mfma_scaled
 from atom.mono.device.ops import (
     CM_DEV,
@@ -41,7 +42,6 @@ from atom.mono.device.ops import (
     rows_to_lds,
     rsrc,
     traced,
-    wave_max,
     wave_sum,
 )
 from atom.mono.device.sync import preg, publish
@@ -60,7 +60,7 @@ def dense_mlp_defs(dctx):
     G = dctx["G"]
     SY = dctx["SY"]
     attn = dctx["attn"]
-    block_max = dctx["block_max"]
+    block_amax = dctx["block_amax"]
     eps = dctx["eps"]
     ffn_finish = dctx["ffn_finish"]
     g_post = dctx["g_post"]
@@ -107,7 +107,7 @@ def dense_mlp_defs(dctx):
             )
         )
         a = w.bitcast(fx.BFloat16).to(fx.Float32)
-        amax = block_max(
+        amax = block_amax(
             fx.max(
                 fx.max(fmath.absf(a[0]), fmath.absf(a[1])),
                 fx.max(fmath.absf(a[2]), fmath.absf(a[3])),
@@ -141,7 +141,7 @@ def dense_mlp_defs(dctx):
         e0 = tid * NE
         gp = ld_bf16x12(rsrc(g_post), e0 // 2)
         hres = ld_bf16x12(rsrc(h_in), (k * HIDDEN + e0) // 2)
-        a_src = preg(sym, SY["a_ag"], "a_ag") if AG_RS else mr("a")
+        a_src = preg(sym, SY, "a_ag") if AG_RS else mr("a")
         arow = mb_poll(
             [(a_src, (k * HIDDEN + e0) // 2 + 2 * h, 2) for h in range(NE // 4)]
         )
@@ -180,7 +180,7 @@ def dense_mlp_defs(dctx):
         am = fmath.absf(normed[0])
         for e in range_constexpr(1, NE):
             am = fx.max(am, fmath.absf(normed[e]))
-        amax = block_max(am)
+        amax = block_amax(am)
         x_scale = (amax == 0.0).select(fx.Float32(1.0), amax / FP8_MAX)
         x_rcp = 1.0 / x_scale
         q = [div_rn(normed[e], x_scale, x_rcp) for e in range(NE)]
@@ -326,7 +326,7 @@ def dense_mlp_defs(dctx):
             am = fmath.absf(mv[j][0])
             for e in range_constexpr(1, DE):
                 am = fx.max(am, fmath.absf(mv[j][e]))
-            am = wave_max(mine.select(am, fx.Float32(0.0)))
+            am = lane_amax(mine.select(am, fx.Float32(0.0)))
             if lane == 0:
                 fx.ptr_store(am, red + (j * WAVES + wave))
         gpu.barrier()

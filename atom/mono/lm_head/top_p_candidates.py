@@ -29,6 +29,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 
 from atom.mono.device import race
 from atom.mono.device.bitonic import wave_merge_top, wave_sort
+from atom.mono.device.lane_max import lane_max, lane_max_i64
 from atom.mono.device.ops import (
     ballot,
     hw_exp2,
@@ -94,19 +95,6 @@ def _wave_sum(v):
     return v
 
 
-def _wave_max(v):
-    for off in (32, 16, 8, 4, 2, 1):
-        v = fx.max(v, xshfl(v, off))
-    return v
-
-
-def _wave_max_i64(v):
-    for off in (32, 16, 8, 4, 2, 1):
-        lo, hi = i64_words(v)
-        v = fx.max(v, i64_of(xshfl(lo, off), xshfl(hi, off)))
-    return v
-
-
 def _slice_loads(c, r, span):
     """This thread's loads of the slice ``span`` of row r, batch -> quads
     (``top_p_logits``): a slice of one batch loaded once, held over the
@@ -155,7 +143,7 @@ def _count_hi(c, loads):
         top[0] = fx.max(top[0], ok.select(key, fx.Int32(-1)))
 
     _for_values(c, loads, use)
-    m = _wave_max(top[0])
+    m = lane_max(top[0])
     if c["lane"] == 0:
         fx.ptr_store(m, lds + (W_RED + c["wave"]))
     gpu.barrier()
@@ -182,8 +170,8 @@ def _bin_of_kth(cnt, lane, above0):
         above = above + cnt[j]
     # one lane at most hits
     return (
-        uniform(_wave_max(hit_b)),
-        uniform(_wave_max(hit_above)),
+        uniform(lane_max(hit_b)),
+        uniform(lane_max(hit_above)),
         readlane(incl, 63) + above0,
     )
 
@@ -375,21 +363,21 @@ def _rank_list(c, r, cr):
             ]
         )
         top = live.select(hw[0][0], fx.Int32(-1))
-        m = uniform(_wave_max(top))
+        m = uniform(lane_max(top))
         s = live.select(
             hw[0][1].bitcast(fx.Float32) * hw_exp2((_value(top) - _value(m)) * cr),
             fx.Float32(0.0),
         )
         s = readlane(_wave_sum(s), 0)
-        bound = uniform(_wave_max(live.select(hw[1][0], fx.Int32(-1))))
+        bound = uniform(lane_max(live.select(hw[1][0], fx.Int32(-1))))
         count = readlane(_wave_sum(live.select(hw[1][1], fx.Int32(0))), 0)
         # past K over the slices: the ids below the K-th may be missing
         kth = readlane(i64_words(entry)[1], K - 1)
         bound = (count > K).select(fx.max(bound, kth), bound)
         head = [m, s.bitcast(fx.Int32), bound, fx.min(count, fx.Int32(K))]
         at = (c["rank"] * p.max_rows + r) * REC
-        for dst in range_constexpr(p.tp):
-            _put_list(c, c["candx_fan"][dst], at, entry, head)
+        for dst in c["candx_fan"]:
+            _put_list(c, dst, at, entry, head)
 
 
 def _mass_above(key, mass, lane):
@@ -422,14 +410,14 @@ def _decide(c, r, cr, top_p_v):
         q = fx.min(lane, fx.Int32(p.tp - 1))
         hw = c["mb"].poll([(c["candx"], slot(q) + HEAD + f, 2) for f in (0, 2)])
         top = live.select(hw[0][0], fx.Int32(-1))
-        m = uniform(_wave_max(top))
+        m = uniform(lane_max(top))
         mv = _value(m)
         z = live.select(
             hw[0][1].bitcast(fx.Float32) * hw_exp2((_value(top) - mv) * cr),
             fx.Float32(0.0),
         )
         z = readlane(_wave_sum(z), 0)
-        bound = uniform(_wave_max(live.select(hw[1][0], fx.Int32(-1))))
+        bound = uniform(lane_max(live.select(hw[1][0], fx.Int32(-1))))
         count = readlane(_wave_sum(live.select(hw[1][1], fx.Int32(0))), 0)
         lo, key = i64_words(entry)
         kth = readlane(key, K - 1)
@@ -447,7 +435,7 @@ def _decide(c, r, cr, top_p_v):
             word = ((gid & 1) == 0).select(u0, u1)
             score = mass * hw_rcp(race.exp_var(word))
             g = i64_of(lo, order_key(score.bitcast(fx.Int32)) ^ fx.Int32(INT_MIN))
-            win = _wave_max_i64(kept.select(g, _empty()))
+            win = lane_max_i64(kept.select(g, _empty()))
             if lane == 0:
                 ids = rsrc(c["args"]["ids"], p.rows * 4)
                 bo.buffer_store(fx.Int32(0x7FFFFFFF) - i64_words(win)[0], ids, r)

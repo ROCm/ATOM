@@ -66,7 +66,7 @@ from atom.mono.lm_head.dot import (
 )
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import pair_layout
+from atom.mono.plan.layout import PeerLayout, Writers
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.step_begin import ZERO_ALIGN
 
@@ -241,33 +241,34 @@ class LmHeadBuild:
         return -(-slice_quads // THREADS)
 
 
-def peer_layout(
-    max_rows: int, tasks: int, tp: int, draws: bool
-) -> dict[str, tuple[int, int]]:
-    """Region -> (byte offset, bytes) of the head's own peer buffer, 8 B a
-    (word, tag) pair: HXR a row's x landed (``norm_row``), MTOP the tasks'
-    (key, id) bests on this rank [row][task], MRANK every rank's [copy]
-    [source rank][row]; ``draws`` (a drawing head), a top-p row's draw's:
-    CANDX every rank's candidate lists [copy][source rank][row], this rank's
-    CAND (a helper's list [CTA]) and GO ([row]) (``top_p_candidates``); H1 /
-    H2, every rank's level-1 / level-2 records [copy][source rank][row],
-    this rank's L1 / L2 (a helper's records [CTA]) and B1 ([row])
-    (``top_p_scan``). A launch's copy of a region peers push into is its
-    tag's parity."""
+def peer_layout(max_rows: int, tasks: int, tp: int, draws: bool) -> PeerLayout:
+    """The head's own peer buffer, 8 B a (word, tag) pair: HXR a row's x
+    landed (``norm_row``), MTOP the tasks' (key, id) bests on this rank
+    [row][task], MRANK every rank's [copy] [source rank][row]; ``draws`` (a
+    drawing head), a top-p row's draw's: CANDX every rank's candidate lists
+    [copy][source rank][row], this rank's CAND (a helper's list [CTA]) and GO
+    ([row]) (``top_p_candidates``); H1 / H2, every rank's level-1 / level-2
+    records [copy][source rank][row], this rank's L1 / L2 (a helper's records
+    [CTA]) and B1 ([row]) (``top_p_scan``). A launch's copy of a region peers
+    push into is its tag's parity. Every rank's regions are put into by the
+    ``tp`` ranks, this rank's by this rank alone."""
     cand, candx, go = top_p_candidates.region_pairs(tasks, max_rows, tp)
     h1, h2 = top_p_scan.region_pairs(max_rows, tp)
     l1, l2, b1 = top_p_scan.local_pairs(tasks, max_rows)
+    W = Writers
     sizes = [
-        ("candx", 2 * candx), ("cand", cand), ("go", go),
-        ("h1", 2 * h1), ("h2", 2 * h2), ("l1", l1), ("l2", l2), ("b1", b1),
+        ("candx", 2 * candx, W.GROUP), ("cand", cand, W.SELF), ("go", go, W.SELF),
+        ("h1", 2 * h1, W.GROUP), ("h2", 2 * h2, W.GROUP), ("l1", l1, W.SELF),
+        ("l2", l2, W.SELF), ("b1", b1, W.SELF),
     ]  # fmt: skip
-    return pair_layout(
+    return PeerLayout(
         [
-            ("hxr", max_rows),
-            ("mtop", max_rows * tasks * 2),
-            ("mrank", 2 * tp * max_rows * 2),
-            *((name, n if draws else 0) for name, n in sizes),
-        ]
+            ("hxr", max_rows, W.SELF),
+            ("mtop", max_rows * tasks * 2, W.SELF),
+            ("mrank", 2 * tp * max_rows * 2, W.GROUP),
+            *((name, n if draws else 0, writers) for name, n, writers in sizes),
+        ],
+        {W.SELF: 1, W.GROUP: tp},
     )
 
 
@@ -393,7 +394,7 @@ def picks(c):
     task_bests(c)
     c["stamp"]("task_best")
     if c["t"] < p.rows:
-        va.rank_reduce(c, c["t"], p.tasks, p.max_rows, p.tp, p.a_best)
+        va.rank_reduce(c, c["t"], p.tasks, p.max_rows, p.a_best)
     c["stamp"]("rank_best")
     if const_expr(p.rq):  # noqa: SIM102 (traced)
         if c["t"] < p.rows * p.helpers:
@@ -426,8 +427,7 @@ def draw_params(c):
 def build_lm_head(key: LmHeadBuild):
     keyed = key_tuple(key, SOURCES)
     draws = key.rq > 0
-    layout = peer_layout(key.max_rows, key.tasks, key.tp, draws)
-    peer = {name: off for name, (off, _) in layout.items()}
+    peer = peer_layout(key.max_rows, key.tasks, key.tp, draws)
     # one copy's bytes of each two-copy region
     mrank_copy = key.tp * key.max_rows * 2 * 8
     h1_copy, h2_copy = (8 * n for n in top_p_scan.region_pairs(key.max_rows, key.tp))
@@ -463,8 +463,8 @@ def build_lm_head(key: LmHeadBuild):
         def copies(region, copy_bytes):
             """This rank's and every rank's ``region``, the launch's copy."""
             at = fx.Int64(parity * fx.Int32(copy_bytes))
-            own = shift(preg(sym, peer[region], region), at)
-            fan = [shift(preg(b, peer[region], region), at) for b in bases]
+            own = shift(preg(sym, peer, region), at)
+            fan = [shift(preg(b, peer, region), at) for b in bases]
             return own, fan
 
         mrank, mrank_fan = copies("mrank", mrank_copy)
@@ -477,10 +477,10 @@ def build_lm_head(key: LmHeadBuild):
             },
             "r_w": rsrc(w, key.vocab * key.hidden * 2),
             "mb": Mailbox.of_launch(launch_tag),
-            "hxr": preg(sym, peer["hxr"], "hxr"),
+            "hxr": preg(sym, peer, "hxr"),
             "draw_tag": draw_tag, "rank": rank, "first": rank * key.vocab,
             "best": [None] * key.chunks,
-            "mtop": preg(sym, peer["mtop"], "mtop"),
+            "mtop": preg(sym, peer, "mtop"),
             "mrank": mrank, "mrank_fan": mrank_fan,
         }  # fmt: skip
         if const_expr(draws):
@@ -489,7 +489,7 @@ def build_lm_head(key: LmHeadBuild):
             c["h2"], c["h2_fan"] = copies("h2", h2_copy)
             c["candx"], c["candx_fan"] = copies("candx", candx_copy)
             for region in ("l1", "l2", "b1", "cand", "go"):
-                c[region] = preg(sym, peer[region], region)
+                c[region] = preg(sym, peer, region)
             draw_params(c)
         c["stamp"] = lambda k: stamp(key.timeline, tls, tid, TL_POINTS.index(k))
         if const_expr(key.norm):

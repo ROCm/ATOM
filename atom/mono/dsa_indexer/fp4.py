@@ -10,8 +10,9 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
 from atom.model_ops.indexer.layout import fp4_cache_byte, fp4_scale_byte
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP4, mfma_scaled
-from atom.mono.device.ops import CM_DEV, butterfly, rsrc, traced, xshfl
+from atom.mono.device.ops import CM_DEV, rsrc, traced, xshfl
 from atom.mono.dsa_indexer.fp4_plan import e2m1_magnitude
 
 MIN_AMAX = 6.0 * 2.0**-126
@@ -41,7 +42,7 @@ def store_key(c, slot, y):
     data = rsrc(a["cache"] + fx.Int64(page) * fx.Int64(sh.block_bytes))
     scales = rsrc(a["cache_scale"] + fx.Int64(page) * fx.Int64(sh.scale_block_bytes))
     for i in range_constexpr(2):
-        amax = butterfly(abs(y[i]), (1, 2, 4, 8, 16), fx.max)
+        amax = lane_amax(abs(y[i]), 32)
         code, inv = scale(amax)
         nibble = e2m1(y[i] * inv)
         partner = xshfl(nibble, 1)
@@ -66,7 +67,7 @@ def store_query(c, task, lane, x0, x1):
     """Internal query scratch keeps its 128-byte head stride: 64 packed bytes
     followed by four natural-order scale bytes. This is not an external ABI."""
     sh = c["shape"]
-    amax = butterfly(fx.max(abs(x0), abs(x1)), (1, 2, 4, 8), fx.max)
+    amax = lane_amax(fx.max(abs(x0), abs(x1)), 16)
     code, inv = scale(amax)
     out = rsrc(c["iq8"])
     bo.buffer_store(

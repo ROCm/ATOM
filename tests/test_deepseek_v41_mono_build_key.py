@@ -42,7 +42,8 @@ BUILDS = {
         k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
         {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "tp": 2,
          "timeline": True, "diag_off": DIAG, "tok_par": True, "kv_fp8": True,
-         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5, "staged_answer": True},
+         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5, "staged_answer": True,
+         "attn_mla_rowgroup": True},
     ),
     "k2b": (
         k2b.build_moe, k2b.ABI, MoeBuild(tokens=6, tp=1),
@@ -57,7 +58,8 @@ BUILDS = {
          "topk": 3, "tp": 2, "timeline": True, "diag_off": DIAG, "ug_groups": 1,
          "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
-         "block_rows": 5, "staged_answer": True},
+         "block_rows": 5, "staged_answer": True,
+         "experts_mega": True, "attn_mla_rowgroup": True},
     ),
     "cg": (
         # taps a settle's pushes fill whole waves with (``ColGatherBuild``)
@@ -79,12 +81,13 @@ BUILDS = {
         dh.DraftHeadBuild(requests=1, positions=5, vocab=2048, hidden=4096, rank_r=256),
         {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
          "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True, "eps": 1e-5,
-         "confidence": True, "timeline": True},
+         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
     ),
     "dc": (
         dc.build_draft_ctx, dc.ABI,
         dc.DraftCtxBuild(rows=6, tp=8, mnorm_eps=1e-20, kv_eps=1e-20),
-        {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6},
+        {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6, "ep": 2,
+         "moe_tp": 2},
     ),
 }  # fmt: skip
 CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)]
@@ -107,6 +110,27 @@ def cache(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture(scope="module")
+def base_entries(tmp_path_factory):
+    """(build, key) -> the cache entries its compile writes into a cache of its
+    own, each key compiled once a module: an entry is named by its key alone
+    (relative to the cache), the same in every cache."""
+    entries = {}
+
+    def of(build, key):
+        if (build, key) not in entries:
+            own = tmp_path_factory.mktemp(f"base_{build}")
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("ARCH", "gfx950")
+                mp.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(own))
+                _compile(build, key)
+            entries[build, key] = _entries(own)
+            assert len(entries[build, key]) == 1, entries[build, key]
+        return entries[build, key]
+
+    return of
+
+
 @pytest.mark.parametrize("build", sorted(BUILDS))
 def test_every_field_is_listed(build):
     _, _, base, other = BUILDS[build]
@@ -122,7 +146,7 @@ def test_a_rebuild_hits_the_cache(cache, build):
 
 
 @pytest.mark.parametrize(("build", "name"), CASES)
-def test_one_field_changed_is_a_new_binary(cache, build, name):
+def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     _, _, base, other = BUILDS[build]
     if (build, name) in (("dh", "eps"), ("dh", "confidence")):
         # the epsilon is code only in a build that makes its rows, and the
@@ -134,6 +158,12 @@ def test_one_field_changed_is_a_new_binary(cache, build, name):
             base, index_fp4=True, index_mfma=True, index_bound_max=65536, tp=4
         )
         assert base.index_split
+    if name == "experts_mega":
+        # MegaMoE is expert parallel (``LayerPostBuild.experts_mega``)
+        base = dataclasses.replace(base, ep=8)
+    if build in ("dh", "dc") and name in ("ep", "moe_tp"):
+        # the MoE's ranks under DP attention: attention TP 1 (``PeerKey.of``)
+        base = dataclasses.replace(base, tp=1)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)
@@ -142,9 +172,9 @@ def test_one_field_changed_is_a_new_binary(cache, build, name):
             "a draft block's rows are code only in the layer kernel's attention "
             "(``kernels.layer``), whose builds this test does not compile"
         )
-    _compile(build, base)
     _compile(build, dataclasses.replace(base, **{name: other[name]}))
-    assert len(_entries(cache)) == 2
+    changed = _entries(cache)
+    assert len(changed) == 1 and changed != base_entries(build, base)
 
 
 @pytest.mark.parametrize("build", ["k1", "k2a", "k2"])

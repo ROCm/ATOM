@@ -33,7 +33,7 @@ from dataclasses import dataclass
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.models.deepseek_v41.mono.kernels.attn_pre import (
@@ -44,12 +44,15 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     ld_bf8,
     lds_row,
 )
-from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg, sreg
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
+from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, rcp_pow2
+from atom.mono.device.lane_max import lane_amax
+from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.ops import (
     bf2_f32,
     bf16_round,
@@ -64,8 +67,8 @@ from atom.mono.device.ops import (
     traced,
     xshfl,
 )
-from atom.mono.device.ranks import peer_bases
-from atom.mono.device.sync import publish
+from atom.mono.device.ranks import group_view
+from atom.mono.device.sync import Mailbox, preg, publish, sreg
 from atom.mono.plan.arith import pick
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
@@ -106,10 +109,19 @@ class DraftCtxBuild:
     tp: int
     mnorm_eps: float
     kv_eps: float
+    # the deployment's MoE ranks under DP attention (``PeerKey.of``): the peer
+    # layout's, every rank's rows
+    ep: int = 1
+    moe_tp: int = 1
 
     def __post_init__(self):
         assert self.rows > 0 and self.tp in (1, 2, 4, 8)
         assert self.groups % SETS == 0
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``)."""
+        return PeerKey.of(self.rows, self.tp, self.ep, self.moe_tp)
 
     @property
     def cols(self) -> int:
@@ -205,8 +217,7 @@ def _mx_words(vs):
     amax = fx.Float32(0.0)
     for v in vs:
         amax = fx.max(amax, abs(v))
-    code = code_ceil(fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX))
-    inv = rcp_pow2(code)
+    code, inv = quantize_fp8_code(amax)
     words = [
         fp8_pack4(*[clamp_fp8(vs[4 * w + i] * inv) for i in range(4)])
         for w in range(len(vs) // 4)
@@ -352,8 +363,7 @@ def mnorm(c, t):
     for y in ys:
         amax = fx.max(amax, abs(y))
     amax = fx.max(amax, xshfl(amax, 1))
-    code = code_ceil(fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX))
-    inv = rcp_pow2(code)
+    code, inv = quantize_fp8_code(amax)
     words = [
         fp8_pack4(*[clamp_fp8(ys[4 * k + i] * inv) for i in range(4)]) for k in range(4)
     ]
@@ -466,11 +476,8 @@ def kvrow(c, t):
         amax = fx.Float32(0.0)
         for v in e:
             amax = fx.max(amax, abs(v))
-        amax = butterfly(amax, (1, 2), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        inv = rcp_pow2(code)
+        amax = lane_amax(amax, 4)
+        code, inv = quantize_fp8_code(amax)
         words = [
             fp8_pack4(*[clamp_fp8(e[4 * h + i] * inv) for i in range(4)])
             for h in range(2)
@@ -499,8 +506,10 @@ def kvrow(c, t):
 def build_draft_ctx(key: DraftCtxBuild):
     keyed = key_tuple(key, SOURCES)
     regions = {r: off for r, (off, _) in scratch_layout(key.rows, key.tp).items()}
-    cx_off = peer_offsets(key.rows, Dims(key.tp))["cx"]
-    name = kernel_symbol("v41_draft_ctx", s=key.rows, tp=key.tp)
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
+    marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    name = kernel_symbol("v41_draft_ctx", s=key.rows, tp=key.tp, **marks)
     wkv_words = lds_row(WKV_SLICE_STEPS * KSTEP // 4)
     wkv_codes = lds_row(WKV_SLICE_STEPS * KSTEP // 32)
     assert RG * (wkv_words + wkv_codes) <= RG * (key.x_words + key.x_codes)
@@ -523,14 +532,11 @@ def build_draft_ctx(key: DraftCtxBuild):
         smem = fx.SharedAllocator().allocate(Smem).peek()
         lds = smem.words.ptr
         xsl = lds + RG * key.x_words
-        if const_expr(key.tp == 1):
-            dsts = [preg(sym, cx_off, "cx")]
-        else:
-            bases = peer_bases(peers, key.tp)
-            dsts = [preg(bases[r], cx_off, "cx") for r in range(key.tp)]
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
+        dsts = [preg(base, peer, "cx") for base in bases]
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
-            "rank": rank if key.tp > 1 else fx.Int32(0),
+            "rank": rank,
             "xl": lds, "xsl": xsl,
             "red": fx.recast_iter(fx.Float32, lds + RG * (key.x_words + key.x_codes)),
             "args": {
@@ -548,7 +554,7 @@ def build_draft_ctx(key: DraftCtxBuild):
             "pf": sreg(scratch, regions["pf"], "pf"),
             "hf": sreg(scratch, regions["hf"], "hf"),
             "wf": sreg(scratch, regions["wf"], "wf"),
-            "cx": preg(sym, cx_off, "cx"), "cx_dsts": dsts,
+            "cx": preg(sym, peer, "cx"), "cx_dsts": dsts,
             "kx_words": wkv_words, "kx_codes": wkv_codes,
         }  # fmt: skip
         cta = fx.block_idx.x

@@ -899,6 +899,11 @@ def _bitwise_equal(a, b):
     return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+def _gather_rows(table, ids):
+    """`table[ids]` through the bytes: CPU indexing has no FP8 kernel."""
+    return table.view(torch.uint8)[ids].view(table.dtype)
+
+
 @pytest.fixture
 def fake_pin(monkeypatch):
     """`pin_rows` as copies into fresh host memory; `fail_at` refuses one
@@ -941,7 +946,9 @@ def test_shard_addresses_find_every_row(fake_pin, dtype):
     assert host.on_host
     assert host.pinned_bytes == table.nbytes
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), table[ids])
+    assert _bitwise_equal(
+        _follow(bases, ids, 0, TABLE_ROWS, dtype), _gather_rows(table, ids)
+    )
 
 
 @pytest.mark.parametrize("fail_at", [1, 4])
@@ -956,7 +963,9 @@ def test_refused_page_lock_moves_the_table_to_device_memory(fake_pin, fail_at):
     # Shards after the refusal are not offered for page-locking at all.
     assert fake_pin.calls == fail_at
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, table.dtype), table[ids])
+    assert _bitwise_equal(
+        _follow(bases, ids, 0, TABLE_ROWS, table.dtype), _gather_rows(table, ids)
+    )
 
 
 # ---- GPU: the kernel against the HBM embedding it replaces -----------------

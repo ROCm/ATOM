@@ -64,7 +64,7 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf2_f32,
     bf16_pair,
     bf16_round,
-    fresh,
+    pin_v,
     rsqrt_rn_pos,
     rsrc,
     spin_pause,
@@ -818,7 +818,7 @@ def _torch_issue(k, p, units, st):
     access). A channel: one poll attempt (``_attempt``; the other waves repeat the last unit),
     settled by :func:`_direct_rstds`."""
     # the selects in VGPRs (SGPRs bind in composed programs)
-    wave, lane = fresh(k.wave), fresh(k.lane)
+    wave, lane = pin_v(k.wave), pin_v(k.lane)
 
     def word(u):
         r, m = u
@@ -861,7 +861,7 @@ def _direct_rstds(k, p, tws, landed=False):
 
         # lane / wave through opaque copies: masks on k.lane / k.wave would be hoisted to the
         # kernel top and hold SGPR pairs across every stage
-        lane, wave = fresh(k.lane), fresh(k.wave)
+        lane, wave = pin_v(k.lane), pin_v(k.wave)
         # the unit's vectors, in order
         part = torch_thread_sum(squares, 256 * len(tw), 64, lane, 0)
         live = wave < len(units)
@@ -881,7 +881,7 @@ def _direct_post(k, p):
     ms = p.sum_lanes // 64
     if ms == 1:
         return None
-    out, lane = [], fresh(k.lane)
+    out, lane = [], pin_v(k.lane)
     for r in range(p.rows):
         parts = [
             fx.Float32(fx.ptr_load(k.ldsf + (p.xch + (r * ms + m) * 64 + lane)))
@@ -936,7 +936,7 @@ def _lds_vectors(k, p, units):
     """``_torch_issue``'s vectors from the landed stream in LDS: wave ``i``'s unit ``units[i] = (row, m)``, torch's
     thread ``lane + 64 m``: vectors ``lane + 64 m + sum_lanes j`` (2 words each; the other waves read the last unit).
     """
-    wave, lane = fresh(k.wave), fresh(k.lane)
+    wave, lane = pin_v(k.wave), pin_v(k.lane)
 
     def word(u):
         r, m = u
@@ -986,7 +986,7 @@ def _normalize_lds(k, p, rows, gw, st, publish, rstds):
 def _down_task(k, p, fmt, blk, s):
     st, part = s // p.split, s % p.split
     # masks on it are not CSE'd with other stages' and held across them
-    lane = fresh(k.lane)
+    lane = pin_v(k.lane)
     # 1. the weights first, then the gamma, the rows' first group and (a plain source) the waves'
     # own loads of their rows in torch's layout for the norm's sums (vmcnt is in order)
     units = _down_units(k, p, fmt, blk, s)
@@ -1078,7 +1078,7 @@ def _down_task(k, p, fmt, blk, s):
 @traced
 def _red_store(k, p, accs):
     """Wave partials -> LDS [wave][row group][row][16] f32 (useful lanes only)."""
-    n = fresh(k.lane) % 16
+    n = pin_v(k.lane) % 16
     if n < p.rows:
         for gl in range_constexpr(len(accs)):
             off = ((k.wave * p.g + gl) * p.rows + n) * 16 + (k.lane // 16) * 4
@@ -1131,7 +1131,7 @@ def _put_part_inj(k, p, ok, s, n, c0, tot):
 
 
 def _up(k, t, p):
-    lane, wave = fresh(k.lane), k.wave  # (see _down_task)
+    lane, wave = pin_v(k.lane), k.wave  # (see _down_task)
     j = lane // 16
     n = fx.min(lane % 16, fx.Int32(p.rows - 1))
     # this wave's row groups (stream, half) and their weights; the lane's stream / gamma words

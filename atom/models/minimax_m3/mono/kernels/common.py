@@ -21,6 +21,7 @@ from atom.model_ops.minimax_m3.nvfp4_pages import (
     head_regions,
     kv_page_bytes,
 )
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP8_MAX, fp4_pack2
 from atom.mono.device.ops import butterfly, hw_rcp, traced
 
@@ -122,7 +123,7 @@ def nvfp4_quant16(vals, gs):
     am = fmath.absf(vals[0])
     for v in vals[1:]:
         am = fx.max(am, fmath.absf(v))
-    am = butterfly(am, (2, 1), fx.max)
+    am = lane_amax(am, 4)
     sf = fx.min(
         (am * fx.Float32(_NVFP4_RCP6)) * (fx.Float32(1.0) / gs), fx.Float32(448.0)
     )

@@ -8,14 +8,18 @@
 runtime model's own forward dispatches to its compiled graphs (``runtime``);
 mono routing sits outside them, before any compiled code runs.
 
-The configuration is checked once (``config.config_refusal``). A target step
-is then routed only when it is a decode (a DSpark verify of any length a
-request, or a token a request) of up to ``MAX_ROWS`` rows (a graph's padding
-rows included), however many requests they are and however they split them.
-The DSpark draft model is wrapped the same way (``MonoDraftModel``): its block backbone of
-up to ``MAX_REQUESTS`` requests runs on ``draft_runner``, after a prefill as
-after a decode. Every per-step input read is TP-uniform: the kernels wait on
-every peer rank, so ranks that disagreed would wait on each other for ever (a
+The configuration is checked once (``config.config_refusal``: the premises
+mono's two paths share; after the hi decision ``config.atom_refusal``: ATOM's
+kernels' own) and the deployment's plans made once at install (``runner.target_plan``,
+``draft_runner.draft_plan``), each handed to its routing wrapper and its
+runner. A target step is then routed only when it is a decode (a DSpark verify
+of any length a request, or a token a request) of up to the plan's
+``max_rows`` rows (a graph's padding rows included), however many requests
+they are and however they split them. The DSpark draft model is wrapped the
+same way (``MonoDraftModel``): its block backbone of as many requests as its
+plan's ``max_rows`` holds runs on ``draft_runner``, after a prefill as after a
+decode. Every per-step input read is TP-uniform: the kernels wait on every
+peer rank, so ranks that disagreed would wait on each other for ever (a
 per-rank flag such as ``is_dummy_run`` must never gate this).
 """
 
@@ -26,14 +30,9 @@ from torch import nn
 
 from atom.model_ops.verify_head import VerifyHead
 from atom.models.deepseek_v41.mono import hi_gate
-from atom.models.deepseek_v41.mono.config import (
-    MAX_MOE_ROWS,
-    MAX_REQUESTS,
-    MAX_ROWS,
-    config_refusal,
-)
-from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner
-from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner
+from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
+from atom.models.deepseek_v41.mono.draft_runner import DraftMonoRunner, draft_plan
+from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner, target_plan
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
@@ -42,27 +41,25 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
-def step_supported(rows: int, embeds: bool = False, dp_ranks: int = 0) -> bool:
-    """Is this forward a decode step of ``rows`` rows, up to ``MAX_ROWS``
-    (``embeds``: its input embeddings given, not its ids: no)? Its width,
-    not the scheduled request count: a captured graph's width is the one
-    its replays run, while the scheduled count differs from replay to replay.
+def step_supported(rows: int, plan, embeds: bool = False) -> bool:
+    """Is this forward a decode step of ``rows`` rows, up to ``plan``'s
+    (``build_plan.StepPlan``) ``max_rows`` (``embeds``: its input embeddings
+    given, not its ids: no)? Its width, not the scheduled request count: a
+    captured graph's width is the one its replays run, while the scheduled
+    count differs from replay to replay.
 
-    Under DP attention over ``dp_ranks`` ranks every rank runs its own requests
-    (an idle one a dummy step), and the MoE spans them all: a step is mono on
-    every rank or on none, of up to ``MAX_MOE_ROWS / dp_ranks`` rows a rank
-    (the MoE's widest step their sum) and ``MAX_ROWS`` at most. It is only
-    when no rank prefills
+    Under DP attention (the plan's ``dp`` ranks) every rank runs its own
+    requests (an idle one a dummy step), and the MoE spans them all: a step is
+    mono on every rank or on none. It is only when no rank prefills
     (``running_tokens_are_unified``, agreed across DP); then every rank's width
     is the agreed ``running_tokens``, and an idle rank's step, requests or
     none, is a decode as well."""
-    max_rows = min(MAX_ROWS, MAX_MOE_ROWS // dp_ranks) if dp_ranks else MAX_ROWS
-    if embeds or not 0 < rows <= max_rows:
+    if embeds or not 0 < rows <= plan.max_rows:
         return False
     fwd = get_forward_context()
     if fwd.context is None or fwd.context.is_prefill or fwd.ubatch_slices is not None:
         return False
-    if dp_ranks and not fwd.context.running_tokens_are_unified:
+    if plan.dp > 1 and not fwd.context.running_tokens_are_unified:
         return False
     md = fwd.attn_metadata
     step = getattr(md, "step", None)
@@ -99,9 +96,7 @@ class MonoDecodeModel(nn.Module):
         self,
         model: nn.Module,
         drafter,
-        max_model_len: int,
-        index_fp4: bool,
-        dp_ranks: int,
+        plan,
         outputs,
         sampling,
         draft_context: bool = True,
@@ -109,21 +104,16 @@ class MonoDecodeModel(nn.Module):
         super().__init__()
         self.model = model
         self._drafter = drafter
-        # DP attention's ranks, 0 without it (``step_supported``)
-        self._dp_ranks = dp_ranks
+        # the deployment's plan (``target_plan``): the steps routed
+        # (``step_supported``) and the runner's builds
+        self._plan = plan
         # created on its first eligible step (``LazyRunner``); ``sampling``
         # None and ``draft_context`` False: an owner that neither verifies
         # through the mono LM head nor writes the draft's context through
         # ``write_context`` (``V41MonoDecodeRunner``)
         self._mono = LazyRunner(
             lambda: V41MonoDecodeRunner(
-                model,
-                drafter,
-                max_model_len,
-                index_fp4,
-                outputs,
-                sampling,
-                draft_context,
+                model, drafter, plan, outputs, sampling, draft_context
             ),
             "V4.1 mono decode",
         )
@@ -134,7 +124,7 @@ class MonoDecodeModel(nn.Module):
         the decision ``forward`` takes, which the step's head and the draft's
         context write take again after it (a replayed graph does not call
         ``forward``)."""
-        return step_supported(rows, embeds, self._dp_ranks) and self._mono.ready(rows)
+        return step_supported(rows, self._plan, embeds) and self._mono.ready(rows)
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         if self.serves_step(input_ids.numel(), inputs_embeds is not None):
@@ -171,27 +161,24 @@ class MonoDecodeModel(nn.Module):
 
 
 class MonoDraftModel(nn.Module):
-    """The loaded DSpark draft model, with the block backbone of up to
-    ``MAX_REQUESTS`` requests at the full block width routed to mono (every
-    batch size up to it is captured, so a replay's requests are all real). The
-    call is inside ``DraftGraph``'s recording, so the runner binds on the first
-    such call outside one (the graph's warmup).
+    """The loaded DSpark draft model, with the block backbone of as many
+    requests as its plan's (``draft_plan``) ``max_rows`` holds at the full
+    block width routed to mono (every batch size up to it is captured, so a
+    replay's requests are all real). The call is inside ``DraftGraph``'s
+    recording, so the runner binds on the first such call outside one (the
+    graph's warmup).
 
-    Under DP attention over ``dp_ranks`` ranks the requests are the agreed
-    padded batch (``DSparkProposer`` stages the anchors at ``running_bs``,
-    an idle rank's as padding), the same on every rank, of up to
-    ``MAX_REQUESTS`` a rank while the MoE's rows over every rank stay within
-    ``MAX_MOE_ROWS``."""
+    Under DP attention the requests are the agreed padded batch
+    (``DSparkProposer`` stages the anchors at ``running_bs``, an idle rank's as
+    padding), the same on every rank, the plan's ``max_rows`` a rank keeping
+    the MoE's rows over every rank within its widest build
+    (``build_plan.widest_step``)."""
 
-    def __init__(self, draft: nn.Module, dp_ranks: int = 0) -> None:
+    def __init__(self, draft: nn.Module, plan) -> None:
         super().__init__()
         self.model = draft
-        self._max_requests = (
-            min(MAX_REQUESTS, MAX_MOE_ROWS // (dp_ranks * draft.block_size))
-            if dp_ranks
-            else MAX_REQUESTS
-        )
-        self._mono = LazyRunner(lambda: DraftMonoRunner(draft), "V4.1 mono draft")
+        self._max_requests = plan.max_rows // plan.block_rows
+        self._mono = LazyRunner(lambda: DraftMonoRunner(draft, plan), "V4.1 mono draft")
         # the last block's backbone ran on the mono kernels: its head may too
         # (a pass's head follows its backbone, recorded or not)
         self._served = False
@@ -269,6 +256,14 @@ def install_mono_decode(
         logger.info("V4.1 mono decode off: %s", why)
         return model
     dp_ranks = dp_attention_ranks(atom_config)
+    draft = None
+    if drafter is not None and hasattr(drafter.model, "block_backbone"):
+        draft = drafter.model
+    # the deployment's plans, a derivation (no refusal): ATOM's runners refuse
+    # when they bind, on their first eligible step, and the hi path decides on
+    # its own (``hi_gate``)
+    plan = target_plan(model, drafter, atom_config)
+    drafted = None if draft is None else draft_plan(draft, atom_config)
     # The decoder layers on the high-interactivity monokernels where they serve
     # this deployment (``hi_gate``: ATOM_DSV41_MONO_HI, "auto" by default); any
     # other takes ATOM's mono decode below, unchanged.
@@ -279,23 +274,26 @@ def install_mono_decode(
         from atom.models.deepseek_v41.mono.hi_dispatch import install_hi
 
         try:
-            return install_hi(model, atom_config, drafter, metadata_builder, dp_ranks)
+            return install_hi(
+                model, atom_config, drafter, metadata_builder, plan, drafted
+            )
         except MonoUnsupported as why:
             if hi_gate.mode() == "1":
                 raise
             hi_gate.log_once(logging.INFO, "V4.1 mono hi off: %s", why)
-    draft = None
-    if drafter is not None and hasattr(drafter.model, "block_backbone"):
-        draft = drafter.model = MonoDraftModel(drafter.model, dp_ranks)
+    why = atom_refusal(atom_config)
+    if why is not None:
+        logger.info("V4.1 mono decode off: %s", why)
+        return model
+    if draft is not None:
+        draft = drafter.model = MonoDraftModel(draft, drafted)
     # the forward's output buffer and the step's staged sampling (one slot:
     # mono refuses pipeline parallel, whose forward_vars ring would swap them)
     staged = metadata_builder.model_runner.forward_vars
     decoder = MonoDecodeModel(
         model,
         drafter,
-        atom_config.max_model_len,
-        atom_config.index_cache_dtype == "fp4",
-        dp_ranks,
+        plan,
         staged["outputs"],
         (staged["temperatures"].gpu, staged["top_ps"].gpu),
     )

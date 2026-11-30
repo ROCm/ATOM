@@ -109,11 +109,12 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf_lo,
     butterfly,
     fp8_pack4,
-    fresh,
-    fresh_s64,
     hw_rsq,
+    lane_amax,
     lane_gather,
     ld_i32,
+    pin_s64,
+    pin_v,
     readlane,
     rsrc,
     traced,
@@ -470,7 +471,7 @@ class GDNPlan:
 def _arg(k, name):
     """Pointer-table entry ``name`` behind an opaque copy: its buffer descriptor is
     built at the use, not hoisted out of the task loop and held in SGPRs."""
-    return fresh_s64(k.args[name])
+    return pin_s64(k.args[name])
 
 
 def _mbox(k, region):
@@ -478,7 +479,7 @@ def _mbox(k, region):
     (``mailbox.res``) holds only its base (every other field kept: a dual region's too).
     """
     a = k.mb[region]
-    return dataclasses.replace(a, base=fresh_s64(a.base))
+    return dataclasses.replace(a, base=pin_s64(a.base))
 
 
 def _dv(x, d: int):
@@ -1012,7 +1013,7 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     L = c.L
     g = _dv(lane, 16)
     n = _md(lane, 16)
-    wk = uniform(_dv(fresh(k.tid), WAVE))  # nwk == 8: K-group = wave
+    wk = uniform(_dv(pin_v(k.tid), WAVE))  # nwk == 8: K-group = wave
     kk0 = c.kpw * wk + c.steps * g
     v0 = task.s * c.vs + c.vw * n
     dec = fx.ptr_load(k.ldsf + (L["gt"] + 2 * t))
@@ -1078,7 +1079,7 @@ def _epilogue(c: GDNPlan, k, lane, nw, task: _Task, put=True, finish=True):
         am = fmath.absf(y[0])
         for e in range(1, 4):
             am = fx.max(am, fmath.absf(y[e]))
-        am = butterfly(am, (1, 2, 4), fx.max)
+        am = lane_amax(am, 8)
         code = e8m0_code(am)
         inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)  # 2^(127 - code)
         word = fp8_pack4(*[y[e] * inv for e in range(4)])
@@ -1216,7 +1217,7 @@ def _replay_loads(c: GDNPlan, k, slot, task: _Task):
     """Phase A, ReplaySSM: the cursor and the records a step can replay (``rmax``: k rows, u over this slice's
     columns, g), one word an item over the CTA's threads (staged into LDS by ``_records_to_lds``).
     """
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     h = ld_i32(_arg(k, "write_pos"), fx.max(slot, 0))
     got = []
     for r, (n, gword) in zip(_record_blocks(c, k, slot, task), _rec_items(c, task)):
@@ -1228,7 +1229,7 @@ def _replay_loads(c: GDNPlan, k, slot, task: _Task):
 
 def _records_to_lds(c: GDNPlan, k, got):
     """Phase B: the loaded record words into ``rec`` (k, then u, then g)."""
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     i, off = 0, c.L["rec"]
     for n in c.rec_words:
         for m in range(-(-n // THREADS)):
@@ -1374,7 +1375,7 @@ def _tail_replay(c: GDNPlan, k, wave, lane, st, nw, conv_slot, base, task: _Task
 def _task(c: GDNPlan, k, task: _Task):
     L = c.L
     S = c.spec
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     lane = _md(tid, WAVE)
     wave = uniform(_dv(tid, WAVE))
     wk = _md(wave, c.nwk)
@@ -1472,7 +1473,7 @@ def _task(c: GDNPlan, k, task: _Task):
     ba_parts = _ba_partials(c, k, task, wave, lane, bw)
     got = mb.poll(specs, k.tag)
     gpu.barrier()  # earlier tasks' LDS readers are done
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(len(got)):
         _store_unit(c, k.lds, tid + m * THREADS, got[m])
     _ba_store(c, k, _md(tid, WAVE), ba_parts)
@@ -1485,7 +1486,7 @@ def _task(c: GDNPlan, k, task: _Task):
     # this task's conv history is consumed (in LDS): the q / k writer may overwrite it
     hr = _mbox(k, f"{k.names['block']}.hr")
     _put_if(
-        fresh(k.tid) == 0,
+        pin_v(k.tid) == 0,
         hr,
         (task.b * c.vh + task.h) * c.splits + task.s,
         fx.Int32(1),
@@ -1496,7 +1497,7 @@ def _task(c: GDNPlan, k, task: _Task):
             # this slice's copy of the records is in LDS (before the barrier): slice 0 may now overwrite them
             rr = _mbox(k, f"{k.names['block']}.rr")
             _put_if(
-                fresh(k.tid) == 0,
+                pin_v(k.tid) == 0,
                 rr,
                 (task.b * c.vh + task.h) * c.splits + task.s,
                 fx.Int32(1),
@@ -1505,7 +1506,7 @@ def _task(c: GDNPlan, k, task: _Task):
         st, rbase = _replay_fold(c, k, st, rd_ssm, rec_h, task, kk0, v0)
 
     # (C) conv + SiLU, gates, the v window
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(len(taps)):
         _conv_if(c, k, tid + m * THREADS, taps[m])
     _gates_if(c, k, tid, a_log, dt_bias)
@@ -1521,11 +1522,11 @@ def _task(c: GDNPlan, k, task: _Task):
     gpu.barrier()  # the matmul reads q / k from cv
 
     # (D) state matmul + Gram
-    lane = _md(fresh(k.tid), WAVE)
+    lane = _md(pin_v(k.tid), WAVE)
     _matmul(c, k, st, wk, wc, lane)
     gpu.barrier()
     # (R) cross-wave reduction
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     for m in range(-(-(c.vs * -(-2 * S // 4)) // THREADS)):
         _reduce_if(c, k, tid + m * THREADS)
     # Gram items and the q diagonal start on the next wave boundaries (else at small S all
@@ -1537,7 +1538,7 @@ def _task(c: GDNPlan, k, task: _Task):
     _reduce_qdiag_if(c, k, tid - (-(-(g0 + gitems) // WAVE) * WAVE) % THREADS)
     gpu.barrier()
     # (S, W) the recurrence and the snapshots; wave 0 also (E, F)
-    lane = _md(fresh(k.tid), WAVE)
+    lane = _md(pin_v(k.tid), WAVE)
     if c.replay:
         _tail_replay(c, k, wave, lane, st, nw, cslot, rbase, task)
     elif c.exchange_first:

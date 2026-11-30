@@ -5,7 +5,8 @@
 Tracing a build (compile-only, no launch, no GPU needed with ``ARCH`` set) records
 its mailbox accesses (``atom.mono.plan.trace``); ``check_traced`` holds them to
 ``layout.mailbox_regions``. FlyDSL traces a build before it looks it up, so a
-build in its disk cache is traced too.
+build in its disk cache is traced too. Each build's whole-wave reductions are
+checked to run with the whole wave active (``atom.mono.runtime.full_wave``).
 
 Usage: python -m atom.models.minimax_m3.mono.contract [S ...]
 """
@@ -21,6 +22,7 @@ from atom.models.minimax_m3.mono.kernels.dense_post import (
 from atom.models.minimax_m3.mono.kernels.post_attn import K4_ABI, build_post_attn_kernel
 from atom.models.minimax_m3.mono.layout import dense_mailbox_regions, mailbox_regions
 from atom.mono.runtime.compile import check_traced
+from atom.mono.runtime.full_wave import check_full_wave
 
 
 def build_layer(
@@ -61,32 +63,39 @@ def check_build(
     attn_mxfp8: bool = False,
     fused_shared: bool = False,
 ) -> None:
-    """Trace ``build_layer`` and check its hand-offs; raises ``ContractError``."""
-    check_traced(
-        build_layer(
-            tokens,
-            index_heads,
-            fuse_k1,
-            index_topk,
-            kv_nvfp4,
-            index_nvfp4,
-            attn_mxfp8,
-            fused_shared,
-        ),
+    """Trace ``build_layer`` and check its hand-offs (``ContractError``) and its
+    whole-wave reductions (``runtime.full_wave``)."""
+    launcher = build_layer(
+        tokens,
+        index_heads,
+        fuse_k1,
+        index_topk,
+        kv_nvfp4,
+        index_nvfp4,
+        attn_mxfp8,
+        fused_shared,
+    )
+    record = check_traced(
+        launcher,
         K4_ABI,
         mailbox_regions(tokens, index_heads, fuse_k1, index_topk, fused_shared),
     )
+    check_full_wave(launcher, record.whole_wave_reductions)
 
 
 def check_dense_build(tokens: int) -> None:
-    """Trace ``build_dense`` and check its hand-offs; raises ``ContractError``."""
-    check_traced(build_dense(tokens), DENSE_POST_ABI, dense_mailbox_regions(tokens))
+    """Trace ``build_dense`` and check its hand-offs and whole-wave reductions."""
+    launcher = build_dense(tokens)
+    record = check_traced(launcher, DENSE_POST_ABI, dense_mailbox_regions(tokens))
+    check_full_wave(launcher, record.whole_wave_reductions)
 
 
 if __name__ == "__main__":
     sizes = [int(a) for a in sys.argv[1:]] or list(range(1, 17))
     both = (False, True)
     for s in sizes:
+        check_dense_build(s)
+        print(f"S={s} dense: contract holds")
         for ih in (1, TP):
             # indexer context parallelism reads fp8 index caches only
             nvfp4 = both if ih == 1 else (False,)

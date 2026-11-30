@@ -60,6 +60,7 @@ from atom.models.kimi_k3.mono.kernels.attention.kda import (
     TG,
 )
 from atom.mono.device import gemv, queue, route
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
     FP4,
     UNIT_SCALE,
@@ -81,7 +82,7 @@ from atom.mono.device.ops import (
     hw_rsq,
     kernel_symbol,
     ld_f32,
-    load_ptr64,
+    pin_v,
     popcount,
     row_sum,
     rsrc,
@@ -104,7 +105,13 @@ from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, publish, sreg
 from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import PAIR_BYTES, byte_layout, pair_layout
+from atom.mono.plan.layout import (
+    PAIR_BYTES,
+    PeerLayout,
+    Writers,
+    byte_layout,
+    pair_layout,
+)
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
 
@@ -302,8 +309,12 @@ def peer_pairs(s):
     }
 
 
-def peer_layout(s):
-    return pair_layout(peer_pairs(s).items())
+def peer_layout(s) -> PeerLayout:
+    """The peer regions (``peer_pairs``), every one put into by the TP ranks."""
+    return PeerLayout(
+        ((name, pairs, Writers.GROUP) for name, pairs in peer_pairs(s).items()),
+        {Writers.GROUP: TP},
+    )
 
 
 def peer_bytes(s):
@@ -1076,7 +1087,7 @@ def ug_tile(c, task, ops, first, count):
         row_sum(red, r, tt, waves=(2, 6)), row_sum(red, r, tt, waves=(3, 7))
     )
     v = situ_aiter(gv, uv)
-    amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
+    amax = lane_amax(abs(v), 32)
     code = e8m0_roundup(amax)
     gpu.barrier()
     fx.ptr_store(v, c["av"] + tid)
@@ -1595,8 +1606,10 @@ def stage_up(c, j, hs):
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
+        # computed here, not held from the kernel's entry (a VGPR through it)
+        here = pin_v(tid)
+        rp = here % (ROWS // 2)
+        tt = here // (ROWS // 2)
         w = fx.Int32(
             bo.buffer_load(
                 rsrc(c["shp"]),
@@ -1794,12 +1807,11 @@ def build(key: MoeBuild):
         else:
             mb = Mailbox(layer)
         bases = peer_bases(peers, TP)
-        own = load_ptr64(peers, rank)
+        own = bases[rank]
         peer = {}
         for region in PEER_REGIONS:
-            off = play[region][0]
-            peer[region] = [preg(b, off, region) for b in bases]
-            peer[region + "_own"] = preg(own, off, region)
+            peer[region] = [preg(b, play, region) for b in bases]
+            peer[region + "_own"] = preg(own, play, region)
         c = {
             "S": s,
             "tid": tid,

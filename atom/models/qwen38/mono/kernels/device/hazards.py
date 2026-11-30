@@ -8,20 +8,22 @@ for an exact overlap. Forwarding needs equal pass counts: ``v_mfma_f32_16x16x16_
 states between, never with 5. The writer may be in flight for the other wave of the SIMD too, so it shows only in
 some builds.
 
-``srcc_hazards(text)``: every MFMA of straight-line code whose srcC exactly overlaps the vDst of the latest MFMA of a
+``srcc_hazards(insns)``: every MFMA of straight-line code whose srcC exactly overlaps the vDst of the latest MFMA of a
 different opcode writing it, with fewer wait states between than ``GAPS`` (or ``UNKNOWN_GAP`` for a pair not in it).
 Each instruction counts one wait state, ``s_nop k`` k + 1 (a lower bound). Partial overlaps are LLVM's
 (GCNHazardRecognizer handles them); a writer in another basic block is not seen.
 """
 
 import re
+from collections.abc import Sequence
+
+from atom.mono.runtime.isa import Insn
 
 # (writer, reader) -> wait states the reader needs after the writer (measured: 16x16x32 bf16 -> 16x16x16 bf16, the
 # writer's passes - the reader's + 1)
 GAPS = {("v_mfma_f32_16x16x32_bf16", "v_mfma_f32_16x16x16_bf16"): 5}
 UNKNOWN_GAP = 18  # a pair not measured: the longest XDL op's passes + 2
 
-_INS = re.compile(r"^\s+([a-z_][a-z0-9_]*)\s*(.*?)\s*(?://\s*([0-9A-Fa-f]+):.*)?$")
 _RANGE = re.compile(r"^[va]\[(\d+):(\d+)\]$")
 
 
@@ -30,13 +32,10 @@ def _regs(op: str) -> tuple:
     return (op.strip()[0], int(m.group(1)), int(m.group(2))) if m else ()
 
 
-def srcc_hazards(text: str) -> list[str]:
-    """The hazards of a disassembly (``llvm-objdump -d``): one line each (address, writer, reader, wait states)."""
-    ins = []
-    for ln in text.splitlines():
-        m = _INS.match(ln)
-        if m:
-            ins.append((m.group(3) or "?", m.group(1), m.group(2)))
+def srcc_hazards(insns: Sequence[Insn]) -> list[str]:
+    """The hazards of a code object's instructions (``atom.mono.runtime.isa.disassemble``): one line each (address,
+    writer, reader, wait states)."""
+    ins = [(f"{i.addr:x}", i.op, i.args) for i in insns]
     out = []
     for i, (addr, mn, args) in enumerate(ins):
         if not mn.startswith("v_mfma"):

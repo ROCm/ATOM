@@ -9,6 +9,7 @@ import re
 
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, recording
+from atom.mono.runtime.isa import disassemble, launcher_code_objects, objdump_path
 from atom.process_env import scoped_env
 
 # the code object's kernel metadata (msgpack): a key, then its value. The
@@ -44,85 +45,70 @@ def compile_kernels(kernels) -> list:
     return [launcher for launcher, _ in kernels]
 
 
-def trace(launcher, abi) -> Record:
-    """``launcher``'s hand-offs, traced compile-only (no launch, no GPU needed
-    with ``ARCH`` set). FlyDSL traces a build before it looks it up, so a
-    build in its disk cache is traced too."""
+def compile_recorded(launcher, abi) -> Record:
+    """``launcher`` compiled without a launch, and what its trace recorded
+    (``plan.trace``: its hand-offs and its whole-wave reductions). FlyDSL
+    traces a build before it looks it up, so a build in its disk cache is
+    recorded too."""
     with recording() as rec:
         compile_kernels([(launcher, abi)])
+    return rec
+
+
+def trace(launcher, abi) -> Record:
+    """``launcher``'s hand-offs, traced compile-only (no launch, no GPU needed
+    with ``ARCH`` set); raises if no stage was traced."""
+    rec = compile_recorded(launcher, abi)
     if not rec.stages:
         raise RuntimeError("nothing traced")
     return rec
 
 
-def check_traced(launcher, abi, decls: list[RegionDecl]) -> None:
-    """``trace`` ``launcher`` and ``check`` its hand-offs against ``decls``;
-    raises ``plan.check.ContractError``."""
-    check(trace(launcher, abi), decls)
+def check_traced(launcher, abi, decls: list[RegionDecl]) -> Record:
+    """``trace`` ``launcher`` and ``check`` its hand-offs against ``decls``
+    (raises ``plan.check.ContractError``); returns the trace."""
+    rec = trace(launcher, abi)
+    check(rec, decls)
+    return rec
 
 
-def scratch_bytes(launcher) -> int:
+def used_scratch_bytes(launcher) -> int:
     """A compiled ``launcher``'s scratch (private segment) bytes a lane, the most
-    of its binaries: the code objects in FlyDSL's in-memory cache of the
-    ``@flyc.jit`` function (``_mem_cache``, each artifact's module text
-    ``_ir_text``: FlyDSL keeps no public handle on them). Raises if there is no
-    binary to read: an unread size must not pass for none."""
-    sizes = [
-        _note_uint(_code_object(artifact._ir_text), _RESOURCE_KEYS["scratch"])
-        for artifact in launcher._mem_cache.values()
-    ]
-    if not sizes:
-        raise RuntimeError(f"{launcher!r}: no compiled binary to read")
+    of its code objects (``isa.launcher_code_objects``: raises if there is none,
+    an unread size must not pass for none). A binary whose code never addresses
+    its private segment counts 0: LLVM can leave one that no instruction
+    touches (an SGPR spill slot whose spill code all went away, kept as a stack
+    object, and the emergency scavenging slot it brings). Only a scratch access
+    makes a dispatch depend on the scratch the runtime holds. Without the
+    disassembler a private segment counts as used."""
+    sizes = []
+    for elf in launcher_code_objects(launcher):
+        n = _note_uint(elf, _RESOURCE_KEYS["scratch"])
+        sizes.append(n if n and _addresses_scratch(elf) else 0)
     return max(sizes)
 
 
+def _addresses_scratch(elf: bytes) -> bool:
+    """Whether the code object's code has a scratch instruction (gfx9.4+
+    addresses its private segment through ``scratch_*`` alone: architected
+    flat scratch, and a mono kernel has no alloca a flat access could reach);
+    True without a disassembler."""
+    if objdump_path() is None:
+        return True
+    return any(insn.op.startswith("scratch_") for insn in disassemble(elf))
+
+
 def kernel_names(launcher) -> list[str]:
-    """The kernel name of each binary a compiled ``launcher`` holds: a mono
-    kernel's name spells its build's parameters."""
-    return [
-        _symbol(_code_object(artifact._ir_text))
-        for artifact in launcher._mem_cache.values()
-    ]
+    """The kernel name of each code object a compiled ``launcher`` holds: a
+    mono kernel's name spells its build's parameters."""
+    return [_symbol(elf) for elf in launcher_code_objects(launcher)]
 
 
 def launcher_resources(launcher) -> list[dict]:
-    """``kernel_resources`` of each binary a compiled ``launcher`` holds (its
-    ``_mem_cache``): what this process runs, unlike FlyDSL's disk cache, whose
-    entries do not say which source tree built them."""
-    return [
-        kernel_resources(_code_object(artifact._ir_text))
-        for artifact in launcher._mem_cache.values()
-    ]
-
-
-def _code_object(module_text: str) -> bytes:
-    """Read the first binary's first object through MLIR (Binary or Fatbin)."""
-    # Keep compiler imports lazy so host-only metadata readers need no FlyDSL.
-    from flydsl._mlir import ir
-    from flydsl._mlir.dialects import gpu
-
-    binaries = []
-
-    def visit(op):
-        # Preserve the legacy reader's first-binary selection. FlyDSL selects
-        # binaries by launch symbol; this reader has no launch-symbol argument.
-        if op.name == "gpu.binary" and not binaries:
-            objects = ir.ArrayAttr(op.attributes["objects"])
-            # Within that binary, keep the first object; do not try other targets.
-            binaries.append(gpu.ObjectAttr(objects[0]).object if len(objects) else None)
-        return ir.WalkResult.ADVANCE
-
-    with ir.Context() as ctx:
-        ctx.enable_multithreading(False)
-        ctx.load_all_available_dialects()
-        ir.Module.parse(module_text).operation.walk(visit)
-
-    if not binaries:
-        raise RuntimeError("no gpu.binary object in the compiled module")
-    binary = binaries[0]
-    if not isinstance(binary, (bytes, bytearray)) or not binary.startswith(b"\x7fELF"):
-        raise RuntimeError("gpu.binary does not contain an ELF code object")
-    return bytes(binary)
+    """``kernel_resources`` of each code object a compiled ``launcher`` holds
+    (its ``_mem_cache``): what this process runs, unlike FlyDSL's disk cache,
+    whose entries do not say which source tree built them."""
+    return [kernel_resources(elf) for elf in launcher_code_objects(launcher)]
 
 
 def kernel_resources(elf: bytes) -> dict:

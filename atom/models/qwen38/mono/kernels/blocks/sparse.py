@@ -89,11 +89,13 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf16_pair,
     bf16_round,
     fp8_pack4,
-    fresh,
-    fresh_s,
     global_load,
     hw_exp2,
+    lane_amax,
+    lane_max,
     ld_i32,
+    pin_s,
+    pin_v,
     rsrc,
     traced,
     uniform,
@@ -352,10 +354,10 @@ def _add(a, b):
     return a + b
 
 
-def _fresh_ctx(k):
+def _pinned_ctx(k):
     """lane / tid / wave behind opaque moves: derived math stays in the task."""
     return SimpleNamespace(
-        **dict(vars(k), lane=fresh(k.lane), tid=fresh(k.tid), wave=fresh_s(k.wave))
+        **dict(vars(k), lane=pin_v(k.lane), tid=pin_v(k.tid), wave=pin_s(k.wave))
     )
 
 
@@ -373,7 +375,7 @@ def list_len(c: _Cfg, n, s):
 
 
 def _attn(k, t, c: _Cfg):
-    _attn_body(_fresh_ctx(k), t, c)
+    _attn_body(_pinned_ctx(k), t, c)
 
 
 @traced
@@ -748,8 +750,8 @@ def _xchg_all(k, c: _Cfg, gbase, nvalid, dummy):
             ok0.select(got[q][0].bitcast(fx.Float32), fx.Float32(NEG)),
             ok1.select(got[q][1].bitcast(fx.Float32), fx.Float32(NEG)),
         )
-        for off in [o for o in (1, 2, 4, 8, 16, 32) if o < g]:
-            m = xred(m, off, fx.max)
+        if const_expr(g > 1):
+            m = lane_max(m, g)
         _lds_put(ldsf, c.gmax_off + fx.min(head, 15), m, live & (tid % g == 0), dummy)
     _lds_put(
         ldsf,
@@ -773,7 +775,7 @@ def _put_den(k, c: _Cfg, r, h, i, tid):
 
 
 def _merge(k, t, c: _Cfg):
-    _merge_body(_fresh_ctx(k), t, c)
+    _merge_body(_pinned_ctx(k), t, c)
 
 
 @traced
@@ -856,9 +858,7 @@ def _gate_mxfp8(k, c: _Cfg, attn, gate, e0, tid):
     a = bf16_round(attn)
     sig = bf16_round(fx.Float32(1.0) / (fx.Float32(1.0) + fmath.exp(-gate)))
     x = bf16_round(a * sig)
-    amax = fx.Float32(fmath.absf(x))
-    for o in range_constexpr(5):
-        amax = xred(amax, 16 >> o, fx.max)
+    amax = lane_amax(fmath.absf(x), 32)
     bits = amax.bitcast(fx.Int32)
     ex = (bits >> 23) & 0xFF
     code = ex - 8 + ((bits & 0x7FFFFF) > 0x600000).select(fx.Int32(1), fx.Int32(0))

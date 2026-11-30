@@ -2408,21 +2408,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         a1_scale = getattr(layer, "w13_input_scale", None)
         a2_scale = getattr(layer, "w2_input_scale", None)
-        moe_extra_args = {
-            "gate_mode": (
-                GateMode.INTERLEAVE.value
-                if self.is_guinterleave
-                else GateMode.SEPARATED.value
-            ),
-            "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
-        }
-        if self.fp8_activations:
-            moe_extra_args["quant_dtype_a"] = dtypes.fp8
-        if activation == ActivationType.Situv2:
-            moe_extra_args["beta"] = getattr(layer, "activation_situ_beta", None)
-            moe_extra_args["linear_beta"] = getattr(
-                layer, "activation_situ_linear_beta", None
-            )
+        moe_extra_args = self.fused_moe_extra_args(layer, activation)
         if herd_topk:
             moe_extra_args["herd_topk"] = herd_topk
             # Both _herd_routing routings fold the routed scale in.
@@ -2634,6 +2620,27 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             x_scale=x_scale,
             **shared_kwargs,
         )
+
+    def fused_moe_extra_args(
+        self, layer: torch.nn.Module, activation: ActivationType
+    ) -> dict:
+        """aiter ``fused_moe``'s method-specific arguments for this layer's
+        experts (``moe_extra_args``): the gate / up row layout, the SwiGLU
+        clamp, the activations' quant dtype, a Situv2 activation's betas."""
+        args = {
+            "gate_mode": (
+                GateMode.INTERLEAVE.value
+                if self.is_guinterleave
+                else GateMode.SEPARATED.value
+            ),
+            "swiglu_limit": getattr(layer, "swiglu_limit", 0.0),
+        }
+        if self.fp8_activations:
+            args["quant_dtype_a"] = dtypes.fp8
+        if activation == ActivationType.Situv2:
+            args["beta"] = getattr(layer, "activation_situ_beta", None)
+            args["linear_beta"] = getattr(layer, "activation_situ_linear_beta", None)
+        return args
 
     def _flydsl_herd_step(
         self, layer: torch.nn.Module, router_logits: torch.Tensor

@@ -38,7 +38,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS
+from atom.models.deepseek_v41.mono.config import MAX_MOE_BUILD_ROWS
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
@@ -51,9 +51,8 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import (
 )
 from atom.models.deepseek_v41.mono.kernels.attn_pre import shard_seam
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
-from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.models.deepseek_v41.mono.kernels.dims import SORT_NETS, Dims
 from atom.models.deepseek_v41.mono.kernels.index_score import await_candidates
-from atom.models.deepseek_v41.mono.kernels.mailbox import preg
 from atom.models.deepseek_v41.mono.kernels.moe import (
     moe_args,
     moe_context,
@@ -62,19 +61,25 @@ from atom.models.deepseek_v41.mono.kernels.moe import (
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import (
     EXPERTS,
-    SORT_NETS,
     TOPK,
     MoeBuild,
     route_shape,
 )
-from atom.models.deepseek_v41.mono.kernels.token_par import own_count
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    MOE_TAG0,
+    POST_TAG0,
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, rsrc, traced
-from atom.mono.device.ranks import peer_bases
-from atom.mono.device.stamps import stamp_begin, stamp_flush
-from atom.mono.device.sync import publish
+from atom.mono.device.ranks import group_view
+from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
+from atom.mono.device.sync import preg, publish
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.shard import own_count
 from atom.mono.runtime.abi import KernelAbi
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -126,11 +131,21 @@ class LayerPostBuild:
     block_rows: int = 0
     # ``AttnPostBuild.staged_answer``
     staged_answer: bool = False
+    # ``AttnPostBuild.attn_mla_rowgroup``: the attention core ``sparse_mla_rowgroup``'s unit,
+    # a stage of this launch
+    attn_mla_rowgroup: bool = False
+    # the whole MoE the original path's (``block.ffn`` on aiter MegaMoE, after
+    # this launch): this launch K2a and the FFN gates alone, its norm's rows
+    # the FFN's input (``ffn_normed``); no K2b region written (``scratch_bytes``)
+    experts_mega: bool = False
 
     def __post_init__(self):
         assert not (
             self.shard and (self.tok_par or self.dp_ranks > 1)
         ), "a seam is sharded by columns or rows"
+        assert not self.experts_mega or self.ep > 1, "experts_mega is expert parallel"
+        assert self.attn_sel or not self.index_bound_max, "window-only keys select none"
+        assert 1 <= self.moe_tokens <= MAX_MOE_BUILD_ROWS, self.moe_tokens
 
     @property
     def dp_ranks(self) -> int:
@@ -139,8 +154,19 @@ class LayerPostBuild:
         return self.ep * self.moe_tp if self.tp == 1 else 1
 
     @property
+    def peer_ranks(self) -> int:
+        """The ranks whose peer buffers the launch reads: the TP ranks, or
+        DP attention's (``PeerBuffer.check_ranks``)."""
+        return self.tp * self.dp_ranks
+
+    @property
     def moe_tokens(self) -> int:
         return self.tokens * self.dp_ranks
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``), both halves'."""
+        return PeerKey.of(self.tokens, self.tp, self.ep, self.moe_tp)
 
     @property
     def index_split(self) -> bool:
@@ -164,6 +190,7 @@ class LayerPostBuild:
             attn_sel=self.attn_sel,
             block_rows=self.block_rows,
             staged_answer=self.staged_answer,
+            attn_mla_rowgroup=self.attn_mla_rowgroup,
         )
         moe_diag = self.diag_off - moe_base(key_a) if self.diag_off >= 0 else -1
         key_b = MoeBuild(
@@ -183,37 +210,53 @@ class LayerPostBuild:
         return key_a, key_b
 
 
+# XRDY (a MoE row's normed row written, ``publish_x``) between K2a's regions
+# and K2b's, sized for the widest MoE build: an ``experts_mega`` step, which
+# writes no K2b region, zeroes none of K2b's (``scratch_bytes``)
+XRDY_BYTES = MAX_MOE_BUILD_ROWS * 8
+
+
 def moe_base(key_a) -> int:
-    """K2b's scratch offset: past K2a's regions, in a launch of its own as in
-    this one. Its regions are not all tagged pairs (the ug queue counts from
-    the step's clear), so none may lie under K1's or K2a's."""
-    return k2a.scratch_bytes(key_a)
+    """K2b's scratch offset: past K2a's regions and XRDY, in a launch of its
+    own as in this one. Its regions are not all tagged pairs (the ug queue
+    counts from the step's clear), so none may lie under K1's or K2a's."""
+    return k2a.scratch_bytes(key_a) + XRDY_BYTES
 
 
 # K2a's arguments, K2b's but its input (x: K2a's ``normed``), the shared tail
 _K2A = k2a.ABI.names[: k2a.ABI.names.index("scratch")]
 _K2B = [n for n in k2b.ABI.names[: k2b.ABI.names.index("scratch")] if n != "x"]
 ABI = KernelAbi(
-    (*_K2A, *_K2B, "scratch", "numa_word", "sym", "peers", "rank", "layer",
-     "moe_layer", "tl")
+    (*_K2A, *_K2B, "scratch", "numa_word", "sym", "peers", "rank", "layer", "tl")
 )  # fmt: skip
 
 
 def scratch_layout(key: LayerPostBuild) -> dict[str, tuple[int, int]]:
-    """K2a's regions, then K2b's and XRDY (a token's normed row written)."""
+    """K2a's regions, XRDY (a token's normed row written), then K2b's."""
     key_a, key_b = key.halves()
     out = dict(k2a.scratch_layout(key_a))
+    out["xrdy"] = (k2a.scratch_bytes(key_a), XRDY_BYTES)
     base = moe_base(key_a)
-    moe = k2b.scratch_layout(key_b)
-    for name, (off, n) in moe.items():
+    for name, (off, n) in k2b.scratch_layout(key_b).items():
         out[name] = (base + off, n)
-    end = base + sum(n for _, n in moe.values())
-    out["xrdy"] = (end, key.moe_tokens * 8)
     return out
 
 
 def scratch_bytes(key: LayerPostBuild) -> int:
+    """The scratch the launch writes: an ``experts_mega`` build's ends at
+    K2b's (laid out, never written)."""
+    if key.experts_mega:
+        return moe_base(key.halves()[0])
     return max(o + n for o, n in scratch_layout(key).values())
+
+
+def bind_pad_row(cb, kmeta):
+    """The MoE's pad test (``attn_post.pad_row`` of the step's ``kmeta``),
+    bound into its context: ``moe.stage_route`` routes a pad row to no expert.
+    The rank that routes a row decides: under TP every rank, each reading the
+    same window counts; where the routes are pushed (DP attention, token
+    parallel) the row's router, its id then every rank's."""
+    cb["pad_row"] = lambda t: k2a.pad_row(kmeta, t)
 
 
 @traced
@@ -248,8 +291,9 @@ def publish_x_tok_par(ca, cb, t):
 @traced
 def publish_x_dpa(ca, cb, t):
     """Token t of this rank's step (DP attention): row ``rank S + t`` of the
-    MoE's, K2a's ``normed`` row t (its pointer at the rank's first): ``push_x``."""
-    push_x(ca, cb, cb["rank"] * ca["S"] + t, t)
+    MoE's, its flag here (its xq puts its MXFP8 row on every rank:
+    ``moe.x8_dispatch``)."""
+    publish(cb["put"], cb["xrdy"], cb["rank"] * ca["S"] + t, 1, ca["tid"] == 0)
 
 
 @traced
@@ -258,7 +302,6 @@ def push_x(ca, cb, tg, row):
     ``publish_x``, then the row pushed to every other rank's XG."""
     tid, rank = ca["tid"], cb["rank"]
     publish(cb["put"], cb["xrdy"], tg, 1, tid == 0)
-    xg = cb["peer"]["xg"]
     for k in range_constexpr(-(-_XG_QUADS // THREADS)):
         q = tid + THREADS * k
         if q < _XG_QUADS:
@@ -271,9 +314,9 @@ def push_x(ca, cb, tg, row):
                     cache_modifier=CM_DEV,
                 )
             )
-            for p in range_constexpr(cb["d"].ranks):
+            for p, base in enumerate(cb["bases"]):
                 if rank != p:
-                    dst = preg(cb["peer_addr"](p), xg, "xg")
+                    dst = preg(base, cb["peer"], "xg")
                     cb["put_words"](dst, tg * (HIDDEN // 2) + 2 * q, [w[0], w[1]])
 
 
@@ -282,7 +325,7 @@ def gather_x(cb, t):
     """Token t, another rank's: its row from XG -> ``normed`` here (device
     scope), then its flag (the router's wait)."""
     tid = cb["tid"]
-    own = preg(cb["sym"], cb["peer"]["xg"], "xg")
+    own = preg(cb["sym"], cb["peer"], "xg")
     for k in range_constexpr(-(-_XG_QUADS // THREADS)):
         q = tid + THREADS * k
         if q < _XG_QUADS:
@@ -296,11 +339,50 @@ def gather_x(cb, t):
     publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
 
 
+def group_views(key: LayerPostBuild, peers, sym, rank):
+    """(K2a's, K2b's) ``group_view``: the attention's ranks and the MoE's in
+    the launch (``LayerPostBuild.peer``), one bases table where they are one
+    group. Under DP attention K2a's is this rank alone (TP 1): its all-reduce
+    over this rank's buffer, as rank 0 of one."""
+    pk = key.peer
+    moe = group_view(peers, sym, rank, pk.ranks(WriterGroup.MOE))
+    attn_ranks = pk.ranks(WriterGroup.ATTN)
+    if attn_ranks == moe[2]:
+        return moe, moe
+    return group_view(peers, sym, rank, attn_ranks), moe
+
+
+def attention_normed(key: LayerPostBuild, rank, normed):
+    """K2a's ``normed`` rows: under DP attention (``dp_ranks`` > 1) the
+    MoE's from row ``rank S``, else the launch's."""
+    if key.dp_ranks > 1:
+        return normed + fx.Int64(rank) * (key.tokens * HIDDEN * 2)
+    return normed
+
+
+def moe_handoff(key: LayerPostBuild, ca, cb):
+    """How K2a's ``normed`` rows reach K2b in the launch (``ca`` / ``cb`` its
+    contexts) -> ``after_norm(t)`` for ``run_attn_post``. DP attention:
+    every rank's rows gathered, this rank's row flagged (none where the MoE
+    runs after the launch, ``experts_mega``: it reads ``normed`` past it);
+    token parallel: this rank's rows pushed, the others' gathered; else the
+    rows flagged here. The pad rows' routes are the caller's
+    (``bind_pad_row``)."""
+    if key.dp_ranks > 1:
+        cb["tok_par"], cb["out_local"] = True, True
+        cb["gather_x"] = lambda t: gather_x(cb, t)
+        return None if key.experts_mega else (lambda t: publish_x_dpa(ca, cb, t))
+    if key.tok_par:
+        cb["tok_par"] = True
+        cb["gather_x"] = lambda t: gather_x(cb, t)
+        return lambda t: publish_x_tok_par(ca, cb, t)
+    return lambda t: publish_x(ca, cb, t)
+
+
 def build_layer_post(key: LayerPostBuild):
     s, sm = key.tokens, key.moe_tokens
     timeline = key.timeline
     dpa = key.dp_ranks > 1
-    assert 1 <= sm <= MAX_MOE_ROWS
     assert not (dpa and key.tok_par), "DP attention owns its rows already"
     key_a, key_b = key.halves()
     rs = route_shape(key_b)
@@ -308,10 +390,25 @@ def build_layer_post(key: LayerPostBuild):
     layout = scratch_layout(key)
     layout_a = {n: layout[n] for n in k2a.scratch_layout(key_a)}
     layout_b = {n: layout[n] for n in (*k2b.scratch_layout(key_b), "xrdy")}
+    peer = peer_layout(key.peer)
     keyed = key_tuple(key, SOURCES)
     # K2a's stages, then K2b: one union (``attn_post_smem``)
-    members = attn_post_smem(s, False, key.index_bound_max, Dims(key.tp), key.kv_fp8)
-    Halves = lds_union("K2Lds", {**members, "moe": moe_smem(sm, rs, False)})
+    members = attn_post_smem(
+        s, key.index_bound_max, Dims(key.tp), key.kv_fp8, key.attn_mla_rowgroup,
+    )  # fmt: skip
+    Halves = lds_union("K2Lds", members | {"moe": moe_smem(sm, rs)})
+    # the symbol's marks of the options a build may leave off
+    marks = {}
+    if key.ep > 1:
+        marks["ep"] = key.ep
+    if key.moe_tp > 1:
+        marks["mtp"] = key.moe_tp
+    if key.staged_answer:
+        marks["sa"] = 1
+    if key.experts_mega:
+        marks["mg"] = 1
+    if key.attn_mla_rowgroup:
+        marks["mr"] = 1
 
     @fx.struct
     class Stamps:
@@ -321,9 +418,7 @@ def build_layer_post(key: LayerPostBuild):
         "v41_layer_post", s=s, e=rs.experts, k=rs.topk, tl=int(timeline),
         ix=int(key.index_bound_max > 0), i4=int(key.index_fp4),
         im=int(key.index_mfma), tpar=int(key.tok_par), sh=int(key.shard),
-        **({"ep": key.ep} if key.ep > 1 else {}),
-        **({"mtp": key.moe_tp} if key.moe_tp > 1 else {}),
-        **({"sa": 1} if key.staged_answer else {}),
+        **marks,
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -347,7 +442,7 @@ def build_layer_post(key: LayerPostBuild):
         w2_s: Int64, sgu: Int64, sgu_s: Int64, sw2: Int64, sw2_s: Int64, out: Int64,
         queue_words: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
-        layer: Int32, moe_layer: Int32, tl: Int64,
+        layer: Int32, tl: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -356,15 +451,8 @@ def build_layer_post(key: LayerPostBuild):
         halves = alloc.allocate(Halves)
         lds_a = {name: getattr(halves, name).peek() for name in members}
         lds_b = halves.moe.peek()
-        bases = peer_bases(peers, rs.dims.ranks)
-        if const_expr(dpa):
-            # K2a is this rank's attention alone (TP 1): its all-reduce is over
-            # this rank's buffer, as rank 0 of one; its normed rows are the
-            # MoE's rows from rank s
-            bases_a, rank_a = [sym], 0
-            normed_a = normed + fx.Int64(rank) * (s * HIDDEN * 2)
-        else:
-            bases_a, rank_a, normed_a = bases, rank, normed
+        (bases_a, rank_a, _), (bases, rank, _) = group_views(key, peers, sym, rank)
+        normed_a = attention_normed(key, rank, normed)
         args_a = attn_post_args(
             iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
             ibatch, ishift, ibound, ilog, lstride,
@@ -381,31 +469,22 @@ def build_layer_post(key: LayerPostBuild):
         args_a["numa_word"] = args_b["numa_word"] = numa_word
         ca = attn_post_context(
             key_a, s, lds_a, mailbox(layer, scratch, key.diag_off, layout),
-            bases_a, layout_a, scratch,
+            bases_a, peer, layout_a, scratch,
             args_a, rank_a, sym,
         )  # fmt: skip
         ca["normed_cm"] = CM_DEV
         cb = moe_context(
-            sm, rs, lds_b, mailbox(moe_layer, scratch, key.diag_off, layout),
-            bases, layout_b, scratch,
+            sm, rs, lds_b,
+            mailbox(layer + (MOE_TAG0 - POST_TAG0), scratch, key.diag_off, layout),
+            bases, peer, layout_b, scratch,
             args_b, rank, sym, key_b.numa,
         )  # fmt: skip
         cb["x_cm"], cb["x_ready"] = CM_DEV, True
+        bind_pad_row(cb, args_a["kmeta"])
         if const_expr(key.shard):
-            shard_seam(ca, ca["peer"], bases, sym, key.tp, "pmixgf")
+            shard_seam(ca, peer, bases_a, sym, "pmixgf")
             cb["shard_f"] = True
-        if const_expr(dpa):
-            # one peer layout for both halves: the launch's MoE rows
-            ca["peer"] = cb["peer"]
-            cb["tok_par"], cb["out_local"] = True, True
-            cb["gather_x"] = lambda t: gather_x(cb, t)
-            after_norm = lambda t: publish_x_dpa(ca, cb, t)
-        elif const_expr(key.tok_par):
-            cb["tok_par"] = True
-            cb["gather_x"] = lambda t: gather_x(cb, t)
-            after_norm = lambda t: publish_x_tok_par(ca, cb, t)
-        else:
-            after_norm = lambda t: publish_x(ca, cb, t)
+        after_norm = moe_handoff(key, ca, cb)
         if const_expr(rs.router_reads_seam):
             cb["dot_norm"] = seam_dot_norm(ca)
         tls = stamps.tls.ptr
@@ -413,10 +492,16 @@ def build_layer_post(key: LayerPostBuild):
         # the FFN gate, the next layer's, after the stages the MoE waits on
         # that its CTAs may also hold (router, route, shared)
         run_attn_post(ca, key_a, bid, tls, 0, after_norm, gates=False)
-        run_moe(
-            cb, key_b, bid, tls, len(k2a.TL_STAGES) - 1,
-            before_ug=lambda: run_gates(ca, key_a, bid),
-        )  # fmt: skip
+        if const_expr(key.experts_mega):
+            # the MoE the original path's, after this launch; the gates at
+            # their point past K2b's first four (``TL_STAGES``)
+            run_gates(ca, key_a, bid)
+            stamp(timeline, tls, tid, len(k2a.TL_STAGES) - 1 + 5)
+        else:
+            run_moe(
+                cb, key_b, bid, tls, len(k2a.TL_STAGES) - 1,
+                before_ug=lambda: run_gates(ca, key_a, bid),
+            )  # fmt: skip
         if const_expr(key.tok_par and key.index_bound_max > 0):
             await_candidates(ca, s, bid)
         stamp_flush(timeline, tls, tl, tid, bid, TL_POINTS)
@@ -443,7 +528,7 @@ def build_layer_post(key: LayerPostBuild):
         w2_s: Int64, sgu: Int64, sgu_s: Int64, sw2: Int64, sw2_s: Int64, out: Int64,
         queue_words: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
-        layer: Int32, moe_layer: Int32, tl: Int64, stream: fx.Stream = _CURRENT_STREAM,
+        layer: Int32, tl: Int64, stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         layer_post(
@@ -455,7 +540,7 @@ def build_layer_post(key: LayerPostBuild):
             wob_s, res_in, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, ffn_w,
             res_out, post_out, comb_out, pre_out, normed,
             gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2, sw2_s, out, queue_words,
-            scratch, numa_word, sym, peers, rank, layer, moe_layer, tl,
+            scratch, numa_word, sym, peers, rank, layer, tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(layer_post, launch)

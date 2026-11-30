@@ -94,8 +94,14 @@ class IxBuild:
         return isel.DEFAULT_RADIX
 
     @property
+    def score_tl0(self) -> int:
+        """The first of the score task's four stamps (start, flags' wait,
+        scoring, drain), past the radix passes' three each."""
+        return TL_PASS0 + 3 * self.radix.passes
+
+    @property
     def timeline_points(self) -> int:
-        return TL_PASS0 + 3 * self.radix.passes + 4
+        return self.score_tl0 + 4
 
     @property
     def interleave(self) -> int:

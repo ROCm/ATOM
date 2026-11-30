@@ -4,7 +4,7 @@
 """A column-sharded residual's columns gathered across the TP ranks, in place,
 one launch.
 
-A sharded layer (``runner._shard``) leaves on each rank only its own
+A sharded layer (``StepPlan.shard``) leaves on each rank only its own
 ``hidden / tp`` columns of the residual, of the owed FFN output and of the
 drafter's taps. Where a reader needs every column (an Engram layer, the end
 of the step), each rank first finishes its own columns -- the mHC math is per
@@ -34,14 +34,18 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
-from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN, Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg
+from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN
 from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
     collapsed8,
     seam_mixes,
     settled8,
 )
-from atom.models.deepseek_v41.mono.kernels.peer_layout import CG_PLANES, peer_offsets
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    CG_PLANES,
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
     bf16_words,
@@ -51,7 +55,8 @@ from atom.mono.device.ops import (
     traced,
     words4,
 )
-from atom.mono.device.ranks import peer_bases
+from atom.mono.device.ranks import group_view
+from atom.mono.device.sync import Mailbox, preg
 from atom.mono.plan.arith import pick
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
@@ -100,6 +105,12 @@ class ColGatherBuild:
         assert (
             self.state != State.SETTLE or lanes % (self.planes * self.tp) == 0
         ), "a settle's (row, quad) pushes past one wave"
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``; a sharded residual's,
+        never DP attention's)."""
+        return PeerKey.of(self.rows, self.tp)
 
     @property
     def state_planes(self) -> int:
@@ -205,8 +216,7 @@ def push_one(c, g):
     if g < p.pushes:
         dst, pl, t, col = push_task(g, p, c["rank"])
         w = plane_words(c, t, col, pl)
-        # the lane's own rank's base (``dst`` varies by lane): not fresh
-        cg = preg(pick(c["bases"], dst), c["cg_off"], "cg", fresh=False)
+        cg = preg(pick([b.address() for b in c["bases"]], dst), c["peer"], "cg")
         at = cg_pair(t, pl, col)
         c["mb"].put_words(cg, at, [w[0], w[1]])
         c["mb"].put_words(cg, at + 2, [w[2], w[3]])
@@ -241,7 +251,8 @@ def land_one(c, live, t, pl, col, words):
 
 def build_col_gather(key: ColGatherBuild):
     keyed = key_tuple(key, SOURCES)
-    peer = peer_offsets(key.rows, Dims(key.tp))
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
     name = kernel_symbol(
         "v41_col_gather", s=key.rows, st=int(key.state), tap=key.taps, tp=key.tp
     )
@@ -252,15 +263,15 @@ def build_col_gather(key: ColGatherBuild):
         tap0: Int64, tap1: Int64, tap2: Int64, tap3: Int64, call: Int32,
         sym: Int64, peers: Int64, rank: Int32,
     ):  # fmt: skip
-        bases = peer_bases(peers, key.tp)
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "rank": rank,
             "args": {"res": res, "sub": sub, "post": post, "comb": comb,
                      "pre": pre, "out": out, "tap0": tap0, "tap1": tap1,
                      "tap2": tap2, "tap3": tap3},
             "mb": Mailbox(GATHER_TAG + call),
-            "cg": preg(sym, peer["cg"], "cg"), "cg_off": peer["cg"],
-            "bases": [bases[r] for r in range(key.tp)],
+            "cg": preg(sym, peer, "cg"), "peer": peer,
+            "bases": list(bases),
         }  # fmt: skip
         g = fx.block_idx.x * THREADS + fx.thread_idx.x
         push_own(c, g)

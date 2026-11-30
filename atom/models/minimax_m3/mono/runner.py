@@ -75,7 +75,9 @@ from atom.models.minimax_m3.mono.kernels.pre_attn import (
 )
 from atom.models.minimax_m3.mono.layout import (
     SCRATCH,
+    SCRATCH_ALIGN,
     SCRATCH_OF,
+    SYM_ALIGN,
     diag_region_names,
     sym_layout,
 )
@@ -380,9 +382,11 @@ class MonoDecodeRunner:
         dev = self.dev
         self.scratch1 = uncached_bytes(K1_SCRATCH_BYTES, dev)
         self.scratch4 = uncached_bytes(K4_SCRATCH_BYTES, dev)
+        sym = sym_layout(self.npes)
+        k4_scratch = SCRATCH_OF[self.fused_shared]
         self.peers, self._finalizer = owned_peer_buffer(
             self,
-            sym_layout(self.npes)["_bytes"],
+            sym.extent(sym, SYM_ALIGN),
             group,
             self.rank,
             self.npes,
@@ -394,7 +398,7 @@ class MonoDecodeRunner:
         self.mailboxes = StepMailboxes(
             self.peers,
             self.scratch1[: K1_SCRATCH_BYTES if self.attn_mxfp8 else K1_SCRATCH_XSC],
-            self.scratch4[: SCRATCH_OF[self.fused_shared]["_bytes"]],
+            self.scratch4[: k4_scratch.extent(k4_scratch, SCRATCH_ALIGN)],
             debug=self.debug,
         )
         bf16 = torch.bfloat16

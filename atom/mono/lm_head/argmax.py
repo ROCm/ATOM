@@ -86,7 +86,7 @@ def task_push(c, row, task, tasks, kb, ib):
 
 
 @traced
-def rank_reduce(c, row, tasks, rows, tp, red_at):
+def rank_reduce(c, row, tasks, rows, red_at):
     """The whole CTA: ``row``'s task bests on this rank -> the rank's best, to
     every rank's MRANK. ``red_at``: LDS words of a pair a wave, free from the
     leading barrier on."""
@@ -110,8 +110,8 @@ def rank_reduce(c, row, tasks, rows, tp, red_at):
     if tid == 0:
         kb, ib = red_waves(c, red_at)
         at = rank_pair(c["rank"], row, rows)
-        for dst in range_constexpr(tp):
-            c["mb"].put_words(c["mrank_fan"][dst], at, [kb, ib])
+        for dst in c["mrank_fan"]:
+            c["mb"].put_words(dst, at, [kb, ib])
 
 
 @traced

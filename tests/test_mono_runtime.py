@@ -10,17 +10,23 @@ import pathlib
 import tempfile
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from atom.distributed.group_agreement import group_agree, group_min_each
+from atom.mono.runtime import compile as compile_module
+from atom.mono.runtime import isa as isa_module
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.compile import (
     compile_only,
     kernel_names,
     kernel_resources,
-    scratch_bytes,
+    used_scratch_bytes,
 )
+from atom.mono.runtime.hip_ipc import HipRuntime
+from atom.mono.runtime.isa import code_objects
+from atom.mono.runtime.peer_memory import PeerBuffer
 
 # FlyDSL's compile-only switch, which compile_only() sets
 COMPILE_ONLY = "COMPILE_ONLY"
@@ -191,8 +197,6 @@ def test_bind_agreed_converts_other_failures_to_refusal():
     else -- an OOM, typically -- has to refuse the same way instead of dying
     alone with an exception LazyRunner does not catch."""
 
-    import torch
-
     def oom():
         raise torch.OutOfMemoryError("out of memory")
 
@@ -228,16 +232,34 @@ class _CompiledLauncher:
 
 
 @pytest.fixture
-def compiled_launcher(monkeypatch):
-    """Mock only extraction so metadata and width tests also run without FlyDSL."""
-    from atom.mono.runtime import compile as compile_module
+def full_wave_checked(monkeypatch):
+    """The synthetic code is no code to disassemble: ``WidthBuilds``' build
+    gate (``full_wave.compile_checked``) records each launcher it checks here
+    instead."""
+    checked = []
+    monkeypatch.setattr(
+        widths_module,
+        "compile_checked",
+        lambda launcher, abi: checked.append((launcher, abi)),
+    )
+    return checked
 
-    code_objects = {}
-    monkeypatch.setattr(compile_module, "_code_object", code_objects.__getitem__)
 
-    def make(value: bytes, name: bytes = b"k_s6"):
+@pytest.fixture
+def compiled_launcher(monkeypatch, full_wave_checked):
+    """Mock only extraction so metadata and width tests also run without FlyDSL.
+    ``addresses``: whether the synthetic code has a scratch instruction (the
+    disassembly ``used_scratch_bytes`` reads); a private segment no
+    instruction addresses is LLVM's orphan spill slot."""
+    elfs = {}
+    addressing = {}
+    monkeypatch.setattr(isa_module, "code_objects", lambda text: [elfs[text]])
+    monkeypatch.setattr(compile_module, "_addresses_scratch", addressing.__getitem__)
+
+    def make(value: bytes, name: bytes = b"k_s6", addresses: bool = True):
         launcher = _CompiledLauncher(value, name)
-        code_objects[launcher.module_text] = launcher.elf
+        elfs[launcher.module_text] = launcher.elf
+        addressing[launcher.elf] = addresses
         return launcher
 
     return make
@@ -259,8 +281,8 @@ def no_scratch(compiled_launcher):
     [(b"\x00", 0), (b"\x24", 36), (b"\xcc\x90", 144), (b"\xcd\x14\x8c", 5260)],
 )
 @pytest.mark.parametrize("reader", ["metadata", "bin", "fatbin"])
-def test_scratch_bytes_reads_the_code_objects_private_segment(
-    request, reader, value, size
+def test_used_scratch_bytes_reads_the_code_objects_private_segment(
+    request, monkeypatch, reader, value, size
 ):
     if reader == "metadata":
         launcher = request.getfixturevalue("compiled_launcher")(value)
@@ -270,20 +292,18 @@ def test_scratch_bytes_reads_the_code_objects_private_segment(
         # manual runs in a FlyDSL-enabled environment, not a CI parser gate.
         pytest.importorskip("flydsl")
         launcher = _CompiledLauncher(value, object_format=reader)
-        from atom.mono.runtime.compile import _code_object
-
-        assert _code_object(launcher.module_text) == launcher.elf
-    assert scratch_bytes(launcher) == size
+        assert code_objects(launcher.module_text) == [launcher.elf]
+        # the synthetic code is no code to disassemble: its segment addressed
+        monkeypatch.setattr(compile_module, "_addresses_scratch", lambda elf: True)
+    assert used_scratch_bytes(launcher) == size
     assert kernel_names(launcher) == ["k_s6"]
 
 
 @pytest.mark.parametrize("object_format", ["bin", "fatbin"])
-def test_code_object_reads_first_binary_and_first_object(object_format):
+def test_code_objects_reads_every_binary_and_every_object(object_format):
     # Like the real-parser parameters above, this runs manually with FlyDSL;
     # the current pre-checks unit-tests job skips it rather than guarding it.
     pytest.importorskip("flydsl")
-    from atom.mono.runtime.compile import _code_object
-
     first = _CompiledLauncher(b"\x00", b"first", object_format)
     other_target = _CompiledLauncher(b"\x24", b"other_target", object_format)
     other_binary = _CompiledLauncher(b"\x34", b"other_binary", object_format)
@@ -293,7 +313,7 @@ def test_code_object_reads_first_binary_and_first_object(object_format):
         f" gpu.binary @b [{other_binary.object_text}]"
         " }"
     )
-    assert _code_object(text) == first.elf
+    assert code_objects(text) == [first.elf, other_target.elf, other_binary.elf]
 
 
 def _note(key: bytes, value: bytes) -> bytes:
@@ -324,10 +344,10 @@ def test_kernel_resources_reads_name_registers_scratch_lds_and_spills(symbol, na
     }  # fmt: skip
 
 
-def test_scratch_bytes_refuses_a_launcher_without_a_binary():
+def test_used_scratch_bytes_refuses_a_launcher_without_a_binary():
     launcher = type("Uncompiled", (), {"_mem_cache": {}})()
     with pytest.raises(RuntimeError, match="no compiled binary"):
-        scratch_bytes(launcher)
+        used_scratch_bytes(launcher)
 
 
 def test_a_width_is_built_and_compiled_once(no_scratch):
@@ -431,6 +451,20 @@ def test_a_kernel_with_scratch_refuses_its_width_with_a_warning(
         widths[48]
 
 
+def test_a_private_segment_no_instruction_addresses_serves_its_width(
+    compiled_launcher, no_scratch
+):
+    orphan = compiled_launcher(b"\x24", b"post_s12", addresses=False)
+    widths = WidthBuilds(
+        lambda rows: f"k{rows}",
+        lambda k: [(no_scratch, _NoArgs), (orphan, _NoArgs)],
+        None,
+        "test",
+    )
+    assert widths.prepare(12)
+    assert widths[12] is not None
+
+
 def test_a_spilled_kernel_is_rebuilt_lean_and_its_width_served(
     caplog, compiled_launcher, no_scratch
 ):
@@ -516,7 +550,42 @@ def test_an_unreadable_binary_refuses_its_width_instead_of_raising(
     )
     with caplog.at_level("ERROR", logger="atom"):
         assert not widths.prepare(8)
-    assert "loading the width-8 kernels failed" in caplog.text
+    assert "loading or checking the width-8 kernels failed" in caplog.text
+
+
+def test_a_build_without_a_kernel_refuses_its_width(caplog):
+    """No kernel to compile is no build to vouch for: an empty build must not
+    pass for one whose kernels all checked out."""
+    widths = WidthBuilds(lambda key: "built", lambda k: [], None, "test")
+    with caplog.at_level("ERROR", logger="atom"):
+        assert not widths.prepare(8)
+    assert "the build has no kernel" in caplog.text
+
+
+def test_every_kernel_of_a_width_has_its_whole_wave_reductions_checked(
+    full_wave_checked, compiled_launcher
+):
+    launchers = [compiled_launcher(b"\x00", n) for n in (b"post_s6", b"pre_s6")]
+    widths = WidthBuilds(
+        lambda key: key, lambda k: [(x, _NoArgs) for x in launchers], None, "test"
+    )
+    assert widths.prepare(6)
+    assert [launcher for launcher, _ in full_wave_checked] == launchers
+
+
+def test_a_kernel_failing_the_whole_wave_check_refuses_its_width(
+    caplog, monkeypatch, no_scratch
+):
+    def partial(launcher, abi):
+        raise RuntimeError("lane_max at 0x1a0 under a partial exec mask")
+
+    monkeypatch.setattr(widths_module, "compile_checked", partial)
+    widths = WidthBuilds(
+        lambda key: key, lambda k: [(no_scratch, _NoArgs)], None, "test"
+    )
+    with caplog.at_level("ERROR", logger="atom"):
+        assert not widths.prepare(6)
+    assert "under a partial exec mask" in caplog.text
 
 
 class _Runner:
@@ -757,3 +826,58 @@ def test_srcloc_unlocated_keeps_locations_when_debug_info_is_on(monkeypatch):
         assert [mod.capture_user_location for mod in srcloc._HOLDERS] == before
         assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
     assert DEPTH_ENV not in os.environ
+
+
+class _FakeHip:
+    """The HIP calls ``allocate_uncached`` makes, recorded in order."""
+
+    def __init__(self):
+        self.calls = []
+        for name in (
+            "hipIpcGetMemHandle", "hipIpcOpenMemHandle", "hipIpcCloseMemHandle",
+            "hipGetErrorString", "hipPointerGetAttribute", "hipFree",
+        ):  # fmt: skip
+            setattr(self, name, self._call(name))
+        self.hipExtMallocWithFlags = self._call("hipExtMallocWithFlags", self._malloc)
+        self.hipMemset = self._call("hipMemset")
+        self.hipDeviceSynchronize = self._call("hipDeviceSynchronize")
+
+    @staticmethod
+    def _malloc(ref, size, flags):
+        ref._obj.value = 0x10000
+
+    def _call(self, name, effect=None):
+        def call(*args):
+            self.calls.append(name)
+            if effect is not None:
+                effect(*args)
+            return 0
+
+        return call
+
+
+def test_uncached_allocation_returns_once_its_zeros_landed():
+    """A peer writes into the buffer as soon as it holds the handle: the
+    device is synchronized after the fill, before the address is handed out."""
+    hip = _FakeHip()
+    assert HipRuntime(hip).allocate_uncached(100) == 0x10000
+    assert hip.calls == ["hipExtMallocWithFlags", "hipMemset", "hipDeviceSynchronize"]
+
+
+def _peers_of(ranks: int) -> PeerBuffer:
+    peers = object.__new__(PeerBuffer)
+    peers.addresses = torch.zeros(ranks, dtype=torch.int64)
+    return peers
+
+
+def test_a_build_over_the_peer_groups_ranks_is_accepted():
+    _peers_of(8).check_ranks(8, "an 8-rank build")
+
+
+def test_a_build_over_more_ranks_than_the_peer_group_is_refused():
+    """An 8-rank build on a 1-rank group would read 7 peer bases past the
+    table."""
+    with pytest.raises(
+        ValueError, match="read 8 ranks' peer buffers, the peer group holds 1"
+    ):
+        _peers_of(1).check_ranks(8, "an 8-rank build")

@@ -56,14 +56,20 @@ def _walk_plan(
     SPLIT_DEEP_ROWS: tl.constexpr,
     SEG: tl.constexpr,
     FAN: tl.constexpr,
+    PREFILTER_COLS: tl.constexpr,
+    PREFILTER_LONG: tl.constexpr,
+    SHARE0: tl.constexpr,
+    PREFILTER_AT: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """``index_plan.fill_walk_plan`` over ``index_plan.walk_pieces`` of rows lo
     .. hi, each row's bound its visible columns at ``RATIO`` and its share on
     ``rank`` (``index_plan.row_shares``; ``SPLIT``: ``index_plan.splits``):
     ``plan`` [CTAS + rows, 4] gets a (lead, span, ch0, ch1) a task, piece after
-    piece, zeros past the last, then a row's (first column, ``share_word``, 0,
-    0) (``index_plan.fill_shares``)."""
+    piece, zeros past the last, then from row ``SHARE0`` a row's (first column,
+    ``share_word``, 0, 0), and word ``PREFILTER_AT`` the step's
+    ``index_plan.prefilter_step`` (``index_plan.fill_shares``)."""
     t = lo + tl.arange(0, BLOCK)
     m = t < hi
     owner = tl.load(batch_ids + t, mask=m, other=0)
@@ -86,11 +92,22 @@ def _walk_plan(
     split = (whole > SPLIT_FROM) & gains & SPLIT
     col0 = tl.where(split, rank * q, 0)
     cols = tl.where(split, tl.minimum(tl.maximum(bound - col0, 0), q), bound)
-    share = plan + (CTAS + t) * 4
-    tl.store(share, col0, mask=m)
-    tl.store(share + 1, cols | (split.to(tl.int32) << SPLIT_BIT), mask=m)
-    tl.store(share + 2, tl.zeros([BLOCK], dtype=tl.int32), mask=m)
-    tl.store(share + 3, tl.zeros([BLOCK], dtype=tl.int32), mask=m)
+    # ``index_plan.prefilter_step``: the step's longest row
+    longest = tl.max(tl.where(m, bound, 0), 0)
+    segs = (longest + SEG - 1) // SEG
+    block_segs = ((longest + BLOCK_ROWS - 1) // BLOCK_ROWS + SEG - 1) // SEG
+    prefilter = (
+        (longest <= PREFILTER_COLS)
+        | ((segs > 1) & (block_segs <= 1))
+        | ((hi - lo) * segs > CTAS)
+        | (longest > PREFILTER_LONG)
+    )
+    share = (SHARE0 + t) * 4
+    tl.store(plan + share, col0, mask=m)
+    tl.store(plan + share + 1, cols | (split.to(tl.int32) << SPLIT_BIT), mask=m)
+    for w in tl.static_range(2, 4):
+        tl.store(plan + share + w, 0, mask=m & (share + w != PREFILTER_AT))
+    tl.store(plan + PREFILTER_AT, prefilter.to(tl.int32))
     inside = (t[None, :] >= t[:, None]) & (t[None, :] < end[:, None])
     top = tl.max(tl.where(inside, bound[None, :], 0), 1)
     top_cols = tl.max(tl.where(inside, cols[None, :], 0), 1)
@@ -149,6 +166,11 @@ def _step_meta_kernel(
     SPLIT_DEEP_ROWS: tl.constexpr,
     SEG: tl.constexpr,
     FAN: tl.constexpr,
+    PREFILTER_COLS: tl.constexpr,
+    PREFILTER_LONG: tl.constexpr,
+    SHARE0: tl.constexpr,
+    PREFILTER_AT: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # program 0 the per-token integers, program 1 + r ratio r's walk plan
@@ -174,6 +196,11 @@ def _step_meta_kernel(
                 SPLIT_DEEP_ROWS,
                 SEG,
                 FAN,
+                PREFILTER_COLS,
+                PREFILTER_LONG,
+                SHARE0,
+                PREFILTER_AT,
+                BLOCK_ROWS,
                 BLOCK,
             )
     if tl.program_id(0) != 0:
@@ -244,6 +271,11 @@ def write_step_meta(
         SPLIT_DEEP_ROWS=ip.SPLIT_DEEP_ROWS,
         SEG=ip.SEG,
         FAN=ip.fan(ip.TOPK),
+        PREFILTER_COLS=ip.PREFILTER_COLS,
+        PREFILTER_LONG=ip.PREFILTER_LONG,
+        SHARE0=ip.share_row(BLOCKS, 0),
+        PREFILTER_AT=ip.prefilter_at(BLOCKS),
+        BLOCK_ROWS=ip.BLOCK_ROWS,
         BLOCK=triton.next_power_of_2(n),
     )
 
@@ -255,6 +287,7 @@ def _draft_meta_kernel(
     positions,
     ring_rel,
     key_meta,
+    scheduled_tokens_gpu,
     slot_rows,
     ring_slots,
     window_size,
@@ -270,9 +303,10 @@ def _draft_meta_kernel(
     request = i // width
     anchor = tl.load(anchors + request, mask=m, other=0).to(tl.int64)
     slot = tl.load(slots + request, mask=m, other=0).to(tl.int64)
-    # a slot outside the pool (a warmup batch's rows past the ones its metadata
-    # wrote) writes no key and reads none
-    live = (slot >= 0) & (slot < num_slots)
+    # a token past the pass's scheduled ones (its request's staged slot is the
+    # filler 0, a running request's) or a slot outside the pool (a warmup
+    # batch's) writes no key and reads none
+    live = (i < tl.load(scheduled_tokens_gpu)) & (slot >= 0) & (slot < num_slots)
     slot = tl.where(live, slot, 0)
     pos = anchor + 1 + i % width
     tl.store(positions + i, pos, mask=m)
@@ -289,16 +323,25 @@ def _draft_meta_kernel(
 
 
 def write_draft_step_meta(
-    anchors, slots, num_slots, geometry, window, positions, ring_rel, key_meta
+    anchors,
+    slots,
+    scheduled_tokens_gpu,
+    num_slots,
+    geometry,
+    window,
+    positions,
+    ring_rel,
+    key_meta,
 ) -> None:
     """The DSpark draft blocks of ``anchors``' requests, request after request,
     ``width`` = rows / requests rows each: a block's rows sit at anchor + 1 ..
     anchor + width (``positions`` int64), their keys go to its slot's ring at
     those positions (``ring_rel``: the ring has window + width slots, so they
     never overwrite the window), and every row sees its request's window up to
-    the anchor and all of its block (``key_meta``). A request whose slot is not
-    one of the pool's ``num_slots`` writes and reads no key (``ring_rel`` -1,
-    count 0); a padded request's slot, a real one, would be another's."""
+    the anchor and all of its block (``key_meta``). A token past the pass's
+    ``scheduled_tokens_gpu`` (``Context.scheduled_tokens_gpu``), or of a request
+    whose slot is not one of the pool's ``num_slots``, writes and reads no key
+    (``ring_rel`` -1, count 0)."""
     n = ring_rel.shape[0]
     requests = anchors.numel()
     width = n // requests
@@ -311,6 +354,7 @@ def write_draft_step_meta(
         positions,
         ring_rel,
         key_meta,
+        scheduled_tokens_gpu,
         window.slot_rows,
         window.ring_slots,
         geometry.window_size,

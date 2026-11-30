@@ -21,12 +21,12 @@ from atom.models.minimax_m3.mono.layout import (
     XSC_ROW,
     shared_after_routing,
 )
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP4, FP8, fp4_pack2, fp4_scale, mfma_scaled
 from atom.mono.device.ops import (
     bf2_f32,
     bf16_pair,
     bf16_round,
-    butterfly,
     fp8_pack4,
     row_sum,
     traced,
@@ -288,10 +288,10 @@ def moe_narrow_defs(k4ctx):
             )
             f = [got[i][j].bitcast(fx.Float32) for i in range(4) for j in range(2)]
             if tid < MID4N_WORDS:
-                amax4 = fx.max(f[0], -f[0])
+                amax4 = abs(f[0])
                 for v in f[1:]:
-                    amax4 = fx.max(amax4, fx.max(v, -v))
-                e4, sc4 = fp4_scale(butterfly(amax4, (1, 2), fx.max))
+                    amax4 = fx.max(amax4, abs(v))
+                e4, sc4 = fp4_scale(lane_amax(amax4, 4))
                 word4 = fx.Int32(0)
                 for h in range_constexpr(4):
                     word4 = fp4_pack2(word4, f[2 * h], f[2 * h + 1], sc4, h)
@@ -299,7 +299,7 @@ def moe_narrow_defs(k4ctx):
                 if tid % 4 == 0:
                     fx.ptr_store(e4, xs + (MIDSC4_LDS + k * MIDSC4N_WORDS + tid // 4))
             if (tid >= MID4N_WORDS) & (tid < MID8_WORDS // 2):
-                sc, inv = mx8_scale(f, (1, 2))
+                sc, inv = mx8_scale(f, 4)
                 qv = [mx8_q(v, inv) for v in f]
                 fx.ptr_store(
                     fp8_pack4(*qv[:4]), xs + (MID8_LDS + k * MID8_WORDS + tid * 2)
@@ -342,7 +342,7 @@ def moe_narrow_defs(k4ctx):
                     fx.ptr_load(xs + (k * MID16_WORDS + tid * 4), result_type=v4f)
                 ).bitcast(fx.Int32)
                 f = [v for j in range(4) for v in bf2_f32(w[j])]
-                sc, inv = mx8_scale(f, (1, 2))
+                sc, inv = mx8_scale(f, 4)
                 qv = [mx8_q(v, inv) for v in f]
                 fx.ptr_store(
                     fp8_pack4(*qv[:4]), xs + (MID8_LDS + k * MID8_WORDS + tid * 2)

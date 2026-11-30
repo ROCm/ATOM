@@ -7,8 +7,9 @@ import logging
 import torch.distributed as dist
 
 from atom.distributed.group_agreement import group_agree
-from atom.mono.runtime.compile import compile_kernels, kernel_names, scratch_bytes
+from atom.mono.runtime.compile import compile_kernels, kernel_names, used_scratch_bytes
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.full_wave import compile_checked
 
 logger = logging.getLogger("atom")
 
@@ -23,13 +24,19 @@ class WidthBuilds:
     would wait on it for ever. A width refused once (a build that does not fit)
     stays refused: its steps take the original path without building again.
 
-    A kernel with scratch refuses its width, with a warning: a persistent kernel
-    needs every CTA resident at once, and one whose waves need scratch can be
-    dispatched only in part (the scratch the runtime holds for the grid), its
-    resident CTAs then waiting for ever on the rest. ``lean(built, spilled)``,
+    A kernel whose code addresses scratch (``used_scratch_bytes``: a private
+    segment no instruction touches does not count) refuses its width, with a
+    warning: a persistent kernel needs every CTA resident at once, and one
+    whose waves need scratch can be dispatched only in part (the scratch the
+    runtime holds for the grid), its resident CTAs then waiting for ever on
+    the rest. ``lean(built, spilled)``,
     when given, first rebuilds the kernels whose launchers spilled with fewer
     registers (a build returned with those swapped, or None when it has none
-    leaner), every rank together: the width is refused only if those spill too."""
+    leaner), every rank together: the width is refused only if those spill too.
+
+    A build with no kernel, or a kernel whose code may reach a whole-wave
+    ``lane_max`` with part of the wave or holds fewer than its trace called
+    (``runtime.full_wave``), refuses its width too."""
 
     def __init__(self, build, kernels, group, what: str, lean=None) -> None:
         self._build, self._kernels, self._lean = build, kernels, lean
@@ -77,12 +84,15 @@ class WidthBuilds:
 
     def _compiled(self, width: int, make) -> tuple:
         """``make()``'s build and its compiled launchers' scratch bytes a lane
-        (``{launcher: bytes}``), or ``(None, {})`` if building, loading or
-        reading a binary failed on any rank (collective)."""
+        (``{launcher: bytes}``), or ``(None, {})`` if building, loading,
+        reading or checking a binary (``compile_checked``) failed on any rank
+        (collective)."""
         built, kernels = None, []
         try:
             built = make()
             kernels = self._kernels(built)
+            if not kernels:
+                raise RuntimeError("the build has no kernel")
             compile_kernels(self._share(kernels))
         except MonoUnsupported as why:  # a build that does not fit, named
             logger.warning("%s: width %d refused: %s", self._what, width, why)
@@ -96,11 +106,16 @@ class WidthBuilds:
         if not group_agree(built is not None, self._group):
             return None, {}
         try:
-            launchers = compile_kernels(kernels)
-            return built, {launcher: scratch_bytes(launcher) for launcher in launchers}
+            scratch = {}
+            for launcher, abi in kernels:
+                compile_checked(launcher, abi)
+                scratch[launcher] = used_scratch_bytes(launcher)
+            return built, scratch
         except Exception:
             logger.exception(
-                "%s: loading the width-%d kernels failed", self._what, width
+                "%s: loading or checking the width-%d kernels failed",
+                self._what,
+                width,
             )
             return None, {}
 

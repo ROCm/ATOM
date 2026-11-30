@@ -10,8 +10,8 @@ times the CTAs per CU HIP admits cover the grid). ``gate`` raises on any of thos
 
 ``compile_traced`` sets FlyDSL's arch (``ARCH`` / ``FLYDSL_GPU_ARCH``) to the
 program's ``target.mcpu`` while it compiles, so it needs no GPU (no launch, no
-admission query without one). The code object reading is main's
-(``atom.mono.runtime.compile``).
+admission query without one). The code object reading is the shared one
+(``atom.mono.runtime.isa``, ``atom.mono.runtime.compile``).
 """
 
 from atom.models.qwen38.mono.kernels.program import Program
@@ -19,11 +19,14 @@ from atom.models.qwen38.mono.kernels.target import device_arch
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import recording
 from atom.mono.runtime import compile as _main
-from atom.mono.runtime.compile import _code_object, _note_uint
+from atom.mono.runtime.compile import _note_uint
+from atom.mono.runtime.isa import code_objects
 from atom.process_env import scoped_env
 
 _RESOURCE_KEYS = {**_main._RESOURCE_KEYS, "agpr": b".agpr_count"}
-_OPTIONAL = (*_main._OPTIONAL, "agpr")
+# the spill counts ``gate`` reads must be there: a code object without them
+# cannot pass for one without spills
+_OPTIONAL = ("agpr",)
 
 
 class ResourceError(Exception):
@@ -58,14 +61,15 @@ def resources(launcher, arch: str | None = None) -> list[dict]:
     ``arch``, the binary's)."""
     out = []
     for artifact in launcher._mem_cache.values():
-        elf = _code_object(artifact._ir_text)
-        r = {
-            k: _note_uint(elf, key, optional=k in _OPTIONAL)
-            for k, key in _RESOURCE_KEYS.items()
-        }
-        r["max_blocks_per_cu"] = _admission(artifact, arch)
-        r["code_bytes"] = code_bytes(elf)
-        out.append(r)
+        admitted = _admission(artifact, arch)
+        for elf in code_objects(artifact._ir_text):
+            r = {
+                k: _note_uint(elf, key, optional=k in _OPTIONAL)
+                for k, key in _RESOURCE_KEYS.items()
+            }
+            r["max_blocks_per_cu"] = admitted
+            r["code_bytes"] = code_bytes(elf)
+            out.append(r)
     if not out:
         raise RuntimeError("no compiled binary to read")
     return out
@@ -112,7 +116,7 @@ def gate(
     if res["scratch"]:
         problems.append(f"{res['scratch']} B scratch per lane")
     for k in ("vgpr_spill",) if sgpr_spill_ok else ("vgpr_spill", "sgpr_spill"):
-        if res.get(k):
+        if res[k]:
             problems.append(f"{res[k]} {k}")
     if res["lds"] > lds_limit:
         problems.append(f"LDS {res['lds']} > {lds_limit}")

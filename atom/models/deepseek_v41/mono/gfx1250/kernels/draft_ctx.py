@@ -179,8 +179,9 @@ def draft_meta(c, B, W):
     """The draft block's step metadata from this step's verify (write_draft_step_meta, dspark_draft_runner.backbone):
     request q's anchor is its verify row q (W + 1) + f (f = accepted drafts, verdict[0][q]) at target position
     rpos[q (W + 1) + f]; its W block rows sit at anchor + 1 .. anchor + W, write their keys at slot * slot_rows +
-    pos % ring_slots of each draft layer's ring, and see the window max(anchor - window + 1, 0) .. anchor + W. A request
-    whose slot is outside 0 .. num_slots - 1 writes and reads nothing. c: verdict (i32 [3][8]), rpos (i64 [T]), dgeom
+    pos % ring_slots of each draft layer's ring, and see the window max(anchor - window + 1, 0) .. anchor + W. A pad
+    request (kvw -1) or one whose slot is outside 0 .. num_slots - 1 writes and reads nothing. c: verdict (i32 [3][8]),
+    rpos (i64 [T]), kvw (i32 [T]: the step's ring rows), dgeom
     (i32: window, slot_rows, ring_slots, num_slots, -, -, -, -, then the B requests' slots), kmeta_d (i32 [B W][4]),
     kvw_d (i32 [B W]), rpos_d (i64 [B W]). One thread a draft row (CTA 0)."""
     t = c["t"]
@@ -195,7 +196,10 @@ def draft_meta(c, B, W):
         slot = hx.gload(g + i64(32) + i64(q) * 4, I32)
         f = hx.gload(c["verdict"] + i64(q) * 4, I32)
         anchor = hx.gload(c["rpos"] + i64(q * (W + 1) + f) * 8, fx.Int64)
-        live = (slot >= 0) & (slot < nslots)
+        # a pad request (its verify rows' kvw -1, ``write_step_meta``: its staged slot the filler 0, a running
+        # request's) or a slot outside the pool writes and reads nothing
+        kw = hx.gload(c["kvw"] + i64(q * (W + 1)) * 4, I32)
+        live = (kw >= 0) & (slot >= 0) & (slot < nslots)
         slot = live.select(slot, I32(0))
         pos = anchor + fx.Int64(1) + fx.Int64(k)
         hx.gstore(c["rpos_d"] + i64(t) * 8, pos)

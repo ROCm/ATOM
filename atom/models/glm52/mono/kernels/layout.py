@@ -282,7 +282,7 @@ def ptpc_stage_chunk(samples: int) -> int:
     """How many (sample, group) cells ``stage_x_pairs_ptpc`` stages together.
 
     The helper's two per-cell costs are per-*call* costs: ``poll`` resolves a
-    whole batch in one round trip and ``block_maxs`` reduces a whole list in
+    whole batch in one round trip and ``block_amaxs`` reduces a whole list in
     two barriers.  Batching cells is bit-identical and removes a clean O(S)
     term from ``q_b``, ``uk`` and ``o`` -- stages whose task count and weight
     bytes do not depend on ``S`` at all.

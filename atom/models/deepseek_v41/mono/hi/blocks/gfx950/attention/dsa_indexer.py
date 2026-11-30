@@ -21,7 +21,7 @@ low-rank, 1280; ``x`` = ``attn_norm``'s BF16 output, 5120; ``ratio`` = the layer
 - the top ``min(512, n)`` by score, ties to the lower position (the stack's ``stable_topk``), ascending; the
   reference adds the window offset (128) when it hands them to the attention: here they are raw positions.
 
-``scores_f32`` (an engine's arithmetic, not the official model's: ATOM's FP4-plane scorer, the aiter row-group kernel):
+``scores_f32`` (an engine's arithmetic, not the official model's: ATOM's FP4-plane scorer, the aiter mqa_rowgroup kernel):
 ``s[h, t]`` stays the MFMA's f32 sum, ``relu(s) * w`` f32, the head sum f32, the scores an F32 channel, TopK in its
 f32 mode; layer 20's block maxima are then the f32 scores' (an F32 channel; ``bmax_bf16`` and ``topk_packed``, which
 need bf16 scores, are refused). The weights ``w`` stay bf16 (both engines round them so).

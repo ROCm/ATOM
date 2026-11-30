@@ -44,15 +44,15 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
 
 from atom.mono.device import race
+from atom.mono.device.lane_max import lane_max, lane_max_i64
 from atom.mono.device.ops import (
-    fresh,
     hw_exp2,
     hw_rcp,
+    pin_v,
     readlane,
     rsrc,
     traced,
     uniform,
-    xshfl,
 )
 from atom.mono.device.select import INT_MIN, key_bits, order_key
 from atom.mono.lm_head import argmax as va
@@ -144,19 +144,6 @@ def _readlane_f64(x, lane):
     return _f64_of(readlane(lo, lane), readlane(hi, lane))
 
 
-def _wave_max_i32(v):
-    for off in (32, 16, 8, 4, 2, 1):
-        v = fx.max(v, xshfl(v, off))
-    return v
-
-
-def _wave_max_i64(v):
-    for off in (32, 16, 8, 4, 2, 1):
-        lo, hi = _words(v)
-        v = fx.max(v, _i64(xshfl(lo, off), xshfl(hi, off)))
-    return v
-
-
 def _mass(b, m, c, fix):
     """(the fixed-point mass of bf16 logit ``b`` as Int64, its f32 value):
     exp2((b - M) c + fix), c = log2(e) / T, to the nearest integer (the f32's
@@ -214,7 +201,7 @@ def _level1_scan(c, r, m, cr, span):
                     at = live.select(copy + (key >> 8), junk)
                     fx.atomic_add(lds64 + at, q, syncscope="workgroup")
     gpu.barrier()
-    if fresh(tid) < BINS:
+    if pin_v(tid) < BINS:
         s = fx.Int64(0)
         for i in range_constexpr(COPIES):
             s = s + fx.ptr_load(lds64 + (S_H1C // 2 + i * BINS + tid))
@@ -227,7 +214,7 @@ def _put_l1(c):
     """A helper, threads 0 .. 255: its slice's bin ``tid`` (``S_H1``) into
     this rank's L1 record of its CTA, for the row's lead."""
     tid = c["tid"]
-    if fresh(tid) < BINS:
+    if pin_v(tid) < BINS:
         lds64 = fx.recast_iter(fx.Int64, c["lds"])
         lo, hi = _words(fx.ptr_load(lds64 + (S_H1 // 2 + tid)))
         c["mb"].put_words(c["l1"], c["t"] * H1_ROW + tid * 2, [lo, hi])
@@ -239,7 +226,7 @@ def _combine_l1(c, r):
     records added to its own (``S_H1``)."""
     p, tid = c["key"], c["tid"]
     if const_expr(p.helpers > 1):
-        if fresh(tid) < BINS:
+        if pin_v(tid) < BINS:
             lds64 = fx.recast_iter(fx.Int64, c["lds"])
             specs = [
                 (c["l1"], (r + p.rows * j) * H1_ROW + tid * 2, 2)
@@ -258,12 +245,12 @@ def _put_h1(c, r):
     """The lead, threads 0 .. 255: the row's bin ``tid`` (``S_H1``) into
     every rank's H1 record (this rank, row r)."""
     p, tid = c["key"], c["tid"]
-    if fresh(tid) < BINS:
+    if pin_v(tid) < BINS:
         lds64 = fx.recast_iter(fx.Int64, c["lds"])
         lo, hi = _words(fx.ptr_load(lds64 + (S_H1 // 2 + tid)))
         at = (c["rank"] * p.max_rows + r) * H1_ROW + tid * 2
-        for dst in range_constexpr(p.tp):
-            c["mb"].put_words(c["h1_fan"][dst], at, [lo, hi])
+        for dst in c["h1_fan"]:
+            c["mb"].put_words(dst, at, [lo, hi])
 
 
 @traced
@@ -324,8 +311,8 @@ def _level1(c, r, top_p):
             hit_b = hit.select(fx.Int32(BINS - 1 - j) - lane * 4, hit_b)
             s_hit = hit.select(above, s_hit)
             above = above + cnt[j]
-        b1 = uniform(_wave_max_i32(hit_b))
-        who = uniform(_wave_max_i32((hit_b >= 0).select(lane, fx.Int32(-1))))
+        b1 = uniform(lane_max(hit_b))
+        who = uniform(lane_max((hit_b >= 0).select(lane, fx.Int32(-1))))
         s_b1 = _readlane_f64(s_hit, fx.max(who, fx.Int32(0)))
         if lane == 0:
             slo, shi = _f64_words(s_b1)
@@ -348,8 +335,8 @@ def _candidates(c, w, gid0, b1, m, cr, r, seeds, best):
     b_hi, key_hi = tl.key16(w, True)
     if ((key_lo >> 8) >= b1) | ((key_hi >> 8) >= b1):
         lds64 = fx.recast_iter(fx.Int64, c["lds"])
-        gid0 = fresh(gid0)  # computed here, not hoisted and held across the scan
-        junk = fx.Int32(S_JUNK // 2) + (fresh(c["tid"]) & 63)
+        gid0 = pin_v(gid0)  # computed here, not hoisted and held across the scan
+        junk = fx.Int32(S_JUNK // 2) + (pin_v(c["tid"]) & 63)
         u0, u1 = race.philox(
             (gid0 >> 1) | (r << race.counter_shift(p.vocab * p.tp)),
             c["draw_tag"] ^ seeds[1], seeds[0],
@@ -411,7 +398,7 @@ def _put_l2(c):
     of B1's (mass, best); thread 256 the best above B1) into this rank's L2
     record of its CTA, for the row's lead."""
     tid = c["tid"]
-    if fresh(tid) < BINS + 1:
+    if pin_v(tid) < BINS + 1:
         e = fx.min(tid, fx.Int32(BINS - 1))
         last = tid == BINS
         at = c["t"] * H2_ROW + last.select(fx.Int32(H2_ABOVE), e * 4)
@@ -427,7 +414,7 @@ def _combine_l2(c, r):
     best above B1."""
     p, tid = c["key"], c["tid"]
     if const_expr(p.helpers > 1):
-        if fresh(tid) < BINS + 1:
+        if pin_v(tid) < BINS + 1:
             lds64 = fx.recast_iter(fx.Int64, c["lds"])
             e = fx.min(tid, fx.Int32(BINS - 1))
             last = tid == BINS
@@ -455,16 +442,16 @@ def _put_h2(c, r):
     B1's (mass, best); thread 256 the best above B1) into every rank's H2
     record (this rank, row r)."""
     p, tid = c["key"], c["tid"]
-    if fresh(tid) < BINS + 1:
+    if pin_v(tid) < BINS + 1:
         e = fx.min(tid, fx.Int32(BINS - 1))
         last = tid == BINS
         at = (c["rank"] * p.max_rows + r) * H2_ROW + last.select(
             fx.Int32(H2_ABOVE), e * 4
         )
         mass, best = _record_words(c, e, last)
-        for dst in range_constexpr(p.tp):
-            c["mb"].put_words(c["h2_fan"][dst], at, mass)
-            c["mb"].put_words(c["h2_fan"][dst], at + 2, best)
+        for dst in c["h2_fan"]:
+            c["mb"].put_words(dst, at, mass)
+            c["mb"].put_words(dst, at + 2, best)
 
 
 @traced
@@ -505,7 +492,7 @@ def _level2(c, r):
             keep = above < pz
             win = fx.max(win, keep.select(bst[j], _i64(0, EMPTY_HI)))
             above = above + cnt[j]
-        lo, _hi = _words(_wave_max_i64(win))
+        lo, _hi = _words(lane_max_i64(win))
         if lane == 0:
             ids = rsrc(c["args"]["ids"], p.rows * 4)
             bo.buffer_store(fx.Int32(0x7FFFFFFF) - lo, ids, r)

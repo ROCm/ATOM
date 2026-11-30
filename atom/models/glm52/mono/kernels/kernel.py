@@ -147,6 +147,7 @@ from atom.mono.plan.tiles import (
     atom_mxfp4_scale_index,
     atom_mxfp4_scale_pair,
 )
+from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.ops import (
     bpermute_i32,
     div_rn,
@@ -156,7 +157,6 @@ from atom.mono.device.ops import (
     mem_realtime,
     read_lane_i32,
     spin_pause,
-    wave_umax_dpp,
     write_lane_i32,
 )
 from atom.mono.device.ops import exp as _exp
@@ -424,7 +424,7 @@ def build_glm5_monokernel(
     # process. All of them are bit-identical.
     _R2_OFF = os.environ.get("MONO_R2_OFF", "0") == "1"
     # How many (sample, group) cells of ``stage_x_pairs_ptpc`` share one poll
-    # batch and one ``block_maxs``. 1 restores the per-cell walk; <= 0 batches
+    # batch and one ``block_amaxs``. 1 restores the per-cell walk; <= 0 batches
     # every cell. Changing it is bit-identical; see ``ptpc_stage_chunk``.
     PTPC_CHUNK = 1 if _R2_OFF else ptpc_stage_chunk(S)
     _PTPC_LEGACY_POLL = _R2_OFF
@@ -867,11 +867,6 @@ def build_glm5_monokernel(
                 v = _xred(v, 32 >> sh, lambda a, b: a + b)
             return v
 
-        def wave_max(v):
-            for sh in range_constexpr(6):
-                v = _xred(v, 32 >> sh, fx.max)
-            return v
-
         def block_sums(vs):
             """Block-wide sums of several per-thread values with one LDS exchange."""
             ws = [wave_sum(v) for v in vs]
@@ -888,9 +883,10 @@ def build_glm5_monokernel(
             gpu.barrier()
             return tots
 
-        def block_maxs(vs):
-            """Block-wide maxima of several per-thread values with one LDS exchange."""
-            ws = [wave_max(v) for v in vs]
+        def block_amaxs(vs):
+            """Block-wide maxima of several per-thread values (each +0 or more:
+            ``lane_amax``) with one LDS exchange."""
+            ws = [lane_amax(v) for v in vs]
             if lane == 0:
                 for i in range_constexpr(len(vs)):
                     lds_st(red, i * WAVES + wave, ws[i])
@@ -1234,7 +1230,7 @@ def build_glm5_monokernel(
                     for value in normed[s * per + i]:
                         amax = fx.max(amax, fmath.absf(value))
                 local_max.append(amax)
-            maxima = block_maxs(local_max)
+            maxima = block_amaxs(local_max)
             scales = []
             for s in range_constexpr(count):
                 scale = (maxima[s] == 0.0).select(fx.Float32(1.0), maxima[s] * (1.0 / FP8_MAX))
@@ -1262,7 +1258,7 @@ def build_glm5_monokernel(
             The (sample, group) cells are walked ``PTPC_CHUNK`` at a time. Both
             of the costs this helper used to pay per cell are **per-call**
             costs, not per-word ones: ``poll`` resolves a whole batch in one
-            round trip after its last producer lands, and ``block_maxs``
+            round trip after its last producer lands, and ``block_amaxs``
             reduces a whole *list* in two ``gpu.barrier()``s. Walking one cell
             at a time therefore paid ``count * groups`` dependent round trips
             and twice that many barriers -- a clean O(S) term in ``q_b``,
@@ -1272,7 +1268,7 @@ def build_glm5_monokernel(
             ``mono-r2/kernel_with_diags.diff``): **9.74 us
             of a 204 us launch at S=12** and 1.35 of 114 at S=6.
 
-            Chunking is **bit-identical**. Each list element of ``block_maxs``
+            Chunking is **bit-identical**. Each list element of ``block_amaxs``
             reduces through its own ``red`` slots, so a cell's block maximum
             does not depend on how many cells share the call; the per-cell
             local maximum is taken over the same values in the same order; and
@@ -1322,7 +1318,7 @@ def build_glm5_monokernel(
                     cell_values.append(row_values)
                     cell_valids.append(valids)
                     local_maxs.append(local_max)
-                maxima = block_maxs(local_maxs)
+                maxima = block_amaxs(local_maxs)
                 for ci in range_constexpr(len(chunk)):
                     s, g, words, per = chunk[ci]
                     scale = (maxima[ci] == 0.0).select(fx.Float32(1.0), maxima[ci] * (1.0 / FP8_MAX))
@@ -1403,7 +1399,7 @@ def build_glm5_monokernel(
 
         def quant_scaled(a0, a1):
             """Per-wave FP8 quant of a 128-block held as 2 f32 per lane -> (scaled q0, q1, scale)."""
-            amax = wave_max(fx.max(fmath.absf(a0), fmath.absf(a1)))
+            amax = lane_amax(fx.max(fmath.absf(a0), fmath.absf(a1)))
             nz = amax > 0.0
             qs = nz.select(amax * (1.0 / FP8_MAX), fx.Float32(1.0))
             inv = nz.select(_rcp(amax) * FP8_MAX, fx.Float32(1.0))  # hardware rcp, no IEEE divide
@@ -1413,9 +1409,7 @@ def build_glm5_monokernel(
 
         def quant_mxfp8(a0, a1):
             """Per-32 E4M3 values and E8M0 scale used by ATOM/AITER W4A8."""
-            amax = fx.max(fmath.absf(a0), fmath.absf(a1))
-            for offset in (1, 2, 4, 8):
-                amax = _xred(amax, offset, fx.max)
+            amax = lane_amax(fx.max(fmath.absf(a0), fmath.absf(a1)), 16)
             bits = (amax * fx.Float32(1.0 / FP8_MAX)).bitcast(fx.Int32)
             exponent = (bits >> 23) & fx.Int32(0xFF)
             exponent = exponent + ((bits & fx.Int32(0x7FFFFF)) != 0).select(fx.Int32(1), fx.Int32(0))
@@ -1506,8 +1500,8 @@ def build_glm5_monokernel(
             ids = ids + [fx.Int32(N_EXPERTS)]
             mv = fx.Int32(0)  # lane k: the expert ID of pick k
             for k in range_constexpr(TOP_K):
-                m = wave_umax_dpp(ks[0])
-                winner = wave_umax_dpp((ks[0] == m).select(255 - ids[0], fx.Int32(0)))
+                m = fx.Int32(lane_max(fx.Uint32(ks[0])))
+                winner = fx.Int32(lane_max(fx.Uint32((ks[0] == m).select(255 - ids[0], fx.Int32(0)))))
                 expert = 255 - winner
                 hit = (ks[0] == m) & (ids[0] == expert)
                 ks = [hit.select(ks[i + 1], ks[i]) for i in range(4)] + [ks[4]]
@@ -1604,7 +1598,7 @@ def build_glm5_monokernel(
                     valid = lane < D
                     m = valid.select(values[0][0].bitcast(fx.Float32), fx.Float32(NEG))
                     local_sum = valid.select(values[1][0].bitcast(fx.Float32), fx.Float32(0.0))
-                    m_all = wave_max(m)
+                    m_all = lane_max(m)
                     z = local_sum * _exp(m - m_all)
                     den = wave_sum(z)
                     if valid:
@@ -1898,7 +1892,7 @@ def build_glm5_monokernel(
                             # fp32 scales in a separate per-page segment.
                             v0, v1 = bf16_round(v0), bf16_round(v1)
                             amax = fx.max(
-                                wave_max(fx.max(fmath.absf(v0), fmath.absf(v1))),
+                                lane_amax(fx.max(fmath.absf(v0), fmath.absf(v1))),
                                 fx.Float32(1.0e-4),
                             )
                             # exp2(ceil(log2(amax / 448))) as an exact statement
@@ -3052,7 +3046,7 @@ def build_glm5_monokernel(
                     red, ((key_rg + half_stride) * 64 + cl) * 4 + r16 % 4
                 )
                 sc_v = valid.select(raw * scale, fx.Float32(NEG))
-                m = wave_max(sc_v)
+                m = lane_max(sc_v)
                 p = valid.select(_exp(sc_v - m), fx.Float32(0.0))
                 lsum = wave_sum(p)
                 p_n = _xshfl(p, 1)
@@ -3108,7 +3102,7 @@ def build_glm5_monokernel(
             ok_sp = lane < N_SPLIT
             m_sp = ok_sp.select(ml_got[0][0].bitcast(fx.Float32), fx.Float32(NEG))
             l_sp = ok_sp.select(ml_got[1][0].bitcast(fx.Float32), fx.Float32(0.0))
-            m_all = wave_max(m_sp)
+            m_all = lane_max(m_sp)
             w_sp = _exp(m_sp - m_all)
             den = wave_sum(l_sp * w_sp)
             if ok_sp:
@@ -3137,7 +3131,7 @@ def build_glm5_monokernel(
                 if const_expr(not absorb_ptpc):
                     lds_st(xs, tid, bf16_pair(uv0, uv1))
             if const_expr(absorb_ptpc):
-                uv_max = wave_max(uv_valid.select(fx.max(fmath.absf(uv0), fmath.absf(uv1)), fx.Float32(0.0)))
+                uv_max = lane_amax(uv_valid.select(fx.max(fmath.absf(uv0), fmath.absf(uv1)), fx.Float32(0.0)))
                 if (lane == 0) & (wave < KV_LORA // 128):
                     lds_st(misc, N_SPLIT + 2 + wave, (uv_max == 0.0).select(fx.Float32(1.0), uv_max * (1.0 / FP8_MAX)))
             gpu.barrier()

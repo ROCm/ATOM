@@ -37,7 +37,12 @@ from atom.models.minimax_m3.mono.config import (
     O_K,
 )
 from atom.models.minimax_m3.mono.kernels.post_attn import K4_ABI, build_post_attn_kernel
-from atom.models.minimax_m3.mono.layout import AG_RS_FROM, SCRATCH, sym_layout
+from atom.models.minimax_m3.mono.layout import (
+    AG_RS_FROM,
+    SCRATCH_BYTES,
+    SYM_ALIGN,
+    sym_layout,
+)
 from atom.mono.runtime.uncached import uncached_bytes
 
 
@@ -123,8 +128,9 @@ def _run(tokens, real=None):
     h_in = z(tokens, HIDDEN, dt=torch.bfloat16)
     h_mid = z(tokens, HIDDEN, dt=torch.bfloat16)
     ar_out = z(tokens, HIDDEN, dt=torch.bfloat16)
-    scratch = uncached_bytes(SCRATCH["_bytes"], dev)
-    sym = uncached_bytes(sym_layout(1)["_bytes"], dev)
+    scratch = uncached_bytes(SCRATCH_BYTES, dev)
+    sym_regions = sym_layout(1)
+    sym = uncached_bytes(sym_regions.extent(sym_regions, SYM_ALIGN), dev)
     peers = torch.tensor([sym.data_ptr()], dtype=torch.int64, device=dev)
     k1 = torch.zeros(12, dtype=torch.int64, device=dev)
     ids = torch.arange(tokens, dtype=torch.int32, device=dev)
@@ -147,7 +153,7 @@ def _run(tokens, real=None):
     launch(*args)
     torch.cuda.synchronize()
     if tokens >= AG_RS_FROM:  # the owner's sums, gathered: pairs (bf16 x 2, tag)
-        off = sym_layout(1)["a_ag"]
+        off = sym_regions.offset("a_ag")
         words = sym[off : off + tokens * HIDDEN // 2 * 8].view(torch.int32)[0::2]
         got = words.contiguous().view(torch.bfloat16).view(tokens, HIDDEN).float()
     else:

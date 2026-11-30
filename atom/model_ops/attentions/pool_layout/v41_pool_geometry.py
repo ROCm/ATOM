@@ -69,7 +69,7 @@ INDEX_FP8_SCALE_FMT = "ue8m0"
 # CSR indices count rows within one owner's CSA or one layer's SWA source.
 KV_DTYPES = ("bf16", "fp4", "fp8")
 
-# The rows one page of the FP4 index plane holds: the row-group scorer's page-8
+# The rows one page of the FP4 index plane holds: the mqa_rowgroup scorer's page-8
 # layout, a page being a candidate block so a kept list is its block table.
 FP4_INDEX_PAGE_ROWS = 8
 
@@ -99,7 +99,7 @@ class V41PoolGeometry:
     # a candidate list be a block table, the length candidates are picked in.
     index_block_rows: int = MQA_LOGITS_PRESHUFFLE_ROWS
     # The index plane's format: FP8 rows with their scales inside each block,
-    # or the FP4 page-8 layout the row-group scorer reads, values and E8M0
+    # or the FP4 page-8 layout the mqa_rowgroup scorer reads, values and E8M0
     # scales in two planes (`index_planes`).
     index_fp4: bool = False
     # Physical ordering supplied by the runtime, independent of byte widths.
@@ -206,7 +206,7 @@ class V41PoolGeometry:
         its tile, so a row's cost is the block over its rows -- the convention
         `fp8_indexer_block_fields` states, and the reason a scale sits past the
         block's data rather than beside its own row. FP4 is two, the packed
-        E2M1 values and their E8M0 scales, each dense in pages: the row-group
+        E2M1 values and their E8M0 scales, each dense in pages: the mqa_rowgroup
         scorer addresses page `i` of either at `i *` its page bytes.
         """
         if self.index_fp4:

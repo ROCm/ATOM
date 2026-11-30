@@ -42,13 +42,16 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     gemv_fp8_mfmas,
     lds_row,
 )
-from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN, Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
-from atom.models.deepseek_v41.mono.kernels.red import acc_sum
+from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, rcp_pow2
+from atom.mono.device.gemv import acc_sum
+from atom.mono.device.lane_max import lane_amax
+from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.ops import (
     CM_DEV,
     bf2_f32,
@@ -62,8 +65,8 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.device.ranks import peer_bases
-from atom.mono.device.sync import publish
+from atom.mono.device.ranks import group_view
+from atom.mono.device.sync import Mailbox, preg, publish
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
@@ -110,6 +113,11 @@ class EngramBuild:
     def ranks(self) -> int:
         """The ranks a row's columns are split over."""
         return self.tp if self.split else 1
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``; never DP attention's)."""
+        return PeerKey.of(self.step_rows, self.tp)
 
     @property
     def own(self) -> int:
@@ -198,11 +206,9 @@ def quantize_part(c, part):
         )  # fmt: skip
         x = [bf2_f32(v[e // 2])[e % 2] for e in range(4)]
         amax = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
-        amax = butterfly(amax, (1, 2, 4), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        q = [clamp_fp8(e * rcp_pow2(code)) for e in x]
+        amax = lane_amax(amax, 8)
+        code, inv = quantize_fp8_code(amax)
+        q = [clamp_fp8(e * inv) for e in x]
         if live:
             fx.ptr_store(fp8_pack4(*q), c["lds"] + (t * p.x_row + w))
             if w % 8 == 0:
@@ -386,9 +392,9 @@ def _exchanged(c, t, b, tot):
         dst, e = tid // 3, tid % 3
         at = ((t * HC + b) * p.ranks + c["rank"]) * 3 + e
         mine = (e == 0).select(tot[0], (e == 1).select(tot[1], tot[2]))
-        for r in range_constexpr(p.ranks):
+        for r, base in enumerate(c["eng_fan"]):
             if dst == r:
-                c["mb"].put(c["eng_fan"][r], at, mine)
+                c["mb"].put(base, at, mine)
     if wave == 0:
         k = fx.min(lane, fx.Int32(3 * p.ranks - 1))
         (got,) = c["mb"].poll([(c["eng"], (t * HC + b) * p.ranks * 3 + k, 1)])
@@ -413,7 +419,8 @@ def gates(c):
 
 def build_engram(key: EngramBuild):
     keyed = key_tuple(key, SOURCES)
-    peer = peer_offsets(key.step_rows, Dims(key.tp))
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
     name = kernel_symbol("v41_engram", s=key.rows, tp=key.tp, sp=int(key.split))
 
     @fx.struct
@@ -428,7 +435,7 @@ def build_engram(key: EngramBuild):
     ):  # fmt: skip
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(Smem).peek().words.ptr
-        bases = peer_bases(peers, key.tp)
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "rank": rank, "S": key.rows,
@@ -438,9 +445,9 @@ def build_engram(key: EngramBuild):
                 "w": w, "ws": ws, "gate_w": gate_w, "out": out, "parts": parts,
             },
             "mb": Mailbox(layer),
-            "epf": preg(sym, peer["epf"], "epf"),
-            "eng": preg(sym, peer["eng"], "eng"),
-            "eng_fan": [preg(bases[r], peer["eng"], "eng") for r in range(key.ranks)],
+            "epf": preg(sym, peer, "epf"),
+            "eng": preg(sym, peer, "eng"),
+            "eng_fan": [preg(base, peer, "eng") for base in bases],
         }  # fmt: skip
         project(c)
         gates(c)

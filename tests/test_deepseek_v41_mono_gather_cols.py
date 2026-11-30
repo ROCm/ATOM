@@ -11,6 +11,7 @@ and the runner's choice of gathers."""
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from aiter_stub import _drop, atom_without_aiter
 
@@ -64,49 +65,53 @@ def test_a_settle_past_one_wave_is_refused(M):
             cg.ColGatherBuild(rows=6, taps=taps, state=cg.State.SETTLE, tp=tp)
 
 
+def tuple_keys(columns, extents):
+    """Tuples of ``columns`` (int arrays), each inside [0, its extent), as one
+    mixed-radix key each: distinct tuples, distinct keys; every tuple of the
+    extents' product, keys ``arange(prod(extents))``."""
+    key = np.zeros_like(columns[0])
+    for c, n in zip(columns, extents):
+        assert ((0 <= c) & (c < n)).all(), n
+        key = key * n + c
+    return key
+
+
 def test_every_column_is_pushed_to_every_rank_once(M):
     cg = M.cg
     hidden = cg.HIDDEN
     for p in builds(cg):
+        g = np.arange(p.pushes)
         for rank in range(p.tp):
-            seen = {cg.push_task(g, p, rank) for g in range(p.pushes)}
-            assert len(seen) == p.pushes
+            dst, pl, t, col = cg.push_task(g, p, rank)
             width = hidden // p.tp
-            assert {col for *_, col in seen} == set(
-                range(rank * width, (rank + 1) * width, 8)
-            )
-            assert {(d, pl, t) for d, pl, t, _ in seen} == {
-                (d, pl, t)
-                for d in range(p.tp)
-                for pl in range(p.planes)
-                for t in range(p.rows)
-            }
+            own = np.arange(rank * width, (rank + 1) * width, 8)
+            assert np.array_equal(np.unique(col), own)
+            extents = (p.tp, p.planes, p.rows)
+            key = tuple_keys((dst, pl, t), extents)
+            assert np.array_equal(np.unique(key), np.arange(np.prod(extents)))
+            whole = tuple_keys((key, col), (np.prod(extents), hidden))
+            assert np.unique(whole).size == p.pushes
 
 
 def test_every_column_lands_once(M):
     cg = M.cg
     for p in builds(cg):
-        seen = {cg.land_task(g, p) for g in range(p.lands)}
-        assert seen == {
-            (t, pl, col)
-            for t in range(p.rows)
-            for pl in range(p.planes)
-            for col in range(0, cg.HIDDEN, 8)
-        }
+        t, pl, col = cg.land_task(np.arange(p.lands), p)
+        assert (col % 8 == 0).all()
+        extents = (p.rows, p.planes, cg.HIDDEN // 8)
+        key = tuple_keys((t, pl, col // 8), extents)
+        assert np.array_equal(np.unique(key), np.arange(np.prod(extents)))
 
 
 def test_cg_pairs_are_distinct_and_inside_the_region(M):
     cg, layout = M.cg, M.layout
     for p in builds(cg):
-        # a land reads pairs at and at + 2, of 2 pairs each: 4 pairs a quad
-        pairs = set()
-        for t, pl, col in (cg.land_task(g, p) for g in range(p.lands)):
-            at = cg.cg_pair(t, pl, col)
-            quad = set(range(at, at + 4))
-            assert not pairs & quad
-            pairs |= quad
-        _, nbytes = layout.peer_layout(p.rows, layout.Dims(p.tp))["cg"]
-        assert max(pairs) < nbytes // 8
+        # a land reads pairs at and at + 2, of 2 pairs each: 4 pairs a quad,
+        # [at, at + 4): disjoint when sorted starts lie 4 or more apart
+        at = np.sort(cg.cg_pair(*cg.land_task(np.arange(p.lands), p)))
+        assert (np.diff(at) >= 4).all()
+        _, nbytes = layout.peer_layout(p.peer)["cg"]
+        assert at[-1] + 3 < nbytes // 8
 
 
 def test_enough_threads_for_one_round_of_each(M):
@@ -133,7 +138,7 @@ def test_runner_builds_the_gathers_a_sharded_step_reads(M, shards, engram, expec
     runner.model = SimpleNamespace(
         layers=[SimpleNamespace(engram=object() if engram else None)]
     )
-    runner._shard = lambda s: shards
+    runner.plan = SimpleNamespace(shard=lambda s: shards)
     got = runner._gathers(6)
     assert {state.name for state in got} == expect
     if shards:

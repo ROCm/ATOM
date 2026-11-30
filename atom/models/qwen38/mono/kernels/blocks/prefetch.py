@@ -18,7 +18,7 @@ from flydsl.expr.typing import T
 
 from atom.models.qwen38.mono.kernels.blocks.base import Block
 from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
-from atom.models.qwen38.mono.kernels.device.ops import fresh, rsrc
+from atom.models.qwen38.mono.kernels.device.ops import pin_v, rsrc
 from atom.models.qwen38.mono.kernels.program import Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
 
@@ -52,7 +52,7 @@ def _task(k, t, p: _PPlan):
     q = []
     for u in range(per):
         line = (
-            fresh(k.tid) + u * THREADS
+            pin_v(k.tid) + u * THREADS
         ) * p.tasks + t  # line-interleaved over the tasks
         q.append(
             bo.buffer_load(

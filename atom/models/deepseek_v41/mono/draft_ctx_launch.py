@@ -42,26 +42,31 @@ def _bf16_vector(t, n: int) -> bool:
 class MonoDraftContext:
     """The draft's context weights bound for the launch, its buffers and an
     S-row step's build. ``tp``: the attention TP group the projection's
-    columns are split over."""
+    columns are split over; ``ep`` / ``moe_tp``: the deployment's MoE ranks
+    (``DraftCtxBuild``: its peer layout's)."""
 
     @classmethod
-    def bind(cls, draft, tp: int, max_rows: int, dev) -> "MonoDraftContext | None":
+    def bind(
+        cls, draft, tp: int, ep: int, moe_tp: int, max_rows: int, dev
+    ) -> "MonoDraftContext | None":
         """The draft's context write bound for the launch, None (its reason
         logged where there is a draft) where the launch is not built for it."""
         why = cls._refusal(draft)
         if why is None:
-            return cls(draft, tp, max_rows, dev)
+            return cls(draft, tp, ep, moe_tp, max_rows, dev)
         if draft is not None:
             logger.info("V4.1 mono draft context off: %s", why)
         return None
 
-    def __init__(self, draft, tp: int, max_rows: int, dev) -> None:
+    def __init__(
+        self, draft, tp: int, ep: int, moe_tp: int, max_rows: int, dev
+    ) -> None:
         stage0 = draft.mtp[0]
         proj, mnorm = stage0.main_proj, stage0.main_norm
         fused, tail = draft._context_kv_fusion(), draft._draft_kv_tail_fusion()
         layers = draft.context_layers
         kv_norms = [a.kv_norm.weight for a in layers]
-        self.tp = tp
+        self.tp, self.ep, self.moe_tp = tp, ep, moe_tp
         self.proj, self.wkv = (proj.weight, proj.weight_scale), fused[:2]
         self.mnorm_w, self.mnorm_eps = mnorm.weight, float(mnorm.eps)
         self.kv_norms, self.kv_eps = kv_norms, float(tail[1])
@@ -132,11 +137,15 @@ class MonoDraftContext:
 
     def build(self, rows: int):
         """An S-row step's launcher."""
-        return dc.build_draft_ctx(
-            dc.DraftCtxBuild(
-                rows=rows, tp=self.tp, mnorm_eps=self.mnorm_eps, kv_eps=self.kv_eps
-            )
+        key = dc.DraftCtxBuild(
+            rows=rows,
+            tp=self.tp,
+            mnorm_eps=self.mnorm_eps,
+            kv_eps=self.kv_eps,
+            ep=self.ep,
+            moe_tp=self.moe_tp,
         )
+        return dc.build_draft_ctx(key)
 
     def launch(self, launcher, taps, positions, cache, step, peers: dict) -> bool:
         """The step's context rows into the draft's fp8 windows on

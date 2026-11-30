@@ -8,30 +8,53 @@ regions) with the stages that put them; tracing a build (compile-only, no
 launch, no GPU needed with ``ARCH`` set) records its accesses
 (``atom.mono.plan.trace``) and ``atom.mono.plan.check`` holds them to the table.
 FlyDSL traces a build before it looks it up, so a build in its disk cache is
-traced too.
+traced too. Each built binary's whole-wave reductions are checked to run with
+the whole wave active (``atom.mono.runtime.full_wave``).
 
 K1, K2a and K2b of a layer share the scratch: their regions of one name are
-told apart by the tag ranges their launches take (``runner.POST_TAG0`` /
+told apart by the tag ranges their launches take (``peer_layout.POST_TAG0`` /
 ``MOE_TAG0``), not by address.
 
-Usage: python -m atom.models.deepseek_v41.mono.contract [S ...]
+The builds checked are a few forms at each width (``variant_jobs``) and every
+build each deployment runs (``deployed_jobs``: its plans, made from the HF
+config of ``MODEL``, default /mnt/DeepSeek-V4.1-Flash), one process a build.
+
+Usage: [MODEL=...] python -m atom.models.deepseek_v41.mono.contract [S ...]
 """
 
+import multiprocessing as mp
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 
+from atom.config import get_hf_config
+from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.models.deepseek_v41.mono import build_plan as bp
 from atom.models.deepseek_v41.mono import index_plan as ip
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, SUPPORTED_DPA
+from atom.models.deepseek_v41.mono.config import (
+    SUPPORTED_DPA,
+    SUPPORTED_TP,
+    max_moe_rows,
+)
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
+from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
+from atom.models.deepseek_v41.mono.kernels.dims import Dims
+from atom.models.deepseek_v41.mono.kernels.index_query import iq_in_place
 from atom.models.deepseek_v41.mono.kernels.moe import down_by_unit
 from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild, route_shape
-from atom.mono.plan.check import RegionDecl
-from atom.mono.plan.trace import Space
-from atom.mono.runtime.compile import check_traced
+from atom.mono.plan.check import RegionDecl, check
+from atom.mono.plan.trace import Record, Space
+from atom.mono.runtime.compile import check_traced, trace
+from atom.mono.runtime.full_wave import check_full_wave
 
 S, P = Space.SCRATCH, Space.PEER
+# the checkpoint whose HF config the deployed plans come from (``deployed_jobs``)
+MODEL = os.environ.get("MODEL", "/mnt/DeepSeek-V4.1-Flash")
 
 
 def seam_regions(part: str, shard: bool, gate: str) -> list[RegionDecl]:
@@ -87,17 +110,21 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
 
 
 def indexer_regions(
-    bound_max: int, tok_par: bool, split: bool = False
+    bound_max: int, tok_par: bool, split: bool = False, prefilter: bool = False
 ) -> list[RegionDecl]:
-    """The indexer's: the scores, then per kind (sel, blk) a stage a tree level,
-    each level but the last putting its lists for the next. A token's selection
-    is final at the level its bound reaches (``index_plan.final_level``), so any
-    sel level may put its ready flag. A candidate producer's blocks put ICRDY,
-    awaited by a compacted row's selection (``index_plan.compacts``), so its
-    blk stages run before its sel ones. In a token-parallel launch a row's
-    owner puts its flags on every rank, ICRDY too (also awaited by
-    ``k2a.icwait``). ``split``: a split row's final list puts its answer's flag
-    on every rank (IXRDY, awaited by ``k2a.imerge``), which then puts IRDY."""
+    """The indexer's: the scores, then per kind (sel, blk; ``prefilter``: bsel)
+    a stage a tree level, each level but the last putting its lists for the
+    next. A token's selection is final at the level its bound reaches
+    (``index_plan.final_level``), so any sel level may put its ready flag --
+    and, a prefiltering FULL row's, any bsel level (its blocks' final list
+    ranks its selection, ``index_plan.prefilters``). A candidate producer's
+    blocks put ICRDY, awaited by a row's selection within them
+    (``index_plan.selects_within_candidates``), so its blk stages run before
+    its sel ones. In a
+    token-parallel launch a row's owner puts its flags on every rank, ICRDY too
+    (also awaited by ``k2a.icwait``). ``split``: a split row's final list puts
+    its answer's flag on every rank (IXRDY, awaited by ``k2a.imerge``), which
+    then puts IRDY."""
 
     def finals(kind):
         return tuple(
@@ -117,11 +144,18 @@ def indexer_regions(
             RegionDecl("icrdy", S, finals("blk")),
         ]
     else:
+        ready = finals("sel") + (finals("bsel") if prefilter else ())
         regions += [
-            RegionDecl("irdy", S, finals("sel")),
+            RegionDecl("irdy", S, ready),
             RegionDecl("icrdy", S, finals("blk")),
         ]
+    # (a prefilter's regions: the candidate blocks' storage under names of
+    # their own, ``index_score.scratch_aliases``; its step's selection is the
+    # REINDEX tree's or, on a step that does not prefilter, the whole-row
+    # tree's: the sel levels and regions of both, as without it)
     for kind in ip.KINDS:
+        if kind == "bsel" and not prefilter:
+            continue
         regions += [
             RegionDecl(f"i{kind}{lv}", S, f"k2a.i{kind}{lv}")
             for lv in range(ip.region_levels(kind, bound_max))
@@ -130,20 +164,41 @@ def indexer_regions(
 
 
 def k2a_regions(key: k2a.AttnPostBuild, shard: bool = False) -> list[RegionDecl]:
-    """K2a's: (a selecting layer) the indexer, then attn_score, irq, wo_a,
-    wo_b (pushing the all-reduce's partials), slice, gate, norm; ``shard``:
-    its seam column-sharded (``seam_regions``)."""
+    """K2a's: (a selecting layer) the indexer, then attn_score and irq (or
+    ``attn_mla_rowgroup``'s units), wo_a, wo_b (pushing the all-reduce's partials),
+    slice, gate, norm; ``shard``: its seam column-sharded (``seam_regions``)."""
     regions = (
-        indexer_regions(key.index_bound_max, key.tok_par, key.index_split)
+        indexer_regions(
+            key.index_bound_max, key.tok_par, key.index_split, key.index_prefilter
+        )
         if key.index_bound_max
         else []
     )
+    if key.attn_mla_rowgroup:
+        # the attention core's units: an item's flag after its rows (wo_a
+        # polls it), and a unit's halves' meeting (an exchange)
+        regions += [RegionDecl("mrf", S, "k2a.mla_rowgroup")]
+        if mla_rowgroup_stage.parallel(key.tokens, Dims(key.tp).heads):
+            regions += [RegionDecl("mrt", S, "k2a.mla_rowgroup", exchange=True)]
+    else:
+        regions += [
+            RegionDecl("as", S, "k2a.attn_score"),
+            RegionDecl("xo", S, "k2a.irq"),
+            RegionDecl("xos", S, "k2a.irq"),
+        ]
     return regions + [
-        RegionDecl("as", S, "k2a.attn_score"),
-        RegionDecl("xo", S, "k2a.irq"),
-        RegionDecl("xos", S, "k2a.irq"),
-        RegionDecl("x8b", S, "k2a.wo_a"),
-        RegionDecl("x8bs", S, "k2a.wo_a"),
+        # wo_a's output: plain words a (task, tile)'s flag announces
+        # (``attn_post.x8b_plain``; then wo_b's first K halves' C a CTA pair's
+        # flag announces to the pair's other CTA, ``stage_wob_ring``), else
+        # tagged pairs
+        *(
+            [
+                RegionDecl("woaf", S, "k2a.wo_a"),
+                RegionDecl("wobhf", S, "k2a.wo_b", exchange=True),
+            ]
+            if k2a.x8b_plain(key.tokens, Dims(key.tp))
+            else [RegionDecl("x8b", S, "k2a.wo_a"), RegionDecl("x8bs", S, "k2a.wo_a")]
+        ),
         RegionDecl("attn", P, "k2a.wo_b"),
         *seam_regions("k2a", shard, "pmixgf"),
     ]
@@ -176,33 +231,36 @@ def k2b_regions(key: MoeBuild) -> list[RegionDecl]:
         routes = RegionDecl("rt", P, "k2b.route")
     else:
         routes = RegionDecl("route", S, "k2b.route")
-    return [
-        RegionDecl("x8rdy", S, "k2b.xq"),
+    # DP attention: a row's MXFP8 flagged on every rank by its owner's xq
+    # (``moe.x8_dispatch``)
+    if route_shape(key).dpa:
+        x8 = RegionDecl("x8r", P, "k2b.xq")
+    else:
+        x8 = RegionDecl("x8rdy", S, "k2b.xq")
+    front = [
+        x8,
         RegionDecl("logit", S, "k2b.router"),
         routes,
         RegionDecl("smid", S, "k2b.shared", exchange=True),
         RegionDecl("smq", S, "k2b.shared"),
         RegionDecl("smc", S, "k2b.shared"),
-        *handoff,
-        RegionDecl("ffn", P, "k2b.down"),
     ]
+    # the FFN partials as tagged pairs
+    return [*front, *handoff, RegionDecl("ffn", P, "k2b.down")]
 
 
 def k2_regions(key: k2.LayerPostBuild) -> list[RegionDecl]:
-    """K2a's and K2b's in one launch, and K2b's wait for a token's normed row."""
+    """K2a's and K2b's in one launch, and K2b's wait for a token's normed row.
+    ``experts_mega``: K2a and the gates alone, the MoE after the launch reading
+    ``normed`` past it (no row flag)."""
     key_a, key_b = key.halves()
+    if key.experts_mega:
+        return k2a_regions(key_a, key.shard)
     if key.tok_par:
         # a token's flag here from its owner's norm or the row's gather;
         # the owner pushes its row to every other rank's XG
         gathered = [
             RegionDecl("xrdy", S, ("k2a.norm", "k2b.gather")),
-            RegionDecl("xg", P, "k2a.norm"),
-        ]
-    elif key.dp_ranks > 1:
-        # DP attention: each rank's norm pushes its own step's rows to every
-        # rank's XG, the MoE's rows of all of them
-        gathered = [
-            RegionDecl("xrdy", S, "k2a.norm"),
             RegionDecl("xg", P, "k2a.norm"),
         ]
     else:
@@ -222,67 +280,253 @@ def compress_regions() -> list[RegionDecl]:
 
 
 def check_compress(key: cp.CompressBuild) -> None:
-    check_traced(cp.build_compress(key), cp.ABI, compress_regions())
+    launcher = cp.build_compress(key)
+    record = check_traced(launcher, cp.ABI, compress_regions())
+    check_full_wave(launcher, record.whole_wave_reductions)
 
 
 def check_k1(key: k1.AttnPreBuild) -> None:
-    """Trace K1 for ``key`` and check its hand-offs; raises ``ContractError``."""
-    check_traced(k1.build_attn_pre(key), k1.ABI, k1_regions(key))
+    """Trace K1 for ``key`` and check its hand-offs (``ContractError``) and its
+    whole-wave reductions (``runtime.full_wave``)."""
+    launcher = k1.build_attn_pre(key)
+    record = check_traced(launcher, k1.ABI, k1_regions(key))
+    check_full_wave(launcher, record.whole_wave_reductions)
 
 
 def check_k2(key: k2.LayerPostBuild) -> None:
-    check_traced(k2.build_layer_post(key), k2.ABI, k2_regions(key))
+    launcher = k2.build_layer_post(key)
+    record = check_traced(launcher, k2.ABI, k2_regions(key))
+    check_full_wave(launcher, record.whole_wave_reductions)
+
+
+def _program_of(stage: str) -> str:
+    """The program whose region table a layer kernel stage reads: K1's (its
+    stages and the compressor's, ``layer.compress_context``) or K2's."""
+    return "k1" if stage.startswith(("k1.", "cp.")) else "k2"
+
+
+def layer_regions(key: kl.LayerBuild, both: set[str]) -> list[RegionDecl]:
+    """The layer kernel's (``kernels.layer``): K1's and K2's, a name in
+    ``both`` programs' tables (the seam's, at one offset; K1's ``x8`` and
+    K2b's) each program's own region, ``k1:`` / ``k2:`` the name
+    (``layer_record``); K1's hand-over flags (SDONE slice, GDONE gate, KRDY a
+    window row -- token parallel, the other ranks' rows past K1's gather --,
+    QP q, IQDONE an index query) and a compressing layer's
+    compressor (its own hand-offs, CRDY a new entry, past its key: the
+    key stage's)."""
+
+    def own(decls, program):
+        return [
+            replace(d, name=f"{program}:{d.name}") if d.name in both else d
+            for d in decls
+        ]
+
+    # the index query quantized by wq_b's group tasks: no IQ hand-off to a
+    # quantization stage, IQDONE wq_b's (``index_query.iq_in_place``)
+    in_place = iq_in_place(key.pre.tokens, key.post.index_fp4)
+    pre = [d for d in k1_regions(key.pre) if not (in_place and d.name == "iq")]
+    regions = [
+        *own(pre, "k1"),
+        *own(k2_regions(key.post), "k2"),
+        RegionDecl("sdone", S, "k1.slice"),
+        RegionDecl("gdone", S, "k1.gate"),
+        # a token-parallel launch's other ranks' rows past K1's gather
+        RegionDecl("krdy", S, ("k1.qkv", "k1.gather") if key.pre.tok_par else "k1.qkv"),
+        RegionDecl("qp", S, "k1.wq_b"),
+    ]
+    if key.pre.feeds_index:
+        iq_writer = "k1.wq_b" if in_place else "k1.index_quant"
+        regions.append(RegionDecl("iqdone", S, iq_writer))
+    if key.compress_ratio:
+        regions += [*compress_regions(), RegionDecl("crdy", S, "cp.key")]
+    return regions
+
+
+def layer_record(record: Record, both: set[str]) -> Record:
+    """The layer kernel's trace with each access of a name in ``both``
+    programs' tables named for the program its stage reads (``_program_of``):
+    the two regions of one name are two hand-offs, each its own writer."""
+    accesses = [
+        (
+            replace(a, region=f"{_program_of(a.stage)}:{a.region}")
+            if a.region in both
+            else a
+        )
+        for a in record.accesses
+    ]
+    return replace(
+        record,
+        stages=list(record.stages),
+        accesses=accesses,
+        unnamed=list(record.unnamed),
+    )
+
+
+def check_layer(key: kl.LayerBuild) -> None:
+    """Trace the layer kernel for ``key`` and check its hand-offs and its
+    whole-wave reductions."""
+    names1 = {d.name for d in k1_regions(key.pre)}
+    both = names1 & {d.name for d in k2_regions(key.post)}
+    launcher = kl.build_layer(key)
+    record = layer_record(trace(launcher, kl.ABI), both)
+    check(record, layer_regions(key, both))
+    check_full_wave(launcher, record.whole_wave_reductions)
+
+
+def deployments(config) -> list[bp.Deploy]:
+    """The deployments whose builds the contract checks (``deployed_jobs``):
+    TP 2, 4 and 8 (the DSpark draft's embedding the peer gather), and DP
+    attention over each of its rank counts, the MoE expert parallel (over 8
+    ranks MegaMoE past the mono MoE's widest step) or TP; each with
+    ``config``'s DSpark taps, on an FP8 pool, the FP4 MFMA index plane and a
+    1M context."""
+    base = bp.Deploy(
+        tp=1, kv_fp8=True, index_fp4=True, index_layout=FP4_MFMA,
+        max_model_len=1 << 20, aux_ids=tuple(config.dspark_target_layer_ids),
+    )  # fmt: skip
+    return [
+        *(replace(base, tp=tp, embed_peer=True) for tp in SUPPORTED_TP),
+        *(replace(base, dp=dp, ep_on=True, mega=dp == 8) for dp in SUPPORTED_DPA),
+        *(replace(base, dp=dp) for dp in SUPPORTED_DPA),
+    ]
+
+
+def plan_widths(plan: bp.StepPlan, sizes) -> list[int]:
+    """The widths of ``sizes`` ``plan`` runs: each within its widest step, the
+    DSpark draft's down to whole blocks."""
+    block = plan.block_rows
+    if not block:
+        return [s for s in sizes if s <= plan.max_rows]
+    return sorted({min(s, plan.max_rows) // block * block for s in sizes} - {0})
+
+
+def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
+    """Every build an s-row step of ``plan`` runs (the runner's
+    ``_rows_build``), each with its check: each distinct K1, K2 and each
+    layer kernel build."""
+    jobs = [(check_k1, key) for key in sorted(set(plan.layer_keys(s)), key=repr)]
+    jobs.append((check_k2, plan.post_key(s)))
+    fused = sorted(plan.fused_builds(s).values(), key=repr)
+    return jobs + [(check_layer, build) for build in fused]
+
+
+def deployed_jobs(config, sizes) -> list[tuple]:
+    """``width_jobs`` of every deployment's target and DSpark draft plan
+    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``)
+    at each width of ``sizes`` it runs, each build once; raises where a plan
+    runs none of them, or a width it runs no build."""
+    jobs = []
+    for deploy in deployments(config):
+        for of in (bp.of_target_config, bp.of_draft_config):
+            plan = of(config, deploy).with_scratch_placed()
+            widths = plan_widths(plan, sizes)
+            if not widths:
+                raise RuntimeError(f"{of.__name__} {deploy}: runs no width of {sizes}")
+            for s in widths:
+                built = width_jobs(plan, s)
+                if not built:
+                    raise RuntimeError(f"{of.__name__} {deploy}: no build at S={s}")
+                jobs += built
+    return list(dict.fromkeys(jobs))
+
+
+def variant_jobs(s: int) -> list[tuple]:
+    """The s-row builds of forms the deployments above do not take, each with
+    its check: the BF16 pool, the FP8 index plane, a shorter context, the
+    default build keys, and the compressor launch."""
+    jobs = []
+    for feeds_index, fp4 in ((False, False), (True, False), (True, True)):
+        jobs.append(
+            (
+                check_k1,
+                k1.AttnPreBuild(tokens=s, feeds_index=feeds_index, index_fp4=fp4),
+            )
+        )
+    for bound, fp4, mfma in (
+        (0, False, False),
+        (65536, False, False),
+        (65536, True, False),
+        (65536, True, True),
+    ):
+        jobs.append((check_k2, k2.LayerPostBuild(
+            tokens=s, index_bound_max=bound, index_fp4=fp4, index_mfma=mfma
+        )))  # fmt: skip
+    # an FP8 pool: the window row's bytes, the attention's dequant
+    jobs.append((check_k1, k1.AttnPreBuild(tokens=s, kv_fp8=True)))
+    # the residual column-sharded: an indexer layer's K1 and K2
+    jobs.append((check_k1, k1.AttnPreBuild(
+        tokens=s, feeds_index=True, index_fp4=True, shard=True
+    )))  # fmt: skip
+    jobs.append((check_k2, k2.LayerPostBuild(
+        tokens=s, index_bound_max=65536, index_fp4=True, shard=True
+    )))  # fmt: skip
+    jobs.append((check_k2, k2.LayerPostBuild(
+        tokens=s, index_bound_max=65536, index_fp4=True, kv_fp8=True
+    )))  # fmt: skip
+    if s % 4 == 0 and s >= 12:
+        for feeds_index in (False, True):
+            jobs.append((check_k1, k1.AttnPreBuild(
+                tokens=s, feeds_index=feeds_index, index_fp4=feeds_index,
+                tok_par=True,
+            )))  # fmt: skip
+        jobs.append((check_k1, k1.AttnPreBuild(tokens=s, tok_par=True, kv_fp8=True)))
+        jobs.append((check_k2, k2.LayerPostBuild(
+            tokens=s, index_bound_max=65536, index_fp4=True, tok_par=True
+        )))  # fmt: skip
+    # DP attention: each rank's attention whole (TP 1), the MoE over the DP
+    # ranks' rows, expert parallel or TP
+    for dp in SUPPORTED_DPA:
+        if s * dp <= max_moe_rows(True):
+            jobs.append((check_k1, k1.AttnPreBuild(tokens=s, tp=1, kv_fp8=True)))
+            # an indexer layer's: its index query and head weights about the
+            # ring wq_b (``attn_pre.run_wqb_ring``)
+            jobs.append((check_k1, k1.AttnPreBuild(
+                tokens=s, tp=1, kv_fp8=True, feeds_index=True, index_fp4=True
+            )))  # fmt: skip
+        for ep, moe_tp in ((dp, 1), (1, dp)):
+            if s * dp <= max_moe_rows(ep > 1):
+                jobs.append((check_k2, k2.LayerPostBuild(
+                    tokens=s, tp=1, ep=ep, moe_tp=moe_tp, index_bound_max=65536,
+                    index_fp4=True, kv_fp8=True,
+                )))  # fmt: skip
+        # the whole MoE the original path's aiter MegaMoE (``experts_mega``):
+        # K2a and the gates
+        if dp > 2:
+            jobs.append((check_k2, k2.LayerPostBuild(
+                tokens=s, tp=1, ep=dp, index_bound_max=65536, index_fp4=True,
+                kv_fp8=True, experts_mega=True,
+            )))  # fmt: skip
+    for ratio in (1, 2):
+        for kv_fp8 in (False, True):
+            jobs.append((check_compress, cp.CompressBuild(
+                rows=s, ratio=ratio, eps=1e-6, k_eps=1e-6, kv_fp8=kv_fp8
+            )))  # fmt: skip
+    return jobs
+
+
+def _check(job) -> str | None:
+    """One job's check: None where it holds, else its build and the error (a
+    worker's error crosses to the parent as this message)."""
+    check_build, key = job
+    try:
+        check_build(key)
+    except Exception as error:  # noqa: BLE001 - every build's failure is reported
+        return f"{check_build.__name__}({key}): {error!r}"
+    return None
 
 
 if __name__ == "__main__":
     sizes = [int(a) for a in sys.argv[1:]] or [6, 12, 24, 48]
-    for s in sizes:
-        for feeds_index, fp4 in ((False, False), (True, False), (True, True)):
-            check_k1(k1.AttnPreBuild(tokens=s, feeds_index=feeds_index, index_fp4=fp4))
-        for bound, fp4, mfma in (
-            (0, False, False),
-            (65536, False, False),
-            (65536, True, False),
-            (65536, True, True),
-        ):
-            check_k2(k2.LayerPostBuild(
-                tokens=s, index_bound_max=bound, index_fp4=fp4, index_mfma=mfma
-            ))  # fmt: skip
-        # an FP8 pool: the window row's bytes, the attention's dequant
-        check_k1(k1.AttnPreBuild(tokens=s, kv_fp8=True))
-        # the residual column-sharded: an indexer layer's K1 and K2
-        check_k1(k1.AttnPreBuild(
-            tokens=s, feeds_index=True, index_fp4=True, shard=True
-        ))  # fmt: skip
-        check_k2(k2.LayerPostBuild(
-            tokens=s, index_bound_max=65536, index_fp4=True, shard=True
-        ))  # fmt: skip
-        check_k2(k2.LayerPostBuild(
-            tokens=s, index_bound_max=65536, index_fp4=True, kv_fp8=True
-        ))  # fmt: skip
-        if s % 4 == 0 and s >= 12:
-            for feeds_index in (False, True):
-                check_k1(k1.AttnPreBuild(
-                    tokens=s, feeds_index=feeds_index, index_fp4=feeds_index,
-                    tok_par=True,
-                ))  # fmt: skip
-            check_k1(k1.AttnPreBuild(tokens=s, tok_par=True, kv_fp8=True))
-            check_k2(k2.LayerPostBuild(
-                tokens=s, index_bound_max=65536, index_fp4=True, tok_par=True
-            ))  # fmt: skip
-        # DP attention: each rank's attention whole (TP 1), the MoE over the
-        # DP ranks' rows, expert parallel or TP
-        for dp in SUPPORTED_DPA:
-            if s * dp <= MAX_MOE_ROWS:
-                check_k1(k1.AttnPreBuild(tokens=s, tp=1, kv_fp8=True))
-                for ep, moe_tp in ((dp, 1), (1, dp)):
-                    check_k2(k2.LayerPostBuild(
-                        tokens=s, tp=1, ep=ep, moe_tp=moe_tp, index_bound_max=65536,
-                        index_fp4=True, kv_fp8=True,
-                    ))  # fmt: skip
-        for ratio in (1, 2):
-            for kv_fp8 in (False, True):
-                check_compress(cp.CompressBuild(
-                    rows=s, ratio=ratio, eps=1e-6, k_eps=1e-6, kv_fp8=kv_fp8
-                ))  # fmt: skip
-        print(f"S={s}: contract holds")
+    jobs = [job for s in sizes for job in variant_jobs(s)]
+    jobs += deployed_jobs(get_hf_config(MODEL), sizes)
+    # a build a process at a time, every core busy (compile-only: no device)
+    with ProcessPoolExecutor(
+        min(len(jobs), os.cpu_count()), mp_context=mp.get_context("spawn")
+    ) as pool:
+        failed = [why for why in pool.map(_check, jobs) if why is not None]
+    if failed:
+        raise SystemExit(
+            f"{len(failed)} of {len(jobs)} builds break the contract:\n"
+            + "\n".join(failed)
+        )
+    print(f"S={sizes}: contract holds ({len(jobs)} builds)")

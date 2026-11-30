@@ -36,6 +36,7 @@ projection and the sums of squares, split-K reductions, differ only in their
 split and order.
 """
 
+import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,7 +44,6 @@ from dataclasses import dataclass, field
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, T
@@ -77,26 +77,31 @@ from atom.models.deepseek_v41.mono.kernels.index_query import (
 from atom.models.deepseek_v41.mono.kernels.index_query import (
     scratch_pairs as indexer_pairs,
 )
-from atom.models.deepseek_v41.mono.kernels.lds_rows import rows_to_lds_together
-from atom.models.deepseek_v41.mono.kernels.mailbox import preg, region_addrs
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR, code_round, fp8_value
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
-from atom.models.deepseek_v41.mono.kernels.red import acc_sum, acc_word
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.kernels.token_par import (
     EMBED_ROW_BYTES,
     TOKEN_ROW_BYTES,
     own_view,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
+from atom.mono.device.gemv import acc_sum, acc_word
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
-    FP8_MAX,
+    AMAX_FLOOR,
     UNIT_SCALE,
     clamp_fp8,
-    code_ceil,
+    code_round,
+    fp8_value,
     mfma_scaled,
     pow2,
+    quantize_fp8_code,
     rcp_pow2,
 )
+from atom.mono.device.numa import region_addrs
 from atom.mono.device.ops import (
     CM_DEV,
     CM_NT,
@@ -109,25 +114,37 @@ from atom.mono.device.ops import (
     div_rn,
     first_rounds,
     fp8_pack4,
-    fresh,
     hw_exp2,
     hw_rcp,
     hw_rsq,
     kernel_symbol,
     launcher,
+    ld_dev,
     ld_f32,
     ld_i32,
     load_ptr64,
+    pin_v,
+    rows_to_lds,
     rsrc,
     traced,
+    uniform,
     xshfl,
 )
-from atom.mono.device.ranks import peer_bases
+from atom.mono.device.ranks import group_view
+from atom.mono.device.ring_gemv import (
+    RESIDENT,
+    RingGeometry,
+    RingTokens,
+    RingWeights,
+    resident_operand,
+    ring_gemv,
+    ring_layout,
+)
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import POLL_MAX, Quad, publish
+from atom.mono.device.sync import POLL_MAX, Quad, preg, publish, shift
 from atom.mono.plan.arith import sel
 from atom.mono.plan.build_key import key_tuple
-from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task, round_unit
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage, note
 from atom.mono.runtime.abi import KernelAbi
@@ -185,6 +202,20 @@ QKV0 = (WQKV0 + WQKV_TASKS) % BLOCKS
 KVN0 = QKV0 + 32
 
 
+def kv_norm0(own_n: int, fused: bool) -> int:
+    """kv_norm's first CTA: ``KVN0``, or in K1 alone past q_norm's last
+    token (q_norm's from ``QKV0``) where they outnumber the CTAs between -- a
+    CTA of both ran them in series, the last into wq_b. The layer kernel
+    keeps ``KVN0`` while wqkv_a's units fit apart; past that its tokens end
+    right before q_norm's first CTA (wrapping onto the last CTAs), off wq_b's
+    two-task CTAs from ``WQB_LAYER0``: a token past ``WQB_LAYER0`` - ``KVN0``
+    had its CTA run kv_norm and then both wq_b tasks, the last into the
+    attention."""
+    if not fused:
+        return QKV0 + max(KVN0 - QKV0, own_n)
+    return KVN0 if wqkv_fits_apart(own_n) else (QKV0 - own_n) % BLOCKS
+
+
 def norm0(own_n: int, busy: int) -> int:
     """The seam norm's first CTA (a token a CTA): its last CTA right before
     wqkv_a's first (``WQKV0``), so no norm shares a CTA with a wqkv_a task (a
@@ -202,6 +233,36 @@ WQB0 = QKV0 + 8
 # first); kv's (task, tile) units on slice CTAs past q_norm's and kv_norm's
 WQKV_Q0 = BLOCKS - 64
 WQKV_KV0 = 88
+
+
+def wqkv_fits_apart(own_n: int) -> bool:
+    """Whether wqkv_a's units fit that placement (kv_norm's CTAs end before
+    WQKV_KV0); past it they run as (task, row group) units
+    (``wqkv_row_groups``)."""
+    return KVN0 + own_n <= WQKV_KV0
+
+
+# past that, wqkv_a's (task, row group) units, a task's weights read once for
+# its group's tiles in series: at most WQKV_GROUPS groups, so every unit has a
+# CTA of its own, placed from WQKV_UNIT0 so that they end right before the
+# gates' CTAs (``GATE0``), which run with the units instead of after them
+WQKV_GROUPS = BLOCKS // WQKV_TASKS
+WQKV_UNIT0 = (GATE0 - WQKV_GROUPS * WQKV_TASKS) % BLOCKS
+
+
+def gate_tokens(own_n: int) -> int:
+    """K1's seam A gates a CTA, a wave each: as few as keep them on the CTAs
+    from ``GATE0`` to wqkv_a's units (``WQKV_UNIT0``)."""
+    return -(-own_n // ((WQKV_UNIT0 - GATE0) % BLOCKS))
+
+
+def wqkv_row_groups(own_n: int) -> list[tuple[int, int]]:
+    """wqkv_a's row groups of ``own_n`` rows past one token tile: [(first
+    row, rows)], the rows split evenly over at most ``WQKV_GROUPS``."""
+    size = -(-own_n // min(WQKV_GROUPS, len(token_tiles(own_n))))
+    return [(r0, min(size, own_n - r0)) for r0 in range(0, own_n, size)]
+
+
 # a compressing layer past one tile (``LayerBuild.q_apart``): the
 # compressor's projection on APART_PROJ_CTAS CTAs from the seam norm's first
 # (past the slices' and the gate blocks'), the q path on the rest -- q's
@@ -213,10 +274,13 @@ APART_Q0 = (APART_PROJ0 + APART_PROJ_CTAS) % BLOCKS
 APART_KV0 = APART_Q0 + Q_TASKS
 APART_QN0 = APART_PROJ0 + 35
 APART_KVN0 = APART_QN0 + 24
-# the layer kernel's wq_b CTAs, from this one: the ones before hold the
-# attention's scores (``AttnPostBuild.score0`` on), free to land their keys
-# before q
+# the layer kernel's wq_b CTAs where it is not the ring (``wqb_ring``), from
+# this one: the ones before hold the attention's scores
+# (``AttnPostBuild.score0`` on), free to land their keys before q
 WQB_LAYER0 = 84
+# K steps of weights a late ring's wave holds in flight ahead of its MFMA
+# (``wqb_ring_geometry``: several row groups, no wait to hide)
+WQB_LATE_AHEAD = 4
 
 
 def iw0(tok_par: bool, own_n: int) -> int:
@@ -239,9 +303,11 @@ IQUANT0 = 0
 # GEMV tasks) a CTA, past q_norm's and kv_norm's CTAs
 IQ_GROUP0 = 70
 assert IQ_IN_PLACE_MAX == TILE  # one token tile
-# a CTA's wq_b tasks whose weights stay in registers through every token tile
-# (TP 2's 4; TP 1's 8 held, with an indexer layer's iq task, spilled)
-WQB_HELD = 4
+# a CTA's wq_b tasks whose weights ``run_wqb`` issues before the q latent's
+# wait where its slots outnumber the stage's tasks (the layer kernel's: its
+# three a CTA all; more, with an indexer layer's iq task, spilled); the rest
+# load a pair ahead (``run_wqb_resident``)
+WQB_EARLY = 4
 # a GEMV task's partials in ``red`` (a wave's lanes, 4 values each), and the
 # wq_b tasks of a CTA one ``stage_wqb_group`` takes: ``red`` holds that many
 RED_TASK = WAVES * 64 * 4
@@ -309,6 +375,12 @@ class AttnPreBuild:
             and self.tokens <= SLICE_X8_MAX_TOKENS
         )
 
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``): K1 lands pairs only where
+        it is sharded or token parallel, neither under DP attention."""
+        return PeerKey.of(self.tokens, self.tp)
+
     def __post_init__(self):
         assert not (self.shard and self.tok_par), "a seam is sharded by columns or rows"
         assert not (self.embed_in and self.fold), "the embedding owes no post"
@@ -318,6 +390,7 @@ class AttnPreBuild:
 
 
 # ``timeline`` stamps: kernel start, then the end of each stage's task loop
+# (where ``qkv_in_wqb_wait``, q_norm and kv_norm end inside "wq_b")
 TL_STAGES = ("slice", "norm", "wqkv_a", "gate", "qkv", "wq_b", "index")
 
 
@@ -354,10 +427,11 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
         "x8s": tokens * HIDDEN // 32,
         "x8f": tokens,
         "qkv": tokens * QKV_ROWS,
+        # tagged pairs, or (``wqb_ring``) plain words, then each row's flag
+        # in the pairs' second half (``qx8_flags``)
         "qx8": tokens * QX8_WORDS,
         "qx8s": tokens * Q_RANK // 32,
-        **indexer_pairs(tokens, HIDDEN),
-    }
+    } | indexer_pairs(tokens, HIDDEN)
     return pair_layout(pairs.items())
 
 
@@ -459,10 +533,17 @@ def pend_value(c, t, col, cc):
 def plain(a, kind):
     """Region ``a``'s address for plain stores / loads (a hand-off announced
     by a flag), the access noted as a ``kind`` ("put" / "poll") of the region
-    for the contract."""
+    for the contract (``plain_base``)."""
+    plain_base(a, kind)
+    return a.value
+
+
+def plain_base(a, kind):
+    """``plain``'s buffer base: an access indexes it at ``a.at`` (one buffer
+    resource for every region of the buffer)."""
     assert a.copy is None, f"{a.region}: a dual region is only put and polled"
     note(a.region, a.space, kind)
-    return a.value
+    return a.base
 
 
 # ---------------------------------------------------------------- slice
@@ -556,21 +637,6 @@ def from_lane(v, k: int):
     return v
 
 
-# the entry prefetch of a CTA without a slice unit loads at these
-# elements, past every buffer's records (bytes 0x7FFFFFF0): out of range, no
-# memory access, zeros it never reads
-PTB_OOB_WORD = (1 << 29) - 4  # an i32 / f32 element
-PTB_OOB_HALF = (1 << 30) - 8  # a bf16 element
-
-
-def _ld_live(ptr, nbytes, i, live, dtype, oob):
-    """Element ``i`` of a ``nbytes`` buffer, at ``oob`` (out of range)
-    where ``live`` is false: ``ld_i32`` / ``ld_f32`` / ``ld_bf``'s load."""
-    return bo.buffer_load(
-        rsrc(ptr, nbytes), live.select(i, fx.Int32(oob)), vec_width=1, dtype=dtype
-    )
-
-
 def slice_direct_loads(c, c0, q):
     """Thread q's inputs: lane group q / split's (row, columns c0 + 2 ..),
     every stream's residual pair (a word); its own streams' comb columns,
@@ -590,43 +656,6 @@ def slice_direct_loads(c, c0, q):
     post = [ld_f32(a["post_in"], t * HC + o[j]) for j in own]
     pre = [ld_f32(a["pre_in"], t * HC + o[j]) for j in own]
     return res, cm, post, pre
-
-
-def slice_direct_loads_live(c, c0, q, live):
-    """``slice_direct_loads`` for the entry prefetch
-    (``slice_entry_prefetch``): the loads out of range where ``live`` is
-    false (each buffer's resource sized to its S rows), and the pair's two
-    ``pend`` values too (``pend_value``'s, from ``pend``)."""
-    a = c["args"]
-    s = c["S"]
-    split = slice_split(s)
-    g = q % split
-    p = q // split
-    t = p // (COLS // 2)
-    col = c0 + 2 * (p % (COLS // 2))
-    own = range(HC // split)
-    o = [g * (HC // split) + j for j in own]
-    i32 = lambda name, i, n: fx.Int32(
-        _ld_live(a[name], n, i, live, T.i32, PTB_OOB_WORD)
-    )
-    f32 = lambda name, i, n: fx.Float32(
-        _ld_live(a[name], n, i, live, T.f32, PTB_OOB_WORD)
-    )
-    bf = lambda name, i, n: fx.Float32(
-        fx.BFloat16(_ld_live(a[name], n, i, live, T.bf16, PTB_OOB_HALF))
-    )
-    res = [
-        i32("res_in", ((t * HC + h) * HIDDEN + col) // 2, s * HC * HIDDEN * 2)
-        for h in range(HC)
-    ]  # fmt: skip
-    cm = [
-        [f32("comb_in", (t * HC + h) * HC + o[j], s * HC * HC * 4) for h in range(HC)]
-        for j in own
-    ]  # fmt: skip
-    post = [f32("post_in", t * HC + o[j], s * HC * 4) for j in own]
-    pre = [f32("pre_in", t * HC + o[j], s * HC * 4) for j in own]
-    pend = [bf("pend", t * HIDDEN + col + d, s * HIDDEN * 2) for d in range(2)]
-    return res, cm, post, pre, pend
 
 
 @traced
@@ -652,15 +681,9 @@ def slice_direct_pair(c, task, q, got, wn0=None):
         t = p // (COLS // 2)
         cc = 2 * (p % (COLS // 2))
         col = c0 + cc
-        # the statements in their earlier order where pend is not prefetched:
-        # the seam F slice's (and every non-prefetching build's) code unchanged
-        res, cm, post, pre = got[:4]
+        res, cm, post, pre = got
         r = [[bf_lo(w), bf_hi(w)] for w in res]
-        if const_expr(len(got) == 5):
-            # pend prefetched with the rows (``slice_entry_prefetch``)
-            pend = got[4]
-        else:
-            pend = [pend_value(c, t, col + d, cc + d) for d in range(2)]
+        pend = [pend_value(c, t, col + d, cc + d) for d in range(2)]
         new = []
         for j in range_constexpr(own):
             o = g * own + j
@@ -713,19 +736,14 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 fx.max(abs(yn[0]), abs(yn[1])),
                 tuple(split * k for k in (1, 2, 4, 8)), fx.max,
             )  # fmt: skip
-            code = code_ceil(
-                fx.max(am, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-            )
-            inv = rcp_pow2(code)
+            code, inv = quantize_fp8_code(am)
             f8 = [clamp_fp8(yn[d] * inv) for d in range(2)]
             f8n = [xshfl(v, split) for v in f8]
             word = fp8_pack4(f8[0], f8[1], f8n[0], f8n[1])
         if (g == 0) & (p % 2 == 0):
             if const_expr(slice_x8):
                 # the 4 columns' word, its group's code in its tag
-                c["put_coded"](
-                    c["x8_dst"], c["x8g_pair0"] + t * X8_WORDS + col // 4, word, code
-                )
+                c["put_coded"](c["x8_dst"], t * X8_WORDS + col // 4, word, code)
             else:
                 put_out(c, "put_bf", "lin", Quad((t * HIDDEN + col) // 4), outs + nxt)
         if g == 0:
@@ -800,74 +818,9 @@ def slice_fn_loads(c, task):
     return fns
 
 
-def slice_fn_loads_live(c, task, live):
-    """``slice_fn_loads`` for the entry prefetch: out of range where ``live``
-    is false (``_ld_live``)."""
-    a = c["args"]
-    c0 = task * COLS
-    fns = []
-    for i in range_constexpr(MIX * KT // THREADS):
-        e = c["tid"] + THREADS * i
-        j = e // KT
-        o = (e % KT) // COLS
-        at = j * K_MIX + o * HIDDEN + c0 + e % COLS
-        fns.append(fx.Float32(
-            _ld_live(a["hc_fn"], MIX * K_MIX * 4, at, live, T.f32, PTB_OOB_WORD)
-        ))  # fmt: skip
-    return fns
-
-
-def slice_wns(c, c0, live):
-    """A ``slice_x8`` direct slice's norm weights of each round's columns
-    (``stage_slice``'s), for the entry prefetch: out of range where ``live``
-    is false."""
-    s, tid = c["S"], c["tid"]
-    last0 = slice_direct_threads(s) - 1
-    split0 = slice_split(s)
-    wns = []
-    for r in range_constexpr(slice_direct_rounds(s)):
-        q = fx.min(plus(tid, THREADS * r), last0)
-        col = c0 + 2 * (q // split0 % (COLS // 2))
-        wns.append([
-            fx.Float32(fx.BFloat16(_ld_live(
-                c["args"]["attn_w"], HIDDEN * 2, col + d, live, T.bf16, PTB_OOB_HALF
-            )))
-            for d in range(2)
-        ])  # fmt: skip
-    return wns
-
-
-def slice_entry_prefetch(args, s, tp, bid, rank):
-    """The layer kernel's seam A slice unit's first loads (sharded,
-    ``slice_x8``, folding), issued at the kernel's entry, before its peer
-    tables' loads (``peer_bases``, ``x8_dst``) whose readfirstlanes waited on
-    them and only then let the slice's go out: a cold round trip in series
-    on every slice's path. In issue order as ``stage_slice`` issues them --
-    the norm weights, the mix weights, the rows (and ``pend``, which the fold
-    loaded) -- for its task (``run_attn_pre``'s: unit ``bid``, task ``rank
-    own + unit % own``); a CTA without a slice unit loads them out of range.
-    -> ((fns, rows), wns): ``stage_slice``'s ``pre`` and ``wns``."""
-    tid = fx.thread_idx.x
-    own = SLICES // tp
-    units = own * tp
-    unit = first_task(bid, 0)
-    live = unit < units
-    task = rank * own + fx.min(unit, units - 1) % own
-    c0 = task * COLS
-    c = {"args": args, "S": s, "tid": tid}
-    wns = slice_wns(c, c0, live)
-    fns = slice_fn_loads_live(c, task, live)
-    rows = slice_direct_loads_live(
-        c, c0, fx.min(tid, slice_direct_threads(s) - 1), live
-    )  # fmt: skip
-    # side-effecting empty asm: no pass sinks these loads past the tables'
-    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
-    return (fns, rows), wns
-
-
 # a slice of at most this many rows holds its weights through K2a's wait as
 # well; wider, those registers spill
-SLICE_FN_EARLY_MAX = 24
+SLICE_FN_EARLY_MAX = 48
 
 
 def slice_issued(c, task, pre):
@@ -904,7 +857,7 @@ def store_fns(c, fns):
 
 
 @traced
-def stage_slice(c, task, pre=None, wns=None):
+def stage_slice(c, task, pre=None):
     """R_new, the layer input and the partial projections of hidden columns
     32 task .. +32, all four streams, every token. ``pre``: its weights and
     first loads, already issued (``slice_prefetch``)."""
@@ -912,10 +865,11 @@ def stage_slice(c, task, pre=None, wns=None):
     c0 = task * COLS
     direct = slice_direct(c)
     slice_x8 = c.get("slice_x8", False)
-    if const_expr(slice_x8 and direct and wns is None):
+    wns = None
+    if const_expr(slice_x8 and direct):
         # the norm weights of each round's columns, which no wait decides, out
         # before the slice's own loads: at the quantization they were a load
-        # on every slice's path (or issued at the kernel's entry: ``wns``)
+        # on every slice's path
         last0 = slice_direct_threads(s) - 1
         split0 = slice_split(s)
         wns = []
@@ -964,26 +918,67 @@ def own_slice_tail(c, task):
 @traced
 def slice_tail(c, task):
     """``stage_slice`` past LIN: the sums of squares and the mix partials."""
-    s, lane, wave, rl = c["S"], c["lane"], c["wave"], c["rl"]
-    # sum of squares: token t on wave t % WAVES, two columns a lane
-    for t in range_constexpr(s):
-        if wave == t % WAVES:
-            x0 = fx.ptr_load(rl + (t * KT_ROW + 2 * lane))
-            x1 = fx.ptr_load(rl + (t * KT_ROW + 2 * lane + 1))
-            sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
-            if lane == 0:
-                put_out(c, "put", "pmix", (task * s + t) * PART + MIX, sq)
-    # mixes: fp32 MFMA 16x16x4, A = fn rows (two 16-row tiles), B = R_new^T,
-    # a token tile at a time
-    for t0, n in token_tiles(s):
-        slice_mix(c, task, t0, n)
+    s, tid, rl = c["S"], c["tid"], c["rl"]
+    # sum of squares: every token at once, SQ_LANES threads a token, SQ_SPAN
+    # columns each in order, then their butterfly (a token's own row: any
+    # width's order the same) -- not a token a wave at a time
+    for pas in range_constexpr(0, s * SQ_LANES, THREADS):
+        idx = plus(pas, tid)
+        t = fx.min(idx // SQ_LANES, s - 1)
+        k0 = t * KT_ROW + idx % SQ_LANES * SQ_SPAN
+        acc = fx.Float32(0.0)
+        for i in range_constexpr(SQ_SPAN):
+            x = fx.ptr_load(rl + (k0 + i))
+            acc = acc + x * x
+        sq = butterfly(
+            acc, tuple(1 << b for b in reversed(range(SQ_LANES.bit_length() - 1)))
+        )
+        if (idx < s * SQ_LANES) & (idx % SQ_LANES == 0):
+            put_out(c, "put", "pmix", (task * s + t) * PART + MIX, sq)
+    # mixes: fp32 MFMA 16x16x4, A = fn rows (two 16-row tiles), B = R_new^T:
+    # every token tile's waves' partials in a part of MIXR of its own, one
+    # barrier, then every tile's sums put -- not two barriers a tile
+    tiles = token_tiles(s)
+    if const_expr(len(tiles) > 1):
+        for j, (t0, n) in enumerate(tiles):
+            slice_mix_partials(c, t0, n, c["mixr"] + j * MIX_PART)
+        gpu.barrier()
+        for j, (t0, n) in enumerate(tiles):
+            slice_mix_put(c, task, t0, n, c["mixr"] + j * MIX_PART)
+        gpu.barrier()
+    else:
+        slice_mix(c, task, *tiles[0])
+
+
+# a token tile's mix projection partials: two 16-row C tiles a wave
+MIX_PART = WAVES * 2 * 64 * 4
+# a slice's sum of squares a token: SQ_LANES threads, SQ_SPAN columns each
+SQ_LANES = 8
+SQ_SPAN = KT // SQ_LANES
+
+
+def mixr_words(s: int) -> int:
+    """MIXR's words: every token tile's mix partials past one tile
+    (``slice_tail``), none in one."""
+    tiles = len(token_tiles(s))
+    return tiles * MIX_PART if tiles > 1 else 1
 
 
 @traced
 def slice_mix(c, task, t0, n):
     """The mix projection partials of tokens t0 .. t0 + n (``stage_slice``)."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
-    rl, fl, red = c["rl"], c["fl"], c["red"]
+    slice_mix_partials(c, t0, n, c["red"])
+    gpu.barrier()
+    slice_mix_put(c, task, t0, n, c["red"])
+    gpu.barrier()
+
+
+@traced
+def slice_mix_partials(c, t0, n, red):
+    """Each wave's partial C of the mix projection of tokens t0 .. t0 + n (its
+    K part of the slice's columns) into ``red``."""
+    lane, wave = c["lane"], c["wave"]
+    rl, fl = c["rl"], c["fl"]
     tok = plus(t0, fx.min(lane % 16, n - 1))
     kw = KT // WAVES
     cs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
@@ -998,7 +993,13 @@ def slice_mix(c, task, t0, n):
             cs[h] = fx.Vector(rocdl.mfma_f32_16x16x4f32(T.vec(4, T.f32), *ops).result)
     for h in range_constexpr(2):
         fx.ptr_store(cs[h], red + ((wave * 2 + h) * 64 + lane) * 4)
-    gpu.barrier()
+
+
+@traced
+def slice_mix_put(c, task, t0, n, red):
+    """``slice_mix_partials``' waves summed in wave order from ``red`` (its
+    barrier passed): each (token, mix) partial of the slice put."""
+    s, tid = c["S"], c["tid"]
     if tid < MIX * n:
         tl = tid // MIX
         t = plus(t0, tl)
@@ -1009,7 +1010,6 @@ def slice_mix(c, task, t0, n):
         for w in range_constexpr(WAVES):
             tot = tot + fx.ptr_load(red + (((w * 2 + h) * 64 + ln) * 4 + j % 4))
         put_out(c, "put", "pmix", (task * s + t) * PART + j, tot)
-    gpu.barrier()
 
 
 # ---------------------------------------------------------------- gate
@@ -1073,7 +1073,7 @@ def gate_block_pair(c, g, idx):
 
 
 @traced
-def gate_group_sum(c, t, gb, groups, idx):
+def gate_group_sum(c, t, gb, groups, idx, red):
     """``stage_gate``'s thread ``idx``: token t's group g of ``gb`` slices,
     partial j (idx = g PART + j), summed in slice order into ``red`` -- a
     sharded seam's from its owner (``stage_gate_block``)."""
@@ -1091,26 +1091,36 @@ def gate_group_sum(c, t, gb, groups, idx):
             acc = vals[0][0].bitcast(fx.Float32)
             for k in range_constexpr(1, gb):
                 acc = acc + vals[k][0].bitcast(fx.Float32)
-        fx.ptr_store(acc, c["red"] + (g * PART + j))
+        fx.ptr_store(acc, red + (g * PART + j))
 
 
 @traced
-def stage_gate(c, t):
-    """Token t's 160 slices, in slice order, -> post / comb / next pre."""
+def stage_gate(c, ts):
+    """Tokens ``ts``, wave w token ts[w]: its 160 slices, in slice order, ->
+    post / comb / next pre (a token twice in ``ts`` written twice, alike)."""
     tid, lane, wave = c["tid"], c["lane"], c["wave"]
-    red = c["red"]
     a = c["args"]
     shard = c["shard_f"]
     gb = shard_gate_block(c["d"].tp) if shard else GATE_BLOCK
     groups = SLICES // gb
-    for pas in range_constexpr(0, groups * PART, THREADS):
-        gate_group_sum(c, t, gb, groups, plus(pas, tid))
+    span = groups * PART
+    assert len(ts) <= WAVES and len(ts) * span <= 2 * RED_TASK
+    for i, t in enumerate(ts):
+        for pas in range_constexpr(0, span, THREADS):
+            gate_group_sum(c, t, gb, groups, plus(pas, tid), c["red"] + i * span)
     gpu.barrier()
-    if wave == 0:
-        # lane -> its mix: pre / post on lanes 0 .. 7, comb from lane COMB0
-        j = (lane < COMB0).select(
-            lane % (2 * HC), fx.min(lane - COMB0 + 2 * HC, MIX - 1)
-        )
+    t, red, chain = ts[0], c["red"], wave == 0
+    if const_expr(len(ts) > 1):
+        for i in range_constexpr(1, len(ts)):
+            t = (wave == i).select(ts[i], t)
+        red, chain = red + wave * span, wave < len(ts)
+    if chain:
+        # lane -> its mix: pre / post on lanes 0 .. 7, comb from lane COMB0;
+        # the lane pinned (``pin_v``): LLVM CSEs its math with the launch's
+        # first stages' into a register held to this seam, the layer kernel's
+        # last
+        ln = pin_v(lane)
+        j = (ln < COMB0).select(ln % (2 * HC), fx.min(ln - COMB0 + 2 * HC, MIX - 1))
         mix = fx.ptr_load(red + j)
         sq = fx.ptr_load(red + MIX)
         for g in range_constexpr(1, groups):
@@ -1212,9 +1222,7 @@ def stage_norm(c, t):
         amax = fx.Float32(0.0)
         for y in ys:
             amax = fx.max(amax, abs(y))
-        amax = fx.max(butterfly(amax, (1, 2), fx.max), fx.Float32(AMAX_FLOOR))
-        code = code_ceil(amax * fx.Float32(1.0 / FP8_MAX))
-        inv = rcp_pow2(code)
+        code, inv = quantize_fp8_code(lane_amax(amax, 4))
         if mine & (cols[ch] < HIDDEN):
             if const_expr(c["index"] or c["ffn"]):
                 # the thread's 8 bf16 as one 16-byte store (col is 8-aligned)
@@ -1236,7 +1244,7 @@ def stage_norm(c, t):
             if const_expr(not c["ffn"]):
                 w0 = fp8_pack4(*[clamp_fp8(ys[i] * inv) for i in range(4)])
                 w1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * inv) for i in range(4)])
-                put_x8(c, t, col, tt, w0, w1, code)
+                put_x8(c, c["x8"], c["x8s"], HIDDEN, t, col, tt, w0, w1, code, False)
         rows.append((col, ys))
     if const_expr(not c["ffn"]):
         # the token's words drained, then its flag
@@ -1259,21 +1267,27 @@ def stage_norm(c, t):
 
 
 @traced
-def put_x8(c, t, col, tt, w0, w1, code):
-    """Token t's x8 words at ``col`` and (a group's first thread) its code, as
-    plain words (device scope): X8 goes to wqkv_a by flag a token (X8F), a
-    wqkv_a task polling a flag a token rather than every row's tagged pairs in
-    POLL_MAX batches."""
-    at, gat = t * X8_WORDS + col // 4, t * (HIDDEN // 32) + col // 32
+def put_x8(c, words_mb, codes_mb, k, t, col, tt, w0, w1, code, packed):
+    """Token t's MXFP8 row (``k`` columns): thread ``tt``'s words at ``col``
+    and (a group's first thread) its code, as plain stores (device scope), the
+    row announced by its flag once drained -- a reader polling a flag a token
+    rather than every row's tagged pairs in POLL_MAX batches: the seam's X8 to
+    wqkv_a (X8F), a ring wq_b's q latent (``qx8_flags``). ``packed``: a code
+    a byte, a K step's four one word (``ring_gemv``'s token codes), else a
+    word each (``load_seam_x8``)."""
+    at, gat = t * (k // 4) + col // 4, t * (k // 32) + col // 32
     bo.buffer_store(
-        fx.Vector.from_elements([w0, w1], fx.Int32), rsrc(plain(c["x8"], "put")),
-        at, cache_modifier=CM_DEV,
+        fx.Vector.from_elements([w0, w1], fx.Int32),
+        rsrc(plain_base(words_mb, "put")), words_mb.at(at), cache_modifier=CM_DEV,
     )  # fmt: skip
+    # the codes' resource and index outside the branch: a region is no IR value
+    codes = rsrc(plain_base(codes_mb, "put"))
+    if const_expr(packed):
+        value, code_at = fx.Int8(code), codes_mb.words() * 4 + gat
+    else:
+        value, code_at = fx.Int32(code), codes_mb.at(gat)
     if tt % 4 == 0:
-        bo.buffer_store(
-            fx.Int32(code), rsrc(plain(c["x8s"], "put")), gat,
-            cache_modifier=CM_DEV,
-        )  # fmt: skip
+        bo.buffer_store(value, codes, code_at, cache_modifier=CM_DEV)
 
 
 # ---------------------------------------------------------------- GEMV
@@ -1310,22 +1324,34 @@ def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
     against every token's MXFP8 row in LDS. ``live`` false: a step past the end
     (its operands those of the last step), zero at unit scale. ``k`` % 64 = 32:
     a lane's lower block past the row is zero on both sides."""
+    return _fp8_step_mfmas(c, k, xl, xsl, st, [ops], [acc], live, rows)[0]
+
+
+def step_past(k, st):
+    """Whether K step ``st``'s upper chunk is past a row of ``k``: its operands
+    zero (a step past the end, not live, too: the caller's)."""
+    return (2 * st + 1) * 64 >= k
+
+
+def scale_unit(k, grp):
+    """Whether scale block ``grp`` is past a row of ``k``: its scales unit (a
+    step past the end, not live, too: the caller's)."""
+    return grp >= k // 32
+
+
+def _fp8_step_mfmas(c, k, xl, xsl, st, ops_list, accs, live=None, rows=None):
+    """``_fp8_step_mfma`` of several weight operands (``ops_list``, each its
+    ``accs``) against the same token rows, read from LDS once."""
     s, lane = c["S"] if rows is None else rows, c["lane"]
-    lo, hi, sa = ops
     kg = k // 32
     x_row, s_row = lds_row(k // 4), lds_row(kg)
     j = lane // 16
     col = fx.min(lane % 16, s - 1)
     if const_expr(live is not None):
         st = fx.min(st, (k + 127) // 128 - 1)
-        lo = [live.select(lo[d], fx.Int32(0)) for d in range(4)]
-    past = (2 * st + 1) * 64 >= k
+    past = step_past(k, st)
     if const_expr(live is not None):
         past = past | ~live
-    av = fx.Vector.from_elements(
-        [lo[d] for d in range(4)] + [past.select(fx.Int32(0), hi[d]) for d in range(4)],
-        fx.Int32,
-    )
     grp = st * 4 + j
     xlo = fx.Vector(
         fx.ptr_load(
@@ -1341,11 +1367,6 @@ def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
     )
     if const_expr(k % 64 != 0):
         over = 4 * st + j // 2 >= kg
-        av = fx.Vector.from_elements(
-            [over.select(fx.Int32(0), av[d]) for d in range(4)]
-            + [av[4 + d] for d in range(4)],
-            fx.Int32,
-        )
         xlo = [over.select(fx.Int32(0), xlo[d]) for d in range(4)]
     xv = fx.Vector.from_elements(
         [xlo[d] for d in range(4)]
@@ -1353,12 +1374,22 @@ def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
         fx.Int32,
     )
     sb = fx.ptr_load(xsl + (col * s_row + fx.min(grp, kg - 1)))
-    unit = grp >= kg
+    unit = scale_unit(k, grp)
     if const_expr(live is not None):
         unit = unit | ~live
-    sa = unit.select(fx.Int32(UNIT_SCALE), sa)
     sb = unit.select(fx.Int32(UNIT_SCALE), sb)
-    return mfma_scaled(av, xv, acc, sa, sb)
+    out = []
+    for (lo, hi, sa), acc in zip(ops_list, accs):
+        if const_expr(live is not None):
+            lo = [live.select(lo[d], fx.Int32(0)) for d in range(4)]
+        av = [lo[d] for d in range(4)] + [
+            past.select(fx.Int32(0), hi[d]) for d in range(4)
+        ]
+        if const_expr(k % 64 != 0):
+            av = [over.select(fx.Int32(0), av[d]) for d in range(4)] + av[4:]
+        sa = unit.select(fx.Int32(UNIT_SCALE), sa)
+        out.append(mfma_scaled(fx.Vector.from_elements(av, fx.Int32), xv, acc, sa, sb))
+    return out
 
 
 def gemv_fp8(c, w, ws, k, rg, xl, xsl, red, split=None):
@@ -1422,7 +1453,9 @@ def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, k_row=None, k0=0):
     only. A step past the end loads the last step. ``tiled`` (split x tiles =
     WAVES): row groups rg .., one a group of ``split`` waves. ``k_row``: the
     weight's rows are this long, its columns k0 .. the ``k`` taken (a part of
-    K: ``Dims.wob_parts``, a rank's share of a replicated weight)."""
+    K: ``Dims.wob_parts``, a rank's share of a replicated weight; a weight
+    stored at a padded width, ``Dims.sh_stored``, of which the true width is
+    taken)."""
     steps = (k + 127) // 128
     r_w, r_ws = rsrc(w), rsrc(ws)
     if const_expr(tiled):
@@ -1451,7 +1484,7 @@ def gemv_fp8_mfmas(c, k, xl, xsl, red, ops, split=None, tiled=False, rows=None):
     the tensor; a last quarter step its lower chunk's upper block too. A step
     past the end adds zero at unit scale.
 
-    The K order is the original kernel's, which ``red.acc_sum`` completes:
+    The K order is the original kernel's, which ``gemv.acc_sum`` completes:
     wave w takes steps w, w + 8, ... (``split`` None: aiter's preshuffled group32
     GEMM, P0.5 microbenchmark 1), or waves 0 .. split - 1 one contiguous K range
     each, the other waves zero (aiter's split-K bmm, whose last split sums the
@@ -1521,7 +1554,7 @@ def poll_copy(c, idx, width, spans, live=None):
     its ``span_pairs``), a span each; a batch past them is not polled and an
     element past them neither polled nor written (one past a step's rows is
     never written)."""
-    idx = fresh(idx)  # its elements' indices not hoisted out of a task loop
+    idx = pin_v(idx)  # its elements' indices not hoisted out of a task loop
     if const_expr(live is None):
         _poll_store_batches(c, [
             (region, at, n, (dst, row), k, k * (idx + width * i))
@@ -1633,16 +1666,9 @@ def _load_seam_x8(c, t0=0, n=None):
         syncscope=rocdl.SyncScope.Workgroup, ordering=fx.AtomicOrdering.Acquire
     )
     x8 = plain(c["x8"], "poll") + fx.Int64(t0 * X8_WORDS * 4)
+    rows_to_lds(tid, x8, rows, X8_WORDS, c["xl"], lds_row(X8_WORDS))
     x8s = plain(c["x8s"], "poll") + fx.Int64(t0 * groups * 4)
-    # the words' and the codes' loads out together: one round trip (the codes'
-    # in series after the words' stores was a second)
-    rows_to_lds_together(
-        tid,
-        [
-            (x8, rows, X8_WORDS, c["xl"], lds_row(X8_WORDS)),
-            (x8s, rows, groups, c["xsl"], lds_row(groups)),
-        ],
-    )
+    rows_to_lds(tid, x8s, rows, groups, c["xsl"], lds_row(groups))
     gpu.barrier()
 
 
@@ -1660,7 +1686,7 @@ def load_slice_x8(c, t0, n, rows):
         e = fx.min(e, nq - 1)
         r, w = e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
         tok = fx.min(plus(t0, fx.min(r, n - 1)), c["S"] - 1)
-        specs.append((c["x8g"], Quad((c["x8g_pair0"] + tok * X8_WORDS + w) // 2), 2))
+        specs.append((c["x8g"], Quad((tok * X8_WORDS + w) // 2), 2))
     got = c["poll_coded"](specs)
     for i, e in enumerate(qs):
         r, w = e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
@@ -1670,6 +1696,52 @@ def load_slice_x8(c, t0, n, rows):
         # a group's 8 words: its first quad's thread lands the code
         _store_if((e < nq) & (e % 4 == 0), code,
                   c["xsl"] + (r * lds_row(groups) + w // 8))  # fmt: skip
+    gpu.barrier()
+
+
+def load_q_latent(c, t0=0, n=None):
+    """Tokens t0 .. t0 + n's q latent into LDS ``qxl`` / ``qxsl`` (``load_x8``'s
+    layout, a code a word): where wq_b is the ring (``wqb_ring``) its plain
+    rows past their flags (``load_ring_q``), else the tagged pairs."""
+    if const_expr(c["wqb_ring"]):
+        load_ring_q(c, t0, n)
+    else:
+        load_x8(
+            c, c["qx8"], c["qx8s"], QX8_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"],
+            t0, n,
+        )  # fmt: skip
+
+
+@traced
+def load_ring_q(c, t0=0, n=None):
+    """``load_q_latent`` where wq_b is the ring: the rows' flags
+    (``qx8_flags``) polled, then the plain words and the codes (``put_x8``'s
+    packed bytes, a word each in LDS); ``n`` traced (a tile a CTA picks at
+    run time): a TILE-row copy whose rows past n read the last token's
+    flag."""
+    n = c["S"] if n is None else n
+    rows = n if isinstance(n, int) else TILE
+    tid, groups = c["tid"], Q_RANK // 32
+    if tid < rows:
+        c["poll"]([(qx8_flags(c), fx.min(plus(t0, tid), c["S"] - 1), 1)])
+    gpu.barrier()
+    fx.memory_fence(
+        syncscope=rocdl.SyncScope.Workgroup, ordering=fx.AtomicOrdering.Acquire
+    )
+    words = plain(c["qx8"], "poll") + fx.Int64(t0 * QX8_WORDS * 4)
+    rows_to_lds(tid, words, rows, QX8_WORDS, c["qxl"], lds_row(QX8_WORDS))
+    # a row's codes ``groups`` bytes, a word four of them
+    codes = plain(c["qx8s"], "poll") + fx.Int64(t0 * groups)
+    batched_rounds(
+        tid, rows * groups // 4,
+        lambda v: fx.Int32(ld_dev(codes, v)),
+        lambda v, w: [
+            fx.ptr_store(
+                (w >> (8 * b)) & 0xFF, c["qxsl"] + lds_at(4 * v + b, groups)
+            )
+            for b in range(4)
+        ],
+    )  # fmt: skip
     gpu.barrier()
 
 
@@ -1737,7 +1809,7 @@ def stage_q_norm(c, t):
     amax = fx.Float32(0.0)
     for y in ys:
         amax = fx.max(amax, abs(y))
-    code = code_round(fx.max(butterfly(amax, (1, 2), fx.max), fx.Float32(AMAX_FLOOR)))
+    code = code_round(fx.max(lane_amax(amax, 4), fx.Float32(AMAX_FLOOR)))
     mul = rcp_pow2(code)
     if mine & (tt * 8 < Q_RANK):
         w0 = fp8_pack4(*[ys[i] * mul for i in range(4)])
@@ -1750,6 +1822,8 @@ def stage_q_norm(c, t):
                 c["put_words"](qw, tg * QX8_WORDS + 2 * tt, [w0, w1])
                 if tt % 4 == 0:
                     c["put"](qs, tg * (Q_RANK // 32) + tt // 4, code)
+        elif const_expr(c["wqb_ring"]):
+            put_x8(c, c["qx8"], c["qx8s"], Q_RANK, t, tt * 8, tt, w0, w1, code, True)
         else:
             c["put_words"](c["qx8"], Quad(t * (QX8_WORDS // 2) + tt), [w0, w1])
             if tt % 4 == 0:
@@ -1765,7 +1839,11 @@ def stage_q_norm(c, t):
                 bo.buffer_store(
                     fx.Int8(code), rsrc(a["qrs_out"]), t * (Q_RANK // 32) + tt // 4
                 )
-    gpu.barrier()
+    if const_expr(c["wqb_ring"]):
+        # the token's words drained, then its flag
+        publish(c["put"], qx8_flags(c), t, 1, tid == 0)
+    else:
+        gpu.barrier()
 
 
 @traced
@@ -1806,10 +1884,10 @@ def stage_kv_norm(c, t):
     kn = [bf16_round((xk[j] * nk) * kvnw[j]) for j in range(2)]
     e0 = bf16_round(kn[0] * cs - kn[1] * sn)
     e1 = bf16_round(kn[0] * sn + kn[1] * cs)
-    amax = butterfly(fx.max(abs(e0), abs(e1)), (1, 2, 4, 8), fx.max)
-    code = code_ceil(fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX))
+    amax = lane_amax(fx.max(abs(e0), abs(e1)), 16)
+    code, inv = quantize_fp8_code(amax)
     step = pow2(code)
-    scaled = [clamp_fp8(v * rcp_pow2(code)) for v in (e0, e1)]
+    scaled = [clamp_fp8(v * inv) for v in (e0, e1)]
     # the step's row of this token (int32, -1: none) past the layer's ring start
     row = rel + a["ring_off"]
     if const_expr(c["kv_fp8"]):
@@ -1853,17 +1931,6 @@ def _ring_row_fp8(c, t, tt, mine, rel, row, scaled, code):
     a = c["args"]
     nb = [xshfl(v, 1) for v in scaled]
     word = fp8_pack4(scaled[0], scaled[1], nb[0], nb[1])
-    kvt_rows = c.get("kvt_rows", False)
-    if const_expr(kvt_rows):  # noqa: SIM102
-        # the row for this launch's attention as tagged pairs first
-        # (KVT, K1's tag): a data word a pair, its group's E8M0 code in the
-        # tag's high half (``put_coded``); the score and the merge poll the
-        # words themselves -- no ``kvrow`` copy, no drain, no KRDY
-        if mine:  # noqa: SIM102
-            if tt % 2 == 0:
-                c["put_coded"](
-                    c["kvt"], step_token(c, t) * (KV_DIM // 4) + tt // 2, word, code
-                )
     if mine & (rel >= 0):
         dst = rsrc(a["ring"] + fx.Int64(row) * KV_DIM)
         if tt % 2 == 0:
@@ -1874,7 +1941,7 @@ def _ring_row_fp8(c, t, tt, mine, rel, row, scaled, code):
                 rsrc(a["ring_scale"] + fx.Int64(row) * (KV_DIM // 32)),
                 tt // 16,
             )
-    if const_expr(c["fused"] and not kvt_rows):  # noqa: SIM102
+    if const_expr(c["fused"]):  # noqa: SIM102
         # the layer kernel: the row for this launch's attention too
         # (uncached: its readers on other XCDs), its flag KRDY
         if mine:
@@ -1981,7 +2048,7 @@ def kvrow_word(c, t, i, w):
 def rope_pair(c, t0, n, dim0, pairs=ROWS // 2):
     """This thread's (cos, sin) for its token of the tile from ``t0`` (``n``
     rows, the index clamped into them) at pair dim0 // 2 of a head's rotated
-    tail -- the thread map of ``stage_wqb`` / ``stage_iq``'s epilogue (``pairs``
+    tail -- the thread map of ``wqb_epilogue`` / ``stage_iq``'s epilogue (``pairs``
     threads a token); loaded before the GEMV waits for its x, used after it."""
     a = c["args"]
     tl = c["tid"] // pairs
@@ -1995,19 +2062,6 @@ def wqb_rope(c, task, t0, n):
     """``rope_pair`` for row task 16 + 2 (tid % 8) of wq_b."""
     d = (task * ROWS + 2 * (c["tid"] % (ROWS // 2))) % HEAD_DIM
     return rope_pair(c, t0, n, d - (HEAD_DIM - ROPE))
-
-
-@traced
-def stage_wqb(c, task, ops, t0, n, rope):
-    """Rows 16 task .. +16 of the rank's heads x 512: FP8 GEMV -> bf16 -> the
-    GPT-J RoPE of a head's last 64 dims (the Triton seam: bf16 products are exact,
-    so its contraction does not show) -> q out; the token tile from ``t0`` (its
-    x in LDS), ``rope`` its tables (``wqb_rope``, loaded before x's wait)."""
-    n = c["S"] if n is None else n
-    gemv_fp8_mfmas(c, Q_RANK, c["qxl"], c["qxsl"], c["red"], ops, rows=n)
-    gpu.barrier()
-    wqb_epilogue(c, task, t0, n, rope, c["red"])
-    gpu.barrier()
 
 
 @traced
@@ -2031,46 +2085,60 @@ def stage_wqb_group(c, tasks, ops, t0, n, ropes, live):
 
 
 def gemv_fp8_tile_accs(c, k, xl, xsl, ops, tiles):
-    """``gemv_fp8_mfmas``' chain (split None) for each token tile [(t0, n)] of
-    the rows in LDS ``xl`` / ``xsl`` from row 0, a K step's operands shared:
-    each tile's partial C, not stored."""
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in tiles]
+    """``gemv_fp8_mfmas``' chain (split None) of several tasks (``ops`` each
+    task's operands) for each token tile [(t0, n)] of the rows in LDS ``xl`` /
+    ``xsl`` from row 0, a K step's weight operands shared by the tiles and a
+    tile's rows read once for every task: [task][tile] partial C, not
+    stored."""
+    accs = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in tiles] for _ in ops]
     x_row, s_row = lds_row(k // 4), lds_row(k // 32)
     for i, (st, live) in enumerate(_gemv_steps(c, k, None)):
-        accs = [
-            _fp8_step_mfma(
-                c, k, xl + t0 * x_row, xsl + t0 * s_row, st, ops[i], acc, live, n
-            )
-            for (t0, n), acc in zip(tiles, accs)
-        ]
+        for j, (t0, n) in enumerate(tiles):
+            stepped = _fp8_step_mfmas(
+                c, k, xl + t0 * x_row, xsl + t0 * s_row, st,
+                [o[i] for o in ops], [a[j] for a in accs], live, n,
+            )  # fmt: skip
+            for a, acc in zip(accs, stepped):
+                a[j] = acc
     return accs
 
 
 @traced
 def wqb_epilogue(c, task, t0, n, rope, red):
-    """``stage_wqb``'s rows of ``red`` (task ``task``'s GEMV) -> bf16 -> RoPE ->
-    q out."""
+    """wq_b task ``task``'s rows (rows 16 task .. of the rank's heads x 512) of
+    ``red``, its GEMV's partials -> bf16 -> the GPT-J RoPE of a head's last 64
+    dims (the Triton seam: bf16 products are exact, so its contraction does not
+    show) -> q out; ``rope`` its tables (``wqb_rope``, loaded before x's
+    wait)."""
     tid = c["tid"]
-    a = c["args"]
     if tid < ROWS * n // 2:
         rp = tid % (ROWS // 2)
         tl = tid // (ROWS // 2)
-        t = plus(t0, tl)
         r0 = task * ROWS + 2 * rp  # global row: head r0 // 512, dim r0 % 512
-        v0 = bf16_round(acc_sum(red, 2 * rp, tl))
-        v1 = bf16_round(acc_sum(red, 2 * rp + 1, tl))
-        d = r0 % HEAD_DIM
-        live = d >= HEAD_DIM - ROPE
-        cs, sn = rope
-        e0 = fx.Float32(live.select(v0 * cs - v1 * sn, v0))
-        e1 = fx.Float32(live.select(v0 * sn + v1 * cs, v1))
-        out = t * c["d"].heads * HEAD_DIM + r0
-        if const_expr(c["fused"]):
-            # the layer kernel: to its scores as tagged pairs (QP)
-            c["put_bf"](c["qp"], out, [e0, e1])
-        else:
-            bo.buffer_store(e0.to(fx.BFloat16), rsrc(a["q_out"]), out)
-            bo.buffer_store(e1.to(fx.BFloat16), rsrc(a["q_out"]), out + 1)
+        sums = (acc_sum(red, 2 * rp, tl), acc_sum(red, 2 * rp + 1, tl))
+        wqb_finish(c, plus(t0, tl), r0, sums, rope)
+
+
+@traced
+def wqb_finish(c, t, r0, sums, rope):
+    """Token t's wq_b sums at rows r0, r0 + 1 (r0 even; head r0 // 512, dim
+    r0 % 512 of the rank's heads) -> bf16 -> the GPT-J RoPE of a head's last
+    64 dims (``rope`` the pair's tables) -> q out, or the layer kernel's
+    scores (QP)."""
+    a = c["args"]
+    v0, v1 = bf16_round(sums[0]), bf16_round(sums[1])
+    live = r0 % HEAD_DIM >= HEAD_DIM - ROPE
+    cs, sn = rope
+    e0 = fx.Float32(live.select(v0 * cs - v1 * sn, v0))
+    e1 = fx.Float32(live.select(v0 * sn + v1 * cs, v1))
+    out = t * c["d"].heads * HEAD_DIM + r0
+    if const_expr(c["fused"]):
+        # the layer kernel: to its scores as tagged pairs (QP)
+        c["put_bf"](c["qp"], out, [e0, e1])
+    else:
+        # the pair one word (r0 even: word-aligned)
+        word = bf16_pair(e0, e1).bitcast(fx.Int32)
+        bo.buffer_store(word, rsrc(a["q_out"]), out // 2)
 
 
 @traced
@@ -2085,10 +2153,20 @@ def stage_iq(c, task, ops, t0, n, rope):
     """Rows 16 task .. of the indexer's wq_b [4096, 1280]: FP8 GEMV of the q
     latent -> bf16 -> the GPT-J RoPE of a head's dims 64..127 -> IQ; the token
     tile from ``t0`` (its x in LDS), ``rope`` its tables (``iq_rope``)."""
-    tid, red = c["tid"], c["red"]
+    red = c["red"]
     n = c["S"] if n is None else n
     gemv_fp8_mfmas(c, Q_RANK, c["qxl"], c["qxsl"], red, ops, rows=n)
     gpu.barrier()
+    iq_epilogue(c, task, t0, n, rope, red)
+    gpu.barrier()
+
+
+@traced
+def iq_epilogue(c, task, t0, n, rope, red):
+    """``stage_iq``'s epilogue: the token tile's partials at ``red`` summed in
+    wave order (``acc_sum``) -> bf16 -> the GPT-J RoPE of a head's dims
+    64..127 -> IQ, a thread a (token, row pair)."""
+    tid = c["tid"]
     if tid < ROWS * n // 2:
         rp = tid % (ROWS // 2)
         tl = tid // (ROWS // 2)
@@ -2103,39 +2181,91 @@ def stage_iq(c, task, ops, t0, n, rope):
         e0 = fx.Float32(live.select(v0 * cs - v1 * sn, v0))
         e1 = fx.Float32(live.select(v0 * sn + v1 * cs, v1))
         c["put_bf"](c["iq"], t * IDX_ROWS + r0, [e0, e1])
-    gpu.barrier()
+
+
+@traced
+def _iq_resident(c, geo, task, ops, tiles):
+    """An indexer layer's wq task ``task`` (``stage_iq``'s rows) off a ring
+    wq_b's resident q latent rows (``resident_operand``), once the ring is
+    done: wave w its K steps w, w + WAVES with ``gemv_fp8_mfmas``' operands
+    (``ops``: ``gemv_fp8_loads``'), a token tile a ``red`` part in turn, the
+    epilogue's wave-order sum (``iq_epilogue``) -- ``stage_iq``'s numbers."""
+    lane, s = c["lane"], c["S"]
+    steps = Q_RANK // 128
+    for j, (t0, n) in enumerate(tiles):
+        rope = iq_rope(c, task, t0, n)
+        row = fx.min(t0 + lane % TILE, s - 1)
+        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        for i, (st, live) in enumerate(_gemv_steps(c, Q_RANK, None)):
+            lo, hi, sa = ops[i]
+            at = st if live is None else fx.min(st, steps - 1)
+            xv, sb = resident_operand(geo, c["qxl"], lane, at, row)
+            dead = step_past(Q_RANK, at)
+            unit = scale_unit(Q_RANK, at * 4 + lane // 16)
+            if const_expr(live is not None):
+                lo = [live.select(lo[d], fx.Int32(0)) for d in range(4)]
+                dead, unit = dead | ~live, unit | ~live
+            av = [lo[d] for d in range(4)] + [
+                dead.select(fx.Int32(0), hi[d]) for d in range(4)
+            ]
+            bv = [xv[d] for d in range(4)] + [
+                dead.select(fx.Int32(0), xv[4 + d]) for d in range(4)
+            ]
+            acc = mfma_scaled(
+                fx.Vector.from_elements(av, fx.Int32),
+                fx.Vector.from_elements(bv, fx.Int32),
+                acc,
+                unit.select(fx.Int32(UNIT_SCALE), sa),
+                unit.select(fx.Int32(UNIT_SCALE), sb),
+            )
+        part = c["red"] + (j % 2) * RED_TASK
+        fx.ptr_store(acc, part + acc_word(c["wave"], lane // 16, lane % 16))
+        gpu.barrier()
+        iq_epilogue(c, task, t0, n, rope, part)
 
 
 @traced
 def run_wqb(c, key, first, stride, per, with_iq=True):
     """This CTA's wq_b tasks ``first`` + ``stride`` i, i < ``per`` (past the
-    stage's tasks: not run), and (``with_iq``) an indexer layer's wq task, two
-    at a time: the first two's weights in flight before the q latent's wait;
-    the weights stay in registers for the later token tiles (and the iq task
-    runs in each, ahead of them: held on past them, its weights spill in
-    index_w)."""
+    stage's tasks: not run), and (``with_iq``) an indexer layer's wq task, its
+    weights issued first: the first two tasks' weights in flight before the q
+    latent's wait where every slot is a task, else the first ``WQB_EARLY``'s.
+    One token tile and every task's weights in flight (at most ``WQB_GROUP``):
+    one GEMV group a tile; else ``run_wqb_resident``, a pair at a time with the
+    next pair's weights in flight, each pair on every token tile."""
     a, dims = c["args"], c["d"]
     wqb, wqb_s = a["wqb"], a["wqb_s"]
     iq = key.feeds_index and with_iq
+    # every task a slot: else some would never run (``round_unit``)
+    assert stride * per >= dims.wqb_tasks, f"{stride} x {per} < {dims.wqb_tasks}"
     tasks = [first if i == 0 else first + stride * i for i in range(per)]
     whole = stride * per == dims.wqb_tasks  # every slot a task
     clamped = tasks if whole else [fx.min(t, dims.wqb_tasks - 1) for t in tasks]
-    # the layer kernel's three a CTA: all three in flight before the wait
-    early = min(2, per) if whole else min(per, WQB_HELD)
+    tiles = token_tiles(key.tokens)
+    # every slot a task: two in flight before the wait; else (the layer
+    # kernel's three a CTA: all three) up to WQB_EARLY
+    early = min(2, per) if whole else min(per, WQB_EARLY)
     # the index query's weights issued first (loads wait in issue order)
-    iq_task = first_task(c["bid"], IQ0)
+    iq_task = round_unit(c["bid"], IQ0, IQ_TASKS)
     if const_expr(iq):
         iq_ops = gemv_fp8_loads(c, a["iq_w"], a["iq_ws"], Q_RANK, iq_task)
     wqb_all = [gemv_fp8_loads(c, wqb, wqb_s, Q_RANK, clamped[i]) for i in range(early)]
-    for t0, n in token_tiles(key.tokens):
+    # one GEMV group: every task's weights in flight already
+    grouped = early == per and per <= WQB_GROUP
+    if const_expr(len(tiles) > 1 or not grouped):
+        # the pairs with the next pair's weights in flight (one token tile
+        # too: pair by pair, each pair's weights waited on in turn)
+        run_wqb_resident(
+            c, tasks, clamped, whole, wqb_all, tiles,
+            (iq_task, iq_ops) if iq else None,
+        )  # fmt: skip
+        return
+    for t0, n in tiles:
         # the epilogues' RoPE tables, loaded before the q latent's wait
         ropes = [wqb_rope(c, clamped[b], t0, n) for b in range(per)]
         if const_expr(iq):
             iq_ropes = iq_rope(c, iq_task, t0, n)
-        load_x8(
-            c, c["qx8"], c["qx8s"], QX8_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"],
-            t0, n,
-        )  # fmt: skip
+        load_q_latent(c, t0, n)
         # the index query before the attention's q: the scorer waits on it, the
         # attention's q only past the selection
         if const_expr(iq):
@@ -2144,27 +2274,357 @@ def run_wqb(c, key, first, stride, per, with_iq=True):
                 stage_iq(c, iq_task, iq_ops, t0, n, iq_ropes)
             elif step_queried(c):
                 stage_iq(c, iq_task, iq_ops, t0, n, iq_ropes)
-        if const_expr(early == per and per <= WQB_GROUP):
-            # every task's weights in flight already: one GEMV group
-            live = [True if whole else tasks[i] < dims.wqb_tasks for i in range(per)]
-            stage_wqb_group(c, tasks, wqb_all, t0, n, ropes, live)
-        else:
-            run_wqb_pairs(c, tasks, wqb_all, clamped, t0, n, ropes, early, whole)
+        live = [True if whole else tasks[i] < dims.wqb_tasks for i in range(per)]
+        stage_wqb_group(c, tasks, wqb_all, t0, n, ropes, live)
+
+
+# a wq_b epilogue's threads (a 16-row tile's token pairs: ROWS x TILE / 2) and
+# the groups of them a CTA runs side by side (``run_wqb_resident``)
+EPI_THREADS = ROWS * TILE // 2
+EPI_GROUPS = THREADS // EPI_THREADS
+
+
+def epi_view(c):
+    """``c`` with a thread's id in its epilogue group (``EPI_THREADS`` a
+    group): every thread's in range, so a table a group loads for another
+    group's unit stays in bounds."""
+    v = dict(c)
+    v["tid"] = c["tid"] % EPI_THREADS
+    return v
+
+
+def q_tile(c, t0):
+    """``c`` with its q latent rows (LDS ``qxl`` / ``qxsl``, every token's:
+    ``run_wqb_resident``) from token t0: a stage's tile view."""
+    v = dict(c)
+    v["qxl"] = c["qxl"] + t0 * lds_row(QX8_WORDS)
+    v["qxsl"] = c["qxsl"] + t0 * lds_row(Q_RANK // 32)
+    return v
+
+
+@traced
+def run_wqb_resident(c, tasks, clamped, whole, held, tiles, iq):
+    """``run_wqb`` past one token tile: every token's q latent rows in LDS
+    once, then each pair of tasks runs every tile on its weights, loaded once
+    (the next pair's issued before this pair's GEMVs), where a tile-major
+    order read the later tasks' weights again a tile. ``iq``: an indexer
+    layer's (task, weights), its tiles first (the scorer waits on it, the
+    attention's q only past the selection)."""
+    a, dims = c["args"], c["d"]
+    wqb, wqb_s = a["wqb"], a["wqb_s"]
+    per = len(tasks)
+    load_q_latent(c)
+    if const_expr(iq is not None):
+        iq_task, iq_ops = iq
+        for t0, n in tiles:
+            # K1 alone: every step's (``_index_tasks``)
+            if const_expr(not c["fused"]):  # noqa: SIM114
+                stage_iq(
+                    q_tile(c, t0), iq_task, iq_ops, t0, n, iq_rope(c, iq_task, t0, n)
+                )
+            elif step_queried(c):
+                stage_iq(
+                    q_tile(c, t0), iq_task, iq_ops, t0, n, iq_rope(c, iq_task, t0, n)
+                )
+    loads = lambda i: gemv_fp8_loads(c, wqb, wqb_s, Q_RANK, clamped[i])
+    ops = list(held) + [None] * (per - len(held))
+    for b in range_constexpr(0, per, 2):
+        pair = list(range_constexpr(b, min(b + 2, per)))
+        for i in pair:
+            if const_expr(ops[i] is None):
+                ops[i] = loads(i)
+        # the (task, tile) epilogues side by side: unit u on thread group u %
+        # EPI_GROUPS (``wqb_epilogue`` a group's EPI_THREADS, its own thread
+        # ids), its RoPE tables that group's -- issued ahead of the next pair's
+        # weights: a wave's loads return in issue order, so behind them the
+        # epilogue waited for the next pair's weights
+        units = [(k, i, j) for k, i in enumerate(pair) for j in range(len(tiles))]
+        ev = epi_view(c)
+        ropes = [wqb_rope(ev, clamped[i], *tiles[j]) for _, i, j in units]
+        # the next pair's weights in flight through this pair's GEMVs
+        for i in range_constexpr(b + 2, min(b + 4, per)):
+            if const_expr(ops[i] is None):
+                ops[i] = loads(i)
+        # the pair's GEMVs on every tile (a K step's operands shared by the
+        # tiles), each (task, tile) its own part of ``red``: one barrier, then
+        # every epilogue -- not two barriers a (task, tile)
+        accs = gemv_fp8_tile_accs(
+            c, Q_RANK, c["qxl"], c["qxsl"], [ops[i] for i in pair], tiles
+        )
+        for k in range_constexpr(len(pair)):
+            for j in range_constexpr(len(tiles)):
+                part = c["red"] + (k * len(tiles) + j) * RED_TASK
+                fx.ptr_store(
+                    accs[k][j],
+                    part + acc_word(c["wave"], c["lane"] // 16, c["lane"] % 16),
+                )
+        gpu.barrier()
+        group = c["tid"] // EPI_THREADS
+        for u, (k, i, j) in enumerate(units):
+            t0, n = tiles[j]
+            part = c["red"] + (k * len(tiles) + j) * RED_TASK
+            # a compile-time test, then a traced one: not one condition
+            if const_expr(whole):
+                if group == u % EPI_GROUPS:
+                    wqb_epilogue(ev, tasks[i], t0, n, ropes[u], part)
+            elif (group == u % EPI_GROUPS) & (tasks[i] < dims.wqb_tasks):
+                wqb_epilogue(ev, tasks[i], t0, n, ropes[u], part)
+        gpu.barrier()
+        for i in pair:
+            ops[i] = None
+
+
+def wqb_ring(key) -> bool:
+    """Whether K1 runs wq_b as one ``ring_gemv`` a CTA (``run_wqb_ring``),
+    alone or in the layer kernel, at ``key``'s TP, token parallel and dual
+    copies (K1's build, or K2's: where the layer kernel's units go,
+    ``mla_rowgroup_stage.wqb_shift``): a task a wave (TP 1's WAVES a CTA),
+    not token parallel, its q latent's regions single (in the launch, its
+    ``wqb_ring``: the q latent to wq_b as plain words and packed codes,
+    ``put_x8``, a flag a token, ``qx8_flags``). Where (``wqb_late``): K1
+    alone's indexer layer reads the ring's resident rows for its index query
+    (``_iq_resident``), its head weights run in the ring's wait
+    (``_ready_with_index``); the layer kernel's indexer layer queries off the
+    q latent before the ring (``load_q_latent``)."""
+    return Dims(key.tp).wqb_tasks == WAVES * BLOCKS and not key.tok_par and not key.numa
+
+
+def wqb_late(key: AttnPreBuild, fused: bool) -> bool:
+    """Whether wq_b runs past K2a's scorer (``run_wqb_late``): the layer
+    kernel's indexer layer, whose attention reads q only past the selection
+    -- the scorer's CTAs do not wait for it. Its index query and head weights
+    then run before wq_b, not in a ring's wait."""
+    return fused and key.feeds_index
+
+
+def wqb_ring_waits(c) -> bool:
+    """Whether the ring runs in K1's order, its wait holding K1's work on the
+    q latent's way (the norms: ``qkv_in_wqb_wait``; an indexer layer's head
+    weights: ``_ready_with_index``): the ring, not past the scorer."""
+    return c["wqb_ring"] and not c["wqb_late"]
+
+
+def qx8_flags(c):
+    """The ring's (``wqb_ring``) row flags: the second half of QX8, whose plain words
+    take the half its tagged pairs would (no region of their own: K2 lays
+    its regions out past K1's)."""
+    return shift(c["qx8"], c["S"] * Q_RANK)
+
+
+def wqb_ring_geometry(s, index=False, groups=1) -> RingGeometry:
+    """``run_wqb_ring``'s ``ring_gemv``: a task a wave a row group
+    (``groups``: ``wqb_ring_groups``) over the q latent's whole K, every
+    token's rows resident; one row group: the task's whole K of weights
+    issued before the latent's wait, several (a late ring, the latent long
+    written): ``WQB_LATE_AHEAD`` K steps ahead; a weight-code panel a 32-row
+    block (two tasks). ``index``: an indexer layer's, its caller's region
+    (``out``) a group of normed rows for the head weights in the wait
+    (``stage_iw``)."""
+    return RingGeometry(
+        k=Q_RANK, rows=s, consumers=WAVES, ring=RESIDENT, sync=1,
+        w_ahead=None if groups == 1 else WQB_LATE_AHEAD,
+        w_panels=WAVES // 2, out_words=iw_lds_words(s) if index else 0,
+        groups=groups,
+    )  # fmt: skip
+
+
+def iw_lds_words(s) -> int:
+    """``stage_iw``'s LDS: a group of WAVES tokens' normed rows, bf16 pairs."""
+    return min(s, WAVES) * HIDDEN // 2
+
+
+def wqb_lane_ropes(c, task, t0, n):
+    """``rope_pair`` of the two row pairs a lane holds of wq_b task
+    ``task``'s MFMA C (rows 4 (lane // 16) + 2 h, h 0 and 1) for its token
+    column of the tile from ``t0`` (clamped into its ``n`` rows)."""
+    a, lane = c["args"], c["lane"]
+    pos = ld_i32(a["pos"], 2 * plus(t0, fx.min(lane % TILE, n - 1)))
+    out = []
+    for h in range(2):
+        d = (task * ROWS + 4 * (lane // 16) + 2 * h) % HEAD_DIM
+        jj = fx.max(d - (HEAD_DIM - ROPE), 0) // 2
+        out.append((ld_bf(a["cos"], pos * HALF + jj), ld_bf(a["sin"], pos * HALF + jj)))
+    return out
+
+
+@traced
+def wqb_ring_out(c, task_of, tiles, ropes, tile, group, acc):
+    """``run_wqb_ring``'s ``ring_gemv`` ``out``: row group ``group``'s C quad
+    of token tile ``tile`` (its task ``task_of(group)``) -- two whole row
+    pairs of the lane's token -- finished lane by lane (``wqb_finish``), its
+    RoPE tables ``ropes``' (loaded before the wait), or with ``ropes`` None
+    (several row groups a wave: their tables held through the K loops would
+    spill) loaded here."""
+    t0, n = tiles[tile]
+    lane = c["lane"]
+    if const_expr(ropes is None):
+        rope = wqb_lane_ropes(c, task_of(group), t0, n)
+    else:
+        rope = ropes[tile]
+    if lane % TILE < n:
+        for h in range_constexpr(2):
+            r0 = task_of(group) * ROWS + 4 * (lane // 16) + 2 * h
+            sums = (acc[2 * h], acc[2 * h + 1])
+            wqb_finish(c, t0 + lane % TILE, r0, sums, rope[h])
+
+
+def poll_row_flags(c, flags):
+    """Every row's flag of ``flags``, lane l row l (clamped into the step):
+    a ``ring_gemv`` ``ready``."""
+    c["poll"]([(flags, fx.min(c["lane"], c["S"] - 1), 1)])
+
+
+def qkv_in_wqb_wait(c) -> bool:
+    """Whether q_norm and kv_norm run in a ring wq_b's wait
+    (``wqb_ring_ready``): while wqkv_a runs apart (``wqkv_fits_apart``; one
+    token tile within it). Past it every CTA reaches wq_b with wqkv_a's last
+    units, all their weights in flight together, and q_norm's polls (vmcnt
+    counts in issue order) wait for its CTA's share of that flood."""
+    return wqb_ring_waits(c) and wqkv_fits_apart(c["S"])
+
+
+@traced
+def wqb_ring_ready(c):
+    """``run_wqb_ring``'s ``ready`` where ``qkv_in_wqb_wait``: this CTA's
+    q_norm and kv_norm tokens (``stage_q_norm``, ``stage_kv_norm``) with its
+    wq_b weights already in flight -- a qkv CTA would otherwise issue them
+    only past its norms, the step's last -- then every row's flag."""
+    enter_stage("k1.qkv")
+    for t in range(first_task(c["bid"], QKV0), c["S"], BLOCKS):
+        stage_q_norm(c, t)
+    for t in range(first_task(c["bid"], kv_norm0(c["S"], c["fused"])), c["S"], BLOCKS):
+        kv_norm_token(c, c, t)
+    enter_stage("k1.wq_b")
+    poll_row_flags(c, qx8_flags(c))
+
+
+def kv_norm_token(c, co, t):
+    """Token t's kv_norm (``stage_kv_norm`` on ``co``) and, in the layer
+    kernel, its window row's flag for this launch's attention (KRDY: the row
+    in ``kvrow``)."""
+    stage_kv_norm(co, t)
+    if const_expr(c["fused"]):
+        publish(c["put"], c["krdy"], step_token(co, t), 1, c["tid"] == 0)
+
+
+@traced
+def wqb_ring_groups(cta0: int) -> int:
+    """Row groups a wave runs (``RingGeometry.groups``) of the ring placed on
+    CTAs ``cta0`` .. (``run_wqb_ring``): its tasks, a wave each on every CTA
+    (``wqb_ring``), over those CTAs' waves."""
+    return -(-BLOCKS // (BLOCKS - cta0))
+
+
+def run_wqb_ring(c, cta, tiles, index_w=None, cta0=0):
+    """``wqb_ring``: the wq_b tasks of the ring's CTA ``cta`` (its CTAs from
+    ``cta0``: CTA ``cta0`` + j their j-th), a wave a task in each row group
+    (``wqb_ring_groups``: group g's tasks the CTAs' g-th share), as one
+    ``ring_gemv``: a wave's task over the whole
+    K in order on every token tile, no wave summing another's partials; its
+    whole K of weights issued before the q latent's wait (each row's flag,
+    ``qx8_flags``), every wave then copying a share of every token's rows
+    into LDS; the epilogue lane-local (``wqb_ring_out``), its RoPE tables
+    loaded first (loads return in issue order). ``index_w``: an indexer
+    layer's head-weight tasks, run in that wait; its index query off the
+    ring's resident rows after it (``_iq_resident``), its weights issued at
+    the first token tile's epilogue (``_out_after_iq_loads``)."""
+    a, s = c["args"], c["S"]
+    groups, ctas = wqb_ring_groups(cta0), BLOCKS - cta0
+    task0 = cta * WAVES
+
+    def task_of(r):
+        """Row group r's task (consumer r % WAVES's (r // WAVES)-th)."""
+        if const_expr(groups == 1):
+            return task0 + r
+        return (cta + r // WAVES * ctas) * WAVES + r % WAVES
+
+    # one row group a wave: its RoPE tables before the wait; several: at each
+    # epilogue (``wqb_ring_out``)
+    ropes = None
+    if const_expr(groups == 1):
+        wave = uniform(c["wave"])
+        ropes = [wqb_lane_ropes(c, task_of(wave), *tile) for tile in tiles]
+    tokens = RingTokens(
+        rows=rsrc(plain(c["qx8"], "poll"), s * Q_RANK), stride=Q_RANK, k0=0,
+        codes=rsrc(plain(c["qx8s"], "poll"), s * Q_RANK // 32),
+        code_stride=Q_RANK // 32, code_k0=0, aux=CM_DEV,
+    )  # fmt: skip
+    panels = WAVES // 2
+
+    def code_base(panel):
+        # a panel a 32-row MX block: two tasks of one row group
+        if const_expr(groups == 1):
+            return (task0 // 2 + panel) * (Q_RANK // 32)
+        g, q = panel // panels, panel % panels
+        return task_of(g * WAVES + 2 * q) // 2 * (Q_RANK // 32)
+
+    weights = RingWeights(
+        rows=rsrc(a["wqb"]),
+        row_base=lambda r: task_of(r) * (Q_RANK * 4),
+        codes=rsrc(a["wqb_s"]),
+        code_base=code_base,
+    )
+    if const_expr(qkv_in_wqb_wait(c)):
+        ready = functools.partial(wqb_ring_ready, c)
+    else:
+        ready = functools.partial(poll_row_flags, c, qx8_flags(c))
+    if const_expr(index_w is not None):
+        ready = functools.partial(_ready_with_index, index_w, ready)
+    out = functools.partial(wqb_ring_out, c, task_of, tiles, ropes)
+    held = []
+    if const_expr(index_w is not None):
+        iq_task = round_unit(c["bid"], IQ0, IQ_TASKS)
+        out = functools.partial(_out_after_iq_loads, c, iq_task, held, out)
+    geo = wqb_ring_geometry(s, index_w is not None, groups)
+    # a row group past the tasks (the last group's share short) runs nothing
+    live = None if groups == 1 else (lambda r: task_of(r) < WAVES * BLOCKS)
+    ring_gemv(
+        geo, tokens, weights, c["qxl"], c["tid"], c["lane"], out, ready, live=live
+    )
+    if const_expr(index_w is not None):
+        _iq_resident(c, geo, iq_task, held[0], tiles)
+
+
+def _out_after_iq_loads(c, iq_task, held, out, tile, consumer, acc):
+    """``run_wqb_ring``'s ``out`` on an indexer layer: before the first token
+    tile's epilogue, the index query's weights issued (to ``held``, for
+    ``_iq_resident``), in flight over the epilogues -- not before the ring's
+    K loop: held there beside its whole K of weights and the head weights',
+    they spilled."""
+    if const_expr(tile == 0):
+        a = c["args"]
+        held.append(gemv_fp8_loads(c, a["iq_w"], a["iq_ws"], Q_RANK, iq_task))
+    out(tile, consumer, acc)
+
+
+def _ready_with_index(index_w, ready):
+    """``run_wqb_ring``'s ``ready`` on an indexer layer: the head weights
+    (``index_w``: the normed rows alone) while the q latent is still on its
+    way, then ``ready``."""
+    index_w()
+    enter_stage("k1.wq_b")
+    ready()
 
 
 @traced
 def run_wqb_late(c, key, bid):
-    """The layer kernel's indexer layer: the attention's wq_b tasks after K2a's
-    scorer (its q is read only past the selection, so the scorer's CTAs do
-    not wait for it), on the CTAs from WQB_LAYER0, its weights issued here."""
+    """The layer kernel's indexer layer (``wqb_late``): the attention's wq_b
+    tasks after K2a's scorer (its q is read only past the selection, so the
+    scorer's CTAs do not wait for it), on the CTAs from WQB_LAYER0 (the
+    scorer's before them), its weights issued here: the ring there where wq_b
+    is one (``wqb_ring``, ``wqb_ring_groups`` a wave; its index query and
+    head weights already run)."""
     dims = c["d"]
     enter_stage("k1.wq_b")
     wqb_ctas = BLOCKS - WQB_LAYER0
     if bid >= WQB_LAYER0:
-        run_wqb(
-            c, key, bid - WQB_LAYER0, wqb_ctas, -(-dims.wqb_tasks // wqb_ctas),
-            with_iq=False,
-        )  # fmt: skip
+        if const_expr(c["wqb_ring"]):
+            run_wqb_ring(c, bid - WQB_LAYER0, token_tiles(key.tokens), cta0=WQB_LAYER0)
+        else:
+            run_wqb(
+                c, key, bid - WQB_LAYER0, wqb_ctas, -(-dims.wqb_tasks // wqb_ctas),
+                with_iq=False,
+            )  # fmt: skip
 
 
 @traced
@@ -2186,7 +2646,7 @@ def _iq_groups(c, key):
     barrier, then ``iq_group_fp4`` quantizes the group: no quantization stage,
     no second hand-off. The head weight polled before the q latent's wait."""
     a = c["args"]
-    group = first_task(c["bid"], IQ_GROUP0)
+    group = round_unit(c["bid"], IQ_GROUP0, IQ_TASKS // 2)
     if group < IQ_TASKS // 2:
         ops = [
             gemv_fp8_loads(c, a["iq_w"], a["iq_ws"], Q_RANK, 2 * group + i)
@@ -2196,10 +2656,7 @@ def _iq_groups(c, key):
         d = (group * 2 * ROWS + 2 * (c["tid"] % ROWS)) % ip.DIM
         rope = rope_pair(c, 0, n, d - (ip.DIM - IDX_ROPE), pairs=ROWS)
         iw = iq_group_weight(c, group, 0, n)
-        load_x8(
-            c, c["qx8"], c["qx8s"], QX8_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"],
-            0, n,
-        )  # fmt: skip
+        load_q_latent(c, 0, n)
         for i in range_constexpr(2):
             part = c["red"] + i * RED_TASK
             gemv_fp8_mfmas(c, Q_RANK, c["qxl"], c["qxsl"], part, ops[i], rows=n)
@@ -2222,50 +2679,32 @@ def _iq_alone(c, key):
 def _iq_task(c, key):
     """``_iq_alone``'s 16-row task: its weights, then each token tile's GEMV."""
     a = c["args"]
-    iq_task = first_task(c["bid"], IQ0)
+    iq_task = round_unit(c["bid"], IQ0, IQ_TASKS)
     iq_ops = gemv_fp8_loads(c, a["iq_w"], a["iq_ws"], Q_RANK, iq_task)
     for t0, n in token_tiles(key.tokens):
         iq_ropes = iq_rope(c, iq_task, t0, n)
-        load_x8(
-            c, c["qx8"], c["qx8s"], QX8_WORDS, Q_RANK // 32, c["qxl"],
-            c["qxsl"], t0, n,
-        )  # fmt: skip
+        load_q_latent(c, t0, n)
         stage_iq(c, iq_task, iq_ops, t0, n, iq_ropes)
-
-
-@traced
-def run_wqb_pairs(c, tasks, wqb_all, clamped, t0, n, ropes, early, whole):
-    """``run_wqb``'s tasks two at a time (``stage_wqb`` each) where not all of
-    them have their weights in flight: the later pairs' loaded here, past
-    ``WQB_HELD`` again each token tile (L2 hits)."""
-    a, dims = c["args"], c["d"]
-    wqb, wqb_s = a["wqb"], a["wqb_s"]
-    per = len(tasks)
-    for b in range_constexpr(0, per, 2):
-        pair = range(b, min(b + 2, per))
-        if const_expr(b >= WQB_HELD):
-            wqb_all[b:] = [
-                gemv_fp8_loads(c, wqb, wqb_s, Q_RANK, clamped[i]) for i in pair
-            ]
-        elif const_expr(b >= early and t0 == 0):
-            wqb_all += [gemv_fp8_loads(c, wqb, wqb_s, Q_RANK, clamped[i]) for i in pair]
-        for i in range_constexpr(b, min(b + 2, per)):
-            # a compile-time test, then a traced one: not one condition
-            if const_expr(whole):  # noqa: SIM114
-                stage_wqb(c, tasks[i], wqb_all[i], t0, n, ropes[i])
-            elif tasks[i] < dims.wqb_tasks:
-                stage_wqb(c, tasks[i], wqb_all[i], t0, n, ropes[i])
 
 
 @traced
 def run_seam_a_gates(c, co, bid, own_n, base=GATE0):
     """Seam A's gates (``stage_gate``) from CTA ``base``, each published
-    (GDONE) in the layer kernel: only seam F reads them."""
+    (GDONE) in the layer kernel: only seam F reads them. K1 alone: a CTA's
+    tokens a wave each (``gate_tokens``), so the gates keep to the CTAs
+    before wqkv_a's units."""
     enter_stage("k1.gate")
-    for t in range(first_task(bid, base), own_n, BLOCKS):
-        stage_gate(co, t)
-        if const_expr(c["fused"]):
+    if const_expr(c["fused"]):
+        for t in range(first_task(bid, base), own_n, BLOCKS):
+            stage_gate(co, [t])
             publish(c["put"], c["gdone"], t, 1, c["tid"] == 0)
+    else:
+        per = gate_tokens(own_n)
+        for u in range(first_task(bid, base), -(-own_n // per), BLOCKS):
+            if const_expr(per == 1):
+                stage_gate(co, [u])
+            else:
+                stage_gate(co, [fx.min(u * per + i, own_n - 1) for i in range(per)])
 
 
 def _index_tasks(c, n):
@@ -2303,8 +2742,7 @@ def _index_quant(c, key, bid, tasks):
 
 @traced
 def run_attn_pre(
-    c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False,
-    entry_pre=None,
+    c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False
 ):  # fmt: skip
     """K1's stages, in order, on context ``c`` (``co``: the own-rows view of a
     token-parallel build, else ``c``); ``timeline`` stamps from point ``tl0`` +
@@ -2329,24 +2767,20 @@ def run_attn_pre(
     # each CTA's stores to one rank, the fold computed tp times
     units = own * dims.tp if shard else SLICES
     if const_expr(shard):
-        # at most a task a CTA (units <= BLOCKS): its destination set outside
-        # the task's region (a context entry assigned in a traced region would
-        # make the context the region's state)
-        assert units <= BLOCKS
-        unit = first_task(bid, 0)
+        # at most a task a CTA: its destination set outside the task's region
+        # (a context entry assigned in a traced region would make the context
+        # the region's state)
+        unit = round_unit(bid, 0, units)
         c["dst"] = unit // own
         if const_expr(slice_x8):
             # the destination rank's X8G, once a task (not every rank's held
             # through the fold: SGPRs)
-            c["x8_dst"] = preg(load_ptr64(c["x8_peers"], c["dst"]), 0, "x8g")
+            c["x8_dst"] = preg(
+                load_ptr64(c["x8_peers"], c["dst"]), c["x8_layout"], "x8g"
+            )
         task = c["rank"] * own + unit % own
         if unit < units:
-            if const_expr(entry_pre is not None):
-                # its first loads issued at the kernel's entry, before
-                # the peer tables' (``slice_entry_prefetch``: the same task)
-                stage_slice(co, task, entry_pre[0], wns=entry_pre[1])
-            else:
-                stage_slice(co, task)
+            stage_slice(co, task)
             if const_expr(fused):
                 # the layer kernel's attention seam reads this task's R_new columns
                 publish(c["put"], c["sdone"], task, 1,
@@ -2382,33 +2816,33 @@ def run_attn_pre(
     enter_stage("k1.wqkv_a")
     # a CTA's wqkv task (at most one): its weights in flight before the
     # normed row's wait
-    assert WQKV_TASKS <= BLOCKS
     if const_expr(len(own_tiles) == 1):
-        wqkv_task = first_task(bid, GATE0 if slice_x8 else WQKV0)
+        wqkv_task = round_unit(bid, GATE0 if slice_x8 else WQKV0, WQKV_TASKS)
         if wqkv_task < WQKV_TASKS:
             wqkv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, wqkv_task)
             load_seam_x8(co, 0, own_rows_lds)
             stage_wqkv(co, wqkv_task, wqkv_ops, 0, own_n)
     elif const_expr(q_apart):
         # a task a CTA, its tiles in series on its weights: q's, then kv's
-        for task, first in ((first_task(bid, APART_Q0), 0),
-                            (first_task(bid, APART_KV0), Q_TASKS)):  # fmt: skip
+        for task, first in ((round_unit(bid, APART_Q0, Q_TASKS), 0),
+                            (round_unit(bid, APART_KV0, WQKV_TASKS - Q_TASKS),
+                             Q_TASKS)):  # fmt: skip
             if task < (Q_TASKS if first == 0 else WQKV_TASKS - Q_TASKS):
                 ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, first + task)
                 for t0, n in own_tiles:
                     load_seam_x8(co, t0, n)
                     stage_wqkv(co, first + task, ops, t0, n)
-    elif const_expr(KVN0 + own_n <= WQKV_KV0):
+    elif const_expr(wqkv_fits_apart(own_n)):
         ntiles = len(own_tiles)
         # q's CTAs before q_norm's, kv's past kv_norm's
         assert (WQKV_Q0 + Q_TASKS) % BLOCKS <= QKV0
-        q_task = first_task(bid, WQKV_Q0)
+        q_task = round_unit(bid, WQKV_Q0, Q_TASKS)
         if q_task < Q_TASKS:
             q_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, q_task)
             for t0, n in own_tiles:
                 load_seam_x8(co, t0, n)
                 stage_wqkv(co, q_task, q_ops, t0, n)
-        kv_unit = first_task(bid, WQKV_KV0)
+        kv_unit = round_unit(bid, WQKV_KV0, (WQKV_TASKS - Q_TASKS) * ntiles)
         if kv_unit < (WQKV_TASKS - Q_TASKS) * ntiles:
             kv_task = Q_TASKS + kv_unit // ntiles
             kv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, kv_task)
@@ -2417,46 +2851,42 @@ def run_attn_pre(
             load_seam_x8(co, t0, n)
             stage_wqkv(co, kv_task, kv_ops, t0, n)
     else:
-        # (tile, task) units, not a task's tiles in series on one CTA, which
-        # would leave most CTAs idle (the weights read again a tile: L2 hits)
-        tile, wqkv_tasks = tile_tasks(bid, WQKV0, len(own_tiles), WQKV_TASKS)
-        wqkv_ops = [
-            gemv_fp8_loads(
-                co, a["wqkv"], a["wqkv_s"], HIDDEN, fx.min(t, WQKV_TASKS - 1)
-            )
-            for t in wqkv_tasks
-        ]
-        t0 = tile * TILE
-        n = fx.min(fx.Int32(TILE), own_n - t0)
-        load_seam_x8(co, t0, n)
-        for k in range_constexpr(len(wqkv_tasks)):
-            if wqkv_tasks[k] < WQKV_TASKS:
-                stage_wqkv(co, wqkv_tasks[k], wqkv_ops[k], t0, n)
+        # (task, row group) units, one a CTA: a (tile, task) unit a CTA took a
+        # second round past two tiles
+        groups = wqkv_row_groups(own_n)
+        unit = round_unit(bid, WQKV_UNIT0, WQKV_TASKS * len(groups))
+        if unit < WQKV_TASKS * len(groups):
+            unit_task = unit // len(groups)
+            unit_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, unit_task)
+            for g, (r0, rows) in enumerate(groups):
+                if unit % len(groups) == g:
+                    for t0, n in token_tiles(rows):
+                        load_seam_x8(co, r0 + t0, n)
+                        stage_wqkv(co, unit_task, unit_ops, r0 + t0, n)
     stamp(timeline, tls, tid, tl0 + 3)
     if const_expr(gates):
         run_seam_a_gates(c, co, bid, own_n)
     stamp(timeline, tls, tid, tl0 + 4)
     enter_stage("k1.qkv")
-    for t in range(first_task(bid, APART_QN0 if q_apart else QKV0), own_n, BLOCKS):
-        stage_q_norm(co, t)
-    # read here, not in the loop's region (a method call on ``co`` there
-    # would make the rewriter carry it as the loop's state)
-    kvt_rows = co.get("kvt_rows", False)
-    for t in range(first_task(bid, APART_KVN0 if q_apart else KVN0), own_n, BLOCKS):
-        stage_kv_norm(co, t)
-        if const_expr(fused and not kvt_rows):
-            # ... and its attention this token's window row (``kvrow``; by
-            # KVT the pairs themselves, put in the stage)
-            publish(c["put"], c["krdy"], step_token(co, t), 1, tid == 0)
+    # the norms here, or in a ring wq_b's wait (``qkv_in_wqb_wait``)
+    if const_expr(not qkv_in_wqb_wait(c)):
+        qn0 = APART_QN0 if q_apart else QKV0
+        for t in range(first_task(bid, qn0), own_n, BLOCKS):
+            stage_q_norm(co, t)
+        kvn0 = APART_KVN0 if q_apart else kv_norm0(own_n, fused)
+        for t in range(first_task(bid, kvn0), own_n, BLOCKS):
+            kv_norm_token(c, co, t)
     if const_expr(key.tok_par):
         # wq_b reads every token's q latent where qkv pushed it
-        pl = peer_offsets(s, dims)
-        c["qx8"] = preg(c["sym"], pl["qg"], "qg")
-        c["qx8s"] = preg(c["sym"], pl["qgs"], "qgs")
+        pl = peer_layout(key.peer)
+        c["qx8"] = preg(c["sym"], pl, "qg")
+        c["qx8s"] = preg(c["sym"], pl, "qgs")
+    # an indexer layer's head-weight tasks: a ring wq_b's run in its wait
+    index_w = None
     if const_expr(key.feeds_index):
         # the head weights read the normed rows alone: ahead of wq_b and the
-        # index query, which wait on the q latent
-        enter_stage("k1.index_w")
+        # index query, which wait on the q latent -- a ring wq_b's in that
+        # wait (``_ready_with_index``)
 
         def load_group(g, n):
             poll_copy(
@@ -2465,10 +2895,15 @@ def run_attn_pre(
             )  # fmt: skip
             gpu.barrier()
 
-        _index_w(
-            co, bid, nbl, load_group, _index_tasks(c, iw_tasks(co["S"])),
-            iw0(key.tok_par, own_n),
-        )  # fmt: skip
+        def index_w():
+            enter_stage("k1.index_w")
+            _index_w(
+                co, bid, nbl, load_group, _index_tasks(c, iw_tasks(co["S"])),
+                iw0(key.tok_par, own_n),
+            )  # fmt: skip
+
+        if const_expr(not wqb_ring_waits(c)):
+            index_w()
     stamp(timeline, tls, tid, tl0 + 5)
     enter_stage("k1.wq_b")
     # every CTA's wq_b tasks (and an indexer layer's wq task), two at a
@@ -2481,11 +2916,15 @@ def run_attn_pre(
     iq_quantizes = fused and key.feeds_index and iq_in_place(s, key.index_fp4)
     if const_expr(iq_quantizes and key.tok_par):
         # the group tasks read every token's head weights where iw pushed them
-        c["iw"] = preg(c["sym"], peer_offsets(s, dims)["iwg"], "iwg")
-    if const_expr(fused and key.feeds_index):
+        c["iw"] = preg(c["sym"], peer_layout(key.peer), "iwg")
+    if const_expr(c["wqb_late"]):
         # the layer kernel's indexer layer: every CTA's wq task here, the
         # attention's wq_b after K2a's scorer (``run_wqb_late``)
         run_iq(c, key)
+    elif const_expr(c["wqb_ring"]):
+        # every CTA's waves a task (in the layer kernel the attention's units
+        # start past it: ``mla_rowgroup_stage.wqb_shift``)
+        run_wqb_ring(c, first_task(bid, WQB0), token_tiles(s), index_w)
     elif const_expr(fused):
         # the layer kernel: wq_b on the CTAs from WQB_LAYER0, every other
         # CTA free once its earlier K1 stages end (the attention's scores land
@@ -2503,18 +2942,21 @@ def run_attn_pre(
         if const_expr(key.tok_par):
             # the quantization reads every token's head weights where iw
             # pushed them
-            c["iw"] = preg(c["sym"], peer_offsets(s, dims)["iwg"], "iwg")
+            c["iw"] = preg(c["sym"], peer_layout(key.peer), "iwg")
         enter_stage("k1.index_quant")
         _index_quant(c, key, bid, _index_tasks(c, s * ip.HEADS))
     stamp(timeline, tls, tid, tl0 + len(TL_STAGES))
     if const_expr(key.tok_par):
-        pl = peer_offsets(s, dims)
-        kg = preg(c["sym"], pl["kg"], "kg")
+        # the other ranks' tokens: their window rows (and in the layer kernel
+        # their KRDY) and normed rows from the peer buffer
+        enter_stage("k1.gather")
+        pl = peer_layout(key.peer)
+        kg = preg(c["sym"], pl, "kg")
         for t in range(first_task(bid, QKV0), s, BLOCKS):
             ring_row_from(c, kg, t, own_n)
         if const_expr(key.feeds_index):
             # the compressor reads every token's normed row
-            nbg = preg(c["sym"], pl["nbg"], "nbg")
+            nbg = preg(c["sym"], pl, "nbg")
             for t in range(first_task(bid, NORM0), s, BLOCKS):
                 normed_row_from(c, nbg, t, own_n)
 
@@ -2533,22 +2975,60 @@ def lds_union(name, members):
     )
 
 
-def attn_pre_smem(key: AttnPreBuild) -> dict:
+def iw_lds(key: AttnPreBuild, lds: dict):
+    """K1 alone's ``stage_iw`` LDS (``attn_pre_smem``): a ring wq_b's caller
+    region (its head weights run in the ring's wait), else index_w's own."""
+    if wqb_ring(key) and key.feeds_index:
+        out = ring_layout(wqb_ring_geometry(key.tokens, True)).out
+        return lds["k1_wqb"].qxl.ptr + out
+    return lds["k1_iw"].nbl.ptr
+
+
+def attn_pre_smem(key: AttnPreBuild, fused: bool = False) -> dict:
     """K1's LDS, a struct a stage group: the members of a union, so only one
     group's buffers take space at a time (a barrier ends each stage). Each
-    opens with what several stages read, at the same offsets -- ``red`` and
-    wq_b's q latent rows -- then slice's, wqkv_a's or index_w's own."""
+    opens with what several stages read, at the same offsets -- ``red`` --
+    then slice's, wqkv_a's, wq_b's (every token's q latent rows: ``run_wqb``)
+    or index_w's own. ``fused``: the layer kernel's K1 (its ring:
+    ``wqb_ring``)."""
     s = key.tokens
     rows = tile_rows(s)
+    wqb_rings = wqb_ring(key)
+    # the ring in K1's order, an indexer layer's head weights in its wait
+    # (``wqb_ring_waits``), or past K2a's scorer (``wqb_late``): the index
+    # query and head weights before it, on their own LDS
+    waits = wqb_rings and not wqb_late(key, fused)
+    # wq_b's (task, tile) parts of a pair of tasks past one tile
+    # (``run_wqb_resident``) or the index query's (``wqb_late``); a ring's in
+    # K1's order none
+    red_parts = 2 if waits else max(2, WQB_GROUP, 2 * len(token_tiles(s)))
     shared = {
-        "red": fx.Array[fx.Float32, max(2, WQB_GROUP) * RED_TASK, 16],
-        "qxl": fx.Array[fx.Int32, rows * lds_row(QX8_WORDS), 16],
-        "qxsl": fx.Array[fx.Int32, rows * lds_row(Q_RANK // 32), 16],
+        "red": fx.Array[fx.Float32, red_parts * RED_TASK, 16],
     }
+    # every token's q latent rows: ``load_x8``'s, or a ring wq_b's regions
+    # (its codes in them); a late ring's index query reads the rows before
+    # the ring (``load_q_latent``)
+    plain_words = s * lds_row(QX8_WORDS), s * lds_row(Q_RANK // 32)
+    if wqb_rings:
+        # (an indexer layer's normed-row group in the ring's caller region;
+        # a late ring on the CTAs from WQB_LAYER0: ``run_wqb_late``)
+        groups = 1 if waits else wqb_ring_groups(WQB_LAYER0)
+        geo = wqb_ring_geometry(s, key.feeds_index and waits, groups)
+        qx_words, qxs_words = ring_layout(geo).words, 1
+        if not waits and key.feeds_index:
+            qx_words = max(qx_words, plain_words[0])
+            qxs_words = plain_words[1]
+    else:
+        qx_words, qxs_words = plain_words
     stages = {
+        "wqb": {
+            "qxl": fx.Array[fx.Int32, qx_words, 16],
+            "qxsl": fx.Array[fx.Int32, qxs_words, 16],
+        },
         "slice": {
             "rl": fx.Array[fx.Float32, s * KT_ROW, 16],
             "fl": fx.Array[fx.Float32, MIX * KT_ROW, 16],
+            "mixr": fx.Array[fx.Float32, mixr_words(s), 16],
         },
         "wqkv": {
             "xl": fx.Array[fx.Int32, rows * lds_row(X8_WORDS), 16],
@@ -2557,7 +3037,9 @@ def attn_pre_smem(key: AttnPreBuild) -> dict:
         # a group of WAVES tokens' normed rows (``stage_iw``)
         "iw": {
             "nbl": fx.Array[
-                fx.Int32, min(s, WAVES) * HIDDEN // 2 if key.feeds_index else 1, 16
+                fx.Int32,
+                iw_lds_words(s) if key.feeds_index and not waits else 1,
+                16,
             ],
         },
     }
@@ -2569,18 +3051,21 @@ def attn_pre_smem(key: AttnPreBuild) -> dict:
     return members
 
 
-def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers):
+def attn_pre_context(
+    key, lds, mb, layout, scratch, args, rank, sym, peers, fused=False
+):  # fmt: skip
     """K1's stage context ``c`` and the one its seam stages run on (``co``: a
     token-parallel build's own-rows view, else ``c``); ``lds`` the
-    ``attn_pre_smem`` member views by name."""
+    ``attn_pre_smem`` member views by name; ``fused``: the layer kernel's K1
+    (its attention follows in this launch)."""
     s, dims = key.tokens, Dims(key.tp)
     tid = fx.thread_idx.x
-    sl, wl = lds["k1_slice"], lds["k1_wqkv"]
+    sl, wl, ql = lds["k1_slice"], lds["k1_wqkv"], lds["k1_wqb"]
     c = {
         "S": s, "step_rows": s,
         "tid": tid, "bid": fx.block_idx.x, "lane": tid % 64, "wave": tid // 64,
-        "rl": sl.rl.ptr, "fl": sl.fl.ptr, "red": wl.red.ptr,
-        "xl": wl.xl.ptr, "xsl": wl.xsl.ptr, "qxl": wl.qxl.ptr, "qxsl": wl.qxsl.ptr,
+        "rl": sl.rl.ptr, "fl": sl.fl.ptr, "mixr": sl.mixr.ptr, "red": wl.red.ptr,
+        "xl": wl.xl.ptr, "xsl": wl.xsl.ptr, "qxl": ql.qxl.ptr, "qxsl": ql.qxsl.ptr,
         "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words, "poll": mb.poll,
         "put_coded": mb.put_coded, "poll_coded": mb.poll_coded,
         "fan": {}, "shard_f": False, "dst": None,  # outputs put locally (``put_out``)
@@ -2589,41 +3074,38 @@ def attn_pre_context(key, lds, mb, layout, scratch, args, rank, sym, peers):
         "embed_in": key.embed_in,
         "d": dims, "tok_par": False, "kv_fp8": key.kv_fp8,
         # the layer kernel (``layer``): its attention follows in this launch
-        "fused": False,
+        "fused": fused,
+        "wqb_ring": wqb_ring(key),
+        "wqb_late": wqb_late(key, fused),
     }  # fmt: skip
     c.update(region_addrs(scratch, layout, key.numa, args["numa_word"]))
     c["rank"], c["sym"] = rank, sym
+    peer = peer_layout(key.peer)
     if const_expr(key.shard):
-        peer = peer_offsets(s, dims)
-        shard_seam(c, peer, peer_bases(peers, key.tp), sym, key.tp, "pmixg")
+        bases, _, _ = group_view(peers, sym, rank, key.peer.ranks(WriterGroup.ATTN))
+        shard_seam(c, peer, bases, sym, "pmixg")
         if const_expr(key.slice_x8):
             c["slice_x8"] = True
-            c["x8_peers"] = peers
-            assert peer["x8g"] % 16 == 0
-            # X8G a pair index from the peer buffer's base: one buffer resource
-            # (SGPRs) for this rank's polls and a destination's puts
-            c["x8g_pair0"] = peer["x8g"] // 8
-            c["x8g"] = preg(sym, 0, "x8g")
+            c["x8_peers"], c["x8_layout"] = peers, peer
+            # a Quad of X8G's pairs 16-byte aligned (``load_slice_x8``)
+            assert peer.offset("x8g") % 16 == 0
+            c["x8g"] = preg(sym, peer, "x8g")
     if const_expr(not key.tok_par):
         return c, c
-    bases = peer_bases(peers, key.tp)
-    c["peer_addr"] = lambda p: bases[p]
-    pl = peer_offsets(s, dims)
+    bases, _, _ = group_view(peers, sym, rank, key.peer.ranks(WriterGroup.ATTN))
+    c["bases"] = bases
     co = own_view(c, K1_OWN, EMBED_ROW_BYTES if key.embed_in else TOKEN_ROW_BYTES)
     co["tok_par"] = True
     # qkv pushes its token's q latent to every rank's QG / QGS and its
     # window row to every other rank's KG
-    co["q_dsts"] = [
-        (preg(bases[p], pl["qg"], "qg"), preg(bases[p], pl["qgs"], "qgs"))
-        for p in range(key.tp)
-    ]
-    co["kv_dsts"] = [preg(bases[p], pl["kg"], "kg") for p in range(key.tp)]
-    co["nb_dsts"] = [preg(bases[p], pl["nbg"], "nbg") for p in range(key.tp)]
-    co["iw_dsts"] = [preg(bases[p], pl["iwg"], "iwg") for p in range(key.tp)]
+    co["q_dsts"] = [(preg(b, peer, "qg"), preg(b, peer, "qgs")) for b in bases]
+    co["kv_dsts"] = [preg(b, peer, "kg") for b in bases]
+    co["nb_dsts"] = [preg(b, peer, "nbg") for b in bases]
+    co["iw_dsts"] = [preg(b, peer, "iwg") for b in bases]
     return c, co
 
 
-def shard_seam(c, peer, bases, sym, tp, gate):
+def shard_seam(c, peer, bases, sym, gate):
     """A seam's context ``c`` column-sharded: a rank's slices put LIN and its
     squares into every rank's gathered copy (LING / LSSQG), the readers (the
     norm, the router's norm) reading this rank's; the mixes' partials stay
@@ -2638,11 +3120,11 @@ def shard_seam(c, peer, bases, sym, tp, gate):
     a late gate reads them."""
     gathered = (("lin", "ling"), ("lssq", "lssqg"))
     c["shard_f"] = True
-    c["fan"] = {n: [preg(bases[p], peer[g], g) for p in range(tp)] for n, g in gathered}
+    c["fan"] = {n: [preg(b, peer, g) for b in bases] for n, g in gathered}
     for n, g in gathered:
-        c[n] = preg(sym, peer[g], g)
-    c["pmixg"] = preg(sym, peer[gate], gate)
-    c["pmixg_fan"] = [preg(bases[p], peer[gate], gate) for p in range(tp)]
+        c[n] = preg(sym, peer, g)
+    c["pmixg"] = preg(sym, peer, gate)
+    c["pmixg_fan"] = [preg(b, peer, gate) for b in bases]
 
 
 def attn_pre_args(*values) -> dict:
@@ -2703,8 +3185,8 @@ def build_attn_pre(key: AttnPreBuild):
         args = attn_pre_args(
             res_in, pend, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, attn_w,
             wqkv, wqkv_s, qn_w, kvn_w, wqb, wqb_s, cos, sin, pos, ring, ring_scale,
-            ring_rows, ring_off, res_out, post_out, comb_out, pre_out, q_out, normed,
-            qr_out, qrs_out, aux, iq_w, iq_ws, iw_w, iq_out, iqs_out, iw_out,
+            ring_rows, ring_off, res_out, post_out, comb_out, pre_out, q_out,
+            normed, qr_out, qrs_out, aux, iq_w, iq_ws, iw_w, iq_out, iqs_out, iw_out,
             ibound,
         )  # fmt: skip
         args["numa_word"] = numa_word
@@ -2713,7 +3195,7 @@ def build_attn_pre(key: AttnPreBuild):
             layout, scratch, args, rank, sym, peers,
         )  # fmt: skip
         stamp_begin(key.timeline, tls, tid, TL_POINTS)
-        run_attn_pre(c, co, key, tls, 0, lds["k1_iw"].nbl.ptr)
+        run_attn_pre(c, co, key, tls, 0, iw_lds(key, lds))
         stamp_flush(key.timeline, tls, tl, tid, bid, TL_POINTS)
         _ = keyed
 

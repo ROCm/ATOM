@@ -25,7 +25,12 @@ from atom.models.minimax_m3.mono.config import (
 )
 from atom.mono.plan.check import RegionDecl
 from atom.mono.plan.execution import BLOCKS, WAVES
-from atom.mono.plan.layout import DIAG_WORDS, PAIR_BYTES, pair_layout
+from atom.mono.plan.layout import (
+    DIAG_WORDS,
+    PAIR_BYTES,
+    PeerLayout,
+    Writers,
+)
 from atom.mono.plan.trace import Space
 
 H = LOCAL_Q_HEADS
@@ -53,14 +58,16 @@ N_DN = HIDDEN // DN_ROWS
 SCORE_COPIES = 8
 
 
-def _layout(items, align=256):
-    """``pair_layout``'s byte offsets, each region on an ``align`` boundary, and
-    ``_bytes``: the end of the last, rounded up to a multiple of ``align``."""
-    regions = pair_layout(items, align)
-    end = max(o + n for o, n in regions.values())
-    return {name: o for name, (o, _) in regions.items()} | {
-        "_bytes": (end + align - 1) // align * align
-    }
+SCRATCH_ALIGN = 256  # the step scratch's region alignment (``_scratch_layout``)
+
+
+def _scratch_layout(items) -> PeerLayout:
+    """``items`` (region, pairs) laid out on ``SCRATCH_ALIGN`` boundaries: the
+    step scratch, one GPU's alone (every region of one rank)."""
+    own = Writers.SELF
+    return PeerLayout(
+        [(name, pairs, own) for name, pairs in items], {own: 1}, align=SCRATCH_ALIGN
+    )
 
 
 # plain words, not pairs: the selected pages then the context length, as the
@@ -142,23 +149,21 @@ _SCRATCH_MOE = {
         ("midsf", MOE_SLOTS * INTER // 32 * MAX_TOKENS // 2),
     ],
 }
-# a build's own table: its regions and its extent ``_bytes``, all a step zeroes
+# a build's own table: its regions, through its extent all a step zeroes
 SCRATCH_OF = {
-    fused: _layout(_SCRATCH_COMMON + moe) for fused, moe in _SCRATCH_MOE.items()
+    fused: _scratch_layout(_SCRATCH_COMMON + moe) for fused, moe in _SCRATCH_MOE.items()
 }
-# every build's regions (their offsets agree), the buffer holding either kind
-SCRATCH = SCRATCH_OF[False] | SCRATCH_OF[True]
-SCRATCH["_bytes"] = max(t["_bytes"] for t in SCRATCH_OF.values())
-assert all(
-    SCRATCH[name] == t[name]
-    for t in SCRATCH_OF.values()
-    for name in t
-    if name != "_bytes"
-)
-SCRATCH_BYTES = SCRATCH["_bytes"]
+# every build's region offsets (the kinds' agree), and the bytes of the buffer
+# holding either kind
+SCRATCH = {name: t.offset(name) for t in SCRATCH_OF.values() for name in t}
+assert all(SCRATCH[name] == t.offset(name) for t in SCRATCH_OF.values() for name in t)
+SCRATCH_BYTES = max(t.extent(t, SCRATCH_ALIGN) for t in SCRATCH_OF.values())
 
 
-def sym_layout(npes: int):
+SYM_ALIGN = 256  # the symmetric buffer's region alignment
+
+
+def sym_layout(npes: int) -> PeerLayout:
     """Per-rank symmetric buffer: attn / ffn partial regions, [src rank][token][HIDDEN],
     and the peers' index-selection candidates (``sel_cp``).
 
@@ -174,17 +179,21 @@ def sym_layout(npes: int):
     # a_ag / ffn_ag: the finished attention / FFN all-reduce rows, each written by
     # its owner rank (the reduce-scatter + all-gather form, S >= AG_RS_FROM)
     ag = MAX_TOKENS * HIDDEN // 2
-    return _layout(
+    # every region put into by all ``npes`` ranks
+    G = Writers.GROUP
+    return PeerLayout(
         [
-            ("attn", rows),
-            ("ffn", rows),
-            ("a_ag", ag),
-            ("ffn_ag", ag),
+            ("attn", rows, G),
+            ("ffn", rows, G),
+            ("a_ag", ag, G),
+            ("ffn_ag", ag, G),
             # indexer context parallelism: token k's candidates for this rank's
             # index head, source rank s's half h's r-th best at pairs
             # 2 ((k N_SPLIT + 2 s + h) TOPK_BLOCKS + r) + (0 key, 1 block)
-            ("sel_cp", SEL_LONG_PAIRS * MAX_TOKENS),
-        ]
+            ("sel_cp", SEL_LONG_PAIRS * MAX_TOKENS, G),
+        ],
+        {G: npes},
+        align=SYM_ALIGN,
     )
 
 

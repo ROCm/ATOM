@@ -7,8 +7,8 @@ order, a stage's tasks spread over the grid. A poll then always makes progress i
 the stage it waits on comes earlier in the program, or is its own stage and the
 region an exchange (an all-reduce: a task pushes before it waits on its peers'
 pushes). ``check`` holds a ``trace.Record`` to that and to the regions'
-declarations: the stages that put each, the declared space (scope), and no
-mailbox access on an unnamed address.
+declarations: the stages that put each, the declared space (scratch or a
+peer buffer), and no mailbox access on an unnamed address.
 
 A kernel whose grid is split by role breaks the "each CTA walks every stage"
 premise: its roles are branches on the CTA id, so two stages of one program can

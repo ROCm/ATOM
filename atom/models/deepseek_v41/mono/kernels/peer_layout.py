@@ -4,6 +4,9 @@
 """The peer buffer: every region one rank's kernels store into another's, laid
 out once for the kernels, the runner's allocation and the debug report."""
 
+from dataclasses import dataclass
+from enum import Enum
+
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import (
     HC,
@@ -15,7 +18,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     Dims,
 )
 from atom.mono.plan.execution import BLOCKS
-from atom.mono.plan.layout import pair_layout
+from atom.mono.plan.layout import PeerLayout
 from atom.mono.runtime.step_begin import ZERO_ALIGN
 
 SLICE_COLS = 32  # ``attn_pre.COLS``
@@ -24,82 +27,199 @@ CG_PLANES = HC + 4
 SLICE_PART = 4 * (4 + 2) + 1  # ``attn_pre.PART``: the mixes, then the squares
 
 
-def peer_layout(tokens: int, d: Dims) -> dict[str, tuple[int, int]]:
-    """Region -> (byte offset, bytes) for a step of ``tokens`` MoE rows, 8 B a
-    (word, tag) pair. ATTN and FFN: the attention and FFN partials, [source]
-    [token][hidden / 2] (``Dims.attn_sources``, ``Dims.ranks``). Then a
-    token-parallel step's gathers, [token][..] each: XG the normed rows (K2's
-    MoE input); QG / QGS the q latent's MXFP8 words / codes and KG the window
-    row (K1); NBG the normed rows (the compressor's) and IWG the head weights
-    (an indexer layer's K1); IRDY / ICRDY: a row's selection / candidate
-    blocks are in every rank's ``plain_layout`` (put by its owner's K2a). RT:
-    under DP attention every rank's routes (``moe.stage_route``'s copies, each
-    rank its own step's tokens). MTOP / MRANK: the draft head's task and rank
-    bests of a block position, HXR its rows of x landed (``draft_head``). CG:
-    a sharded residual's columns gathered (``col_gather``). EPF / ENG: an
-    Engram layer's projection flags and gate sums (``engram``). CX: the
-    draft's context projection's columns gathered (``draft_ctx``)."""
+def x8_copy_bytes(tokens: int) -> int:
+    """One parity's copy of X8D: ``tokens`` MXFP8 rows, their words then
+    their codes (a word a group)."""
+    return tokens * (HIDDEN // 4 + HIDDEN // 32) * 4
+
+
+class PeerGroup(Enum):
+    """The peer regions by the builds that land pairs in them, in layout
+    order: a step zeroes the regions up to its last group's (``peer_extent``).
+    STEP: every step's; MOE: the mono MoE's (none under ``experts_mega``);
+    SHARD: a column-sharded seam's and residual's; TOK_PAR: token-parallel
+    K1's; PLAIN: plain words, never zeroed (past every tagged region, so no
+    step's zeroed range reaches them, and no tagged pair lies in them)."""
+
+    STEP = 0
+    MOE = 1
+    SHARD = 2
+    TOK_PAR = 3
+    PLAIN = 4
+
+
+class WriterGroup(Enum):
+    """The ranks that put pairs into a peer region (``PeerKey.ranks``): this
+    rank alone (SELF), the attention's TP ranks (ATTN), or the MoE's ranks
+    (MOE: the TP ranks, or DP attention's). A group of one hands off on this
+    GPU (device scope), any other between GPUs (system scope)."""
+
+    SELF = 0
+    ATTN = 1
+    MOE = 2
+
+
+@dataclass(frozen=True)
+class PeerKey:
+    """The deployment a step's peer buffer is laid out for (``peer_layout``):
+    the step's rows (a rank's own under DP attention), the attention's widths
+    and the MoE's."""
+
+    rows: int
+    attn: Dims
+    moe: Dims
+
+    @classmethod
+    def of(cls, rows: int, tp: int, ep: int = 1, moe_tp: int = 1) -> "PeerKey":
+        """At attention TP ``tp``, expert parallel ``ep`` and DP attention's
+        MoE TP ``moe_tp`` (``StepPlan.moe_dims``)."""
+        return cls(rows, Dims(tp), Dims(tp * moe_tp, ep, moe_tp > 1))
+
+    @property
+    def dp_attention(self) -> bool:
+        return self.moe.dp_attention
+
+    @property
+    def tokens(self) -> int:
+        """The MoE's rows, the layout's: every DP attention rank's."""
+        if self.dp_attention:
+            return self.rows * self.moe.ranks // self.attn.tp
+        return self.rows
+
+    def ranks(self, group: WriterGroup) -> int:
+        """How many ranks ``group`` is in this deployment."""
+        return {
+            WriterGroup.SELF: 1,
+            WriterGroup.ATTN: self.attn.tp,
+            WriterGroup.MOE: self.moe.ranks,
+        }[group]
+
+
+def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
+    """(group, region, pairs, writers) in layout order (``peer_layout``). A
+    region a deployment has no writer for takes no pairs: DP attention's
+    alone under TP, the TP-only ones (an index split's, an Engram layer's,
+    a sharded or token-parallel step's) under DP attention."""
+    tokens, a, m = pk.tokens, pk.attn, pk.moe
+    dpa = pk.dp_attention
     row = tokens * HIDDEN // 2
     slices = HIDDEN // SLICE_COLS
-    return pair_layout(
-        [
-            ("attn", d.attn_sources * row),
-            # a sharded seam (``attn_pre.shard_seam``): every rank's slices'
-            # LIN and its sums of squares, gathered; the mixes' gate block
-            # sums, seam A's and seam F's apart
-            ("ling", row),
-            ("lssqg", tokens * slices),
-            ("pmixg", slices * tokens * SLICE_PART),
-            ("pmixgf", slices * tokens * SLICE_PART),
-            # an ordinary layer's seam A (``AttnPreBuild.slice_x8``): every
-            # rank's slices' MXFP8 words of x (bf16(x w), no rstd), each word's
-            # tag carrying its 32 columns' E8M0 code (``Mailbox.put_coded``)
-            ("x8g", tokens * HIDDEN // 4),
-            ("ffn", d.ranks * row),
-            ("xg", row),
-            ("qg", tokens * Q_RANK // 4),
-            ("qgs", tokens * Q_RANK // 32),
-            ("kg", tokens * KV_DIM // 2),
-            ("nbg", row),
-            ("iwg", tokens * ip.HEADS),
-            ("irdy", tokens),
-            ("icrdy", tokens),
-            # a split row's answers in its ``plain_layout`` IXSEL, [token]
-            # [source rank] (``index_score.stage_imerge``)
-            ("ixrdy", tokens * d.tp),
-            ("rt", ROUTE_COPIES * tokens * 2 * TOPK),
-            # the draft head's (key, id) bests (``draft_head``): its tasks'
-            # on this rank [row][task], every rank's [source rank][row]
-            ("mtop", tokens * BLOCKS * 2),
-            ("mrank", d.ranks * tokens * 2),
-            # a sharded residual's columns gathered (``col_gather``): [row]
-            # [plane][hidden / 2]
-            ("cg", tokens * CG_PLANES * HIDDEN // 2),
-            # the draft head's rows of x landed (``draft_head.tail_row``), a
-            # flag a row
-            ("hxr", tokens),
-            # an Engram layer's (``engram``): its projection CTAs done, a flag
-            # a CTA; every rank's gate sums, [row][stream][source rank][3]
-            ("epf", BLOCKS),
-            ("eng", tokens * HC * d.ranks * 3),
-            # the draft's context projection (``draft_ctx``): every group
-            # rank's columns of a row, bf16 pairs [row][hidden / 2]
-            ("cx", row),
-        ]
+    split = ip.split_tp(a.tp)
+    G, W = PeerGroup, WriterGroup
+
+    def only(served: bool, pairs: int) -> int:
+        return pairs if served else 0
+
+    return [
+        # the attention partials, [source] of ``attn_sources`` (a TP rank's
+        # parts each); put by the TP ranks, a rank's parts all from this GPU
+        (G.STEP, "attn", a.attn_sources * row, W.ATTN),
+        (G.STEP, "irdy", tokens, W.ATTN),
+        (G.STEP, "icrdy", tokens, W.ATTN),
+        # a split row's answers in its ``plain_layout`` IXSEL, [token]
+        # [source rank] (``index_score.stage_imerge``)
+        (G.STEP, "ixrdy", only(split, tokens * a.tp), W.ATTN),
+        # the draft head's (key, id) bests (``draft_head``): its tasks' on
+        # this rank [row][task], every rank's [source rank][row]
+        (G.STEP, "mtop", tokens * BLOCKS * 2, W.SELF),
+        (G.STEP, "mrank", a.tp * tokens * 2, W.ATTN),
+        # the draft head's rows of x landed (``draft_head.tail_row``), a flag
+        # a row
+        (G.STEP, "hxr", tokens, W.SELF),
+        # an Engram layer's (``engram``): its projection CTAs done, a flag a
+        # CTA; every rank's gate sums, [row][stream][source rank][3]
+        (G.STEP, "epf", only(not dpa, BLOCKS), W.SELF),
+        (G.STEP, "eng", only(not dpa, tokens * HC * a.tp * 3), W.ATTN),
+        # the draft's context projection (``draft_ctx``): every group rank's
+        # columns of a row, bf16 pairs [row][hidden / 2]
+        (G.STEP, "cx", row, W.ATTN),
+        (G.MOE, "ffn", m.ranks * row, W.MOE),
+        (G.MOE, "xg", row, W.MOE),
+        (G.MOE, "x8r", only(dpa, tokens), W.MOE),
+        (G.MOE, "rt", ROUTE_COPIES * tokens * 2 * TOPK, W.MOE),
+        # a sharded seam (``attn_pre.shard_seam``): every rank's slices' LIN
+        # and its sums of squares, gathered; the mixes' gate block sums, seam
+        # A's and seam F's apart
+        (G.SHARD, "ling", only(not dpa, row), W.ATTN),
+        (G.SHARD, "lssqg", only(not dpa, tokens * slices), W.ATTN),
+        (G.SHARD, "pmixg", only(not dpa, slices * tokens * SLICE_PART), W.ATTN),
+        (G.SHARD, "pmixgf", only(not dpa, slices * tokens * SLICE_PART), W.ATTN),
+        # an ordinary layer's seam A (``AttnPreBuild.slice_x8``): every rank's
+        # slices' MXFP8 words of x (bf16(x w), no rstd), each word's tag
+        # carrying its 32 columns' E8M0 code (``Mailbox.put_coded``)
+        (G.SHARD, "x8g", only(not dpa, tokens * HIDDEN // 4), W.ATTN),
+        # a sharded residual's columns gathered (``col_gather``): [row]
+        # [plane][hidden / 2]
+        (G.SHARD, "cg", only(not dpa, tokens * CG_PLANES * HIDDEN // 2), W.ATTN),
+        (G.TOK_PAR, "qg", only(not dpa, tokens * Q_RANK // 4), W.ATTN),
+        (G.TOK_PAR, "qgs", only(not dpa, tokens * Q_RANK // 32), W.ATTN),
+        (G.TOK_PAR, "kg", only(not dpa, tokens * KV_DIM // 2), W.ATTN),
+        (G.TOK_PAR, "nbg", only(not dpa, row), W.ATTN),
+        (G.TOK_PAR, "iwg", only(not dpa, tokens * ip.HEADS), W.ATTN),
+        # DP attention (``moe.x8_dispatch``): every rank's MoE rows as MXFP8,
+        # put by their owner as plain words (X8_WORDS, then the codes), two
+        # copies by the layer's parity, each read past its row's X8R flag
+        (G.PLAIN, "x8d", only(dpa, 2 * x8_copy_bytes(tokens) // 8), W.MOE),
+    ]
+
+
+def peer_layout(pk: PeerKey) -> PeerLayout:
+    """Region -> (byte offset, bytes) for a step of ``pk``, 8 B a (word, tag)
+    pair, by ``PeerGroup``; each region's scope by its writers'
+    (``WriterGroup``). ATTN and FFN: the attention and FFN partials,
+    [source][token][hidden / 2] (``Dims.attn_sources``, ``Dims.ranks``).
+    IRDY / ICRDY: a row's selection / candidate blocks are in
+    every rank's ``plain_layout`` (put by its owner's K2a); IXRDY: a split
+    row's answers from each source rank are in its IXSEL. MTOP / MRANK: the
+    draft head's task and rank bests of a block position, HXR its rows of x
+    landed (``draft_head``). EPF / ENG: an Engram layer's projection flags and
+    gate sums (``engram``). CX: the draft's context projection's columns
+    gathered (``draft_ctx``). XG: the normed rows (K2's MoE input). X8D /
+    X8R: under DP attention every rank's MoE rows as MXFP8 plain words, two
+    copies by the layer's parity, and a row's flag (``moe.x8_dispatch``). RT:
+    under DP attention or token parallel every rank's routes
+    (``moe.stage_route``'s copies, each rank its own rows'). LING / LSSQG /
+    PMIXG / PMIXGF: a sharded
+    seam's gathered LIN and sums of squares and its mixes' gate block sums,
+    seam A's and seam F's (``attn_pre.shard_seam``); X8G: an ordinary layer's
+    seam A's x for wqkv_a as MXFP8 words, each tagged with its code
+    (``AttnPreBuild.slice_x8``). CG: a sharded residual's
+    columns gathered (``col_gather``). Then a token-parallel step's gathers,
+    [token][..] each: QG / QGS the q latent's MXFP8 words / codes and KG the
+    window row (K1); NBG the normed rows (the compressor's) and IWG the head
+    weights (an indexer layer's K1)."""
+    groups = {group: pk.ranks(group) for group in WriterGroup}
+    return PeerLayout(
+        ((name, pairs, writers) for _, name, pairs, writers in _regions(pk)),
+        groups,
     )
 
 
-PEER_REGIONS = tuple(peer_layout(1, Dims(1)))
+def peer_extent(pk: PeerKey, groups: set[PeerGroup]) -> int:
+    """The bytes from the buffer's start through the last region of
+    ``groups`` (``PeerGroup``: STEP always; PLAIN never), in whole
+    ``ZERO_ALIGN`` units: what a step that lands pairs in those groups alone
+    zeroes."""
+    assert PeerGroup.PLAIN not in groups, "plain words are never zeroed"
+    last = max(g.value for g in (PeerGroup.STEP, *groups))
+    return peer_layout(pk).extent(
+        (name for group, name, _, _ in _regions(pk) if group.value <= last),
+        ZERO_ALIGN,
+    )
 
 
-def peer_offsets(tokens: int, d: Dims) -> dict[str, int]:
-    return {region: off for region, (off, _) in peer_layout(tokens, d).items()}
+PEER_REGIONS = tuple(peer_layout(PeerKey.of(1, 1)))
+
+# the launches' mailbox tags: a layer's K1 its layer id, its K2a and K2b past
+# every layer's K1 and K2a
+POST_TAG0 = 64
+MOE_TAG0 = 128
 
 
-def peer_bytes(tokens: int, d: Dims) -> int:
+def peer_bytes(pk: PeerKey) -> int:
     """The buffer's bytes: past its last region, in whole ``ZERO_ALIGN``
     units (the step begin zeroes it in those)."""
-    end = max(off + n for off, n in peer_layout(tokens, d).values())
+    end = max(off + n for off, n in peer_layout(pk).values())
     return -(-end // ZERO_ALIGN) * ZERO_ALIGN
 
 

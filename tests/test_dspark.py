@@ -3291,6 +3291,7 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
         kv_transfer_config={},
         enable_rapidserve=False,
         disagg_is_decode=False,
+        enable_mixed_prefill_decode=False,
     )
     p.speculative_config = types.SimpleNamespace(synthetic_acceptance_rates=None)
     p.device = torch.device("cuda")

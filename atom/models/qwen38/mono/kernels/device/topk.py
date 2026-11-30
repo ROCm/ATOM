@@ -61,17 +61,18 @@ from dataclasses import dataclass
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
-from atom.models.qwen38.mono.kernels.device.dpp_utils import update_dpp_i32
 from atom.models.qwen38.mono.kernels.device.ops import (
-    fresh,
-    fresh_s,
+    lane_max,
     permlane_swap,
+    pin_s,
+    pin_v,
     traced,
     uniform,
-    wave_max,
     xshfl,
 )
 from atom.models.qwen38.mono.kernels.target import MI355X
+from atom.mono.device.ops import wave_prefix_dpp
+from atom.mono.device.select import _cta_prefix
 
 THREADS = MI355X.threads
 WAVES = MI355X.waves
@@ -170,37 +171,6 @@ def _above(a, b):
     return (a ^ fx.Int32(INT_MIN)) > (b ^ fx.Int32(INT_MIN))
 
 
-# ------------------------------------------------------------------ wave / CTA prefix sums
-
-
-def wave_prefix(v):
-    """Inclusive prefix sum of Int32 ``v`` over the wave's lanes (lane 0 first): DPP row
-    shifts within 16-lane rows, then the row broadcasts 15 and 31."""
-    v = fx.Int32(v)
-    for n in (1, 2, 4, 8):
-        v = v + fx.Int32(update_dpp_i32(fx.Int32(0), v, 0x110 + n, 0xF, 0xF, False))
-    v = v + fx.Int32(update_dpp_i32(fx.Int32(0), v, 0x142, 0xA, 0xF, False))
-    return v + fx.Int32(update_dpp_i32(fx.Int32(0), v, 0x143, 0xC, 0xF, False))
-
-
-@traced
-def cta_prefix(v, lane, wave, cnt):
-    """(exclusive prefix of ``v`` in thread order, CTA total), every thread; ``cnt``: WAVES
-    words of LDS. Ends with the values readable: a barrier inside, none needed after (the
-    caller must not reuse ``cnt`` before another barrier)."""
-    incl = wave_prefix(v)
-    if lane == WAVE - 1:
-        fx.ptr_store(incl, cnt + wave)
-    gpu.barrier()
-    before = fx.Int32(0)
-    total = fx.Int32(0)
-    for w in range_constexpr(WAVES):
-        c = fx.ptr_load(cnt + w)
-        before = before + (wave > w).select(c, fx.Int32(0))
-        total = total + c
-    return before + incl - fx.Int32(v), total
-
-
 # ------------------------------------------------------------------ select
 
 
@@ -219,13 +189,13 @@ def _count(lds, hoff, us, vs, lane, prefix, mask, which, shift, copies, junk):
     if copies > 1:
         hoff = hoff + (lane % copies) * H0_STRIDE
     for e in range(len(us)):
-        u = fresh(us[e])  # per pass: the masks are not held across passes
+        u = pin_v(us[e])  # per pass: the masks are not held across passes
         v = vs[e]
         m = u != 0
         if mask[0] != 0:
             m = m & ((u & _i32(mask[0])) == prefix[0])
         if mask[1] != 0:
-            v = fresh(v)
+            v = pin_v(v)
             m = m & ((v & _i32(mask[1])) == prefix[1])
         word = u if which == 0 else v
         at = m.select(hoff + ((word >> shift) & 255), junk + lane)
@@ -250,7 +220,7 @@ def _digit(h, lane, copies, remain):
         v = [a + b for a, b in zip(v, w)]
     cnt = [v[3], v[2], v[1], v[0]]  # digits 255 - 4l, 254 - 4l, 253 - 4l, 252 - 4l
     tot = (cnt[0] + cnt[1]) + (cnt[2] + cnt[3])
-    above = wave_prefix(tot) - tot
+    above = wave_prefix_dpp(tot) - tot
     pick = fx.Int32(0)
     for j in range(4):
         here = (above < remain) & (above + cnt[j] >= remain)
@@ -260,7 +230,7 @@ def _digit(h, lane, copies, remain):
         )
         pick = here.select(word, pick)
         above = above + cnt[j]
-    return uniform(wave_max(pick))  # one lane at most holds the digit
+    return uniform(lane_max(pick))  # one lane at most holds the digit
 
 
 def _passes(index_bits: int):
@@ -321,17 +291,17 @@ def _select(lds, tid, lane, wave, us, idxs, k, index_bits):
     vs = _vs(idxs, index_bits)
     # opaque copies: lane masks built on tid / lane / wave stay inside the call instead of
     # being hoisted out of the caller's task loop and held in SGPRs (spills)
-    tid, lane, wave = fresh(tid), fresh(lane), fresh_s(wave)
+    tid, lane, wave = pin_v(tid), pin_v(lane), pin_s(wave)
     _clear(lds, tid, lay)
     gpu.barrier()
     tu, tv, _ = _threshold(lds, us, vs, lane, k, lay)
     kept = fx.Int32(0)
     for e in range_constexpr(len(us)):
         kept = kept + _kept(us[e], vs[e], tu, tv).select(fx.Int32(1), fx.Int32(0))
-    slot, total = cta_prefix(kept, lane, wave, lds + lay.cnt)
+    slot, total = _cta_prefix(kept, lane, wave, lds + lay.cnt)
     for e in range_constexpr(len(us)):
         # recompute the masks here rather than hold the counting loop's
-        u = fresh(us[e])
+        u = pin_v(us[e])
         v = vs[e]
         keep = _kept(u, v, tu, tv)
         if keep:
@@ -406,7 +376,7 @@ def wave_sort(key, lane):
             # blocks with (lane & size) == 0 sort descending (all of them at size 64); the lower
             # lane of a pair keeps the larger key there. The lane masks come from an opaque copy
             # of the lane: else LLVM hoists every step's masks out of loops into SGPRs.
-            me = fresh(lane)
+            me = pin_v(lane)
             keep_big = ((me & size) == 0) == ((me & stride) == 0)
             key = ((other > key) == keep_big).select(other, key)
             stride //= 2
@@ -439,7 +409,7 @@ def rank(lds, tid, lane, wave, n_out, k, index_bits=16):
     (``u = 0`` is no key). Not traced: the network unrolls at trace time."""
     assert k <= THREADS, k
     lay = Lds(k, index_bits)
-    tid, lane, wave = fresh(tid), fresh(lane), fresh_s(wave)
+    tid, lane, wave = pin_v(tid), pin_v(lane), pin_s(wave)
     have = tid < n_out
     v = fx.Vector(
         fx.ptr_load(

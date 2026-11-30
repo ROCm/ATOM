@@ -85,6 +85,19 @@ class PeerBuffer:
                 ) from failure
         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
 
+    def check_ranks(self, ranks: int, what: str) -> None:
+        """Refuse a build whose kernels read ``ranks`` peer bases from this
+        buffer's table (``addresses``: one a rank of its group) unless the
+        table holds exactly ``ranks``: with fewer entries the kernels would
+        take the bytes past the table for peer addresses, with more they would
+        leave ranks out. Once a build, not a launch."""
+        held = self.addresses.numel()
+        if ranks != held:
+            raise ValueError(
+                f"{what}: its kernels read {ranks} ranks' peer buffers, "
+                f"the peer group holds {held}"
+            )
+
     def kernel_args(self) -> dict:
         """A kernel's view of the group, by ABI name: this rank's buffer
         (``sym``), the table of every rank's (``peers``) and the TP ``rank``."""

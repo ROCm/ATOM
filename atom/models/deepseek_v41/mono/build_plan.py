@@ -1,0 +1,662 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Every V4.1 mono build key a deployment runs, from its layers' shapes and
+its parameters alone (``StepPlan``): the runner's (``runner``,
+``draft_runner``) from the loaded model, a harness's or a compile-only
+sweep's from the HF config -- both through the same derivation, so the keys
+they build are the same.
+
+A plan is made from a model (``of_target`` / ``of_draft``: the topology and
+the compressors' norms as the loaded modules hold them) or from its HF text
+config (``of_target_config`` / ``of_draft_config``: as the model builds
+them), and a ``Deploy``. Its step scratch's placement (the debug records,
+the dual area) is ``with_scratch_placed``'s; memory stays the runner's."""
+
+from dataclasses import dataclass, replace
+
+from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
+from atom.models.deepseek_v41.mono import attention_plan as aplan
+from atom.models.deepseek_v41.mono import index_plan as ip
+from atom.models.deepseek_v41.mono.compress_launch import (
+    compress_norms,
+    config_compress_norms,
+    served_norms,
+)
+from atom.models.deepseek_v41.mono.config import (
+    MAX_DRAFT_MOE_ROWS,
+    MAX_REQUESTS,
+    MAX_ROWS,
+    experts_mega,
+    max_step_rows,
+)
+from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
+from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
+from atom.models.deepseek_v41.mono.kernels import col_gather as cg
+from atom.models.deepseek_v41.mono.kernels import layer as kl
+from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
+from atom.models.deepseek_v41.mono.kernels import moe as k2b
+from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims
+from atom.models.deepseek_v41.mono.kernels.moe_shape import EXPERTS, TOPK
+from atom.models.deepseek_v41.mono.kernels.peer_layout import PeerKey
+from atom.models.deepseek_v41.mono.numa_plan import numa_table
+from atom.mono.plan.layout import NUMA_PAGE
+from atom.mono.runtime.debug import DIAG_BYTES
+
+# token parallel from this many rows (and a multiple of the TP size), by TP
+# size: the sublayers' all-reduces become reduce-scatters, the per-token stages
+# run on each rank's own tokens. Below it the gather's extra hop costs more than
+# a rank's few tokens save; a TP size not here (TP 2) runs without it
+TOK_PAR_FROM = {4: 12}
+# ... where the layer kernel serves the step (``layer_capable``): below it the
+# layer kernel's seams fold a rank's columns instead (``shard``). TP4 from 12:
+# the sharded 12-row K1 (``attn_pre_s12_..._sh1``) spills 68 B of scratch a
+# lane, which the runner's ``_lean_rows`` cannot leave out, so the whole width
+# was refused; token parallel 12 rows build as 24-48 do
+LAYER_TOK_PAR_FROM = {4: 12}
+# the widths below which the layer kernel serves an index-only layer
+# (``fuses``): the layer build with the indexer uses scratch at TP4 from 24
+# rows, at TP8 at 30 (25..29, no served width, never built: kept out); under
+# DP attention it is no slower than K1 then K2 at every width; a TP size not
+# here runs those layers as K1 then K2
+INDEX_LAYER_BELOW = {1: MAX_ROWS + 1, 4: 24, 8: 25}
+
+# the layers whose attention norm has other readers (the compressor, the indexer)
+FEEDS_INDEX = (AttentionMode.FULL, AttentionMode.REINDEX)
+
+# an ug task's FP4 groups (``ug_groups_at``)
+UG_GROUPS = 2
+# below this many rows an ug task takes one FP4 group, not UG_GROUPS: a small
+# step's tasks end closer together. The outputs are the same to the bit
+# either way
+FINE_UG_BELOW = 4
+# ... and past one token tile up to this many, where every token's x is
+# resident (``moe.ug_x_resident``: the tasks read it in place, more of them
+# balance better)
+FINE_UG_TILED_MAX = 22
+# ... and wherever UG_GROUPS would leave a slot fewer ug tasks than this: an
+# expert's slice on a rank narrows as TP grows while the CTAs streaming it do
+# not, so fewer, larger tasks leave CTAs idle and each task bound by one CTA's
+# streaming rate
+MIN_UG_PARTS = 8
+
+
+def ug_groups_at(rows: int, tok_par: bool, inter: int) -> int:
+    """An ug task's FP4 groups for a MoE of ``rows`` rows (``tok_par``: a
+    token-parallel step's) whose experts are ``inter`` columns a rank: one
+    below ``FINE_UG_BELOW``, where every token's x is resident up to
+    ``FINE_UG_TILED_MAX``, and where ``UG_GROUPS`` would give a slot fewer
+    than ``MIN_UG_PARTS`` tasks; else ``UG_GROUPS``."""
+    fine = (
+        rows < FINE_UG_BELOW
+        or (k2b.ug_x_resident(rows, tok_par) and rows <= FINE_UG_TILED_MAX)
+        or inter // (UG_PART * UG_GROUPS) < MIN_UG_PARTS
+    )
+    return 1 if fine else UG_GROUPS
+
+
+def widest_step(dp: int, expert_parallel: bool, mega: bool, width: int = 0) -> int:
+    """A rank's rows at most in a step over ``dp`` DP attention ranks: the
+    target's (``width`` 0, ``MAX_ROWS``), or the DSpark draft's of ``width``-row
+    blocks (``MAX_REQUESTS`` of them; under DP attention within its MoE's
+    widest build) -- either within the mono MoE's widest step over the ranks
+    (``max_step_rows``, ``mega``: MegaMoE takes the steps past it)."""
+    widest = width * MAX_REQUESTS if width else MAX_ROWS
+    rows = min(widest, max_step_rows(dp, expert_parallel, dp > 1 and mega))
+    if width and dp > 1:
+        return min(rows, MAX_DRAFT_MOE_ROWS // dp)
+    return rows
+
+
+@dataclass(frozen=True)
+class LayerShape:
+    """A layer as its builds are keyed: its attention (``mode``, ``ratio``),
+    whether it holds an indexer, a compressor and an Engram, and the ratio its
+    compressor runs at in the launch (0: none, or one the launch does not
+    serve)."""
+
+    layer_id: int
+    mode: AttentionMode
+    ratio: int
+    indexes: bool
+    compresses: bool
+    engram: bool
+    compress_ratio: int
+
+
+@dataclass(frozen=True)
+class Deploy:
+    """A deployment's parameters a build key depends on: the TP size and DP
+    attention's ranks, expert parallel, the MoE backend (``mega``: MegaMoE),
+    the pool and index plane, the context, the DSpark taps, whether a token
+    parallel step's row gather has the custom all-gather, the check, timeline
+    and debug builds, and (the draft) whether its embedding is the peer
+    gather."""
+
+    tp: int
+    dp: int = 1
+    ep_on: bool = False
+    mega: bool = False
+    kv_fp8: bool = False
+    index_fp4: bool = False
+    index_layout: str = "fp8"
+    max_model_len: int = 0
+    aux_ids: tuple[int, ...] = ()
+    custom_gather: bool = True
+    check: bool = False
+    timeline: bool = False
+    debug: bool = False
+    embed_peer: bool = False
+
+
+@dataclass(frozen=True)
+class StepPlan:
+    """The build keys of every width of one runner: the target's layers or
+    (``draft``) the DSpark draft's stages, keyed by the fields below alone.
+    ``diag_off`` / ``numa_start`` (and the bytes they lie in) are -1 / 0 until
+    ``with_scratch_placed``."""
+
+    layers: tuple[LayerShape, ...]
+    draft: bool
+    tp: int
+    dp: int
+    ep: int
+    moe_tp: int
+    mega_moe: bool
+    kv_fp8: bool
+    index_bound_max: int
+    index_fp4: bool
+    index_layout: str
+    aux_layer_ids: tuple[int, ...]
+    experts: int
+    topk: int
+    max_rows: int
+    tok_par_from: int
+    shards: bool
+    check: bool
+    split_k2: bool
+    timeline: bool
+    debug: bool
+    attn_sel: bool
+    block_rows: int
+    embed_peer: bool
+    # ratio -> (eps, k_eps) of the compressor builds (``CompressBuild``)
+    compress_eps: tuple[tuple[int, tuple[float, float]], ...]
+    diag_off: int = -1
+    numa_start: int = -1
+    # the step scratch's regions of every width, the debug records included,
+    # and the dual area past them from ``numa_start``
+    scratch_bytes: int = 0
+    numa_area: int = 0
+
+    @property
+    def moe_dims(self) -> Dims:
+        """The MoE's widths and ranks (every DP attention rank's rows)."""
+        return Dims(self.tp * self.moe_tp, self.ep, self.moe_tp > 1)
+
+    def peer_key(self, s: int) -> PeerKey:
+        """An s-row step's peer layout (``peer_layout``), every launch's: the
+        runner's buffer and what the step zeroes of it."""
+        return PeerKey.of(s, self.tp, self.ep, self.moe_tp)
+
+    def tok_par(self, s: int) -> bool:
+        """Whether an s-row step runs token parallel (``tok_par_from``); never
+        the draft's (it gathers no rows), nor in check mode, which compares
+        each kernel's whole rows, nor with K2 split, whose separate K2b would
+        read rows K2a's owner never gathered. DP attention owns its rows
+        already (``LayerPostBuild.dp_ranks``)."""
+        return (
+            not self.draft
+            and self.dp == 1
+            and not self.check
+            and not self.split_k2
+            and s >= self.tok_par_from
+            and s % self.tp == 0
+        )
+
+    def shard(self, s: int) -> bool:
+        """Whether an s-row step's seams fold a rank's columns (``shards``):
+        not token parallel (rows split instead), nor in check mode, which
+        compares each kernel's whole outputs, nor at a TP size whose slices a
+        rank are not whole gate blocks (``attn_pre.seam_shardable``)."""
+        return (
+            self.shards
+            and k1.seam_shardable(self.tp)
+            and not self.split_k2
+            and not self.tok_par(s)
+        )
+
+    def layer_capable(self) -> bool:
+        """Whether the layer kernel (K1 and K2 in one launch) covers these
+        layers at some width: not under the check's split K2, where every
+        layer runs K1 then K2, nor the draft's under DP attention (its layer
+        kernel there is not the target's, never built), nor under the MoE TP
+        over the DP ranks (its layer kernel never built: K1 then K2)."""
+        return (
+            not self.split_k2 and not (self.draft and self.dp > 1) and self.moe_tp == 1
+        )
+
+    def layer_serves(self, s: int) -> bool:
+        """Whether an s-row step's layers may run as one launch (``fuses``),
+        token parallel or not."""
+        return self.layer_capable()
+
+    def layer_keys(self, s: int, numa: bool = True) -> list:
+        """K1's build of every layer for an s-row step (``numa`` False: before
+        the step's dual table, which these builds' layouts decide)."""
+        if self.draft:
+            return self._draft_layer_keys(s, numa)
+        # layer 0 starts from the embeddings and an Engram layer settles first:
+        # neither seam has an owed post to fold
+        return [
+            k1.AttnPreBuild(
+                tokens=s,
+                fold=shape.layer_id != 0 and not shape.engram,
+                embed_in=shape.layer_id == 0,
+                feeds_index=shape.mode in FEEDS_INDEX,
+                index_fp4=self.index_fp4,
+                aux=shape.layer_id in self.aux_layer_ids,
+                tp=self.tp,
+                timeline=self.timeline,
+                diag_off=self.diag_off,
+                tok_par=self.tok_par(s),
+                kv_fp8=self.kv_fp8,
+                numa=self.numa(s) if numa else "",
+                shard=self.shard(s),
+            )
+            for shape in self.layers
+        ]
+
+    def _draft_layer_keys(self, s: int, numa: bool) -> list:
+        # stage 0 starts from the block's embeddings: no owed post to fold, and
+        # from the embedding rows themselves where the peer gather makes them
+        # (``DraftMonoRunner.backbone``)
+        return [
+            k1.AttnPreBuild(
+                tokens=s,
+                fold=i != 0,
+                tp=self.tp,
+                timeline=self.timeline,
+                diag_off=self.diag_off,
+                kv_fp8=self.kv_fp8,
+                embed_in=i == 0 and self.embed_peer,
+                # K2's dual table (``post_key``): one layout in the layer kernel
+                numa=self.numa(s) if numa else "",
+            )
+            for i in range(len(self.layers))
+        ]
+
+    def numa(self, s: int) -> str:
+        """The s-row step's regions kept in two copies, one on each I/O die
+        (``numa_plan``), in the dual area from ``numa_start``: none without
+        one, nor token parallel (its seam regions per owner), DP attention
+        (its routes in peer regions) or K2 split (K2b's scratch its own
+        launch's)."""
+        if self.numa_start < 0 or self.tok_par(s) or self.dp > 1 or self.split_k2:
+            return ""
+        return numa_table(self.numa_layouts(s), self.numa_start)[0]
+
+    def numa_layouts(self, s: int) -> tuple:
+        """The s-row step's scratch layouts: K1's and K2's, and every layer
+        kernel build of the step's (``fused_builds``: an indexing or
+        compressing one places its flags past a plain one's)."""
+        fused = self.fused_builds(s, numa=False).values()
+        return (
+            k1.scratch_layout(s),
+            k2.scratch_layout(self.post_key(s, False)),
+            *(layout for build in fused for layout in kl.scratch_layouts(build)),
+        )
+
+    def fused_builds(self, s: int, numa: bool = True) -> dict:
+        """The layer kernel builds an s-row step runs, keyed (K1 key, the
+        compressor's ratio): one a distinct layer that fuses (``fuses``).
+        ``numa`` False: before the step's dual table. Empty where the layer
+        kernel does not serve the step: K1 then K2 (the runner's ``_layer``
+        finds no build)."""
+        if not self.layer_serves(s):
+            return {}
+        return {
+            (key, shape.compress_ratio): self.layer_build(
+                s, key, numa, shape.compress_ratio
+            )
+            for shape, key in zip(self.layers, self.layer_keys(s, numa))
+            if self.fuses(s, shape, key)
+        }
+
+    def layer_build(self, s: int, pre, numa: bool = True, ratio: int = 0):
+        """The layer kernel over K1 build ``pre`` at s rows: K2's build with
+        the indexer where K1 feeds one, else without; ``ratio``: a compressing
+        layer's compressor in the launch (``LayerBuild.compress_ratio``)."""
+        post = self.post_key(s, numa)
+        if not pre.feeds_index:
+            post = replace(post, index_bound_max=0, index_fp4=False, index_mfma=False)
+        if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
+            post = replace(post, attn_mla_rowgroup=True)
+        if not ratio:
+            return kl.LayerBuild(pre=pre, post=post)
+        eps, k_eps = dict(self.compress_eps)[ratio]
+        return kl.LayerBuild(
+            pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
+            compress_k_eps=k_eps,
+        )  # fmt: skip
+
+    def fuses(self, s: int, shape: LayerShape, key) -> bool:
+        """Whether a layer runs K1 and K2 as one launch (``kernels.layer``):
+        nothing runs between its K1 and its K2 (its K1 folds the owed post or,
+        layer 0 and an Engram layer, takes a settled residual) but a
+        compressor the launch carries (``compress_ratio``: a step it is not
+        built for runs them apart, the runner's ``_layer``). A layer with an
+        indexer runs its scorer in the launch (a candidate producer's table
+        follows it); ``feeds_index`` without an indexer is a compressor's
+        alone."""
+        carried = (
+            shape.compress_ratio > 0
+            # the compressor reads every row's normed
+            and not self.tok_par(s)
+        )
+        return (
+            self.layer_serves(s)
+            and (not shape.compresses or carried)
+            and key.feeds_index == shape.indexes
+            and (not shape.indexes or s < INDEX_LAYER_BELOW.get(self.tp, 0))
+        )
+
+    def post_key(self, s: int, numa: bool = True) -> k2.LayerPostBuild:
+        """K2's build at s rows, its attention keys the plan's (``attn_sel``,
+        ``block_rows``); under DP attention its attention core
+        (``dp_attention``)."""
+        post = k2.LayerPostBuild(
+            tokens=s,
+            index_bound_max=self.index_bound_max,
+            index_fp4=self.index_fp4,
+            index_mfma=self.index_layout == FP4_MFMA,
+            experts=self.experts,
+            topk=self.topk,
+            tp=self.tp,
+            timeline=self.timeline,
+            diag_off=self.diag_off,
+            # the MoE's rows decide it (every rank's under DP attention)
+            ug_groups=ug_groups_at(
+                s * self.dp, self.tok_par(s), self.moe_dims.inter_real
+            ),
+            tok_par=self.tok_par(s),
+            ep=self.ep,
+            moe_tp=self.moe_tp,
+            kv_fp8=self.kv_fp8,
+            numa=self.numa(s) if numa else "",
+            shard=self.shard(s),
+            attn_sel=self.attn_sel,
+            block_rows=self.block_rows,
+            experts_mega=self.experts_mega(s),
+        )
+        return self.dp_attention(s, post)
+
+    def dp_attention(self, s: int, post: k2.LayerPostBuild) -> k2.LayerPostBuild:
+        """DP attention's attention core, one build for the selecting and the
+        other layers: ``sparse_mla_rowgroup``'s units in K2 where they serve
+        (``attn_mla_rowgroup``: the selecting layers' indexer in the same
+        launch), else K2's own."""
+        if self.dp > 1 and self.attn_mla_rowgroup(s, post):
+            return replace(post, attn_mla_rowgroup=True)
+        return post
+
+    def attn_mla_rowgroup(
+        self, s: int, post: k2.LayerPostBuild, compresses: bool = False
+    ) -> bool:
+        """Whether an s-row step's layer kernel, or under DP attention its K2
+        (``dp_attention``), takes ``sparse_mla_rowgroup``'s units as its
+        attention core: on an FP8 pool, where they fit, as
+        ``attention_plan.uses_mla_rowgroup`` says for the build's shape -- its
+        heads, its keys (``post.attn_sel``: the target's selection, the DSpark
+        draft's window), its indexer and (``compresses``) its compressor in
+        the launch, the units reading the new entries from ``kvrow``."""
+        heads = Dims(self.tp).heads
+        return (
+            post.kv_fp8
+            and mla_rowgroup_stage.fits(s, heads)
+            and aplan.uses_mla_rowgroup(
+                s,
+                heads,
+                aplan.selection_slots(post.attn_sel),
+                post.index_bound_max > 0,
+                compresses,
+            )
+        )
+
+    def experts_mega(self, s: int) -> bool:
+        """Whether an s-row step's MoE is the original path's MegaMoE
+        (``experts_mega``)."""
+        return experts_mega(s * self.dp, self.mega_moe)
+
+    def scratch_need(self, s: int) -> int:
+        """The step scratch's regions an s-row step's kernels use."""
+        post_key = self.post_key(s)
+        key_a, key_b = post_key.halves()
+        return max(
+            k1.scratch_bytes(s),
+            k2a.scratch_bytes(key_a),
+            # an ``experts_mega`` step writes no K2b region
+            0 if post_key.experts_mega else k2b.scratch_bytes(key_b),
+            k2.scratch_bytes(post_key),
+            # the layer kernel's hand-over flags past both, an indexing or
+            # compressing build's past a plain one's
+            *(kl.scratch_bytes(b) for b in self.fused_builds(s, numa=False).values()),
+        )
+
+    def with_scratch_placed(self) -> "StepPlan":
+        """This plan with its step scratch placed: every width's regions
+        (``scratch_need`` before any placement), a debug build's wait records
+        past them (``diag_off``), then the dual area every width's two-copy
+        regions share (``numa``) from the next page boundary, so that one
+        calibration of it holds for every width -- ``numa_start`` -1 where no
+        width keeps a region in two copies."""
+        unplaced = replace(self, diag_off=-1, numa_start=-1)
+        widths = range(1, self.max_rows + 1)
+        # every width's: a narrower step's builds may place their regions
+        # further out than the widest's (token parallel from some width on)
+        nbytes = max(unplaced.scratch_need(w) for w in widths)
+        diag_off = -1
+        if self.debug:
+            diag_off = nbytes
+            nbytes += DIAG_BYTES
+        start = -(-nbytes // NUMA_PAGE) * NUMA_PAGE
+        placed = replace(unplaced, diag_off=diag_off, numa_start=start)
+        area = max(
+            (
+                numa_table(placed.numa_layouts(w), start)[1] - start
+                for w in widths
+                if placed.numa(w)
+            ),
+            default=0,
+        )
+        return replace(
+            placed,
+            numa_start=start if area else -1,
+            scratch_bytes=nbytes,
+            numa_area=area,
+        )
+
+
+def _shape(spec, indexes, compressor, engram, served) -> LayerShape:
+    """Layer ``spec``'s ``LayerShape``: ``served`` the layer ids the
+    compressor launch serves, each its ratio (``served_norms``)."""
+    compresses = bool(spec.ratio) and compressor
+    return LayerShape(
+        layer_id=spec.layer_id,
+        mode=spec.mode,
+        ratio=spec.ratio,
+        indexes=indexes,
+        compresses=compresses,
+        engram=engram,
+        compress_ratio=served.get(spec.layer_id, 0) if compresses else 0,
+    )
+
+
+def _target(shapes, eps, deploy: Deploy) -> StepPlan:
+    """The target's plan of its ``shapes``, its compressor builds' ``eps``
+    (ratio -> (eps, k_eps)), on ``deploy``."""
+    tp, dp = deploy.tp, deploy.dp
+    max_rows = widest_step(dp, deploy.ep_on, deploy.mega)
+    index_fp4 = deploy.index_fp4
+    plan = StepPlan(
+        layers=tuple(shapes),
+        draft=False,
+        tp=tp,
+        dp=dp,
+        ep=tp * dp if deploy.ep_on else 1,
+        moe_tp=1 if deploy.ep_on else dp,
+        mega_moe=dp > 1 and deploy.mega,
+        kv_fp8=deploy.kv_fp8,
+        # the indexer's widest bound: a ratio-1 layer sees every position
+        index_bound_max=ip.cdiv(deploy.max_model_len, ip.CHUNK) * ip.CHUNK,
+        index_fp4=index_fp4,
+        index_layout=deploy.index_layout if index_fp4 else "fp8",
+        aux_layer_ids=tuple(deploy.aux_ids),
+        experts=EXPERTS,
+        topk=TOPK,
+        max_rows=max_rows,
+        tok_par_from=max_rows + 1,
+        # every layer's residual column-sharded, gathered by column where a
+        # reader needs every column (one ``col_gather``, the taps included)
+        shards=tp > 1 and dp == 1 and len(deploy.aux_ids) <= cg.MAX_TAPS,
+        check=deploy.check,
+        # check mode compares K2a's and K2b's outputs: two launches
+        split_k2=deploy.check,
+        timeline=deploy.timeline,
+        debug=deploy.debug,
+        attn_sel=True,
+        block_rows=0,
+        embed_peer=deploy.embed_peer,
+        compress_eps=tuple(sorted(eps.items())),
+    )
+    # DP attention gathers no rows: a rank's step is its own; without the
+    # custom all-gather a token-parallel step's row gather cannot be captured
+    if dp > 1 or deploy.custom_gather:
+        from_rows = LAYER_TOK_PAR_FROM if plan.layer_capable() else TOK_PAR_FROM
+        plan = replace(plan, tok_par_from=from_rows.get(tp, max_rows + 1))
+    return plan
+
+
+def _draft(shapes, width, experts, topk, deploy: Deploy) -> StepPlan:
+    """The DSpark draft's plan of its stages' ``shapes``: blocks of ``width``
+    rows, its routing (``experts`` / ``topk``), window-only attention over its
+    window and its whole block, no indexer, no compressor, no check or
+    timeline build, on ``deploy``."""
+    tp, dp = deploy.tp, deploy.dp
+    max_rows = widest_step(dp, deploy.ep_on, deploy.mega, width)
+    return StepPlan(
+        layers=tuple(shapes),
+        draft=True,
+        tp=tp,
+        dp=dp,
+        ep=tp * dp if deploy.ep_on else 1,
+        moe_tp=1 if deploy.ep_on else dp,
+        mega_moe=dp > 1 and deploy.mega,
+        kv_fp8=deploy.kv_fp8,
+        index_bound_max=0,
+        index_fp4=False,
+        index_layout="fp8",
+        aux_layer_ids=(),
+        experts=experts,
+        topk=topk,
+        max_rows=max_rows,
+        tok_par_from=max_rows + 1,
+        # the backbone's output is read whole (no column gather): replicated
+        shards=False,
+        check=False,
+        split_k2=False,
+        timeline=False,
+        debug=deploy.debug,
+        attn_sel=False,
+        block_rows=width,
+        embed_peer=deploy.embed_peer,
+        compress_eps=(),
+    )
+
+
+def _model_shapes(specs, blocks, served) -> list:
+    return [
+        _shape(
+            spec,
+            indexes=block.attn.indexer is not None,
+            compressor=block.attn.compressor is not None,
+            engram=block.engram is not None,
+            served=served,
+        )
+        for spec, block in zip(specs, blocks)
+    ]
+
+
+def of_target(model, deploy: Deploy) -> StepPlan:
+    """The target's plan from the loaded ``model``: its topology and modules,
+    its compressors' norms as the launch binds them (``compress_norms``; none
+    in check mode, which runs the original compressor)."""
+    norms = {}
+    if not deploy.check:
+        norms = {
+            spec.layer_id: got
+            for spec, block in zip(model.topology, model.layers)
+            if (got := compress_norms(block.attn)) is not None
+        }
+    eps, served = served_norms(norms)
+    shapes = _model_shapes(model.topology, model.layers, served)
+    return _target(shapes, eps, deploy)
+
+
+def of_draft(draft, deploy: Deploy) -> StepPlan:
+    """The DSpark draft's plan from the loaded ``draft`` model."""
+    specs = [block.attn.spec for block in draft.mtp]
+    config = draft.config
+    return _draft(
+        _model_shapes(specs, draft.mtp, {}),
+        draft.block_size,
+        config.dspark_n_routed_experts,
+        config.dspark_num_experts_per_tok,
+        deploy,
+    )
+
+
+def _config_shapes(config, specs, served) -> list:
+    # as the model builds its layers: an indexer on FULL / REINDEX layers and
+    # a compressor on FULL ones (``Attention``), an Engram on
+    # ``engram_layer_ids`` (``Block``)
+    return [
+        _shape(
+            spec,
+            indexes=spec.mode in FEEDS_INDEX,
+            compressor=spec.mode == AttentionMode.FULL,
+            engram=spec.layer_id in config.engram_layer_ids,
+            served=served,
+        )
+        for spec in specs
+    ]
+
+
+def of_target_config(config, deploy: Deploy) -> StepPlan:
+    """The target's plan from its HF text ``config`` (``normalize_hf_config``),
+    its layers as the model builds them (``config_compress_norms``)."""
+    specs = build_attention_topology(config)[: config.num_hidden_layers]
+    norms = {}
+    if not deploy.check:
+        norms = {
+            spec.layer_id: got
+            for spec in specs
+            if (got := config_compress_norms(config, spec)) is not None
+        }
+    eps, served = served_norms(norms)
+    return _target(_config_shapes(config, specs, served), eps, deploy)
+
+
+def of_draft_config(config, deploy: Deploy) -> StepPlan:
+    """The DSpark draft's plan from the HF text ``config``: its stages the
+    topology past the backbone (``DeepseekV41DSpark``)."""
+    specs = build_attention_topology(config)[config.num_hidden_layers :]
+    return _draft(
+        _config_shapes(config, specs, {}),
+        config.dspark_block_size,
+        config.dspark_n_routed_experts,
+        config.dspark_num_experts_per_tok,
+        deploy,
+    )

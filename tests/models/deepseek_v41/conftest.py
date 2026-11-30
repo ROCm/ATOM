@@ -107,6 +107,7 @@ def unallocated_moe(monkeypatch):
         self, layer_id, args, prefix="", alt_stream=None, *, enable_eplb=True
     ):
         nn.Module.__init__(self)
+        self.enable_eplb = enable_eplb
         self.gate = nn.Module()
         self.experts = nn.Module()
         self.experts.custom_routing_function = None

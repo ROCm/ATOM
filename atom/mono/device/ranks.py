@@ -3,15 +3,67 @@
 """A TP group seen from inside a kernel: every rank's peer buffer, and an
 all-reduce's sum of the ranks' partials. ``tp`` is a build-time constant."""
 
+import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 
-from atom.mono.device.ops import bf2_f32, load_ptr64
+from atom.mono.device.ops import LaneAddr, bf2_f32, lane_table64
+
+
+class PeerBases:
+    """Every rank's peer buffer base, the ``peers`` table (an i64 a rank) in one
+    VGPR (``lane_table64``): loaded once, read where a put or poll uses it
+    (``LaneAddr``), so a put's address waits on no load of its own and the
+    bases hold no SGPRs between uses. ``[p]``: a Python int in 0 .. tp - 1
+    (the table holds no other: a lane past it reads its last entry), or a
+    wave-uniform traced rank."""
+
+    def __init__(self, peers, tp):
+        self.words = lane_table64(peers, tp)
+        self.tp = tp
+
+    def __len__(self):
+        return self.tp
+
+    def __getitem__(self, p):
+        if isinstance(p, int):
+            assert 0 <= p < self.tp, f"rank {p} of {self.tp}"
+        return LaneAddr(self.words, p)
+
+    def __iter__(self):
+        return iter([self[p] for p in range(self.tp)])
 
 
 def peer_bases(peers, tp):
-    """Every rank's peer buffer base from the ``peers`` table (an i64 a rank),
-    loaded once: a put's address must not wait on a load of its own."""
-    return [load_ptr64(peers, p) for p in range(tp)]
+    """Every rank's peer buffer base (``PeerBases``)."""
+    return PeerBases(peers, tp)
+
+
+class OwnBase:
+    """A group of one rank's peer buffer bases: this rank's own (``sym``),
+    rank 0 of one, whatever the ``peers`` table holds. ``[p]``: 0, or a
+    traced rank (every rank of a group of one is 0)."""
+
+    def __init__(self, sym):
+        self.sym = sym
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, p):
+        if isinstance(p, int):
+            assert p == 0, f"rank {p} of 1"
+        return self.sym
+
+    def __iter__(self):
+        return iter([self.sym])
+
+
+def group_view(peers, sym, rank, n):
+    """A group of ``n`` ranks seen from this one: (every rank's peer buffer
+    base, this rank's index in the group, n); a group of one ``OwnBase``."""
+    if n == 1:
+        return OwnBase(sym), fx.Int32(0), 1
+    return PeerBases(peers, n), rank, n
 
 
 def sum_partials(poll, own, pair_of, tp):

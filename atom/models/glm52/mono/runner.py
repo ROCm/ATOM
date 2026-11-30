@@ -51,8 +51,10 @@ from atom.models.glm52.mono.weights import (
     bf16_vector,
     layer_weights,
 )
+from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.compile import kernel_names
 from atom.mono.runtime.consensus import MonoUnsupported, tp_uniform_local_validation
+from atom.mono.runtime.full_wave import compile_checked
 from atom.mono.weights.layer import LayerWeights
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
@@ -125,6 +127,7 @@ class _GlmLayerOp:
             # no ``rope_dtype`` argument, so only this site sets it.
             rope_dtype="bf16",
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
@@ -228,9 +231,22 @@ class _GlmFusedLayerOp:
             native_fp4_mfma=True,
             indexer_cp=indexer_cp,
         )
+        _gate(self.op)
 
     def close(self) -> None:
         self.op.close()
+
+
+def _gate(op) -> None:
+    """``op``'s launcher compiled without a launch and its whole-wave
+    reductions held to the whole wave (``full_wave.compile_checked``) before
+    its first use; a failure closes ``op`` and raises: the width's build
+    failing, refused TP-uniformly by ``Glm52MonoRunner._build``."""
+    try:
+        compile_checked(op.launch, KernelAbi.of_launcher(op.launch))
+    except Exception:
+        op.close()
+        raise
 
 
 def _publish_selected_indices(

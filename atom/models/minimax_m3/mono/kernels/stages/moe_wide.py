@@ -46,6 +46,7 @@ from atom.models.minimax_m3.mono.layout import (
     XN8_ROW,
     XSC_ROW,
 )
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
     FP4,
     FP8,
@@ -58,7 +59,6 @@ from atom.mono.device.ops import (
     CM_DEV,
     ballot,
     bf16_round,
-    butterfly,
     lanes_below,
     ld_dev,
     popcount,
@@ -338,7 +338,7 @@ def moe_wide_defs(k4ctx):
         k = fx.min(tid // UG_ROWS, tokens - 1)
         lo = bf16_round(y_lo)
         hi = bf16_round(y_hi)
-        amax = butterfly(fx.max(fx.max(lo, -lo), fx.max(hi, -hi)), (1, 2, 4, 8), fx.max)
+        amax = lane_amax(fx.max(abs(lo), abs(hi)), 16)
         e4, sc4 = fp4_scale(amax)
         words = []
         for v in (lo, hi):
@@ -378,7 +378,7 @@ def moe_wide_defs(k4ctx):
         k = fx.min(tid // UG_ROWS, tokens - 1)
         lo = bf16_round(y_lo)
         hi = bf16_round(y_hi)
-        sc, inv = mx8_scale([lo, hi], (1, 2, 4, 8))
+        sc, inv = mx8_scale([lo, hi], 16)
         words = [fp8_lanes4(mx8_q(v, inv)) for v in (lo, hi)]
         e_u = fx.Int32(fx.ptr_load(uexp + u))
         m_u = fx.Int32(fx.ptr_load(umask + u))
@@ -411,7 +411,7 @@ def moe_wide_defs(k4ctx):
         k = fx.min(tid // UG_ROWS, tokens - 1)
         lo = bf16_round(y_lo)
         hi = bf16_round(y_hi)
-        sc, inv = mx8_scale([lo, hi], (1, 2, 4, 8))
+        sc, inv = mx8_scale([lo, hi], 16)
         words = [fp8_lanes4(mx8_q(v, inv)) for v in (lo, hi)]
         if tid < UG_ROWS * tokens:
             if r % 4 == 0:

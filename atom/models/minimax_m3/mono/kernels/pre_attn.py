@@ -58,6 +58,7 @@ from atom.models.minimax_m3.mono.kernels.index_score import (
 )
 from atom.models.minimax_m3.mono.layout import XSCB_ROW
 from atom.models.minimax_m3.mono.sources import SOURCES
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, mfma_scaled, rcp_pow2
 from atom.mono.device.ops import (
     CM_DEV,
@@ -78,7 +79,6 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
     uniform,
-    wave_max,
 )
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
@@ -313,14 +313,14 @@ def emit_pre_attn(
             normed.append(nj)
         if const_expr(attn_mxfp8):
             # per 1x32 (the native linear's quantize_fp8): a 32-block is 4 consecutive
-            # logical threads = 4 lanes, so its amax is a quad butterfly inside the wave
+            # logical threads = 4 lanes, so its amax is a 4-lane max inside the wave
             for j in range_constexpr(len(toks)):
                 for i in range_constexpr(2):
                     v = normed[j][i]
                     am = fmath.absf(v[0])
                     for e in range_constexpr(1, 8):
                         am = fx.max(am, fmath.absf(v[e]))
-                    am = butterfly(am, (1, 2), fx.max)
+                    am = lane_amax(am, 4)
                     code = code_ceil(
                         fx.max(am, fx.Float32(1e-10)) * fx.Float32(1.0 / FP8_MAX)
                     )
@@ -352,7 +352,7 @@ def emit_pre_attn(
                     amax,
                     (lane < 32).select(fmath.absf(normed[j][1][e]), fx.Float32(0.0)),
                 )
-            w_max = wave_max(amax)
+            w_max = lane_amax(amax)
             if lane == 0:
                 fx.ptr_store(w_max, red + (j * WAVES + wave))
         gpu.barrier()
@@ -682,7 +682,7 @@ def emit_pre_attn(
                     am = fx.Float32(0.0)
                     for j in range_constexpr(ELEMS):
                         am = fx.max(am, fmath.absf(e[j]))
-                    am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                    am = lane_amax(am, 32)
                     vs = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
                     if slot >= 0:
                         b = slot // PAGE16
@@ -727,7 +727,7 @@ def emit_pre_attn(
                         am = fx.Float32(0.0)
                         for j in range_constexpr(ELEMS):
                             am = fx.max(am, fmath.absf(out[j]))
-                        am = butterfly(am, (16, 8, 4, 2, 1), fx.max)
+                        am = lane_amax(am, 32)
                         ksc = (am > 0.0).select(am / FP8_MAX, fx.Float32(1.0))
                         if slot >= 0:
                             b = slot // PAGE16

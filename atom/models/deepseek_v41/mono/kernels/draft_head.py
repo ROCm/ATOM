@@ -51,14 +51,16 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.deepseek_v41.mono.kernels.dims import Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg
 from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
     collapsed8,
     seam_mixes,
     settled8,
 )
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.ops import (
     CM_DEV,
@@ -75,9 +77,9 @@ from atom.mono.device.ops import (
     words4,
     xshfl,
 )
-from atom.mono.device.ranks import peer_bases
+from atom.mono.device.ranks import group_view
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import publish
+from atom.mono.device.sync import Mailbox, preg, publish
 from atom.mono.lm_head import argmax as va
 from atom.mono.lm_head.dot import (
     KSTEP,
@@ -143,6 +145,15 @@ class DraftHeadBuild:
     # sigmoid(cw . [hidden ; embeds]) a row, from ``from_state``'s rows
     confidence: bool = False
     timeline: bool = field(default=False, metadata={"sym": "tl"})
+    # the deployment's MoE ranks under DP attention (``PeerKey.of``): the peer
+    # layout's, every rank's rows
+    ep: int = 1
+    moe_tp: int = 1
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``)."""
+        return PeerKey.of(self.rows, self.tp, self.ep, self.moe_tp)
 
     def refusal(self) -> str | None:
         """Why the launch is not built for this key (None: it is)."""
@@ -470,7 +481,7 @@ def rank_reduce(c, j):
     p = c["key"]
     if c["t"] < p.requests:
         row = c["t"] * p.positions + j
-        va.rank_reduce(c, row, p.tasks, p.rows, p.tp, p.a_red)
+        va.rank_reduce(c, row, p.tasks, p.rows, p.a_red)
 
 
 @traced
@@ -614,7 +625,8 @@ def confidence(c):
 def build_draft_head(key: DraftHeadBuild):
     assert key.refusal() is None, key.refusal()
     keyed = key_tuple(key, SOURCES)
-    peer = peer_offsets(key.rows, Dims(key.tp))
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
 
     points = tl_points(key.positions)
 
@@ -623,9 +635,11 @@ def build_draft_head(key: DraftHeadBuild):
         words: fx.Array[fx.Int32, key.lds_words, 16]
         tls: fx.Array[fx.Int64, points if key.timeline else 1, 16]
 
+    marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
     name = kernel_symbol(
         "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab, tp=key.tp,
         fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
+        **marks,
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -638,7 +652,7 @@ def build_draft_head(key: DraftHeadBuild):
         tid = fx.thread_idx.x
         smem = fx.SharedAllocator().allocate(Smem).peek()
         lds, tls = smem.words.ptr, smem.tls.ptr
-        bases = peer_bases(peers, key.tp)
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "first": first, "rank": rank,
@@ -650,12 +664,10 @@ def build_draft_head(key: DraftHeadBuild):
             "r_w": rsrc(w, key.vocab * key.hidden * 2),
             "r_w2": rsrc(w2),
             "mb": Mailbox(HEAD_TAG),
-            "mtop": preg(sym, peer["mtop"], "mtop"),
-            "mrank": preg(sym, peer["mrank"], "mrank"),
-            "mrank_fan": [
-                preg(bases[r], peer["mrank"], "mrank") for r in range(key.tp)
-            ],
-            "hxr": preg(sym, peer["hxr"], "hxr"),
+            "mtop": preg(sym, peer, "mtop"),
+            "mrank": preg(sym, peer, "mrank"),
+            "mrank_fan": [preg(base, peer, "mrank") for base in bases],
+            "hxr": preg(sym, peer, "hxr"),
         }  # fmt: skip
         c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
         stamp_begin(key.timeline, tls, tid, points)

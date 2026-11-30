@@ -55,12 +55,12 @@ from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
 from atom.models.qwen38.mono.kernels.device import channels as chan
 from atom.models.qwen38.mono.kernels.device import gemv
 from atom.models.qwen38.mono.kernels.device import mailbox as mb
-from atom.models.qwen38.mono.kernels.device.dpp_utils import update_dpp_i32
 from atom.models.qwen38.mono.kernels.device.ops import (
     ballot,
     bf16_round,
-    fresh,
     hw_exp2,
+    lane_max,
+    pin_v,
     rsrc,
     traced,
     uniform,
@@ -363,7 +363,7 @@ def _route(k, p, row0):
     (the rank at which row r picked union expert u, -1 if it did not). Ends with a barrier.
     Lane and thread ids are opaque copies: LLVM would hoist every mask built on them to the
     kernel top, where they cost SGPR pairs for the whole stage."""
-    tid, lane, wave = fresh(k.tid), fresh(k.lane), k.wave
+    tid, lane, wave = pin_v(k.tid), pin_v(k.lane), k.wave
     n_sel = p.n_sel
     i = fx.min(tid, fx.Int32(n_sel - 1))
     live = tid < n_sel
@@ -803,7 +803,7 @@ def _put_part(k, p, ok, i, v):
 def _select(k, t, p):
     """Task ``t``: row t. Logits (slice partials summed in slice order, bf16) into LDS, then
     wave 0 selects and publishes."""
-    tid = fresh(k.tid)
+    tid = pin_v(k.tid)
     r = t
     for c in range(-(-p.total // THREADS)):
         e = fx.min(fx.Int32(c * THREADS) + tid, fx.Int32(p.total - 1))
@@ -844,14 +844,6 @@ def _key_logit(m):
     return (b << 16).bitcast(fx.Float32)
 
 
-def _wave_imax(v):
-    """The wave's max of an Int32: row rotations 8, 4, 2, 1 (one DPP move each: every lane then
-    holds its row's max), then the 16- and 32-lane swaps."""
-    for ctrl in (0x128, 0x124, 0x122, 0x121):  # DPP row_ror:8, 4, 2, 1
-        v = fx.max(v, fx.Int32(update_dpp_i32(v, v, ctrl, 0xF, 0xF, False)))
-    return xred(xred(v, 16, fx.max), 32, fx.max)
-
-
 @traced
 def _select_wave(k, p, r):
     if k.wave == 0:
@@ -864,7 +856,7 @@ def _topk_if(k, ok, r, lgw, experts, top_k, nshared, ids_lds, wts_lds):
     if ok:
         slots = top_k + nshared
         e, w = _topk(k, lgw, experts, top_k, nshared, wts_lds + r * slots)
-        lane = fresh(k.lane)
+        lane = pin_v(k.lane)
         _store_if(
             lane < top_k,
             e,
@@ -885,7 +877,7 @@ def _topk(k, lgw, experts, top_k, nshared, tmp):
     weight). ``tmp``: ``top_k`` LDS f32 words of this wave's (lane c's probability goes there,
     then every lane sums them in rank order: no all-lane exp / divide per rank)."""
     # opaque: LLVM would hoist the per-rank lane masks to the kernel top (SGPR pairs)
-    lane = fresh(k.lane)
+    lane = pin_v(k.lane)
     n = -(-experts // 64)
     keys, lgs = [], []
     for i in range(n):
@@ -901,7 +893,7 @@ def _topk(k, lgw, experts, top_k, nshared, tmp):
             )
     picks = []
     for _ in range(top_k):
-        m = _wave_imax(keys[0])
+        m = lane_max(keys[0])
         hit = keys[0] == m
         keys = [hit.select(keys[i + 1], keys[i]) for i in range(n - 1)] + [
             hit.select(fx.Int32(INT_MIN), keys[n - 1])
@@ -936,7 +928,7 @@ def _topk(k, lgw, experts, top_k, nshared, tmp):
 
 
 def _publish_route(k, r, e, w, top_k, nshared, ids, wts):
-    lane = fresh(k.lane)
+    lane = pin_v(k.lane)
     _put_i32_if(k, lane < top_k, ids, r * top_k + fx.min(lane, fx.Int32(top_k - 1)), e)
     _put_f32_if(
         k,

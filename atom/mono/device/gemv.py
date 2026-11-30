@@ -1,9 +1,6 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Ported from vLLM PR #60683, vllm/models/kimi_k3/amd/mono/stages/gemv.py, whose own device layer was a
-# fork of ATOM's atom/mono (MIT, Copyright (C) 2026, Advanced Micro
-# Devices, Inc.). This port reads those primitives from atom.mono
-# directly and takes ATOM's mailbox discipline in place of the fork's.
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """bf16 GEMV pieces mono kernels share (K3's K1 / K2, the DSA indexer): 16
 weight rows a task against up to 16 token rows in LDS, one
 ``mfma_f32_16x16x32_bf16`` per 32 K.
@@ -196,6 +193,29 @@ def mfmas_unit(lane, wave, xl, xrow, i, k, s, op, acc):
 def const_live(per, n):
     """Whether some wave's last chunk is past K (its MFMA must add zero)."""
     return per * WAVES != n
+
+
+# RED, a CTA's GEMV accumulators in LDS: each wave's 16x16 MFMA C, lane
+# 16 g + col holding rows 4 g .. 4 g + 3 of token column col, and the reduction
+# over the waves that reads them back a (row, token) a thread. A reduction's
+# lanes walk the rows down a lane group and the tokens across the groups; in
+# the C layout those rows sit a lane group (a multiple of the banks' words)
+# apart, so they would read one bank. The column is swizzled within its group
+# by the group: the same values, spread over the banks.
+
+
+def acc_word(w, g, col):
+    """RED's word of wave ``w``'s lane (g, col) C quad."""
+    return (w * 64 + g * 16 + (col ^ (4 * g))) * 4
+
+
+def acc_sum(red, r, t, waves=None):
+    """Row r, token t of the waves' accumulators at ``red``, summed in wave
+    order from 0 (``waves``: which, in order; all of them by default)."""
+    tot = fx.Float32(0.0)
+    for w in waves if waves is not None else range(WAVES):
+        tot = tot + fx.ptr_load(red + (acc_word(w, r // 4, t) + r % 4))
+    return tot
 
 
 @traced

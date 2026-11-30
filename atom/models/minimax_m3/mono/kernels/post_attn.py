@@ -130,8 +130,8 @@ from atom.models.minimax_m3.mono.layout import (
     xn4_lds_rows,
 )
 from atom.models.minimax_m3.mono.sources import SOURCES
+from atom.mono.device.lane_max import block_amax as block_amax_of
 from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, load_ptr64
-from atom.mono.device.ops import block_max as block_max_of
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, shift, sreg
@@ -428,8 +428,8 @@ def build_post_attn_kernel(
             """``timeline``: this CTA passing point k (``atom.mono.device.stamps``)."""
             stamp_point(timeline, tls, tid, k)
 
-        def block_max(v):
-            return block_max_of(v, lane, wave, red)
+        def block_amax(v):
+            return block_amax_of(v, lane, wave, red)
 
         def push_rows(region, row0, n_rows, only=None):
             """This task's bf16 partial rows (misc: token k's n_rows from k n_rows) to
@@ -442,7 +442,7 @@ def build_post_attn_kernel(
                 i = lane + 64 * c
                 if to & (i < half * tokens):
                     mb_put_bf(
-                        preg(peer_dst, SY[region], region),
+                        preg(peer_dst, SY, region),
                         (rank * MAX_TOKENS + i // half) * HIDDEN
                         + row0
                         + (i % half) * 2,

@@ -25,6 +25,15 @@ def _python_params(fn) -> tuple[str, ...]:
 class KernelAbi:
     names: tuple[str, ...]
 
+    @classmethod
+    def of_launcher(cls, launcher) -> "KernelAbi":
+        """The names a ``@flyc.jit`` launcher's own parameters spell, its
+        ``stream`` last (a kernel without an ABI of its own)."""
+        names = _python_params(launcher)
+        if names[-1:] != ("stream",):
+            raise TypeError(f"launcher parameters {names} do not end with stream")
+        return cls(names[:-1])
+
     def check(self, kernel, launcher) -> None:
         """The kernel takes exactly ``names``; the launcher too, then ``stream``."""
         got = _python_params(kernel)

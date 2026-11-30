@@ -280,7 +280,7 @@ def fp4_rows(
     storage: Fp4LaunchStorage | None = None,
 ) -> IndexRows:
     """FP4 rows, a sequence's together (`sequences`), each band's launch
-    prepared here, once: the row-group plan (preshuffle) or the OPUS config
+    prepared here, once: the mqa_rowgroup plan (preshuffle) or the OPUS config
     (natural/MFMA). `is_decode` enables a shared schedule for short V4 decode
     groups; prefill (including short chunks) and V4.1 keep the config's mode.
     `page_size` is the cache's index rows a block. Without `sequences` each

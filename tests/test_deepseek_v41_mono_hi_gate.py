@@ -20,7 +20,7 @@ import logging
 import sys
 from dataclasses import fields
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from aiter_stub import atom_without_aiter
@@ -394,12 +394,14 @@ def dispatch_module(monkeypatch):
 
     name = "atom.models.deepseek_v41.mono.dispatch"
     saved = sys.modules.get(name)
-    for mod, cls in (
-        ("runner", "V41MonoDecodeRunner"),
-        ("draft_runner", "DraftMonoRunner"),
+    for mod, cls, plan in (
+        ("runner", "V41MonoDecodeRunner", "target_plan"),
+        ("draft_runner", "DraftMonoRunner", "draft_plan"),
     ):
         stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
         setattr(stub, cls, object)
+        # the deployment's plan, made at install: its name stands for it
+        setattr(stub, plan, lambda *a, name=plan: name)
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     _drop(name)
     try:
@@ -409,6 +411,26 @@ def dispatch_module(monkeypatch):
         _drop(name)
         if saved is not None:
             sys.modules[name] = saved
+
+
+@pytest.mark.parametrize("hi_serves", [True, False])
+def test_an_atom_kernel_refusal_leaves_the_hi_path_alone(
+    mi355x, served, monkeypatch, dispatch_module, hi_serves
+):
+    """ATOM's own kernels' refusal (``atom_refusal``) turns ATOM's mono decode
+    off alone: the hi path still serves where it does, the model stays as it
+    was where it does not."""
+    dispatch = dispatch_module
+    stub = ModuleType("atom.models.deepseek_v41.mono.hi_dispatch")
+    stub.install_hi = lambda *a: "hi mono"
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: "EPLB")
+    monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
+    monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: hi_serves)
+    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: "atom mono")
+    got = dispatch.install_mono_decode("model", served, None, metadata_builder=BUILDER)
+    assert got == ("hi mono" if hi_serves else "model")
 
 
 @pytest.mark.parametrize("mode", ["auto", "1"])
@@ -432,6 +454,7 @@ def test_a_model_the_hi_path_does_not_serve_falls_back(
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setenv("ATOM_DSV41_MONO_HI", mode)
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
     monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: "atom mono")
@@ -480,12 +503,14 @@ def hi_dispatch_module(monkeypatch):
 
     names = [f"atom.models.deepseek_v41.mono.{m}" for m in ("hi_dispatch", "dispatch")]
     saved = {name: sys.modules.get(name) for name in names}
-    for mod, cls in (
-        ("runner", "V41MonoDecodeRunner"),
-        ("draft_runner", "DraftMonoRunner"),
+    for mod, cls, plan in (
+        ("runner", "V41MonoDecodeRunner", "target_plan"),
+        ("draft_runner", "DraftMonoRunner", "draft_plan"),
     ):
         stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
         setattr(stub, cls, object)
+        # the deployment's plan, made at install: its name stands for it
+        setattr(stub, plan, lambda *a, name=plan: name)
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     for name in names:
         _drop(name)
@@ -543,7 +568,7 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
         use_decode_round=lambda rnd: log.append("use round"),
     )
     cfg = SimpleNamespace(max_model_len=4096, index_cache_dtype="fp4")
-    return log, (object(), cfg, drafter, builder, 0), draft
+    return log, (object(), cfg, drafter, builder, "target_plan", "draft_plan"), draft
 
 
 @pytest.mark.parametrize(
@@ -650,14 +675,15 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
         hi_dispatch_module, monkeypatch, others=("MonoUnsupported: shard", None, None)
     )
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
     decoder = SimpleNamespace(write_context="atom mono context write")
     monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: decoder)
     monkeypatch.setattr(
-        dispatch, "MonoDraftModel", lambda m, dp: SimpleNamespace(model=m)
+        dispatch, "MonoDraftModel", lambda m, plan: SimpleNamespace(model=m)
     )
-    model, cfg, drafter, builder, _ = args
+    model, cfg, drafter, builder, *_ = args
     with caplog.at_level(logging.INFO, logger="atom"):
         got = dispatch.install_mono_decode(
             model, cfg, drafter, metadata_builder=builder

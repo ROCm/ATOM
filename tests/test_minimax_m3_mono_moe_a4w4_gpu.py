@@ -42,7 +42,12 @@ from atom.models.minimax_m3.mono.kernels.post_attn import (
     K4_ABI,
     build_post_attn_kernel,
 )
-from atom.models.minimax_m3.mono.layout import SCRATCH, sym_layout
+from atom.models.minimax_m3.mono.layout import (
+    SCRATCH,
+    SCRATCH_BYTES,
+    SYM_ALIGN,
+    sym_layout,
+)
 from atom.mono.runtime.uncached import uncached_bytes
 
 DEV = "cuda"
@@ -299,8 +304,9 @@ def run_case(S, seed=0, fused=False):
     c = K4T._case(S, real=real)
     z = lambda *shape, dt=torch.uint8: torch.zeros(*shape, dtype=dt, device=DEV)
     h_mid, ar_out = z(S, HIDDEN, dt=BF), z(S, HIDDEN, dt=BF)
-    scratch = uncached_bytes(SCRATCH["_bytes"], torch.device(DEV))
-    sym = uncached_bytes(sym_layout(1)["_bytes"], torch.device(DEV))
+    scratch = uncached_bytes(SCRATCH_BYTES, torch.device(DEV))
+    sym_regions = sym_layout(1)
+    sym = uncached_bytes(sym_regions.extent(sym_regions, SYM_ALIGN), torch.device(DEV))
     peers = torch.tensor([sym.data_ptr()], dtype=torch.int64, device=DEV)
     k1 = torch.zeros(12, dtype=torch.int64, device=DEV)
     ids_t = torch.arange(S, dtype=torch.int32, device=DEV)
