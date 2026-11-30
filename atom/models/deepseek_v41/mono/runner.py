@@ -588,7 +588,6 @@ class V41MonoDecodeRunner:
         rank are not whole gate blocks (``attn_pre.seam_shardable``)."""
         return (
             self.shards
-            and not self.indexer_apart
             and k1.seam_shardable(self.tp)
             and not self.split_k2
             and not self._tok_par(s)
