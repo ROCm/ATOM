@@ -62,8 +62,9 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine import host_nl
+from atom.model_engine import host_nl, iter_stall
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+from atom.model_engine.iter_stall import PhaseClock, mark
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.output_transfer import D2HQueue
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
@@ -992,6 +993,7 @@ def _profile_runner_stage(method):
 
 
 class ModelRunner:
+    _fwd_clock = None  # `iter_stall.PhaseClock`, P/D decode only
     # Whether each decode graph ends with the drafter's target-context KV write
     # (set by capture), and whether this step's replay ran it.
     _draft_kv_in_graph = False
@@ -1007,6 +1009,13 @@ class ModelRunner:
 
     def __init__(self, rank: int, config: Config):
         self.config = config
+        # Log-only (`iter_stall`): a P/D decode forward over STALL_MS, by phase.
+        from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+        if disaggregated_kv_role(config) == "kv_consumer":
+            # Not `rank`: that is this worker's local index, read below.
+            dp_rank = getattr(config.parallel_config, "data_parallel_rank", 0)
+            self._fwd_clock = PhaseClock(f"runner dp{dp_rank}")
         self.structured_output = None
         self.structured_compile_executor = None
         self.structured_compilations = OrderedDict()
@@ -1324,6 +1333,16 @@ class ModelRunner:
         # tp_world_size: how many GPUs this stage actually occupies.
         stage_span = config.tp_world_size * config.pcp_group_size
         local_device_rank = local_device_index(config, rank)
+        # This engine owns GPUs [first, first + stage_span); a worker index
+        # outside them (another rank passed as `rank`) would run on a peer's
+        # GPU, or past the last one, so refuse it here.
+        first = (dp_rank_local * pp_size + pp_rank) * stage_span
+        if not first <= local_device_rank < first + stage_span:
+            raise ValueError(
+                f"ModelRunner worker rank {rank} maps to GPU {local_device_rank}, "
+                f"outside its engine's GPUs [{first}, {first + stage_span}) "
+                f"(dp_rank_local={dp_rank_local}, pp_rank={pp_rank})"
+            )
         num_gpus = torch.cuda.device_count()
         if local_device_rank >= num_gpus:
             raise ValueError(
@@ -4099,9 +4118,13 @@ class ModelRunner:
         # buffers. Excluding them here leaves no event between a dummy and the
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
+        clock = self._fwd_clock
+        if clock is not None:
+            clock.start()
         self._step_draft_kv_done = False
         self._advance_forward_vars()
         self._gate_staging_reuse()
+        mark(clock, "staging_gate")
         (
             input_ids,
             temperatures,
@@ -4111,6 +4134,18 @@ class ModelRunner:
             needs_independent_noise,
         ) = self.prepare_model(batch)
         self._mark_staging_h2d_enqueued()
+        if clock is not None:
+            clock.mark("prepare")
+            fwd_ctx = get_forward_context().context
+            mode = fwd_ctx.forward_mode
+            clock.note(
+                bs=fwd_ctx.scheduled_bs,
+                graph_bs=getattr(mode, "running_bs", None),
+                graph_tokens=getattr(mode, "running_tokens", None),
+                cudagraph=getattr(mode, "use_cudagraph", None),
+                prefill_seqs=batch.total_seqs_num_prefill,
+                bt_decode_ms=round(iter_stall.BT_DECODE_S[0] * 1e3, 2),
+            )
         if getattr(batch, "structured_requests", None):
             # Snapshot draft ids before target forward, so their D2H can overlap
             # it. This runs after device-side deferred input assembly.
@@ -4118,10 +4153,12 @@ class ModelRunner:
                 batch, get_forward_context().spec_decode_metadata
             )
         logits, hidden_states = self.run_model(input_ids, batch)
+        mark(clock, "run_model")
         if getattr(self.tokenID_processor, "_status_pending", False):
             # Async verdict: the graph is enqueued; now wait for the
             # previous step's verdict, which only this step's output needs.
             self.tokenID_processor.finish_pending_status()
+            mark(clock, "verdict_wait")
         early_taken = early_published = False
         if self._early_output_step(batch):
             # Early output: what this step reports is the previous
@@ -4134,6 +4171,7 @@ class ModelRunner:
             if self.early_output_sink is not None:
                 self.early_output_sink(early_output)
                 early_published = True
+            mark(clock, "early_output")
         self._settle_target_pcp_split()
         drafter = getattr(self, "drafter", None)
 
@@ -4165,6 +4203,7 @@ class ModelRunner:
             )
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
+        mark(clock, "draft_kv")
         if pp_non_last or self._is_pure_middle_chunk(batch):
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
@@ -4188,6 +4227,8 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            if clock is not None:
+                clock.finish()
             return ScheduledBatchOutput(
                 req_ids=list(batch.req_ids),
                 token_ids=[],
@@ -4207,12 +4248,15 @@ class ModelRunner:
             needs_independent_noise=needs_independent_noise,
         )
 
+        mark(clock, "postprocess")
         if early_taken:
             # Consumed by `prepare_draft_ids`; never carried into a next step.
             self.tokenID_processor._early_taken = None
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        if clock is not None:
+            clock.finish()
         if early_published:
             # The engine already has this step's output; a second one would
             # be read as the answer to its next call.

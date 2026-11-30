@@ -22,6 +22,7 @@ from atom.model_engine.dynamic_chunking import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import EngineUtilityHandler
+from atom.model_engine.iter_stall import PhaseClock, mark
 from atom.model_engine.prefix_hash import attach_shipped_chains
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
 from atom.model_engine.sequence import (
@@ -235,6 +236,18 @@ class EngineCore:
             label=self.label,
             scheduler=self.scheduler,
         )
+        # Log-only: a P/D decode iteration over `iter_stall.STALL_MS`, with its
+        # phases (the DP busy loop starts and finishes it; the scheduler and
+        # this step mark inside it).
+        self._iter_clock = None
+        if self.scheduler is not None and getattr(
+            self.scheduler, "_decode_census", None
+        ):
+            dp_rank = getattr(config.parallel_config, "data_parallel_rank", 0)
+            self._iter_clock = PhaseClock(f"engine dp{dp_rank}")
+            self.scheduler.iter_clock = self._iter_clock
+        self._iter_arrived = 0
+        self._iter_kv_landed = 0
 
         # KV cache allocated, graphs captured, BlockPool built: everything this
         # process holds for its lifetime exists, and the next thing is traffic.
@@ -513,7 +526,9 @@ class EngineCore:
         # waiting. Arrivals during this step remain latched until the next step.
         if self.kv_transfer_enabled:
             self._kv_progress_event.clear()
+        clock = getattr(self, "_iter_clock", None)
         result = self.scheduler.schedule()
+        mark(clock, "schedule")
 
         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
         # the scheduler) through the same finished-seq path as normal seqs.
@@ -541,6 +556,7 @@ class EngineCore:
             self.runner_mgr.call_func(
                 "process_kvconnector_output", scheduled_batch.connector_meta_output
             )
+        mark(clock, "kv_meta")
 
         # Run the model forward pass if there are actual sequences
         has_seqs = len(scheduled_batch.req_ids) > 0
@@ -548,9 +564,21 @@ class EngineCore:
             self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            mark(clock, "step_bookkeeping")
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
+            if clock is not None:
+                # The forward RPC: block-table encode, send, and the runner's
+                # forward (its own stall line splits that).
+                clock.mark("forward_rpc")
+                clock.note(
+                    seqs=scheduled_batch.total_seqs_num,
+                    tokens=scheduled_batch.total_tokens_num,
+                    bt_encode_ms=round(
+                        getattr(self.runner_mgr, "last_forward_encode_s", 0.0) * 1e3, 2
+                    ),
+                )
             if (
                 self.scheduler.prefill_delayer is not None
                 and scheduled_batch.total_seqs_num_prefill > 0
@@ -564,6 +592,7 @@ class EngineCore:
 
         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
         kv_progress = self._poll_kv_transfer_progress()
+        mark(clock, "kv_poll_finalise")
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
@@ -572,6 +601,7 @@ class EngineCore:
             return False
 
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
+        mark(clock, "postprocess")
         return True
 
     def _wait_for_kv_progress(self) -> None:
@@ -681,6 +711,8 @@ class EngineCore:
         if not self.kv_transfer_enabled:
             return False
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
+        if getattr(self, "_iter_clock", None) is not None and kvoutput is not None:
+            self._iter_kv_landed += len(getattr(kvoutput, "finished_recving", ()) or ())
         self.scheduler._update_from_kv_xfer_finished(kvoutput)
         # Reclaim any offload save whose completion report never came (LMCache
         # force-unpinned it upstream). Self-throttled, so calling it on every
@@ -777,6 +809,7 @@ class EngineCore:
         if len(recv_reqs) > 0:
             logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
             self.scheduler.extend(recv_reqs)
+            self._iter_arrived = len(recv_reqs)
         return False
 
     def _offer_tier_lookups(self, reqs) -> None:
@@ -967,15 +1000,24 @@ class DPEngineCoreProc(EngineCore):
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
+        clock = getattr(self, "_iter_clock", None)
         try:
             while True:
+                if clock is not None:
+                    clock.start()
+                    self._iter_arrived = self._iter_kv_landed = 0
+                    evicted = self.scheduler.block_manager.total_evicted_blocks
                 self.utility_handler.process_queue(self.utility_queue, self)
+                if clock is not None:
+                    clock.mark("utility")
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
                     self.utility_handler.push_metrics()
                 self.scheduler.heartbeat_throughput(now)
                 shutdown = shutdown or self.pull_and_process_input_queue()
+                if clock is not None:
+                    clock.mark("arrivals")
                 local_unfinished = not self.scheduler.is_finished() and not (
                     self._is_rl_weights_offloaded or self._weight_sync_fenced
                 )
@@ -987,6 +1029,8 @@ class DPEngineCoreProc(EngineCore):
                         self._is_rl_weights_offloaded or self._weight_sync_fenced,
                     )
                 )
+                if clock is not None:
+                    clock.mark("dp_state_sync")
 
                 if global_shutdown and not global_has_unfinished:
                     logger.info(
@@ -1017,9 +1061,21 @@ class DPEngineCoreProc(EngineCore):
                 executed = self._process_engine_step()
                 if not executed:
                     self._execute_dummy_batch()
+                    if clock is not None:
+                        clock.mark("dummy_forward")
                 # After the pair, so the idle rank's dummy counts too: that is
                 # what keeps every rank's step number equal. See `bump_step`.
                 self.scheduler.engine_stats.bump_step()
+                if clock is not None:
+                    sched = self.scheduler
+                    clock.note(
+                        arrived=self._iter_arrived,
+                        kv_landed=self._iter_kv_landed,
+                        running=len(sched.running),
+                        waiting=len(sched.waiting),
+                        evicted=sched.block_manager.total_evicted_blocks - evicted,
+                    )
+                    clock.finish()
         finally:
             try:
                 # Isolate the final publish so a publisher hiccup cannot skip

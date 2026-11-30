@@ -48,6 +48,7 @@ from atom.model_engine.dynamic_chunking import (
     has_sole_prefill,
 )
 from atom.model_engine.engine_stats import EngineStats
+from atom.model_engine.iter_stall import mark
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.request import RequestOutput
@@ -87,17 +88,23 @@ class DecodeCensus:
     """Log-only, a P/D decode rank's forwards once a second: how many (and
     how many had nothing of this rank's to run, i.e. DP dummies), the mean
     step, and Running vs scheduled requests per forward, with the number of
-    forwards that left a Running request out. One line a second a rank."""
+    forwards that left a Running request out, and (at the end of the line,
+    so readers of the fields before it are unchanged) the DP rank and the
+    scheduled requests' total context per forward, mean and max: the indexer
+    and paged attention scale with it, so it decides the DP critical rank.
+    One line a second a rank."""
 
     WINDOW_S = 1.0
 
-    def __init__(self):
+    def __init__(self, rank: int = 0):
+        self.rank = rank
         self._reset(time.monotonic())
 
     def _reset(self, now: float) -> None:
         self.t0 = now
         self.forwards = self.dummies = self.short = 0
         self.running = self.scheduled = 0
+        self.context = self.context_max = 0
 
     def note(self, running: int, result) -> None:
         batch = result[0] if result else None
@@ -107,13 +114,18 @@ class DecodeCensus:
         self.running += running
         self.scheduled += scheduled
         self.short += scheduled < running
+        if scheduled:
+            context = sum(seq.num_tokens for seq in result[1].values())
+            self.context += context
+            self.context_max = max(self.context_max, context)
         now = time.monotonic()
         if now - self.t0 >= self.WINDOW_S:
             span = now - self.t0
             logger.info(
                 "decode census: %d forwards / %.2f s (%.2f ms a forward), "
                 "%d dummy, Running %.2f, scheduled %.2f a forward, "
-                "%d forwards left a Running request out",
+                "%d forwards left a Running request out, dp rank %d, "
+                "context %.1fK tokens a forward (max %.1fK)",
                 self.forwards,
                 span,
                 1000.0 * span / self.forwards,
@@ -121,6 +133,9 @@ class DecodeCensus:
                 self.running / self.forwards,
                 self.scheduled / self.forwards,
                 self.short,
+                self.rank,
+                self.context / self.forwards / 1e3,
+                self.context_max / 1e3,
             )
             self._reset(now)
 
@@ -730,6 +745,9 @@ class Scheduler:
 
     _ENGINE_LABEL = ""
     _METRICS_ROLE = ""
+    # The engine's `iter_stall.PhaseClock`, which `_schedule` marks (log-only;
+    # a P/D decode's engine sets it).
+    iter_clock = None
 
     def __init__(
         self,
@@ -952,7 +970,13 @@ class Scheduler:
         from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 
         self._decode_census = (
-            DecodeCensus() if disaggregated_kv_role(config) == "kv_consumer" else None
+            DecodeCensus(
+                getattr(
+                    getattr(config, "parallel_config", None), "data_parallel_rank", 0
+                )
+            )
+            if disaggregated_kv_role(config) == "kv_consumer"
+            else None
         )
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
@@ -2272,6 +2296,7 @@ class Scheduler:
         if not self.running and not self.waiting and not self._rejected:
             return None
 
+        mark(self.iter_clock, "sched_prologue")
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
         # rank is mid-chunked-prefill: a delayer veto skips both Phase 1 and
@@ -2307,6 +2332,7 @@ class Scheduler:
                 scheduled_seqs[seq.id] = seq
                 num_scheduled_tokens.append(chunk)
 
+        mark(self.iter_clock, "sched_resume")
         # ---- Phase 2: new requests from waiting ----
         prefix_waiters: deque[Sequence] = deque()
         prefix_bypass_left = min(16, self.max_num_seqs)
@@ -2919,6 +2945,7 @@ class Scheduler:
                     seq, start, start + int(num_scheduled_tokens[i])
                 )
             self._check_draft_writes_allocated(scheduled_seqs.values())
+            mark(self.iter_clock, "sched_admit")
 
             prefill_batch = ScheduledBatch(
                 seqs=scheduled_seqs,
@@ -2950,6 +2977,7 @@ class Scheduler:
             # every rank's forward replays its token graph (`ForwardMode.decide`).
             return None
 
+        mark(self.iter_clock, "sched_admit")
         # --- Decode scheduling ---
         num_seqs_decode = 0
         num_decode_tokens = 0
@@ -3055,6 +3083,7 @@ class Scheduler:
             self.running.extend(skipped_partial_prefills)
         if skipped_pp_inflight:
             self.running.extend(skipped_pp_inflight)
+        mark(self.iter_clock, "sched_decode")
 
         connector_meta_output = None
         if self.kv_connector is not None:
@@ -3062,6 +3091,7 @@ class Scheduler:
             self._publish_state_stores()
             self._note_connector_scheduled_tokens(scheduled_seqs, num_scheduled_tokens)
             connector_meta_output = self.kv_connector.build_connector_meta()
+        mark(self.iter_clock, "sched_connector_meta")
 
         self._check_draft_writes_allocated(scheduled_seqs.values())
         decode_batch = ScheduledBatch(
@@ -3089,6 +3119,7 @@ class Scheduler:
             ),
         )
         self._consume_state_forks(scheduled_seqs)
+        mark(self.iter_clock, "sched_build")
         return (decode_batch, scheduled_seqs)
 
     @staticmethod

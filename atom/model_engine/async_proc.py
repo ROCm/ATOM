@@ -34,6 +34,7 @@ from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import local_device_index
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
+from atom.model_engine import iter_stall
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -450,7 +451,12 @@ class AsyncIOProc:
 
     def get_func(self):
         method_name, *args = self.rpc_broadcast_mq.dequeue()
-        return method_name, self._block_table_decoder.decode_rpc(method_name, args)
+        started = time.perf_counter()
+        args = self._block_table_decoder.decode_rpc(method_name, args)
+        if method_name == "forward":
+            # Log-only (`iter_stall`): the runner's stall line reports it.
+            iter_stall.BT_DECODE_S[0] = time.perf_counter() - started
+        return method_name, args
 
 
 def _alive(proc) -> bool:
@@ -938,9 +944,14 @@ class AsyncIOProcManager:
     def call_func(self, func_name: str, *args, wait_out: bool = False):
         """Standard RPC call for non-KV operations."""
         logger.debug(f"{self.label}: call_func {func_name} {args}")
+        started = time.perf_counter()
         args = self._block_table_encoder.encode_rpc(func_name, args)
         msg = (func_name, *args)
         self.rpc_broadcast_mq.enqueue(msg)
+        if func_name == "forward":
+            # Log-only (`iter_stall`): block-table encode and send, which the
+            # engine's stall line reports.
+            self.last_forward_encode_s = time.perf_counter() - started
         if wait_out:
             ret = self.outputs_queue.get()
             if isinstance(ret, SystemExit):
