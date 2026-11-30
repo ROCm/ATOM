@@ -189,15 +189,10 @@ def test_default_bf16_k_up_keeps_mains_transposed_output(projection, noncontiguo
     "case",
     [
         "on",
-        "off",
         "small",
         "unsupported",
-        "absorb_off",
         "unshuffled",
         "fp4",
-        "seg",
-        "head_pad",
-        "dcp",
         "prefill",
         "slots",
         "empty_cache",
@@ -208,19 +203,13 @@ def test_forward_selects_prestored_only_for_supported_decode(
 ):
     layer, namespace, seen = projection
     tokens = 63 if case == "small" else 64
-    if case == "off":
-        monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     if case == "fp4":
         monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "1")
     writers = namespace["writers"]
     # aiter's q_nope_prestored_supported() says no on gfx942/950.
     writers["q_nope_prestored_supported"] = lambda: case != "unsupported"
-    layer.kv_shuffled = case not in ("unshuffled", "seg", "head_pad", "dcp", "prefill")
-    layer.use_seg_mla = case == "seg"
-    layer._fused_q_head_pad = case == "head_pad"
-    layer.dcp_world_size = 2 if case == "dcp" else 1
-    if case == "absorb_off":
-        monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "0")
+    # Shuffled KV already rules out segmented MLA, head padding and DCP>1.
+    layer.kv_shuffled = case not in ("unshuffled", "prefill")
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     # Chosen once at init; forward does not decide it again.
     writers["select_decode_q_writer"] = lambda layer: pytest.fail("chosen twice")
@@ -234,12 +223,13 @@ def test_forward_selects_prestored_only_for_supported_decode(
             out = torch.ones(tokens, 3, 8, dtype=torch.bfloat16)
         else:
             out.fill_(1)
-        return out, torch.ones(tokens, 3, 2, dtype=torch.bfloat16)
+        seen["projected"] = (out, torch.ones(tokens, 3, 2, dtype=torch.bfloat16))
+        return seen["projected"]
 
     layer._q_proj_and_k_up_proj = project
 
     def rope(*args, **kwargs):
-        seen["rope_kwargs"] = kwargs
+        seen["rope_args"], seen["rope_kwargs"] = args, kwargs
 
     namespace.update(
         {
@@ -271,6 +261,10 @@ def test_forward_selects_prestored_only_for_supported_decode(
         assert seen["destination"].stride() == (30, 10, 1)
         assert result.data_ptr() == seen["destination"].data_ptr()
         assert seen["rope_kwargs"]["q_nope_prestored"] is True
+        # The RoPE/cache kernel gets the projections and writes the writer's q_out.
+        q_nope, q_rope = seen["projected"]
+        assert seen["rope_args"][0] is q_nope and seen["rope_args"][1] is q_rope
+        assert seen["rope_kwargs"]["q_out"].data_ptr() == seen["destination"].data_ptr()
     else:
         assert seen["destination"] is None
         assert seen.get("rope_kwargs", {}).get("q_nope_prestored") is not True
@@ -282,15 +276,14 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     select = namespace["writers"]["select_decode_q_writer"]
     monkeypatch.delenv("ATOM_MLA_ABSORB_BF16")
     monkeypatch.delenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT")
-    assert namespace["_mla_absorb_bf16_enabled"]() is False
-    assert select(layer) is None
-    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "1")
-    assert select(layer) is None  # no BF16 absorb: W_K keeps its scale
+    assert namespace["_mla_absorb_bf16_enabled"]() is False  # default off
     monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "1")
     assert namespace["_mla_absorb_bf16_enabled"]() is True
+    assert select(layer) is None  # FUSE_QOUT defaults off
+    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "1")
     assert select(layer) is not None
-    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
-    assert select(layer) is None
+    monkeypatch.setenv("ATOM_MLA_ABSORB_BF16", "0")
+    assert select(layer) is None  # no BF16 absorb: W_K keeps its scale
 
 
 def test_init_binds_the_selected_writer(native, monkeypatch):  # noqa: F811

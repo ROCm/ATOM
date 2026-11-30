@@ -376,26 +376,22 @@ def test_eligible_decode_hands_each_step_tensor_to_the_launch(no_launch):
         assert launch[name] is tensor, name
 
 
-@pytest.mark.parametrize("cause", ["small M", "slots", "empty cache"])
-def test_an_ineligible_step_keeps_the_default_path(no_launch, monkeypatch, cause):
+def test_an_ineligible_step_keeps_the_default_path(no_launch, monkeypatch):
+    # #3496 tests each per-step rejection; here only that the fused writer
+    # applies them before its own checks and launch.
     static = []
     monkeypatch.setattr(W, "kup_qpe_static_reason", lambda **kw: static.append(kw))
-    layer = _layer()
-    m = 63 if cause == "small M" else M
+    m = 63
     step = _step(
         q=torch.zeros(m, H * (P + R)),
         positions=torch.zeros(m, dtype=torch.int64),
-        attn_metadata=SimpleNamespace(
-            dtype_q=FP8, slot_mapping=torch.arange(m + (cause == "slots"))
-        ),
-        kv_cache=torch.empty(0, dtype=FP8) if cause == "empty cache" else
-        torch.empty(16, 1, BS, L + R, dtype=FP8),
-    )  # fmt: skip
-    assert W.FusedKupQpe().prepare(layer, **step) is None
+        attn_metadata=SimpleNamespace(dtype_q=FP8, slot_mapping=torch.arange(m)),
+    )
+    assert W.FusedKupQpe().prepare(_layer(), **step) is None
     assert not no_launch and not static
 
 
-@pytest.mark.parametrize("cause", ["static", "positions", "qrep"])
+@pytest.mark.parametrize("cause", ["static", "positions"])
 def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     seen = []
 
@@ -407,8 +403,7 @@ def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
     if cause == "static":
         layer._k_scale = torch.ones(2)
     step = _step(
-        positions=torch.zeros(M + (cause == "positions"), dtype=torch.int64),
-        use_qrep=cause == "qrep",
+        positions=torch.zeros(M + (cause == "positions"), dtype=torch.int64)
     )
     pre = W.FusedKupQpe().prepare(layer, **step)
     assert not no_launch and not pre.rope_cache_done
@@ -421,11 +416,11 @@ def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
 def test_step_contracts_get_the_steps_rows_and_q_out_row(no_launch, monkeypatch):
     calls = []
     monkeypatch.setattr(W, "kup_qpe_step_reason", lambda **kw: calls.append(kw))
-    step = _step(use_qrep=False)
+    step = _step(use_qrep=True)
     W.FusedKupQpe().prepare(_layer(), **step)
     (kwargs,) = calls
     assert kwargs["q_out_row"] == H * (L + R) and kwargs["num_tokens"] == M
-    assert kwargs["positions"] is step["positions"] and kwargs["use_qrep"] is False
+    assert kwargs["positions"] is step["positions"] and kwargs["use_qrep"] is True
 
 
 def test_static_contracts_are_checked_once_on_the_shuffled_view(no_launch, monkeypatch):
