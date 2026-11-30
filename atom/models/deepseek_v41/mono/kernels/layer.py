@@ -47,7 +47,6 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
@@ -72,7 +71,6 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 from atom.models.deepseek_v41.mono.kernels.code_warm import warm_code
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM, Dims
-from atom.models.deepseek_v41.mono.kernels.index_query import IQ_GROUPS, iq_in_place
 from atom.models.deepseek_v41.mono.kernels.layer_post import (
     LayerPostBuild,
     gather_x,
@@ -99,6 +97,8 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp_begin, stamp_flush
+from atom.mono.dsa_indexer.paged.fused import plan as ip
+from atom.mono.dsa_indexer.paged.fused.query import IQ_GROUPS, iq_in_place
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout

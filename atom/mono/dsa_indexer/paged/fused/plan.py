@@ -550,3 +550,13 @@ def anchor_bytes(bound_max):
     if not ANCHOR:
         return 0
     return cdiv(ANCHOR_ROWS * anchor_row_words(bound_max) * 4, 256) * 256
+
+
+KEY_META_WORDS = 4
+
+
+def own_rows(s, tp, rank):
+    """(first row, rows) of an evenly token-sharded step."""
+    assert s % tp == 0, f"{s} rows do not split over {tp} ranks"
+    n = s // tp
+    return rank * n, n
