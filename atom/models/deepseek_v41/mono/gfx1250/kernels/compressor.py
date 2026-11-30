@@ -32,7 +32,7 @@ from flydsl.expr import gpu, range_constexpr
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
-from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import HID, T, e8m0_of, expf, inv_pow2, rsq
+from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import HID, T, e8m0_of, expf, inv_pow2, kv_fp4_of, rsq
 
 F32, I32, I64, BF16 = fx.Float32, fx.Int32, fx.Int64, fx.BFloat16
 LAT = D.KV_DIM                  # the compressed latent (head dim)
@@ -47,26 +47,128 @@ def i64(x):
 
 
 @ASTRewriter.transform
+def cgemm_prefetch(c, r1):
+    """(at the index chain's entry, before its A2 / axn flag waits) This CTA's wkv tile of stage_cgemm -- 16 rows x its
+    K slice (640 / 1280 bf16) -> L2, 2 lines a thread. ktrace L2 / L8 / L14 (133K): stage_cgemm on wave 3 took ~10 us
+    (10 rounds of its 4-step load batch, ~1 us a round trip), the KV_C count's last arrival (the crows / iquant wait)."""
+    t, b = c["t"], c["b"]
+    ks_n = r1.select(I32(8), I32(4))
+    nt = b // ks_n
+    ks = b % ks_n
+    kper = HID // ks_n
+    lpr = kper * 2 // 128                       # lines a row: 10 or 20
+    for k in range_constexpr(2):
+        j = t * 2 + k
+        if j < 16 * lpr:
+            hx.prefetch(c["cwkv"] + i64((nt * 16 + j // lpr) * HID + ks * kper) * 2 + i64((j % lpr) * 128))
+
+
+CG_WAVE = 7    # (c1) stage_cgemm's wave: idle on the FULL layers through iq / iw / iquant (rx_prefill is REINDEX's)
+CG_RING = 4    # (c1) its K loop's load ring depth (divides kper / 32 = 40 / 20)
+
+
+def _sbar():
+    hx.intrin(None, "llvm.amdgcn.sched.barrier", [I32(0)])
+
+
+@ASTRewriter.transform
 def stage_cgemm(c, r1):
-    """r1: the layer is ratio 1 (runtime bool)."""
+    """r1: the layer is ratio 1 (runtime bool).
+    c1 (MT 1): wave CG_WAVE, not wave 3 -- wave 3 is an iquant wave (and the iquant CTAs' KV_C poller): there the GEMM's
+    ~10 us (ktrace L2 / L8 / L14) held the CTA's iquant row, and its CTA-barrier count held every iquant CTA; the K loop a
+    CG_RING-deep load ring (each step's loads waited alone: s_wait_loadcnt 0 a WMMA, ~40 L2 round trips a K slice). The same
+    WMMA sequence: bitwise the same partials (CT16 fixture c3kvc/cgstep.py: 5.5 -> 3.5 us a CTA at ratio 2, cold)."""
     t, b, w, l, MT = c["t"], c["b"], c["w"], c["l"], c["MT"]
     cw = r1.select(I32(LAT), I32(2 * LAT))
     ks_n = r1.select(I32(8), I32(4))           # K slices: 256 CTAs / (CW / 16) N tiles
     nt = b // ks_n
     ks = b % ks_n
     kper = HID // ks_n                          # 640 or 1280
-    if (w >= 3) & (w < 6) & (w - 3 < MT):
-        mi = w - 3
-        k0 = ks * kper
+    if fx.const_expr(MT == 1):
+        if w == CG_WAVE:
+            k0 = ks * kper
+            acc = fx.Vector.filled(8, 0.0, F32)
+            abase = c["axn"] + i64((l % 16) * HID + k0 + (l // 16) * 16) * 2
+            bbase = c["cwkv"] + i64((nt * 16 + l % 16) * HID + k0 + (l // 16) * 16) * 2
+            A = [hx.gload(abase + i64(i * 64), BF16, 16) for i in range(CG_RING)]
+            B = [hx.gload(bbase + i64(i * 64), BF16, 16) for i in range(CG_RING)]
+            _sbar()
+            for g in range(kper // (32 * CG_RING) - 1):
+                s0 = (g + 1) * CG_RING
+                na = []
+                nb = []
+                for i in range_constexpr(CG_RING):
+                    acc = hx.wmma_bf16(A[i], B[i], acc)
+                    na.append(hx.gload(abase + i64((s0 + i) * 64), BF16, 16))
+                    nb.append(hx.gload(bbase + i64((s0 + i) * 64), BF16, 16))
+                    _sbar()
+                A = na
+                B = nb
+            for i in range_constexpr(CG_RING):
+                acc = hx.wmma_bf16(A[i], B[i], acc)
+            for i in range_constexpr(8):
+                tok = (l // 16) * 8 + i
+                c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, acc[i])
+    else:
+        if (w >= 3) & (w < 6) & (w - 3 < MT):
+            mi = w - 3
+            k0 = ks * kper
+            acc = fx.Vector.filled(8, 0.0, F32)
+            for st in range(kper // 32):
+                kk = k0 + st * 32 + (l // 16) * 16
+                av = hx.gload(c["axn"] + i64((mi * 16 + l % 16) * HID + kk) * 2, BF16, 16)
+                bv = hx.gload(c["cwkv"] + i64((nt * 16 + l % 16) * HID + kk) * 2, BF16, 16)
+                acc = hx.wmma_bf16(av, bv, acc)
+            for i in range_constexpr(8):
+                tok = mi * 16 + (l // 16) * 8 + i
+                c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, acc[i])
+
+
+CGK_LDS = 1024    # (cgk) LDS: waves 4..6's partials [3][32 lanes][8] f32 (stage C's partials there are read)
+CGK_TAG = 488     # (cgk) LDS: their tags (488 / 492 / 496: past the TP payload, before the iquant counts at 504 / 508)
+
+
+@ASTRewriter.transform
+def stage_cgemm_split(c, r1, tag):
+    """(cgk, c1) stage_cgemm's K slice over waves 4..7 (quarter q = w - 4: K steps [q nq, (q + 1) nq), nq =
+    kper / 32 / 4 = 10 / 5), chunks of 5 steps with their loads issued together; waves 4..6 put their 8 f32 partials in LDS
+    and post a tag; wave 7 (CG_WAVE) sums the 4 quarters in K order (q 0 + 1 + 2 + 3) and stores the slice's partials as
+    stage_cgemm does (its KV_CG count unchanged, the caller's). Not bit-identical to the one-wave K loop (summation order)."""
+    t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
+    ks_n = r1.select(I32(8), I32(4))
+    nt = b // ks_n
+    ks = b % ks_n
+    kper = HID // ks_n
+    nq = kper // 128                      # steps a quarter: 10 (ratio 2) or 5 (ratio 1)
+    if w >= 4:
+        q = w - 4
+        k0 = ks * kper + q * nq * 32
         acc = fx.Vector.filled(8, 0.0, F32)
-        for st in range(kper // 32):
-            kk = k0 + st * 32 + (l // 16) * 16
-            av = hx.gload(c["axn"] + i64((mi * 16 + l % 16) * HID + kk) * 2, BF16, 16)
-            bv = hx.gload(c["cwkv"] + i64((nt * 16 + l % 16) * HID + kk) * 2, BF16, 16)
-            acc = hx.wmma_bf16(av, bv, acc)
-        for i in range_constexpr(8):
-            tok = mi * 16 + (l // 16) * 8 + i
-            c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, acc[i])
+        abase = c["axn"] + i64((l % 16) * HID + k0 + (l // 16) * 16) * 2
+        bbase = c["cwkv"] + i64((nt * 16 + l % 16) * HID + k0 + (l // 16) * 16) * 2
+        for ch in range(nq // 5):
+            A = [hx.gload(abase + i64((ch * 5 + i) * 64), BF16, 16) for i in range(5)]
+            B = [hx.gload(bbase + i64((ch * 5 + i) * 64), BF16, 16) for i in range(5)]
+            _sbar()
+            for i in range_constexpr(5):
+                acc = hx.wmma_bf16(A[i], B[i], acc)
+        if w < CG_WAVE:
+            hx.lstore(sm + CGK_LDS + q * 1024 + l * 32, acc)
+            hx.fence_release("workgroup")
+            if l == 0:
+                hx.lstore(sm + CGK_TAG + q * 4, tag, scope="workgroup")
+        else:
+            for qq in range_constexpr(3):
+                hx.wait_lds_tag(sm + CGK_TAG + qq * 4, tag)
+            hx.fence_acquire("workgroup")
+            tot = hx.lload(sm + CGK_LDS + l * 32, F32, 8)
+            for qq in range_constexpr(1, 3):
+                pv = hx.lload(sm + CGK_LDS + qq * 1024 + l * 32, F32, 8)
+                tot = fx.Vector.from_elements([tot[i] + pv[i] for i in range(8)], F32)
+            tot = fx.Vector.from_elements([tot[i] + acc[i] for i in range(8)], F32)
+            for i in range_constexpr(8):
+                tok = (l // 16) * 8 + i
+                c["stx"](c["cpart"] + i64((ks * T + tok) * (2 * LAT) + nt * 16 + l % 16) * 4, tot[i])
 
 
 @ASTRewriter.transform
@@ -112,6 +214,21 @@ def _projn(c, r1, row, d0, col0, n):
     return [r1.select(v[e].to(BF16).to(F32), v[e]) for e in range(n)]
 
 
+def fp4_main_lane4(rot):
+    """(FP4 KV) a lane's 4 adjacent dims of a main row (f32, 4 lanes a 16-dim group) -> (on even lanes: the pair's 4
+    bytes of E2M1 nibbles, even dim low; the group's E4M3 scale byte): fused_compress "planar_fp4" ==
+    quantization.fp4_groups(E4M3_SCALE=True) on the BF16-rounded row -- scale = e4m3(max(amax, 6 * 2^-9) * f32(1 / 6)),
+    E2M1(x / scale) with an IEEE divide, the sign bit x's."""
+    x = [rot[e].to(BF16).to(F32) for e in range(4)]
+    am = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
+    am = fx.max(am, am.shuffle_xor(1, 32))
+    am = fx.max(am, am.shuffle_xor(2, 32))
+    sbyte, scl = hx.fp4kv_scale(am)
+    nb = [hx.e2m1(x[e] / scl) for e in range(4)]
+    h16 = nb[0] | (nb[1] << 4) | (nb[2] << 8) | (nb[3] << 12)
+    return h16 | (I32(h16.shuffle_xor(1, 32)) << 16), sbyte
+
+
 @ASTRewriter.transform
 def stage_crow(c, r1):
     """A CTA a compress-plan row (CTAs CROW0 .. CROW0 + ccap - 1), its 8 waves splitting the 512 channels (2 a lane):
@@ -134,7 +251,8 @@ def stage_crow(c, r1):
     lb = c["sm"]                     # bf16 [16][LAT]: row 0 the latent, rows 1..15 zero (the WMMA's M padding)
     kb = c["sm"] + 16 * LAT * 2      # f32 [KEYS]
     red = kb + KEYS * 4              # f32 [8] the waves' sums of squares
-    if act:   # (CTA-uniform; a dead row (pos < 0) computes on clamped addresses, stores nothing)
+    if live:   # (CTA-uniform) a dead plan row (pos < 0) skips the row: it stored nothing, but its loads and math ran ~11 us
+        # on each of the ~60 dead rows' CTAs (L2 / L8 / L14 at c1, 3 live rows of ccap = T), ahead of their score tasks
         posc = fx.max(pos, I32(0))
         slot = hx.gload(c["slots"] + i64(fx.max(bat, I32(0))) * 4, I32)
         cpos = (posc // ratio) * ratio
@@ -169,7 +287,7 @@ def stage_crow(c, r1):
         ws = _lane_sum(comp[0] * comp[0] + comp[1] * comp[1] + comp[2] * comp[2] + comp[3] * comp[3])
         if (l == 0) & (w < 4):
             hx.lstore(red + w * 4, ws)
-        gpu.barrier()
+        hx.bar()
         tot = hx.lload(red, F32)
         for ww in range_constexpr(1, 4):
             tot = tot + hx.lload(red + ww * 4, F32)
@@ -182,8 +300,19 @@ def stage_crow(c, r1):
             rot.append(isr.select(nrm[e] * cs - nrm[e + 1] * sn, nrm[e]))
             rot.append(isr.select(nrm[e + 1] * cs + nrm[e] * sn, nrm[e + 1]))
         mrow = i64(phys) * i64(c["cprow"]) + i64(c["cmain"] + ci % c["crpp"])
-        if live & (w < 4):
-            c["stx"](c["kv"] + (mrow * LAT + i64(d0)) * 2, fx.Vector.from_elements([rot[e].to(BF16) for e in range(4)], BF16).bitcast(fx.Int64)[0])
+        if fx.const_expr(kv_fp4_of(c)):
+            # FP4 KV (fused_compress "planar_fp4"): the BF16 row quantized a 16 dims (4 lanes) at a time --
+            # scale = e4m3(max(amax, 6 * 2^-9) / 6), E2M1(x / scale) (an IEEE divide), sign kept; the owner's main
+            # source row mrow (page * rows_per_page + id % rows_per_page): 256 B of nibbles (even dim low), then an
+            # E4M3 byte a group in the scale plane
+            mword, msbyte = fp4_main_lane4(rot)
+            if live & (w < 4) & (l % 2 == 0):
+                c["stx"](c["kmd"] + mrow * 256 + i64(d0 // 2), mword)
+            if live & (w < 4) & (l % 4 == 0):
+                c["stx"](c["kms"] + mrow * 32 + i64(d0 // 16), msbyte.to(fx.Int8))
+        else:
+            if live & (w < 4):
+                c["stx"](c["kv"] + (mrow * LAT + i64(d0)) * 2, fx.Vector.from_elements([rot[e].to(BF16) for e in range(4)], BF16).bitcast(fx.Int64)[0])
         if w < 4:
             hx.lstore(lb + d0 * 2, fx.Vector.from_elements([live.select(nrm[e], F32(0.0)).to(BF16) for e in range(4)], BF16))
         # M padding rows 1..15 of lb: zero (15 x 1024 B, 16 B a thread x 4)
@@ -191,7 +320,7 @@ def stage_crow(c, r1):
             i = t + it * 256
             if i < 15 * LAT * 2 // 16:
                 hx.lstore(lb + LAT * 2 + i * 16, fx.Vector.filled(4, 0, I32))
-        gpu.barrier()
+        hx.bar()
         wkr = c["cwk"] + i64((w * 16 + l % 16) * LAT) * 2
         bvs = [hx.gload(wkr + i64(ks * 32 + (l // 16) * 16) * 2, BF16, 16) for ks in range(LAT // 32)]
         acc = fx.Vector.filled(8, 0.0, F32)
@@ -200,7 +329,7 @@ def stage_crow(c, r1):
             acc = hx.wmma_bf16(av, bvs[ks], acc)
         if l < 16:   # lane l (< 16): row 0 (i = 0) of key 16 w + l
             hx.lstore(kb + (w * 16 + l) * 4, acc[0])
-        gpu.barrier()
+        hx.bar()
         if live & (w == 0):
             ka = hx.lload(kb + (l * 4) * 4, F32, 4)
             key = [ka[jj].to(BF16).to(F32) for jj in range(4)]
@@ -221,20 +350,59 @@ def stage_crow(c, r1):
                 ev, od = kn[jj], kn[jj + 1]
                 kr.append(isr2.select((ev * cs2 - od * sn2).to(BF16).to(F32), ev))
                 kr.append(isr2.select((od * cs2 + ev * sn2).to(BF16).to(F32), od))
-            am = _lane_max(fx.max(fx.max(abs(kr[0]), abs(kr[1])), fx.max(abs(kr[2]), abs(kr[3]))))
-            code = e8m0_of(am)
-            inv = inv_pow2(code)
-            cl = [fx.min(fx.max(kr[jj] * inv, F32(-448.0)), F32(448.0)) for jj in range(4)]
-            word = hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, cl[0], cl[1], False), cl[2], cl[3], True)
             row = posc // ratio2
             phys2 = hx.gload(c["btab"] + (i64(fx.max(bat, I32(0))) * i64(c["bstride"]) + i64(row // c["crpp"])) * 4, I32)
             flat = i64(phys2) * i64(c["crpp"]) + i64(row % c["crpp"])
-            tile = flat // 8
-            tt = flat % 8
-            blk = c["cplane"] + tile * 1056
-            c["stx"](blk + i64((l // 4) * 128) + tt * 16 + i64((l % 4) * 4), word)
-            if l == 0:
-                c["stx"](blk + 1024 + tt * 4, (code << 23).bitcast(F32))   # the fp32 scale 2^(code - 127)
+            a4 = fx.max(fx.max(abs(kr[0]), abs(kr[1])), fx.max(abs(kr[2]), abs(kr[3])))
+            if fx.const_expr(c["ifp4"]):   # FP4 natural plane: 64 B of E2M1 at flat * 64, an E8M0 a 32 dims at flat * 4
+                for o_ in range_constexpr(3):   # (a group = 8 lanes: lane l holds dims 4 l .. 4 l + 3)
+                    a4 = fx.max(a4, a4.shuffle_xor(1 << o_, 32))
+                code4 = hx.mxfp4_code(a4)
+                h16 = hx.fp4_lane4(kr, hx.mxfp4_mul(code4))
+                word4 = h16 | (I32(h16.shuffle_xor(1, 32)) << 16)   # (even lanes: their pair's 4 bytes)
+                sw = (hx.lane_gather(code4, I32(0)) | (hx.lane_gather(code4, I32(8)) << 8)
+                      | (hx.lane_gather(code4, I32(16)) << 16) | (hx.lane_gather(code4, I32(24)) << 24))
+                if l % 2 == 0:
+                    c["stx"](c["cplane"] + flat * 64 + i64((l // 2) * 4), word4)
+                if l == 0:
+                    c["stx"](c["cscale"] + flat * 4, sw)
+            else:
+                am = _lane_max(a4)
+                code = e8m0_of(am)
+                inv = inv_pow2(code)
+                cl = [fx.min(fx.max(kr[jj] * inv, F32(-448.0)), F32(448.0)) for jj in range(4)]
+                word = hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, cl[0], cl[1], False), cl[2], cl[3], True)
+                tile = flat // 8
+                tt = flat % 8
+                blk = c["cplane"] + tile * 1056
+                c["stx"](blk + i64((l // 4) * 128) + tt * 16 + i64((l % 4) * 4), word)
+                if l == 0:
+                    c["stx"](blk + 1024 + tt * 4, (code << 23).bitcast(F32))   # the fp32 scale 2^(code - 127)
+
+
+@ASTRewriter.transform
+def crow_wk_prefetch(c):
+    """(before the KV_C wait) A live plan row's CTA: its index-key weights wk (128 x 512 bf16, 128 KB, 512 B a thread)
+    -> L2. ktrace L2 / L8 / L14 (133K): the wk loads + WMMA 5.6 / 4.6 / 4.8 -> 3.8 us; the row's other loads
+    prefetched as well changed nothing."""
+    t, b = c["t"], c["b"]
+    q = b - CROW0
+    qq = fx.max(fx.min(q, c["ccap"] - 1), I32(0))
+    if (b >= CROW0) & (q < c["ccap"]) & (hx.gload(c["cplan"] + i64(qq * 4 + 2) * 4, I32) >= 0):
+        for k in range_constexpr(4):
+            hx.prefetch(c["cwk"] + i64(t * 512 + k * 128))
+
+
+@ASTRewriter.transform
+def crow_flag(c):
+    """(B) A compressor-row CTA's new keys (its device-scope stores) are out: its LL flag (CTAs CROW0 .. CROW0 + T - 1;
+    the grouped scorer's last-column tasks wait for all T)."""
+    t, b = c["t"], c["b"]
+    if (b >= CROW0) & (b < CROW0 + T):
+        hx.wait_storecnt0()
+        hx.bar()
+        if t == 0:
+            hx.put(c["crflag"] + i64(b - CROW0) * 8, I32(0), c["crtag"])
 
 
 @ASTRewriter.transform

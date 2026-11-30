@@ -11,13 +11,14 @@ All functions are traced inside a @flyc.kernel body.
 from __future__ import annotations
 
 import re as _re
-import threading as _threading
+from flydsl.expr import gpu, range_constexpr
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter as _ASTR
 from flydsl.expr import gpu, rocdl
+from flydsl._mlir.dialects import rocdl as _rd
 from flydsl.expr.typing import T, as_ir_value
 
 # ---------------------------------------------------------------- types
@@ -78,7 +79,9 @@ def gload(addr, kind=fx.Int32, n=1, nt=False, scope=None, align=None):
     kw = dict(alignment=align or (kind.width // 8) * n)
     if nt:
         kw["nontemporal"] = True
-    if scope:
+    if scope == "system":
+        kw["ordering"] = llvm.AtomicOrdering.monotonic
+    elif scope:
         kw["ordering"] = llvm.AtomicOrdering.monotonic
         kw["syncscope"] = scope
     return _wrap(llvm.LoadOp(ty, gptr(addr), **kw).result, kind, n)
@@ -99,20 +102,31 @@ def gstore(addr, val, nt=False, scope=None, align=None):
     kw = {"alignment": align or tbytes(v.type)}
     if nt:
         kw["nontemporal"] = True
-    if scope:
+    if scope == "system":   # (v3) relaxed system-scope atomic store (SCOPE_SYS: past every non-coherent cache level)
+        kw["ordering"] = llvm.AtomicOrdering.monotonic
+    elif scope:
         kw["ordering"] = llvm.AtomicOrdering.monotonic
         kw["syncscope"] = scope
     llvm.StoreOp(v, gptr(addr), **kw)
 
 
-def lload(off, kind=fx.Int32, n=1, align=None):
+def lload(off, kind=fx.Int32, n=1, align=None, scope=None):
+    """scope='workgroup' -> a relaxed atomic LDS load (re-read in a poll loop, not hoisted)."""
     ty = kind.ir_type if n == 1 else vty(n, kind.ir_type)
-    return _wrap(llvm.LoadOp(ty, lptr(off), alignment=align or (kind.width // 8) * n).result, kind, n)
+    kw = dict(alignment=align or (kind.width // 8) * n)
+    if scope:
+        kw["ordering"] = llvm.AtomicOrdering.monotonic
+        kw["syncscope"] = scope
+    return _wrap(llvm.LoadOp(ty, lptr(off), **kw).result, kind, n)
 
 
-def lstore(off, val, align=None):
+def lstore(off, val, align=None, scope=None):
     v = _v(val)
-    llvm.StoreOp(v, lptr(off), alignment=align or tbytes(v.type))
+    kw = {"alignment": align or tbytes(v.type)}
+    if scope:
+        kw["ordering"] = llvm.AtomicOrdering.monotonic
+        kw["syncscope"] = scope
+    llvm.StoreOp(v, lptr(off), **kw)
 
 
 # ---------------------------------------------------------------- atomics / fences / sync
@@ -152,13 +166,137 @@ def s_sleep(n=1):
     rocdl.s_sleep(n)
 
 
+def acquire_se():
+    """Agent acquire on gfx1250 (GFX12.5 model, no MTYPE NC): global_inv scope:SCOPE_SE (drops the WGP$'s clean lines) +
+    s_wait_loadcnt 0. One wave a CTA suffices: a work-group's waves run in one WGP and share its WGP$."""
+    llvm.inline_asm(None, [], "global_inv scope:SCOPE_SE\ns_wait_loadcnt 0x0", "~{memory}", has_side_effects=True)
+
+
 def wait_storecnt0():
     llvm.inline_asm(None, [], "s_wait_storecnt 0x0", "", has_side_effects=True)
 
 
 def cluster_barrier():
-    """__builtin_amdgcn_s_cluster_barrier()."""
-    intrin(None, "llvm.amdgcn.s.cluster.barrier", [])
+    """__builtin_amdgcn_s_cluster_barrier(); in the 16-wave CTA (NB16) the main waves' barrier, then wave 0 signals the
+    cluster barrier for the CTA and the main waves wait it (the builtin's -1 barrier would wait the parked helpers)."""
+    if not NB16:
+        intrin(None, "llvm.amdgcn.s.cluster.barrier", [])
+        return
+    bar()
+    _cbar16(wave_s())
+
+
+@_ASTR.transform
+def _cbar16(wv):
+    if wv == 0:
+        _rd.s_barrier_signal(-3)
+    _rd.s_barrier_wait(-3)
+
+
+# ---------------------------------------------------------------- the 16-wave CTA (named barriers)
+# The step body runs 16 waves a CTA: waves 0..7 its code as before, waves 8..15 (the helpers) parked in named barrier
+# HB (s_barrier_wait: no clock polls) until wave 0 wakes them for a stage that splits its work over 16 waves (the routed
+# down: dn_row). Every CTA barrier of the main waves is named barrier MB (8 members); a -1 barrier would wait the helpers.
+# NB16 is a trace-time flag: set while the step body is traced (its launch is 512 threads); every other kernel that
+# shares these helpers keeps gpu.barrier().
+NB16 = False
+NB_MAIN, NB_HELP = "mono_nb_main", "mono_nb_help"
+
+
+def _nbar(name):
+    """The named barrier `name` (an LDS global of type target("amdgcn.named.barrier", 0) in the gpu.module, created once;
+    the compiler counts it in the kernel descriptor) -> its pointer."""
+    from flydsl._mlir.dialects import llvm as _ll
+    op = ir.InsertionPoint.current.block.owner
+    while op is not None and op.name not in ("gpu.module", "builtin.module"):
+        op = op.parent
+    body = op.regions[0].blocks[0]
+    if not any(o.name == "llvm.mlir.global" and ir.StringAttr(o.attributes["sym_name"]).value == name
+               for o in body.operations):
+        ty = ir.Type.parse('!llvm.target<"amdgcn.named.barrier", 0>')
+        with ir.InsertionPoint.at_block_begin(body):
+            g = _ll.GlobalOp(ty, name, ir.Attribute.parse("#llvm.linkage<internal>"), addr_space=3)
+            blk = g.initializer.blocks.append()
+            with ir.InsertionPoint(blk):
+                _ll.ReturnOp(arg=_ll.mlir_poison(ty))
+    return _ll.mlir_addressof(ir.Type.parse("!llvm.ptr<3>"), name)
+
+
+def wave_s():
+    """The wave's index (scalar: readfirstlane)."""
+    return fx.Int32(_rd.readfirstlane(i32(), _v(fx.Int32(fx.thread_idx.x) // 32)))
+
+
+def bar():
+    """The main waves' CTA barrier: gpu.barrier(); in the 16-wave CTA named barrier MB (its fences as gpu.barrier's)."""
+    if not NB16:
+        gpu.barrier()
+        return
+    fence_release("workgroup")
+    _rd.s_barrier_signal_var(_nbar(NB_MAIN), 0)
+    _rd.s_barrier_wait(1)
+    fence_acquire("workgroup")
+
+
+def bar_lds():
+    """(nsw) The main waves' CTA barrier ordering LDS only: s_wait_dscnt 0 (waits for LDS / dscnt only, not for stores:
+    global stores may still be in flight), then the named barrier, then a compiler-only memory clobber (no fence
+    instruction, no workgroup acquire). Only where no global store of this CTA is read by its other waves past it."""
+    llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
+    if not NB16:
+        _rd.s_barrier_signal(-1)
+        _rd.s_barrier_wait(-1)
+    else:
+        _rd.s_barrier_signal_var(_nbar(NB_MAIN), 0)
+        _rd.s_barrier_wait(1)
+    # (no workgroup acquire fence: the memory legalizer emits s_wait_storecnt_dscnt 0 for it; a compiler-only barrier
+    # keeps the LDS reads below it -- LDS is coherent in the work-group)
+    llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+
+
+def bar_all():
+    """(16-wave CTA) a barrier of all 16 waves (-1: the main waves joined to MB, the helpers to HB, both count)."""
+    fence_release("workgroup")
+    _rd.s_barrier_signal(-1)
+    _rd.s_barrier_wait(-1)
+    fence_acquire("workgroup")
+
+
+@_ASTR.transform
+def nb_enter(hwoff):
+    """(16-wave CTA, the body's first statement) wave 0 sets up MB (8 members) and HB (the 8 helpers + wave 0's wake
+    signal), and zeroes the helpers' wake word (LDS byte hwoff past the dynamic LDS base: nb_park / nb_wake), a -1
+    barrier, then each wave joins its own. Returns the wave index (scalar)."""
+    wv = wave_s()
+    if wv == 0:
+        _rd.s_barrier_init(_nbar(NB_MAIN), 8)
+        _rd.s_barrier_init(_nbar(NB_HELP), 9)
+        lstore(lds_base() + hwoff, fx.Int32(0), scope="workgroup")
+        lstore(lds_base() + hwoff + 4, fx.Int32(0), scope="workgroup")   # (kvh) the helpers' kv drain counter
+    bar_all()
+    if wv < 8:
+        _rd.s_barrier_join(_nbar(NB_MAIN))
+    else:
+        _rd.s_barrier_join(_nbar(NB_HELP))
+    return wv
+
+
+@_ASTR.transform
+def nb_park(hwoff, tok):
+    """(a helper wave) wait until wave 0's wake word (LDS hwoff) reaches this layer's token tok (nb_wake): an LDS poll,
+    bounded (POLL_TICKS), not named barrier HB -- a wave waiting in a named barrier lost its arrival across a whole-GPU
+    freeze (CT11_STEPRUN §13: the helpers never left HB, the step never ended); LDS and wave state survive it."""
+    rn = fx.Int32(0)
+    while (lload(lds_base() + hwoff, fx.Int32, scope="workgroup") < tok) & (rn < fx.Int32(1 << 30)):   # (no clock in a helper wave's loop)
+        s_sleep(1)
+        rn = rn + 1
+    fence_acquire("workgroup")
+
+
+def nb_wake(hwoff, tok):
+    """(wave 0) release the parked helpers: the layer's token into the wake word (LDS it wrote before is visible to them)."""
+    fence_release("workgroup")
+    lstore(lds_base() + hwoff, tok, scope="workgroup")
 
 
 def clock():
@@ -169,6 +307,85 @@ def clock():
 def prefetch(addr):
     """__builtin_amdgcn_global_prefetch(p, 0)."""
     intrin(None, "llvm.amdgcn.global.prefetch", [gptr(addr), fx.Int32(0)])
+
+
+def getpc():
+    return fx.Int64(llvm.inline_asm(i64(), [], "s_getpc_b64 $0", "=s", has_side_effects=True))
+
+
+@_ASTR.transform
+def code_prefetch(t, b, endp, kb):
+    """Warm L2 with this kernel's code from here up to the end PC its previous run recorded at endp (code_end; 0 on the
+    first run: nothing), at most `kb` KB: one global_prefetch of a 128-byte line a thread, CTA-major. A launch's first
+    pass over its layer loop otherwise fetches the code from HBM (the step's weight stream evicts it); an unbounded
+    prefetch past the code object faults."""
+    pc = getpc()
+    end = gload(endp, fx.Int64)
+    nl = fx.min(fx.max((end - pc) // 128, fx.Int64(0)), fx.Int64(kb * 8))
+    i = fx.Int64(b) * 256 + fx.Int64(t)
+    if i < nl:
+        prefetch(pc + i * 128)
+
+
+@_ASTR.transform
+def code_prefetch_all(t, endp, kb):
+    """Every CTA warms L2 with this kernel's code from here for `kb` KB (one 128-byte global_prefetch a line, the CTA's
+    threads striding over all of it), up to the end PC the previous run recorded at endp (code_end): code is fetched
+    through the L2 of the XCD a CU sits on, and every CTA covering the whole range warms every XCD whatever the CTA
+    placement (a CTA-split range, as code_prefetch, leaves each XCD a part). Bounded twice: by the recorded end (inside
+    .text; 0 on the first run: nothing) and by `kb` (the build's layout keeps here + kb inside .text). An implausible end
+    (not 0 < end - here < 512 KB) prefetches nothing."""
+    pc = getpc()
+    end = gload(endp, fx.Int64)
+    ok = (end > pc) & (end - pc < fx.Int64(512 * 1024))
+    nl = ok.select(fx.min((end - pc) // 128, fx.Int64(kb * 8)), fx.Int64(0))
+    for j in range_constexpr((kb * 8 + 255) // 256):
+        i = fx.Int64(t) + fx.Int64(j * 256)
+        if i < nl:
+            prefetch(pc + i * 128)
+
+
+@_ASTR.transform
+def code_prefetch_near(t, b, endp, kb, off=0, one_in=1, pc=None):
+    """Warm L2 with the code a stage is about to run, just before it (the entry's code_prefetch_all no longer holds by
+    the middle of a layer: the weight stream evicts it): from here + off (bytes, a compile-time constant) for `kb` KB,
+    one 128-byte global_prefetch a line, the CTA's threads striding over it; one_in > 1: only CTAs b % one_in == 0
+    issue it (a cluster's L2 is shared). Bounded as code_prefetch_all: by the end PC the previous run recorded at endp
+    (code_end; nothing on the first run) and nothing on an implausible end (not 0 < end - here < 512 KB). pc: "here"
+    taken by the caller (getpc on its hot path) when this call sits in a cold block."""
+    if fx.const_expr(pc is None):
+        pc = getpc()
+    end = gload(endp, fx.Int64)
+    ok = (end > pc + fx.Int64(off)) & (end - pc < fx.Int64(512 * 1024))
+    nl = ok.select(fx.min((end - pc - fx.Int64(off)) // 128, fx.Int64(kb * 8)), fx.Int64(0))
+    if fx.const_expr(one_in > 1):
+        nl = ((b % one_in) == 0).select(nl, fx.Int64(0))
+    for j in range_constexpr((kb * 8 + 255) // 256):
+        i = fx.Int64(t) + fx.Int64(j * 256)
+        if i < nl:
+            prefetch(pc + fx.Int64(off) + i * 128)
+
+
+@_ASTR.transform
+def code_prefetch_from(t, recp, endp, kb):
+    """Warm L2 with the code from the PC a stage recorded at recp (its entry, written by its first run) for kb KB, one
+    128-byte global_prefetch a line, the CTA's threads striding over it; bounded by the recorded end (endp): nothing
+    before both are recorded or on an implausible range."""
+    st = gload(recp, fx.Int64)
+    end = gload(endp, fx.Int64)
+    ok = (st > fx.Int64(0)) & (end > st) & (end - st < fx.Int64(512 * 1024))
+    nl = ok.select(fx.min((end - st) // 128, fx.Int64(kb * 8)), fx.Int64(0))
+    for j in range_constexpr((kb * 8 + 255) // 256):
+        i = fx.Int64(t) + fx.Int64(j * 256)
+        if i < nl:
+            prefetch(st + i * 128)
+
+
+@_ASTR.transform
+def code_end(t, b, endp):
+    """Record this kernel's PC near its end for the next run's code_prefetch."""
+    if (b == 0) & (t == 0):
+        gstore(endp, getpc())
 
 
 def async_to_lds_b128(gaddr, loff, cpol=0):
@@ -197,6 +414,86 @@ def wmma_mx(a, sa, b, sb, c):
     r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(vty(8, T.f32), _v(a), _v(b), _v(c), _v(fx.Int32(sa)), _v(fx.Int32(sb)),
                                               fmtA=0, fmtB=0)
     return fx.Vector(r, (8,), fx.Float32)
+
+
+def wmma_f4f4(a, sa, b, sb, c):
+    """__builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, a, 4, b, 0, c, 0, 0, sa, 0, 0, sb): A and B FP4 E2M1
+    (8 dwords used of 16), sa / sb i32 E8M0 x4 (one code a 32-wide K block)."""
+    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(vty(8, T.f32), _v(a), _v(b), _v(c), _v(fx.Int32(sa)), _v(fx.Int32(sb)),
+                                              fmtA=4, fmtB=4)
+    return fx.Vector(r, (8,), fx.Float32)
+
+
+# ---- MXFP4 (the FP4 index plane / query: aiter _mxfp4_ceil_scale_from_amax + _mxfp4_pack_bits, bit for bit)
+FP4_MIN_AMAX = 6.0 * 2.0 ** -126
+
+
+def mxfp4_code(amax):
+    """E8M0 code of a 32-wide group: ceil_pow2(max(amax, 6 * 2^-126) * f32(1 / 6))."""
+    r = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(fx.Int32)
+    return (r + fx.Int32(0x7FFFFF)) >> 23
+
+
+def mxfp4_mul(code):
+    """2^(127 - code) (exact): the value a group is multiplied by before E2M1."""
+    return ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+
+
+def e2m1(x):
+    """E2M1 nibble of x (RNE, saturating at 6), the sign bit always x's (-0 and negatives rounded to 0 give 0x8)."""
+    ax = abs(x)
+    one, zero = fx.Int32(1), fx.Int32(0)
+    n = ((ax > fx.Float32(0.25)).select(one, zero) + (ax >= fx.Float32(0.75)).select(one, zero)
+         + (ax > fx.Float32(1.25)).select(one, zero) + (ax >= fx.Float32(1.75)).select(one, zero)
+         + (ax > fx.Float32(2.5)).select(one, zero) + (ax >= fx.Float32(3.5)).select(one, zero)
+         + (ax > fx.Float32(5.0)).select(one, zero))
+    return n | (((x.bitcast(fx.Int32) >> 31) & fx.Int32(1)) << 3)
+
+
+# ---- FP4 KV (the main pool's compressed rows: fused_compress "planar_fp4" = quantization.fp4_groups(E4M3_SCALE=True),
+# read by packed_rows._read_plane): E2M1 values, an E4M3 scale a 16 dims
+FP4_KV_MIN_AMAX = 6.0 * 2.0 ** -9   # the scale's floor: 2^-9, E4M3's smallest subnormal
+
+
+def e4m3_f32(byte):
+    """An E4M3 byte (the low 8 bits of an i32) -> its exact f32."""
+    return fp8x2_to_f32(fx.Int32(byte) & fx.Int32(255), False)[0]
+
+
+def fp4kv_scale(amax):
+    """(E4M3 byte, its f32) of a 16-dim group's scale: e4m3(max(amax, 6 * 2^-9) * f32(1 / 6)), RNE (the cvt), clamped
+    to 448 first (an amax past 2688 saturates)."""
+    v = fx.min(fx.max(amax, fx.Float32(FP4_KV_MIN_AMAX)) * fx.Float32(1.0 / 6.0), fx.Float32(448.0))
+    byte = cvt_pk_fp8(v) & fx.Int32(255)
+    return byte, e4m3_f32(byte)
+
+
+
+def e8m0_f32(code):
+    """An E8M0 code -> 2^(code - 127) as packed_rows._e8m0 reads it (0: 2^-127, 255: NaN)."""
+    c = fx.Int32(code)
+    bits = (c == fx.Int32(0)).select(fx.Int32(0x00400000), (c == fx.Int32(255)).select(fx.Int32(0x7FC00000), c << 23))
+    return bits.bitcast(fx.Float32)
+
+
+def fp4x8_f32(word):
+    """8 E2M1 nibbles of an i32 (nibble k = element k) -> 8 exact f32: v_cvt_scale_pk8_f32_fp4 unscaled (the E8M0 2^0 in
+    every byte of the scale word: lanes 16..31 read another byte than lanes 0..15)."""
+    r = rocdl.cvt_scale_pk8_f32_fp4(vty(8, T.f32), _v(fx.Int32(word)), _v(fx.Int32(0x7F7F7F7F)), 0)
+    return fx.Vector(r, (8,), fx.Float32)
+
+
+def fp8x8_f32(words):
+    """8 E4M3 bytes (2 i32, byte k = element k) -> 8 exact f32: v_cvt_scale_pk8_f32_fp8 unscaled."""
+    r = rocdl.cvt_scale_pk8_f32_fp8(vty(8, T.f32), _v(fx.Vector.from_elements(list(words), fx.Int32)),
+                                    _v(fx.Int32(0x7F7F7F7F)), 0)
+    return fx.Vector(r, (8,), fx.Float32)
+
+
+def fp4_lane4(v, mul):
+    """4 values (a lane's 4 adjacent dims, already scaled-ready) -> 16 bits: byte 0 = dims 0 (low) / 1, byte 1 = 2 / 3."""
+    nb = [e2m1(v[j] * mul) for j in range(4)]
+    return nb[0] | (nb[1] << 4) | (nb[2] << 8) | (nb[3] << 12)
 
 
 def wmma_bf16(a, b, c):
@@ -233,14 +530,11 @@ def stx_dev(addr, val):
         gstore(addr, val, scope="agent", align=nb)
 
 
-SLOAD_INV = __import__("os").environ.get("SLOAD_INV", "0") == "1"
-
-
 def sload64(addr):
     """i64 load through the constant address space (addrspace 4) at a wave-uniform address -> s_load_b64 (scalar cache;
     for read-only tables such as pointer tables)."""
     p = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<4>"), _v(fx.Int64(addr))).result
-    return fx.Int64(llvm.LoadOp(fx.Int64.ir_type, p, alignment=8, invariant=SLOAD_INV).result)
+    return fx.Int64(llvm.LoadOp(fx.Int64.ir_type, p, alignment=8).result)
 
 
 def llvm_wait_loads():
@@ -264,6 +558,12 @@ def latomic_add_i32(off, val):
                      syncscope="workgroup", alignment=4)
 
 
+def latomic_add_i32_rtn(off, val):
+    """LDS atomic add (workgroup scope), returning the old value."""
+    return fx.Int32(llvm.AtomicRMWOp(llvm.AtomicBinOp.add, lptr(off), _v(fx.Int32(val)), llvm.AtomicOrdering.monotonic,
+                                     syncscope="workgroup", alignment=4).result)
+
+
 def lane_gather(v, src_lane):
     """Lane src_lane's value of v (ds_bpermute)."""
     return fx.Int32(rocdl.ds_bpermute(T.i32, _v(fx.Int32(src_lane) * 4), _v(fx.Int32(v))))
@@ -274,9 +574,9 @@ def fresh(v):
     return fx.Int32(llvm.inline_asm(i32(), [_v(fx.Int32(v))], "v_mov_b32 $0, $1", "=v,v", has_side_effects=True))
 
 
-def fp8x2_to_f32(word, hi):
+def fp8x2_to_f32(word, hi, signed_zero=False):
     """e4m3 bytes 0,1 (hi=False) or 2,3 (hi=True) of an i32 -> two exact f32 (integer decode: the packed cvt's
-    encoding is rejected on gfx1250)."""
+    encoding is rejected on gfx1250). signed_zero: 0x80 -> -0 (the cast's value; else +0)."""
     w = fx.Int32(word)
     out = []
     for k in (2, 3) if hi else (0, 1):
@@ -286,7 +586,10 @@ def fp8x2_to_f32(word, hi):
         sg = (b & 128) << 24
         normal = (sg | ((e + 120) << 23) | (m << 20)).bitcast(fx.Float32)
         sub = (m.to(fx.Float32) * fx.Float32(2.0 ** -9))
-        sub = ((b & 128) != 0).select(fx.Float32(0.0) - sub, sub)
+        if signed_zero:   # (the magnitude's bits with the sign bit: exact, -0 kept)
+            sub = (sub.bitcast(fx.Int32) | sg).bitcast(fx.Float32)
+        else:
+            sub = ((b & 128) != 0).select(fx.Float32(0.0) - sub, sub)
         out.append((e == 0).select(sub, normal))
     return out[0], out[1]
 
@@ -298,62 +601,232 @@ def unlikely(b):
     return fx.Boolean(llvm.call_intrinsic(i1, "llvm.expect.i1", [_v(b), f], [], []))
 
 
-# Poll timeouts made visible. Every bounded poll (cross-rank tag waits, device handoffs) gives up after 2 s and the
-# kernel goes on with whatever it read; a timeout therefore means wrong results. The step kernel's 'cyc' scratch counts
-# them: int32 [0] += 1, int32 [1] = the last site id; the runner reads it after a step. Its pointer is an IR value of the
-# trace that loaded it, so it is held per thread for that trace only (``timeout_counter``): FlyDSL traces a kernel on
-# the calling thread with thread-local compile state, and concurrent traces (several ranks' or widths' builds on
-# threads) must not see each other's values.
-_TRACE = _threading.local()
-POLL_TICKS = 200000000   # a bounded poll gives up after this many clock ticks (~2 s) and records a timeout
+def likely(b):
+    """llvm.expect(b, true): the guarded code stays on the fall-through path."""
+    i1 = ir.IntegerType.get_signless(1)
+    t = arith.ConstantOp(i1, ir.IntegerAttr.get(i1, 1)).result
+    return fx.Boolean(llvm.call_intrinsic(i1, "llvm.expect.i1", [_v(b), t], [], []))
 
 
-def timeout_counter(ptr):
-    """The trace's poll-timeout counter (an address, its kernel's 'cyc'), or None: set at the start of a trace that
-    counts timeouts, cleared at its end."""
-    _TRACE.counter = ptr
+# Every bounded poll (cross-rank tag waits, device handoffs) gives up after POLL_TICKS clock ticks (20 s: the first
+# launch's rank skew, module load, must not hit it) and the kernel goes on with whatever it read. The failure closure:
+# the cross-rank polls (TP1 / TP2 receives, the sampling / Markov exchanges; fail_ctx) also end on the step's STOP word,
+# and one that times out writes STOP on every rank, so a lost peer message costs one timeout, not one a poll; the
+# in-rank waits keep their single loop (their code size is the step's cost: a STOP check in every one of them cost
+# 50-150 us a step) and a timed-out one shows in its launch's GPU time (>= POLL_TICKS). The host fails the run on
+# either before the step's outputs are handed out (runner.launch).
+POLL_TICKS = 2000000000   # (v2 study) 20 s: the first launch's rank skew (module load) must not time out a poll (a timeout desyncs the TP receive halves for every later step)
+# A cross-rank poll reads the STOP word only after FAST_TICKS (the normal waits are microseconds: no extra load).
+FAST_TICKS = 10000        # 100 us
 
 
-def _counter():
-    return getattr(_TRACE, "counter", None)
+# The LL flag fan-ins (FFN post F_P / attention post AP: 160 owner flags; router scores: 96 router flags; ~100+
+# waiting CTAs each) back off: past BACKOFF_ROUNDS poll rounds (each >= ~1 us: a system-scope load round trip and the
+# loop's clock read, so >= ~5 ms; no normal wait comes near it, a whole step is ~4 ms) every round sleeps
+# 4 x s_sleep 127 more. Without it, ~120 CTAs re-polling the F_P lines with uncached (system-scope) loads every
+# s_sleep(1) starved the one owner still on its way to its put: on g13-10 (gfx1250) its own memory requests did not
+# complete until the pollers gave up at POLL_TICKS (20 s), and the step failed (pollhang, 11-16: the flag landed 7.5 us
+# after its pollers stopped).
+# The loop itself is the original one (its clock read, its order); the back-off is a round counter and a cold branch,
+# at these sites only. Cheaper-looking variants cost the step 25-80 us on CT11 t3: a second clock read a round
+# (s_sendmsg_rtn GET_REALTIME), a timed pause loop at every poll site (code layout: 56 sites), the loop rewritten to
+# reuse its clock value.
+BACKOFF_ROUNDS = 5000
+
+
+import threading as _threading
+
+_FAIL = _threading.local()
+
+
+def fail_ctx(stop=None, peers=(), gen=None):
+    """The traced body's failure closure: stop, a function giving this rank's STOP word's address (i64; the word zeroed
+    once, at construction; evaluated only in a slow / timed-out poll: no address held live across the kernel), peers,
+    the functions giving every rank's (this one's included), gen, the launch's generation (i32, never 0), the value a timeout writes
+    (which step failed). fail_ctx() ends it."""
+    _FAIL.c = None if stop is None else (stop, tuple(peers), gen)
+
+
+def _fail():
+    return getattr(_FAIL, "c", None)
 
 
 @_ASTR.transform
-def note_timeout(t0, site):
-    flag = _counter()
-    if fx.const_expr(flag is not None):
-        if clock() - t0 >= fx.Int64(POLL_TICKS):
-            atomic_add(flag, 1)
-            gstore(flag + fx.Int64(4), fx.Int32(site))
-
+def _stop_due(prev, t0):
+    """(one poll loop) past FAST_TICKS: the STOP word (a system-scope load; no fence: the polled tags live in uncached
+    peer memory, and an agent-scope acquire every round of every slow poll stalled whole steps for 0.2-1.7 s whenever
+    a step's ranks started > 100 us apart); before it, prev (no extra load on the normal path)."""
+    fc = _fail()
+    r = prev
+    if fx.const_expr(fc is not None):
+        if unlikely(clock() - t0 > fx.Int64(FAST_TICKS)):   # (c1 code size: off the hot path, never past 100 us in c1 serving)
+            r = gload(fc[0](), fx.Int32, scope="system")
+    return r
 
 
 @_ASTR.transform
-def wait_count(addr, n, site):
-    """Spin until the agent-scope int32 counter at addr reaches n (bounded: POLL_TICKS, a timeout counted at site).
+def _stop_mark(failed):
+    """A poll that timed out (failed: this lane's, not because of a STOP it saw): STOP = gen on every rank."""
+    fc = _fail()
+    if fx.const_expr(fc is not None):
+        if unlikely(failed):   # (a timeout: off the hot path)
+            for a in fc[1]:
+                gstore(a(), fc[2], scope="system")
+
+
+@_ASTR.transform
+def wait_lds_tag(off, tag):
+    """Spin (this wave) until the LDS word at off holds tag: a CTA-local signal from one wave that polled a device
+    counter for its CTA (one global poller a CTA, not one a wave: many pollers starve the producers' memory requests)."""
+    rn = I32(0)
+    while (lload(off, fx.Int32, scope="workgroup") != tag) & (rn < I32(1 << 30)):
+        s_sleep(1)
+        rn = rn + 1
+
+
+@_ASTR.transform
+def wait_count(addr, n, site, acq=True):
+    """Spin until the agent-scope int32 counter at addr reaches n (bounded: POLL_TICKS, a timeout counted at site), then
+    acquire (acquire_se) for the CTA.
     addr: an address, or a function giving it (evaluated in the loop, as the polls were written before this helper)."""
     t0 = clock()
     while (gload(addr() if callable(addr) else addr, fx.Int32, scope="agent") < n) & (clock() - t0 < fx.Int64(POLL_TICKS)):
         s_sleep(1)
-    note_timeout(t0, site)
+    if fx.const_expr(acq):   # (acq False: the caller's reads past the count are at agent scope themselves)
+        acquire_se()   # (GFX12.5) the agent acquire of the count: the CTA's WGP$ drops lines the counted producers may have changed
 
 
 @_ASTR.transform
-def handoff(cnt, t, hdev, n=256, site=None):
+def handoff(cnt, t, hdev, n=256, site=None, wait=None):
     """Device-wide handoff of n CTAs on counter cnt (thread t). hdev: the stages' exchange stores are device-scope ->
-    every wave waits its stores, no fences; else release / acquire fences around the count."""
+    every wave waits its stores, no fences; else every wave waits its stores (the agent release: gfx1250 has no MTYPE NC,
+    so no global_wb) and t0 acquires for the CTA after the count (acquire_se). wait (optional, a callable returning a
+    CTA-uniform bool, evaluated in t0's branch): only the CTAs where it holds wait for the count; the others arrive
+    (stores drained, counted) and go on (eks)."""
     if fx.const_expr(hdev):
         wait_storecnt0()
-        gpu.barrier()
+        bar()
         if t == 0:
             atomic_add(cnt, 1)
-            wait_count(cnt, n, 4 if site is None else site)
-        gpu.barrier()
-    else:
-        gpu.barrier()
+            if fx.const_expr(wait is None):
+                wait_count(cnt, n, 4 if site is None else site)
+            else:
+                if wait():
+                    wait_count(cnt, n, 4 if site is None else site)
+        bar()
+    else:   # (GFX12.5) release = every wave's s_wait_storecnt 0 (no global_wb); acquire = t0's SE invalidate
+        wait_storecnt0()
+        bar()
         if t == 0:
-            fence_release("agent")
             atomic_add(cnt, 1)
-            wait_count(cnt, n, 5 if site is None else site)
-            fence_acquire("agent")
-        gpu.barrier()
+            if fx.const_expr(wait is None):
+                wait_count(cnt, n, 5 if site is None else site)   # (its acquire inside)
+            else:
+                if wait():
+                    wait_count(cnt, n, 5 if site is None else site)
+        bar()
+
+
+# ==============================================================================================================
+I32, I64 = fx.Int32, fx.Int64
+ASTRewriter = _ASTR
+# (merged from ll.py)
+# LL (data + tag) hand-off primitives for the v2 layer (TileRT-style point-to-point dependencies, no counters).
+# 
+# An LL word is 8 bytes: a 4-byte payload and a 4-byte tag written by ONE device-scope 8-byte store, so a reader that sees
+# the tag also sees the payload (no s_wait_storecnt / counter / fence). Two formats, as TileRT's tail kernel:
+#   - 32-bit tag (bf16 x2 / f32 / i32 payloads): tag = the site's 32-bit epoch;
+#   - FP8 packs: tag = epoch24 | (e8m0 scale << 24), so the block scale arrives with its data.
+# Epoch of a site: the step epoch (`tpep`, +1 a step), the layer and a site id -> unique over a step's sites and changes every
+# step, so a stale word from an earlier step never matches and the buffers are never zeroed (a 2^32 / 2^24 wrap is far beyond
+# any run: 1024 layer-site slots a step).
+
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+
+LL_SCOPE = "system"   # (v3) the LL words' scope: agent-scope writers were not enough across XCDs (rare 20 s stalls; Codex saw the same on gfx950)
+SITES = 16            # site ids a layer
+LAYER_SLOTS = 64      # layers (target + draft) a step
+
+
+def epoch32(tep, layer, site):
+    """32-bit tag of (step epoch, layer, site)."""
+    return (tep * (LAYER_SLOTS * SITES) + layer * SITES + site) | I32(-2147483648)   # bit 31 set: never equals a zeroed word
+
+
+
+def _w64(lo, hi):
+    return (I64(hi) << I64(32)) | (I64(lo) & I64(0xFFFFFFFF))
+
+
+def put(addr, payload, tag):
+    """One LL word: payload (i32 bits) + tag, a single relaxed device-scope 8-byte store."""
+    gstore(addr, _w64(payload, tag), scope=LL_SCOPE, align=8)
+
+
+def put2(addr, p0, p1, tag):
+    """Two LL words (16 B): each half self-tagged, so the halves may land in any order."""
+    put(addr, p0, tag)
+    put(addr + I64(8), p1, tag)
+
+
+
+def peek(addr):
+    """(payload, tag) of one LL word, one relaxed device-scope 8-byte load."""
+    w = gload(addr, I64, scope=LL_SCOPE, align=8)
+    return I32(w), I32(w >> I64(32))
+
+
+@ASTRewriter.transform
+def get(addr, tag, site):
+    """Spin until the LL word at addr carries tag (bounded: POLL_TICKS, a timeout counted at site); returns the payload."""
+    t0 = clock()
+    p, g = peek(addr)
+    while (g != tag) & (clock() - t0 < I64(POLL_TICKS)):
+        s_sleep(1)
+        p, g = peek(addr)
+    return p
+
+
+
+@ASTRewriter.transform
+def wait_flags(base, n, tag, w, l, site, backoff=False):
+    """(v3) Wave 0 waits for the n LL flags base + 8 i (lane l: flags l, l + 32, ..), every lane's peeks issued together
+    and re-polled together (one round trip a poll, not one a flag); the caller's barrier follows. backoff: the owners'
+    fan-in sites (a cold back-off past BACKOFF_ROUNDS rounds)."""
+    if w == 0:
+        K = (n + 31) // 32
+        ad = [base + I64(fx.min(l + 32 * k, I32(n - 1))) * I64(8) for k in range(K)]
+        t0 = clock()
+        pg = [peek(ad[k]) for k in range(K)]
+        bad = I32(0)
+        for k in range_constexpr(K):
+            bad = bad | (pg[k][1] != tag).select(I32(1), I32(0))
+        if fx.const_expr(backoff):
+            rn = I32(0)
+            while (bad != 0) & (clock() - t0 < I64(POLL_TICKS)):
+                s_sleep(1)
+                rn = rn + 1
+                if unlikely(rn > I32(BACKOFF_ROUNDS)):
+                    for _ in range_constexpr(4):
+                        s_sleep(127)
+                pg = [peek(ad[k]) for k in range(K)]
+                bad = I32(0)
+                for k in range_constexpr(K):
+                    bad = bad | (pg[k][1] != tag).select(I32(1), I32(0))
+        else:
+            while (bad != 0) & (clock() - t0 < I64(POLL_TICKS)):
+                s_sleep(1)
+                pg = [peek(ad[k]) for k in range(K)]
+                bad = I32(0)
+                for k in range_constexpr(K):
+                    bad = bad | (pg[k][1] != tag).select(I32(1), I32(0))
+
+
+
+def gstore_b128_dev(addr, val):
+    """One non-atomic global_store_b128 with scope:SCOPE_DEV on the instruction (inline asm: the LLVM atomic store path
+    splits 16 B into two b64); visible to other CUs past the issuer's s_wait_storecnt 0, no fence / global_wb."""
+    llvm.inline_asm(None, [_v(fx.Int64(addr)), _v(val)], "global_store_b128 $0, $1, off scope:SCOPE_DEV", "v,v,~{memory}",
+                    has_side_effects=True)
