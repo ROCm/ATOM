@@ -701,10 +701,8 @@ def test_shutdown_ends_running_calls_before_it_returns(serve):
 
 
 def test_an_aborted_seq_s_last_output_after_shutdown_is_dropped(serve):
-    engine, later = (
-        FakeEngine([([5], None)]),
-        [],
-    )  # the seq runs on after its first step
+    engine = FakeEngine([([5], None)])  # the seq runs on after its first step
+    later = []
 
     def abort_request(seq_id):  # as the engine: the terminal output comes a step later
         engine.aborted.append(seq_id)
