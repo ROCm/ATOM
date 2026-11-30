@@ -10,8 +10,8 @@ to the GEMM's 128-row tile, an fp32 scale a padded row). Anything else the
 weight's records describe would be indexed as one of those and read wrong, with
 no error, so ``_dense`` has to refuse it at bind.
 The binder compares quant types by name, so these run without AITER. So does
-the check of K1's f_b addresses (``kda_plan``) against the preshuffle written
-out in ``test_mono_plan``.
+the check of K1's f_b addresses (``kda_plan``) against ``pack_ptpc_fp8``'s
+plane.
 """
 
 from types import SimpleNamespace
@@ -23,6 +23,7 @@ from atom.models.kimi_k3.mono import kda_plan
 from atom.models.kimi_k3.mono import weights as W
 from atom.models.kimi_k3.mono.config import EXPERTS, HEAD_DIM, HIDDEN, Dims
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.weights.packing import pack_ptpc_fp8
 
 FP8 = torch.float8_e4m3fn
 SHAPE = (200, 256)
@@ -183,11 +184,10 @@ def test_fb_offset_indexes_the_production_preshuffle():
     # kda_gates' f_b operands as fb_loads reads them (fb_offset's FP8 branch,
     # fb_w8_dword's 16 B halves, then operand q's 2 dwords of half q / 2): wave
     # w's rows 16 w .. of head h, lane group g's K columns 32 g + 8 q
-    from tests.test_mono_plan import preshuffled
-
     hd = HEAD_DIM
-    plain, flat = preshuffled(2 * hd, hd)
-    words = flat.view(torch.int32)
+    gen = torch.Generator().manual_seed(0)
+    plain = torch.randint(0, 256, (2 * hd, hd), dtype=torch.uint8, generator=gen)
+    words = pack_ptpc_fp8(plain.view(FP8)).view(torch.int32)
     for h in range(2):
         for wave in range(hd // 16):
             for lane in range(64):

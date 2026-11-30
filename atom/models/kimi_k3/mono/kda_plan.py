@@ -6,7 +6,7 @@ per-token FP8 plane: E4M3 in AITER's (16, 16) preshuffle
 (``atom.mono.plan.preshuffle``), ``HEAD_DIM`` columns a row.
 
 Kept out of ``kda``, which imports FlyDSL, so that a CPU test can check these
-against the preshuffle written out. As ``atom.mono.plan.arith``: the kernel
+against ``pack_ptpc_fp8``'s plane. As ``atom.mono.plan.arith``: the kernel
 calls them on traced values, the test on ints.
 """
 
