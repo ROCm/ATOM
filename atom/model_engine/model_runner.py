@@ -4544,23 +4544,6 @@ class ModelRunner:
             return True
         return False
 
-    def rebuild_cudagraphs(self) -> dict:
-        """Drop every captured graph and record them again over the weights, the
-        KV pool and the kernels this runner holds now (plain data).
-
-        A graph replays the addresses it captured, so anything that moves or
-        replaces what a decode step reads (a weight or buffer reallocated, a
-        different kernel behind the model) needs this before the next step. The
-        engine must not be stepping: call it through ``collective_rpc`` with
-        generation paused (``CoreManager.pause_generation``), and under data
-        parallelism with ``dp_sync`` (the recording's collectives need every
-        engine). An eager runner has no graphs. A failed recapture raises, with
-        the graphs dropped: the runner serves eagerly until the next rebuild.
-        """
-        from atom.rollout.memory_manager import rebuild_cudagraphs
-
-        return rebuild_cudagraphs(self)
-
     @torch.inference_mode()
     def capture_cudagraph(self):
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and

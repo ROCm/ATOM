@@ -6,8 +6,8 @@ import os
 
 import torch
 
+from atom.model_engine.cudagraph_lifecycle import drop_cudagraphs, recapture_cudagraphs
 from atom.utils.forward_context import set_kv_cache_data
-from atom.utils.graph_holders import release_registered_graphs
 
 logger = logging.getLogger("atom")
 
@@ -71,10 +71,7 @@ def release_cudagraphs(runner) -> None:
     """
     if getattr(runner, "enforce_eager", True):
         return
-    released = _release_draft_graphs(runner)
-    released |= _release_manual_graphs(runner)
-    released |= _release_token_graphs(runner)
-    if not released:
+    if not drop_cudagraphs(runner):
         return
     # What `_recapture_cudagraphs_if_needed` gates on. Not `_graphs_backup_keys`:
     # that list belongs to the manual store and is empty under TR_HYBRID, which
@@ -82,76 +79,6 @@ def release_cudagraphs(runner) -> None:
     runner._graphs_released_for_sleep = True
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
     _warn_if_recapture_will_fault(runner)
-
-
-def recapture_cudagraphs(runner):
-    """Record again the graphs `release_cudagraphs` dropped, over the weights and
-    KV pool *runner* holds now; returns what ``capture_cudagraph`` returns.
-
-    Raises when the capture fails, with the graphs still released (the runner
-    serves eagerly); what to do about that is the caller's: a wake pins the
-    runner to eager, `ModelRunner.rebuild_cudagraphs` reports it.
-    """
-    result = runner.capture_cudagraph()
-    runner._graphs_released_for_sleep = False
-    # Absent when only the token-graph store had anything in it.
-    if hasattr(runner, "_graphs_backup_keys"):
-        del runner._graphs_backup_keys
-    return result
-
-
-def rebuild_cudagraphs(runner) -> dict:
-    """`release_cudagraphs`, then `recapture_cudagraphs`, in one step, over the weights
-    and KV pool *runner* holds now: ``ModelRunner.rebuild_cudagraphs``. Plain data."""
-    if runner.enforce_eager:
-        return {"rebuilt": False}
-    release_cudagraphs(runner)
-    seconds, capture_sizes, _ = recapture_cudagraphs(runner)
-    return {
-        "rebuilt": True,
-        "capture_sizes": [int(s) for s in capture_sizes],
-        "seconds": float(seconds),
-    }
-
-
-def _release_draft_graphs(runner) -> bool:
-    """The drafter's recordings, one per captured batch.
-
-    Walked rather than registered, because this store is reachable from here. A
-    draft pass writes the KV it attends, so its recording holds the base of the
-    pool the way a decode graph does, and `ATOM_DRAFT_CUDAGRAPH` is on by
-    default. Wake recaptures them: `capture_cudagraph` ends in
-    `warmup_draft_graphs` with request graphs and token graphs alike.
-    """
-    drafter = getattr(runner, "drafter", None)
-    released = False
-    for pass_ in getattr(drafter, "draft_graphs", None) or ():
-        released |= bool(pass_.release_graphs())
-    if released:
-        logger.info(f"{runner.label}: draft CUDA graphs released for sleep")
-    return released
-
-
-def _release_manual_graphs(runner) -> bool:
-    """The whole-forward store a FULL capture fills: its request buckets
-    (`ReqGraph`, which holds the logits it recorded only weakly)."""
-    req_graph = runner.req_graph
-    if req_graph is None or not req_graph.keys():
-        return False
-    runner._graphs_backup_keys = list(req_graph.keys())
-    req_graph.release_graphs()
-    return True
-
-
-def _release_token_graphs(runner) -> bool:
-    """The token buckets, which their modules' `TokenGraph`s hold,
-    registered. The buckets go with their recordings (`TokenGraph.captured_sizes`),
-    so no step pads to one until the recapture records it anew -- one that
-    did would replay a graph holding the pool this release frees."""
-    dropped = release_registered_graphs()
-    if dropped:
-        logger.info(f"{runner.label}: {dropped} token graphs released for sleep")
-    return bool(dropped)
 
 
 def _warn_if_recapture_will_fault(runner) -> None:
@@ -448,15 +375,12 @@ class MemoryManagerMixin:
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:
             recapture_cudagraphs(self)
+            self._graphs_released_for_sleep = False
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
-            # Fall back to eager mode rather than crashing
-            self.enforce_eager = True
-            self.req_graph = None
+            # `recapture_cudagraphs` left the runner eager rather than crashing.
             self._graphs_released_for_sleep = False
-            if hasattr(self, "_graphs_backup_keys"):
-                del self._graphs_backup_keys
             logger.warning(f"{self.label}: Falling back to enforce_eager=True")
             # `sleep_keeps_memory_resident` reads `enforce_eager` first and
             # answers False for an eager runner, which is right -- there are no
