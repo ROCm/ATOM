@@ -492,7 +492,7 @@ def kup_qpe_fused(
 ) -> torch.Tensor:
     # The shared estimate/budget includes W, double A/C/P/Q and frequency
     # workspace. 224 KiB is ATOM's conservative limit before layout padding;
-    # gfx1250 has 320 KiB. Retain this budget pending GPU shape validation.
+    # gfx1250 has 320 KiB. Raising it needs GPU runs of the new shapes.
     # The gate restricts P to {32,64,128}, L to {256,512,1024} and R<=256;
     # do not relax those or the fixed launch geometry without compiler/GPU QA.
     assert (m_split, block_m, block_n, num_warps) == (2, 64, 256, 4)

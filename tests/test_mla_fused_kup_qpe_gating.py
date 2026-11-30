@@ -7,21 +7,43 @@
 import ast
 import builtins
 import functools
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import stubbed_aiter
 
-from atom.model_ops.mla_fused import kup_qpe_fusion_reason
+from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
 from atom.utils import envs
+
+with stubbed_aiter(
+    "aiter.ops",
+    "aiter.ops.triton",
+    "aiter.ops.triton.fusions",
+    "aiter.ops.triton.fusions.fused_kv_cache",
+    "aiter.ops.triton.utils",
+    "aiter.ops.triton.utils._triton",
+):
+    from atom.model_ops.mla_fused import q_out_writer as W
 
 FP8 = torch.float8_e4m3fn
 H, L, P, R, BS, M = 128, 512, 128, 64, 64, 96
 
 
+def _reason(*, use_qrep, q_out, positions, **static):
+    return kup_qpe_static_reason(q_dtype=q_out.dtype, **static) or kup_qpe_step_reason(
+        use_qrep=use_qrep,
+        positions=positions,
+        num_tokens=q_out.shape[0],
+        q_out_row=q_out.stride(0),
+    )
+
+
 def _eligible(**kwargs):
-    return kup_qpe_fusion_reason(**kwargs) is None
+    return _reason(**kwargs) is None
 
 
 def test_flag_default_off(monkeypatch):
@@ -66,8 +88,6 @@ def test_kup_qpe_eligible():
     "over",
     [
         {"use_qrep": True},
-        {"q_out": None},
-        {"kv_cache": None},
         {"q_out": torch.empty(M, H, L + R, dtype=torch.bfloat16)},
         {"kv_cache": torch.empty(16, 1, BS, L + R, dtype=torch.bfloat16)},
         {"kv_cache": torch.empty(16, 1, 8, L + R, dtype=FP8)},
@@ -79,8 +99,7 @@ def test_kup_qpe_eligible():
         {"sin_cache": torch.empty(4096, R, dtype=torch.bfloat16)},
         {"sin_cache": torch.empty_strided((4096, R // 2), (R, 1), dtype=torch.bfloat16)},
         {"positions": torch.zeros(3, M, dtype=torch.int64)},
-        {"q_out": torch.empty(0, H, L + R, dtype=FP8),
-         "positions": torch.zeros(0, dtype=torch.int64)},
+        {"positions": torch.zeros(M, dtype=torch.float32)},
     ],
 )  # fmt: skip
 def test_kup_qpe_falls_back(over):
@@ -279,101 +298,156 @@ def test_empty_partition_descriptor_bounds(m):
             assert values["n_local"] == 0 and values["desc_rows"] == 1
 
 
-def test_disabled_forward_gate_does_not_read_runtime_inputs():
-    path = Path(__file__).parents[1] / "atom/model_ops/attention_mla.py"
-    gate = next(
-        n
-        for n in ast.walk(ast.parse(path.read_text()))
-        if isinstance(n, ast.If)
-        and isinstance(n.test, ast.Attribute)
-        and n.test.attr == "_kup_qpe_enabled"
-    )
-    # No q, metadata, cache, arch or env objects exist in this namespace. Any
-    # accidental read on the default path therefore raises instead of passing.
-    driver = ast.FunctionDef(
-        name="driver",
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg="self")],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
-        ),
-        body=[gate],
-        decorator_list=[],
-    )
-    module = ast.fix_missing_locations(ast.Module(body=[driver], type_ignores=[]))
-    values = {}
-    exec(  # noqa: S102 - trusted production gate
-        compile(module, str(path), "exec"), values
-    )
-    assert values["driver"](SimpleNamespace(_kup_qpe_enabled=False)) is None
-
-
 def test_fallback_reasons_distinguish_failures():
-    assert "matching FP8" in kup_qpe_fusion_reason(
+    assert "matching FP8" in _reason(
         **_kup_args(q_out=torch.empty(M, H, L + R, dtype=torch.bfloat16))
     )
-    assert "sin/cos" in kup_qpe_fusion_reason(
+    assert "sin/cos" in _reason(
         **_kup_args(sin_cache=torch.empty(4096, R, dtype=torch.bfloat16))
     )
 
 
-def test_fusion_declines_prefill_after_parent_static_gate():
-    path = Path(__file__).parents[1] / "atom/model_ops/attention_mla.py"
-    branch = next(
-        n
-        for n in ast.walk(ast.parse(path.read_text()))
-        if isinstance(n, ast.If)
-        and isinstance(n.test, ast.Attribute)
-        and n.test.attr == "_kup_qpe_enabled"
-    )
-    driver = ast.FunctionDef(
-        name="driver",
-        decorator_list=[],
-        body=[branch],
-        args=ast.arguments(
-            posonlyargs=[],
-            args=[ast.arg(arg="self")],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[],
+def _layer(**over):
+    layer = SimpleNamespace(
+        num_heads=H,
+        num_kv_heads=1,
+        kv_lora_rank=L,
+        qk_nope_head_dim=P,
+        qk_rope_head_dim=R,
+        qk_head_dim=P + R,
+        W_K=torch.empty(H, L, P, dtype=torch.bfloat16),
+        W_K_scale=None,
+        rotary_emb=SimpleNamespace(
+            cos_cache=torch.empty(4096, R // 2, dtype=torch.bfloat16),
+            sin_cache=torch.empty(4096, R // 2, dtype=torch.bfloat16),
+            is_neox_style=True,
         ),
+        _k_scale=torch.ones(1),
+        kv_shuffled=True,
+        _shuffled_kv_view=lambda cache: cache,
     )
-    module = ast.fix_missing_locations(ast.Module(body=[driver], type_ignores=[]))
-    reasons = []
-    fake = SimpleNamespace(
-        _kup_qpe_enabled=True,
-        _log_kup_qpe=lambda reason, count: reasons.append(reason),
-    )
-    namespace = {
-        "context": SimpleNamespace(is_prefill=True),
-        "q": torch.empty(64, 1),
+    vars(layer).update(over)
+    return layer
+
+
+def _step(**over):
+    args = {
+        "q": torch.zeros(M, H * (P + R)),
+        "q_scale": None,
+        "k_nope": torch.zeros(M, L),
+        "k_rope": torch.zeros(M, R),
+        "positions": torch.zeros(M, dtype=torch.int64),
+        "kv_cache": torch.empty(16, 1, BS, L + R, dtype=FP8),
+        "attn_metadata": SimpleNamespace(dtype_q=FP8, slot_mapping=torch.arange(M)),
+        "use_qrep": False,
+        "is_prefill": False,
     }
-    exec(  # noqa: S102 - trusted production fusion guards
-        compile(module, str(path), "exec"), namespace
+    args.update(over)
+    return args
+
+
+@pytest.fixture
+def no_launch(monkeypatch):
+    launches = []
+    monkeypatch.setattr(
+        W.FusedKupQpe, "launch", staticmethod(lambda layer, **kw: launches.append(kw))
     )
-    assert namespace["driver"](fake) is None
-    assert reasons == ["prefill"]
+    return launches
 
 
-def test_diagnostics_log_each_reason_once():
+def test_eligible_decode_runs_the_fusion_and_skips_rope_cache(no_launch):
+    step = _step()
+    view = step["kv_cache"][:]  # the shuffled block view, a distinct tensor
+    pre = W.FusedKupQpe().prepare(_layer(_shuffled_kv_view=lambda c: view), **step)
+    assert pre.rope_cache_done and pre.q_nope is None
+    assert pre.q_out.shape == (M, H, L + R) and pre.q_out.dtype == FP8
+    (launch,) = no_launch
+    assert launch["q_out"] is pre.q_out
+    assert launch["kv_view"] is view
+    assert launch["slot_mapping"] is step["attn_metadata"].slot_mapping
+
+
+@pytest.mark.parametrize("cause", ["prefill", "static", "step"])
+def test_a_declined_fusion_takes_the_prestored_path(no_launch, cause):
+    seen = []
+
+    def project(x, **kwargs):
+        seen.append(kwargs["q_nope_out"])
+        return kwargs["q_nope_out"], torch.zeros(M, H, R)
+
+    layer = _layer(_q_proj_and_k_up_proj=project)
+    if cause == "static":
+        layer._k_scale = torch.ones(2)
+    step = _step(
+        is_prefill=cause == "prefill",
+        positions=torch.zeros(M + (cause == "step"), dtype=torch.int64),
+    )
+    pre = W.FusedKupQpe().prepare(layer, **step)
+    assert not no_launch and not pre.rope_cache_done
+    assert seen[0].data_ptr() == pre.q_out.data_ptr()
+
+
+def test_static_contracts_are_checked_once_per_layer(no_launch, monkeypatch):
+    calls = []
+
+    def static(**kwargs):
+        calls.append(kwargs)
+        return None
+
+    monkeypatch.setattr(W, "kup_qpe_static_reason", static)
+    writer, layer = W.FusedKupQpe(), _layer()
+    writer.prepare(layer, **_step())
+    writer.prepare(layer, **_step(q=torch.zeros(M + 1, H * (P + R)),
+                                  positions=torch.zeros(M + 1, dtype=torch.int64),
+                                  attn_metadata=SimpleNamespace(
+                                      dtype_q=FP8, slot_mapping=torch.arange(M + 1))))  # fmt: skip
+    assert len(calls) == 1 and len(no_launch) == 2
+
+
+def test_launch_passes_each_tensor_to_its_kernel_argument(monkeypatch):
+    seen = {}
+    fake = types.ModuleType("atom.model_ops.mla_fused.fused_kup_qpe")
+    fake.kup_qpe_fused = lambda **kwargs: seen.update(kwargs)
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    layer = _layer(q_proj=lambda x, scale: x)
+    x = torch.randn(M, H * (P + R))
+    k_nope, k_rope = torch.randn(M, L), torch.randn(M, R)
+    positions, slots = torch.arange(M), torch.arange(M) + 7
+    kv_view, q_out = torch.empty(16, 1, BS, L + R), torch.empty(M, H, L + R)
+    W.FusedKupQpe.launch(
+        layer,
+        x=x,
+        x_scale=None,
+        k_nope=k_nope,
+        k_rope=k_rope,
+        positions=positions,
+        kv_view=kv_view,
+        slot_mapping=slots,
+        q_out=q_out,
+    )
+    q = x.view(M, H, P + R)
+    assert torch.equal(seen["q_nope"], q[..., :P].transpose(0, 1))
+    assert torch.equal(seen["q_pe"], q[..., P:])
+    assert seen["w_k"] is layer.W_K
+    assert seen["k_nope"].shape == (M, 1, L) and torch.equal(seen["k_nope"][:, 0], k_nope)
+    assert seen["k_pe"].shape == (M, 1, R) and torch.equal(seen["k_pe"][:, 0], k_rope)
+    assert seen["kv_cache"] is kv_view and seen["slot_mapping"] is slots
+    assert seen["positions"] is positions and seen["q_out"] is q_out
+    assert seen["cos"] is layer.rotary_emb.cos_cache
+    assert seen["sin"] is layer.rotary_emb.sin_cache
+    assert seen["k_scale"] is layer._k_scale and seen["is_neox"] is True
+
+
+def test_diagnostics_log_each_reason_once(monkeypatch):
     rows = []
-    layer_type = SimpleNamespace(_kup_qpe_logged=set())
-    logger = SimpleNamespace(info=lambda *args: rows.append(args))
-    log = _cpu_mla_method("_log_kup_qpe", MLAAttention=layer_type, logger=logger)
-    fake = SimpleNamespace()
-    for reason in (
-        "query/cache dtype must be matching FP8",
-        "sin/cos cache layout or dtype mismatch",
-        "eligible",
-    ):
-        log(fake, reason, 64)
-        log(fake, reason, 128)
-    assert len(rows) == 3
+    monkeypatch.setattr(W, "_kup_qpe_logged", set())
+    monkeypatch.setattr(W, "logger", SimpleNamespace(info=lambda *a: rows.append(a)))
+    for reason in ("query/cache dtype must be matching FP8", "prefill", "eligible"):
+        W._log_kup_qpe(reason, 64)
+        W._log_kup_qpe(reason, 128)
     assert [row[-1] for row in rows] == [
         "query/cache dtype must be matching FP8",
-        "sin/cos cache layout or dtype mismatch",
+        "prefill",
         "eligible",
     ]
 
@@ -381,7 +455,7 @@ def test_diagnostics_log_each_reason_once():
 @pytest.mark.parametrize(
     "cause", ["absorb", "shuffled", "qout", "tdm", "aiter", "waiting", "off"]
 )
-def test_initial_diagnostics_name_prerequisites(monkeypatch, cause):
+def test_selection_names_prerequisites(monkeypatch, cause):
     for name in (
         "ATOM_MLA_FUSED_KUP_QPE",
         "ATOM_MLA_ABSORB_BF16",
@@ -394,54 +468,26 @@ def test_initial_diagnostics_name_prerequisites(monkeypatch, cause):
         monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     if cause == "off":
         monkeypatch.delenv("ATOM_MLA_FUSED_KUP_QPE")
-    path = Path(__file__).parents[1] / "atom/model_ops/attention_mla.py"
-    tree = ast.parse(path.read_text())
-    cls = next(
-        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MLAAttention"
-    )
-    init = next(
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    nodes = [
-        n
-        for n in init.body
-        if (
-            isinstance(n, ast.Assign)
-            and isinstance(n.targets[0], ast.Attribute)
-            and n.targets[0].attr in ("_kup_qpe_requested", "_kup_qpe_enabled")
-        )
-        or (
-            isinstance(n, ast.If)
-            and isinstance(n.test, ast.Attribute)
-            and n.test.attr == "_kup_qpe_requested"
-        )
-    ]
-    helpers = [
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name in ("_mla_absorb_bf16_enabled", "_mla_absorb_bf16_fuse_qout_enabled")
-    ]
+    monkeypatch.delenv("ATOM_USE_TRITON_MXFP4_BMM", raising=False)
     reasons = []
-    fake = SimpleNamespace(
-        kv_shuffled=cause != "shuffled",
-        _q_nope_prestored_supported=cause != "aiter",
-        _log_kup_qpe=reasons.append,
-    )
+    monkeypatch.setattr(W, "_log_kup_qpe", lambda reason, *a: reasons.append(reason))
 
     def tdm():
         assert cause != "off", "default initialization queried the architecture"
         return cause != "tdm"
 
-    namespace = {
-        "self": fake,
-        "envs": envs,
-        "arch_info": SimpleNamespace(is_tdm_avail=tdm, get_arch=lambda: "gfx950"),
-    }
-    exec(  # noqa: S102 - trusted initialization and registered flag helpers
-        compile(ast.Module(body=helpers + nodes, type_ignores=[]), str(path), "exec"),
-        namespace,
+    monkeypatch.setattr(
+        W, "arch_info", SimpleNamespace(is_tdm_avail=tdm, get_arch=lambda: "gfx950")
     )
+    monkeypatch.setattr(W, "q_nope_prestored_supported", lambda: cause != "aiter")
+    writer = W.select_decode_q_writer(_layer(kv_shuffled=cause != "shuffled"))
+    expected_writer = {
+        "waiting": W.FusedKupQpe,
+        "absorb": W.FusedKupQpe,  # BF16 absorb is checked per step (W_K_scale)
+        "tdm": W.PrestoredQOut,
+        "off": W.PrestoredQOut,
+    }.get(cause)
+    assert (type(writer) if writer else None) is expected_writer
     if cause == "off":
         assert not reasons
     else:
@@ -450,7 +496,7 @@ def test_initial_diagnostics_name_prerequisites(monkeypatch, cause):
             "shuffled": "ATOM_MLA_KV_SHUFFLED=0",
             "qout": "ATOM_MLA_ABSORB_BF16_FUSE_QOUT=0",
             "tdm": "no TDM on gfx950",
-            "aiter": "q_nope_prestored is unsupported",
+            "aiter": "aiter query",
             "waiting": "M>=64",
         }
         assert expected[cause] in reasons[0]
