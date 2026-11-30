@@ -19,6 +19,7 @@ Every scheduler here owns an :class:`~atom.model_engine.engine_stats.EngineStats
 
 from __future__ import annotations
 
+import bisect
 import enum
 import itertools
 import json
@@ -2968,7 +2969,6 @@ class Scheduler:
         self.mixed_decode_seqs = None
         if not self.spec_decode_local or self.kv_connector is not None:
             return
-        width = self.mtp_k + 1
         decodable = sum(
             1
             for seq in self.running
@@ -2977,7 +2977,7 @@ class Scheduler:
         if decodable == 0:
             return
         rows = -(-prefill_batch.total_tokens_num // 32) * 32
-        if rows + -(-decodable * width // 32) * 32 + 32 > self.max_num_batched_tokens:
+        if rows + self._mixed_decode_rows(decodable) + 32 > self.max_num_batched_tokens:
             return
         if len(prefill_seqs) + decodable > self.max_num_seqs:
             return
@@ -2997,8 +2997,35 @@ class Scheduler:
         n = sum(1 for seq in self.running if not seq.is_partial_prefill)
         if n == 0:
             return 0
-        rows = -(-n * (self.mtp_k + 1) // 32) * 32 + 32
+        rows = self._mixed_decode_rows(n) + 32
         return min(rows, self.max_num_batched_tokens // 2)
+
+    _mixed_ladder: list[int] | None = None
+
+    def _mixed_decode_rows(self, n: int) -> int:
+        """Rows a decode half of `n` seqs occupies in a mixed step, 32-aligned.
+        `forward_mixed` lays it out at its decode shape (`fm_D.running_tokens`):
+        `n` raised to the CUDA-graph ladder rung holding it (`ForwardMode.decide`,
+        eager steps included) x (mtp_k + 1) -- e.g. 230 seqs run as 256 x 4 =
+        1024 rows, not 920. Sizing it at `n` x (mtp_k + 1) let the step's rows
+        pass `max_num_batched_tokens` (slot_mapping overflow, served c1024)."""
+        ladder = self._mixed_ladder
+        if ladder is None:
+            ladder = self._mixed_ladder = self._mixed_decode_ladder()
+        i = bisect.bisect_left(ladder, n)
+        bs = ladder[i] if i < len(ladder) else n
+        return -(-bs * (self.mtp_k + 1) // 32) * 32
+
+    def _mixed_decode_ladder(self) -> list[int]:
+        """The decode batch sizes the runner pads to, as `capture_cudagraph`
+        narrows the declared ladder (sizes past the schedulable decode batch
+        dropped); none when it records no graphs."""
+        if getattr(self.config, "enforce_eager", False):
+            return []
+        width = self.mtp_k + 1
+        max_bs = min(self.max_num_seqs, self.max_num_batched_tokens // width)
+        declared = getattr(self.config, "capture_sizes", None) or []
+        return sorted(s for s in declared if 0 < s <= max_bs)
 
     def take_mixed_decode_seqs(self) -> dict | None:
         seqs, self.mixed_decode_seqs = self.mixed_decode_seqs, None
