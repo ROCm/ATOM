@@ -83,6 +83,48 @@ _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 DECODE_CAP_FLOOR = 16
 
 
+class DecodeCensus:
+    """Log-only, a P/D decode rank's forwards once a second: how many (and
+    how many had nothing of this rank's to run, i.e. DP dummies), the mean
+    step, and Running vs scheduled requests per forward, with the number of
+    forwards that left a Running request out. One line a second a rank."""
+
+    WINDOW_S = 1.0
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.t0 = now
+        self.forwards = self.dummies = self.short = 0
+        self.running = self.scheduled = 0
+
+    def note(self, running: int, result) -> None:
+        batch = result[0] if result else None
+        scheduled = batch.total_seqs_num if batch is not None else 0
+        self.forwards += 1
+        self.dummies += scheduled == 0
+        self.running += running
+        self.scheduled += scheduled
+        self.short += scheduled < running
+        now = time.monotonic()
+        if now - self.t0 >= self.WINDOW_S:
+            span = now - self.t0
+            logger.info(
+                "decode census: %d forwards / %.2f s (%.2f ms a forward), "
+                "%d dummy, Running %.2f, scheduled %.2f a forward, "
+                "%d forwards left a Running request out",
+                self.forwards,
+                span,
+                1000.0 * span / self.forwards,
+                self.dummies,
+                self.running / self.forwards,
+                self.scheduled / self.forwards,
+                self.short,
+            )
+            self._reset(now)
+
+
 def defers_output(config, family=None) -> bool:
     """Whether each step's sampled ids reach the host a step late, read on
     device by the next forward. The scheduler and the runner's
@@ -906,6 +948,12 @@ class Scheduler:
         # them until the head releases the id after postprocess, so a seq is
         # never decoded against a token not yet appended.
         self._pp_inflight_token_block: set[int] = set()
+        # A P/D decode logs its forwards once a second (`DecodeCensus`).
+        from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+        self._decode_census = (
+            DecodeCensus() if disaggregated_kv_role(config) == "kv_consumer" else None
+        )
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -2089,6 +2137,9 @@ class Scheduler:
         """
         result = self._schedule()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
+        census = self.__dict__.get("_decode_census")
+        if census is not None:
+            census.note(len(self.running), result)
         return result
 
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:

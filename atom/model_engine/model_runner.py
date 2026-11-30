@@ -165,6 +165,8 @@ DECODE_GRAPH_STATS = {"lm_head_in_graph": 0, "hidden_from_graph": 0}
 # Per step, outside the graphs: steps whose drafter anchor ids came from the
 # verify launch, and the deferred D2H copies' flushes, behind the next
 # forward's staging event or (a receive first) an event of their own.
+# When the cumulative `STEP_STATS` line was last logged (`flush_deferred_sends`).
+_D2H_STATS_LOGGED = [float("-inf")]
 STEP_STATS = {
     "verify_next_ids": 0,
     "d2h_flush_staged": 0,
@@ -398,7 +400,13 @@ class tokenIDProcessor:
             ready.record()
         else:
             STEP_STATS["d2h_flush_staged"] += 1
-            if STEP_STATS["d2h_flush_staged"] in (1, 1000, 10000):
+            # Milestones, then every 10 s: a steady window is readable from the
+            # log, not only start-up (each line is cumulative).
+            now = time.monotonic()
+            if STEP_STATS["d2h_flush_staged"] in (1, 1000, 10000) or (
+                now - _D2H_STATS_LOGGED[0] >= 10.0
+            ):
+                _D2H_STATS_LOGGED[0] = now
                 logger.info("deferred D2H copies: %s", STEP_STATS)
         deferred, self._deferred_ids = self._deferred_ids, []
         for gpu_tensor, handle, copy_done, gpu_logprobs in deferred:
