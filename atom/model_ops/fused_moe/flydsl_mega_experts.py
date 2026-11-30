@@ -196,16 +196,23 @@ def _shared_expert_input_cls():
     """AITER's ``SharedExpertInput`` whose MXFP8 pair of x is made the first time
     the kernel reads it, or None for an AITER without ``shared_in``.
 
-    ``SharedExpertInput`` and ``MegaMoEV2.forward(shared_in=...)`` come in one
-    change (ROCm/aiter#8491), and MegaMoE has no version of its own, so the class
-    is the capability. AITER reads ``x_fp8`` / ``x_scale`` only once it has
-    decided the call fuses the shared expert; a call it cannot fuse runs
-    ``dense()``, which quantizes x itself, so x is quantized once either way.
+    ``shared_in`` is ROCm/aiter#8491's: ``weights.SharedExpertInput`` and
+    ``MegaMoEV2.forward(shared_in=...)``. MegaMoE has no version of its own, so
+    both are checked; an AITER missing either keeps the shared expert apart.
+    AITER reads ``x_fp8`` / ``x_scale`` only once it has decided the call fuses
+    the shared expert; a call it cannot fuse runs ``dense()``, which quantizes x
+    itself, so x is quantized once either way.
     """
+    import inspect
+
+    from aiter.ops.flydsl.kernels import mega_moe
     from aiter.ops.flydsl.kernels.mega_moe import weights
 
     base = getattr(weights, "SharedExpertInput", None)
-    if base is None:
+    mega_cls = getattr(mega_moe, "MegaMoEV2", None)
+    if base is None or mega_cls is None:
+        return None
+    if "shared_in" not in inspect.signature(mega_cls.forward).parameters:
         return None
     from atom.model_ops.blockscale import quantize_fp8
 
@@ -228,6 +235,49 @@ def _shared_expert_input_cls():
     return LazySharedExpertInput
 
 
+def _shared_expert_layout_mismatch(shared_expert) -> str | None:
+    """Why ``shared_expert``'s weights are not the layout AITER's ``shared_in``
+    reads, or None if they are: for ``gate_up_proj`` and ``w2`` alike, a native
+    32x32-block FP8 linear (no BF16 fallback, no bias) whose weight the load
+    holds in the (16, 16) preshuffle (``weight_is_stored_preshuffled``, the
+    load's own decision; off under ATOM_GROUP32_WEIGHT_PRESHUFFLE=0) with its
+    E8M0 scale. AITER cannot tell a row-major weight from a shuffled one."""
+    from atom.model_ops.linear import weight_is_stored_preshuffled
+
+    for name in ("gate_up_proj", "w2"):
+        proj = getattr(shared_expert, name, None)
+        if proj is None:
+            return f"no {name}"
+        if getattr(proj, "native_a8_group_rows", None) != 32:
+            return f"{name} is not a native 32x32-block FP8 linear"
+        if getattr(proj, "runs_bf16", False):
+            return f"{name} runs in BF16"
+        if getattr(proj, "weight_scale", None) is None:
+            return f"{name} has no weight_scale"
+        if getattr(proj, "bias", None) is not None:
+            return f"{name} has a bias"
+        weight = proj.weight
+        if weight.dim() != 2 or weight.element_size() != 1:
+            return f"{name}'s weight is not a 2D FP8 tensor"
+        if not weight_is_stored_preshuffled(
+            proj.quant_type,
+            proj.params_dtype,
+            needs_preshuffled_weight=getattr(proj, "needs_preshuffled_weight", False),
+            native_group_rows=32,
+        ):
+            return f"{name}'s weight is row-major, not preshuffled"
+    return None
+
+
+@functools.cache
+def _warn_shared_expert_layout(reason: str) -> None:
+    logger.warning(
+        "MegaMoE: the shared expert stays a dense pass beside the routed call "
+        "(shared_in needs preshuffled 32x32-block FP8 weights): %s",
+        reason,
+    )
+
+
 def attach_mega_shared_expert(layer, shared_expert) -> bool:
     """Have ``run_mega_moe`` add ``shared_expert`` (its ``gate_up_proj`` / ``w2``
     hold MXFP8 weights with 32x32-block scales) into ``layer``'s routed output.
@@ -235,8 +285,10 @@ def attach_mega_shared_expert(layer, shared_expert) -> bool:
     Only where every routed call of the layer reaches ``run_mega_moe`` on this
     rank's own rows and nothing reduces after it: the Mega method, no
     comm-fused or sequence-parallel MegaMoE, no PCP merge or DP-logical split,
-    no reduction in the experts. Returns whether it did; the caller computes
-    the shared expert itself otherwise.
+    no reduction in the experts; only with an AITER that takes ``shared_in``;
+    and only for weights in the layout it reads (a warning, once per reason,
+    where they are not). Returns whether it did; the caller computes the shared
+    expert itself otherwise.
     """
     from atom.distributed.ulysses_sp import sp_is_enabled
     from atom.model_ops.moe import MegaMxfp4MoEMethod
@@ -252,6 +304,10 @@ def attach_mega_shared_expert(layer, shared_expert) -> bool:
         or parallel.dp_logical_ratio > 1
         or _shared_expert_input_cls() is None
     ):
+        return False
+    reason = _shared_expert_layout_mismatch(shared_expert)
+    if reason is not None:
+        _warn_shared_expert_layout(reason)
         return False
     # Not a submodule: that would rename the shared expert's parameters.
     object.__setattr__(layer, "_mega_shared_expert", shared_expert)

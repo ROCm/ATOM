@@ -3015,7 +3015,8 @@ class MoE(nn.Module):
     while expert *weights* still use sqrtsoftplus(gate_logits). Accuracy verified.
     """
 
-    # Whether the routed MegaMoE call computes the shared expert (see __init__).
+    # Whether the routed MegaMoE call computes the shared expert
+    # (`_hand_shared_expert_to_routed`).
     _shared_in_routed = False
 
     def __init__(
@@ -3034,6 +3035,10 @@ class MoE(nn.Module):
         self.n_routed_experts = args.n_routed_experts
         self.n_activated_experts = args.n_activated_experts
         self.is_hash_layer = layer_id < args.n_hash_layers
+        # MTP / DSpark draft layers are numbered after the backbone's
+        # (`MTPBlock(args.n_layers + i)`, V4.1's topology past
+        # num_hidden_layers).
+        self.is_draft_layer = layer_id >= args.n_layers
         self.routed_scaling_factor = args.route_scale
         self.swiglu_limit = args.swiglu_limit
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -3142,21 +3147,7 @@ class MoE(nn.Module):
         )
         # Keep comm-fused token-bucket dispatch dynamic under torch.compile.
         self._use_comm_fused_dispatch = self.experts._comm_fused_moe is not None
-        # A target layer's shared expert, computed apart, goes into the routed
-        # MegaMoE call (AITER's shared_in), which then returns routed + shared.
-        # The DSpark / MTP draft layers ("mtp.<i>") keep theirs.
-        from atom.model_ops.fused_moe.flydsl_mega_experts import (
-            attach_mega_shared_expert,
-        )
-
-        self._shared_in_routed = (
-            self.shared_experts is not None
-            and not prefix.startswith("mtp.")
-            and self.tp_size == 1
-            and not self._use_dual_stream
-            and not self._use_comm_fused_dispatch
-            and attach_mega_shared_expert(self.experts, self.shared_experts)
-        )
+        self._shared_in_routed = self._hand_shared_expert_to_routed()
         # Register self in static_forward_context so the custom op dispatcher
         # can look us up by `layer_name` (= self.prefix): maybe_dual_stream_forward
         # (dual-stream) and the comm-fused token-bucket dispatch.
@@ -3303,6 +3294,25 @@ class MoE(nn.Module):
             raise RuntimeError("a comm-fused step reached the shared-in-combine path")
         return self.combine_outputs(
             routed, None, prefix=f"{self.prefix}.combine_outputs"
+        )
+
+    def _hand_shared_expert_to_routed(self) -> bool:
+        """Whether this layer's shared expert, computed apart, goes into the
+        routed MegaMoE call (AITER's shared_in), which then returns routed +
+        shared: a target layer at TP 1 on one stream whose experts take it
+        (``attach_mega_shared_expert``). The DSpark / MTP draft layers keep
+        theirs."""
+        from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            attach_mega_shared_expert,
+        )
+
+        return (
+            self.shared_experts is not None
+            and not self.is_draft_layer
+            and self.tp_size == 1
+            and not self._use_dual_stream
+            and not self._use_comm_fused_dispatch
+            and attach_mega_shared_expert(self.experts, self.shared_experts)
         )
 
     def single_stream_moe_forward(

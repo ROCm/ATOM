@@ -1246,6 +1246,7 @@ def _v4_moe_built(
         dim=8,
         n_routed_experts=4,
         n_activated_experts=2,
+        n_layers=4,
         n_hash_layers=0,
         route_scale=1.0,
         swiglu_limit=7.0,
