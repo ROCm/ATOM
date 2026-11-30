@@ -3757,7 +3757,6 @@ class MLAAttention(nn.Module):
                         kv_cache=kv_cache,
                         attn_metadata=attn_metadata,
                         use_qrep=use_qrep,
-                        is_prefill=context.is_prefill,
                     )
                 )
                 is not None

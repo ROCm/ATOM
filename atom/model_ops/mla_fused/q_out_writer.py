@@ -44,7 +44,6 @@ class PrestoredQOut:
         kv_cache,
         attn_metadata,
         use_qrep,
-        is_prefill,
     ):
         if (
             layer.W_K_scale is not None
