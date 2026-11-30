@@ -199,16 +199,20 @@ def test_integrated_mode_does_not_touch_model_or_pools(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "extra_buffer,hicache,int8,unified,error",
+    "page_size,extra_buffer,hicache,int8,unified,error",
     [
-        (False, False, False, False, "extra_buffer"),
-        (True, True, False, False, "GPU-resident unquantized checkpoints"),
-        (True, False, True, False, "GPU-resident unquantized checkpoints"),
-        (True, False, False, True, "requires fixed GPU pools"),
+        (64, False, False, False, False, "extra_buffer"),
+        (1, True, False, False, False, "--page-size 64"),
+        (16, True, False, False, False, "--page-size 64"),
+        (32, True, False, False, False, "--page-size 64"),
+        (128, True, False, False, False, "--page-size 64"),
+        (64, True, True, False, False, "GPU-resident unquantized checkpoints"),
+        (64, True, False, True, False, "GPU-resident unquantized checkpoints"),
+        (64, True, False, False, True, "requires fixed GPU pools"),
     ],
 )
 def test_unsupported_prefix_checkpoints_fail_before_allocation(
-    monkeypatch, extra_buffer, hicache, int8, unified, error
+    monkeypatch, page_size, extra_buffer, hicache, int8, unified, error
 ):
     from sglang.srt import runtime_context
 
@@ -230,6 +234,9 @@ def test_unsupported_prefix_checkpoints_fail_before_allocation(
     )
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(pp_size=1)
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_schedule", lambda: SimpleNamespace(page_size=page_size)
     )
     monkeypatch.setattr(
         runtime_context,
@@ -291,10 +298,17 @@ def test_native_pd_registration_accepts_prepared_target(native_pd_hooks, entry):
 
 
 @pytest.mark.parametrize(
-    "role,prefix_cache", [("prefill", False), ("prefill", True), ("decode", False)]
+    "role,prefix_cache,page_size",
+    [
+        ("prefill", False, 64),
+        ("prefill", False, 128),
+        ("prefill", True, 64),
+        ("decode", False, 64),
+        ("decode", False, 128),
+    ],
 )
 def test_disabled_graph_startup_prepares_qsa_and_ple(
-    native_pd_hooks, monkeypatch, role, prefix_cache
+    native_pd_hooks, monkeypatch, role, prefix_cache, page_size
 ):
     from sglang.srt import runtime_context
     from sglang.srt.managers.scheduler import Scheduler
@@ -324,7 +338,12 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(pp_size=1)
     )
-    monkeypatch.setattr(bridge, "_server_args", lambda: SimpleNamespace(page_size=64))
+    monkeypatch.setattr(
+        runtime_context, "get_schedule", lambda: SimpleNamespace(page_size=page_size)
+    )
+    monkeypatch.setattr(
+        bridge, "_server_args", lambda: SimpleNamespace(page_size=page_size)
+    )
     monkeypatch.setattr(bridge, "_is_capturing", lambda: False)
 
     # Tiny CPU buffers go through the real Native QSA binding, PLE allocation,
@@ -366,8 +385,10 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
         ),
         torch_dtype=torch.bfloat16,
     )
-    kv = (torch.zeros(128, 1, 4), torch.zeros(128, 1, 4))
-    pool = SimpleNamespace(size=64, page_size=64, get_kv_buffer=lambda _: kv)
+    kv = (torch.zeros(2 * page_size, 1, 4), torch.zeros(2 * page_size, 1, 4))
+    pool = SimpleNamespace(
+        size=page_size, page_size=page_size, get_kv_buffer=lambda _: kv
+    )
     runner = object.__new__(ModelRunner)
     runner.model = wrapper
     runner.token_to_kv_pool = pool

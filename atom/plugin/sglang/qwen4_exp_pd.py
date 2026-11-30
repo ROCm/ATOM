@@ -53,6 +53,7 @@ def prepare_native_pd_buffers(runner):
         get_exec,
         get_memory,
         get_parallel,
+        get_schedule,
     )
 
     if get_disagg().disaggregation_mode == "null":
@@ -74,6 +75,13 @@ def prepare_native_pd_buffers(runner):
     if prefix_caching and not get_exec().mamba.enable_mamba_extra_buffer:
         raise ValueError(
             "Native Flash PD prefix caching requires --mamba-radix-cache-strategy extra_buffer"
+        )
+    # Native GDN exposes intermediate states at 64-token chunk boundaries.
+    # Other page sizes can make SGLang select a different recurrent-state row.
+    if prefix_caching and get_schedule().page_size != 64:
+        raise ValueError(
+            "Native Flash PD prefix caching with extra_buffer requires "
+            "--page-size 64; other page sizes can select the wrong GDN checkpoint row"
         )
     if prefix_caching and getattr(get_memory(), "enable_unified_memory", False):
         raise ValueError(
