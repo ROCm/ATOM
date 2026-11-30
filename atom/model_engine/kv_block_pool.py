@@ -70,6 +70,9 @@ class KVBlockPool(ABC):
     #: at any time, so its bytes have to stay as published.
     read_by_other_pools: bool = False
 
+    #: Latest metadata Apply that needs an owner device event at or after it.
+    owner_progress_stamp: int = 0
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -263,7 +266,7 @@ class KVPoolMemory(ABC):
         moves blocks itself needs this; one that does not ignores it.
         """
 
-    def writes_issued(self) -> None:
+    def writes_issued(self) -> int | None:
         """Every write of one forward into the pool has been issued.
 
         Called by the runner on the thread and stream it issues them on, once
@@ -271,6 +274,8 @@ class KVPoolMemory(ABC):
         device is done. A backend that lets another process read or fill
         blocks needs to know when they are, and this is where it can find out
         (a device event recorded here completes after every earlier write).
+        Also called before idle, after the scheduler's final metadata Apply.
+        Return the recorded event's progress stamp, or None for a local pool.
         """
 
     def close(self) -> None:

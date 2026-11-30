@@ -378,7 +378,9 @@ class UmbpL1Pool(KVBlockPool):
         # Stamped now, which is after every forward that could still be writing
         # these blocks was issued. UMBP leaves them alone until the runner's
         # device has caught up with this instant (`UmbpPoolMemory`).
-        self._client.apply(self.pool_id, kinds, slots, keys, time.monotonic_ns())
+        stamp = time.monotonic_ns()
+        self._client.apply(self.pool_id, kinds, slots, keys, stamp)
+        self.owner_progress_stamp = stamp
 
     # ---------------------------- allocation ------------------------------- #
     def _refill(self, need: int) -> bool:
@@ -752,7 +754,7 @@ class UmbpPoolMemory(KVPoolMemory):
         self._watcher: threading.Thread | None = None
         self._closed = False
 
-    def writes_issued(self) -> None:
+    def writes_issued(self) -> int | None:
         if self._closed or self._stopping.is_set():
             if self._native_memory is not None:
                 raise RuntimeError(f"UMBP pool {self.pool_id}: memory is closing")
@@ -776,6 +778,7 @@ class UmbpPoolMemory(KVPoolMemory):
             )
             self._watcher.start()
         self._wake.set()
+        return stamp
 
     def _report_progress(self) -> None:
         """Tell UMBP each time the device finishes another forward's writes."""
@@ -1057,6 +1060,10 @@ class UmbpBlockPool(KVBlockPool):
         # Asked of the pool, not of a block: a private block is this rank's
         # alone, but a prefix hit can run on into UMBP's part.
         return self.umbp.read_by_other_pools
+
+    @property
+    def owner_progress_stamp(self) -> int:
+        return self.umbp.owner_progress_stamp
 
     # ------------------------------- counts -------------------------------- #
     @property

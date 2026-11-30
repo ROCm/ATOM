@@ -599,12 +599,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The STATE slot travels as one slot-indexed region the connector
         # writes straight across (`src_slot * unit` to `dst_slot * unit`). The
         # consumer posts the write only once its device ran the in-flight step
-        # of the slot's previous tenant (`MooncakeConnector._post_write_requests`).
-        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        # of the slot's previous tenant.
+        from atom.kv_transfer.disaggregation.factory import (
+            KVConnectorFactory,
+            PD_TRANSFER_BACKENDS,
+        )
 
         states = self.cache.state_regions
         p_d = any(
-            name == "mooncake"
+            name in PD_TRANSFER_BACKENDS
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(

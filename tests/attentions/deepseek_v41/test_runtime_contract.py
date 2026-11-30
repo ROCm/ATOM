@@ -210,7 +210,7 @@ def test_unimplemented_modes_fail_before_loading(override):
         validate_runtime_config(runtime_config(**override))
 
 
-def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
+def test_supported_kv_transfers_are_admitted():
     validate_runtime_config(
         runtime_config(kv_transfer_config={"kv_connector": "lmcache_mp"})
     )
@@ -251,17 +251,11 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
-    for connector in ("lmcache_offload", "moriio"):
-        with pytest.raises(
-            ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-            "umbp_pool",
-        ):
-            validate_runtime_config(
-                runtime_config(kv_transfer_config={"kv_connector": connector})
-            )
-    # `multi` is admitted only as mooncake plus one offload tier.
-    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+    with pytest.raises(ValueError, match="KV transfer other than"):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={"kv_connector": "lmcache_offload"})
+        )
+    with pytest.raises(ValueError, match="multi: one supported P/D"):
         validate_runtime_config(
             runtime_config(kv_transfer_config={"kv_connector": "multi"})
         )
@@ -295,15 +289,21 @@ def replay_config(kv_transfer_config, **overrides):
 
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_mooncake_pd_runs_over_the_shared_umbp_pool(role):
-    mooncake = {"kv_connector": "mooncake", "kv_role": role}
-    validate_runtime_config(replay_config(multi_config(mooncake, UMBP_POOL)))
+@pytest.mark.parametrize("connector", ["mooncake", "moriio"])
+def test_pd_runs_over_the_shared_umbp_pool(role, connector):
+    pd = {
+        "kv_connector": connector,
+        "kv_role": role,
+        "protocol": "fabric",
+        "moriio_mode": "write",
+    }
+    validate_runtime_config(replay_config(multi_config(pd, UMBP_POOL)))
     # Either order names the same two legs.
-    validate_runtime_config(replay_config(multi_config(UMBP_POOL, mooncake)))
+    validate_runtime_config(replay_config(multi_config(UMBP_POOL, pd)))
     # As deployed: one DP-attention rank a GPU, each with its own pool.
     validate_runtime_config(
         replay_config(
-            multi_config(mooncake, UMBP_POOL),
+            multi_config(pd, UMBP_POOL),
             enable_dp_attention=True,
             parallel_config=SimpleNamespace(data_parallel_size=4),
         )
@@ -312,7 +312,7 @@ def test_mooncake_pd_runs_over_the_shared_umbp_pool(role):
     # another rank's blocks has no STATE but the one it replays.
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(
-            runtime_config(kv_transfer_config=multi_config(mooncake, UMBP_POOL))
+            runtime_config(kv_transfer_config=multi_config(pd, UMBP_POOL))
         )
 
 
@@ -340,11 +340,14 @@ def test_the_pd_leg_over_the_pool_keeps_its_explicit_role():
             {"kv_connector": "mooncake", "kv_role": "kv_producer"},
             {"kv_connector": "mooncake", "kv_role": "kv_producer"},
         ],
-        [{"kv_connector": "moriio", "kv_role": "kv_producer"}, UMBP_POOL],
+        [
+            {"kv_connector": "moriio", "kv_role": "kv_producer"},
+            {"kv_connector": "lmcache_mp"},
+        ],
     ],
 )
 def test_other_composites_with_the_pool_are_still_refused(connectors):
-    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+    with pytest.raises(ValueError, match="multi: one supported P/D"):
         validate_runtime_config(replay_config(multi_config(*connectors)))
 
 
@@ -980,13 +983,19 @@ def test_fp4ptpc_runs_only_tensor_parallel(override):
         validate_runtime_config(runtime_config(**{**fp4ptpc, **override}))
 
 
-def test_pd_store_requires_bounded_replay_for_the_offload_leaf():
+@pytest.mark.parametrize("connector", ["mooncake", "moriio"])
+def test_pd_store_requires_bounded_replay_for_the_offload_leaf(connector):
     from atom.models.deepseek_v41.config import validate_runtime_config
 
     transfer = {
         "kv_connector": "multi",
         "connectors": [
-            {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+            {
+                "kv_connector": connector,
+                "kv_role": "kv_producer",
+                "protocol": "fabric",
+                "moriio_mode": "write",
+            },
             {"kv_connector": "mooncake_store", "kv_role": "offload"},
         ],
     }
@@ -999,3 +1008,22 @@ def test_pd_store_requires_bounded_replay_for_the_offload_leaf():
             kv_cache_block_size=256,
         )
     )
+
+
+@pytest.mark.parametrize("override", [{"protocol": "rdma"}, {"moriio_mode": "read"}])
+def test_moriio_v41_rejects_unwired_transport_modes(override, monkeypatch):
+    monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+    transfer = {
+        "kv_connector": "moriio",
+        "kv_role": "kv_consumer",
+        "protocol": "fabric",
+        "moriio_mode": "write",
+    }
+    validate_runtime_config(runtime_config(kv_transfer_config=transfer))
+    with pytest.raises(ValueError, match="protocol=fabric and moriio_mode=write"):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={**transfer, **override})
+        )
+    monkeypatch.setenv("ATOM_MORIIO_MODE", "read")
+    with pytest.raises(ValueError, match="protocol=fabric and moriio_mode=write"):
+        validate_runtime_config(runtime_config(kv_transfer_config=transfer))
