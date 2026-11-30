@@ -5,8 +5,8 @@
 
 In pure-decode steps of ``MIN_ROWS``..``max_rows()`` rows (1-64: one aiter launch; 65-128 with an aiter that has the split
 chain: split-3 GEMM + reduce-insert, two launches) (TP4, NVFP4 K/V and index caches) a sparse attention layer's
-``qkv_proj`` runs only the MXFP8 activation quantizer (codes in the decode GEMM's (16, 16) tile layout, AITER-shuffled
-E8M0 scales), and the attention op's ``rope_cache`` runs aiter's one-launch ``qkv_chain_cooperative_insert`` (QKV MXFP8
+``qkv_proj`` runs only the MXFP8 activation quantizer (``per_group_quant_hip``: row-major e4m3 codes ``[m, K]`` and 1x32
+E8M0 scales ``[m, K/32]``, no relayout), and the attention op's ``rope_cache`` runs aiter's one-launch ``qkv_chain_cooperative_insert`` (QKV MXFP8
 GEMM + q / k / index RMSNorm + partial RoPE + NVFP4 K / V / index-K insert) on the parked codes. Both decisions are taken
 at run time inside the two custom ops (concrete row count and forward context) by the same predicate ``take``, so the
 compiled graph is the same for every row count; the codes travel from the linear to the attention op through
@@ -54,9 +54,11 @@ def enabled() -> bool:
 @functools.cache
 def _is_gfx950() -> bool:
     try:
-        from aiter.jit.utils.chip_info import get_gfx
+        # runtime dispatch gate -> the live GPU, not GPU_ARCHS (aiter's own guidance: use
+        # get_gfx_runtime for picking code paths; get_gfx follows the build arch)
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx() == "gfx950"
+        return get_gfx_runtime() == "gfx950"
     except Exception:  # noqa: BLE001
         # no GPU / aiter probe failure: keep the existing path
         return False
@@ -372,8 +374,8 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     kv = torch.zeros((1, 2, 128, 72), dtype=torch.uint8, device=dev)
     idx = torch.zeros((1, 128, 72), dtype=torch.uint8, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
-    # one row per code tier: the one-launch chain's four 16-row code tiles (16 / 32 / 48 / 64 codes, from m = 1 / 17 / 33 / 49)
-    # and, with the split chain, its three 65-128 row configs (80 / 96 / 128 rows of codes), which compile separately
+    # representative row counts across the window so the common configs compile at load (outside graph capture):
+    # the one-launch coop chain (1-64) and, with the split chain, its 65-128 configs
     for m in (MIN_ROWS, 17, 33, 49) + ((65, 81, 97) if split_available() else ()):
         codes, scales = _front_quant(
             torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
