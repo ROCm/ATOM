@@ -181,3 +181,55 @@ def test_mux_defaults_are_libx264s(tmp_path):
     data = open(path, "rb").read()
     sei = data[data.find(b"x264 - core ") :][:4096]
     assert b"crf=23.0" in sei and b"subme=7" in sei
+
+
+def _h3_pipelines_module():
+    """The tiny-DiT pipeline builder from test_h3_pipelines, loaded by path."""
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).with_name("test_h3_pipelines.py")
+    spec = importlib.util.spec_from_file_location("_h3_pipelines_for_vgx", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_sync_free_loop_is_bit_exact(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    h3p = _h3_pipelines_module()
+    outs = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("ATOM_H3_SYNC_FREE_LOOP", flag)
+        pipe, batch, job, _ = h3p.build_t2va_pipeline(tmp_path / f"sf{flag}", steps=4)
+        with torch.no_grad():
+            pipe.forward(batch)
+        outs.append(
+            (
+                batch.require("denoised_video").clone(),
+                batch.require("denoised_audio").clone(),
+            )
+        )
+        assert job.current_step == 3
+    assert torch.equal(outs[0][0], outs[1][0])
+    assert torch.equal(outs[0][1], outs[1][1])
+
+
+def test_sync_free_loop_still_catches_non_finite(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    h3p = _h3_pipelines_module()
+    monkeypatch.setenv("ATOM_H3_SYNC_FREE_LOOP", "1")
+    pipe, batch, _job, _ = h3p.build_t2va_pipeline(tmp_path / "nan", steps=3)
+    dit = pipe.component("transformer")
+    real_forward = dit.forward
+
+    def nan_forward(**kwargs):
+        video, audio = real_forward(**kwargs)
+        return video * float("nan"), audio
+
+    monkeypatch.setattr(dit, "forward", nan_forward)
+    with torch.no_grad(), pytest.raises(ValueError, match="non-finite"):
+        pipe.forward(batch)
+    from atom.diffusion.models.minimax_h3.denoise import _DEFERRED
+
+    assert _DEFERRED.active is False  # reset even on failure

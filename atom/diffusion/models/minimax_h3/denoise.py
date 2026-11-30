@@ -97,7 +97,29 @@ def _report_step_times(events: list) -> None:
     )
 
 
+class _DeferredChecks:
+    """Per-step checks without a device sync per step (sync-free loop).
+
+    While ``active``, finiteness checks AND into one on-device flag that the
+    loop reads once at the end, and per-step timestep checks are skipped
+    because the loop validated the whole schedule on host floats up front.
+    The safety net stays; only its ~12 blocking reads per step go.
+    """
+
+    active: bool = False
+    flag: torch.Tensor | None = None
+    names: set = set()
+
+
+_DEFERRED = _DeferredChecks()
+
+
 def _check_finite(t: torch.Tensor, name: str) -> None:
+    if _DEFERRED.active:
+        ok = torch.isfinite(t).all()
+        _DEFERRED.flag = ok if _DEFERRED.flag is None else (_DEFERRED.flag & ok)
+        _DEFERRED.names.add(name)
+        return
     if not bool(torch.isfinite(t).all().item()):
         raise ValueError(f"{name} must be finite")
 
@@ -107,6 +129,8 @@ def _check_unit_timestep(t: torch.Tensor, name: str) -> None:
         raise TypeError(f"{name} must be a torch.Tensor")
     if not torch.is_floating_point(t):
         raise ValueError(f"{name} must be floating point")
+    if _DEFERRED.active:
+        return  # the schedule was range-checked up front on host floats
     _check_finite(t, name)
     if bool(((t < 0) | (t > 1)).any().item()):
         raise ValueError(f"{name} must lie in [0, 1]")
@@ -132,6 +156,8 @@ def _check_timestep_sigma_pair(
     """
     _check_unit_timestep(timestep, f"{name}_timestep")
     sigma = _check_sigma(sigma_curr, f"{name}_sigma_curr")
+    if _DEFERRED.active:
+        return sigma  # sigma == 1 - t was checked for every step up front
     expected = 1.0 - timestep.detach().to(dtype=torch.float32)
     if not torch.allclose(
         torch.full_like(expected, sigma), expected, rtol=1e-5, atol=1e-5
@@ -401,97 +427,176 @@ def run_denoise_loop(
     )
 
     num_steps = len(video_sigmas) - 1
+    # Sync-free loop (ATOM_H3_SYNC_FREE_LOOP=1): every per-step host<->device
+    # round trip moves before the loop -- the timestep conditioning (whose
+    # torch.unique syncs), the request-static tensors (pageable .to(device)
+    # copies queue behind the kernels), the timestep tensors, and the schedule
+    # checks (validated once on host floats). Same tensors, same math; the GPU
+    # no longer drains between steps while Python launches the next one.
+    sync_free = os.environ.get("ATOM_H3_SYNC_FREE_LOOP", "0") == "1"
+    if sync_free:
+        for s_ in range(num_steps):
+            for sig, nxt, nm in (
+                (video_sigmas[s_], video_sigmas[s_ + 1], "video"),
+                (audio_sigmas[s_], audio_sigmas[s_ + 1], "audio"),
+            ):
+                t_ = 1.0 - float(sig)
+                if not (math.isfinite(t_) and 0.0 <= t_ <= 1.0):
+                    raise ValueError(f"{nm} timestep {t_} outside [0, 1] at step {s_}")
+                _check_sigma(sig, f"{nm}_sigma_curr")
+                _check_sigma(nxt, f"{nm}_sigma_next")
+        conds = [
+            build_timestep_conditioning(
+                token_tags=token_tags,
+                img_pos=img_pos,
+                audio_pos=audio_pos,
+                video_timestep=1.0 - video_sigmas[s_],
+                audio_timestep=1.0 - audio_sigmas[s_],
+                cond_pos=cond_pos,
+                cond_audio_pos=cond_audio_pos,
+                device=device,
+            )
+            for s_ in range(num_steps)
+        ]
+        v_ts = [
+            torch.tensor([1.0 - video_sigmas[s_]], dtype=torch.float32, device=device)
+            for s_ in range(num_steps)
+        ]
+        a_ts = [
+            torch.tensor([1.0 - audio_sigmas[s_]], dtype=torch.float32, device=device)
+            for s_ in range(num_steps)
+        ]
+        img_position_ids_dev = img_position_ids.to(device)
+        update_mask_dev = packed["update_mask"].to(device)
+        text_pos_dev = packed["text_pos"].to(device)
+        refiner_cu = torch.tensor(
+            [0, refined_prompt_embeds_length], dtype=torch.int32, device=device
+        )
+        _DEFERRED.active, _DEFERRED.flag, _DEFERRED.names = True, None, set()
+
     step_events: list | None = [] if _step_timing_enabled(device) else None
-    for step in range(num_steps):
-        if step_events is not None:
-            step_events.append(torch.cuda.Event(enable_timing=True))
-            step_events[-1].record()
-        v_sig, v_next = video_sigmas[step], video_sigmas[step + 1]
-        a_sig, a_next = audio_sigmas[step], audio_sigmas[step + 1]
-        v_t, a_t = 1.0 - v_sig, 1.0 - a_sig
+    try:
+        for step in range(num_steps):
+            if step_events is not None:
+                step_events.append(torch.cuda.Event(enable_timing=True))
+                step_events[-1].record()
+            v_sig, v_next = video_sigmas[step], video_sigmas[step + 1]
+            a_sig, a_next = audio_sigmas[step], audio_sigmas[step + 1]
+            v_t, a_t = 1.0 - v_sig, 1.0 - a_sig
 
-        unique_t, inverse, combined = build_timestep_conditioning(
-            token_tags=token_tags,
-            img_pos=img_pos,
-            audio_pos=audio_pos,
-            video_timestep=v_t,
-            audio_timestep=a_t,
-            cond_pos=cond_pos,
-            cond_audio_pos=cond_audio_pos,
-            device=device,
-        )
+            if sync_free:
+                unique_t, inverse, combined = conds[step]
+            else:
+                unique_t, inverse, combined = build_timestep_conditioning(
+                    token_tags=token_tags,
+                    img_pos=img_pos,
+                    audio_pos=audio_pos,
+                    video_timestep=v_t,
+                    audio_timestep=a_t,
+                    cond_pos=cond_pos,
+                    cond_audio_pos=cond_audio_pos,
+                    device=device,
+                )
 
-        x, audio_x = scatter_rows_into_packed(
-            video_rows=(
-                torch.cat((cond_rows, video_rows), dim=0)
-                if cond_rows is not None
-                else video_rows
-            ),
-            audio_rows=(
-                torch.cat((cond_audio_rows, audio_rows), dim=0)
-                if cond_audio_rows is not None
-                else audio_rows
-            ),
-            img_pos=img_pos,
-            audio_pos=audio_pos,
-            seq_len=seq_len,
-        )
-
-        dit_kwargs = dict(
-            x=x,
-            audio_x=audio_x,
-            img_position_ids=img_position_ids.to(device),
-            unique_timesteps=unique_t,
-            inverse_indices=inverse,
-            block_combined_indices=combined[row_start:row_stop],
-            update_mask=packed["update_mask"].to(device),
-            prompt_embeds=prompt_embeds,
-            refined_prompt_embeds_length=refined_prompt_embeds_length,
-            rope_cache=rope_cache,
-            packed_seq_params={
-                "cu_seqlens_q": cu_seqlens,
-                "max_seqlen_q": max_seqlen,
-                # Where trailing alignment padding starts; lets attention drop
-                # a workgroup plane it would otherwise launch for dead rows.
-                "used_len": packed.get("used_len"),
-            },
-            refiner_packed_seq_params={
-                "cu_seqlens_q": torch.tensor(
-                    [0, refined_prompt_embeds_length], dtype=torch.int32, device=device
+            x, audio_x = scatter_rows_into_packed(
+                video_rows=(
+                    torch.cat((cond_rows, video_rows), dim=0)
+                    if cond_rows is not None
+                    else video_rows
                 ),
-                "max_seqlen_q": refined_prompt_embeds_length,
-            },
-            local_embedding_layout=layout,
-            img_pos_info={"position_ids": img_pos},
-            audio_pos_info={"position_ids": audio_pos},
-            text_pos_info={"position_ids": packed["text_pos"].to(device)},
-            img_pos_for_infer_output_info={"position_ids": output_img_pos},
-            skip_mask_out_condition=True,
-        )
-        pred_video, pred_audio = _dit_call(
-            dit, dit_kwargs, step=step, rank_slice=rank_slice
-        )
+                audio_rows=(
+                    torch.cat((cond_audio_rows, audio_rows), dim=0)
+                    if cond_audio_rows is not None
+                    else audio_rows
+                ),
+                img_pos=img_pos,
+                audio_pos=audio_pos,
+                seq_len=seq_len,
+            )
 
-        if n_cond_audio:
-            # The DiT predicts the reference audio rows too; drop them rather
-            # than stepping them, or the references drift as the sample evolves.
-            pred_audio = pred_audio[n_cond_audio:]
+            dit_kwargs = dict(
+                x=x,
+                audio_x=audio_x,
+                img_position_ids=(
+                    img_position_ids_dev if sync_free else img_position_ids.to(device)
+                ),
+                unique_timesteps=unique_t,
+                inverse_indices=inverse,
+                block_combined_indices=combined[row_start:row_stop],
+                update_mask=(
+                    update_mask_dev if sync_free else packed["update_mask"].to(device)
+                ),
+                prompt_embeds=prompt_embeds,
+                refined_prompt_embeds_length=refined_prompt_embeds_length,
+                rope_cache=rope_cache,
+                packed_seq_params={
+                    "cu_seqlens_q": cu_seqlens,
+                    "max_seqlen_q": max_seqlen,
+                    # Where trailing alignment padding starts; lets attention drop
+                    # a workgroup plane it would otherwise launch for dead rows.
+                    "used_len": packed.get("used_len"),
+                },
+                refiner_packed_seq_params={
+                    "cu_seqlens_q": (
+                        refiner_cu
+                        if sync_free
+                        else torch.tensor(
+                            [0, refined_prompt_embeds_length],
+                            dtype=torch.int32,
+                            device=device,
+                        )
+                    ),
+                    "max_seqlen_q": refined_prompt_embeds_length,
+                },
+                local_embedding_layout=layout,
+                img_pos_info={"position_ids": img_pos},
+                audio_pos_info={"position_ids": audio_pos},
+                text_pos_info={
+                    "position_ids": (
+                        text_pos_dev if sync_free else packed["text_pos"].to(device)
+                    )
+                },
+                img_pos_for_infer_output_info={"position_ids": output_img_pos},
+                skip_mask_out_condition=True,
+            )
+            pred_video, pred_audio = _dit_call(
+                dit, dit_kwargs, step=step, rank_slice=rank_slice
+            )
 
-        video_rows, audio_rows = scheduler.step(
-            visual_latent=video_rows,
-            audio_latent=audio_rows,
-            noise_pred_visual=pred_video.to(video_rows.dtype),
-            noise_pred_audio=pred_audio.to(audio_rows.dtype),
-            video_timestep=torch.tensor([v_t], dtype=torch.float32, device=device),
-            audio_timestep=torch.tensor([a_t], dtype=torch.float32, device=device),
-            video_sigma_curr=v_sig,
-            video_sigma_next=v_next,
-            audio_sigma_curr=a_sig,
-            audio_sigma_next=a_next,
-        )
+            if n_cond_audio:
+                # The DiT predicts the reference audio rows too; drop them rather
+                # than stepping them, or the references drift as the sample evolves.
+                pred_audio = pred_audio[n_cond_audio:]
 
-        if progress is not None:
-            progress(step + 1, num_steps)
+            video_rows, audio_rows = scheduler.step(
+                visual_latent=video_rows,
+                audio_latent=audio_rows,
+                noise_pred_visual=pred_video.to(video_rows.dtype),
+                noise_pred_audio=pred_audio.to(audio_rows.dtype),
+                video_timestep=(
+                    v_ts[step]
+                    if sync_free
+                    else torch.tensor([v_t], dtype=torch.float32, device=device)
+                ),
+                audio_timestep=(
+                    a_ts[step]
+                    if sync_free
+                    else torch.tensor([a_t], dtype=torch.float32, device=device)
+                ),
+                video_sigma_curr=v_sig,
+                video_sigma_next=v_next,
+                audio_sigma_curr=a_sig,
+                audio_sigma_next=a_next,
+            )
+
+            if progress is not None:
+                progress(step + 1, num_steps)
+    finally:
+        if sync_free:
+            flag, names = _DEFERRED.flag, sorted(_DEFERRED.names)
+            _DEFERRED.active, _DEFERRED.flag, _DEFERRED.names = False, None, set()
+    if sync_free and flag is not None and not bool(flag.item()):
+        raise ValueError(f"non-finite values in the denoise loop (checked: {names})")
 
     if step_events is not None:
         step_events.append(torch.cuda.Event(enable_timing=True))
