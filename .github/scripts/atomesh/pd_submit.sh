@@ -321,6 +321,14 @@ if [[ "${SLURM_SUBMIT_RUNNER}" == "atomesh-cicd-mi350" || "${SLURM_SUBMIT_RUNNER
 fi
 source "${REPO_ROOT}/.github/scripts/slurm_submit_helpers.sh"
 detect_slurm_backend
+# sbatch (default): submit a scheduler job. held: run on nodes the team already
+# holds, under a GPU pool lease and over ssh (pd_held_submit.sh), for sites
+# whose QOS node limit is used up by hold jobs.
+ATOMESH_SUBMIT_MODE="${ATOMESH_SUBMIT_MODE:-sbatch}"
+case "${ATOMESH_SUBMIT_MODE}" in
+  sbatch|held) ;;
+  *) echo "ERROR: ATOMESH_SUBMIT_MODE must be sbatch or held, got '${ATOMESH_SUBMIT_MODE}'" >&2; exit 2 ;;
+esac
 
 echo "=== ATOMesh benchmark cell ==="
 echo "cell=${ATOMESH_CELL_ID}"
@@ -330,6 +338,7 @@ echo "nodes=${NODE_LIST}"
 echo "slurm_account=${SLURM_ACCOUNT:-default}"
 echo "slurm_partition=${SLURM_PARTITION:-default}"
 echo "slurm_qos=${SLURM_QOS:-default}"
+echo "submit_mode=${ATOMESH_SUBMIT_MODE}"
 echo "isl=${ISL_LIST} osl=${OSL} concurrency=${CONC_LIST}"
 echo "slurm_job_name=${SLURM_JOB_NAME}"
 echo "log_root=${LOG_ROOT}"
@@ -360,7 +369,7 @@ mkdir -p "${LOG_ROOT}"
 # Slurm job never starts or dies before copying anything back.
 printf '%s\n' "${LOG_ROOT}" > "${RESULT_DIR}/${ATOMESH_CELL_ID}.log-root"
 
-if ! command -v sbatch >/dev/null 2>&1; then
+if [[ "${ATOMESH_SUBMIT_MODE}" != "held" ]] && ! command -v sbatch >/dev/null 2>&1; then
   echo "ERROR: sbatch not found; use --dry-run on non-Slurm runners" >&2
   echo "PATH=${PATH}" >&2
   echo "host=$(hostname) user=${CURRENT_USER}" >&2
@@ -530,6 +539,11 @@ GPU_BUSY_WAIT_SECONDS="${ATOMESH_GPU_BUSY_WAIT_SECONDS:-300}"
 gpu_busy_attempt=0
 declare -A gpu_busy_nodes=()
 while true; do
+  if [[ "${ATOMESH_SUBMIT_MODE}" == "held" ]]; then
+    source "${REPO_ROOT}/.github/scripts/atomesh/pd_held_submit.sh"
+    held_submit || exit $?
+    break
+  fi
   submit_and_monitor_slurm_job
   [[ "${SLURM_SUBMIT_RUNNER}" == "atomesh-cicd-mi350" && -n "${NODE_LIST}" ]] || break
   busy_dir="${LOG_ROOT}/slurm_job-${JOB_ID}/gpu-busy"
@@ -563,7 +577,7 @@ done
 
 # Preserve the raw scheduler result and reconcile only a fully completed Spur
 # workload. monitor_slurm_job above must still wait for scheduler termination.
-if [[ "${USES_SPUR_CONTROLLER}" == "1" ]]; then
+if [[ "${USES_SPUR_CONTROLLER}" == "1" || "${ATOMESH_SUBMIT_MODE}" == "held" ]]; then
   set +e
   python3 "${REPO_ROOT}/.github/scripts/atomesh/pd_job_result.py" resolve \
     --run-dir "${SLURM_STATUS_DIR}" --job-id "${JOB_ID}" \

@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""ATOMESH_SUBMIT_MODE=held: workers start over ssh under a pool lease, no sbatch."""
+
+import os
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+HELD = ROOT / ".github/scripts/atomesh/pd_held_submit.sh"
+HELPERS = ROOT / ".github/scripts/slurm_submit_helpers.sh"
+WORKFLOW = ROOT / ".github/workflows/atomesh-benchmark.yaml"
+TEMPLATE = ROOT / ".github/workflows/atomesh-benchmark-tmpl.yaml"
+
+# ssh runs the remote command here, as the named host; gpool logs its calls.
+FAKE_SSH = """
+#!/usr/bin/env bash
+while [[ "$1" == -* ]]; do
+  if [[ "$1" == "-o" ]]; then shift 2; else shift; fi
+done
+host="$1"; shift
+[[ " ${UNREACHABLE:-} " == *" ${host} "* ]] && exit 255
+FAKE_HOST="${host}" exec bash -c "$*"
+"""
+FAKE_IP = """
+#!/usr/bin/env bash
+echo "1.1.1.1 via 10.0.0.254 dev eth0 src 10.0.0.${FAKE_HOST##*g} uid 0"
+"""
+FAKE_GPOOL = """
+#!/usr/bin/env bash
+echo "$*" >> "${GPOOL_CALLS}"
+case "$1" in
+  status) cat "${GPOOL_STATUS}" ;;
+  acquire) [[ "${GPOOL_REFUSE:-0}" == 1 ]] && { echo "gpool: timed out"; exit 2; }
+           echo "GRANTED Labc123"; echo "  pit2-p03-g01  GPUs 0-7" ;;
+  release) exit 0 ;;
+esac
+"""
+FAKE_JOB = """
+#!/usr/bin/env bash
+set -euo pipefail
+run_dir="${LOG_ROOT}/slurm_job-${SPUR_JOB_ID}"
+case "$1" in
+  --spur-preflight)
+    echo "preflight ${FAKE_HOST} rank=${SPUR_TASK_OFFSET} kill=${ATOMESH_KILL_GPU_HOLDERS}"
+    if [[ " ${BUSY:-} " == *" ${FAKE_HOST} "* ]]; then
+      mkdir -p "${run_dir}/gpu-busy"; touch "${run_dir}/gpu-busy/${FAKE_HOST}"; exit 1
+    fi ;;
+  --spur-worker)
+    echo "worker ${FAKE_HOST} rank=${SPUR_TASK_OFFSET} peers=${SPUR_PEER_NODES} nodes=${SPUR_NODELIST} cell=${ATOMESH_CELL_ID} extra=${CELL_EXTRA}"
+    [[ "${FAIL_RANK:-}" == "${SPUR_TASK_OFFSET}" ]] && exit 7
+    exit 0 ;;
+esac
+"""
+DRIVER = """
+set -euo pipefail
+REPO_ROOT="{root}"; JOB_SCRIPT="{job}"
+export RESULT_DIR="{tmp}/results" LOG_ROOT="{tmp}/logs" ATOMESH_CELL_ID=cell-a NUM_NODES=2
+export SLURM_TIME_LIMIT=06:00:00 CELL_EXTRA="two words 'quoted'"
+export NODE_LIST="${{NODE_LIST-pit2-p03-g01,pit2-p03-g02}}"
+mkdir -p "${{RESULT_DIR}}" "${{LOG_ROOT}}"
+IFS=',' read -r -a NODE_ARRAY <<< "${{NODE_LIST}}"
+SLURM_JOB_ACTIVE=0
+source "{helpers}"
+source "{held}"
+rc=0; held_submit || rc=$?
+echo "RESULT rc=${{rc}} state=${{SLURM_STATE:-none}} job_rc=${{SBATCH_RC:-none}}"
+"""
+
+
+class HeldSubmitTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for name, body in (("ssh", FAKE_SSH), ("ip", FAKE_IP), ("gpool", FAKE_GPOOL)):
+            tool = self.bin / name
+            tool.write_text(textwrap.dedent(body).lstrip())
+            tool.chmod(0o755)
+        self.job = self.tmp / "job.sh"
+        self.job.write_text(textwrap.dedent(FAKE_JOB).lstrip())
+        self.calls = self.tmp / "gpool.calls"
+        self.calls.write_text("")
+        self.status = self.tmp / "gpool.status"
+        self.status.write_text(
+            "NODE  HOLD  HOLD ENDS  GPUs  STATUS\n"
+            "g01   a     11-30 06:00+  0-7   free\n"
+            "g02   a     11-30 06:00+  0-7   free\n"
+        )
+
+    def run_held(self, **env):
+        driver = DRIVER.format(
+            root=ROOT, job=self.job, tmp=self.tmp, helpers=HELPERS, held=HELD
+        )
+        full_env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "ATOMESH_GPOOL_BIN": str(self.bin / "gpool"),
+            "GPOOL_CALLS": str(self.calls),
+            "GPOOL_STATUS": str(self.status),
+            **env,
+        }
+        return subprocess.run(
+            ["bash", "-c", driver],
+            check=False,
+            env=full_env,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+
+    def gpool_calls(self):
+        return [line.split()[0] for line in self.calls.read_text().splitlines()]
+
+    def test_workers_run_on_each_node_under_one_lease(self):
+        result = self.run_held()
+        out = result.stdout
+        self.assertIn("RESULT rc=0 state=COMPLETED job_rc=0", out, result.stderr)
+        self.assertIn(
+            "[held:0] worker pit2-p03-g01 rank=0 peers=10.0.0.01,10.0.0.02 "
+            "nodes=pit2-p03-g01,pit2-p03-g02 cell=cell-a extra=two words 'quoted'",
+            out,
+        )
+        self.assertIn("[held:1] worker pit2-p03-g02 rank=1", out)
+        # A held run never kills what holds the GPUs.
+        self.assertIn("preflight pit2-p03-g01 rank=0 kill=0", out)
+        self.assertEqual(self.gpool_calls(), ["status", "acquire", "release"])
+        acquire = self.calls.read_text().splitlines()[1]
+        self.assertIn("-n 2 -g 8 --node g01,g02 -t 240m", acquire)
+
+    def test_a_failed_rank_fails_the_cell_and_the_lease_is_released(self):
+        result = self.run_held(FAIL_RANK="1")
+        self.assertIn("RESULT rc=0 state=FAILED job_rc=7", result.stdout, result.stderr)
+        self.assertEqual(self.gpool_calls()[-1], "release")
+
+    def test_busy_gpus_stop_the_cell_before_any_worker(self):
+        result = self.run_held(BUSY="pit2-p03-g02")
+        self.assertIn("state=FAILED", result.stdout, result.stderr)
+        self.assertNotIn("worker pit2-p03", result.stdout)
+        self.assertEqual(self.gpool_calls()[-1], "release")
+
+    def test_no_lease_no_run(self):
+        result = self.run_held(GPOOL_REFUSE="1")
+        self.assertIn("RESULT rc=1", result.stdout, result.stderr)
+        self.assertNotIn("preflight", result.stdout)
+
+    def test_nodes_their_owner_excluded_from_the_pool_take_no_lease(self):
+        self.status.write_text(
+            "g01   a   11-30 06:00+        excluded: a: exclusive\n"
+            "g02   a   11-30 06:00+        excluded: a: exclusive\n"
+        )
+        result = self.run_held()
+        self.assertIn("RESULT rc=0 state=COMPLETED", result.stdout, result.stderr)
+        self.assertEqual(self.gpool_calls(), ["status"])
+
+    def test_pool_and_excluded_nodes_are_not_mixed(self):
+        self.status.write_text(
+            "g01   a   11-30 06:00+  0-7   free\n"
+            "g02   a   11-30 06:00+        excluded: a: exclusive\n"
+        )
+        result = self.run_held()
+        self.assertIn("RESULT rc=2", result.stdout, result.stderr)
+        self.assertNotIn("worker", result.stdout)
+
+    def test_every_rank_needs_a_named_node(self):
+        result = self.run_held(NODE_LIST="pit2-p03-g01")
+        self.assertIn("RESULT rc=2", result.stdout, result.stderr)
+        self.assertEqual(self.gpool_calls(), [])
+
+    def test_the_workflow_offers_the_mode_and_keeps_kills_off_in_it(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        mode = workflow[True]["workflow_dispatch"]["inputs"]["atomesh_submit_mode"]
+        self.assertEqual(mode["default"], "sbatch")
+        self.assertEqual(mode["options"], ["sbatch", "held"])
+        template = TEMPLATE.read_text()
+        self.assertIn("ATOMESH_SUBMIT_MODE: ${{ inputs.submit_mode }}", template)
+        self.assertIn("inputs.submit_mode != 'held' && '1' || '0'", template)
+
+
+if __name__ == "__main__":
+    unittest.main()
