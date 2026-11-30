@@ -2310,6 +2310,12 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         return 0, False
 
+    def receive_rewrites_prefix(self, seq: Sequence) -> bool:
+        # A receive pairs the request's whole block table with the producer's
+        # and writes all of it, the blocks of a cached prefix included.
+        params = seq.kv_transfer_params or {}
+        return not self.is_producer and bool(params.get("do_remote_prefill"))
+
     def build_connector_meta(self) -> ConnectorMetadata:
         """Build a metadata snapshot of pending receive requests.
 

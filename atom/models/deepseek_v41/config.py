@@ -431,10 +431,20 @@ def validate_runtime_config(config):
             # In-process offload reads SLOT codecs this runtime does not publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
-            # like the Store; it provides the pool, so it stands alone.
+            # like the Store. It provides the pool and moves nothing a request
+            # waits for, so it runs alone or under the MoRI-IO P/D leg, on
+            # either side: a producer's prefill takes a prefix another rank
+            # holds from the pool and replays the STATE; a consumer receives
+            # its PAGEs and its STATE slot whole and takes no prefix from the
+            # pool (`BlockManager._lands_whole_in_shared_pool`). Mooncake P/D
+            # over the pool stays refused: a receive into a pool other pools
+            # read has to say what it writes over
+            # (`KVConnectorSchedulerBase.receive_rewrites_prefix`), and only
+            # the MoRI-IO leg does.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
-                "moriio or umbp_pool (multi: mooncake plus one offload tier)"
+                "moriio or umbp_pool (multi: mooncake plus one offload tier, "
+                "or moriio plus umbp_pool)"
             ),
             names is None
             or any(
@@ -451,7 +461,11 @@ def validate_runtime_config(config):
             or (
                 is_multi
                 and names
-                not in (["lmcache_mp", "mooncake"], ["mooncake", "mooncake_store"])
+                not in (
+                    ["lmcache_mp", "mooncake"],
+                    ["mooncake", "mooncake_store"],
+                    ["moriio", "umbp_pool"],
+                )
             ),
         ),
         (
