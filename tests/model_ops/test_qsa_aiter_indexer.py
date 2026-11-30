@@ -609,6 +609,56 @@ def test_prefill_padding_is_inert(device, count):
     h.check(out, current[:count], 0, count, padding=8 - count)
 
 
+def test_prefill_layout_reuse_refreshes_request_addresses(device):
+    """Reusing a length layout must never reuse another request's cache slots."""
+    queries, prefixes = (5, 0, 8), (0, 64, 16)
+    logical = torch.tensor([0, 1, 2, 3, 4, *range(16, 24)], device=device)
+    owners = torch.tensor([0] * 5 + [2] * 8, dtype=torch.int32, device=device)
+    table = torch.arange(64, 64 + 8 * 256, dtype=torch.int32, device=device).view(
+        8, 256
+    )
+
+    def build(requests, table):
+        ids = torch.tensor(requests, dtype=torch.int32, device=device)
+        slots = table[ids[owners.long()].long(), logical].long()
+        qsa = SimpleNamespace(
+            slot_mapping=slots, logical_positions=logical, token_to_req=owners
+        )
+        return ai.prefill_metadata(qsa, ids, table, queries, prefixes), slots
+
+    first, slots0 = build([2, 0, 5], table)
+    second, slots1 = build([4, 0, 1], table + 2048)
+    for md, slots, request in ((first, slots0, 2), (second, slots1, 4)):
+        assert md.member_rows.tolist() == [0, 5, 9]
+        assert md.group_sequences.tolist() == [0, 2, 2]
+        assert md.group_ends.tolist() == [3, 19, 23]
+        torch.testing.assert_close(md.write_locs, (slots[[3, 8, 12]] // 4).int())
+        assert md.state_slots.tolist() == [0, 1, 2, 3, request * 8 + 4, *range(8)]
+    assert first.member_rows.data_ptr() == second.member_rows.data_ptr()
+    assert not torch.equal(first.token_slot_table, second.token_slot_table)
+    assert not torch.equal(first.write_locs, second.write_locs)
+    # Eviction may release the cache's reference, not a live forward's views.
+    for n in range(20, 32):
+        ai._prefill_group_layout(
+            (n,), (0,), device, torch.cuda.current_stream().cuda_stream
+        )
+    assert ai._prefill_group_layout.cache_info().currsize <= 8
+    assert first.member_rows.tolist() == [0, 5, 9]
+    assert first.group_ends.tolist() == [3, 19, 23]
+
+
+def test_prefill_layout_upload_is_private_to_its_stream(device):
+    current = torch.cuda.current_stream(device)
+    a = ai._prefill_group_layout((7,), (64,), device, current.cuda_stream)
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        b = ai._prefill_group_layout((7,), (64,), device, stream.cuda_stream)
+    current.wait_stream(stream)
+    assert a[1].data_ptr() != b[1].data_ptr()
+    for left, right in zip(a, b):
+        torch.testing.assert_close(left, right)
+
+
 def test_bridge_refreshes_complete_indexer_graph_metadata(device, monkeypatch):
     from atom.plugin.sglang import qwen4_exp_bridge as bridge
 

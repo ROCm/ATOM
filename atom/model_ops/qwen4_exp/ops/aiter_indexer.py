@@ -7,6 +7,7 @@ import functools
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -121,33 +122,53 @@ class PrefillMetadata:
         return self
 
 
+@functools.lru_cache(maxsize=8)
+def _prefill_group_layout(queries, prefixes, device, stream):
+    """Immutable group metadata, shared only by calls on the same stream."""
+    query = np.asarray(queries, dtype=np.int64)
+    prefix = np.asarray(prefixes, dtype=np.int64)
+    counts = query // 4
+    groups = int(counts.sum())
+    owner = np.repeat(np.arange(len(query), dtype=np.int64), counts)
+    first = (np.arange(groups, dtype=np.int64) - (counts.cumsum() - counts)[owner]) * 4
+    # Views into one upload; no device scatter or request-owned addresses.
+    host = torch.empty(
+        len(query) + 3 * groups, dtype=torch.int64, device="cpu", pin_memory=True
+    )
+    packed = host.numpy()
+    packed[: len(query)] = query + prefix
+    packed[len(query) : len(query) + groups] = (query.cumsum() - query)[owner] + first
+    packed[len(query) + groups : len(query) + 2 * groups] = owner
+    packed[len(query) + 2 * groups :] = prefix[owner] + first + 3
+    uploaded = host.to(device, non_blocking=True)
+    return uploaded.split((len(query), groups, groups, groups))
+
+
 def prefill_metadata(qsa, req_pool_indices, req_to_token, queries, prefixes):
     queries, prefixes = tuple(queries), tuple(prefixes)
     if len(queries) != len(prefixes) or any(p % 4 for p in prefixes):
         raise ValueError("AITER QSA prefill needs prefixes aligned to four tokens")
+    if any(q < 0 or p < 0 for q, p in zip(queries, prefixes)):
+        raise ValueError("AITER QSA prefill lengths must be nonnegative")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Build AITER QSA prefill metadata before graph capture")
     lengths = tuple(q + p for q, p in zip(queries, prefixes))
     rows = sum(queries)
     device = qsa.slot_mapping.device
+    seq_lens, members, sequences, ends = _prefill_group_layout(
+        queries, prefixes, device, torch.cuda.current_stream(device).cuda_stream
+    )
     logical = qsa.logical_positions[:rows].contiguous()
     batch_ids = qsa.token_to_req[:rows].long()
     requests = req_pool_indices[: len(queries)].long()
     row_requests = requests[batch_ids]
-    row_lengths = torch.tensor(lengths, dtype=torch.int64, device=device)[batch_ids]
+    row_lengths = seq_lens[batch_ids]
     # Completed groups read raw keys directly from this QK batch. Only its
     # incomplete tail must survive in the request ring; other rows use dump 0.
     pending = logical >= row_lengths // 4 * 4
     state_slots = torch.where(
         pending, row_requests * RING_SLOTS + logical % RING_SLOTS, logical % RING_SLOTS
     )
-    first_rows, sequences, ends = [], [], []
-    offset = 0
-    for batch, (query, prefix) in enumerate(zip(queries, prefixes)):
-        for first in range(0, query - 3, 4):
-            first_rows.append(offset + first)
-            sequences.append(batch)
-            ends.append(prefix + first + 3)
-        offset += query
-    members = torch.tensor(first_rows, dtype=torch.int64, device=device)
     writes = (qsa.slot_mapping[members + 3] // 4).to(torch.int32)
     table = (
         req_to_token[:, : max(lengths, default=0)]
@@ -158,8 +179,8 @@ def prefill_metadata(qsa, req_pool_indices, req_to_token, queries, prefixes):
         state_slots,
         writes,
         members,
-        torch.tensor(sequences, dtype=torch.int64, device=device),
-        torch.tensor(ends, dtype=torch.int64, device=device),
+        sequences,
+        ends,
         table,
         lengths,
         queries,
