@@ -59,9 +59,64 @@ def histogram_pairs(rows, world):
     return len(tp.KINDS) * rows * DEFAULT_RADIX.passes * world * DEFAULT_RADIX.bins
 
 
-@traced
 def run_splits(c, kind, base=0):
     """Choose a segment size that keeps every participating CTA resident."""
+    if c["S"] > 64:
+        return _run_splits_wide(c, kind, base)
+    return _run_splits_one(c, kind, base)
+
+
+# the widest split segment a wide step tries: CHUNK << SPLIT_SEG_LG
+SPLIT_SEG_LG = 16
+
+
+@traced
+def _run_splits_wide(c, kind, base=0):
+    """`run_splits` past one wave: the narrowest power-of-two segment whose
+    tasks fit the CTAs, the tiles' slots scanned with a carry."""
+    lane, rows = c["lane"], c["S"]
+    tiles = -(-rows // 64)
+    rs, counts, actives = [], [], []
+    for tile in range_constexpr(tiles):
+        r = lane + 64 * tile
+        mode, _owner, _first, count = row_work(c, fx.min(r, rows - 1))
+        rs.append(r)
+        counts.append(ip.kind_bound(kind, count))
+        actives.append((r < rows) & (mode == tp.SPLIT))
+    segment = fx.Int32(CHUNK << SPLIT_SEG_LG)
+    found = fx.Boolean(False)
+    for w in range_constexpr(SPLIT_SEG_LG + 1):
+        need = fx.Int32(0)
+        for tile in range_constexpr(tiles):
+            need = need + uniform(wave_sum(actives[tile].select(
+                fx.max(ip.cdiv(counts[tile], CHUNK << w), 1), fx.Int32(0))))
+        fits = need <= BLOCKS
+        segment = (fits & ~found).select(fx.Int32(CHUNK << w), segment)
+        found = found | fits
+    carry = fx.Int32(0)
+    starts, ends = [], []
+    for tile in range_constexpr(tiles):
+        slots = actives[tile].select(fx.max(ip.cdiv(counts[tile], segment), 1), fx.Int32(0))
+        end = wave_incl_scan(slots, lane) + carry
+        starts.append(end - slots)
+        ends.append(end)
+        carry = uniform(read_lane_i32(end, 63))
+    total = carry
+    for task in range(first_task(c["bid"], base), total, BLOCKS):
+        selected_row = fx.Int32(-1)
+        at = fx.Int32(-1)
+        for tile in range_constexpr(tiles):
+            hit = actives[tile] & (task >= starts[tile]) & (task < ends[tile])
+            selected_row = fx.max(
+                selected_row, uniform(wave_max(hit.select(rs[tile], fx.Int32(-1))))
+            )
+            at = fx.max(at, uniform(wave_max(hit.select(starts[tile], fx.Int32(-1)))))
+        stage_segment(c, selected_row, task - at, segment, kind)
+    return base + total
+
+
+@traced
+def _run_splits_one(c, kind, base=0):
     lane, rows = c["lane"], c["S"]
     row = fx.min(lane, rows - 1)
     mode, _owner, _first, count = row_work(c, row)

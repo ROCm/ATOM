@@ -44,11 +44,14 @@ from atom.mono.device.ops import (
     CM_DEV,
     butterfly,
     global_load,
+    lane_gather,
     ld_i32,
     permlane_swap,
+    read_lane_i32,
     rsrc,
     traced,
     uniform,
+    wave_incl_scan,
     wave_max,
 )
 from atom.mono.dsa_indexer.paged import plan as ip
@@ -70,7 +73,6 @@ ROWS_LDS_WORDS = BOUNDS_AT + ip.WALK_ROWS
 ROW_WAVES = -(-ROW_WORDS // (4 * 64))
 DEPTH = 2  # steps of keys a wave has in flight
 OLDER_SHARE = 55  # percent of a SIMD pair's steps the older wave walks
-N_KV = 5  # a step's key buffer: four tiles and their scales
 # a REINDEX task's fewest chunks: a step a wave
 REINDEX_TASK_CHUNKS = WAVES * ip.STEP // ip.CHUNK
 NEG = float("-inf")
@@ -172,6 +174,8 @@ def _stage_rows(c, lead, span, first_keys=None, rows_n=ip.WALK_ROWS):
     # (the branches' result: a value of its type first)
     zero4 = fx.Vector.filled(4, 0, fx.Int32)
     init = ([zero4] * 4 + [fx.Int32(0)]) * depth + [fx.Int32(0)] * depth
+    if const_expr(_l1(c)):
+        init = ([zero4] * 4 + [fx.Int32(0)] * 5) * depth + [fx.Int32(0)] * depth
     if tid < ROW_WAVES * 64:
         u = fx.min(tid, ROW_WORDS // 4 - 1)
         got = []
@@ -212,8 +216,11 @@ def _stage_rows(c, lead, span, first_keys=None, rows_n=ip.WALK_ROWS):
 
 def _rows(c, rows):
     """The piece's first ``rows`` rows as a wave holds them, from LDS:
-    (bound, query operands [mi], scale dword, half-weights [mi][e]) a row;
-    rows past the span repeat its last and write nothing (bound 0)."""
+    (bound, query operands [mi], scale dword, (weight register, slot base)) a
+    row; rows past the span repeat its last and write nothing (bound 0). Lane
+    (g, l) holds slot l of its row pair's weight register -- row 2 p + l // 8,
+    head (l // 4 % 2) x 16 + g x 4 + l % 4, half its weight -- for the terms'
+    DPP broadcast (``_term``)."""
     if c.get("wide_score", False):
         from atom.mono.dsa_indexer.paged.score_fp4_single_row import query_row
 
@@ -230,50 +237,117 @@ def _rows(c, rows):
             for mi in range(M_TILES)
         ]
         qs = fx.Int32(fx.ptr_load(row + (Q_WORDS + g * 16 + l)))
-        w = []
-        for mi in range_constexpr(M_TILES):
-            w4 = fx.Vector(
-                fx.ptr_load(
-                    row + (Q_WORDS + QS_WORDS + mi * 16 + g * 4), result_type=v4
+        out.append((bound, q, qs))
+    head = ((l // 4) % 2) * 16 + g * 4 + l % 4
+    regs = []
+    for p in range_constexpr(-(-rows // 2)):
+        rr = fx.min(2 * p + l // 8, rows - 1)
+        wv = fx.Float32(
+            fx.Int32(fx.ptr_load(lds + (rr * ROW_WORDS + Q_WORDS + QS_WORDS + head))).bitcast(fx.Float32)
+        )
+        regs.append(wv * fx.Float32(0.5))
+    return [(b, q, qs, (regs[r // 2], (r % 2) * 8)) for r, (b, q, qs) in enumerate(out)]
+
+
+def _dpp_mul(w, t, slot):
+    return fx.Float32(llvm.inline_asm(
+        T.f32, [fx.Float32(w).ir_value(), fx.Float32(t).ir_value()],
+        f"v_mul_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
+        "=v,v,v", has_side_effects=False,
+    ))
+
+
+def _dpp_fmac(w, t, acc, slot):
+    return fx.Float32(llvm.inline_asm(
+        T.f32, [fx.Float32(w).ir_value(), fx.Float32(t).ir_value(), fx.Float32(acc).ir_value()],
+        f"v_fmac_f32_dpp $0, $1, $2 row_newbcast:{slot} row_mask:0xf bank_mask:0xf",
+        "=v,v,v,0", has_side_effects=False,
+    ))
+
+
+def _term(c, row, x, mi, e, total):
+    """One (head, key) term of a row's chain: relu as x + |x| against half the
+    weight (the row-group kernel's, in its order), the weight a DPP broadcast
+    of its slot in the row pair's register (``_rows``)."""
+    x = fx.Float32(x)
+    t = x + fx.Float32(fmath.absf(x))
+    reg, base = row[3]
+    slot = base + mi * 4 + e
+    return _dpp_mul(reg, t, slot) if total is None else _dpp_fmac(reg, t, total, slot)
+
+
+def _l1(c):
+    """A one-row walk (``wide_score``): raw table entries and raw scale words in
+    flight (``score_fp4_single_row``)."""
+    return c.get("wide_score", False)
+
+
+def _l1_load(c, page, nt):
+    from atom.mono.dsa_indexer.paged.score_fp4_single_row import load_keys_raw
+
+    return load_keys_raw(c, page, nt)
+
+
+def _l1_raw(c, trow, st):
+    from atom.mono.dsa_indexer.paged.score_fp4_single_row import key_page_raw
+
+    return key_page_raw(c, trow, st)
+
+
+def _l1_fin(c, raw, st):
+    from atom.mono.dsa_indexer.paged.score_fp4_single_row import key_page_fin
+
+    return key_page_fin(c, raw, st)
+
+
+@traced
+def _walk_l1(c, lead, trow, count, step_of, init, rows, outs, rows_n):
+    """``_walk`` (any depth) on raw entries and raw scale words."""
+    depth = _depth(c)
+    nk = KC2_N
+    trips = count // depth
+    for j, state in range(0, fx.Int64(trips), 1, init=init):
+        k0 = fx.Int32(j) * depth
+        raws_in = [state[depth * nk + i] for i in range(depth)]
+        bufs, raws = [], []
+        for i in range_constexpr(depth):
+            k = k0 + i
+
+            def refill(i=i, k=k, raws_in=raws_in, bufs=bufs, raws=raws):
+                page = (k + depth < count).select(
+                    _l1_fin(c, raws_in[i], step_of(k + depth)), fx.Int32(0)
                 )
-            ).bitcast(fx.Float32)
-            w.append([w4[e] * fx.Float32(0.5) for e in range(4)])
-        out.append((bound, q, qs, w))
-    return out
+                bufs.append(_l1_load(c, page, rows_n > 1))
+                raws.append(_l1_raw(c, trow, step_of(k + 2 * depth)))
 
-
-def _page(c, trow, st):
-    """This lane's page of step st: keys 4 l .. 4 l + 3, off table row
-    ``trow``, whose entries name 2 ** ishift pages each (a request's PAGE
-    table; a REINDEX token's candidates, ishift 0)."""
-    if c.get("wide_score", False):
-        from atom.mono.dsa_indexer.paged.score_fp4_single_row import key_page
-
-        return key_page(c, trow, st)
-    a, l = _stage_args(c), c["lane"] % 16
-    shift = a["ishift"]
-    blk = fx.min(st * (ip.STEP // PAGE) + l // 2, (a["itab_len"] << shift) - 1)
-    entry = ld_i32(a["itab"], trow * a["itab_stride"] + (blk >> shift))
-    return (entry << shift) | (blk & ((fx.Int32(1) << shift) - 1))
+            mine = [state[i * nk + e] for e in range(nk)]
+            kvs = _kvs_kc2(mine[4:8], mine[8])
+            _step(c, lead, rows, outs, mine[:4], kvs, step_of(k), refill)
+        out = []
+        for b in bufs:
+            out += b
+        carried = yield out + raws
+    tail = count - trips * depth
+    for i in range_constexpr(depth - 1):
+        if fx.Int32(i) < tail:
+            mine = [carried[i * nk + e] for e in range(nk)]
+            kvs = _kvs_kc2(mine[4:8], mine[8])
+            _step(
+                c, lead, rows, outs, mine[:4], kvs, step_of(trips * depth + i),
+                lambda: None,
+            )  # fmt: skip
 
 
 def _keys(c, page, nt):
-    """A step's four key tiles (16 B a lane each) and their scales (a dword);
-    ``nt``: nontemporal, for keys no other wave reads (a piece's rows all on
-    one wave) -- not a REINDEX row's candidate pages, its request's other
-    rows' too."""
-    if c.get("wide_score", False):
-        from atom.mono.dsa_indexer.paged.score_fp4_single_row import load_keys
-
-        return load_keys(c, page, nt)
+    """A step's four key tiles (16 B a lane each) and their scales (a dword),
+    the 16-row layout's reader (the walks read ``_keys_kc2``'s; the layout
+    test probes this one); ``nt``: nontemporal."""
     a, lane = _stage_args(c), c["lane"]
     l, g = lane % 16, lane // 16
     # 64-bit addresses: a pool past 4 GiB is out of a buffer offset's reach
     page = fx.Int64(page)
     if const_expr(c["index_mfma"]):
         # A logical page names eight rows inside a 64-row OPUS group.
-        # Keep this scorer's 16x16x128 operands and query layout: only the
-        # key/scale addresses change, preserving Mono's accumulation order.
         group = page // 8
         row = (page % 8) * 8 + fx.Int64((l % 2) * 4)
         base = a["plane"] + group * 4096 + fx.Int64(g * 1024) + row * 16
@@ -296,14 +370,96 @@ def _keys(c, page, nt):
 
 
 def _first_keys(c, pages, nt):
-    """The first DEPTH steps' keys, then the next DEPTH's pages: a walk's
-    ``init``."""
+    """A one-row walk's ``init``: the first DEPTH steps' keys off ``pages``
+    (raw entries of steps 0 .. 2 depth - 1), then the next DEPTH's entries."""
     init = []
     depth = _depth(c)
     for first in range_constexpr(depth):
-        first_kv, first_kvs = _keys(c, pages[first], nt)
-        init += first_kv + [first_kvs]
+        init += _l1_load(c, _l1_fin(c, pages[first], c["l1_step_of"](first)), nt)
     return init + pages[depth:]
+
+
+KC2_N = 9  # a step's state: 4 key tiles, 4 scale words, their packed shifts
+
+
+def _keys_kc2(c, pv, nt):
+    """The step's loads off the lanes' pages ``pv``: tile t's lane (g, l)
+    page from lane 2 t + l // 8; every load out before any is used."""
+    a, lane = _stage_args(c), c["lane"]
+    l, g = lane % 16, lane // 16
+    kb, sb, shifts = [], [], fx.Int32(0)
+    for t in range_constexpr(4):
+        page = lane_gather(pv, 2 * t + l // 8)
+        page = fx.Int64(page)
+        group = page // 8
+        row = (page % 8) * 8 + fx.Int64(l % 8)
+        kb.append(a["plane"] + group * 4096 + fx.Int64(g * 1024) + row * 16)
+        sb.append(a["pscale"] + group * 256 + fx.Int64((g % 2) * 128) + (row % 32) * 4)
+        byte = fx.Int32(g // 2 * 2) + fx.Int32(row // 32)
+        shifts = shifts | (byte << (t * 8))
+    words = [fx.Int32(global_load(x)) for x in sb]
+    kv = [fx.Vector(global_load(x, 4, nt)) for x in kb]
+    return kv + words + [shifts]
+
+
+def _kvs_kc2(words, shifts):
+    kvs = fx.Int32(0)
+    for t in range_constexpr(4):
+        byte = (shifts >> (t * 8)) & 255
+        kvs = kvs | (((words[t] >> (byte * 8)) & 255) << (t * 8))
+    return kvs
+
+
+def _lz(c):
+    """A multi-row walk: a step's keys (``_keys_kc2``) issued off the raw
+    table entry loaded a step earlier."""
+    return not c.get("wide_score", False)
+
+
+def _lz_blk(c, st):
+    """The block whose page this lane looks up for step st."""
+    a = _stage_args(c)
+    lane = c["lane"]
+    sub_blk = lane % 8
+    return fx.min(st * (ip.STEP // PAGE) + sub_blk, (a["itab_len"] << a["ishift"]) - 1)
+
+
+def _lz_raw(c, trow, st):
+    a = _stage_args(c)
+    return ld_i32(a["itab"], trow * a["itab_stride"] + (_lz_blk(c, st) >> a["ishift"]))
+
+
+def _lz_page(c, raw, st):
+    a = _stage_args(c)
+    shift = a["ishift"]
+    return (raw << shift) | (_lz_blk(c, st) & ((fx.Int32(1) << shift) - 1))
+
+
+def _lz_keys(c, page, nt):
+    """A step's loads off the lanes' pages: [4 key tiles, 4 scale words, packed
+    byte shifts] (``_keys_kc2``)."""
+    return _keys_kc2(c, page, nt)
+
+
+@traced
+def _walk_lean1_lazy(c, lead, trow, count, step_of, init, rows, outs, rows_n):
+    for j, state in range(0, fx.Int64(count - 1), 1, init=init):
+        k = fx.Int32(j)
+        raw_in = state[KC2_N]
+        bufs, raws = [], []
+
+        def refill(k=k, raw_in=raw_in, bufs=bufs, raws=raws):
+            page = _lz_page(c, raw_in, step_of(k + 1))
+            bufs.append(_lz_keys(c, page, rows_n > 1))
+            raws.append(_lz_raw(c, trow, step_of(k + 2)))
+
+        mine = [state[e] for e in range(KC2_N)]
+        kvs = _kvs_kc2(mine[4:8], mine[8])
+        _step(c, lead, rows, outs, mine[:4], kvs, step_of(k), refill)
+        carried = yield bufs[0] + raws
+    mine = [carried[e] for e in range(KC2_N)]
+    kvs = _kvs_kc2(mine[4:8], mine[8])
+    _step(c, lead, rows, outs, mine[:4], kvs, step_of(count - 1), lambda: None)
 
 
 @traced
@@ -316,41 +472,10 @@ def _step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
         score_step(c, lead, rows, outs, kv, kvs, st, after_mfmas)
         return
     a, lane = _stage_args(c), c["lane"]
-    l, g = lane % 16, lane // 16
     zero = fx.Vector.filled(4, 0.0, fx.Float32)
-    per_tile = []
-    for nt in range_constexpr(4):
-        # raised while a tile's MFMAs issue, so the SIMD's other wave is not
-        # interleaved into the burst
-        rocdl.s_setprio(1)
-        accs = [
-            [
-                mfma_scaled(q[mi], kv[nt], zero, qs, kvs, FP4, FP4, mi, nt)
-                for mi in range(M_TILES)
-            ]
-            for _, q, qs, _ in rows
-        ]
-        rocdl.s_setprio(0)
-        if const_expr(nt == 3):
-            rocdl.sched_barrier(0)
-            after_mfmas()
-            rocdl.sched_barrier(0)
-        sums = []
-        for r in range_constexpr(len(rows)):
-            w = rows[r][3]
-            total = None
-            for mi in range_constexpr(M_TILES):
-                for e in range_constexpr(4):
-                    x = fx.Float32(accs[r][mi][e])
-                    t = x + fx.Float32(fmath.absf(x))
-                    total = (
-                        _vop("v_mul_f32 $0, $1, $2", t, w[mi][e])
-                        if total is None
-                        else _vop("v_fma_f32 $0, $1, $2, $3", t, w[mi][e], total)
-                    )
-            sums.append(total)
-        per_tile.append(sums)
-    key = st * ip.STEP + l * 4 + g
+    per_tile = _tiles(c, rows, kv, kvs, zero, after_mfmas)
+    # lane i holds key st x 64 + i (the contiguous tiles' layout)
+    key = st * ip.STEP + lane
     totals = []
     for r in range_constexpr(len(rows)):
         p = [per_tile[nt][r] for nt in range(4)]
@@ -362,55 +487,65 @@ def _step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
         _block_maxima(c, lead, rows, totals, key, st)
 
 
-def _swap_max(off, x, y):
-    """max of x and y across a permlane{32,16} swap: two rows' halves (or
-    quarters) reduced by one swap, each landing in its own lanes."""
-    a, b = permlane_swap(off, x.bitcast(Int32), y.bitcast(Int32))
-    return fx.max(a.bitcast(fx.Float32), b.bitcast(fx.Float32))
+def _tiles(c, rows, kv, kvs, zero, after_mfmas):
+    """The four key tiles' per-row sums by ``_term``, each tile's MFMAs
+    interleaved with the previous tile's terms; the next step's keys issued
+    right after the first tile's MFMAs (``after_mfmas``)."""
+    R = len(rows)
+
+    def mf(nt, r, mi):
+        _, q, qs, _w = rows[r]
+        return mfma_scaled(q[mi], kv[nt], zero, qs, kvs, FP4, FP4, mi, nt)
+
+    # a tile's terms, the rows' chains alternated (each in mi, e order)
+    order = [(r, mi, e) for mi in range(M_TILES) for e in range(4) for r in range(R)]
+    per_tile = []
+    pairs = [(r, mi) for r in range(R) for mi in range(M_TILES)]
+    per = -(-len(order) // len(pairs))
+    accs = [[mf(0, r, mi) for mi in range(M_TILES)] for r in range(R)]
+    rocdl.sched_barrier(0)
+    after_mfmas()
+    rocdl.sched_barrier(0)
+    for nt in range_constexpr(1, 5):
+        prev = accs
+        sums = [None] * R
+        ti = 0
+        if const_expr(nt < 4):
+            accs = [[None] * M_TILES for _ in range(R)]
+            for r2, mi2 in pairs:
+                rocdl.sched_barrier(0)
+                accs[r2][mi2] = mf(nt, r2, mi2)
+                for _ in range_constexpr(per):
+                    if const_expr(ti < len(order)):
+                        r, mi, e = order[ti]
+                        sums[r] = _term(c, rows[r], prev[r][mi][e], mi, e, sums[r])
+                        ti += 1
+            rocdl.sched_barrier(0)
+        while ti < len(order):
+            r, mi, e = order[ti]
+            sums[r] = _term(c, rows[r], prev[r][mi][e], mi, e, sums[r])
+            ti += 1
+        per_tile.append(sums)
+    return per_tile
 
 
 @traced
 def _block_maxima(c, lead, rows, totals, key, st):
     """Each row's best visible logit of each 8-key block of step st (NaN
     ignored, capped at the largest finite, a row's newest block +inf), on a
-    candidate producer. Block b is lanes l = 2 b, 2 b + 1 of every group g:
-    the rows are reduced over g two at a time -- a permlane32 swap leaves a
-    pair in the wave's two halves, a permlane16 swap two pairs in its four
-    quarters -- then over l's low bit, 7 cross-lane ops for 6 rows (each
-    row alone: 18)."""
+    candidate producer. Lane i holds key st x 64 + i: block st x 8 + i // 8
+    is 8 adjacent lanes (a max over xor 1, 2, 4)."""
     a, lane = _stage_args(c), c["lane"]
-    l, g = lane % 16, lane // 16
-    vals = []
+    blk = st * (ip.STEP // PAGE) + lane // 8
     for r in range_constexpr(len(rows)):
-        best = fx.Float32(fx.isnan(totals[r]).select(fx.Float32(NEG), totals[r]))
-        vals.append(fx.Float32((key < rows[r][0]).select(best, fx.Float32(NEG))))
-    if const_expr(len(rows) == ip.WALK_ROWS):
-        h01, h23, h45 = (_swap_max(32, vals[i], vals[i + 1]) for i in (0, 2, 4))
-        # quarter q (lanes 16 q ..) of packed[k] holds row quarter_rows[k][q]
-        packed = [_swap_max(16, h01, h23), _swap_max(16, h45, h45)]
-        quarter_rows = ((0, 2, 1, 3), (4, 4, 5, 5))
-    else:
-        packed = [butterfly(v, (16, 32), fx.max) for v in vals]
-        quarter_rows = tuple((r,) * 4 for r in range(len(rows)))
-    blk = st * (ip.STEP // PAGE) + l // 2
-    for k in range_constexpr(len(packed)):
-        best = fx.min(butterfly(packed[k], (1,), fx.max), fx.Float32(FLT_MAX))
-        row = fx.Int32(quarter_rows[k][0])
-        bound = rows[quarter_rows[k][0]][0]
-        for q in range_constexpr(1, 4):
-            here = g == q
-            row = here.select(fx.Int32(quarter_rows[k][q]), row)
-            bound = here.select(rows[quarter_rows[k][q]][0], bound)
-        blocks = ip.blocks(bound)
+        v = fx.Float32(fx.isnan(totals[r]).select(fx.Float32(NEG), totals[r]))
+        v = fx.Float32((key < rows[r][0]).select(v, fx.Float32(NEG)))
+        best = fx.min(butterfly(v, (1, 2, 4), fx.max), fx.Float32(FLT_MAX))
+        blocks = ip.blocks(rows[r][0])
         best = fx.Float32((blk == blocks - 1).select(fx.Float32(float("inf")), best))
-        # a row twice in `packed[k]` is stored from its first quarter only
-        first = None
-        for q in range_constexpr(4):
-            if const_expr(quarter_rows[k][q] not in quarter_rows[k][:q]):
-                first = (g == q) if first is None else first | (g == q)
-        if first & (l % 2 == 0) & (blk < blocks):
+        if (lane % 8 == 0) & (blk < blocks):
             bo.buffer_store(
-                best, rsrc(a["ibmax"]), (lead + row) * a["bstride"] + blk,
+                best, rsrc(a["ibmax"]), (lead + r) * a["bstride"] + blk,
                 cache_modifier=CM_DEV,
             )  # fmt: skip
 
@@ -418,12 +553,10 @@ def _block_maxima(c, lead, rows, totals, key, st):
 @traced
 def _walk(c, lead, trow, count, step_of, init, rows_n):
     """This wave's ``count`` steps ``step_of(k)`` of the piece's first
-    ``rows_n`` rows, off the keys ``init`` holds in flight: DEPTH buffers,
-    each refilled with the keys DEPTH steps on right after its step's MFMAs;
-    pages a trip further ahead."""
+    ``rows_n`` rows, off the keys ``init`` holds in flight: a one-row walk
+    (``_walk_l1``) or a multi-row one (``_walk_lean1_lazy``)."""
     a = _stage_args(c)
     rows = _rows(c, rows_n)
-    depth = _depth(c)
     # a row's window: its bound, so columns past it are dropped
     outs = [
         rsrc(
@@ -432,37 +565,13 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
         )
         for r in range(rows_n)
     ]
+    if const_expr(_l1(c)):
+        _walk_l1(c, lead, trow, count, step_of, init, rows, outs, rows_n)
+        return
     # (names bound out here must not be rebound in the loop body, or the
     # rewriter carries them as loop state)
-    trips = count // depth
-    for j, state in range(0, fx.Int64(trips), 1, init=init):
-        k0 = fx.Int32(j) * depth
-        pages_in = [state[depth * N_KV + i] for i in range(depth)]
-        bufs, pages = [], []
-        for i in range_constexpr(depth):
-            k = k0 + i
-
-            def refill(i=i, k=k, pages_in=pages_in, bufs=bufs, pages=pages):
-                page = (k + depth < count).select(pages_in[i], fx.Int32(0))
-                kv, kvs = _keys(c, page, rows_n > 1)
-                bufs.append(kv + [kvs])
-                pages.append(_page(c, trow, step_of(k + 2 * depth)))
-
-            mine = [state[i * N_KV + e] for e in range(N_KV)]
-            _step(c, lead, rows, outs, mine[:4], mine[4], step_of(k), refill)
-        out = []
-        for b in bufs:
-            out += b
-        carried = yield out + pages
-
-    tail = count - trips * depth
-    for i in range_constexpr(depth - 1):
-        if fx.Int32(i) < tail:
-            mine = [carried[i * N_KV + e] for e in range(N_KV)]
-            _step(
-                c, lead, rows, outs, mine[:4], mine[4], step_of(trips * depth + i),
-                lambda: None,
-            )  # fmt: skip
+    assert _depth(c) == 1 and c["index_mfma"]
+    _walk_lean1_lazy(c, lead, trow, count, step_of, init, rows, outs, rows_n)
 
 
 @traced
@@ -474,7 +583,7 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
     A piece of WALK_ROWS issues its first keys after the rows' barrier (before
     it, the younger wave of each SIMD pair waited 1.8 us to issue its own
     behind the older one's); a REINDEX token's go out before it."""
-    tid, wave = c["tid"], c["wave"]
+    wave = c["wave"]
     depth = _depth(c)
     s_lo = ch0 * (ip.CHUNK // ip.STEP)
     nt = rows > 1
@@ -491,7 +600,8 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
     def step_of(k):
         return s_lo + pair + (first + k) * (WAVES // 2)
 
-    # the table row: a REINDEX token's own, a FULL piece's request's
+    # the table row: a REINDEX token's own, a FULL piece's request's; a shared
+    # REINDEX piece's last row's (``_scores_reindex_shared``)
     trow = lead
     if const_expr(rows > 1):  # noqa: SIM114
         trow = fx.max(ld_i32(_stage_args(c)["ibatch"], lead), 0)
@@ -499,12 +609,16 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
         trow = fx.max(ld_i32(_stage_args(c)["ibatch"], lead), 0)
     else:
         trow = lead
-    pages = [_page(c, trow, step_of(fx.Int32(k))) for k in range(2 * depth)]
+    if const_expr(rows > 1 and c.get("piece_last_row", False)):
+        trow = lead + span - 1
     if const_expr(rows > 1):
+        raws = [_lz_raw(c, trow, step_of(fx.Int32(k))) for k in range(2)]
         _stage_rows(c, lead, span, rows_n=rows)
         _lds_barrier()
-        init = _first_keys(c, pages, nt)
+        init = _lz_keys(c, _lz_page(c, raws[0], step_of(fx.Int32(0))), nt) + [raws[1]]
     else:
+        pages = [_l1_raw(c, trow, step_of(fx.Int32(k))) for k in range(2 * depth)]
+        c = {**c, "l1_step_of": lambda k: step_of(fx.Int32(k))}
         init = _stage_rows(
             c, lead, span, lambda: _first_keys(c, pages, nt), rows_n=rows
         )
@@ -523,9 +637,15 @@ def stage_iscore4(c, lead, span, ch0, ch1, max_chunks, rows):
         _walk(c, lead, trow, count, step_of, init, rows)
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
+    _chunk_flags(c, lead, bounds, ch0, ch1, max_chunks, rows)
+
+
+@traced
+def _chunk_flags(c, lead, bounds, ch0, ch1, max_chunks, rows):
+    """The (token, chunk) flags of a scored piece."""
     n = ch1 - ch0
     for r in range_constexpr(rows):
-        for m in range(tid, n, THREADS):
+        for m in range(c["tid"], n, THREADS):
             # (a row past the span has bound 0: nothing written)
             if ip.chunk_written(bounds[r], ch0 + m):
                 c["put"](c["isf"], (lead + r) * max_chunks + ch0 + m, 1)
@@ -552,8 +672,97 @@ def run_scores4(c, t0, n, bid, max_chunks):
         _scores_local(c, one_row, t0, n, bid, max_chunks)
 
 
-@traced
 def _scores_local(c, one_row, t0, n, bid, max_chunks):
+    if const_expr(c.get("reindex_share", False) and n >= ip.WALK_ROWS):
+        return _scores_local_shared(c, one_row, t0, n, bid, max_chunks)
+    return _scores_local_rows(c, one_row, t0, n, bid, max_chunks)
+
+
+def _scores_local_rows(c, one_row, t0, n, bid, max_chunks):
+    if n > 64:
+        return _scores_local_wide(c, one_row, t0, n, bid, max_chunks)
+    return _scores_local_one(c, one_row, t0, n, bid, max_chunks)
+
+
+@traced
+def _scores_local_shared(c, one_row, t0, n, bid, max_chunks):
+    """A REINDEX step whose candidate lists are each token's every visible
+    block (fewer than TOPK_BLOCKS kept: the block top-k took them all,
+    ascending) has, within a request, one candidate table its rows are
+    prefixes of: the request's last row's. Such a step is scored as FULL is,
+    WALK_ROWS rows a key load (``_scores_reindex_shared``); any other step the
+    one-row walks. Decided on the device for the whole step: every CTA reads
+    the same rows. Same columns, same per-row arithmetic: bit for bit."""
+    a = _stage_args(c)
+    share = (a["ilift"] != 0) & _shared_ok(c, t0, n)
+    if share:
+        _scores_reindex_shared(c, t0, n, bid, max_chunks)
+    else:
+        _scores_local_rows(c, one_row, t0, n, bid, max_chunks)
+
+
+@traced
+def _shared_ok(c, t0, n):
+    """Can this REINDEX step's rows share their pieces' key loads? Rows
+    t0 .. t0 + n in pieces of WALK_ROWS: one request a piece, every row's
+    bound within its piece's last row's, and every row's candidates fewer than
+    TOPK_BLOCKS (its block top-k kept every visible block, ascending: the
+    tables of a piece are prefixes of its last's). Wave-uniform."""
+    a = _stage_args(c)
+    cand = c["args"]["icand"]
+    lane, w = c["lane"], ip.WALK_ROWS
+    bad = fx.Int32(0)
+    for tile in range_constexpr(-(-n // 64)):
+        r = fx.min(lane + 64 * tile, n - 1)
+        lead = (r // w) * w
+        last = fx.min(lead + (w - 1), n - 1)
+        b = ld_i32(a["ibatch"], t0 + r)
+        bl = ld_i32(a["ibatch"], t0 + lead)
+        bound = ld_i32(a["ibound"], t0 + r)
+        blast = ld_i32(a["ibound"], t0 + last)
+        tail = ld_i32(cand, (t0 + r) * ip.TOPK_BLOCKS + (ip.TOPK_BLOCKS - 1))
+        ok = (b == bl) & (bound <= blast) & ((tail < 0) | (bound <= 0))
+        bad = fx.max(bad, ok.select(fx.Int32(0), fx.Int32(1)))
+    return uniform(wave_max(bad)) == 0
+
+
+@traced
+def _scores_reindex_shared(c, t0, n, bid, max_chunks):
+    """Pieces of WALK_ROWS rows, BLOCKS // pieces CTAs a piece: CTA (task) v
+    scores part v % per of piece v // per in one stage call (each call costs a
+    query poll, staging, first keys, drain and flags), a multi-row walk off
+    the piece's last row's candidate table."""
+    a = _stage_args(c)
+    w = ip.WALK_ROWS
+    pieces = -(-n // w)
+    assert pieces <= BLOCKS
+    per = BLOCKS // pieces
+    v = _xbid(bid)
+    piece = v // per
+    part = v % per
+    if v < pieces * per:
+        lead = piece * w
+        span = fx.min(fx.Int32(w), n - lead)
+        k = ip.score_chunks(ld_i32(a["ibound"], t0 + lead + span - 1))
+        ch0 = part * k // per
+        ch1 = (part + 1) * k // per
+        if ch1 > ch0:
+            stage_iscore4(
+                {**c, "piece_last_row": True}, t0 + lead, span, ch0, ch1, max_chunks, w
+            )
+
+
+@traced
+def _scores_local_wide(c, one_row, t0, n, bid, max_chunks):
+    a = _stage_args(c)
+    if a["ilift"] != 0:
+        _scores_reindex_wide(c, one_row, t0, n, bid, max_chunks)
+    else:
+        _scores_full(c, one_row, bid, max_chunks)
+
+
+@traced
+def _scores_local_one(c, one_row, t0, n, bid, max_chunks):
     a = _stage_args(c)
     if a["ilift"] != 0:
         per = ip.reindex_split(n, BLOCKS, REINDEX_TASK_CHUNKS)
@@ -564,6 +773,55 @@ def _scores_local(c, one_row, t0, n, bid, max_chunks):
             )
     else:
         _scores_full(c, one_row, bid, max_chunks)
+
+
+def _xbid(bid):
+    """The task index of CTA ``bid``, XCD-major (CTA b runs on XCD b % 8):
+    adjacent tasks -- a row's or a piece's chunks -- share an XCD's L2."""
+    return (bid % 8) * (BLOCKS // 8) + bid // 8
+
+
+@traced
+def _scores_reindex_wide(c, one_row, t0, n, bid, max_chunks):
+    """REINDEX rows t0 .. t0 + n past one wave: each row's scored chunks laid
+    end to end (lane l holds rows l, l + 64, ...; the tiles' scans carried),
+    split evenly over the CTAs (at least REINDEX_TASK_CHUNKS a task); a CTA
+    walks the rows its range [lo, hi) crosses, from the row holding lo."""
+    a = _stage_args(c)
+    lane = c["lane"]
+    tiles = -(-n // 64)
+    carry = fx.Int32(0)
+    rs, starts, ends = [], [], []
+    for tile in range_constexpr(tiles):
+        r = lane + 64 * tile
+        k = (r < n).select(
+            ip.score_chunks(ld_i32(a["ibound"], t0 + fx.min(r, n - 1))), fx.Int32(0)
+        )
+        end = wave_incl_scan(k, lane) + carry
+        rs.append(r)
+        starts.append(end - k)
+        ends.append(end)
+        carry = uniform(read_lane_i32(end, 63))
+    total = carry
+    per = fx.max((total + BLOCKS - 1) // BLOCKS, fx.Int32(REINDEX_TASK_CHUNKS))
+    lo = _xbid(bid) * per
+    hi = fx.min(lo + per, total)
+    row = fx.Int32(-1)
+    at = fx.Int32(-1)
+    for tile in range_constexpr(tiles):
+        hit = (lo >= starts[tile]) & (lo < ends[tile])
+        row = fx.max(row, uniform(wave_max(hit.select(rs[tile], fx.Int32(-1)))))
+        at = fx.max(at, uniform(wave_max(hit.select(starts[tile], fx.Int32(-1)))))
+    while lo < hi:
+        k = ip.score_chunks(ld_i32(a["ibound"], t0 + row))
+        ch1 = fx.min(hi - at, k)
+        if ch1 > lo - at:
+            stage_iscore4(
+                one_row, t0 + row, fx.Int32(1), lo - at, ch1, max_chunks, 1
+            )
+        lo = at + ch1
+        at = at + k
+        row = row + 1
 
 
 @traced
@@ -598,9 +856,17 @@ def _scores_full(c, one_row, bid, max_chunks):
 
 @traced
 def _run_tp_reindex(c, bid, max_chunks):
+    bid = _xbid(bid)
     per = fx.max(BLOCKS // fx.max(c["ix_active_rows"], 1), 1)
-    hit = c["ix_active"] & (c["ix_active_prefix"] == bid // per)
-    row = uniform(wave_max(hit.select(c["lane"], fx.Int32(-1))))
+    if const_expr("ix_active_tiles" in c):
+        row = fx.Int32(-1)
+        for tile in range_constexpr(len(c["ix_active_tiles"])):
+            r, active, prefix = c["ix_active_tiles"][tile]
+            hit = active & (prefix == bid // per)
+            row = fx.max(row, uniform(wave_max(hit.select(r, fx.Int32(-1)))))
+    else:
+        hit = c["ix_active"] & (c["ix_active_prefix"] == bid // per)
+        row = uniform(wave_max(hit.select(c["lane"], fx.Int32(-1))))
     if (row >= 0) & (bid < c["ix_active_rows"] * per):
         _mode, _owner, first, count = row_work(c, row)
         chunks = ip.chunks(count)

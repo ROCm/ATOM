@@ -27,7 +27,7 @@ from atom.mono.device.ops import (
     wave_max,
 )
 from atom.mono.device.ranks import peer_bases
-from atom.mono.device.sync import Mailbox, publish, sreg
+from atom.mono.device.sync import Mailbox, preg, publish, sreg
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.paged import selection_plan as isp
 from atom.mono.dsa_indexer.paged import tp_plan as tp
@@ -43,9 +43,15 @@ from atom.mono.dsa_indexer.paged.build import (
 from atom.mono.dsa_indexer.paged.projection import (
     head_weight,
     lds_row,
+    proj_weight_ops,
     project_group,
     tile_rows,
     token_tiles,
+)
+from atom.mono.dsa_indexer.paged.rowstream import (
+    stage_row_split,
+    stage_row_stream,
+    stage_sel_in_blocks,
 )
 from atom.mono.dsa_indexer.paged.score import (
     stage_ilist,
@@ -71,6 +77,10 @@ from atom.mono.runtime.debug import region_ids
 from atom.mono.runtime.step_begin import EPOCH, FENCE_BYTES, _fence, _ld64
 
 _CURRENT_STREAM = fx.Stream(None)
+# a wide step (> 64 rows) streams each row's selection through one CTA
+# (``rowstream``) once its longest row passes this many columns; below it the
+# segment tree spreads the lists over the CTAs
+ROW_STREAM_MIN = 32768
 
 
 def _tree(c, s, bid, kind, bound_max, base=0):
@@ -80,26 +90,90 @@ def _tree(c, s, bid, kind, bound_max, base=0):
 
 
 @traced
-def _tree_local(c, s, bid, kind, bound_max, base=0):
-    """Dispatch against this step's largest bound; keep mailbox strides fixed."""
+def _tree_local(c, s, bid, kind, bound_max, base=0, first=0, rows=None):
+    """Rows first .. first + rows (every row by default) with the original
+    full-width mailbox strides; the bound read a 64-row tile at a time."""
+    rows = s if rows is None else rows
     segment = isp.segment_for(c["select_seg"], kind)
-    raw_max = uniform(wave_max(ld_i32(c["args"]["ibound"], fx.min(c["lane"], s - 1))))
+    raw_max = None
+    for tile in range_constexpr(-(-rows // 64)):
+        r = c["lane"] if tile == 0 else c["lane"] + 64 * tile
+        v = uniform(wave_max(ld_i32(c["args"]["ibound"], first + fx.min(r, rows - 1))))
+        raw_max = v if raw_max is None else fx.max(raw_max, v)
     for level in range_constexpr(ip.top_level(kind, bound_max, seg=segment) + 1):
         slots = ip.list_count(
             ip.kind_bound(kind, raw_max), level, ip.KINDS[kind], seg=segment
         )
-        for task in range(first_task(bid, base), s * slots, BLOCKS):
+        for task in range(first_task(bid, base), rows * slots, BLOCKS):
             # Distribute each segment across the rows before its successor;
             # any second task on a CTA then comes from the final short segment.
-            t, j = task % s, task // s
+            t, j = first + task % rows, task // rows
             raw = ld_i32(c["args"]["ibound"], t)
             stage_ilist(c, t, j, raw, kind, level, bound_max, ip.chunks(bound_max))
-        base = base + s * slots
+        base = base + rows * slots
+    return base
+
+
+def _tree_tp(c, s, bid, kind, bound_max, base=0):
+    if s > 64:
+        return _tree_tp_wide(c, s, bid, kind, bound_max, base)
+    return _tree_tp_one(c, s, bid, kind, bound_max, base)
+
+
+@traced
+def _tree_tp_wide(c, s, bid, kind, bound_max, base=0):
+    """`_tree_tp` past one wave: lane l holds rows l, l + 64, ...; each level's
+    lists scanned tile by tile, a tile's scan carrying the earlier tiles'
+    total; a task's row and first list found in the one tile that holds it."""
+    segment = c["block_select_seg"] if kind == "blk" else c["select_seg"]
+    lane = c["lane"]
+    tiles = -(-s // 64)
+    rs, bounds, elig = [], [], []
+    for tile in range_constexpr(tiles):
+        r = lane + 64 * tile
+        mode, owner, _first, raw = row_work(c, fx.min(r, s - 1))
+        e = (r < s) & ((mode != tp.OWNED) | (owner == c["rank"]))
+        if const_expr("select_split" in c):
+            e = e & ((mode == tp.SPLIT) if c["select_split"] else (mode != tp.SPLIT))
+        rs.append(r)
+        bounds.append(ip.kind_bound(kind, raw))
+        elig.append(e)
+    for level in range_constexpr(ip.top_level(kind, bound_max, seg=segment) + 1):
+        carry = fx.Int32(0)
+        starts, ends = [], []
+        for tile in range_constexpr(tiles):
+            count = elig[tile].select(
+                ip.list_count(bounds[tile], level, ip.KINDS[kind], seg=segment),
+                fx.Int32(0),
+            )
+            end = wave_incl_scan(count, lane) + carry
+            starts.append(end - count)
+            ends.append(end)
+            carry = uniform(read_lane_i32(end, 63))
+        total = carry
+        for task in range(first_task(bid, base), total, BLOCKS):
+            row = fx.Int32(-1)
+            at = fx.Int32(-1)
+            for tile in range_constexpr(tiles):
+                hit = (task >= starts[tile]) & (task < ends[tile]) & elig[tile]
+                row = fx.max(row, uniform(wave_max(hit.select(rs[tile], fx.Int32(-1)))))
+                at = fx.max(at, uniform(wave_max(hit.select(starts[tile], fx.Int32(-1)))))
+            stage_ilist(
+                c,
+                row,
+                task - at,
+                ld_i32(c["args"]["ibound"], row),
+                kind,
+                level,
+                bound_max,
+                ip.chunks(bound_max),
+            )
+        base = base + total
     return base
 
 
 @traced
-def _tree_tp(c, s, bid, kind, bound_max, base=0):
+def _tree_tp_one(c, s, bid, kind, bound_max, base=0):
     segment = c["block_select_seg"] if kind == "blk" else c["select_seg"]
     lane = c["lane"]
     mode, owner, _first, raw = row_work(c, fx.min(lane, s - 1))
@@ -135,12 +209,77 @@ def _tree_tp(c, s, bid, kind, bound_max, base=0):
 
 
 @traced
+def _raw_max(c, s):
+    """The step's longest row bound (every 64-row tile's)."""
+    raw_max = None
+    for tile in range_constexpr(-(-s // 64)):
+        r = c["lane"] if tile == 0 else c["lane"] + 64 * tile
+        v = uniform(wave_max(ld_i32(c["args"]["ibound"], fx.min(r, s - 1))))
+        raw_max = v if raw_max is None else fx.max(raw_max, v)
+    return raw_max
+
+
+@traced
 def _run_fp4_local(c, s, bid, bound_max):
     run_scores4(c, 0, s, bid, ip.chunks(bound_max))
-    next_base = _tree(c, s, bid, "sel", bound_max)
-    if const_expr(not c.get("full_only", False)):  # noqa: SIM102
-        if c["args"]["iprod"] != 0:
-            _tree(c, s, bid, "blk", bound_max, next_base)
+    stream = (
+        s > 64 and bound_max > 18432
+        and c["select_seg"] >= 2 * 8192 + ip.TOPK_BLOCKS
+    )
+    if const_expr(stream):
+        # decided out here: a traced call inside a dynamic branch would carry
+        # the stage dict's methods as branch state -- flat dynamic ifs below
+        long_rows = _raw_max(c, s) > ROW_STREAM_MIN
+        if const_expr(c.get("full_only", False)):
+            if const_expr(2 * s <= BLOCKS):
+                if long_rows:
+                    stage_row_split(c, s, bid, ip.chunks(bound_max))
+            else:
+                if long_rows:
+                    for t in range(bid, s, BLOCKS):
+                        stage_row_stream(
+                            c, t, ld_i32(c["args"]["ibound"], t), ip.chunks(bound_max)
+                        )
+            if ~long_rows:
+                _tree(c, s, bid, "sel", bound_max)
+        else:
+            producing = c["args"]["iprod"] != 0
+            if long_rows & producing:
+                for t in range(bid, s, BLOCKS):
+                    raw = ld_i32(c["args"]["ibound"], t)
+                    stage_row_stream(c, t, raw, ip.chunks(bound_max), "blk")
+                    stage_sel_in_blocks(c, t, raw)
+            if long_rows & ~producing:
+                for t in range(bid, s, BLOCKS):
+                    stage_row_stream(
+                        c, t, ld_i32(c["args"]["ibound"], t), ip.chunks(bound_max)
+                    )
+            if ~long_rows:
+                _tree(c, s, bid, "sel", bound_max)
+            if ~long_rows & producing:
+                # (any first CTA covers the tasks: placed past the sel tree's)
+                _tree(c, s, bid, "blk", bound_max, s)
+    else:
+        next_base = _tree(c, s, bid, "sel", bound_max)
+        if const_expr(not c.get("full_only", False)):  # noqa: SIM102
+            if c["args"]["iprod"] != 0:
+                _tree(c, s, bid, "blk", bound_max, next_base)
+
+
+@traced
+def _run_fp4_q6_owned(c, s, bid, bound_max):
+    first, rows = c["row_first"], c["row_count"]
+    run_scores4(c, first, rows, bid, ip.chunks(bound_max))
+    _tree_local(c, s, bid, "sel", bound_max, first=first, rows=rows)
+
+
+def _run_fp4_local_dispatch(c, s, bid, bound_max):
+    # The build's output_world is a Python int. Keep this host-time selection
+    # outside traced dynamic branches, whose state cannot carry Mailbox methods.
+    if c.get("output_world", 1) > 1:
+        _run_fp4_q6_owned(c, s, bid, bound_max)
+    else:
+        _run_fp4_local(c, s, bid, bound_max)
 
 
 @traced
@@ -224,28 +363,66 @@ def _run_tp_reindex_scores(c, world, rank, meta):
 
 
 @traced
+def _tail_wait(c, key, flags):
+    """CTA 0 waits for every row's flag in ``flags`` (every rank's outputs
+    here) before the launch ends."""
+    if c["bid"] == 0:
+        if c["tid"] < key.tokens:
+            c["poll"]([(f, c["tid"], 1) for f in flags])
+        gpu.barrier()
+
+
+@traced
 def _load_latent(tid, qr, qr_scale, qxl, qxsl, t0, n, query_rank):
+    """The latent rows' MXFP8 codes and E8M0 scales into LDS by 16-byte loads
+    (a row is query_rank / 16 of them, its LDS row 16-byte aligned), every load
+    of a thread out before its stores; the scale codes a word (4 of a row's) a
+    load."""
     qx8_words = query_rank // 4
-    for u in range(tid, n * qx8_words, THREADS):
-        t, col = u // qx8_words, u % qx8_words
-        v = bo.buffer_load(
+    quads = qx8_words // 4
+    total = n * quads
+    per = -(-total // THREADS)
+    us = [tid + r * THREADS for r in range(per)]
+    vs = [
+        bo.buffer_load(
             rsrc(qr),
-            (t0 + t) * qx8_words + col,
-            vec_width=1,
+            (t0 + fx.min(u, total - 1) // quads) * qx8_words + (fx.min(u, total - 1) % quads) * 4,
+            vec_width=4,
             dtype=T.i32,
             cache_modifier=CM_DEV,
         )
-        fx.ptr_store(v, qxl + t * lds_row(qx8_words) + col)
-    for u in range(tid, n * (query_rank // 32), THREADS):
-        t, col = u // (query_rank // 32), u % (query_rank // 32)
-        at = (t0 + t) * (query_rank // 32) + col
-        v = bo.buffer_load(
-            rsrc(qr_scale), at // 4, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
+        for u in us
+    ]
+    sw = query_rank // 32 // 4  # a row's scale words
+    stot = n * sw
+    sper = -(-stot // THREADS)
+    sus = [tid + r * THREADS for r in range(sper)]
+    ws = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(qr_scale),
+                (t0 + fx.min(u, stot - 1) // sw) * sw + fx.min(u, stot - 1) % sw,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
         )
-        fx.ptr_store(
-            (fx.Int32(v) >> ((at % 4) * 8)) & 255,
-            qxsl + t * lds_row(query_rank // 32) + col,
-        )
+        for u in sus
+    ]
+    for r in range_constexpr(per):
+        u = us[r]
+        if u < total:
+            fx.ptr_store(
+                fx.Vector(vs[r]), qxl + (u // quads) * lds_row(qx8_words) + (u % quads) * 4
+            )
+    for r in range_constexpr(sper):
+        u = sus[r]
+        if u < stot:
+            for b in range_constexpr(4):
+                fx.ptr_store(
+                    (ws[r] >> (b * 8)) & 255,
+                    qxsl + (u // sw) * lds_row(query_rank // 32) + (u % sw) * 4 + b,
+                )
     gpu.barrier()
 
 
@@ -260,10 +437,11 @@ def build_indexer(key: IndexerBuild):
     query_rank, qx8_words = key.query_rank, key.query_rank // 4
     layout = scratch_layout(key)
     keyed = key_tuple(key, SOURCES)
-    rows = tile_rows(s)
-    tiles = token_tiles(s)
+    projection_rows = s // key.q6_row_world
+    rows = tile_rows(projection_rows)
+    tiles = token_tiles(projection_rows)
     parts = 2 if s > 32 else 4
-    split_weights = _split_weights(key)
+    split_weights = _split_weights(key) and key.q6_row_world == 1
     select_segment = _select_segment(key)
     sel = lds_words(select_segment // THREADS, fast_hist=True)
     sel_hist, sel_buf = sel["hist"], sel["buf"]
@@ -310,6 +488,8 @@ def build_indexer(key: IndexerBuild):
         full=int(key.full_only),
         hidden=key.hidden_size,
         qr=query_rank,
+        q6rw=key.q6_row_world,
+        q6ready=key.q6_output_ready,
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -337,15 +517,22 @@ def build_indexer(key: IndexerBuild):
         if const_expr(key.full_only):
             ilift = fx.Int32(0)
             iprod = fx.Int32(0)
+        if const_expr(key.q6_row_world > 1):
+            # This binary is admitted only for a non-producing REINDEX layer.
+            ilift = fx.Int32(1)
+            iprod = fx.Int32(0)
+        row_first = rank * projection_rows if key.q6_row_world > 1 else 0
         c = {
             "S": s, "tid": tid, "bid": bid, "lane": tid % 64, "wave": tid // 64,
-            "bound_max":key.bound_max,
+            "bound_max": key.bound_max,
             "hidden_size": key.hidden_size, "query_rank": query_rank,
             "red": pr.red.ptr, "qxl": pr.qxl.ptr, "qxsl": pr.qxsl.ptr,
             "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
             "poll": mb.poll, "tok_par": False,
+            "row_first": row_first, "row_count": projection_rows,
+            "output_world": key.q6_row_world,
             "spin": mb.spin,
-            "radix_sel": se.rs.ptr,"radix_scan": se.rc.ptr,"radix_before": se.rb.ptr,
+            "radix_sel": se.rs.ptr, "radix_scan": se.rc.ptr, "radix_before": se.rb.ptr,
             "defer_selected_rows": True,
             "score_depth": 1,
             "single_row_depth": 2,
@@ -361,6 +548,12 @@ def build_indexer(key: IndexerBuild):
             "split_weights": split_weights,
             "single_row_full": True,
             "index_fp4": True, "index_mfma": key.mfma,
+            # the build's own TP world (a TP build's short steps run the local
+            # paths too): the row stream's small LDS select spills a TP build
+            "build_world": key.world,
+            # a REINDEX binary's all-blocks steps share a request's key loads
+            # (``score_fp4._scores_local_shared``)
+            "reindex_share": key.bound_max <= 18432 and not key.full_only,
             "args": {
                 "iact": 1, "iq_w": iq_w, "iq_ws": iq_ws, "iw_w": iw_w,
                 "pos": pos, "cos": cos, "sin": sin,
@@ -377,6 +570,12 @@ def build_indexer(key: IndexerBuild):
         }  # fmt: skip
         for region, (off, _) in layout.items():
             c[region] = sreg(scratch, off, region)
+        if const_expr(key.q6_row_world > 1):
+            bases = peer_bases(peers, key.q6_row_world)
+            c["sym"] = pick(bases, rank)
+            c["peer_addr"] = lambda p: pick(bases, p)
+            c["peer"] = {"irdy": key.q6_output_ready}
+            c["irdy"] = preg(c["sym"], key.q6_output_ready, "irdy")
         short_step = fx.Boolean(True)
         if const_expr(key.world > 1):
             short_step = (ld_i32(ix_meta, 3) & 65536) != 0
@@ -397,18 +596,24 @@ def build_indexer(key: IndexerBuild):
             task = bid + rep * BLOCKS
             for i, (t0, n) in enumerate(tiles):
                 if (task >= i * ip.HEADS * parts) & (task < (i + 1) * ip.HEADS * parts):
+                    first = row_first + t0
+                    # the head part's wq_b operands out ahead of the x tile's
+                    ops = proj_weight_ops(
+                        c, (task % (ip.HEADS * parts)) // parts, task % parts, parts
+                    )
                     _load_latent(
-                        tid, qr, qr_scale, pr.qxl.ptr, pr.qxsl.ptr, t0, n, query_rank
+                        tid, qr, qr_scale, pr.qxl.ptr, pr.qxsl.ptr, first, n, query_rank
                     )
                     project_group(
                         c,
                         hidden,
-                        t0,
+                        first,
                         n,
                         (task % (ip.HEADS * parts)) // parts,
                         task % parts,
                         parts,
                         with_weight=not split_weights,
+                        ops=ops,
                     )
         if const_expr(split_weights):
             first = (s + 1) // 2
@@ -435,11 +640,16 @@ def build_indexer(key: IndexerBuild):
             # Its compressed key set is cheaper to select locally than
             # to split, merge and publish over the peer interconnect.
             if short_step | (ilift != 0):
-                _run_fp4_local(c, s, bid, key.bound_max)
+                _run_fp4_local_dispatch(c, s, bid, key.bound_max)
             else:
                 _run_fp4_tp(c, key, peers, rank, ix_meta, step_fence)
         else:
-            _run_fp4_local(c, s, bid, key.bound_max)
+            _run_fp4_local_dispatch(c, s, bid, key.bound_max)
+        if const_expr(key.q6_row_world > 1):
+            # All query rows' lifted pool selections are replicated before K2.
+            # The existing step begin clears this peer IRDY region, and every
+            # selecting layer uses its original Mailbox layer tag.
+            _tail_wait(c, key, [c["irdy"]])
         _ = keyed
 
     @launcher(name)
@@ -504,4 +714,10 @@ def build_indexer(key: IndexerBuild):
         ).launch(grid=(BLOCKS, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
     ABI.check(indexer, launch)
+    # the score epilogue as compiled scalar ops: the SLP vectorizer pairs them
+    # into packed ops, which do not co-issue in an MFMA's shadow
+    launch.compile_hints["llvm_options"] = {
+        **launch.compile_hints.get("llvm_options", {}),
+        "slp-threshold": 1000000,
+    }
     return launch

@@ -75,7 +75,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
     kvrow_bytes,
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import EXPERTS, TOPK
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes, plain_layout
+from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes, peer_offsets, plain_layout
 from atom.models.deepseek_v41.mono.kernels.token_par import own_rows
 from atom.models.deepseek_v41.mono.numa_plan import numa_table
 from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
@@ -166,6 +166,8 @@ class RowsBuild:
     indexer: object = None
     indexer_local: object = None
     indexer_full: object = None
+    # Optional qlen6-only REINDEX sidecar; refusing it retains ordinary kernels.
+    indexer_q6_reindex: object = None
     # K1 key -> the layer kernel of K1 and K2 in one launch (``_fuses``)
     layers: dict = field(default_factory=dict)
     # a sharded step's column gathers (``_gather_cols``): ``col_gather.State``
@@ -619,11 +621,16 @@ class V41MonoDecodeRunner:
                 return None
             key = replace(key, staged_answer=True)
             post = k2.build_layer_post(key)
-        rest = [f for f in spilled if f is not built.layer_post]
+        # the optional qlen6 REINDEX is dropped where it spilled (the ordinary
+        # local indexer then runs those steps)
+        q6 = built.indexer_q6_reindex
+        q6_spilled = q6 is not None and q6 in spilled
+        rest = [f for f in spilled if f is not built.layer_post and f is not q6]
         layers = {k: f for k, f in built.layers.items() if f not in rest}
         if len(built.layers) - len(layers) != len(rest):
             return None
-        return replace(built, layers=layers, layer_post=post, post_key=key)
+        return replace(built, layers=layers, layer_post=post, post_key=key,
+                       indexer_q6_reindex=None if q6_spilled else q6)
 
     def _layer_blocks(self) -> list:
         """(spec, block) of every layer this runner runs, in order (the
@@ -813,6 +820,11 @@ class V41MonoDecodeRunner:
             "indexer": indexer,
             "indexer_local": indexer_local,
             "indexer_full": indexer_full,
+            "indexer_q6_reindex": (
+                ki.build_indexer(self._q6_reindex_key(s))
+                if indexer_local is not None and self._q6_reindex_width(s)
+                else None
+            ),
         }
         gathers = {
             state: cg.build_col_gather(key) for state, key in self._gathers(s).items()
@@ -928,7 +940,8 @@ class V41MonoDecodeRunner:
         kernels = [(launcher, k1.ABI) for launcher in build.launchers.values()]
         kernels += [
             (launcher, ib.ABI)
-            for launcher in (build.indexer, build.indexer_local, build.indexer_full)
+            for launcher in (build.indexer, build.indexer_local, build.indexer_full,
+                             build.indexer_q6_reindex)
             if launcher is not None
         ]
         kernels += [(launcher, kl.ABI) for launcher in build.layers.values()]
@@ -1790,12 +1803,35 @@ class V41MonoDecodeRunner:
                 "step_fence": 0,
             }
         )
+        q6 = (
+            local and not spec.produces_candidates and step.max_q_len == 6
+            and self.build.indexer_q6_reindex is not None
+            and self._q6_reindex_width(self.build.post_key.tokens)
+        )
         launcher = (
-            self.build.indexer_local
-            if local
+            self.build.indexer_q6_reindex if q6
+            else self.build.indexer_local if local
             else self.build.indexer_full if full else self.build.indexer
         )
         _run_compiled(launcher, *args, torch.cuda.current_stream())
+
+    def _q6_reindex_width(self, rows):
+        """Only ordinary TP4 token-parallel target widths; host also checks qlen6."""
+        return (
+            self.indexer_apart and self.index_fp4 and self.index_layout == FP4_MFMA
+            and self.dp == 1 and self.tp == 4 and self.ep == self.moe_tp == 1
+            and rows in (24, 48) and self._tok_par(rows)
+            and not (self.split_k2 or self.check or self.debug)
+        )
+
+    def _q6_reindex_key(self, rows):
+        if not self._q6_reindex_width(rows):
+            raise ValueError("unsupported qlen6 REINDEX row-owner width")
+        return replace(
+            ib.reindex_build(self._indexer_key(rows)),
+            q6_row_world=self.tp,
+            q6_output_ready=peer_offsets(rows, Dims(self.tp))["irdy"],
+        )
 
     def _indexer_key(self, rows):
         world = self.tp if self.indexer_apart and self.index_fp4 and self.dp == 1 else 1
