@@ -48,7 +48,12 @@ class NativePLESlotState:
 
 
 def prepare_native_pd_buffers(runner):
-    from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_exec,
+        get_memory,
+        get_parallel,
+    )
 
     if get_disagg().disaggregation_mode == "null":
         return
@@ -58,9 +63,31 @@ def prepare_native_pd_buffers(runner):
         "atom.plugin.sglang.models.qwen4_exp_nextn_wrapper",
     ):
         return
-    if get_parallel().pp_size != 1 or not get_memory().disable_radix_cache:
+    if get_parallel().pp_size != 1:
+        raise ValueError("Native ATOM Qwen4Exp PD currently requires PP=1")
+    prefix_caching = not get_memory().disable_radix_cache
+    if prefix_caching and get_disagg().disaggregation_mode != "prefill":
         raise ValueError(
-            "Native ATOM Qwen4Exp PD currently requires PP=1 and --disable-radix-cache"
+            "Native ATOM Qwen4Exp decode requires --disable-radix-cache; "
+            "prefix caching is supported on prefill workers only"
+        )
+    if prefix_caching and not get_exec().mamba.enable_mamba_extra_buffer:
+        raise ValueError(
+            "Native Flash PD prefix caching requires --mamba-radix-cache-strategy extra_buffer"
+        )
+    if prefix_caching and getattr(get_memory(), "enable_unified_memory", False):
+        raise ValueError(
+            "Native Flash PD prefix caching requires fixed GPU pools; "
+            "unified-memory compaction does not move Native QSA side buffers"
+        )
+    if prefix_caching and (
+        getattr(get_memory(), "enable_hierarchical_cache", False)
+        or getattr(get_exec().mamba, "enable_int8_mamba_checkpoint", False)
+    ):
+        raise ValueError(
+            "Native Flash PD prefix caching currently supports GPU-resident "
+            "unquantized checkpoints only; HiCache/int8 checkpoint offload "
+            "does not preserve Native QSA/PLE state"
         )
     if get_disagg().disaggregation_transfer_backend != "mooncake":
         raise ValueError("Native ATOM Qwen4Exp PD currently requires Mooncake")
@@ -109,6 +136,12 @@ def prepare_native_pd_buffers(runner):
             sibling = NativePLESlotState(conv, ngram, int(eos))
             req_pool.mamba_pool.register_slot_state(sibling)
             req_pool._atom_pd_ple = sibling
+    if prefix_caching and not is_draft:
+        from atom.plugin.sglang.qwen4_exp_prefix_cache import (
+            bind_prefill_ple_checkpoints,
+        )
+
+        bind_prefill_ple_checkpoints(native)
     logger.info(
         "ATOM Flash PD buffers ready: draft=%s, QSA page planes=%s, PLE=%s",
         is_draft,

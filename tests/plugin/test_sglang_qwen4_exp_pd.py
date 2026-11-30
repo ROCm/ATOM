@@ -146,16 +146,16 @@ def test_native_ple_is_included_in_sglang_mamba_wire_descriptors():
 
 
 @pytest.mark.parametrize(
-    "pp_size,radix_disabled,backend,checksum,error",
+    "role,pp_size,radix_disabled,backend,checksum,error",
     [
-        (2, True, "mooncake", False, "PP=1"),
-        (1, False, "mooncake", False, "disable-radix-cache"),
-        (1, True, "fake", False, "requires Mooncake"),
-        (1, True, "mooncake", True, "single-index KV checksum"),
+        ("prefill", 2, True, "mooncake", False, "PP=1"),
+        ("decode", 1, False, "mooncake", False, "disable-radix-cache"),
+        ("prefill", 1, True, "fake", False, "requires Mooncake"),
+        ("prefill", 1, True, "mooncake", True, "single-index KV checksum"),
     ],
 )
 def test_unsupported_pd_modes_fail_before_allocating_buffers(
-    monkeypatch, pp_size, radix_disabled, backend, checksum, error
+    monkeypatch, role, pp_size, radix_disabled, backend, checksum, error
 ):
     from sglang.srt import runtime_context
 
@@ -165,7 +165,7 @@ def test_unsupported_pd_modes_fail_before_allocating_buffers(
         runtime_context,
         "get_disagg",
         lambda: SimpleNamespace(
-            disaggregation_mode="prefill",
+            disaggregation_mode=role,
             disaggregation_transfer_backend=backend,
             disaggregation_enable_kv_checksum=checksum,
         ),
@@ -196,6 +196,56 @@ def test_integrated_mode_does_not_touch_model_or_pools(monkeypatch):
         lambda: SimpleNamespace(disaggregation_mode="null"),
     )
     prepare_native_pd_buffers(SimpleNamespace())
+
+
+@pytest.mark.parametrize(
+    "extra_buffer,hicache,int8,unified,error",
+    [
+        (False, False, False, False, "extra_buffer"),
+        (True, True, False, False, "GPU-resident unquantized checkpoints"),
+        (True, False, True, False, "GPU-resident unquantized checkpoints"),
+        (True, False, False, True, "requires fixed GPU pools"),
+    ],
+)
+def test_unsupported_prefix_checkpoints_fail_before_allocation(
+    monkeypatch, extra_buffer, hicache, int8, unified, error
+):
+    from sglang.srt import runtime_context
+
+    from atom.plugin.sglang.qwen4_exp_pd import prepare_native_pd_buffers
+
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_mode="prefill"),
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_memory",
+        lambda: SimpleNamespace(
+            disable_radix_cache=False,
+            enable_hierarchical_cache=hicache,
+            enable_unified_memory=unified,
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(pp_size=1)
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_exec",
+        lambda: SimpleNamespace(
+            mamba=SimpleNamespace(
+                enable_mamba_extra_buffer=extra_buffer,
+                enable_int8_mamba_checkpoint=int8,
+            )
+        ),
+    )
+    wrapper = type(
+        "Wrapper", (), {"__module__": "atom.plugin.sglang.models.qwen4_exp"}
+    )()
+    with pytest.raises(ValueError, match=error):
+        prepare_native_pd_buffers(SimpleNamespace(model=wrapper))
 
 
 @pytest.fixture
@@ -240,9 +290,11 @@ def test_native_pd_registration_accepts_prepared_target(native_pd_hooks, entry):
     assert args.state_data_ptrs == [[t.data_ptr() for t in pool._atom_pd_qsa[0]]]
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "role,prefix_cache", [("prefill", False), ("prefill", True), ("decode", False)]
+)
 def test_disabled_graph_startup_prepares_qsa_and_ple(
-    native_pd_hooks, monkeypatch, role
+    native_pd_hooks, monkeypatch, role, prefix_cache
 ):
     from sglang.srt import runtime_context
     from sglang.srt.managers.scheduler import Scheduler
@@ -260,7 +312,14 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
         ),
     )
     monkeypatch.setattr(
-        runtime_context, "get_memory", lambda: SimpleNamespace(disable_radix_cache=True)
+        runtime_context,
+        "get_memory",
+        lambda: SimpleNamespace(disable_radix_cache=not prefix_cache),
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_exec",
+        lambda: SimpleNamespace(mamba=SimpleNamespace(enable_mamba_extra_buffer=True)),
     )
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(pp_size=1)
@@ -281,8 +340,13 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
     req_pool.mamba_pool = mamba
     layer = SimpleNamespace(is_qsa_attention=True, layer_num=3)
     layer.bind_caches = lambda *buffers: setattr(layer, "bound", buffers)
+    from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
+    from atom.plugin.sglang.qwen4_exp_prefix_cache import write_prefill_ple_checkpoints
+
+    ple_layer = object.__new__(Qwen4ExpPLELayer)
+    torch.nn.Module.__init__(ple_layer)
     native = SimpleNamespace(
-        modules=lambda: [layer], parameters=lambda: iter([torch.zeros(1)])
+        modules=lambda: [layer, ple_layer], parameters=lambda: iter([torch.zeros(1)])
     )
     wrapper = type(
         "Wrapper", (), {"__module__": "atom.plugin.sglang.models.qwen4_exp"}
@@ -321,6 +385,10 @@ def test_disabled_graph_startup_prepares_qsa_and_ple(
     assert ple.conv is native._atom_ple_conv_state
     assert ple.ngram is native._atom_ple_ngram_state
     assert layer.bound[2].data_ptr() == pool._atom_pd_qsa[0][0].data_ptr()
+    assert getattr(native, "_atom_sglang_ple_prefix_cache", False) is prefix_cache
+    assert getattr(ple_layer, "_state_checkpoint_writer", None) is (
+        write_prefill_ple_checkpoints if prefix_cache else None
+    )
 
     args = empty_args()
     getattr(native_pd_hooks, role).setup_state_kv_args(

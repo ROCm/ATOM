@@ -1608,7 +1608,7 @@ def build_ple_metadata(
         has_initial = has_initial.clone()
         has_initial[live_bs:] = False
 
-    return Qwen4ExpPLEMetadata(
+    metadata = Qwen4ExpPLEMetadata(
         query_start_loc=query_start_loc,
         ngram_state=ngram_state,
         state_indices_in=idx_in,
@@ -1617,6 +1617,13 @@ def build_ple_metadata(
         conv_state=conv_state,
         num_accepted_tokens=accepted,
     )
+    if is_prefill and getattr(model, "_atom_sglang_ple_prefix_cache", False):
+        from atom.plugin.sglang.qwen4_exp_prefix_cache import (
+            attach_prefill_ple_checkpoint_targets,
+        )
+
+        attach_prefill_ple_checkpoint_targets(metadata, forward_batch)
+    return metadata
 
 
 def bind_qsa_caches(model: Any, forward_batch: Any, atom_config: Any) -> None:
