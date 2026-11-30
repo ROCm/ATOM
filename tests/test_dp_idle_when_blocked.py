@@ -14,6 +14,7 @@ dummy forward and KV drain are recorded instead of run.
 
 import itertools
 import time
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -327,6 +328,8 @@ class Loop:
         p._generation_paused = False
         p._idle_when_blocked = enabled
         p._dp_group_hidden_work = False
+        p._dp_round_commands = deque()
+        p._dp_round_ready = False
         p.dp_group = None  # a single rank: the interval agreement is local
         self.events = []
         self.votes = []
@@ -643,12 +646,13 @@ def test_a_held_rank_sends_no_lookup_and_starts_no_window(make, monkeypatch):
 
 
 def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
-    # Every rank sends the same five flags, set or not, so the all_reduce
+    # Every rank sends the same six flags, set or not, so the all_reduce
     # matches across ranks whatever each one's setting.
     p = DPEngineCoreProc.__new__(DPEngineCoreProc)
     p.label = "dp0"
     p._shutting_down = False
     p.dp_group = object()  # a real group: the flags go through all_reduce
+    p._dp_round_commands = deque()
     p.scheduler = SimpleNamespace(has_running_decode=lambda: False)
     sent = []
 
@@ -658,14 +662,14 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     assert p._sync_dp_state(False, True, False) == (False, True, False)
-    assert sent == [[0, 1, 0, 0, 0]]
+    assert sent == [[0, 1, 0, 0, 0, 1]]
     assert p._dp_group_hidden_work is True
     assert p._sync_dp_state(True, False, False, local_hidden=True) == (
         True,
         False,
         False,
     )
-    assert sent[-1] == [1, 0, 0, 1, 0]
+    assert sent[-1] == [1, 0, 0, 1, 0, 1]
 
 
 # ------------------------------- switch ------------------------------------ #

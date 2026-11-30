@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from threading import Event, Lock, RLock, Thread, local
 from typing import Any
@@ -76,6 +76,9 @@ from atom.utils import (
 )
 
 logger = logging.getLogger("atom")
+
+# Held while a dp_sync call is sent to the engines (`CoreManager.collective_rpc`).
+_DP_SYNC_SEND_ORDER = Lock()
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
@@ -360,9 +363,6 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
-        # Commands reach every engine in one order: the engines of a DP group run
-        # a dp_sync command together, so each must hold the same one first.
-        self._broadcast_lock = RLock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2157,17 +2157,20 @@ class CoreManager:
         worker_deadline = time.time() + engine_budget(timeout)
 
         with self._rpc_router.register(request_id) as replies:
-            self.broadcast_utility_command(
-                COLLECTIVE_RPC_CMD,
-                request_id=request_id,
-                method=method,
-                args=tuple(args),
-                kwargs=dict(kwargs or {}),
-                barrier=bool(barrier),
-                dp_sync=bool(dp_sync),
-                timeout=engine_budget(timeout),
-                deadline=worker_deadline,
-            )
+            # The engines run dp_sync calls together, so each must hold the same one
+            # first: one call at a time reaches all of them.
+            with _DP_SYNC_SEND_ORDER if dp_sync else nullcontext():
+                self.broadcast_utility_command(
+                    COLLECTIVE_RPC_CMD,
+                    request_id=request_id,
+                    method=method,
+                    args=tuple(args),
+                    kwargs=dict(kwargs or {}),
+                    barrier=bool(barrier),
+                    dp_sync=bool(dp_sync),
+                    timeout=engine_budget(timeout),
+                    deadline=worker_deadline,
+                )
             by_dp_rank: dict[int, dict] = {}
             while len(by_dp_rank) < engine_count:
                 remaining = deadline - time.monotonic()
@@ -2252,13 +2255,12 @@ class CoreManager:
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
-        with self._broadcast_lock:
-            for rank in range(len(self.control_sockets)) if _ranks is None else _ranks:
-                logger.debug(
-                    f"{self.label}: Broadcast utility command '{cmd}' to DP rank {rank}"
-                )
-                # copy=True: the same buffer is reused for every rank.
-                self._send_control(rank, serialized_payload, copy=True)
+        for rank in range(len(self.control_sockets)) if _ranks is None else _ranks:
+            logger.debug(
+                f"{self.label}: Broadcast utility command '{cmd}' to DP rank {rank}"
+            )
+            # copy=True: the same buffer is reused for every rank.
+            self._send_control(rank, serialized_payload, copy=True)
 
     @contextmanager
     def weight_sync_session(self):

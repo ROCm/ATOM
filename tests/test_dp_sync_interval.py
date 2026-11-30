@@ -8,6 +8,7 @@ agreement without importing the GPU engine or replacing the loop with a model.
 
 import ast
 import threading
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,7 +58,13 @@ def _loop_methods(scope):
         for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
         if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
+    names = {
+        "busy_loop",
+        "_validate_dp_sync_interval",
+        "_sync_dp_state",
+        "_expire_dp_round_commands",
+        "_run_dp_round_command",
+    }
     methods = [
         node
         for node in cls.body
@@ -83,6 +90,8 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _report_backlog=False,
             _idle_when_blocked=False,
             _dp_group_hidden_work=False,
+            _dp_round_commands=deque(),
+            _dp_round_ready=False,
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,

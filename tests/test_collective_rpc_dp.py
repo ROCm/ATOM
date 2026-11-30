@@ -242,6 +242,25 @@ def test_the_broadcast_carries_the_full_request():
     assert kw["request_id"]
 
 
+def test_dp_sync_is_sent_to_the_engines_one_call_at_a_time():
+    from atom.model_engine import engine_core_mgr
+
+    mgr = _mgr(1)
+    held_while_sending = []
+
+    def broadcast_and_answer(cmd, **kw):
+        held_while_sending.append((kw["dp_sync"], engine_core_mgr._DP_SYNC_SEND_ORDER.locked()))
+        _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, 1)]))
+
+    mgr.broadcast_utility_command = broadcast_and_answer
+    mgr.collective_rpc("m", timeout=5, dp_sync=True)
+    mgr.collective_rpc("m", timeout=5)
+
+    # The engines run the calls together, so each must hold the same one first.
+    assert held_while_sending == [(True, True), (False, False)]
+    assert not engine_core_mgr._DP_SYNC_SEND_ORDER.locked()
+
+
 def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():
     """A short list would make the caller attribute results to the wrong rank."""
     mgr = _mgr(2)
