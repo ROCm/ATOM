@@ -108,6 +108,7 @@ class HeldSubmitTest(unittest.TestCase):
             "ATOMESH_GPOOL_BIN": str(self.bin / "gpool"),
             "GPOOL_CALLS": str(self.calls),
             "GPOOL_STATUS": str(self.status),
+            "ATOMESH_HELD_POLL_SECONDS": "0.2",
             **env,
         }
         return subprocess.run(
