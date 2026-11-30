@@ -4810,6 +4810,7 @@ class ModelRunner:
                         def full_forward(n=running_tokens, pos=model_positions):
                             outputs[:n] = self.model(input_ids[:n], pos)
 
+                        self.h2d_owner.check_sealed()
                         self.req_graph.record(
                             full_forward, key=request_bucket(bs, max_q_len)
                         )
@@ -5020,6 +5021,8 @@ class ModelRunner:
             in_hipgraph=True,
         )
         get_forward_context().tr_graph = mode
+        if mode is not None:
+            self.h2d_owner.check_sealed()
         self.model(
             self.forward_vars["input_ids"].gpu[: context.scheduled_tokens],
             context.positions,
