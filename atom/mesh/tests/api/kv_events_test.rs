@@ -208,7 +208,9 @@ async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
         "hwm": 100000, "max_queue_size": 100000, "topic": ""});
     worker.set_kv_event_sources(json!({"1": source})).await;
     worker
-        .set_metrics(r#"vllm:cache_config_info{block_size="128",engine="0"} 1.0"#)
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
         .await;
     let mut config = TestRouterConfig::random(3994);
     config.backend = BackendType::Vllm;

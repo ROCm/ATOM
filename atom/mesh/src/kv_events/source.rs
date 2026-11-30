@@ -91,10 +91,16 @@ async fn vllm_block_size(
     block_size_of(&metrics).ok_or_else(|| format!("{url}: no vllm:cache_config_info block size"))
 }
 
-/// The tokens per block of `vllm:cache_config_info`, at least 1.
+/// The tokens per block of `vllm:cache_config_info`, at least 1: a `BlockStored` holds
+/// `effective_attention_block_size` tokens (`block_size` times the DCP world size), and
+/// `block_size` stands in only where that is `None`.
 fn block_size_of(metrics: &str) -> Option<u32> {
     samples(metrics, "vllm:cache_config_info")
-        .find_map(|(labels, _)| label_value(labels, "block_size")?.parse().ok())
+        .find_map(|(labels, _)| {
+            let label = |name| label_value(labels, name).filter(|&v| v != "None");
+            let size = label("effective_attention_block_size").or_else(|| label("block_size"));
+            size?.parse().ok()
+        })
         .filter(|&size| size > 0)
 }
 
@@ -157,20 +163,41 @@ mod tests {
     }
 
     #[test]
-    fn vllm_block_size_is_the_block_size_label() {
+    fn vllm_block_size_is_the_effective_attention_block_size() {
         let info = |labels: &str| format!("vllm:cache_config_info{{{labels}}} 1.0");
         for (labels, want) in [
+            // As vLLM 8d0f05a0c exports it, trimmed.
             (
-                r#"_block_size_resolved="True",block_size="128",engine="0""#,
+                r#"_block_size_resolved="True",block_size="128",effective_attention_block_size="128",engine="0",hash_block_size="None",mamba_block_size="None",user_specified_block_size="True""#,
                 Some(128),
+            ),
+            // DCP: a stored block spans `block_size` tokens on each of the DCP ranks.
+            (
+                r#"block_size="64",effective_attention_block_size="256",engine="0""#,
+                Some(256),
             ),
             // Prometheus leaves label order free: look-alikes may come first.
             (
-                r#"hash_block_size="16",mamba_block_size="32", block_size="128""#,
+                r#"hash_block_size="16",mamba_block_size="32",max_effective_attention_block_size="8",effective_attention_block_size="512", block_size="128""#,
+                Some(512),
+            ),
+            (
+                r#"block_size="128",effective_attention_block_size="None""#,
                 Some(128),
             ),
-            (r#"hash_block_size="16",engine="0""#, None),
-            (r#"block_size="None""#, None),
+            (r#"_block_size_resolved="True",block_size="128""#, Some(128)),
+            (
+                r#"max_effective_attention_block_size="8",block_size="128""#,
+                Some(128),
+            ),
+            (
+                r#"hash_block_size="16",mamba_block_size="32",user_specified_block_size="True""#,
+                None,
+            ),
+            (
+                r#"block_size="None",effective_attention_block_size="None""#,
+                None,
+            ),
             (r#"block_size="0""#, None),
         ] {
             assert_eq!(block_size_of(&info(labels)), want, "{labels}");
@@ -205,7 +232,7 @@ mod tests {
         };
         let sources = json!({"0": config("tcp://*:5557", json!("tcp://*:5567")),
             "1": config("tcp://10.0.0.5:41234", json!(null))});
-        let metrics = r#"vllm:cache_config_info{block_size="128",engine="0"} 1.0"#;
+        let metrics = r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#;
         let base_url = serve(sources.clone(), Some(metrics)).await;
         let client = reqwest::Client::new();
         let found = fetch(&client, &base_url, None, BackendType::Vllm)
