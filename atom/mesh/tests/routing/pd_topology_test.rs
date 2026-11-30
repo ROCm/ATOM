@@ -221,7 +221,7 @@ mod test_1p1d {
         }
         let encode = registry.get_by_url(&encode_url).expect("encode worker");
         assert_eq!(encode.worker_type(), &WorkerType::Encode);
-        assert_eq!(encode.worker_type().as_metric_label(), "encode");
+        assert_eq!(encode.worker_type().as_str(), "encode");
         assert_eq!(registry.stats().encode_workers, 1);
 
         let app = ctx.create_app().await;

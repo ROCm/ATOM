@@ -62,7 +62,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Update Layer 3 worker pool size metrics per unique type/connection/model
         for (worker_type, connection_mode, model_id) in unique_configs {
             // Get labels before moving values into get_workers_filtered
-            let worker_type_label = worker_type.as_metric_label();
+            let worker_type_label = worker_type.as_str();
             let connection_mode_label = connection_mode.as_metric_label();
 
             let pool_size = app_context

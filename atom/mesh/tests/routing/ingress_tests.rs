@@ -538,7 +538,7 @@ async fn pd_candidates_exclude_encode_workers() {
         .unwrap();
     let mut types: Vec<_> = candidates
         .iter()
-        .map(|w| w.worker_type().as_metric_label())
+        .map(|w| w.worker_type().as_str())
         .collect();
     types.sort();
     assert_eq!(types, ["decode", "prefill"]);

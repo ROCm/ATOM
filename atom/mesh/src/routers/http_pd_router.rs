@@ -171,7 +171,7 @@ struct WorkerOutcome {
 
 impl WorkerOutcome {
     fn record_error(&self, worker: &dyn Worker) {
-        let kind = worker.worker_type().as_metric_label();
+        let kind = worker.worker_type().as_str();
         let error = self
             .status
             .filter(|s| s.is_client_error() || s.is_server_error())
@@ -2284,7 +2284,7 @@ impl PDRouter {
             crate::core::WorkerType::Encode => self.policy_registry.get_encode_policy(),
             _ => self.policy_registry.get_decode_policy(),
         };
-        let pool = worker.worker_type().as_metric_label();
+        let pool = worker.worker_type().as_str();
         // Only a request that is actually sent moves the session.
         policy.on_dispatch(pool, headers, worker);
         crate::observability::route_trace::record_dispatch(pool, worker);
