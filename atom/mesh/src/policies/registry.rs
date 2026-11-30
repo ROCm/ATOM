@@ -371,6 +371,9 @@ impl PolicyRegistry {
                 WorkerType::Prefill { .. } => worker_registry.get_prefill_workers(),
                 _ => worker_registry.get_by_type(&pool),
             };
+            if workers.is_empty() {
+                continue;
+            }
             // info-level, and logged by both call sites (worker registration and
             // router construction), which race: a silently skipped seed leaves
             // cache_aware treeless, which is invisible until throughput tanks.
@@ -379,9 +382,7 @@ impl PolicyRegistry {
                 pool.as_str(),
                 workers.len()
             );
-            if !workers.is_empty() {
-                cache_aware.init_workers(&workers);
-            }
+            cache_aware.init_workers(&workers);
         }
     }
 }

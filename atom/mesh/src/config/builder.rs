@@ -534,21 +534,15 @@ mod tests {
     fn test_builder_prefill_decode_mode() {
         let config = RouterConfigBuilder::new()
             .prefill_decode_mode(
-                vec![
-                    ("http://prefill1:8000".to_string(), Some(8001)),
-                    ("http://prefill2:8000".to_string(), Some(8001)),
-                ],
-                vec![
-                    "http://decode1:8000".to_string(),
-                    "http://decode2:8000".to_string(),
-                ],
+                vec![("http://prefill:8000".to_string(), Some(8001))],
+                vec!["http://decode:8000".to_string()],
             )
             .power_of_two_policy(60)
             .build()
             .unwrap();
 
         assert!(config.mode.is_pd_mode());
-        assert_eq!(config.mode.worker_count(), 4);
+        assert_eq!(config.mode.worker_count(), 2);
     }
 
     /// Test complex policy helper method with multiple parameters
