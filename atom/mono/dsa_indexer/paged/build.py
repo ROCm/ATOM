@@ -11,7 +11,9 @@ from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
 
-MAX_ROWS = 64
+# rows past one wave run the wide (64-row tile) paths; the step metadata's
+# walk plans hold under BLOCKS rows
+MAX_ROWS = 256
 
 
 @dataclass(frozen=True)
@@ -27,8 +29,22 @@ class IndexerBuild:
     full_only: bool = False
     hidden_size: int = 5120
     query_rank: int = 1280
+    # qlen6 target REINDEX: one contiguous row slice a TP4 rank (the host
+    # admits only qlen6); all other keys keep world one
+    q6_row_world: int = 1
+    q6_output_ready: int = 0
 
     def __post_init__(self):
+        if self.q6_row_world not in (1, 4):
+            raise ValueError("q6 REINDEX row ownership requires local or TP4")
+        if self.q6_row_world > 1:
+            if not (self.fp4 and self.mfma and self.world == 1 and not self.full_only
+                    and self.tokens in (24, 48) and self.tokens % self.q6_row_world == 0):
+                raise ValueError("q6 row ownership requires local FP4/MFMA S24/S48")
+            if self.q6_output_ready <= 0 or self.q6_output_ready % 8:
+                raise ValueError("q6 outputs require an existing tagged peer readiness offset")
+        elif self.q6_output_ready != 0:
+            raise ValueError("default indexer keys retain the original readiness domain")
         if self.hidden_size <= 0 or self.hidden_size % 8:
             raise ValueError(
                 "paged indexer hidden size must be a positive multiple of 8"
@@ -51,6 +67,10 @@ ABI = KernelAbi((
 
 
 def _select_segment(key):
+    if key.full_only and key.world == 1:
+        # a rank-local FULL build's leaves at the non-FULL row segment (18K):
+        # a wide step's row stream selects a row from it in one CTA
+        return isp.row_segment(key.bound_max)
     if key.full_only:
         return min(8192, ip.cdiv(key.bound_max, 2048) * 2048)
     return isp.row_segment(key.bound_max) if key.fp4 else ip.SEG

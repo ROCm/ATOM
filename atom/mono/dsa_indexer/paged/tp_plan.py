@@ -35,11 +35,21 @@ def kernel_world(world, rows, capacity):
     return 1 if world > 1 and rows <= 8 and capacity <= SPLIT_MIN else world
 
 
-def work_kind(request_bound, total, requests, world, local_step):
+# every width's short-step bound: a step past 8K keys split across ranks cost
+# a producer ~23 us at BS1; local up to 32K is cheaper
+WIDE_SHORT_CTX = 32768
+
+
+def short_ctx(rows):
+    return WIDE_SHORT_CTX
+
+
+def work_kind(request_bound, total, requests, world, local_step, short=SHORT_VERIFY_CTX):
     """The same request-level decision on every rank, including idle ranks."""
     split = sel(
         requests < world,
-        split_request_keys(request_bound, total, world, low_requests=True),
+        split_request_keys(request_bound, total, world, low_requests=True,
+                           short_ctx=short),
         split_request_keys(request_bound, total, world, low_requests=False),
     )
     return sel(local_step | (world == 1), LOCAL, sel(split, SPLIT, OWNED))
@@ -109,7 +119,7 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
     """
     if world not in (1, 2, 4, 8) or not 0 <= rank < world:
         raise ValueError("unsupported TP group")
-    if len(bounds) != len(batch_ids) or not 0 < len(bounds) <= 64:
+    if len(bounds) != len(batch_ids) or not 0 < len(bounds) <= 255:
         raise ValueError("unsupported query rows")
     requests, row_request, previous = [], [], None
     seen = set()
@@ -130,7 +140,7 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
         row_request.append(request)
         previous = batch
     total = sum(last for _, last in requests)
-    local = force_local or all(first <= SHORT_VERIFY_CTX for first, _ in requests)
+    local = force_local or all(first <= short_ctx(len(bounds)) for first, _ in requests)
     work = []
     for bound, request in zip(bounds, row_request):
         if request < 0:

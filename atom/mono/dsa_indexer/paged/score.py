@@ -272,6 +272,18 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
     compact_rows = c.get("compact_selected_rows", False)
     list_ready = c.get("list_ready", False)
     distributed = c.get("world", 1) > 1
+    # The sparse emit (``topk_fast._sparse_emit``) where a winner's index
+    # alone is stored: compact rows on a rank-local tree. Decided here,
+    # outside the traced branches. A list that may go on up the tree too
+    # reads its winners' values back from the keys it keeps in LDS.
+    static_final = level == ip.top_level(kind, bound_max, seg=segment)
+    sparse_ok = fast_hist and compact_rows and not distributed
+    tree_sparse = sparse_ok and not static_final and list_ready
+    store_index = (
+        _hist_store(c["sel_lds"]["hist"], ip.KINDS[kind])
+        if (sparse_ok and static_final) or tree_sparse
+        else None
+    )
     mode, key_first = fx.Int32(tp.LOCAL), fx.Int32(0)
     if const_expr(distributed):
         mode, _owner, key_first, raw = row_work(c, t)
@@ -281,9 +293,7 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
         n = ip.list_inputs(bound, level, j, k, seg=segment)
         final = ip.is_final(bound, level, k, seg=segment)
         # the top level has one list, a token's last: it has no region above it
-        to_final = (
-            True if level == ip.top_level(kind, bound_max, seg=segment) else final
-        )
+        to_final = True if static_final else final
         got = []
         if const_expr(level == 0):
             if const_expr(kind == "sel"):
@@ -448,6 +458,9 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                     4,
                     fast_hist=True,
                     emit_key=True,
+                    store_index=store_index,
+                    need_bits=tree_sparse,
+                    final_flag=to_final,
                 )
             elif n <= medium * THREADS:
                 lds_topk(
@@ -460,6 +473,9 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                     medium,
                     fast_hist=True,
                     emit_key=True,
+                    store_index=store_index,
+                    need_bits=tree_sparse,
+                    final_flag=to_final,
                 )
             else:
                 lds_topk(
@@ -472,6 +488,9 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                     per_thread,
                     fast_hist=True,
                     emit_key=True,
+                    store_index=store_index,
+                    need_bits=tree_sparse,
+                    final_flag=to_final,
                 )
         else:
             lds_topk(
@@ -479,6 +498,9 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                 _prefetch_rows(c, kind, selected_rows),
                 fast_hist=fast_hist,
                 emit_key=fast_hist,
+                store_index=store_index if fast_hist else None,
+                need_bits=tree_sparse,
+                final_flag=to_final,
             )  # fmt: skip
         if const_expr(compact_rows):  # noqa: SIM102
             if to_final:
@@ -548,6 +570,21 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                     fx.min(bound, k),
                     tid == 0,
                 )
+
+
+def _hist_store(hist, k):
+    """A winner's place in the select's LDS as the dense emit leaves it: a
+    final list's index at its place; else its value bits there and its index
+    k on (`has_list_output`)."""
+
+    def store(pos, i, bits, final):
+        if final is True:
+            fx.ptr_store(i, hist + pos)
+        else:
+            fx.ptr_store(final.select(i, bits), hist + pos)
+            fx.ptr_store(i, hist + k + pos)
+
+    return store
 
 
 @traced
@@ -627,9 +664,14 @@ def _st_out(c, v, name, i):
     outputs live in the peer buffer's plain part (``peer_layout.plain_layout``),
     at one offset from every rank's base."""
     a = c["args"]
-    if const_expr(c["tok_par"]):
+    world = (
+        c["output_world"]
+        if "output_world" in c
+        else c["d"].tp if c["tok_par"] else 1
+    )
+    if const_expr(world > 1):
         off = a[name] - c["sym"]
-        for p in range_constexpr(c["d"].tp):
+        for p in range_constexpr(world):
             bo.buffer_store(v, rsrc(c["peer_addr"](p) + off), i, cache_modifier=CM_SYS)
     else:
         st_dev(v, a[name], i)
@@ -638,9 +680,14 @@ def _st_out(c, v, name, i):
 def _publish_all(c, region, t):
     """Token t's flag in ``region`` after this CTA's outputs: this rank's
     scratch, or in a token-parallel launch every rank's peer region."""
-    if const_expr(c["tok_par"]):
+    world = (
+        c["output_world"]
+        if "output_world" in c
+        else c["d"].tp if c["tok_par"] else 1
+    )
+    if const_expr(world > 1):
         flags = [
-            preg(c["peer_addr"](p), c["peer"][region], region) for p in range(c["d"].tp)
+            preg(c["peer_addr"](p), c["peer"][region], region) for p in range(world)
         ]
 
         def put_each(dsts, i, v):

@@ -29,15 +29,25 @@ TILE = 16
 LDS_PAD = 4
 
 
+def _x_tile(s):
+    """A task's x tile: TILE rows up to 64; past them the fewest 16-row
+    multiples that keep the tiles x heads x parts tasks within one CTA round
+    (4 tiles at parts 2), each tile's MFMAs run a 16-row sub-tile at a time."""
+    if s <= 64:
+        return TILE
+    return TILE * (-(-(-(-s // 4)) // TILE))
+
+
 def token_tiles(s):
     """A step's tokens in GEMV passes: [(first token, tokens)]. A GEMV loads its
     weights once and runs every pass on them, an x tile in LDS at a time."""
-    return [(t0, min(TILE, s - t0)) for t0 in range(0, s, TILE)]
+    t = _x_tile(s)
+    return [(t0, min(t, s - t0)) for t0 in range(0, s, t)]
 
 
 def tile_rows(s):
     """The LDS rows an x tile holds."""
-    return min(s, TILE)
+    return min(s, _x_tile(s))
 
 
 def lds_row(words):
@@ -72,7 +82,7 @@ def _fp8_step_load(c, r_w, r_ws, k, rg, st):
     return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
 
 
-def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
+def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None, row0=0):
     """``acc`` through K step st's scaled MFMA: ``_fp8_step_load``'s operands
     against every token's MXFP8 row in LDS. ``live`` false: a step past the end
     (its operands those of the last step), zero at unit scale. ``k`` % 64 = 32:
@@ -83,6 +93,8 @@ def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
     x_row, s_row = lds_row(k // 4), lds_row(kg)
     j = lane // 16
     col = fx.min(lane % 16, s - 1)
+    if const_expr(row0 != 0):
+        col = col + row0
     if const_expr(live is not None):
         st = fx.min(st, (k + 127) // 128 - 1)
         lo = [live.select(lo[d], fx.Int32(0)) for d in range(4)]
@@ -128,17 +140,19 @@ def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):
     return mfma_scaled(av, xv, acc, sa, sb)
 
 
-@traced
-def head_weight(c, hidden, t0, n, h):
-    a, lane, wave = c["args"], c["lane"], c["wave"]
-    hidden_size = c["hidden_size"]
-    ks = [
+def _hw_ks(hidden_size):
+    return [
         k1 + k2 * 512
         for k1 in range(0, hidden_size, 2048)
         for k2 in range(4)
         if k1 + k2 * 512 < hidden_size
     ]
-    wv = [
+
+
+def _hw_wv(c, h):
+    a, lane = c["args"], c["lane"]
+    hidden_size = c["hidden_size"]
+    return [
         fx.Vector(
             bo.buffer_load(
                 rsrc(a["iw_w"]),
@@ -148,42 +162,72 @@ def head_weight(c, hidden, t0, n, h):
                 cache_modifier=CM_NT,
             )
         )
-        for k0 in ks
+        for k0 in _hw_ks(hidden_size)
     ]
-    for g in range_constexpr(0, n, WAVES):
-        nn = min(WAVES, n - g)
-        if wave < nn:
-            tok = t0 + g + wave
-            xv = [
-                fx.Vector(
-                    bo.buffer_load(
-                        rsrc(hidden),
-                        (tok * hidden_size + fx.min(k0 + lane * 8, hidden_size - 8))
-                        // 2,
-                        vec_width=4,
-                        dtype=T.i32,
-                        cache_modifier=CM_DEV,
-                    )
-                )
-                for k0 in ks
-            ]
-            weight = bf16_round(
-                head_weight_sum(xv, wv, ks, hidden_size, lane)
-            ) * fx.Float32(IDX_WEIGHTS_SCALE)
-            if lane == 0:
-                bo.buffer_store(weight, rsrc(a["iw_out"]), tok * ip.HEADS + h)
+
+
+def _hw_pre(c, hidden, t0, n, h):
+    """head_weight's weight row and first token group's hidden rows, issued."""
+    return _hw_wv(c, h), _hw_rows(c, hidden, t0, 0, n, _hw_ks(c["hidden_size"]))
 
 
 @traced
-def project_group(c, hidden, t0, n, h, group, parts, with_weight=True):
-    a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]
+def head_weight(c, hidden, t0, n, h, pre=None):
+    ks = _hw_ks(c["hidden_size"])
+    if const_expr(pre is not None):
+        _head_weight_pf(c, hidden, t0, n, h, ks, pre[0], pre[1])
+        return
+    _head_weight_pf(c, hidden, t0, n, h, ks, _hw_wv(c, h))
+
+
+def _hw_rows(c, hidden, t0, g, n, ks):
+    """A wave's hidden row of token group g (clamped into the group)."""
+    lane, wave = c["lane"], c["wave"]
+    hidden_size = c["hidden_size"]
+    nn = min(WAVES, n - g)
+    tok = t0 + g + fx.min(wave, nn - 1)
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(hidden),
+                (tok * hidden_size + fx.min(k0 + lane * 8, hidden_size - 8)) // 2,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        for k0 in ks
+    ]
+
+
+@traced
+def _head_weight_pf(c, hidden, t0, n, h, ks, wv, cur=None):
+    a, lane, wave = c["args"], c["lane"], c["wave"]
+    hidden_size = c["hidden_size"]
+    groups = list(range(0, n, WAVES))
+    if const_expr(cur is None):
+        cur = _hw_rows(c, hidden, t0, 0, n, ks)
+    for gi in range_constexpr(len(groups)):
+        g = groups[gi]
+        nxt = _hw_rows(c, hidden, t0, groups[gi + 1], n, ks) if gi + 1 < len(groups) else None
+        nn = min(WAVES, n - g)
+        weight = bf16_round(head_weight_sum(cur, wv, ks, hidden_size, lane)) * fx.Float32(
+            IDX_WEIGHTS_SCALE
+        )
+        if (lane == 0) & (wave < nn):
+            bo.buffer_store(weight, rsrc(a["iw_out"]), (t0 + g + wave) * ip.HEADS + h)
+        cur = nxt
+
+
+def proj_weight_ops(c, h, group, parts):
+    """A head part's wq_b operands, a wave's K steps (``project_group``'s)."""
+    a, wave = c["args"], c["wave"]
     query_rank = c["query_rank"]
     k_steps = -(-query_rank // 128)
     width = ip.DIM // parts
-    pairs = width // 2
     rg = h * 8 + group * (width // 16) + wave // parts
     steps = [wave % parts + i * parts for i in range(-(-k_steps // parts))]
-    ops = [
+    return [
         _fp8_step_load(
             c,
             rsrc(a["iq_w"]),
@@ -194,6 +238,51 @@ def project_group(c, hidden, t0, n, h, group, parts, with_weight=True):
         )
         for st in steps
     ]
+
+
+def _hw_args(c, n, parts, t0, group):
+    """``project_group``'s head-weight tokens: (first, count, every group?)."""
+    if n > 16 and n % parts == 0:
+        return t0 + group * (n // parts), n // parts, True
+    return t0, n, False
+
+
+@traced
+def project_group(c, hidden, t0, n, h, group, parts, with_weight=True, ops=None):
+    a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]
+    query_rank = c["query_rank"]
+    k_steps = -(-query_rank // 128)
+    width = ip.DIM // parts
+    pairs = width // 2
+    steps = [wave % parts + i * parts for i in range(-(-k_steps // parts))]
+    if const_expr(ops is None):
+        ops = proj_weight_ops(c, h, group, parts)
+    pre = None
+    if const_expr(with_weight):
+        # the head weights' row and first hidden rows, ahead of the MFMAs
+        hw0, hwn, _all = _hw_args(c, n, parts, t0, group)
+        pre = _hw_pre(c, hidden, hw0, hwn, h)
+    for sub0 in range_constexpr(0, n, 16):
+        nn = min(16, n - sub0)
+        _project_sub(c, t0 if sub0 == 0 else t0 + sub0, sub0, nn, h, group, parts, steps, ops,
+                     k_steps, width, pairs, query_rank, sub0 + 16 >= n)
+    if const_expr(with_weight):  # noqa: SIM102
+        if const_expr(n > 16 and n % parts == 0):
+            head_weight(c, hidden, t0 + group * (n // parts), n // parts, h, pre=pre)
+        else:
+            if group == 0:
+                head_weight(c, hidden, t0, n, h, pre=pre)
+    publish(
+        c["put"], c["qready"], ((t0 + tid) * ip.HEADS + h) * parts + group, 1, tid < n
+    )
+
+
+@traced
+def _project_sub(c, t0, row0, n, h, group, parts, steps, ops, k_steps, width, pairs,
+                 query_rank, last):
+    """One 16-row sub-tile (x rows row0 .. in LDS, tokens t0 ..) of a head part:
+    the MFMA chain on the loaded weights, the parts' reduction, rope, FP4."""
+    a, tid, lane, wave = c["args"], c["tid"], c["lane"], c["wave"]
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(-(-k_steps // parts)):
         acc = _fp8_step_mfma(
@@ -206,6 +295,7 @@ def project_group(c, hidden, t0, n, h, group, parts, with_weight=True):
             acc,
             live=steps[i] < k_steps,
             rows=n,
+            row0=row0,
         )
     fx.ptr_store(acc, c["red"] + (wave * 64 + lane) * 4)
     gpu.barrier()
@@ -253,9 +343,6 @@ def project_group(c, hidden, t0, n, h, group, parts, with_weight=True):
                 + (h % 16) * ip.QS_M_TILES
                 + h // 16,
             )
-    if const_expr(with_weight):  # noqa: SIM102
-        if group == 0:
-            head_weight(c, hidden, t0, n, h)
-    publish(
-        c["put"], c["qready"], ((t0 + tid) * ip.HEADS + h) * parts + group, 1, tid < n
-    )
+    # the next sub-tile overwrites ``red``
+    if const_expr(not last):
+        gpu.barrier()
