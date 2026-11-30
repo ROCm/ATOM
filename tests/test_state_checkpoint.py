@@ -2234,6 +2234,7 @@ class TestPagedCopyCheckpoint:
         assert second.offload_joint.boundary_tokens == 0
         assert second.offload_joint.hbm_hit_tokens == 0
         assert bm.paged_state_checkpoints.restore_queued_for(second.state_slot)
+        assert id(second) in bm.paged_state_checkpoints._resumed_from
 
     @staticmethod
     def _foreign_chain(bm):

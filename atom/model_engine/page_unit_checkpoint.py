@@ -371,7 +371,7 @@ class PageUnitCheckpointStore:
         """Which eligible checkpoint to spend when the free list is short.
 
         Least recently used, which `_lru` already orders. Whether it goes
-        before a cached prefix block is `_colder_than_cached`'s call. A
+        before a cached prefix block is `_colder_victim`'s call. A
         different policy must not touch `_is_evictable`, which is the
         eligibility rule three callers share.
         """
@@ -411,7 +411,7 @@ class PageUnitCheckpointStore:
         there evicts nothing. Past them, a take spends cached prefix blocks in
         `BlockPool._take_free`'s order, and a checkpoint last used before the
         next such block was released is evicted instead
-        (`_colder_than_cached`): both kinds of reusable content compete in one
+        (`_colder_victim`): both kinds of reusable content compete in one
         LRU. Each eviction returns a whole image's units, so the loop
         overshoots by at most one checkpoint.
 
@@ -426,8 +426,8 @@ class PageUnitCheckpointStore:
             if self.pool.num_free >= count:
                 if self.pool.num_free - self.pool.num_reusable_free >= count:
                     return True
-                victim = self._next_victim()
-                if not self._colder_than_cached(victim):
+                victim = self._colder_victim()
+                if victim < 0:
                     return True
             else:
                 victim = self._next_victim()
@@ -435,17 +435,20 @@ class PageUnitCheckpointStore:
                     return False
             self._evict(victim)
 
-    def _colder_than_cached(self, victim: int) -> bool:
-        """Whether checkpoint `victim` was last used before the next cached block.
+    def _colder_victim(self) -> int:
+        """The checkpoint last used before the next cached block was released,
+        or -1. That block is what a take spends once the vacant ones are gone.
 
-        That block is what the take spends once the vacant ones are gone.
-        Superseded checkpoints are demoted to -inf (`demote`) and so always go
-        before it.
+        `_lru` is ordered by time, demoted images first at -inf, so a front
+        entry no colder than the block settles it without a walk.
         """
-        if victim < 0:
-            return False
-        released = self.pool.oldest_reusable_free()
-        return released is not None and self._lru[victim] < released
+        released = self.pool.next_reusable_release()
+        if released is None or not self._lru:
+            return -1
+        if next(iter(self._lru.values())) >= released:
+            return -1
+        victim = self._next_victim()
+        return victim if victim >= 0 and self._lru[victim] < released else -1
 
     def touch(self, prefix_hash: int) -> None:
         """Mark `prefix_hash`'s READY image as used now."""
