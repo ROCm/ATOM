@@ -30,6 +30,14 @@ if _version_not_supported:
 
 class AtomEngineStub(object):
     """ATOM's own gRPC service, beside its HTTP server: token ids in, token ids out.
+    An engine protocol of its own, as smg gives each engine one (SGLang, vLLM,
+    TensorRT-LLM, MLX, TokenSpeed), rather than smg's vllm_engine.proto: a request
+    here is answered as ATOM's HTTP routes answer it, so it carries what they read
+    and vllm_engine does not. Stops come as id sequences; a chat's tools,
+    tool_choice and response_format come for ATOM to derive the grammar from
+    (vllm_engine takes one the router derived); session-affinity ids; ATOM's P/D
+    handshake bodies. An answer carries a refusal's HTTP status and the HTTP
+    usage's ttft and tpot.
     """
 
     def __init__(self, channel):
@@ -63,32 +71,32 @@ class AtomEngineStub(object):
                 request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.SerializeToString,
                 response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.FromString,
                 _registered_method=True)
-        self.Session = channel.stream_stream(
-                '/atom.grpc.v1.AtomEngine/Session',
-                request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
-                response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
-                _registered_method=True)
-        self.PrepareStructuredOutput = channel.unary_unary(
-                '/atom.grpc.v1.AtomEngine/PrepareStructuredOutput',
-                request_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.SerializeToString,
-                response_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.FromString,
-                _registered_method=True)
 
 
 class AtomEngineServicer(object):
     """ATOM's own gRPC service, beside its HTTP server: token ids in, token ids out.
+    An engine protocol of its own, as smg gives each engine one (SGLang, vLLM,
+    TensorRT-LLM, MLX, TokenSpeed), rather than smg's vllm_engine.proto: a request
+    here is answered as ATOM's HTTP routes answer it, so it carries what they read
+    and vllm_engine does not. Stops come as id sequences; a chat's tools,
+    tool_choice and response_format come for ATOM to derive the grammar from
+    (vllm_engine takes one the router derived); session-affinity ids; ATOM's P/D
+    handshake bodies. An answer carries a refusal's HTTP status and the HTTP
+    usage's ttft and tpot.
     """
 
     def Generate(self, request, context):
-        """Streaming: one chunk per engine step, then a complete. Not streaming: one
-        complete. An error, when there is one, is the last message.
+        """Streaming: chunks of the ids made since the last chunk (one per engine step
+        while the client keeps up), then a complete. Not streaming: one complete per
+        sibling. An error, when there is one, is the last message.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def Abort(self, request, context):
-        """An unknown or finished request_id is not an error.
+        """Ends the request's Generate calls as a cancelled call ends them. An unknown
+        or finished request_id is not an error.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -108,21 +116,6 @@ class AtomEngineServicer(object):
 
     def HealthCheck(self, request, context):
         """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def Session(self, request_iterator, context):
-        """Many requests on one stream: each Frames is one engine_v1 message.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def PrepareStructuredOutput(self, request, context):
-        """The structured-output fields of a chat sent over the Session, derived as the
-        HTTP chat route derives them; the request's SamplingParams takes them.
-        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -155,16 +148,6 @@ def add_AtomEngineServicer_to_server(servicer, server):
                     request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.FromString,
                     response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.SerializeToString,
             ),
-            'Session': grpc.stream_stream_rpc_method_handler(
-                    servicer.Session,
-                    request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
-                    response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
-            ),
-            'PrepareStructuredOutput': grpc.unary_unary_rpc_method_handler(
-                    servicer.PrepareStructuredOutput,
-                    request_deserializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.FromString,
-                    response_serializer=atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.SerializeToString,
-            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'atom.grpc.v1.AtomEngine', rpc_method_handlers)
@@ -175,6 +158,14 @@ def add_AtomEngineServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class AtomEngine(object):
     """ATOM's own gRPC service, beside its HTTP server: token ids in, token ids out.
+    An engine protocol of its own, as smg gives each engine one (SGLang, vLLM,
+    TensorRT-LLM, MLX, TokenSpeed), rather than smg's vllm_engine.proto: a request
+    here is answered as ATOM's HTTP routes answer it, so it carries what they read
+    and vllm_engine does not. Stops come as id sequences; a chat's tools,
+    tool_choice and response_format come for ATOM to derive the grammar from
+    (vllm_engine takes one the router derived); session-affinity ids; ATOM's P/D
+    handshake bodies. An answer carries a refusal's HTTP status and the HTTP
+    usage's ttft and tpot.
     """
 
     @staticmethod
@@ -302,60 +293,6 @@ class AtomEngine(object):
             '/atom.grpc.v1.AtomEngine/HealthCheck',
             atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckRequest.SerializeToString,
             atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.HealthCheckResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def Session(request_iterator,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.stream_stream(
-            request_iterator,
-            target,
-            '/atom.grpc.v1.AtomEngine/Session',
-            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.SerializeToString,
-            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.Frames.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def PrepareStructuredOutput(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/atom.grpc.v1.AtomEngine/PrepareStructuredOutput',
-            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputRequest.SerializeToString,
-            atom_dot_entrypoints_dot_grpc_dot_atom__grpc__pb2.PrepareStructuredOutputResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -650,11 +650,12 @@ ARG CACHEBUST=1
 ARG ATOM_MESH_FEATURES=""
 # The vLLM image built on this one pins llguidance <1.8 and downgrades it; there
 # vLLM's own structured output serves. ATOM's native backend needs 1.9.1.
+# The grpc extra: this image serves --grpc-port, which atomesh's gRPC mode needs.
 RUN git clone $ATOM_REPO /app/ATOM && \
     cd /app/ATOM && \
     git checkout $ATOM_COMMIT && \
     ulimit -n 65536 && \
-    ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES="${ATOM_MESH_FEATURES}" python -m pip install -e .
+    ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES="${ATOM_MESH_FEATURES}" python -m pip install -e ".[grpc]"
 RUN pip show atom || true
 RUN python -c "import llguidance, re2; from importlib.metadata import version; print('structured output: llguidance', version('llguidance'))"
 

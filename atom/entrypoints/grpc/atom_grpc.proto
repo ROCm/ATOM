@@ -2,7 +2,7 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 
-// After editing, rewrite the Python modules: python -m atom.entrypoints.grpc.generate
+// After editing, rewrite the Python modules: python -m atom.utils.generate_protos
 
 syntax = "proto3";
 
@@ -11,21 +11,25 @@ package atom.grpc.v1;
 import "atom/model_engine/zmq_protocol/engine_v1.proto";
 
 // ATOM's own gRPC service, beside its HTTP server: token ids in, token ids out.
+// An engine protocol of its own, as smg gives each engine one (SGLang, vLLM,
+// TensorRT-LLM, MLX, TokenSpeed), rather than smg's vllm_engine.proto: a request
+// here is answered as ATOM's HTTP routes answer it, so it carries what they read
+// and vllm_engine does not. Stops come as id sequences; a chat's tools,
+// tool_choice and response_format come for ATOM to derive the grammar from
+// (vllm_engine takes one the router derived); session-affinity ids; ATOM's P/D
+// handshake bodies. An answer carries a refusal's HTTP status and the HTTP
+// usage's ttft and tpot.
 service AtomEngine {
-  // Streaming: one chunk per engine step, then a complete. Not streaming: one
-  // complete. An error, when there is one, is the last message.
+  // Streaming: chunks of the ids made since the last chunk (one per engine step
+  // while the client keeps up), then a complete. Not streaming: one complete per
+  // sibling. An error, when there is one, is the last message.
   rpc Generate(GenerateRequest) returns (stream GenerateResponse);
-  // An unknown or finished request_id is not an error.
+  // Ends the request's Generate calls as a cancelled call ends them. An unknown
+  // or finished request_id is not an error.
   rpc Abort(AbortRequest) returns (AbortResponse);
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
-  // Many requests on one stream: each Frames is one engine_v1 message.
-  rpc Session(stream Frames) returns (stream Frames);
-  // The structured-output fields of a chat sent over the Session, derived as the
-  // HTTP chat route derives them; the request's SamplingParams takes them.
-  rpc PrepareStructuredOutput(PrepareStructuredOutputRequest)
-      returns (PrepareStructuredOutputResponse);
 }
 
 // The version GetServerInfo reports; a client refuses a server with another.
@@ -38,10 +42,7 @@ enum ProtocolVersion {
 message GenerateRequest {
   string request_id = 1;
   repeated uint32 prompt_token_ids = 2;
-  // Read as the HTTP routes read a request: an absent max_tokens takes their
-  // default, not SamplingParams'. Its stop_strings are not read (the stops are
-  // stop_token_sequences); logprobs and the structured-output fields are refused.
-  atom.engine.v1.SamplingParams sampling = 3;
+  Sampling sampling = 3;
   repeated atom.engine.v1.TokenIds stop_token_sequences = 4;  // the stop strings, tokenized
   optional string kv_transfer_params_json = 5;  // the HTTP routes' kv_transfer_params
   optional int32 data_parallel_rank = 6;
@@ -52,6 +53,17 @@ message GenerateRequest {
   // reads them only under ATOM_DP_SESSION_AFFINITY.
   optional string dp_session_id = 9;
   optional string dp_parent_session_id = 10;
+}
+
+// The sampling fields of a /v1/completions request, read as that route reads
+// them: an absent one takes the route's default.
+message Sampling {
+  optional double temperature = 1;
+  optional int64 top_k = 2;
+  optional double top_p = 3;
+  optional int64 max_tokens = 4;
+  bool ignore_eos = 5;
+  optional uint32 n = 6;
 }
 
 // What ATOM's HTTP chat route derives a chat request's structured output from,
@@ -76,9 +88,9 @@ message GenerateResponse {
 }
 
 message GenerateStreamChunk {
-  repeated uint32 token_ids = 1;  // this engine step's ids, every id of an MTP step
+  repeated uint32 token_ids = 1;  // the ids made since the last chunk
   uint32 prompt_tokens = 2;
-  uint32 completion_tokens = 3;  // so far, this step's included
+  uint32 completion_tokens = 3;  // so far, this chunk's included
   uint32 cached_tokens = 4;  // the prefix-cache hit, as the HTTP usage reports it
 }
 
@@ -91,14 +103,14 @@ message GenerateComplete {
   uint32 completion_tokens = 4;
   uint32 cached_tokens = 5;
   optional string kv_transfer_params_json = 6;  // the engine's output kv_transfer_params
-  // In seconds, as the HTTP usage reports them: from Generate's arrival to the
-  // first output id and to this complete, and per output id after the first.
+  // In seconds, on a non-streaming call only, as the HTTP usage carries them:
+  // to the first output id and to this complete, and per output id after the first.
   double ttft_s = 7;
   double tpot_s = 8;
   double latency_s = 9;
   // Which sibling this answers, below the request's n. An n above 1 that greedy
   // sampling leaves standing (it collapses to 1, as on HTTP) is served unstreamed
-  // and without kv_transfer_params: one complete per sibling, as each ends.
+  // and without kv_transfer_params: one complete per sibling, once all have ended.
   uint32 index = 10;
 }
 
@@ -128,10 +140,10 @@ message GetModelInfoResponse {
   // A rendered prompt ending in one of these, trailing whitespace aside, opens
   // a reasoning channel.
   repeated string reasoning_open_markers = 8;
-  // atomesh's parsers for this model's tool-call and reasoning formats, named by
-  // server.py's router_parser_names; absent: atomesh's model-name mapping chooses.
-  optional string tool_call_parser = 9;
-  optional string reasoning_parser = 10;
+  // ATOM's tool-call format: its parser's NAME (qwen, kimi_k3, ...); absent: none.
+  optional string tool_call_format = 9;
+  // The marker that ends this model's reasoning channel; absent: none.
+  optional string reasoning_end_marker = 10;
   // A streamed chat's usage rides on its finish chunk, and include_usage adds
   // "usage": null to the chunks before it; false: a usage-only chunk ends every
   // stream. APICompatibility.usage_on_finish, which the model's encoder selects.
@@ -158,26 +170,4 @@ message HealthCheckRequest {}
 message HealthCheckResponse {
   bool healthy = 1;  // false exactly when /health answers 503
   string message = 2;  // why not, as /health's 503 detail says
-}
-
-// One engine_v1 message: frame 0 its Envelope, then the data frames its
-// BufferRefs point into.
-message Frames {
-  repeated bytes frames = 1;
-}
-
-// The chat's StructuredOutput and the request fields the chat route also reads,
-// each as GenerateRequest's field of the same name carries it.
-message PrepareStructuredOutputRequest {
-  StructuredOutput structured_output = 1;
-  atom.engine.v1.SamplingParams sampling = 2;
-  repeated atom.engine.v1.TokenIds stop_token_sequences = 3;
-  optional string kv_transfer_params_json = 4;
-}
-
-message PrepareStructuredOutputResponse {
-  oneof response {
-    atom.engine.v1.SamplingParams sampling = 1;  // only the fields the chat route derives
-    GenerateError error = 2;
-  }
 }

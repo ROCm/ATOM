@@ -2,19 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """`atom.grpc.v1.AtomEngine` beside the HTTP server, in the process that owns the
-engine: a `grpc.aio` server on its own asyncio loop, in one named daemon thread."""
+engine: a `grpc.aio` server on its own asyncio loop, in one named daemon thread.
+Generate runs on the HTTP routes' own admission and engine calls."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import threading
-import time
 from argparse import Namespace
-from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
-from functools import partial
 from types import ModuleType
 
 import grpc
@@ -25,25 +24,13 @@ from google.protobuf.json_format import MessageToDict
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
-from atom.entrypoints.openai.protocol import (
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_K,
-    DEFAULT_TOP_P,
-    ChatCompletionRequest,
-    resolve_prompt_token_ids,
-    validate_max_tokens,
-)
+from atom.entrypoints.openai.protocol import CompletionRequest, resolve_prompt_token_ids
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
-from atom.entrypoints.openai.reasoning_dialects import THINK_END_MARKER
 from atom.entrypoints.openai.serving_chat import (
+    declared_tools,
     normalize_chat_tools,
-    request_tools,
-    validate_chat_request,
+    validate_chat_tools,
 )
-from atom.entrypoints.openai.tool_parser.registry import channel_for_request
-from atom.model_engine.request import RequestOutput
-from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.structured_output.validation import (
     raise_for_structured_error,
     schema_from_format,
@@ -53,121 +40,18 @@ logger = logging.getLogger("atom")
 
 # Also its name in /proc, which threads it starts keep unless they name their own.
 THREAD_NAME = "AtomGrpcServer"
-# The SamplingParams fields a chat's structured output sets: PrepareStructuredOutput's.
+# The SamplingParams fields a chat's structured output sets.
 STRUCTURED_FIELDS = (
     "required_channel",
     "json_schema",
     "structured_tool_format",
     "structured_reasoning_end",
 )
-# SamplingParams fields Generate does not serve: no logprobs in its answer, and the
-# structured ones derived from structured_output.
-UNSERVED_FIELDS = {
-    "logprobs_flag",
-    "logprobs_count",
-    "top_logprobs",
-    *STRUCTURED_FIELDS,
-}
+# Sampling's optional fields: CompletionRequest's defaults stand for absent ones.
+SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
-# ATOM's tool-call formats by atomesh's name for the same syntax. ATOM's `qwen` is the
-# XML one, atomesh's `qwen_xml`; GLM's two dialects are one ATOM parser, so atomesh's
-# model-name mapping picks GLM's.
-ROUTER_TOOL_CALL_PARSERS = {
-    "dsml": "dsml",
-    "dsml_v41": "dsml_v41",
-    "kimi": "kimik2",
-    "kimi_k3": "kimi_k3",
-    "minimax": "minimax",
-    "qwen": "qwen_xml",
-}
-
-
-class StepOutputs:
-    """Engine outputs for gRPC calls, buffered per output thread during a step; `flush`
-    hands the step to each call's loop with one `call_soon_threadsafe`."""
-
-    def __init__(self):
-        self._local = threading.local()
-
-    def callback(self, queue: asyncio.Queue) -> Callable[[RequestOutput], None]:
-        """A stream callback buffering for `queue`, which the running loop reads."""
-        loop, local = asyncio.get_running_loop(), self._local
-
-        def buffer(output: RequestOutput) -> None:
-            step = getattr(local, "step", None)
-            if step is None:
-                step = local.step = defaultdict(list)
-            step[loop].append((queue, output))
-
-        return buffer
-
-    def flush(self) -> None:
-        step = getattr(self._local, "step", None)
-        if not step:
-            return
-        self._local.step = None
-        for loop, outputs in step.items():
-            try:
-                loop.call_soon_threadsafe(_deliver, outputs)
-            except RuntimeError:  # closed: the server stopped after its calls ended
-                pass
-
-
-def _deliver(outputs: list[tuple[asyncio.Queue, RequestOutput]]) -> None:
-    for queue, output in outputs:
-        queue.put_nowait(output)
-
-
-class _Sibling:
-    """One seq of a Generate call, n of them for n above 1: what its complete reports,
-    its times measured as generate_async measures them from the call's arrival."""
-
-    def __init__(self, index: int, prompt_tokens: int, started: float):
-        self.index, self.prompt_tokens, self.started = index, prompt_tokens, started
-        self.ids, self.completion_tokens, self.cached = [], 0, 0
-        self.first = self.last = None
-        self.finished = False
-
-    def add(self, output: RequestOutput, delivered: float, keep_ids: bool) -> None:
-        if output.output_tokens:
-            self.last = delivered
-            if self.first is None:
-                self.first = self.last
-        self.completion_tokens += len(output.output_tokens)
-        if keep_ids:
-            self.ids += output.output_tokens
-        self.cached = output.num_cached_tokens or self.cached
-        self.finished = output.finished
-
-    def complete(self, output: RequestOutput) -> pb.GenerateComplete:
-        tokens = self.completion_tokens
-        complete = pb.GenerateComplete(
-            output_ids=self.ids,
-            finish_reason=output.finish_reason,
-            prompt_tokens=self.prompt_tokens,
-            completion_tokens=tokens,
-            cached_tokens=self.cached,
-            latency_s=time.time() - self.started,
-            index=self.index,
-        )
-        if self.first is not None:
-            complete.ttft_s = self.first - self.started
-        if tokens > 1:
-            complete.tpot_s = (self.last - self.first) / (tokens - 1)
-        if output.kv_transfer_params_output is not None:
-            kv_json = json.dumps(output.kv_transfer_params_output)
-            complete.kv_transfer_params_json = kv_json
-        return complete
-
-
-class _Call:
-    """A Generate call as Abort finds it: its seqs once made, and whether aborted."""
-
-    def __init__(self):
-        self.seq_ids: list[int] = []
-        self.aborted = False
 
 
 class AtomEngineServicer(pb_grpc.AtomEngineServicer):
@@ -177,19 +61,16 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
     def __init__(self, api: ModuleType, model_path: str):
         self.api = api
         self.model_path = model_path  # --model, which the tokenizer loads from
-        self.steps = StepOutputs()
-        self.live: dict[str, set[_Call]] = {}  # request_id: its Generate calls
+        self.live: dict[str, set[asyncio.Task]] = {}  # request_id: its Generate calls
 
     async def Generate(self, request, context):
         """Admitted as `/v1/completions` admits its ids, plus its chat's structured
-        output; a refusal answered with its status; streamed one chunk per step. n above
-        1, unstreamed only, answers one complete per sibling as each ends."""
-        api, outputs, call, started = self.api, asyncio.Queue(), _Call(), time.time()
-        seqs, siblings, submitted = [], {}, False  # siblings by seq id
+        output, and run on the route's engine calls; a refusal answered with its
+        status. n above 1 is served unstreamed only."""
+        api, call = self.api, asyncio.current_task()
         self.live.setdefault(request.request_id, set()).add(call)
         self._log(request.request_id, "request", request)
         try:
-            _refuse_unserved(request.sampling)
             params, kv_transfer_params, stops = self._admission(request)
             if params.n > 1 and request.stream:
                 raise ValueError(N_STREAMED)
@@ -206,123 +87,96 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                     request, params, kv_transfer_params, stops
                 )
                 params = replace(params, **fields)
-            buffer = self.steps.callback(outputs)
-
-            def stream_callback(output: RequestOutput) -> None:
-                # Timed as the engine delivers it, as generate_async times its outputs.
-                buffer((output, time.time()))
-
-            preprocessing = asyncio.get_running_loop().run_in_executor(
-                None,
-                partial(
-                    api.engine.io_processor.preprocess_fanout,
-                    prompt,
-                    params,
-                    stream_callback=stream_callback,
-                    kv_transfer_params=api._engine_kv_transfer_params(
-                        kv_transfer_params
-                    ),
-                    data_parallel_rank=_optional(request, "data_parallel_rank"),
-                    dp_session_id=_optional(request, "dp_session_id"),
-                    dp_parent_session_id=_optional(request, "dp_parent_session_id"),
-                    stop_token_sequences=stops,
+            engine_args = {
+                "kv_transfer_params": api._engine_kv_transfer_params(
+                    kv_transfer_params
                 ),
-            )
-            try:
-                seqs = await asyncio.shield(preprocessing)
-            except asyncio.CancelledError:  # the seqs it makes are dropped once made
-                preprocessing.add_done_callback(partial(_drop_preprocessed, api))
-                raise
-            call.seq_ids = [seq.id for seq in seqs]
-            for index, seq in enumerate(seqs):
-                api._validate_sequence_context_length(seq, params)
-                siblings[seq.id] = _Sibling(index, seq.num_prompt_tokens, started)
-            if call.aborted:  # before its submission: none reaches the engine
-                for seq in seqs:
-                    aborted = RequestOutput(seq.id, [], True, "aborted")
-                    outputs.put_nowait((aborted, time.time()))
+                "data_parallel_rank": _optional(request, "data_parallel_rank"),
+                "dp_session_id": _optional(request, "dp_session_id"),
+                "dp_parent_session_id": _optional(request, "dp_parent_session_id"),
+                "stop_token_sequences": stops,
+                "decode": False,  # token ids out
+            }
+            if request.stream:
+                await self._stream(context, request, prompt, params, engine_args)
+                return
+            if params.n > 1:
+                outputs = await api.generate_async_fanout(
+                    prompt, params, request.request_id, **engine_args
+                )
             else:
-                submitted = True  # a failed submission may have dispatched some seqs
-                await api._submit_engine_requests(seqs)
-                if call.aborted:  # during its submission
-                    for seq in seqs:
-                        api.engine.core_mgr.abort_request(seq.id)
-            running = len(seqs)
-            while running:
-                output, delivered = await outputs.get()
-                sibling = siblings[output.request_id]
-                if sibling.finished:
-                    continue
-                # A stream's tokens go out in its chunks.
-                sibling.add(output, delivered, keep_ids=not request.stream)
-                raise_for_structured_error(output.finish_reason)  # HTTP chat's 500
-                if request.stream and output.output_tokens:
-                    chunk = pb.GenerateStreamChunk(
-                        token_ids=output.output_tokens,
-                        prompt_tokens=sibling.prompt_tokens,
-                        completion_tokens=sibling.completion_tokens,
-                        cached_tokens=sibling.cached,
-                    )
-                    await self._write(
-                        context, request, pb.GenerateResponse(chunk=chunk)
-                    )
-                if sibling.finished:
-                    running -= 1
-                    complete = sibling.complete(output)
-                    response = pb.GenerateResponse(complete=complete)
-                    await self._write(context, request, response)
+                generation = api.generate_async(
+                    prompt, params, request.request_id, **engine_args
+                )
+                async with contextlib.aclosing(generation):
+                    outputs = [output async for output in generation]
+            for output in outputs:
+                raise_for_structured_error(output["finish_reason"])  # HTTP chat's 500
+            for index, output in enumerate(outputs):
+                await self._write(context, request, _complete(output, index))
         except Exception as error:  # noqa: BLE001 - answered as `_completions` does
             refusal = pb.GenerateResponse(error=_refusal(error, "Generate"))
             await self._write(context, request, refusal)
         finally:
             self._forget(request.request_id, call)
-            for seq in seqs:
-                if submitted:  # the HTTP stream teardown, per sibling
-                    api.cleanup_stream(seq.id, aborted=not siblings[seq.id].finished)
-                else:
-                    api.engine.io_processor.requests.pop(seq.id, None)
+
+    async def _stream(self, context, request, prompt, params, engine_args) -> None:
+        """A streamed Generate: HTTP's stream setup and collector, which merges the
+        chunks a client leaves unread, then the complete."""
+        api, request_id = self.api, request.request_id
+        seq_id, collector, prompt_tokens = await api.setup_streaming_request(
+            prompt, params, request_id, **engine_args
+        )
+        finished, completion_tokens, cached = False, 0, 0
+        try:
+            while not finished:
+                chunk = await collector.get()
+                ids, finished = chunk["token_ids"], chunk["finished"]
+                completion_tokens += len(ids)
+                cached = chunk.get("num_cached_tokens") or cached
+                if finished:
+                    raise_for_structured_error(chunk["finish_reason"])
+                if ids:
+                    sent = pb.GenerateStreamChunk(
+                        token_ids=ids,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cached_tokens=cached,
+                    )
+                    await self._write(context, request, pb.GenerateResponse(chunk=sent))
+            output = {  # untimed and its ids in the chunks, as an HTTP stream's usage
+                "token_ids": (),
+                "finish_reason": chunk["finish_reason"],
+                "num_tokens_input": prompt_tokens,
+                "num_tokens_output": completion_tokens,
+                "num_cached_tokens": cached,
+                "kv_transfer_output_meta_info": chunk.get("kv_transfer_params"),
+            }
+            await self._write(context, request, _complete(output))
+        finally:
+            api.cleanup_stream(seq_id, aborted=not finished)
+            api.cleanup_request(request_id)
 
     async def Abort(self, request, context):
-        """Ends each of the request's seqs as a dropped HTTP stream ends one, or keeps
-        them out of the engine; an unknown or finished request_id is no error."""
+        """Cancels the request's Generate calls, which end as a cancelled call ends:
+        their seqs aborted. An unknown or finished request_id is no error."""
         for call in list(self.live.get(request.request_id, ())):
-            call.aborted = True
-            for seq_id in call.seq_ids:
-                self.api.cleanup_stream(seq_id, aborted=True)
+            call.cancel()
         return pb.AbortResponse()
 
-    async def PrepareStructuredOutput(self, request, context):
-        """The structured-output fields a Generate with the same fields is admitted
-        with, each rank's grammar prepared; a refusal answered with its status."""
-        try:
-            fields = await self._structured(request, *self._admission(request))
-        except Exception as error:  # noqa: BLE001 - answered as the chat route does
-            error = _refusal(error, "PrepareStructuredOutput")
-            return pb.PrepareStructuredOutputResponse(error=error)
-        return pb.PrepareStructuredOutputResponse(sampling=_engine_v1(fields))
-
     def _admission(self, request):
-        """The SamplingParams `_completions` builds, in its order, with the request's
-        kv_transfer_params and its stop ids as given."""
+        """The SamplingParams `_completions` admits the request's sampling with, the
+        request's kv_transfer_params, and its stop ids as given."""
         api, sampling = self.api, request.sampling
         kv_transfer_params = _kv_transfer_params(request)
         api._validate_kv_transfer_params(kv_transfer_params)
-        temperature = _optional(sampling, "temperature", DEFAULT_TEMPERATURE)
-        n = api._coerce_n(_optional(sampling, "n"), temperature)
-        given = sampling.HasField("max_tokens")
-        max_tokens = DEFAULT_MAX_TOKENS
-        if given:
-            max_tokens = validate_max_tokens(sampling.max_tokens)
-        params = api._build_sampling_params(
-            temperature=temperature,
-            max_tokens=max_tokens,
-            max_tokens_is_default=sampling.max_tokens_is_default or not given,
-            stop_strings=None,  # they arrive as ids, which preprocess takes
-            ignore_eos=sampling.ignore_eos,
-            top_k=_optional(sampling, "top_k", DEFAULT_TOP_K),
-            top_p=_optional(sampling, "top_p", DEFAULT_TOP_P),
-            n=n,
-        )
+        given = {
+            name: getattr(sampling, name)
+            for name in SAMPLING_FIELDS
+            if sampling.HasField(name)
+        }
+        completion = CompletionRequest(ignore_eos=sampling.ignore_eos, **given)
+        params = api.request_sampling_params(completion)
         stops = [list(stop.ids) for stop in request.stop_token_sequences]
         return params, kv_transfer_params, stops
 
@@ -330,40 +184,30 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         """`STRUCTURED_FIELDS` as `_chat_completions` derives them for the chat the
         request carries, given its SamplingParams, kv_transfer_params and stop ids."""
         api, carried = self.api, request.structured_output
-        chat = _chat_request(carried)
-        validate_chat_request(chat)
+        tools = normalize_chat_tools(_json(carried, "tools_json"))
+        message_tools = _json(carried, "message_tools_json", [])
+        if not isinstance(message_tools, list):
+            raise ValueError("message_tools must be an array")  # noqa: TRY004
+        tool_choice = _json(carried, "tool_choice_json")
+        response_format = _json(carried, "response_format_json")
+        validate_chat_tools(tools, message_tools, tool_choice, response_format)
         kwargs = json.loads(carried.chat_template_kwargs_json or "{}")
         if not isinstance(kwargs, dict):
             raise ValueError("chat_template_kwargs must be an object")  # noqa: TRY004
-        contract = api_compatibility_for(api.custom_message_encoder)
-        if not contract.chat_forced_tools_with_thinking:
-            thinking = api._effective_thinking_enabled(kwargs)
-            contract.validate_chat_tool_choice(
-                chat.tool_choice, thinking_enabled=thinking
-            )
-        tools = request_tools(chat)
-        logprobs = request.sampling.WhichOneof("logprobs")
-        # What the chat route checks: the stop ids count as stop strings and logprobs
-        # as asked, though the SamplingParams Generate admits carry none of them.
-        chat_params = replace(
-            params,
-            stop_strings=[str(ids) for ids in stops],
-            logprobs=getattr(request.sampling, logprobs) if logprobs else False,
-            top_logprobs=request.sampling.top_logprobs,  # SamplingParams checks both
-            required_channel=channel_for_request(
-                api.required_tool_channel, chat.tool_choice, tools
-            ),
-        )
-        await api._configure_chat_structured_output(
+        all_tools = declared_tools(tools, message_tools)
+        channel = api.chat_required_channel(tool_choice, all_tools, kwargs)
+        chat_params = replace(params, required_channel=channel)
+        await api.configure_chat_structured_output(
             chat_params,
-            schema_from_format(chat.response_format),
+            schema_from_format(response_format),
             api.reasoning_channel(
                 carried.prompt_opens_reasoning, template_kwargs=kwargs
             ),
-            tools=chat.tools,
-            all_tools=tools,
-            tool_choice=chat.tool_choice,
+            tools=tools,
+            all_tools=all_tools,
+            tool_choice=tool_choice,
             kv_transfer=kv_transfer_params,
+            custom_stops=bool(stops),
         )
         return {name: getattr(chat_params, name) for name in STRUCTURED_FIELDS}
 
@@ -378,7 +222,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             data = MessageToDict(message, preserving_proto_field_name=True)
             self.api._log_request_event(kind, request_id, data)
 
-    def _forget(self, request_id: str, call: _Call) -> None:
+    def _forget(self, request_id: str, call: asyncio.Task) -> None:
         live = self.live.get(request_id, set())
         live.discard(call)
         if not live:
@@ -390,9 +234,6 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
 
     async def GetModelInfo(self, request, context):
         api, config = self.api, self.api.engine.config
-        tool_call_parser, reasoning_parser = router_parser_names(
-            api.tool_call_parser_cls, api.reasoning_dialect
-        )
         return pb.GetModelInfoResponse(
             model_path=self.model_path,
             tokenizer_path=self.model_path,
@@ -404,8 +245,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 api.default_chat_template_kwargs
             ),
             reasoning_open_markers=_REASONING_OPEN_MARKERS,
-            tool_call_parser=tool_call_parser,  # None leaves it unset
-            reasoning_parser=reasoning_parser,
+            # None leaves them unset.
+            tool_call_format=getattr(api.tool_call_parser_cls, "NAME", None),
+            reasoning_end_marker=getattr(
+                api.reasoning_dialect, "think_end_marker", None
+            ),
             usage_on_finish=api_compatibility_for(
                 api.custom_message_encoder
             ).usage_on_finish,
@@ -428,33 +272,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         )
 
 
-def router_parser_names(tool_call_parser_cls, reasoning_dialect) -> tuple:
-    """atomesh's tool-call and reasoning parser names for ATOM's, each None where atomesh
-    has none. The `<think>` one, qwen3, starts outside reasoning: the prompt decides."""
-    tool_call = getattr(tool_call_parser_cls, "NAME", None)
-    reasoning = getattr(reasoning_dialect, "think_end_marker", None)
-    return (
-        ROUTER_TOOL_CALL_PARSERS.get(tool_call),
-        "qwen3" if reasoning == THINK_END_MARKER else None,
-    )
-
-
 def _optional(message, name: str, default=None):
     return getattr(message, name) if message.HasField(name) else default
-
-
-def _refuse_unserved(sampling) -> None:
-    unserved = sorted(
-        f.name for f, _ in sampling.ListFields() if f.name in UNSERVED_FIELDS
-    )
-    if unserved:
-        raise ValueError(f"Generate does not serve sampling fields {unserved}")
-
-
-def _drop_preprocessed(api: ModuleType, preprocessing: asyncio.Future) -> None:
-    if not preprocessing.cancelled() and preprocessing.exception() is None:
-        for seq in preprocessing.result():
-            api.engine.io_processor.requests.pop(seq.id, None)
 
 
 def _json(message, name: str, default=None):
@@ -472,32 +291,23 @@ def _kv_transfer_params(request) -> dict | None:
     return params
 
 
-def _chat_request(carried) -> ChatCompletionRequest:
-    """The chat a StructuredOutput carries, for the chat route's readers: its tools,
-    tool_choice and response_format, and messages holding only their own tools."""
-    message_tools = _json(carried, "message_tools_json", [])
-    if not isinstance(message_tools, list):
-        raise ValueError("message_tools must be an array")  # noqa: TRY004
-    return ChatCompletionRequest.model_construct(
-        messages=[{"tools": tools} for tools in message_tools],
-        tools=normalize_chat_tools(_json(carried, "tools_json")),
-        tool_choice=_json(carried, "tool_choice_json"),
-        response_format=_json(carried, "response_format_json"),
+def _complete(output: dict, index: int = 0) -> pb.GenerateResponse:
+    """One seq's answer, in generate_async's shape, as Generate's complete."""
+    complete = pb.GenerateComplete(
+        output_ids=output["token_ids"],
+        finish_reason=output["finish_reason"],
+        prompt_tokens=output["num_tokens_input"],
+        completion_tokens=output["num_tokens_output"],
+        cached_tokens=output.get("num_cached_tokens", 0),
+        ttft_s=output.get("ttft", 0.0),
+        tpot_s=output.get("tpot", 0.0),
+        latency_s=output.get("latency", 0.0),
+        index=index,
     )
-
-
-def _engine_v1(fields: dict) -> v1.SamplingParams:
-    """`STRUCTURED_FIELDS` in an engine_v1 SamplingParams, its other fields unset."""
-    sampling = v1.SamplingParams(
-        structured_reasoning_end=fields["structured_reasoning_end"]
-    )
-    for name in ("json_schema", "structured_tool_format"):
-        if fields[name] is not None:
-            setattr(sampling, name, fields[name])
-    if fields["required_channel"] is not None:
-        channel = v1.RequiredChannel(**vars(fields["required_channel"]))
-        sampling.required_channel.CopyFrom(channel)
-    return sampling
+    kv_transfer_params = output.get("kv_transfer_output_meta_info")
+    if kv_transfer_params is not None:
+        complete.kv_transfer_params_json = json.dumps(kv_transfer_params)
+    return pb.GenerateResponse(complete=complete)
 
 
 def _refusal(error: Exception, rpc: str) -> pb.GenerateError:
@@ -512,19 +322,6 @@ def _refusal(error: Exception, rpc: str) -> pb.GenerateError:
         logger.error("Error in %s", rpc, exc_info=error)
         status, message = 500, str(error)
     return pb.GenerateError(message=message, http_status=status)
-
-
-def _then(flush: Callable[[], None] | None, more: Callable[[], None]):
-    """One per-step flush: `flush`, then `more` even when `flush` fails."""
-
-    def both() -> None:
-        try:
-            if flush is not None:
-                flush()
-        finally:
-            more()
-
-    return both
 
 
 def startup_refusal(tokenizer) -> str | None:
@@ -545,10 +342,6 @@ def start_grpc_server(api: ModuleType, args: Namespace) -> Callable[[], None]:
     or raise why it cannot listen."""
     host = f"[{args.host}]" if ":" in args.host else args.host  # an IPv6 address
     address, servicer = f"{host}:{args.grpc_port}", AtomEngineServicer(api, args.model)
-    # Before the listener starts: the per-step flush hands gRPC every call's outputs.
-    core_mgr = api.engine.core_mgr
-    flush = _then(core_mgr._flush_stream_batch_fn, servicer.steps.flush)
-    core_mgr._flush_stream_batch_fn = flush
     listening = Future()
     thread = threading.Thread(
         target=_run, args=(address, servicer, listening), name=THREAD_NAME, daemon=True

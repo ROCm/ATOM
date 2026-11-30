@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Rewrite the committed Python modules of atom_grpc.proto and engine_v1.proto:
-`python -m atom.entrypoints.grpc.generate`, after editing either proto."""
+"""Rewrite the committed Python modules of engine_v1.proto and atom_grpc.proto:
+`python -m atom.utils.generate_protos`, after editing either proto."""
 
 import tempfile
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 # The modules' generator: its protoc sets the grpcio and protobuf floors they
 # check at import, which pyproject.toml declares.
 GRPCIO_TOOLS = "1.78.0"

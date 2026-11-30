@@ -6,16 +6,20 @@ engine_v1.proto, and the AtomEngine contract the gRPC server and atomesh build o
 
 import pytest
 
-from atom.entrypoints.grpc import atom_grpc_pb2, generate
+from atom.entrypoints.grpc import atom_grpc_pb2
+from atom.entrypoints.grpc.server import SAMPLING_FIELDS
 from atom.model_engine.zmq_protocol import engine_v1_pb2
+from atom.utils import generate_protos
 
 
-def test_committed_modules_are_what_generate_writes():
-    pytest.importorskip("grpc_tools", reason="generate.py runs grpcio-tools' protoc")
-    for module, code in generate.generated().items():
-        assert (generate.ROOT / module).read_bytes() == code, (
+def test_committed_modules_are_what_generate_protos_writes():
+    pytest.importorskip(
+        "grpc_tools", reason="generate_protos runs grpcio-tools' protoc"
+    )
+    for module, code in generate_protos.generated().items():
+        assert (generate_protos.ROOT / module).read_bytes() == code, (
             f"{module} is not what protoc writes from the protos; "
-            "run python -m atom.entrypoints.grpc.generate"
+            "run python -m atom.utils.generate_protos"
         )
 
 
@@ -28,35 +32,36 @@ def test_atom_engine_rpcs_and_their_streaming():
         ("GetModelInfo", False, False),
         ("GetServerInfo", False, False),
         ("HealthCheck", False, False),
-        ("Session", True, True),
-        ("PrepareStructuredOutput", False, False),
     ]
 
 
-def test_generate_request_reuses_engine_v1_messages():
+def test_generate_sampling_holds_the_fields_admission_reads():
+    # Its own message, not engine_v1's SamplingParams: a field admission does not
+    # read cannot be sent and dropped.
+    fields = atom_grpc_pb2.Sampling.DESCRIPTOR.fields_by_name
+    assert set(fields) == {*SAMPLING_FIELDS, "ignore_eos"}
+    # Absent ones take /v1/completions' defaults, so each crosses with presence.
+    assert all(fields[name].has_presence for name in SAMPLING_FIELDS)
+    request = atom_grpc_pb2.GenerateRequest(
+        prompt_token_ids=[5, 6],
+        sampling=atom_grpc_pb2.Sampling(max_tokens=4),
+        stop_token_sequences=[engine_v1_pb2.TokenIds(ids=[7, 8])],
+    )
+    decoded = atom_grpc_pb2.GenerateRequest.FromString(request.SerializeToString())
+    assert decoded == request
+    assert decoded.sampling.HasField("max_tokens")
+    assert not decoded.sampling.HasField("temperature")
+
+
+def test_stop_sequences_reuse_engine_v1_token_ids():
     # One engine_v1 descriptor, imported by its repository path: no second copy.
     assert list(atom_grpc_pb2.DESCRIPTOR.dependencies) == [engine_v1_pb2.DESCRIPTOR]
     assert engine_v1_pb2.DESCRIPTOR.name == (
         "atom/model_engine/zmq_protocol/engine_v1.proto"
     )
     fields = atom_grpc_pb2.GenerateRequest.DESCRIPTOR.fields_by_name
-    assert fields["sampling"].message_type is engine_v1_pb2.SamplingParams.DESCRIPTOR
     stop = fields["stop_token_sequences"]
     assert stop.message_type is engine_v1_pb2.TokenIds.DESCRIPTOR
-    request = atom_grpc_pb2.GenerateRequest(
-        prompt_token_ids=[5, 6],
-        sampling=engine_v1_pb2.SamplingParams(max_tokens=4),
-        stop_token_sequences=[engine_v1_pb2.TokenIds(ids=[7, 8])],
-    )
-    decoded = atom_grpc_pb2.GenerateRequest.FromString(request.SerializeToString())
-    assert decoded == request
-    # Presence crosses the wire: a set max_tokens stays set, an unset field unset.
-    assert decoded.sampling.HasField("max_tokens")
-    assert not decoded.sampling.HasField("temperature")
-
-
-def _shape(field):
-    return field.type, field.message_type, field.is_repeated, field.has_presence
 
 
 def test_structured_output_carries_message_declared_tools_apart():
@@ -66,26 +71,3 @@ def test_structured_output_carries_message_declared_tools_apart():
     decoded = atom_grpc_pb2.StructuredOutput.FromString(chat.SerializeToString())
     assert decoded.HasField("message_tools_json")
     assert not decoded.HasField("tools_json")
-
-
-def test_prepare_structured_output_takes_the_request_and_answers_engine_v1_fields():
-    service = atom_grpc_pb2.DESCRIPTOR.services_by_name["AtomEngine"]
-    method = service.methods_by_name["PrepareStructuredOutput"]
-    # The chat's StructuredOutput, and the request fields that decide whether its
-    # grammar can run (ignore_eos, stop strings, logprobs, kv_transfer_params).
-    fields = method.input_type.fields_by_name
-    generate = atom_grpc_pb2.GenerateRequest.DESCRIPTOR.fields_by_name
-    for name in (
-        "structured_output",
-        "sampling",
-        "stop_token_sequences",
-        "kv_transfer_params_json",
-    ):
-        assert name in fields, f"PrepareStructuredOutputRequest lacks {name}"
-        assert _shape(fields[name]) == _shape(generate[name]), name
-    # Either the derived engine_v1 fields or the HTTP chat route's refusal.
-    answer = method.output_type.oneofs_by_name["response"]
-    assert {f.name: f.message_type for f in answer.fields} == {
-        "sampling": engine_v1_pb2.SamplingParams.DESCRIPTOR,
-        "error": atom_grpc_pb2.GenerateError.DESCRIPTOR,
-    }
