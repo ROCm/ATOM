@@ -266,7 +266,22 @@ def compress_smem(comp: cp.CompressBuild):
     return lds_struct("CompressLds", {"cpw": fx.Array[fx.Int32, comp.lds_words, 16]})
 
 
-def compress_context(comp, c1, cargs, lds, mb, normed, kvrow, tid, bid, s, proj0=0):
+def split_projection(key) -> bool:
+    """Does the layer kernel host its compressor's projection off K1's qkv /
+    wq_b CTAs (``cp.project``'s ``hosts``, ``attn_pre.run_attn_pre``'s
+    ``proj_split``)? A TP8 one-tile build of a ratio-1 compressor (128 units):
+    one unit a host, the wqkv_a CTAs' past their wqkv_a task, the others' right
+    after the norm -- the qkv / wq_b stages then start as in a layer without a
+    compressor. A ratio-2 compressor (256 units) keeps its unit a CTA: two a host
+    were slower (its outputs, so the new index keys, later)."""
+    comp = key.compress
+    return (
+        comp is not None and comp.ratio == 1 and not key.q_apart
+        and key.pre.tp == 8 and comp.proj_ctas == 2 * cp.HOST_SPAN
+    )
+
+
+def compress_context(comp, c1, cargs, lds, mb, normed, kvrow, tid, bid, s, proj0=0, hosts=None):
     """The compressor's context (``build_compress``'s) inside the layer kernel:
     its input K1's ``normed`` (awaited by the rows' x8f, read at device scope),
     its regions K1's layout's; its hand-off to K2a this step's new entries in
@@ -288,7 +303,7 @@ def compress_context(comp, c1, cargs, lds, mb, normed, kvrow, tid, bid, s, proj0
         "r_parts": rsrc(cargs["parts"], cp.parts_bytes(comp.rows)),
         "mb": mb, "cpf": c1["cpf"], "css": c1["css"], "ckp": c1["ckp"],
         "crdy": c1["crdy"], "kvrow": kvrow,
-        "x_wait": x_wait, "x_cm": CM_DEV, "stamp": lambda k: None,
+        "x_wait": x_wait, "x_cm": CM_DEV, "stamp": lambda k: None, "hosts": hosts,
     }  # fmt: skip
 
 
@@ -552,6 +567,7 @@ def build_layer(key: LayerBuild):
         rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
         gates_at = k2a.seam_a_gates0(s, ca["d"], to_owner, key_a.score0)
         cc = None
+        proj_split = split_projection(key)
         if const_expr(comp is not None):
             cargs = {
                 "w": c_w, "parts": c_parts, "cplan": c_cplan, "ncap": c_ncap,
@@ -568,14 +584,20 @@ def build_layer(key: LayerBuild):
             cc = compress_context(
                 comp, c1, cargs, lds["cp"].cpw.ptr, mb_1, k1_normed, kvrow, tid,
                 bid, s, k1.APART_PROJ0 if key.q_apart else 0,
+                # the split's second span: on the wqkv_a CTAs (``run_attn_pre``'s base)
+                (k1.GATE0 if c1.get("slice_x8", False) else k1.WQKV0) if proj_split else None,
             )  # fmt: skip
         # the compressor: its projection right after K1's norm (its rows the
         # earliest, the pool's partials with them), its pool / key / ring
         # tasks after K1's stages; its LDS between barriers
+        # (``split_projection``: its units hosted off the qkv / wq_b CTAs,
+        # the wqkv_a CTAs' past their wqkv_a task)
         run_attn_pre(
             c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
-            after_norm=None if comp is None else lambda: compress_stage(cp.project, cc),
-            q_apart=key.q_apart, entry_pre=entry_pre,
+            after_norm=None if comp is None else (
+                lambda when=None: compress_stage(lambda x: cp.project(x, when), cc)
+            ),
+            q_apart=key.q_apart, entry_pre=entry_pre, proj_split=proj_split,
         )  # fmt: skip
         if const_expr(comp is not None):
             compress_stage(cp.plan_rows, cc)

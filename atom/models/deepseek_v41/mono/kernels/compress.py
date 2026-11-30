@@ -89,6 +89,9 @@ FP4_PAGE = 64  # rows a 64-row group of the FP4_MFMA plane
 FP4_GROUP_BYTES = FP4_PAGE * ip.DIM // 2
 FP4_GROUP_SCALES = FP4_PAGE * ip.DIM // 32
 CP_SLICES = 8  # the most slices a compress plan row (``CompressBuild.parts``)
+# a hosted projection's (``project``'s ``hosts``) first span of units, on CTAs
+# 0 .. HOST_SPAN; the second on CTAs hosts .. hosts + HOST_SPAN
+HOST_SPAN = 64
 
 ABI = KernelAbi(
     (
@@ -251,16 +254,28 @@ def _state_row(a, slot, pos, ring):
 
 
 @traced
-def project(c):
+def project(c, when=None):
     """CTA (row group, quarter) < ``proj_ctas``: its partial of every row
-    (module docstring, 1.), then its CPF flag."""
+    (module docstring, 1.), then its CPF flag. ``c["hosts"]`` (the layer
+    kernel's split projection, ``layer.split_projection``): unit u on CTA u
+    below HOST_SPAN, else on CTA hosts + u - HOST_SPAN. ``when``: this call's
+    CTAs (the split's two calls, ``attn_pre.run_attn_pre``)."""
     enter_stage("cp.project")
     p, t, tid = c["key"], c["t"], c["tid"]
     lane, wave = c["lane"], c["wave"]
     # read outside the traced region (a ``c`` method call in it makes the
     # context the region's state)
     x_wait, x_cm = c.get("x_wait"), c.get("x_cm", 0)
-    if t < p.proj_ctas:
+    hosts = c.get("hosts")
+    if const_expr(hosts is not None):
+        assert p.proj_ctas == 2 * HOST_SPAN and HOST_SPAN <= hosts <= BLOCKS - HOST_SPAN
+        run = (t < HOST_SPAN) | ((t >= hosts) & (t < hosts + HOST_SPAN))
+        t = (t < HOST_SPAN).select(t, t - (hosts - HOST_SPAN))
+    else:
+        run = t < p.proj_ctas
+    if const_expr(when is not None):
+        run = run & when
+    if run:
         g, q = t // p.quarters, t % p.quarters
         k0 = (q * WAVES + wave) * (p.wsteps * KSTEP) + 8 * (lane // 16)
         wrow = g * RG + lane % 16

@@ -2335,14 +2335,16 @@ def _index_quant(c, key, bid, tasks):
 @traced
 def run_attn_pre(
     c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False,
-    entry_pre=None,
+    entry_pre=None, proj_split=False,
 ):  # fmt: skip
     """K1's stages, in order, on context ``c`` (``co``: the own-rows view of a
     token-parallel build, else ``c``); ``timeline`` stamps from point ``tl0`` +
     1, ``nbl`` an indexer layer's normed-row LDS (``stage_iw``). ``gates``:
     seam A's gates after wqkv_a (else the caller runs ``run_seam_a_gates``
     later). ``after_norm``: the layer kernel's work on the normed rows (its
-    compressor's projection), after the norm's stages, before wqkv_a.
+    compressor's projection), after the norm's stages, before wqkv_a;
+    ``proj_split`` (one token tile): on the CTAs without a wqkv_a task there,
+    on the others past their wqkv_a task (``layer.split_projection``).
     ``q_apart``: the q path apart from that projection (``APART_*``)."""
     s, tid, bid = key.tokens, c["tid"], c["bid"]
     a, dims, timeline = c["args"], c["d"], key.timeline
@@ -2435,7 +2437,10 @@ def run_attn_pre(
     ):
         stage_norm(co, t)
     stamp(timeline, tls, tid, tl0 + 2)
-    if const_expr(after_norm is not None):
+    assert not proj_split or (after_norm is not None and len(own_tiles) == 1)
+    if const_expr(proj_split):
+        after_norm(first_task(bid, GATE0 if slice_x8 else WQKV0) >= WQKV_TASKS)
+    elif const_expr(after_norm is not None):
         after_norm()
     enter_stage("k1.wqkv_a")
     # a CTA's wqkv task (at most one): its weights in flight before the
@@ -2447,6 +2452,8 @@ def run_attn_pre(
             wqkv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, wqkv_task)
             load_seam_x8(co, 0, own_rows_lds)
             stage_wqkv(co, wqkv_task, wqkv_ops, 0, own_n)
+        if const_expr(proj_split):
+            after_norm(wqkv_task < WQKV_TASKS)
     elif const_expr(q_apart):
         # a task a CTA, its tiles in series on its weights: q's, then kv's
         for task, first in ((first_task(bid, APART_Q0), 0),
