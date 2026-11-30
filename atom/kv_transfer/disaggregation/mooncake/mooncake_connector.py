@@ -42,6 +42,7 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     chunked_topology_supported,
 )
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
+from atom.kv_transfer.disaggregation.landing_scatter import segment_table_capacity
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -53,6 +54,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
     LANDING_SLOT_BYTES,
     MSG_LANDING_CREDIT,
     MSG_LANDING_READY,
+    MSG_STATE_LANDING_READY,
     LandingCredits,
     LandingReceiver,
 )
@@ -76,6 +78,7 @@ from atom.kv_transfer.disaggregation.sharded_transfer import (
 )
 from atom.kv_transfer.disaggregation.staging_config import (
     kimi_mla_admitted,
+    kimi_state_landing_configured,
     kimi_state_staging_reserve_bytes,
     kv_staging_reserve_bytes,
     landing_reserve_bytes,
@@ -84,6 +87,8 @@ from atom.kv_transfer.disaggregation.staging_config import (
     staging_reserve_bytes,
 )
 from atom.kv_transfer.disaggregation.state_gather import (
+    KDA_SLOT_LAYOUT,
+    STATE_POOL_BYTES,
     STATE_SLOT_BYTES,
     StateShard,
     copy_state_pieces,
@@ -1281,17 +1286,23 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_source_views = {}
         # The KV pool's share only: the KDA state pool is reserved apart.
         self._kv_staging_reserve = kv_staging_reserve_bytes(config)
-        # Kimi-K3 registers slot regions, yet its MLA rows stage.
+        # Kimi-K3 registers slot regions, yet its MLA rows stage and land.
         self._slot_mla_rows = kimi_mla_admitted(config)
         self._page_staging_enabled = minimax_page_staging(config)
         self._state_staging: torch.Tensor | None = None
         self._state_staging_slots = SlotPool()
         self._state_region_views = None
         self._state_staging_reserve = kimi_state_staging_reserve_bytes(config)
+        self._state_landing_enabled = kimi_state_landing_configured(config)
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
         self._landing_spec = landing_spec(config)
         self._landing_credits = LandingCredits() if self.is_producer else None
+        self._state_landing: LandingReceiver | None = None
+        self._state_landing_credits = LandingCredits() if self.is_producer else None
+        # Requests whose MLA landing and state landing must both scatter
+        # before the receive completes. ``left`` is how many are still open.
+        self._landing_gates: dict[str, dict] = {}
 
         # --- Producer: completed prefill block_ids cache ---
         # Populated from ConnectorMetadata.reqs_to_save each step.
@@ -1428,8 +1439,11 @@ class MooncakeConnector(KVConnectorBase):
     _kv_staging: torch.Tensor | None = None
     _slot_mla_rows = False
     _landing: LandingReceiver | None = None
+    _state_landing: LandingReceiver | None = None
+    _state_landing_credits: LandingCredits | None = None
     _state_staging: torch.Tensor | None = None
     _state_staging_reserve = 0
+    _state_landing_enabled = False
     _state_region_views = None
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
@@ -1625,6 +1639,9 @@ class MooncakeConnector(KVConnectorBase):
         self._landing = self._build_landing()
         if self._landing is not None:
             all_regions.append(self._landing.region())
+        self._state_landing = self._build_state_landing()
+        if self._state_landing is not None:
+            all_regions.append(self._state_landing.region("kv.state_landing"))
         for r in all_regions:
             offset = 0
             for chunk in self._rdma_chunk_sizes(r.total_bytes, r.unit_bytes):
@@ -1680,6 +1697,8 @@ class MooncakeConnector(KVConnectorBase):
             # Registered and warmed up before any producer can learn its
             # address, and before CUDA graph capture.
             self._landing.start()
+        if self._state_landing is not None:
+            self._state_landing.start()
 
         # Build metadata for bootstrap exchange
         if self._has_slot_regions:
@@ -1800,7 +1819,7 @@ class MooncakeConnector(KVConnectorBase):
 
     def _build_landing(self) -> LandingReceiver | None:
         spec = self._landing_spec
-        if spec is None or self._has_slot_regions:
+        if spec is None or (self._has_slot_regions and not self._slot_mla_rows):
             return None
         regions = [
             i
@@ -1819,7 +1838,7 @@ class MooncakeConnector(KVConnectorBase):
             region_block_bytes=self._per_block_bytes_list,
             region_indices=regions,
             send=self._send_on_socket,
-            finish=self._complete_recv,
+            finish=self._landing_finished,
             table_segments=spec.table_segments,
         )
         hint = (
@@ -1841,6 +1860,20 @@ class MooncakeConnector(KVConnectorBase):
             hint,
         )
         return receiver
+
+    def _landing_finished(self, req_id: str, failed: bool) -> None:
+        """Finish one landing receiver. A request with two waits for both."""
+
+        with self._completion_lock:
+            gate = self._landing_gates.get(req_id)
+            if gate is not None:
+                gate["left"] -= 1
+                gate["failed"] |= bool(failed)
+                if gate["left"] > 0:
+                    return
+                failed = gate["failed"]
+                del self._landing_gates[req_id]
+        self._complete_recv(req_id, failed)
 
     def _build_state_staging(self, tt) -> KVTransferRegion | None:
         """One pool a KDA producer gathers a decode rank's state shard into."""
@@ -1871,6 +1904,45 @@ class MooncakeConnector(KVConnectorBase):
             unit_bytes=STATE_SLOT_BYTES,
             semantic_role="kv.state_staging",
         )
+
+    def _build_state_landing(self) -> LandingReceiver | None:
+        """A decode rank's pool for one prefill stage's KDA state shard."""
+
+        if not self._state_landing_enabled or not self._slot_regions:
+            return None
+        bases = [base for base, _ in self._slot_regions]
+        widths = [width for _, width in self._slot_regions]
+        if any(width % 4 or base % 4 for base, width in self._slot_regions):
+            # The scatter copies 4-byte words. The pool stays reserved, but
+            # every transfer keeps the direct slot writes.
+            logger.warning(
+                "PD state landing off: a KDA slot region is not 4-byte aligned"
+            )
+            return None
+        slots = STATE_POOL_BYTES // STATE_SLOT_BYTES
+        receiver = LandingReceiver(
+            device=self._cuda_device,
+            pool_slots=slots,
+            slot_bytes=STATE_SLOT_BYTES,
+            units_per_page=1,
+            consumer_key=f"{self.local_ip}:{self.rpc_port}",
+            region_bases=bases,
+            region_block_bytes=widths,
+            region_indices=list(range(len(bases))),
+            send=self._send_on_socket,
+            finish=self._landing_finished,
+            table_segments=segment_table_capacity(1024),
+            credit_pool="state",
+        )
+        logger.info(
+            "PD state landing: %d slots x %.1f MiB for %d KDA regions, held "
+            "back from the KV cache. One stage's shard lands in one slot; set "
+            "ATOM_PD_MLA_LANDING=0 to keep staged writes",
+            slots,
+            STATE_SLOT_BYTES / (1 << 20),
+            len(bases),
+        )
+        return receiver
 
     # -----------------------------------------------------------------
     # KVConnectorBase: start_load_kv
@@ -2194,9 +2266,11 @@ class MooncakeConnector(KVConnectorBase):
                     meta.remote_dp_size,
                 )
                 stage_addrs[stage] = make_zmq_path("tcp", meta.remote_host, remote_port)
-            # KV landing: each stage gets its own write request carrying the
-            # landing partition it may write (see landing.py).
-            stage_requests: dict[int, bytes] = {}
+            # Each stage gets its own write request carrying the landing
+            # partition it may write (see landing.py). MLA rows and KDA state
+            # use separate pools; a request that offers both waits for both
+            # scatters.
+            stage_extra: dict[int, dict] = {}
             landing = self._landing
             if landing is not None and (
                 not meta.chunked_transfer
@@ -2216,23 +2290,51 @@ class MooncakeConnector(KVConnectorBase):
                                 **advertised,
                                 "layout": self._landing_spec.wire_layout,
                             }
-                        stage_requests[stage] = msgpack.dumps(
-                            {**request_body, "mla_landing": advertised}
-                        )
+                        stage_extra.setdefault(stage, {})["mla_landing"] = advertised
+            state_landing = self._state_landing
+            if (
+                state_landing is not None
+                and not meta.chunked_transfer
+                and meta.local_slot_index >= 0
+            ):
+                for stage, addr in stage_addrs.items():
+                    advertised = state_landing.advertise(addr, remote_pp_size)
+                    if advertised is not None:
+                        stage_extra.setdefault(stage, {})["state_landing"] = {
+                            **advertised,
+                            "layout": KDA_SLOT_LAYOUT,
+                        }
+            stage_requests = {
+                stage: msgpack.dumps({**request_body, **extra})
+                for stage, extra in stage_extra.items()
+            }
 
             # Registered before the first send: a producer failure can be
             # notified while this loop is still running, and the handler needs
             # the slot and block records to already be there or it cannot
             # reclaim them. A landing request settles in the receiver instead
             # of the write-done tables.
-            if stage_requests:
+            began = 0
+            if any("mla_landing" in extra for extra in stage_extra.values()):
                 if meta.chunked_transfer:
                     with self._completion_lock:
                         self._pending_handoffs[req_id] = _PendingHandoff(
                             landing_nonce=write_nonce, expected=remote_pp_size
                         )
                 landing.begin(req_id, write_nonce, dst_block_ids, stage_addrs)
-            else:
+                began += 1
+            if any("state_landing" in extra for extra in stage_extra.values()):
+                state_landing.begin(
+                    req_id,
+                    write_nonce,
+                    [meta.local_slot_index],
+                    stage_addrs,
+                )
+                began += 1
+            if began > 1:
+                with self._completion_lock:
+                    self._landing_gates[req_id] = {"left": began, "failed": False}
+            if not stage_requests:
                 with self._completion_lock:
                     self._pending_recv_expected[req_id] = remote_pp_size
                     self._pending_recv_nonce[req_id] = write_nonce
@@ -2422,6 +2524,8 @@ class MooncakeConnector(KVConnectorBase):
             ) from self._write_request_error
         if self._landing is not None:
             self._landing.sweep()
+        if self._state_landing is not None:
+            self._state_landing.sweep()
         self._expire_pending_recvs()
         self._report_held_failures()
         if self.is_producer:
@@ -2552,16 +2656,24 @@ class MooncakeConnector(KVConnectorBase):
                             request_data.get("consumer_host"),
                             request_data.get("consumer_rpc_port"),
                         )
-                        landing = request_data.get("mla_landing")
-                        if landing is not None:
+                        target = (
+                            f"{request_data['consumer_host']}:"
+                            f"{request_data['consumer_rpc_port']}"
+                        )
+                        for field, credits in (
+                            (
+                                "mla_landing",
+                                getattr(self, "_landing_credits", None),
+                            ),
+                            ("state_landing", self._state_landing_credits),
+                        ):
+                            landing = request_data.get(field)
+                            if landing is None or credits is None:
+                                continue
                             # Adopt the partition before any worker needs it,
                             # chunked PAGE transfers included.
                             try:
-                                self._landing_credits.sync(
-                                    f"{request_data['consumer_host']}:"
-                                    f"{request_data['consumer_rpc_port']}",
-                                    landing,
-                                )
+                                credits.sync(target, landing)
                             except Exception:
                                 # Not adopted: the transfer finds no credit and
                                 # stages its units, or fails on the same field.
@@ -2582,7 +2694,12 @@ class MooncakeConnector(KVConnectorBase):
                     elif msg_type == MSG_LANDING_CREDIT:
                         try:
                             data = msgpack.loads(parts[2])
-                            self._landing_credits.release(
+                            credits = (
+                                self._state_landing_credits
+                                if data.get("pool") == "state"
+                                else self._landing_credits
+                            )
+                            credits.release(
                                 data["consumer"], data["epoch"], data["slots"]
                             )
                         except Exception:
@@ -4370,7 +4487,13 @@ class MooncakeConnector(KVConnectorBase):
         once the staged write completed, and False when it failed.
         """
         staging = self._state_staging
+        landing = request_data.get("state_landing")
         if shard.total == 0 or shard.total > staging.shape[1]:
+            return None
+        if landing is not None and (
+            landing.get("layout") != KDA_SLOT_LAYOUT
+            or int(landing["slot_bytes"]) < shard.total
+        ):
             return None
         pool_idx = self._state_staging_slots.acquire()
         try:
@@ -4383,20 +4506,67 @@ class MooncakeConnector(KVConnectorBase):
                 )
             stream.synchronize()
             base = slot.data_ptr()
-            written = self._rdma_write(
-                target,
-                [base + offset for _, offset, _, _ in shard.segments],
-                [dst for _, _, dst, _ in shard.segments],
-                [n for *_, n in shard.segments],
-                req_id,
-                "staged-state",
-                engine=engine,
-                deadline=deadline,
-            )
-            if not written:
-                logger.error(
-                    "[PRODUCER] staged-state transfer failed for req %s", req_id
+            credit = None
+            credits = self._state_landing_credits
+            if landing is not None and credits is not None:
+                credit = credits.acquire(
+                    target, int(landing["epoch"]), LANDING_CREDIT_WAIT_S
                 )
+            if credit is not None:
+                srcs = [base]
+                dsts = [int(landing["base"]) + credit * int(landing["slot_bytes"])]
+                sizes = [shard.total]
+                label = "landed-state"
+            else:
+                srcs = [base + offset for _, offset, _, _ in shard.segments]
+                dsts = [dst for _, _, dst, _ in shard.segments]
+                sizes = [n for *_, n in shard.segments]
+                label = "staged-state"
+            written = None
+            try:
+                written = self._rdma_write(
+                    target,
+                    srcs,
+                    dsts,
+                    sizes,
+                    req_id,
+                    label,
+                    engine=engine,
+                    deadline=deadline,
+                )
+                if written and credit is not None:
+                    manifest = request_data.setdefault("_state_landed_slots", [])
+                    seq = len(manifest)
+                    manifest.append(credit)
+                    notify = make_zmq_path(
+                        "tcp", request_data["notify_host"], request_data["notify_port"]
+                    )
+                    self._send_on_socket(
+                        notify,
+                        [
+                            MSG_STATE_LANDING_READY,
+                            msgpack.dumps(
+                                {
+                                    "request_id": req_id,
+                                    "write_nonce": request_data.get("write_nonce", 0),
+                                    "pp_rank": self.pp_rank,
+                                    "seq": seq,
+                                    "slot": credit,
+                                    "items": [
+                                        [region, 0, 1, offset]
+                                        for region, offset, _, _ in shard.segments
+                                    ],
+                                }
+                            ),
+                        ],
+                    )
+            finally:
+                if credit is not None and written is None:
+                    credits.release(target, int(landing["epoch"]), [credit])
+                elif credit is not None and not written:
+                    credits.quarantine(target, int(landing["epoch"]), credit)
+            if not written:
+                logger.error("[PRODUCER] %s transfer failed for req %s", label, req_id)
             return bool(written)
         finally:
             self._state_staging_slots.release(pool_idx)
@@ -4544,6 +4714,12 @@ class MooncakeConnector(KVConnectorBase):
                 and self._kv_staging is not None
                 else None
             ),
+            state_landed_slots=(
+                request_data.get("_state_landed_slots", [])
+                if request_data.get("state_landing") is not None
+                and self._state_staging is not None
+                else None
+            ),
             handoff=request_data.get("prefill_handoff"),
         )
 
@@ -4557,6 +4733,7 @@ class MooncakeConnector(KVConnectorBase):
         *,
         success: bool = True,
         landed_slots: list[int] | None = None,
+        state_landed_slots: list[int] | None = None,
         handoff: dict | None = None,
     ) -> None:
         """Send write-done notification to consumer via persistent socket.
@@ -4577,6 +4754,7 @@ class MooncakeConnector(KVConnectorBase):
                 "write_nonce": write_nonce,
                 "success": success,
                 "landed_slots": landed_slots,
+                "state_landed_slots": state_landed_slots,
                 "prefill_handoff": handoff,
             }
         )
@@ -4617,6 +4795,7 @@ class MooncakeConnector(KVConnectorBase):
                                 data.get("write_nonce", 0),
                                 success=data.get("success", True),
                                 landed_slots=data.get("landed_slots"),
+                                state_landed_slots=data.get("state_landed_slots"),
                                 handoff=data.get("prefill_handoff"),
                             )
                         except Exception:
@@ -4628,6 +4807,16 @@ class MooncakeConnector(KVConnectorBase):
                         except Exception:
                             # No deadline for that rank: its write-done is awaited.
                             logger.exception("[CONSUMER] unreadable write ack dropped")
+                    elif (
+                        msg_type == MSG_STATE_LANDING_READY
+                        and self._state_landing is not None
+                    ):
+                        try:
+                            self._state_landing.on_ready(msgpack.loads(parts[2]))
+                        except Exception:
+                            logger.exception(
+                                "[CONSUMER] unreadable state landing READY dropped"
+                            )
                     elif msg_type == MSG_LANDING_READY and self._landing is not None:
                         try:
                             self._landing.on_ready(msgpack.loads(parts[2]))
@@ -4667,6 +4856,7 @@ class MooncakeConnector(KVConnectorBase):
         *,
         success: bool = True,
         landed_slots: list[int] | None = None,
+        state_landed_slots: list[int] | None = None,
         handoff: dict | None = None,
     ) -> bool:
         """Register a producer rank's write-done for ``req_id``.
@@ -4705,9 +4895,14 @@ class MooncakeConnector(KVConnectorBase):
                         return False
                     pending.stages.add(pp_rank)
                     success = pending.fold(req_id, success, handoff)
-        if landing is not None and landing.stage_done(
+        mla_tracked = landing is not None and landing.stage_done(
             req_id, pp_rank, write_nonce, success, landed_slots
-        ):
+        )
+        state_landing = self._state_landing
+        state_tracked = state_landing is not None and state_landing.stage_done(
+            req_id, pp_rank, write_nonce, success, state_landed_slots
+        )
+        if mla_tracked or state_tracked:
             return False
         with self._completion_lock:
             expected = self._pending_recv_expected.get(req_id)
@@ -4787,10 +4982,13 @@ class MooncakeConnector(KVConnectorBase):
             )
             return
         deadline = time.monotonic() + window
-        landing = self._landing
-        if landing is not None and landing.stage_acked(
-            req_id, pp_rank, nonce, deadline
-        ):
+        acked = False
+        for landing in (self._landing, self._state_landing):
+            if landing is not None and landing.stage_acked(
+                req_id, pp_rank, nonce, deadline
+            ):
+                acked = True
+        if acked:
             return
         with self._completion_lock:
             if req_id not in self._pending_recv_expected:

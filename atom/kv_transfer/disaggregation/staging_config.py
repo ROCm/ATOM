@@ -161,7 +161,7 @@ class LandingSpec:
 
 def landing_spec(config):
     # MLA lands only with DCP and MHA only without it, so at most one applies.
-    if mla_landing_configured(config):
+    if mla_landing_configured(config) or kimi_mla_landing_configured(config):
         return LandingSpec(
             config.kv_cache_block_size,
             mla_landing_table_segments(config),
@@ -184,7 +184,7 @@ def kimi_state_model(config) -> bool:
 
 
 def kimi_mla_admitted(config) -> bool:
-    """Whether the slot path stages ``config``'s MLA rows.
+    """Whether the slot path stages and lands ``config``'s MLA rows.
 
     Kimi-K3 with a per-token indexer only. A pooled indexer (``index_kpool``
     > 1 with ``ATOM_GLM5_KPOOL``) caches one key per pool, which the PP
@@ -214,6 +214,17 @@ def kimi_mla_staging_reserve_bytes(config) -> int:
     )
 
 
+def kimi_mla_landing_configured(config) -> bool:
+    """Whether a Kimi DCP decode gets the MLA row landing pool."""
+
+    return bool(
+        envs.ATOM_PD_MLA_LANDING
+        and getattr(config, "decode_context_parallel_size", 1) > 1
+        and config.kv_transfer_config.get("kv_role") == "kv_consumer"
+        and kimi_mla_admitted(config)
+    )
+
+
 def kimi_state_staging_reserve_bytes(config) -> int:
     """HBM a Kimi producer holds back to gather KDA state shards: one 12 MiB
     slot per send worker, capped at 256 MiB."""
@@ -227,6 +238,28 @@ def kimi_state_staging_reserve_bytes(config) -> int:
         min(send_worker_count(connector) * STATE_SLOT_BYTES, STATE_POOL_BYTES)
         for connector in mooncake_producer_connectors(config)
     )
+
+
+def kimi_state_landing_configured(config) -> bool:
+    """Whether a Kimi DCP decode gets a landing pool for KDA state."""
+
+    return bool(
+        envs.ATOM_PD_MLA_LANDING
+        and getattr(config, "decode_context_parallel_size", 1) > 1
+        and config.kv_transfer_config.get("kv_role") == "kv_consumer"
+        and kimi_state_model(config)
+    )
+
+
+def kimi_state_landing_reserve_bytes(config) -> int:
+    """The state landing pool plus its scatter table, held back from KV."""
+
+    if not kimi_state_landing_configured(config):
+        return 0
+    # One segment per slot region, plus the same 64-item slack MLA uses.
+    # Kimi-K3.1 publishes a few hundred regions; 1024 covers a stage.
+    table_bytes = 3 * 8 * segment_table_capacity(1024)
+    return STATE_POOL_BYTES + table_bytes
 
 
 def kv_staging_reserve_bytes(config):
@@ -250,7 +283,8 @@ def landing_reserve_bytes(config):
     """
 
     spec = landing_spec(config)
-    if spec is None:
-        return 0
-    table_bytes = 3 * 8 * spec.table_segments
-    return LANDING_POOL_SLOTS * LANDING_SLOT_BYTES + table_bytes
+    mla = 0
+    if spec is not None:
+        table_bytes = 3 * 8 * spec.table_segments
+        mla = LANDING_POOL_SLOTS * LANDING_SLOT_BYTES + table_bytes
+    return mla + kimi_state_landing_reserve_bytes(config)
