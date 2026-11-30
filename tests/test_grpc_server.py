@@ -565,6 +565,24 @@ def test_generate_refuses_stops_with_a_response_schema_as_the_chat_route_does(ch
     assert engine.grammars == [] and engine.preprocessed == []
 
 
+@pytest.mark.parametrize(
+    "kv, message",
+    [
+        ({"do_remote_prefill": True, "cache_seed": "9"}, "cache_seed"),
+        ({"mrope_position_delta": (1 << 20) + 1}, "mrope_position_delta"),
+    ],
+)
+def test_both_rpcs_refuse_handoff_metadata_http_refuses(chat, kv, message):
+    engine = FakeEngine()
+    kv_json = json.dumps(kv)
+    error = _error(_generate(chat(engine), kv_transfer_params_json=kv_json))
+    assert error.http_status == 400 and message in error.message
+    structured = pb.StructuredOutput(response_format_json=RESPONSE_FORMAT)
+    error = _prepare(chat(engine), structured, kv_transfer_params_json=kv_json).error
+    assert error.http_status == 400 and message in error.message
+    assert engine.preprocessed == [] and engine.grammars == []
+
+
 def test_chat_template_kwargs_must_be_an_object(chat):
     structured = pb.StructuredOutput(chat_template_kwargs_json="[]")
     error = _prepare(chat(FakeEngine()), structured).error

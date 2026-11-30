@@ -306,7 +306,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         kv_transfer_params and its stop ids as given."""
         api, sampling = self.api, request.sampling
         kv_transfer_params = _kv_transfer_params(request)
-        api._validate_chunked_receive(kv_transfer_params)
+        api._validate_kv_transfer_params(kv_transfer_params)
         temperature = _optional(sampling, "temperature", DEFAULT_TEMPERATURE)
         n = api._coerce_n(_optional(sampling, "n"), temperature)
         given = sampling.HasField("max_tokens")
