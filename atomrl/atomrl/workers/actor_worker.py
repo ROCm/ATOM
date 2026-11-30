@@ -304,6 +304,9 @@ class AtomActorWorker(BaseWorker):
                 "optimizer_offload": fsdp_cfg.get("optimizer_offload", False),
                 "grad_offload": fsdp_cfg.get("grad_offload", False),
                 "reshard_after_forward": fsdp_cfg.get("reshard_after_forward", True),
+                "load_hf_shards_from_cpu": fsdp_cfg.get(
+                    "load_hf_shards_from_cpu", False
+                ),
                 "model_dtype": "fp32",
                 "mixed_precision": {
                     "param_dtype": compute_dtype,
@@ -1029,11 +1032,9 @@ class AtomActorWorker(BaseWorker):
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before get_state_dict().")
-        from torch.distributed.tensor import DTensor
-
         params, _ = self._engine.get_per_tensor_param()
         out: dict[str, torch.Tensor] = {}
-        for name, param in params:
+        for name, full in _whole_tensors(params):
             # Megatron collectives inside get_per_tensor_param() must run on
             # every rank, but returning a complete CPU state from every Ray
             # actor multiplies host/object-store usage by world size.  The
@@ -1041,7 +1042,6 @@ class AtomActorWorker(BaseWorker):
             # in the generator collectives and discard the resulting tensors.
             if self.rank != 0:
                 continue
-            full = param.full_tensor() if isinstance(param, DTensor) else param
             out[name] = full.detach().cpu()
         return out
 

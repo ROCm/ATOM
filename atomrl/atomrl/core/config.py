@@ -46,6 +46,7 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    load_hf_shards_from_cpu: bool = False
 
 
 @dataclass

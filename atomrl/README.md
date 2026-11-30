@@ -89,6 +89,22 @@ architecture coverage; each row states its current evidence.
 | Training-inference separation | Yes | Yes |
 | Multi-node | Yes | Yes |
 
+For multi-rank FSDP2 actor initialization, this option loads Hugging Face weights
+on CPU, then transfers only the local parameter shards to each GPU.
+
+```yaml
+policy:
+  training_backend: fsdp2
+  training:
+    fsdp_cfg:
+      load_hf_shards_from_cpu: true
+```
+
+Each rank needs CPU memory for a full model. This option supports ordinary
+contiguous floating-point parameters. With `param_offload: true`, the loader
+fills the CPU-local shards used by FSDP2's `CPUOffloadPolicy`, which stages
+parameters on the GPU for training as needed.
+
 ## Installation
 
 AtomRL and Lumen are a separate `atomrl` distribution. They are not part of
