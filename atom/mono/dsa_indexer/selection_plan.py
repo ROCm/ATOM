@@ -67,10 +67,11 @@ def request_owner(row, qlen, world):
     return row // qlen % world
 
 
-def split_request_keys(context, total, world, *, low_requests=False):
+def split_request_keys(context, total, world, *, low_requests=False,
+                       short_ctx=SHORT_VERIFY_CTX):
     """Keep short verify local; split a large request that would idle peers."""
     if low_requests:
-        return context > SHORT_VERIFY_CTX
+        return context > short_ctx
     return (context > SPLIT_MIN) & (2 * world * context > total)
 
 

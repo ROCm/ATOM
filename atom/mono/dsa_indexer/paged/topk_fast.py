@@ -6,10 +6,21 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32
 
-from atom.mono.device.ops import block_excl_scan, traced, wave_incl_scan
+from atom.mono.device.ops import (
+    block_excl_scan,
+    popcount,
+    traced,
+    uniform,
+    wave_incl_scan,
+    wave_max,
+)
 from atom.mono.device.select import u32_lt
 from atom.mono.dsa_indexer.paged.topk import key_bits, order_key
 from atom.mono.plan.execution import THREADS, WAVES
+
+# bits a mask word holds in the sparse emit: below the sign bit, so the
+# lowest-bit arithmetic never overflows a signed word
+MASK_BITS = 31
 
 
 def key_offset(i):
@@ -18,19 +29,83 @@ def key_offset(i):
 
 
 @traced
+def _sparse_emit(kv, base, n, prefix, need, per_thread, lane, wave, buf, store_index,
+                 keys=None, need_bits=False, final_flag=True):
+    """The winners' index-ordered positions, as the dense emit places them, from
+    per-thread masks: a thread's winners take consecutive positions from its
+    exclusive scan, so only its set bits are visited (about one a thread for
+    Top512 of 16K) instead of every key. ``store_index(pos, i, bits, final)``
+    per winner; ``need_bits``: its value bits, from the keys kept in LDS."""
+    words = -(-per_thread // MASK_BITS)
+    gts = [Int32(0)] * words
+    eqs = [Int32(0)] * words
+    for d in range_constexpr(per_thread):
+        live = base + d < n
+        w, bit = d // MASK_BITS, Int32(1 << (d % MASK_BITS))
+        gts[w] = gts[w] | (live & u32_lt(prefix, kv[d])).select(bit, Int32(0))
+        eqs[w] = eqs[w] | (live & (kv[d] == prefix)).select(bit, Int32(0))
+    above, ties = Int32(0), Int32(0)
+    for w in range_constexpr(words):
+        above = above + popcount(gts[w])
+        ties = ties + popcount(eqs[w])
+    packed, _ = block_excl_scan(above | (ties << 16), lane, wave, buf)
+    ab, tb = packed & 0xFFFF, (packed >> 16) & 0xFFFF
+    # this thread's ties taken: its first ones, while the k-th's need lasts
+    take = fx.max(fx.min(need - tb, ties), Int32(0))
+    pos0 = ab + fx.min(tb, need)
+    unions = [gts[w] | eqs[w] for w in range(words)]
+    count = Int32(0)
+    for w in range_constexpr(words):
+        count = count + popcount(unions[w])
+    trips = uniform(wave_max(count))
+    init = unions + [pos0, Int32(0)]
+    for _j, st in range(0, fx.Int64(trips), 1, init=init):
+        masks = [st[w] for w in range(words)]
+        at, seen = st[words], st[words + 1]
+        # the lowest word with a bit left, and its lowest bit
+        word = Int32(words)
+        cur = Int32(0)
+        for w in range_constexpr(words - 1, -1, -1):
+            here = masks[w] != 0
+            word = here.select(Int32(w), word)
+            cur = here.select(masks[w], cur)
+        low = cur & (Int32(0) - cur)
+        d = word * MASK_BITS + popcount(low - 1)
+        is_tie = Int32(0)
+        for w in range_constexpr(words):
+            is_tie = is_tie | (word == w).select(eqs[w] & low, Int32(0))
+        has = cur != 0
+        tie = is_tie != 0
+        wins = has & (~tie | (seen < take))
+        if wins:
+            bits = (
+                key_bits(fx.ptr_load(keys + key_offset(base + d)))
+                if need_bits else Int32(0)
+            )
+            store_index(at, base + d, bits, final_flag)
+        nxt = [(word == w).select(masks[w] & (masks[w] - 1), masks[w]) for w in range(words)]
+        res = yield nxt + [wins.select(at + 1, at), (has & tie).select(seen + 1, seen)]
+    _ = res
+
+
+@traced
 def lds_topk_fast(
-    n, k, load, emit, lds, tid, per_thread, after_keys=None, emit_key=False
+    n, k, load, emit, lds, tid, per_thread, after_keys=None, emit_key=False,
+    store_index=None, need_bits=False, final_flag=True,
 ):
     lane, wave = tid % 64, tid // 64
     keys, hist, buf = lds["keys"], lds["hist"], lds["buf"]
     base = tid * per_thread
     last_quad = fx.max(n - 1, 0) & ~3
+    # the sparse emit of a list that may go on up the tree reads its winners'
+    # values back from LDS
+    keep_keys = store_index is not None and need_bits
     kv = []
     for q in range_constexpr(per_thread // 4):
         quad = load(q, fx.min(base + 4 * q, last_quad))
         for e in range_constexpr(4):
             kv.append(order_key(quad[e]))
-            if const_expr(not emit_key):
+            if const_expr(not emit_key or keep_keys):
                 fx.ptr_store(kv[-1], keys + key_offset(base + 4 * q + e))
     if tid == 0:
         fx.ptr_store(Int32(k), buf + WAVES)
@@ -42,8 +117,8 @@ def lds_topk_fast(
     if n > k:
         for p in range_constexpr(3):
             bits, shift = ((12, 20), (12, 8), (8, 0))[p]
+            bin_mask = (1 << bits) - 1
             bins = 1 << bits
-            bin_mask = bins - 1
             if ~done:
                 for r in range_constexpr(-(-bins // THREADS)):
                     if tid + r * THREADS < bins:
@@ -116,6 +191,25 @@ def lds_topk_fast(
                 else:
                     emit(i, d, i, extra)
     else:
+        _emit_winners(kv, base, n, prefix, need, per_thread, lane, wave, buf,
+                      store_index, emit, extra, emit_key,
+                      keys, keep_keys, final_flag)
+    n_out = fx.min(n, k)
+    for r in range_constexpr((k + THREADS - 1) // THREADS):
+        pos = tid + THREADS * r
+        if (pos >= n_out) & (pos < k):
+            emit(pos, None, Int32(-1), extra)
+    gpu.barrier()
+
+
+@traced
+def _emit_winners(kv, base, n, prefix, need, per_thread, lane, wave, buf,
+                  store_index, emit, extra, emit_key,
+                  keys=None, need_bits=False, final_flag=True):
+    if const_expr(store_index is not None):
+        _sparse_emit(kv, base, n, prefix, need, per_thread, lane, wave, buf, store_index,
+                     keys, need_bits, final_flag)
+    else:
         above_count, ties = Int32(0), Int32(0)
         for d in range_constexpr(per_thread):
             above_count = above_count + ((base + d < n) & u32_lt(prefix, kv[d])).select(
@@ -136,9 +230,3 @@ def lds_topk_fast(
                     emit(at, d, i, extra)
             ab = ab + gt.select(1, 0)
             tb = tb + tie.select(1, 0)
-    n_out = fx.min(n, k)
-    for r in range_constexpr((k + THREADS - 1) // THREADS):
-        pos = tid + THREADS * r
-        if (pos >= n_out) & (pos < k):
-            emit(pos, None, Int32(-1), extra)
-    gpu.barrier()

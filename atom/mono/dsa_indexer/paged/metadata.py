@@ -12,6 +12,7 @@ import triton.language as tl
 
 from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, SPLIT_MIN
+from atom.mono.dsa_indexer.paged.tp_plan import WIDE_SHORT_CTX
 from atom.mono.plan.execution import BLOCKS
 
 # a token's window key metadata words: first window position, window count,
@@ -437,7 +438,7 @@ def write_step_meta(
     ratios = tuple(walk_plans)
     split_only = (False,) * len(reset_buffers) + (True,) * len(split_reset_buffers)
     resets = tuple(reset_buffers) + tuple(split_reset_buffers)
-    reset_ctas = 32 if resets or peer_reset is not None else 0
+    reset_ctas = (32 if n <= 64 else 128) if resets or peer_reset is not None else 0
     _step_meta_kernel[
         (1 + len(ratios) * (BLOCKS if parallel_plans else 1) + reset_ctas,)
     ](
@@ -477,7 +478,7 @@ def write_step_meta(
         PARALLEL_PLANS=parallel_plans,
         WORLD=tp_world,
         RANK=tp_rank,
-        SHORT_CTX=SHORT_VERIFY_CTX,
+        SHORT_CTX=WIDE_SHORT_CTX,
         SPLIT_CTX=SPLIT_MIN,
     )
 

@@ -19,7 +19,6 @@ from atom.mono.dsa_indexer.paged.score_fp4 import (
     QS_WORDS,
     _stage_args,
     _swap_add,
-    _vop,
 )
 
 
@@ -46,53 +45,62 @@ def query_row(c):
     return [(fx.Int32(fx.ptr_load(lds + BOUNDS_AT)), q, scale, weights)]
 
 
-def key_page(c, trow, st):
-    a, l = _stage_args(c), c["lane"] % 32
-    shift = a["ishift"]
-    blk = fx.min(st * (ip.STEP // ip.BLOCK_ROWS) + l // 4, (a["itab_len"] << shift) - 1)
-    entry = ld_i32(a["itab"], trow * a["itab_stride"] + (blk >> shift))
-    return (entry << shift) | (blk & ((fx.Int32(1) << shift) - 1))
-
-
-def load_keys(c, page, nt):
+def load_keys_raw(c, page, nt):
+    """A step's key loads with the scale codes not yet extracted: [4 key
+    vectors, 4 scale words, packed byte shifts] (``score_fp4._kvs_kc2``
+    extracts them)."""
     a, lane = _stage_args(c), c["lane"]
     l, g = lane % 32, lane // 32
     page = fx.Int64(page)
-    values, scales = [], fx.Int32(0)
+    vaddr, saddr, shifts = [], [], fx.Int32(0)
     for tile in range(2):
         row = (l % 4) * 2 + tile
         for step in range(2):
             kg = step * 2 + g
+            idx = tile * 2 + step
             if c["index_mfma"]:
                 physical_row = (page % 8) * 8 + fx.Int64(row)
-                base = (
-                    a["plane"]
-                    + (page // 8) * 4096
-                    + fx.Int64(kg * 1024)
-                    + physical_row * 16
+                vaddr.append(
+                    a["plane"] + (page // 8) * 4096 + fx.Int64(kg * 1024) + physical_row * 16
                 )
-                scale_base = (
-                    a["pscale"]
-                    + (page // 8) * 256
-                    + fx.Int64((kg % 2) * 128)
+                saddr.append(
+                    a["pscale"] + (page // 8) * 256 + fx.Int64((kg % 2) * 128)
                     + (physical_row % 32) * 4
                 )
-                word = fx.Int32(global_load(scale_base))
-                code = (
-                    word >> ((fx.Int32(kg // 2 * 2) + fx.Int32(physical_row // 32)) * 8)
-                ) & 255
+                byte = fx.Int32(kg // 2 * 2) + fx.Int32(physical_row // 32)
             else:
-                base = (
-                    a["plane"]
-                    + page * 512
+                vaddr.append(
+                    a["plane"] + page * 512
                     + fx.Int64(kg * 32 + (row // 4) * 16 + (row % 4) * 128)
                 )
-                scale_base = a["pscale"] + page * 32 + fx.Int64(kg * 8 + row)
-                word = fx.Int32(global_load(scale_base & fx.Int64(-4)))
-                code = (word >> (fx.Int32(scale_base & fx.Int64(3)) * 8)) & 255
-            values.append(fx.Vector(global_load(base, 4, nt)))
-            scales = scales | (code << ((tile * 2 + step) * 8))
-    return values, scales
+                sb = a["pscale"] + page * 32 + fx.Int64(kg * 8 + row)
+                saddr.append(sb & fx.Int64(-4))
+                byte = fx.Int32(sb & fx.Int64(3))
+            shifts = shifts | (byte << (idx * 8))
+    if c["index_mfma"]:
+        # a step's two scale words (tile 0 / 1: rows r, r + 1 of one 32-row
+        # run, r even) are adjacent, and both K steps read the same word of a
+        # tile: one 8-byte load instead of four (the same words)
+        w2 = fx.Vector(global_load(saddr[0], 2))
+        words = [fx.Int32(w2[0]), fx.Int32(w2[0]), fx.Int32(w2[1]), fx.Int32(w2[1])]
+    else:
+        words = [fx.Int32(global_load(x)) for x in saddr]
+    values = [fx.Vector(global_load(x, 4, nt)) for x in vaddr]
+    return values + words + [shifts]
+
+
+def key_page_raw(c, trow, st):
+    a, l = _stage_args(c), c["lane"] % 32
+    shift = a["ishift"]
+    blk = fx.min(st * (ip.STEP // ip.BLOCK_ROWS) + l // 4, (a["itab_len"] << shift) - 1)
+    return ld_i32(a["itab"], trow * a["itab_stride"] + (blk >> shift))
+
+
+def key_page_fin(c, raw, st):
+    a, l = _stage_args(c), c["lane"] % 32
+    shift = a["ishift"]
+    blk = fx.min(st * (ip.STEP // ip.BLOCK_ROWS) + l // 4, (a["itab_len"] << shift) - 1)
+    return (raw << shift) | (blk & ((fx.Int32(1) << shift) - 1))
 
 
 @traced
@@ -134,12 +142,11 @@ def score_step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
                     relu2 = x + fx.Float32(fmath.absf(x))
                     w = weights[part][mi * 4 + e]
                     total = (
-                        _vop("v_mul_f32 $0, $1, $2", relu2, w)
-                        if total is None
-                        else _vop("v_fma_f32 $0, $1, $2, $3", relu2, w, total)
+                        relu2 * w if total is None
+                        else fx.Float32(fmath.fma(relu2, w, total))
                     )
             partials.append(total)
-        totals.append(_vop("v_add_f32 $0, $1, $2", partials[0], partials[1]))
+        totals.append(partials[0] + partials[1])
     total = _swap_add(32, totals[0], totals[1])
     key = st * ip.STEP + (lane % 32) * 2 + lane // 32
     bo.buffer_store(total, outs[0], key, cache_modifier=CM_DEV)
