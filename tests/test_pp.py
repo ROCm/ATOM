@@ -993,6 +993,8 @@ def test_the_fill_probe_sizes_a_waiting_request_as_admission_will():
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         256,
+        1,
+        False,
     )
     assert not sched._dynamic_chunking_counts
     batch, _ = sched.schedule()
@@ -1385,7 +1387,7 @@ def _prefill_ids(sched):
 
 def test_held_seq_is_skipped_by_both_prefill_scans():
     sched, seq, _, _ = _held_after_first_chunk()
-    pending, _ = sched._local_prefill_pending_work(limits=sched._prefill_limits())
+    pending = sched._local_prefill_pending_work(limits=sched._prefill_limits())[0]
     assert not pending, "the probe counted a held chunk as pending work"
     assert seq.id not in _prefill_ids(sched)
     assert seq.id in sched._checkpoint_holds

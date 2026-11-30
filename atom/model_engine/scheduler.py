@@ -20,6 +20,7 @@ Every scheduler here owns an :class:`~atom.model_engine.engine_stats.EngineStats
 from __future__ import annotations
 
 import enum
+import functools
 import itertools
 import logging
 import math
@@ -1343,12 +1344,8 @@ class Scheduler:
             or self._has_req_id(self.failed_recving_kv_req_ids, seq.id)
         )
 
-    def _local_prefill_pending_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _local_prefill_pending_work(self, limits: PrefillLimits) -> PrefillProbe:
         """Count probed work; a bounded scan never invents fill for unseen work."""
-        found = self._local_prefill_probe(limits)
-        return found.prefillable, found.tokens
-
-    def _local_prefill_probe(self, limits: PrefillLimits) -> PrefillProbe:
         # The probe sizes the chunks admission is about to size; only
         # admission's outcomes belong in the sizing report.
         counts = self._dynamic_chunking_counts.copy()
@@ -1356,6 +1353,12 @@ class Scheduler:
             return self._probe_local_prefill_work(limits)
         finally:
             self._dynamic_chunking_counts = counts
+
+    def _ramp_probe(
+        self, limits: PrefillLimits, found: PrefillProbe | None
+    ) -> PrefillProbe:
+        """The initial ramp's probe: the one this tick already ran, else now."""
+        return self._local_prefill_pending_work(limits) if found is None else found
 
     def _probe_local_prefill_work(self, limits: PrefillLimits) -> PrefillProbe:
         budget = limits.tokens
@@ -2728,6 +2731,7 @@ class Scheduler:
                 0, len(self.running) - self._partial_prefill_count
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
+            found = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2740,7 +2744,8 @@ class Scheduler:
                 )
                 pending_tokens = 0
             elif self._local_prefill_coalescing:
-                prefillable, pending_tokens = self._local_prefill_pending_work(limits)
+                found = self._local_prefill_pending_work(limits)
+                prefillable, pending_tokens = found.prefillable, found.tokens
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
                 pending_tokens = min(
@@ -2789,7 +2794,7 @@ class Scheduler:
                 admittable_requests=self._partial_prefill_count
                 + min(len(self.waiting), free_slots),
                 free_slots=free_slots,
-                probe=lambda: self._local_prefill_probe(limits),
+                probe=functools.partial(self._ramp_probe, limits, found),
                 read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )

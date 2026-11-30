@@ -1769,6 +1769,8 @@ def test_probe_scans_past_long_cached_prompts(seq_factory):
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         8,
+        2,
+        False,
     )
     batch, _ = sched.schedule()
     assert batch.total_tokens_num_prefill == 8
@@ -1786,6 +1788,8 @@ def test_probe_stops_once_the_budget_is_filled(seq_factory, monkeypatch):
     ) == (
         True,
         32,
+        2,
+        False,
     )
     assert len(fits) == 2
     batch, _ = sched.schedule()
@@ -1802,6 +1806,8 @@ def test_probe_stops_once_the_slots_are_used(seq_factory, monkeypatch):
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         4,
+        1,
+        False,
     )
     assert len(fits) == 1
     batch, _ = sched.schedule()
@@ -1815,8 +1821,6 @@ class _LocalDelayer:
     max_queue_ms = None
     ttft_max_ticks = 5
     rank_prefill_costs = ()
-    prefill_ramp = False
-    ramp_active = False
 
     def protects_decode(self, running_decode_batch):
         return False
@@ -1855,6 +1859,8 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         16,
+        0,
+        False,
     )
     assert sched._inflight_prefix_wait == {}  # the probe starts no deadline
     batch, _ = sched.schedule()
@@ -1919,9 +1925,10 @@ class _LocalRampDelayer(_RampDelayer):
 
 
 class TestInitialRampFullChunk:
-    """`full_chunk`: a fresh request waits for a free seq slot, and admission's
-    own probe of the resumable partials plus the waiting prompts that fit the
-    free seq slots reaches target_fill (0.5) of the 64-token chunk, 32 tokens."""
+    """The ramp's full chunk: a fresh request waits for a free seq slot, and
+    admission's own probe of the resumable partials plus the waiting prompts
+    that fit the free seq slots reaches target_fill (0.5) of the 64-token
+    chunk, 32 tokens."""
 
     def _sched(self):
         return Scheduler(
@@ -2054,7 +2061,7 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 30))))
         with mock.patch.object(
             sched,
-            "_local_prefill_probe",
+            "_local_prefill_pending_work",
             side_effect=AssertionError("no probe without a free slot"),
         ):
             report = self._report(sched, _RampDelayer())
@@ -2069,7 +2076,7 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 30))))
         report = self._report(sched, _RampDelayer())
         assert report["free_slots"] == sched.max_num_seqs - len(sched.running)
-        found = sched._local_prefill_probe(sched._prefill_limits())
+        found = sched._local_prefill_pending_work(sched._prefill_limits())
         assert report["probe"]() == found
         assert report["read_kv_usage"] == sched._kv_usage
 
@@ -2107,10 +2114,10 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 50))))
         second = seq_factory(list(range(50, 90)))
         sched.add(second)
-        found = sched._local_prefill_probe(sched._prefill_limits())
+        found = sched._local_prefill_pending_work(sched._prefill_limits())
         assert found.budget_stopped and found.fresh == 1
         sched.waiting.remove(second)
-        found = sched._local_prefill_probe(sched._prefill_limits())
+        found = sched._local_prefill_pending_work(sched._prefill_limits())
         assert not found.budget_stopped and found.fresh == 1
 
     @pytest.mark.parametrize("stop", ["kv_refusal", "inflight_prefix", "replay"])
@@ -2133,7 +2140,7 @@ class TestInitialRampFullChunk:
         else:
             patch = mock.patch.object(sched, "_waits_below_resume", return_value=True)
         with patch:
-            found = sched._local_prefill_probe(sched._prefill_limits())
+            found = sched._local_prefill_pending_work(sched._prefill_limits())
         assert not found.budget_stopped and found.fresh == 0
 
     def test_dp_counts_past_an_in_flight_prefix_as_admission_does(self, seq_factory):
@@ -2234,7 +2241,7 @@ class TestInitialRampFullChunk:
         d.ramp_active = delayer != "ramp_off"
         with mock.patch.object(
             sched,
-            "_local_prefill_probe",
+            "_local_prefill_pending_work",
             side_effect=AssertionError("no probe"),
         ):
             assert self._report(sched, d)["full_chunk"] is False
@@ -2299,6 +2306,21 @@ class TestInitialRampWithTheDelayer:
         assert kinds[0] == 64
         assert kinds[1] == (32 if ramp else 0)
         assert delayer._stat_fire_ramp == int(ramp)
+
+    def test_one_probe_a_tick_while_the_ramp_runs(self, seq_factory, monkeypatch):
+        """DP 1 with decode running, outside the protection window: the
+        coalescer's probe also answers the ramp, one probe a tick."""
+        sched, delayer = self._pair(True)
+        self._decoding(sched, seq_factory, 10)
+        self._run(sched, 1)
+        sched.add(seq_factory(list(range(100, 132))))
+        # Past the decode interval the first prefill armed.
+        delayer._decode_interval_remaining = 0
+        delayer._prefill_only_since_last_decision = False
+        probe = mock.Mock(wraps=sched._probe_local_prefill_work)
+        monkeypatch.setattr(sched, "_probe_local_prefill_work", probe)
+        assert self._run(sched, 1) == [32]
+        assert delayer._stat_fire_ramp == 1 and probe.call_count == 1
 
     def test_a_long_prompt_alone_lets_decode_run(self, seq_factory):
         """A short prompt and a 256-token one at startup. The ramp admits the
@@ -2745,7 +2767,7 @@ class TestMixedDecodeFirst:
         preview = mock.Mock(wraps=sched._preview_prefill_chunk)
         monkeypatch.setattr(sched, "_preview_prefill_chunk", preview)
         found = sched._probe_local_prefill_work(limits=sched._prefill_limits())
-        assert found[:2] == (True, 7)
+        assert found == (True, 7, 0, False)
         offered = preview.call_args.args[-1]
         batch, _ = sched.schedule()
         assert offered == batch.total_tokens_num_prefill == 7
@@ -4773,6 +4795,8 @@ def test_coalescing_ready_resume_consumes_one_slot(
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         resumes * 8 + 16,
+        resumes + 1,
+        False,
     )
     assert (
         sched._num_parked_remote_kv,
@@ -4798,6 +4822,8 @@ def test_coalescing_keeps_inflight_load_slot_reserved(seq_factory):
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
         8,
+        1,
+        False,
     )
     assert sched._num_parked_remote_kv == 2
     assert inflight.status == SequenceStatus.WAITING_FOR_REMOTE_KVS

@@ -63,7 +63,7 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   any_partial     = any rank mid-chunked-prefill
   any_prefill_ran = any rank completed a prefill forward on the previous tick
   any_prefill_only_ran = any such forward carried no decode rows
-  n_full          = #prefillable ranks reporting full_chunk (initial ramp only):
+  n_full          = #prefillable ranks reporting a full chunk (initial ramp only):
                     admission's probe counts a fresh request into a free seq
                     slot and fills target_fill of a prefill chunk, or stops
                     because the batch budget cannot take the next request
@@ -111,8 +111,8 @@ Initial ramp
 With ``prefill_ramp`` (``ATOM_PREFILL_INITIAL_RAMP``) and a positive decode
 interval or the adaptive policy, the only rules that hold prefill back, the ramp
 starts armed and fires on every decision while every rank reports
-``full_chunk`` and KV is below the high watermark: the same as a decode interval
-of 0 (and no adaptive wait) until the seq slots or the KV fill. ``full_chunk``
+a full chunk and KV is below the high watermark: the same as a decode interval
+of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
 is admission's own probe counting at least one fresh request into a free seq
 slot and filling ``target_fill`` of a prefill chunk, or stopping because the
 batch budget cannot take the next request. One rank that cannot, e.g. a drained
@@ -467,8 +467,8 @@ class PrefillDelayer:
         #                                step can admit; the fill target's
         #                                denominator. Below max_num_batched_tokens
         #                                when mixed batching reserves decode rows)
-        #   slot 13 = full_chunk flag   (SUM → n_full; written only when the
-        #                                ramp is armed: `_ramp_full_chunk`)
+        #   slot 13 = full-chunk flag   (SUM → n_full; written only with
+        #                                prefill_ramp: `_ramp_full_chunk`)
         # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
         #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
         #                → every rank's cost), read back as rank_prefill_costs
@@ -601,7 +601,7 @@ class PrefillDelayer:
         prefillable: bool,
         running_decode_batch: int,
         free_slots: int,
-        probe: Callable[[], PrefillProbe] | None,
+        probe: Callable[[], PrefillProbe],
         prefill_budget: int,
     ) -> bool:
         """The initial ramp's signal for this rank: admission's own probe
@@ -617,7 +617,6 @@ class PrefillDelayer:
             not prefillable
             or not self.ramp_active
             or free_slots == 0
-            or probe is None
             or (self.is_local and not running_decode_batch)
         ):
             return False
@@ -888,9 +887,8 @@ class PrefillDelayer:
             return True
 
         if self.prefill_ramp:
-            # The initial ramp ends once a rank reports no full chunk
-            # (`full_chunk`), or KV runs high; it re-arms once the group has no
-            # decode.
+            # The initial ramp ends once a rank reports no full chunk, or KV
+            # runs high; it re-arms once the group has no decode.
             if g_running_dec == 0:
                 self._ramp_done = False
             elif not self._ramp_done and (n_full < self.dp_size or any_kv_high):
