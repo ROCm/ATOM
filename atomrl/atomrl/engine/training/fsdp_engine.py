@@ -117,15 +117,6 @@ class FSDP2Engine(BaseEngine):
         self.mode: str | None = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0
 
-        self._uses_fsdp2_cpu_offload_policy = (
-            self.engine_config.load_hf_shards_from_cpu
-            and self.engine_config.param_offload
-        )
-        # FSDP2's policy handles parameter transfers, so skip the engine's
-        # explicit model movement around train/eval and rank-local checkpoints.
-        self._is_offload_param = (
-            self.engine_config.param_offload and not self._uses_fsdp2_cpu_offload_policy
-        )
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = (
             self.model_config.lora.enabled and self.model_config.lora.rank > 0
@@ -137,11 +128,12 @@ class FSDP2Engine(BaseEngine):
 
     @property
     def is_param_offload_enabled(self) -> bool:
-        return self._is_offload_param
+        # Without a process group the backend returns an unsharded model.
+        return self.engine_config.param_offload and not self.uses_fsdp2_cpu_offload_policy
 
     @property
     def uses_fsdp2_cpu_offload_policy(self) -> bool:
-        return self._uses_fsdp2_cpu_offload_policy
+        return self.engine_config.param_offload and dist.is_initialized()
 
     @property
     def is_optimizer_offload_enabled(self) -> bool:
@@ -152,9 +144,9 @@ class FSDP2Engine(BaseEngine):
         self._build_model_optimizer()
         self.to(
             device="cpu",
-            model=self._is_offload_param,
+            model=self.is_param_offload_enabled,
             optimizer=self._is_offload_optimizer,
-            grad=self._is_offload_param,
+            grad=self.is_param_offload_enabled,
         )
 
     def _build_model_optimizer(self) -> None:
@@ -644,7 +636,7 @@ class FSDP2Engine(BaseEngine):
         assert self.module is not None
         clip = self.optimizer_config.clip_grad
 
-        if self._uses_fsdp2_cpu_offload_policy:
+        if self.uses_fsdp2_cpu_offload_policy:
             grad_norm = _clip_cpu_sharded_grad_norm_(
                 self.module, clip, torch.device("cuda", torch.cuda.current_device())
             )
@@ -688,13 +680,13 @@ class FSDP2Engine(BaseEngine):
         if self.module is None:
             return
         if device in ("cuda", "gpu"):
-            if model and not self._uses_fsdp2_cpu_offload_policy:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 load_fsdp_model_to_gpu(self.module)
             if optimizer and self.optimizer is not None:
                 load_fsdp_optimizer(self.optimizer, device)
             gc.collect()
         elif device == "cpu":
-            if model and not self._uses_fsdp2_cpu_offload_policy:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 offload_fsdp_model_to_cpu(self.module)
             if optimizer and self.optimizer is not None:
                 offload_fsdp_optimizer(self.optimizer)
@@ -711,7 +703,7 @@ class FSDP2Engine(BaseEngine):
         **kwargs: Any,
     ) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         state = {
@@ -731,12 +723,12 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
 
     def load_checkpoint(self, local_path: str, **kwargs: Any) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         rank = self.rank
@@ -755,7 +747,7 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         if self._is_offload_optimizer and self.optimizer is not None:
             offload_fsdp_optimizer(self.optimizer)
@@ -766,7 +758,7 @@ class FSDP2Engine(BaseEngine):
 
     def get_per_tensor_param(self, **kwargs):
         assert self.module is not None
-        if self._uses_fsdp2_cpu_offload_policy:
+        if self.uses_fsdp2_cpu_offload_policy:
             device = torch.device("cuda", torch.cuda.current_device())
             # Stage one shard at a time for GPU-mesh collectives. The training
             # parameter and its optimizer state stay on the CPU.
@@ -776,7 +768,7 @@ class FSDP2Engine(BaseEngine):
             ), None
         load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         return params.items(), None
 

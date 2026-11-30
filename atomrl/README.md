@@ -101,9 +101,10 @@ policy:
 ```
 
 Each rank needs CPU memory for a full model. This option supports ordinary
-contiguous floating-point parameters. With `param_offload: true`, the loader
-fills the CPU-local shards used by FSDP2's `CPUOffloadPolicy`, which stages
-parameters on the GPU for training as needed.
+contiguous floating-point parameters. In distributed FSDP2,
+`param_offload: true` enables `CPUOffloadPolicy` for either initialization path.
+When both options are enabled, the loader fills the CPU-local parameter shards
+directly.
 
 ## Installation
 

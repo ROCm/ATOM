@@ -152,6 +152,44 @@ def test_offloaded_shard_keeps_gpu_mesh_without_allocating_gpu_memory(tmp_path):
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("load_hf_shards_from_cpu", [False, True])
+def test_fsdp2_cpu_offload_runtime_is_independent_of_weight_loading(
+    load_hf_shards_from_cpu, monkeypatch
+):
+    from atomrl.engine.training import fsdp_engine
+
+    engine = fsdp_engine.FSDP2Engine(
+        model_config={},
+        engine_config={
+            "param_offload": True,
+            "load_hf_shards_from_cpu": load_hf_shards_from_cpu,
+        },
+        optimizer_config={},
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    assert engine.uses_fsdp2_cpu_offload_policy
+    assert not engine.is_param_offload_enabled
+
+    engine.module = torch.nn.Linear(1, 1)
+    engine.optimizer = torch.optim.SGD(engine.module.parameters(), lr=0.1)
+    move_calls = []
+    monkeypatch.setattr(fsdp_engine, "load_fsdp_model_to_gpu", move_calls.append)
+    monkeypatch.setattr(fsdp_engine, "offload_fsdp_model_to_cpu", move_calls.append)
+    engine.to("cuda", optimizer=False)
+    engine.to("cpu", optimizer=False)
+    assert not move_calls
+
+    def clip_cpu_shards(model, max_norm, device):
+        assert model is engine.module
+        assert max_norm == engine.optimizer_config.clip_grad
+        assert device == torch.device("cuda", 0)
+        return torch.tensor(2.0)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(fsdp_engine, "_clip_cpu_sharded_grad_norm_", clip_cpu_shards)
+    assert engine.optimizer_step() == 2.0
+
+
 def test_offload_clips_local_gradients_with_global_norm(tmp_path, monkeypatch):
     from atomrl.engine.training.fsdp_engine import _clip_cpu_sharded_grad_norm_
 
