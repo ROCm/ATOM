@@ -23,6 +23,11 @@ from atom.diffusion.request import DiffusionJob, JobStatus
 
 logger = logging.getLogger(__name__)
 
+# Put on the output queue by submit() so the dispatch loop, blocked waiting for
+# worker output, wakes and dispatches the new job at once instead of at the end
+# of its 0.2 s wait (an idle replica would otherwise add up to 0.2 s per job).
+_WAKE = object()
+
 __all__ = ["AdmissionError", "DiffusionEngine"]
 
 
@@ -89,7 +94,17 @@ class DiffusionEngine:
         with self._lock:
             self.scheduler.add_job(job)
             self._jobs[job.job_id] = job
+        self._wake_dispatch()
         return job
+
+    def _wake_dispatch(self) -> None:
+        outputs = getattr(self.manager, "outputs", None)
+        if outputs is None:
+            return
+        try:
+            outputs.put_nowait(_WAKE)
+        except Exception:  # noqa: BLE001 - a full or odd queue only costs the old wait
+            pass
 
     def get(self, job_id: str) -> DiffusionJob | None:
         with self._lock:
@@ -166,6 +181,8 @@ class DiffusionEngine:
                 return
 
     def _apply(self, output) -> None:
+        if output is _WAKE:
+            return
         if output.type is OutputType.READY:
             return
         if output.type is OutputType.DEAD:

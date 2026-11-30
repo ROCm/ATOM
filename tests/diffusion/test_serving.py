@@ -723,3 +723,23 @@ def test_a_malformed_index_is_a_missing_one(tmp_path):
 
     tmp_path.joinpath("model_index.json").write_text("{not json")
     assert pipeline_class_for_checkpoint(str(tmp_path)) is None
+
+
+def test_submit_wakes_the_dispatch_loop():
+    """A job submitted to an idle replica is dispatched without waiting out the
+    loop's 0.2 s output poll."""
+    import time
+
+    engine = make_engine()
+    engine.start()
+    try:
+        time.sleep(0.3)  # let the loop settle into its blocking wait
+        t0 = time.monotonic()
+        job = engine.submit(make_job())
+        while not engine.manager.sent and time.monotonic() - t0 < 1.0:
+            time.sleep(0.002)
+        elapsed = time.monotonic() - t0
+        assert engine.manager.sent and engine.manager.sent[0].job_id == job.job_id
+        assert elapsed < 0.1, f"dispatch took {elapsed:.3f}s"
+    finally:
+        engine.close()
