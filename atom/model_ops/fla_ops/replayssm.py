@@ -2352,8 +2352,8 @@ def replayssm_kda_fused_update(
     assert o.is_contiguous()
     # A step's rows plus the two conv-state columns kept ahead of them;
     # `tl.dot` wants 16 on CDNA.
-    BT = max(16, triton.next_power_of_2(max_query_len + 2))
-    BH = max(16, triton.next_power_of_2(cap - max_query_len))
+    BT = max(16, 1 << (max_query_len + 1).bit_length())
+    BH = max(16, 1 << (cap - max_query_len - 1).bit_length())
     # What the token loop reads per token and head, worked out up front.
     rows = mixed_qkv.new_empty(T_tot, HV, 4, K, dtype=torch.float32)
 

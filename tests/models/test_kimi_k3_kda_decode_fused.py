@@ -174,10 +174,17 @@ def test_conv_weight_rank_is_rejected_before_kernel_launch(modules, monkeypatch)
 
 
 @pytest.mark.parametrize("verify", [False, True], ids=["decode", "verify"])
-def test_fallback_passes_pool_owned_flush_resources(modules, monkeypatch, verify):
+def test_wave_fallback_skips_capacity_and_passes_flush_resources(
+    modules, monkeypatch, verify
+):
     c = layer_case(modules, monkeypatch, verify=verify)
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
     c.attn._init_fused_kda_decode()
+
+    def no_capacity_check(cache):
+        pytest.fail("wave-rejected steps must skip pool qualification")
+
+    monkeypatch.setattr(c.attn, "_fused_kda_query_capacity", no_capacity_check)
     for _ in range(2):
         c.attn._forward_impl(c.hidden)
     assert len(c.calls.split) == 2 and not c.calls.fused
@@ -233,6 +240,25 @@ def test_constructed_layer_routes_views_and_slots_to_real_api(
     torch.testing.assert_close(out, torch.full_like(out, 2))
     c.attn._forward_impl(c.hidden)
     torch.testing.assert_close(c.meta.write_pos, cursor)
+
+
+@pytest.mark.parametrize("capacity,history_tile", [(24, 16), (25, 32)])
+def test_fused_launch_sizes_tiles_without_triton_host_helper(
+    modules, monkeypatch, capacity, history_tile
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    for name in ("replay_buf_k", "replay_buf_u", "replay_buf_g"):
+        tensor = getattr(c.cache, name)
+        setattr(c.cache, name, tensor.new_zeros(8, 2, capacity, 128))
+    c.meta.replayssm_cache_len = capacity
+
+    def no_triton_round_up(n):
+        pytest.fail("fused tile sizes must use integer arithmetic")
+
+    monkeypatch.setattr(modules.replay.triton, "next_power_of_2", no_triton_round_up)
+    c.attn._forward_impl(c.hidden)
+    ((_, kw),) = c.calls.fused
+    assert (kw["BT"], kw["BH"]) == (16, history_tile)
 
 
 @pytest.mark.parametrize(

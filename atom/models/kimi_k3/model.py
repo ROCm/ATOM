@@ -1502,8 +1502,13 @@ class KimiKDAAttention(nn.Module):
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_programs is None:
                 self._init_fused_kda_decode()
-            if self._fused_kda_max_programs > 0:
+            num_cus = self._fused_kda_max_programs
+            if num_cus > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
+                if num_seqs * nlh > num_cus:
+                    if self.tp_rank == 0:
+                        _log_kda_wave_fallback(self.tp_size, num_seqs, nlh, num_cus)
+                    num_seqs = 0
         fused = (
             num_seqs > 0
             and fused_in.dtype == torch.bfloat16
@@ -1511,12 +1516,6 @@ class KimiKDAAttention(nn.Module):
             <= kda_metadata.replayssm_max_query_len
             <= self._fused_kda_query_capacity(cache)
         )
-        if fused:
-            num_cus = self._fused_kda_max_programs
-            if num_seqs * nlh > num_cus:
-                if self.tp_rank == 0:
-                    _log_kda_wave_fallback(self.tp_size, num_seqs, nlh, num_cus)
-                fused = False
         if fused:
             gate = None
         elif self.fuse_f_a_quant:
