@@ -205,6 +205,22 @@ def _page16_table(
     return out
 
 
+def window_table_cols(window: int, T: int, width: int) -> int:
+    """Page-16 entries a block row's table can be read at, of ``width``.
+
+    Under a sliding window (`_window_rows`) a row at position ``p`` of a block
+    anchored at ``a`` starts at the page holding key ``p - window + 1`` and
+    ends within its request's ``a + 1 + T`` keys: at most ``window + T + 14``
+    keys, so ``ceil((window + T + 14) / 16)`` pages. Rounded up to 64 entries
+    for the readers' vector loads. Without a window a row reads its whole
+    context: ``width``.
+    """
+    if not window:
+        return width
+    pages = -(-(window + T + ASM_PAGE_SIZE - 2) // ASM_PAGE_SIZE)
+    return min(width, -(-pages // 64) * 64)
+
+
 def _window_rows(
     bt16_flat: torch.Tensor,  # [(rb + 1) * P] request tables, then P of slack
     ctx_eff: torch.Tensor,  # [rb] keys each request can read
@@ -992,7 +1008,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._bt16_rows[:rows],
             self._ctx_rows[:rows],
         )
-        self._publish_paged_block(attn_metadata, rows)
+        self._publish_paged_block(attn_metadata, rows, T)
 
     def prepare_paged_block_fused(
         self,
@@ -1052,7 +1068,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             pad_ctx_len=pad_ctx_len,
             stage=stage,
         )
-        self._publish_paged_block(attn_metadata, rows)
+        self._publish_paged_block(attn_metadata, rows, T)
         return True
 
     def _ensure_block_rows(self, block_tables, T) -> None:
@@ -1081,7 +1097,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._alloc_copied[k].record()
         return alloc
 
-    def _publish_paged_block(self, attn_metadata, rows) -> None:
+    def _publish_paged_block(self, attn_metadata, rows, T) -> None:
         bt_rows, ctx_rows = self._bt16_rows[:rows], self._ctx_rows[:rows]
         H = self.kv_heads_per_rank
         if H > 1:
@@ -1089,9 +1105,14 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             # becomes H rows -- position-major, as q's [position, head group]
             # view -- over the cache view that folds the KV head into the page:
             # page = phys16 * H + head, what the target's fused top-k emits.
+            # Under a sliding window only a row's first `window_table_cols`
+            # entries can be read, so only those are expanded; the table keeps
+            # its full width (the PA takes its context bound from that width),
+            # and the columns past them stay the zeros they were allocated as.
             P = bt_rows.shape[1]
-            bt_kv = self._bt16_rows_kv[: rows * H].view(rows, H, P)
-            bt_kv.copy_(bt_rows.unsqueeze(1).expand(rows, H, P))
+            cols = window_table_cols(self.sliding_window, T, P)
+            bt_kv = self._bt16_rows_kv[: rows * H].view(rows, H, P)[:, :, :cols]
+            bt_kv.copy_(bt_rows[:, :cols].unsqueeze(1).expand(rows, H, cols))
             bt_kv.mul_(H).add_(self._kv_head_ids)
             ctx_kv = self._ctx_rows_kv[: rows * H].view(rows, H)
             ctx_kv.copy_(ctx_rows.unsqueeze(1).expand(rows, H))
