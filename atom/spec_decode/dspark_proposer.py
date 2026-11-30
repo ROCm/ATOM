@@ -965,13 +965,9 @@ class DSparkProposer(Drafter):
         attn_metadata.causal = False
 
         # Filled for the PADDED batch: the backbone runs the pad rows too, so
-        # they need positions to embed and rotate.
+        # they need positions to embed and rotate. The one-launch metadata
+        # below writes every entry itself; the other paths add them.
         block_positions = self._blk_positions[:running_bs]
-        torch.add(
-            anchor_positions.view(running_bs, 1),
-            self._blk_offsets.view(1, T),
-            out=block_positions,
-        )
 
         # q_out dtype for the draft's MLA decode, ahead of the dummy return
         # below because that pass needs it just as much: MLA allocates q_out
@@ -997,6 +993,11 @@ class DSparkProposer(Drafter):
             # that returns here while the pool IS bound leaves the block
             # writing its KV through the last real step's slots. See
             # `_bound_draft_k_cache`.
+            torch.add(
+                anchor_positions.view(running_bs, 1),
+                self._blk_offsets.view(1, T),
+                out=block_positions,
+            )
             return
 
         block_tables = self.runner.forward_vars["block_tables"].gpu[:running_bs]
@@ -1006,6 +1007,7 @@ class DSparkProposer(Drafter):
         entry_tokens = self._draft_entry_tokens
         if (
             self.model.fuses_block_metadata
+            and not self.model.block_attention_is_mla
             and not self._draft_is_dcp_sharded
             and block_tables.is_cuda
         ):
@@ -1027,6 +1029,11 @@ class DSparkProposer(Drafter):
             self._set_block_metadata(attn_metadata, slots, block_tables, ctx_lens)
             attn_metadata.max_seqlen_k = max_seqlen_k
             return
+        torch.add(
+            anchor_positions.view(running_bs, 1),
+            self._blk_offsets.view(1, T),
+            out=block_positions,
+        )
         global_lens = anchor_positions + (1 + T)
         if self._draft_is_dcp_sharded:
             # DCP shards KV token-wise round-robin: one block table entry covers

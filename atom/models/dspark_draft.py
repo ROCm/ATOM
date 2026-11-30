@@ -517,7 +517,7 @@ class DSparkDraftModel(nn.Module):
     block_attention_is_mla = True
     # Whether `prepare_paged_block_fused` builds this rank's block metadata --
     # the proposer's positions, slots and lengths and the model's own tables --
-    # in one launch, in place of those and `prepare_paged_block` (no DCP).
+    # in one launch, in place of those and `prepare_paged_block` (non-MLA, no DCP).
     fuses_block_metadata = False
     # A pool of the draft's own, outside the target's DCP group. None is the
     # generic pool, inside the group.
