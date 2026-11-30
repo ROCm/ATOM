@@ -5,6 +5,7 @@ shared expert in its own plane (``pack_shared``): per expert ``EXPU`` units of `
 units ((group, K step, tile) order) then 320 x 5 down units ((tile, K step) order).
 """
 
+import functools
 import logging
 
 import numpy as np
@@ -56,37 +57,66 @@ def routed_experts(experts) -> dict[str, torch.Tensor]:
 UNIT8 = 2176  # an FP8 unit: 32 lanes x 64 weight bytes + 32 lanes x 4 E8M0 scale codes
 
 
-def unshuffle_weight(w):
+def unshuffle_weight(w, out=None):
     """The checkpoint row-major ``[N, K]`` FP8 bytes of a weight ``shuffle_weights`` rearranged in place for the
     preshuffled GEMM (aiter ``shuffle_weight``, layout (16, 16), one byte an element: ``[N/16][16][K/32][2][16]`` ->
-    ``[N/16][K/32][2][16][16]``)."""
+    ``[N/16][K/32][2][16][16]``), written into ``out`` (uint8 ``[N, K]``) when given."""
     n, k = w.shape
-    x = w.view(torch.uint8).reshape(n // 16, k // 32, 2, 16, 16)
-    return x.permute(0, 3, 1, 2, 4).reshape(n, k).contiguous()
+    x = w.view(torch.uint8).reshape(n // 16, k // 32, 2, 16, 16).permute(0, 3, 1, 2, 4)
+    if out is None:
+        return x.reshape(n, k).contiguous()
+    out.view(n // 16, 16, k // 32, 2, 16).copy_(x)
+    return out
 
 
-def checkpoint_weight(linear):
-    """A loaded FP8 linear's weight as checkpoint row-major bytes ``[N, K]`` (uint8), undoing the in-place shuffle
-    ``LinearBase.process_weights_after_loading`` applies when the preshuffled group32 GEMM reads it (decided the way
-    the loader decided it)."""
-    w = linear.weight
+def stored_preshuffled(linear) -> bool:
+    """Whether ``LinearBase.process_weights_after_loading`` shuffled this FP8 linear's weight in place for the
+    preshuffled group32 GEMM (decided the way the loader decided it)."""
     rows = getattr(linear, "native_a8_group_rows", None)
-    shuffled = rows is not None and weight_is_stored_preshuffled(
+    return rows is not None and weight_is_stored_preshuffled(
         linear.quant_type,
         linear.params_dtype,
         needs_preshuffled_weight=getattr(linear, "needs_preshuffled_weight", False),
         native_group_rows=rows,
     )
-    return unshuffle_weight(w.data) if shuffled else w.data.view(torch.uint8)
 
 
-def pack_shared(shared):
-    """The FP8 shared expert plane of one MoE block's ``shared_experts`` module (gate_up_proj, w2)."""
+def checkpoint_bytes(weight, shuffled: bool):
+    """A loaded FP8 weight as checkpoint row-major bytes ``[N, K]`` (uint8): the parameter itself, or (``shuffled``) a
+    temporary unshuffled copy (``pack_shared``'s input, never bound)."""
+    return unshuffle_weight(weight) if shuffled else weight.view(torch.uint8)
+
+
+def checkpoint_weight(linear, reg, name: str):
+    """A loaded FP8 linear's weight as checkpoint row-major bytes ``[N, K]`` (uint8): the parameter itself when stored
+    so (read in place), else its unshuffled copy, made through ``reg`` (``gfx1250.derived.Derived``: rebuilt
+    after a weight sync)."""
+    w = linear.weight
+    if not stored_preshuffled(linear):
+        return w.data.view(torch.uint8)
+    return reg.derive(
+        name, unshuffle_weight, w, out=torch.empty(tuple(w.shape), dtype=torch.uint8, device=w.device)
+    )
+
+
+def _pack_shared_from(gate_up, gate_up_scale, w2, w2_scale, out, shuffled=(False, False)):
     return pack_shared_local(
-        checkpoint_weight(shared.gate_up_proj),
-        shared.gate_up_proj.weight_scale.data,
-        checkpoint_weight(shared.w2),
-        shared.w2.weight_scale.data,
+        checkpoint_bytes(gate_up, shuffled[0]), gate_up_scale, checkpoint_bytes(w2, shuffled[1]), w2_scale, out=out
+    )
+
+
+def pack_shared(shared, reg, name: str):
+    """The FP8 shared expert plane of one MoE block's ``shared_experts`` module (gate_up_proj, w2), made through
+    ``reg`` (rebuilt after a weight sync)."""
+    gu, w2 = shared.gate_up_proj, shared.w2
+    return reg.derive(
+        name,
+        functools.partial(_pack_shared_from, shuffled=(stored_preshuffled(gu), stored_preshuffled(w2))),
+        gu.weight,
+        gu.weight_scale,
+        w2.weight,
+        w2.weight_scale,
+        out=torch.empty((EXPU, UNIT8), dtype=torch.uint8, device=gu.weight.device),
     )
 
 
@@ -116,11 +146,11 @@ def _maps8():
     return ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn
 
 
-def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale):
+def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale, out=None):
     """The FP8 shared expert's plane ``[EXPU][UNIT8]`` (same unit order as the routed planes; lane l: row l % 16, K
     chunks 16 (l // 16) + 32 c, c < 4) from the rank's loaded parameters, checkpoint layout (``unshuffle_weight``
     first if the loader shuffled them): gate_up ``[2 I][H]`` (gate rows then up rows) with its 32 x 32 block scales
-    ``[2 I / 32][H / 32]``, w2 ``[H][I]`` with ``[H / 32][I / 32]``."""
+    ``[2 I / 32][H / 32]``, w2 ``[H][I]`` with ``[H / 32][I / 32]``; into ``out`` when given (every byte written)."""
     dev = gate_up.device
     ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn = [
         torch.as_tensor(a, device=dev) for a in _maps8()
@@ -129,7 +159,8 @@ def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale):
     ugs = gate_up_scale.view(torch.uint8).repeat_interleave(32, 0)  # a code a row
     dn = w2.view(torch.uint8)
     dns = w2_scale.view(torch.uint8).repeat_interleave(32, 0)
-    out = torch.empty((EXPU, UNIT8), dtype=torch.uint8, device=dev)
+    if out is None:
+        out = torch.empty((EXPU, UNIT8), dtype=torch.uint8, device=dev)
     out[ug_u.reshape(-1), :2048] = ug[
         ug_rows[:, None, :, None, None], ug_off[None]
     ].reshape(72 * 40, 2048)
