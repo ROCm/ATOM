@@ -730,7 +730,7 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     g_cu = np.concatenate([[0], np.cumsum(g_lens)]).astype(np.int64)
     table = np.array([[7, 3, 0, 0], [11, 2, 9, 0]], dtype=np.int32)
     meta = SimpleNamespace()
-    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table)
+    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
 
     read = torch.tensor(
         [7 * block + j for j in range(block)]

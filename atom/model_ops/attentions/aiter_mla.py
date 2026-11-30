@@ -79,7 +79,7 @@ from atom.model_ops.indexer import (
     fp8_rows,
     packed_concat_rows,
 )
-from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE, fp4_scale_byte
+from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
 from atom.model_ops.indexer.workspace import (
     ConcatKeyWorkspace,
@@ -1984,7 +1984,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         g_cu,
         g_lens,
         block_tables,
-        layout=PRESHUFFLE,
+        layout,
     ):
         """Where FP4 staging reads this rank's shard and where it lays the
         gathered keys out: each request's from a page of its own, so a

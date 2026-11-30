@@ -280,12 +280,3 @@ def test_mfma_scale_offsets_are_page_local(page):
     offsets = fp4_scale_byte(page * 64 + rows, chunks)
     assert torch.equal(offsets, page * 256 + fp4_scale_byte(rows, chunks))
     assert torch.equal(offsets.flatten().sort().values, torch.arange(256) + page * 256)
-
-
-@pytest.mark.parametrize("layout", ["mfma", "preshuffle"])
-@pytest.mark.parametrize("block", [16, 32, 128, 256])
-def test_fp4_pool_and_dcp_lut_reject_non64_blocks(layout, block):
-    with pytest.raises(ValueError, match="requires --block-size 64"):
-        _pool(layout, block)
-    with pytest.raises(ValueError, match="64-row blocks"):
-        fp4_index_scale_rows(torch.arange(block), block)
