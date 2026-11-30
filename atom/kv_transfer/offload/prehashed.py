@@ -580,9 +580,10 @@ class PrehashedSaveWorkerMixin:
         """Apply `op(backend, key)` to the CPU tier's entries for `hashes`,
         under the backend's cache lock, as LMCache calls its cache policy.
 
-        For a lazy exclusive tier (`ATOM_OFFLOAD_LAZY_EXCLUSIVE`): the scheduler
-        names the chunks HBM holds again, whose tier copies go to the front of
-        the eviction order, and a demotion finding a chunk still held makes it
+        For a lazy exclusive tier (`ATOM_OFFLOAD_LAZY_EXCLUSIVE`) or a
+        duplicate-first one (`ATOM_OFFLOAD_LAZY_DUP_FIRST`): the scheduler
+        names chunks HBM holds, whose tier copies go to the front of the
+        eviction order, and a demotion finding a chunk still held makes it
         recent again. Best effort: a copy left where it was costs only room.
         """
         try:
@@ -750,7 +751,10 @@ class PrehashedSaveWorkerMixin:
                 float(stats.get("sync_ms", 0.0)),
                 (time.perf_counter() - t0) * 1000,
             )
-        if held and envs.ATOM_OFFLOAD_LAZY_EXCLUSIVE:
+        if held and (
+            envs.ATOM_OFFLOAD_LAZY_EXCLUSIVE or envs.ATOM_OFFLOAD_LAZY_DUP_FIRST
+        ):
+            # HBM is evicting its copy: the tier's is the only one now.
             self._tier_backends_do(held, _make_recent)
         self._record_store_terminal(req, not (refused and must_store_all))
 

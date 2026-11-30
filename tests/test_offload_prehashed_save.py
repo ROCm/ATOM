@@ -385,13 +385,15 @@ def test_a_save_that_must_store_all_skips_chunks_the_tier_holds():
     assert _store_reports(worker) == {("a", True), ("b", True)}
 
 
-@pytest.mark.parametrize("exclusive", ["0", "1"])
+@pytest.mark.parametrize("exclusive, dup_first", [("0", "0"), ("1", "0"), ("0", "1")])
 def test_a_lazy_exclusive_demotion_makes_the_chunks_the_tier_kept_recent(
-    monkeypatch, exclusive
+    monkeypatch, exclusive, dup_first
 ):
     """HBM is evicting its copy of a chunk the tier kept (cold since HBM loaded
-    it): skipped as before, and, with exclusive tiers, counted as hit."""
+    it, or since a duplicate-first demotion reclaimed it): skipped as before,
+    and, with exclusive or duplicate-first tiers, counted as hit."""
     monkeypatch.setenv("ATOM_OFFLOAD_LAZY_EXCLUSIVE", exclusive)
+    monkeypatch.setenv("ATOM_OFFLOAD_LAZY_DUP_FIRST", dup_first)
     from atom.kv_transfer.offload import prehashed
 
     engine = _engine()
@@ -405,7 +407,8 @@ def test_a_lazy_exclusive_demotion_makes_the_chunks_the_tier_kept_recent(
     worker._do_save_req(_store_all("b", (11, 12)))
     keys, _objs = engine.storage_manager.put[-1]
     assert [k.chunk_hash for k in keys] == [12]
-    assert calls == ([([11], prehashed._make_recent)] if exclusive == "1" else [])
+    recent = "1" in (exclusive, dup_first)
+    assert calls == ([([11], prehashed._make_recent)] if recent else [])
     assert _store_reports(worker) == {("a", True), ("b", True)}
 
 
