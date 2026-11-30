@@ -32,7 +32,7 @@ from atom.mono.dsa_indexer.paged.score import (
 )
 from atom.mono.dsa_indexer.paged.topk import order_key
 from atom.mono.dsa_indexer.paged.topk_fast import lds_topk_fast
-from atom.mono.plan.execution import THREADS, WAVES  # noqa: F401
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES  # noqa: F401
 
 QUAD = 4
 
@@ -596,4 +596,81 @@ def stage_row_split(c, s, bid, max_chunks):
     if live & ok:
         _split_ok_body(c, tt, raw, h, max_chunks)
     if live & ~ok & (h == 0):
+        stage_row_stream(c, tt, raw, max_chunks)
+
+
+@traced
+def _part_body(c, t, raw, p, parts, max_chunks):
+    """Part p of ``parts`` of row t (``stage_row_parts``): its exact Top512;
+    part 0 waits for the others' and merges them."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import rocdl
+
+    from atom.mono.device.ops import rsrc
+
+    tid = c["tid"]
+    k = ip.TOPK
+    a = c["args"]
+    keys = c["sel_lds"]["keys"]
+    fin = keys + 2 * CAP
+    n = raw
+    _wait_chunks(c, t, max_chunks, fx.Int32(0), ip.score_chunks(raw), 2)
+    s0 = ((n * p) // parts) & ~63
+    s1 = (p == parts - 1).select(n, ((n * (p + 1)) // parts) & ~63)
+    row0 = t * a["lstride"]
+    _half_top(c, s1 - s0, row0 + s0)
+    rel = fx.Int32(fx.ptr_load(fin + fx.min(tid, k - 1)))
+    v = fx.Int32(ld_dev(a["ilog"], row0 + s0 + fx.max(rel, 0)))
+    gpu.barrier()
+    if p != 0:
+        if tid < k:
+            bo.buffer_store(v, rsrc(a["ilog"]), row0 + s0 + tid, cache_modifier=16)
+            bo.buffer_store(s0 + rel, rsrc(a["ilog"]), row0 + s0 + k + tid, cache_modifier=16)
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["isf"], t * max_chunks + (max_chunks - p), 1)
+    if p == 0:
+        if tid < k:
+            fx.ptr_store(v, keys + tid)
+            fx.ptr_store(rel, keys + CAP + tid)
+        if tid < parts - 1:
+            c["poll"]([(c["isf"], t * max_chunks + (max_chunks - 1 - tid), 1)])
+        gpu.barrier()
+        for q in range_constexpr(1, parts):
+            sq = ((n * q) // parts) & ~63
+            if tid < k:
+                pv = fx.Int32(ld_dev(a["ilog"], row0 + sq + tid))
+                pc = fx.Int32(ld_dev(a["ilog"], row0 + sq + k + tid))
+                fx.ptr_store(pv, keys + q * k + tid)
+                fx.ptr_store(pc, keys + CAP + q * k + tid)
+        gpu.barrier()
+        _lds_select(c, "sel", fx.Int32(parts * k))
+        for r in range_constexpr(-(-k // THREADS)):
+            pos = tid + r * THREADS
+            if pos < k:
+                ident = fx.ptr_load(fin + pos)
+                _final(c, "sel", t, pos, ident, _selected_rows(c, t, ident))
+        gpu.barrier()
+        _publish_all(c, "irdy", t)
+
+
+@traced
+def stage_row_parts(c, s, bid, max_chunks):
+    """FULL rows BLOCKS .. s - 1 of a step past BLOCKS rows (their first
+    BLOCKS one CTA a row, ``stage_row_stream``): ``parts`` CTAs a row; a row
+    the parts cannot take (short, or no spare flag slots): its part 0 alone."""
+    k = ip.TOPK
+    extra = s - BLOCKS
+    assert 0 < extra <= BLOCKS // 2, (s, BLOCKS)
+    parts = min(BLOCKS // extra, CAP // k)
+    t = BLOCKS + bid // parts
+    p = bid % parts
+    live = bid < extra * parts
+    tt = fx.min(t, s - 1)
+    raw = fx.max(ld_i32(c["args"]["ibound"], tt), 0)
+    ok = (raw > parts * (2 * k + 128)) & (ip.score_chunks(raw) + parts <= max_chunks)
+    if live & ok:
+        _part_body(c, tt, raw, p, parts, max_chunks)
+    if live & ~ok & (p == 0):
         stage_row_stream(c, tt, raw, max_chunks)

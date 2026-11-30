@@ -54,7 +54,7 @@ from atom.mono.dsa_indexer.paged import tp_plan as tp
 from atom.mono.dsa_indexer.paged.plan import own_rows
 from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
 from atom.mono.dsa_indexer.paged.topk import key_bits, lds_topk
-from atom.mono.dsa_indexer.paged.topk_fast import key_offset
+from atom.mono.dsa_indexer.paged.topk_fast import key_offset, lds_topk_fast_pair
 from atom.mono.dsa_indexer.paged.tp_work import row_work
 from atom.mono.plan.arith import pick, sel
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task
@@ -771,3 +771,65 @@ def _run_tree(c, t0, n, bid, kind, bounds, bound_max, max_chunks):
             stage_ilist(
                 c, t0 + t, j, pick(bounds, t), kind, level, bound_max, max_chunks
             )
+
+
+@traced
+def _compact_final_at(c, t, k, hist):
+    """``_compact_final`` of a rank-local level-0 "sel" list placed at ``hist``."""
+    for r in range_constexpr(-(-k // THREADS)):
+        pos = c["tid"] + r * THREADS
+        if pos < k:
+            i = fx.ptr_load(hist + pos)
+            ident = (i >= 0).select(fx.max(i, 0), fx.Int32(-1))
+            _final(c, "sel", t, pos, ident, _selected_rows(c, t, ident))
+
+
+# the longest lists a paired level-0 select takes (16 values a thread: a
+# longer list's registers twice over spill the kernel)
+PAIR_MAX = 16 * THREADS
+
+
+@traced
+def stage_ilist_pair(c, t1, raw1, t2, raw2, max_chunks):
+    """Rows t1 and t2's level-0 "sel" lists, each its row's one and final list
+    (a rank-local, compact-rows, fast-select tree): ``stage_ilist``'s two
+    selections through one ``lds_topk_fast_pair``."""
+    tid = c["tid"]
+    a = c["args"]
+    k = ip.TOPK
+    segment = isp.segment_for(c.get("select_seg", ip.SEG), "sel")
+    full_pt = segment // THREADS
+    ts = (t1, t2)
+    bounds = [ip.kind_bound("sel", raw1), ip.kind_bound("sel", raw2)]
+    ns = [ip.list_inputs(b, 0, 0, k, seg=segment) for b in bounds]
+    flag_groups = -(-segment // (ip.CHUNK * THREADS))
+    for x in range_constexpr(2):
+        _wait_chunks(c, ts[x], max_chunks, fx.Int32(0),
+                     ip.seg_chunks(bounds[x], 0, seg=segment), flag_groups)
+    src, stride = a["ilog"], a["lstride"]
+
+    def loader(t):
+        def load(q, i):
+            v = fx.Vector(ld_dev(src, t * stride + i, 4))
+            return [fx.Int32(v[e]) for e in range(4)]
+        return load
+
+    keys = c["sel_lds"]["keys"]
+    ldss = ({"hist": c["sel_lds"]["hist"], "buf": c["sel_lds"]["buf"]},
+            {"hist": keys, "buf": keys + 4096})
+    hists = (ldss[0]["hist"], ldss[1]["hist"])
+    stores = (_hist_store(hists[0], k), _hist_store(hists[1], k))
+    loads = (loader(t1), loader(t2))
+    mx = fx.max(ns[0], ns[1])
+    variants = sorted({pt for pt in (8, 12, 16) if pt * THREADS <= PAIR_MAX})
+    lo = 0
+    for pt in variants:
+        hi = pt * THREADS
+        here = (mx <= hi) if lo == 0 else ((mx > lo) & (mx <= hi))
+        if here:
+            lds_topk_fast_pair(ns, k, loads, ldss, tid, pt, stores)
+        lo = hi
+    for x in range_constexpr(2):
+        _compact_final_at(c, ts[x], k, hists[x])
+    for x in range_constexpr(2):
+        _publish_all(c, "irdy", ts[x])

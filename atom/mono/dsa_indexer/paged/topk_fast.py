@@ -230,3 +230,140 @@ def _emit_winners(kv, base, n, prefix, need, per_thread, lane, wave, buf,
                     emit(at, d, i, extra)
             ab = ab + gt.select(1, 0)
             tb = tb + tie.select(1, 0)
+
+
+@traced
+def lds_topk_fast_pair(ns, k, loads, ldss, tid, per_thread, store_indexes):
+    """``lds_topk_fast`` of two final lists at once, each over every thread with
+    its own LDS ``hist`` / ``buf`` (``ldss``), the winners' indices placed by
+    ``store_indexes`` (the sparse emit). A pass runs while either list needs
+    it; a list past its last pass (or of at most k values) skips its work but
+    keeps the barriers, so both lists keep one control flow."""
+    lane, wave = tid % 64, tid // 64
+    base = tid * per_thread
+    kvs = []
+    for x in range_constexpr(2):
+        last_quad = fx.max(ns[x] - 1, 0) & ~3
+        kv = []
+        for q in range_constexpr(per_thread // 4):
+            quad = loads[x](q, fx.min(base + 4 * q, last_quad))
+            for e in range_constexpr(4):
+                kv.append(order_key(quad[e]))
+        kvs.append(kv)
+    hists = [ldss[x]["hist"] for x in range(2)]
+    bufs = [ldss[x]["buf"] for x in range(2)]
+    if tid == 0:
+        for x in range_constexpr(2):
+            fx.ptr_store(Int32(k), bufs[x] + WAVES)
+    gpu.barrier()
+    n0, n1 = fx.max(ns[0], 0), fx.max(ns[1], 0)
+    nn = [n0, n1]
+    prefix0, prefix1 = Int32(0), Int32(0)
+    mask0, mask1 = Int32(0), Int32(0)
+    need0, need1 = Int32(k), Int32(k)
+    done0, done1 = n0 <= k, n1 <= k
+    for p in range_constexpr(3):
+        bits, shift = ((12, 20), (12, 8), (8, 0))[p]
+        bin_mask = (1 << bits) - 1
+        bins = 1 << bits
+        act0, act1 = ~done0, ~done1
+        if act0 | act1:
+            acts = [act0, act1]
+            prefixes, masks, needs = [prefix0, prefix1], [mask0, mask1], [need0, need1]
+            for x in range_constexpr(2):
+                for r in range_constexpr(-(-bins // THREADS)):
+                    if tid + r * THREADS < bins:
+                        fx.ptr_store(Int32(0), hists[x] + tid + r * THREADS)
+            gpu.barrier()
+            for x in range_constexpr(2):
+                kv, n, hist = kvs[x], nn[x], hists[x]
+                if const_expr(p == 0):
+                    run = Int32(0)
+                    for d in range_constexpr(per_thread):
+                        digit = (kv[d] >> shift) & bin_mask
+                        live = base + d < n
+                        run = run + live.select(1, 0)
+                        end_run = live
+                        if const_expr(d + 1 < per_thread):
+                            end_run = end_run & (
+                                (base + d + 1 >= n)
+                                | (((kv[d + 1] >> shift) & bin_mask) != digit)
+                            )
+                        if end_run & acts[x]:
+                            fx.llvm.atomic_add(hist + digit, run, syncscope="workgroup")
+                        run = end_run.select(0, run)
+                else:
+                    for d in range_constexpr(per_thread):
+                        if acts[x] & (base + d < n) & ((kv[d] & masks[x]) == prefixes[x]):
+                            fx.llvm.atomic_add(
+                                hist + ((kv[d] >> shift) & bin_mask),
+                                Int32(1),
+                                syncscope="workgroup",
+                            )
+            gpu.barrier()
+            per_bin = max(1, bins // THREADS)
+            all_counts, incls, mines = [], [], []
+            for x in range_constexpr(2):
+                counts = [
+                    (per_bin * tid + q < bins).select(
+                        fx.ptr_load(hists[x] + fx.max(bins - 1 - (per_bin * tid + q), 0)),
+                        Int32(0),
+                    )
+                    for q in range(per_bin)
+                ]
+                mine = counts[0]
+                for q in range_constexpr(1, per_bin):
+                    mine = mine + counts[q]
+                incl = wave_incl_scan(mine, lane)
+                if lane == 63:
+                    fx.ptr_store(incl, bufs[x] + wave)
+                all_counts.append(counts)
+                incls.append(incl)
+                mines.append(mine)
+            gpu.barrier()
+            for x in range_constexpr(2):
+                counts, buf = all_counts[x], bufs[x]
+                above = incls[x] - mines[x]
+                for w in range_constexpr(WAVES - 1):
+                    above = above + (w < wave).select(fx.ptr_load(buf + w), Int32(0))
+                for q in range_constexpr(per_bin):
+                    hit = (above < needs[x]) & (needs[x] <= above + counts[q])
+                    if hit & acts[x]:
+                        fx.ptr_store(bins - 1 - (per_bin * tid + q), buf + WAVES + 1)
+                        fx.ptr_store(needs[x] - above, buf + WAVES)
+                        fx.ptr_store(counts[q], buf + WAVES + 2)
+                    above = above + counts[q]
+            gpu.barrier()
+            mask_here = bin_mask << shift
+            mword = Int32(mask_here - (1 << 32) if mask_here >= (1 << 31) else mask_here)
+            new = []
+            for x in range_constexpr(2):
+                buf = bufs[x]
+                nd = fx.ptr_load(buf + WAVES)
+                pf = prefixes[x] | (fx.ptr_load(buf + WAVES + 1) << shift)
+                cnt = fx.ptr_load(buf + WAVES + 2)
+                new.append((
+                    acts[x].select(pf, prefixes[x]),
+                    acts[x].select(masks[x] | mword, masks[x]),
+                    acts[x].select(nd, needs[x]),
+                    acts[x].select(cnt == nd, ~acts[x]),
+                ))
+            prefix0 = new[0][0]
+            mask0 = new[0][1]
+            need0 = new[0][2]
+            done0 = done0 | new[0][3]
+            prefix1 = new[1][0]
+            mask1 = new[1][1]
+            need1 = new[1][2]
+            done1 = done1 | new[1][3]
+    prefixes, needs = [prefix0, prefix1], [need0, need1]
+    for x in range_constexpr(2):
+        _sparse_emit(kvs[x], base, nn[x], prefixes[x], needs[x], per_thread, lane, wave,
+                     bufs[x], store_indexes[x])
+    for x in range_constexpr(2):
+        n_out = fx.min(nn[x], k)
+        for r in range_constexpr((k + THREADS - 1) // THREADS):
+            pos = tid + THREADS * r
+            if (pos >= n_out) & (pos < k):
+                fx.ptr_store(Int32(-1), hists[x] + pos)
+    gpu.barrier()
