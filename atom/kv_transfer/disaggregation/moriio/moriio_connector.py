@@ -73,6 +73,61 @@ if _MORIIO_AVAILABLE:
 
 logger = logging.getLogger("atom")
 
+# Bytes the verify digests widen to int64 at a time. A multiple of the weight
+# period, so every slice of a row starts its weights at 1 and they are one
+# cached tensor. The digests' memory is bounded by this, not by the request:
+# a whole-request widening (8 bytes a byte, and as many weights) ran a C192
+# decode rank out of memory.
+_DIGEST_CHUNK = 65521 * 64  # ~4 MB a slice, 32 MB once widened
+_DIGEST_WEIGHTS: dict[Any, Any] = {}
+
+
+def _weighted_sum(flat: Any, offset: int = 0) -> Any:
+    """sum(byte * (position % 65521 + 1)) of the uint8 tensor ``flat``, whose
+    first byte sits at ``position = offset`` of the row being digested, as a
+    0-d int64 tensor on its device (no host sync). Sliced, so its scratch is
+    bounded by `_DIGEST_CHUNK`; exact, as the sum stays far inside int64."""
+    import torch
+
+    device = flat.device
+    base = _DIGEST_WEIGHTS.get(device)
+    if base is None:
+        base = torch.arange(_DIGEST_CHUNK, dtype=torch.int64, device=device) % 65521 + 1
+        _DIGEST_WEIGHTS[device] = base
+    total = torch.zeros((), dtype=torch.int64, device=device)
+    n = flat.numel()
+    for lo in range(0, n, _DIGEST_CHUNK):
+        part = flat[lo : lo + _DIGEST_CHUNK]
+        start = offset + lo
+        if start % 65521 == 0:
+            weights = base[: part.numel()]
+        else:
+            weights = (
+                torch.arange(
+                    start, start + part.numel(), dtype=torch.int64, device=device
+                )
+                % 65521
+                + 1
+            )
+        total += torch.sum(part.to(torch.int64) * weights)
+    return total
+
+
+def _select_sum(view: Any, ids: Any) -> Any:
+    """`_weighted_sum` of ``view.index_select(0, ids)`` read as bytes, without
+    selecting more than ~`_DIGEST_CHUNK` bytes of rows at a time."""
+    import torch
+
+    if ids.numel() == 0:
+        return torch.zeros((), dtype=torch.int64, device=view.device)
+    row_bytes = max(view[0].numel() * view.element_size(), 1)
+    group = max(1, _DIGEST_CHUNK // row_bytes)
+    total = torch.zeros((), dtype=torch.int64, device=view.device)
+    for g in range(0, ids.numel(), group):
+        part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
+        total += _weighted_sum(part, g * row_bytes)
+    return total
+
 
 # ===================================================================
 # MoRIIOConnector — worker-side connector (runs inside each TP rank)
@@ -1155,28 +1210,10 @@ class MoRIIOConnector(KVConnectorBase):
         import torch
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
-        sample = self.kv_caches[names[0]].k_cache
-        row_bytes = sample[0].numel() * sample.element_size()
-        # Weights stay below 2**16, so even a full 32k-token prompt sums far
-        # inside int64.
-        weights = (
-            torch.arange(
-                rows.numel() * row_bytes, dtype=torch.int64, device=sample.device
-            )
-            % 65521
-            + 1
-        )
-        sums = [
-            torch.sum(
-                self.kv_caches[name]
-                .k_cache.index_select(0, rows)
-                .view(torch.uint8)
-                .reshape(-1)
-                .to(torch.int64)
-                * weights
-            )
-            for name in names
-        ]
+        # A few rows at a time (`_select_sum`): the scratch stays bounded
+        # however long the prompt. Weights stay below 2**16, so even a full
+        # 1M-token prompt sums far inside int64.
+        sums = [_select_sum(self.kv_caches[name].k_cache, rows) for name in names]
         return dict(zip(names, torch.stack(sums).tolist()))
 
     def _verify_landed(self, req_id: ReqId) -> None:
@@ -1218,20 +1255,10 @@ class MoRIIOConnector(KVConnectorBase):
         """
         import torch
 
-        rows = [
-            tensor[slot].reshape(-1).view(torch.uint8)
+        sums = [
+            _weighted_sum(tensor[slot].reshape(-1).view(torch.uint8))
             for _, _, tensor in self._state_tensors.values()
         ]
-        weights = (
-            torch.arange(
-                max(row.numel() for row in rows),
-                dtype=torch.int64,
-                device=rows[0].device,
-            )
-            % 65521
-            + 1
-        )
-        sums = [torch.sum(row.to(torch.int64) * weights[: row.numel()]) for row in rows]
         return dict(zip(self._state_tensors, torch.stack(sums).tolist()))
 
     def _verify_state_landed(self, req_id: ReqId) -> None:
