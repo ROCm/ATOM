@@ -243,6 +243,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # line, so D parses the body while P works. 0 = route answers 404 and the
     # router falls back to its serial relay.
     "ATOM_PD_LATE_KV": lambda: _flag_env("ATOM_PD_LATE_KV", "0"),
+    # Mooncake P/D, prefill (`kv_producer`): offer early handoff in
+    # /kv_transfer_info (`early_handoff`). The router asks for it per request
+    # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
+    # can receive chunked transfer (`chunked_receive`), so no D gets chunked
+    # metadata it cannot serve and no model needs a per-deployment opt-out.
+    # P then answers at DP dispatch with chunked-transfer metadata (line 1 of
+    # an NDJSON body) and ends the body when the prefill ends (line 2), so the
+    # router keeps P's load guard for the whole prefill. Default 0 (never
+    # offer: legacy relay for every pair); the ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE
+    # follow-up turns it on by default with its own GPU A/B.
+    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "0"),
+    # With early handoff: let an early request allocate its source before D's
+    # write request arrives when P's pool provably keeps room for every
+    # registered chunked request (see MooncakeConnectorScheduler.
+    # _may_allocate_before_d). 0 = always wait for D (the D-first gate); kept
+    # for A/B only.
+    "ATOM_PD_EARLY_HANDOFF_SPECULATIVE": lambda: _flag_env(
+        "ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "1"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -1580,6 +1599,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Cap on the blocks held by early-loaded requests, as a fraction of the pool.
     "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC": lambda: _finite_float_env(
         "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", 0.15, allow_zero=True
+    ),
+    # Default on (0 turns it off). Offload load wait, the doorbell part
+    # (`atom/kv_transfer/offload/load_wait.py`): each step of the
+    # single-engine and DP loops runs the early tier load ahead of schedule()
+    # and ships its loads, workers ring a doorbell when a load job ends, and
+    # after a ring the engine fetches one completion answer before schedule()
+    # so a landed load is admitted one forward earlier. Installed only when
+    # the KV connector's offload tier loads early (`supports_early_load`:
+    # Mooncake Store); any other connector (dense or DSV4 offload, P/D only)
+    # gets no hook, so the flag changes nothing there.
+    "ATOM_OFFLOAD_LOAD_EVENT_WAIT": lambda: _flag_env(
+        "ATOM_OFFLOAD_LOAD_EVENT_WAIT", "1"
+    ),
+    # Default on (0 turns it off). With ATOM_OFFLOAD_LOAD_EVENT_WAIT, also
+    # hold the step for the loads it started while the trade pays
+    # (`LoadWaitState.budget_s`: tick * gain / (cost * dp_size), at most one
+    # forward, 0 while any rank of the DP group has a running decode). The DP
+    # peers the hold delays are charged through cost * dp_size, and their
+    # decodes through the group flag carried on the per-step DP state sync.
+    "ATOM_OFFLOAD_LOAD_WAIT_HOLD": lambda: _flag_env(
+        "ATOM_OFFLOAD_LOAD_WAIT_HOLD", "1"
     ),
     # Minimum external-tier hit worth loading, in tokens. None when unset: each
     # tier then uses its own default (`KVConnectorFactory.resolve_min_load_tokens`).

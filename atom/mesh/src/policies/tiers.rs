@@ -57,10 +57,16 @@ async fn ask_stores(
     workers: &[Arc<dyn Worker>],
     hits: &mut [Option<TieredHit>],
 ) {
-    // A decode worker takes the prompt's KV from its prefill worker.
+    // Only prefill and regular workers load a prompt's KV from the stores: a decode
+    // worker takes it from its prefill worker, and an encode worker holds no KV.
     let (readers, asked): (Vec<usize>, Vec<(&str, u32)>) = (workers.iter().zip(hits.iter()))
         .enumerate()
-        .filter(|(_, (worker, _))| !matches!(worker.worker_type(), WorkerType::Decode))
+        .filter(|(_, (worker, _))| {
+            matches!(
+                worker.worker_type(),
+                WorkerType::Prefill { .. } | WorkerType::Regular
+            )
+        })
         .filter_map(|(i, (worker, hit))| Some((i, (worker.url(), (*hit)?.on_device()))))
         .unzip();
     let cached = stores.cached_tokens(tokens, &asked).await;
@@ -180,22 +186,25 @@ mod tests {
         }
     }
 
-    const URLS: [&str; 4] = [
+    const URLS: [&str; 5] = [
         "http://d:8000",
         "http://n:8000",
         "http://r:8000",
         "http://h:8000",
+        "http://e:8000",
     ];
 
     /// A decode worker, one the index knows nothing of, one with nothing on its device,
-    /// and one whose device cache will hold 8 tokens, 4 of them copied in.
+    /// one whose device cache will hold 8 tokens, 4 of them copied in, and an encode worker.
     fn workers_and_hits() -> (Vec<Arc<dyn Worker>>, Vec<Option<TieredHit>>) {
         let decode = BasicWorkerBuilder::new(URLS[0]).worker_type(WorkerType::Decode);
+        let encode = BasicWorkerBuilder::new(URLS[4]).worker_type(WorkerType::Encode);
         let workers: Vec<Arc<dyn Worker>> = vec![
             Arc::new(decode.build()),
             Arc::new(BasicWorkerBuilder::new(URLS[1]).build()),
             Arc::new(BasicWorkerBuilder::new(URLS[2]).build()),
             Arc::new(BasicWorkerBuilder::new(URLS[3]).build()),
+            Arc::new(encode.build()),
         ];
         let hit = |device, shared| {
             Some(TieredHit {
@@ -204,14 +213,18 @@ mod tests {
                 stored: Some(0),
             })
         };
-        (workers, vec![hit(0, 0), None, hit(0, 0), hit(4, 4)])
+        (
+            workers,
+            vec![hit(0, 0), None, hit(0, 0), hit(4, 4), hit(0, 0)],
+        )
     }
 
-    /// A decode worker takes the prompt's KV from its prefill worker, and a worker whose
-    /// device cache the index knows nothing of is not asked for: of four readers of a
-    /// store, it answers for the last two, each by what its own device cache will hold.
+    /// A decode worker takes the prompt's KV from its prefill worker, an encode worker
+    /// holds none, and a worker whose device cache the index knows nothing of is not asked
+    /// for: of five workers registered with a store, it answers for two, each by what its
+    /// own device cache will hold.
     #[tokio::test]
-    async fn a_store_answers_for_its_readers_the_index_knows_but_decode_workers() {
+    async fn a_store_answers_for_its_readers_the_index_knows_but_decode_and_encode_workers() {
         let (workers, hits) = workers_and_hits();
         let pool = Arc::new(Pool::default());
         // The store holds the 6 chunks of 12 tokens, of which the engine takes 10. With 8 on
@@ -229,20 +242,26 @@ mod tests {
         let prompt: Vec<u32> = (0..12).collect();
         let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
         let loaded = |hit: Option<TieredHit>, stored| hit.map(|hit| TieredHit { stored, ..hit });
-        let want = vec![hits[0], None, loaded(hits[2], Some(10)), hits[3]];
+        let want = vec![hits[0], None, loaded(hits[2], Some(10)), hits[3], hits[4]];
         assert_eq!(got, want);
         let cached: Vec<_> = got
             .iter()
             .map(|hit| hit.and_then(|hit| hit.cached()))
             .collect();
-        assert_eq!(cached, [Some(0), None, Some(10), Some(8)]);
+        assert_eq!(cached, [Some(0), None, Some(10), Some(8), Some(0)]);
         // One store, asked once for all its readers.
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
 
         // A store that does not answer leaves its readers' loads unknown, not the others'.
         pool.fail.store(true, Ordering::Relaxed);
         let got = tiers.tiered_hits(&prompt, &workers, &weights).await;
-        let want = vec![hits[0], None, loaded(hits[2], None), loaded(hits[3], None)];
+        let want = vec![
+            hits[0],
+            None,
+            loaded(hits[2], None),
+            loaded(hits[3], None),
+            hits[4],
+        ];
         assert_eq!(got, want);
     }
 
