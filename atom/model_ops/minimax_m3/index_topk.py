@@ -18,6 +18,7 @@ disabled (score-only indexer). The selected block ids feed the block-sparse
 attention kernels in ``sparse_attn``.
 """
 
+import contextlib
 import functools
 
 import torch
@@ -2343,6 +2344,96 @@ def _flydsl_decode_scorer(idx_q, index_kv_cache, index_kv_scale, max_query_len):
     return index_score_decode_nvfp4
 
 
+# The decode scorer's plan rows a step (aiter index_score_decode_nvfp4 plan /
+# plan_mode): buffers by launch shape, process-lifetime (captured graphs keep
+# their addresses), and per step owner the tensors whose plan each holds.
+_SCORE_PLAN_BUFFERS = {}
+
+
+@functools.cache
+def _aiter_score_plan_api():
+    """aiter's plan-row API (``index_score_decode_plan_rows`` /
+    ``_plan_buffer`` and ``plan`` / ``plan_mode`` on the decode indexer), or
+    None on an aiter without it."""
+    import inspect
+
+    try:
+        from aiter.ops.flydsl import index_score_decode as isd
+    except ImportError:
+        return None
+    params = inspect.signature(isd.index_topk_decode_nvfp4).parameters
+    if not (
+        "plan_mode" in params
+        and hasattr(isd, "index_score_decode_plan_rows")
+        and hasattr(isd, "index_score_decode_plan_buffer")
+    ):
+        return None
+    return isd.index_score_decode_plan_rows, isd.index_score_decode_plan_buffer
+
+
+def _score_plan_kwargs(step_owner, idx_q, block_table, seq_lens, max_block, max_query_len):
+    """``plan`` / ``plan_mode`` for this decode indexer call: "store" on the
+    step's first call for a launch shape and its tensors, "load" on the later
+    calls with the same tensors (same lengths and table: the step's other
+    layers), and none (the scorer plans, as without) when there is no step
+    owner, the aiter has no plan rows, or another set of tensors took the
+    shape's buffer in this step. Warm-up / eager calls and a capture keep
+    separate marks, so a captured graph records its own store."""
+    api = _aiter_score_plan_api() if step_owner is not None else None
+    if api is None:
+        return {}
+    plan_rows, plan_buffer = api
+    from atom.utils.tbo.ubatching import tbo_current_ubatch_id
+
+    batch = seq_lens.shape[0]
+    device = idx_q.device
+    # the scorer's block bound: what both the plane and the table hold
+    max_block = min(max_block, block_table.shape[-1])
+    rows = plan_rows(batch, max_block)
+    on_gpu = device.type == "cuda"
+    key = (
+        int(torch.cuda.current_stream(device=device).cuda_stream) if on_gpu else 0,
+        tbo_current_ubatch_id(),
+        device.index,
+        batch,
+        max_block,
+        idx_q.shape[1],
+        max_query_len,
+        rows,
+    )
+    buf = _SCORE_PLAN_BUFFERS.get(key)
+    if buf is None:
+        # outside a capture's private pool: a graph's later replays must not
+        # see an intermediate the capture freed at this address
+        alloc = contextlib.nullcontext()
+        if on_gpu:
+            from aiter.utility.graph_alloc import persistent_alloc
+
+            alloc = persistent_alloc(device)
+        try:
+            with alloc:
+                buf = plan_buffer(batch, max_block, device)
+        except RuntimeError:
+            # (a torch that cannot route a capture's allocation elsewhere) plan
+            return {}
+        _SCORE_PLAN_BUFFERS[key] = buf
+    marks = getattr(step_owner, "_index_score_plans", None)
+    if marks is None:
+        marks = step_owner._index_score_plans = {}
+    mark_key = (key, on_gpu and torch.cuda.is_current_stream_capturing())
+    tensors = (seq_lens.data_ptr(), block_table.data_ptr(), tuple(block_table.shape))
+    held = marks.get(mark_key)
+    if held is None:
+        marks[mark_key] = tensors
+        return {"plan": buf, "plan_mode": "store"}
+    if held == tensors:
+        return {"plan": buf, "plan_mode": "load"}
+    # Another call's tensors share the shape in this step: its rows may not be
+    # these, so this shape plans in every later call of the step.
+    marks[mark_key] = ()
+    return {}
+
+
 def _flydsl_decode_index_topk(
     idx_q, index_kv_cache, index_kv_scale, max_block, max_query_len, topk
 ):
@@ -2636,10 +2727,15 @@ def minimax_m3_index_topk_decode(
     n_valid_column_per_row: torch.Tensor | None = None,
     index_kv_scale: torch.Tensor | None = None,
     emit_pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
+    plan_step_owner=None,
 ):
     """Decode index block-score + top-k, both split-K (cudagraph-safe).
 
     ``index_kv_scale``: FP4 index cache, as in :func:`minimax_m3_index_topk`.
+
+    ``plan_step_owner``: the step's decode metadata, whose calls (the step's
+    sparse layers) share ``seq_lens`` and ``block_table``; aiter's FlyDSL
+    scorer then plans once a step (:func:`_score_plan_kwargs`).
 
     Returns topk_idx [num_kv_heads, total_q, topk] (0-indexed block ids, -1 pad).
     For spec-decode (``max_query_len = num_spec+1``) each of the ``max_query_len``
@@ -2713,9 +2809,11 @@ def minimax_m3_index_topk_decode(
         # selection, its order and the emitted table are this file's
         # selector's on the same scores.
         run, score = flydsl_topk
-        emit_kw = {}
+        emit_kw = _score_plan_kwargs(
+            plan_step_owner, idx_q, block_table, seq_lens, max_block, max_query_len
+        )
         if emit_out:
-            emit_kw = {
+            emit_kw |= {
                 "sparse_bt": emit_out[0],
                 "sparse_ctx": emit_out[1],
                 "pages_per_block": emit_pages_per_block,

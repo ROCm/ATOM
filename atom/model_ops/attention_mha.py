@@ -2873,6 +2873,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     max_query_len=max_query_len,
                     n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
                     index_kv_scale=self.index_scale,
+                    plan_step_owner=decode_md,
                     **emit_kw,
                 )
                 topk_idx, sparse_bt, sparse_ctx = (
