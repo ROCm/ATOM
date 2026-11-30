@@ -8,13 +8,11 @@ It is the release and the recapture a sleep / wake cycle already performs
 a recorded step reads. Opened to ``collective_rpc`` by name.
 """
 
-
 import pytest
 import torch
 
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
 from atom.rollout import memory_manager
-
 
 
 class _Buckets:
