@@ -68,7 +68,6 @@ class PrestoredQOut:
         kv_cache,
         attn_metadata,
         use_qrep,
-        is_prefill,
     ):
         if not self.eligible(layer, q, kv_cache, attn_metadata):
             return None
