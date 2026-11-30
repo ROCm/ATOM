@@ -2649,11 +2649,13 @@ models:
               # to NUMA1 could not register its memory on rdma7 (run
               # 46386657944: ENOMEM; a node has about 1.5 TiB a NUMA node and
               # an owner above 832 GiB may not register on an ionic NIC).
-              # 640 + 384 GiB, not 512 + 512: g27's NUMA1 had 428 GiB free
-              # beside 1047 GiB of page cache, compaction ran out of its 600 s
-              # and the registration failed (run 46476029080).
+              # 768 + 256 GiB: on g27's NUMA1 an owner of 512 GiB and one of
+              # 384 GiB both failed to register (runs 46476029080 and
+              # 46517675272: ENOMEM with 428 and 491 GiB free beside ~1 TiB of
+              # page cache), while NUMA0 registered 512 and 640 GiB. 256 GiB on
+              # NUMA1 is what the c32 cells register.
               # rdma6 and rdma7 are on NUMA1 and no prefill rank uses them.
-              MOONCAKE_STORE_OWNERS: "0:640:rdma6;1:384:rdma7"
+              MOONCAKE_STORE_OWNERS: "0:768:rdma6;1:256:rdma7"
             decode: *dsv41f_d_8gpu_dep_env
           decode:
             <<: *dsv41f_d_dep4
