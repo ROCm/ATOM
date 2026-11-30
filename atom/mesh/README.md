@@ -291,6 +291,25 @@ Supported tool parsers: `json`, `python`, `xml`.
 
 In PD mode, use `--prefill-policy` and `--decode-policy` for per-mode overrides.
 
+`--kv-events` follows ATOM workers at the sources they report at `/kv_event_sources`.
+vLLM reports none: with `--backend vllm` the router subscribes where
+`--kv-events-endpoint` (default vLLM's `tcp://*:5557`), `--kv-events-replay-endpoint`
+and `--kv-events-topic` say, as the workers' `--kv-events-config` binds them; DP rank r
+binds each port + r, a wildcard host is the worker's, and the block size is
+`vllm:cache_config_info`'s `block_size` on `/metrics`. Launch each vLLM worker with,
+for example:
+
+```bash
+vllm serve <model> --enable-prefix-caching --kv-events-config \
+  '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000 \
+  --kv-events-replay-endpoint 'tcp://*:5567' --kv-events-topic kv
+```
+
+Keep the endpoints' wildcard host: vLLM binds only a wildcard endpoint and connects
+out to any other. The flags apply to every worker, so workers that share a host need a
+network namespace each (for example, a container network each).
+
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
 `501 token_routing_unsupported`. So do chats for a model whose tokenizer

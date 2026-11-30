@@ -392,6 +392,7 @@ pub(crate) fn samples<'a>(
     })
 }
 
+/// The value of label `name`, not of one whose name ends with it (`hash_block_size`).
 pub(crate) fn label_value<'a>(metric_rest: &'a str, name: &str) -> Option<&'a str> {
     let labels = metric_rest
         .trim_start()
@@ -399,7 +400,11 @@ pub(crate) fn label_value<'a>(metric_rest: &'a str, name: &str) -> Option<&'a st
         .split('}')
         .next()?;
     let needle = format!("{name}=\"");
-    let start = labels.find(&needle)? + needle.len();
+    let at_boundary = |&(at, _): &(usize, &str)| {
+        let before = labels[..at].trim_end();
+        before.is_empty() || before.ends_with(',')
+    };
+    let start = labels.match_indices(&needle).find(at_boundary)?.0 + needle.len();
     let value = labels[start..].split('"').next()?;
     Some(value)
 }

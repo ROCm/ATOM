@@ -267,7 +267,8 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
-    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
+    /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM), or
+    /// publishes as --kv-events-endpoint/-replay-endpoint/-topic say (--backend vllm),
     /// replaying missed batches from engines that keep them
     /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -277,6 +278,21 @@ pub struct CliArgs {
     /// Store a worker offloads to; /kv_storage/sources shows every store and its pools
     #[arg(long, default_value_t = 9003, help_heading = "Routing Policy")]
     pub mooncake_admin_port: u16,
+
+    /// With --kv-events and --backend vllm, the `endpoint` of the workers'
+    /// --kv-events-config; DP rank r binds its port + r, a wildcard host is the worker's
+    /// (vLLM binds only a wildcard endpoint)
+    #[arg(long, default_value = "tcp://*:5557", help_heading = "Routing Policy")]
+    pub kv_events_endpoint: String,
+
+    /// With --kv-events and --backend vllm, the `replay_endpoint` of the workers'
+    /// --kv-events-config, offset by DP rank as the endpoint is
+    #[arg(long, help_heading = "Routing Policy")]
+    pub kv_events_replay_endpoint: Option<String>,
+
+    /// With --kv-events and --backend vllm, the `topic` of the workers' --kv-events-config
+    #[arg(long, default_value = "", help_heading = "Routing Policy")]
+    pub kv_events_topic: String,
 
     // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
@@ -708,6 +724,9 @@ impl CliArgs {
             .dp_aware(self.dp_aware)
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
+            .kv_events_endpoint(&self.kv_events_endpoint)
+            .maybe_kv_events_replay_endpoint(self.kv_events_replay_endpoint.as_ref())
+            .kv_events_topic(&self.kv_events_topic)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .build()
@@ -785,6 +804,42 @@ mod tests {
         // The flag has no effect off the ATOM backend.
         let config = parse(&["atomesh", "--backend", "sglang", "--atom-pd-concurrent"]);
         assert!(config.atom_pd_concurrent && !config.atom_pd_concurrent_dispatch());
+    }
+
+    #[test]
+    fn vllm_kv_events_flags_map_to_router_config() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(Vec::new())
+                .unwrap()
+        };
+        let config = parse(&["atomesh"]);
+        let flags = |c: &RouterConfig| {
+            let replay = c.kv_events_replay_endpoint.clone();
+            (
+                c.kv_events_endpoint.clone(),
+                replay,
+                c.kv_events_topic.clone(),
+            )
+        };
+        assert_eq!(flags(&config), ("tcp://*:5557".into(), None, "".into()));
+        assert_eq!(flags(&config), flags(&RouterConfig::default()));
+        let config = parse(&[
+            "atomesh",
+            "--kv-events-endpoint",
+            "tcp://*:6000",
+            "--kv-events-replay-endpoint",
+            "tcp://*:6100",
+            "--kv-events-topic",
+            "kv",
+        ]);
+        let want = (
+            "tcp://*:6000".into(),
+            Some("tcp://*:6100".into()),
+            "kv".into(),
+        );
+        assert_eq!(flags(&config), want);
     }
 
     #[test]
@@ -976,6 +1031,9 @@ impl Default for CliArgs {
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,
+            kv_events_endpoint: "tcp://*:5557".into(),
+            kv_events_replay_endpoint: None,
+            kv_events_topic: String::new(),
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,

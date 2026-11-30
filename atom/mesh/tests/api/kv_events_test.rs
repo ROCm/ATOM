@@ -22,7 +22,10 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use mesh::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+use mesh::{
+    config::BackendType,
+    tokenizer::{traits::Tokenizer, HuggingFaceTokenizer},
+};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use zeromq::{PubSocket, Socket, SocketSend, ZmqMessage};
@@ -33,10 +36,10 @@ use crate::common::{
 };
 
 const SAMPLES: &str = include_str!("../fixtures/kv_events/samples.jsonl");
+const VLLM_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_samples.jsonl");
 
 fn sample(name: &str) -> Bytes {
-    let sample = SAMPLES
-        .lines()
+    let sample = (SAMPLES.lines().chain(VLLM_SAMPLES.lines()))
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|sample| sample["name"] == name)
         .unwrap();
@@ -180,6 +183,49 @@ async fn a_registered_worker_is_followed_until_removed() {
     let (status, _) = call(&app, "DELETE", &format!("/workers/{id}"), None).await;
     assert!(status.is_success(), "{status}");
     sources_once(&app, None, |sources| sources == &json!([])).await;
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A vLLM worker serves no `/kv_event_sources`: the router subscribes where the flags
+/// say, with the block size of its `/metrics`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_worker_is_followed_where_the_flags_say() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",engine="0",hash_block_size="None"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3994);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    config.kv_events_endpoint = format!("tcp://*:{port}");
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    let joined = |sources: &Value| sources[0]["batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    let want = json!({"worker": url, "endpoint": format!("tcp://127.0.0.1:{port}"),
+        "dp_rank": 0, "block_size": 128, "connected": true});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    publish(&mut publisher, 1, sample("cleared_then_stored_root")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
 }

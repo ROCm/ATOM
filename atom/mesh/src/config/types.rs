@@ -91,6 +91,15 @@ pub struct RouterConfig {
     /// The admin port of each master of the Mooncake Store a worker offloads to.
     #[serde(default = "default_mooncake_admin_port")]
     pub mooncake_admin_port: u16,
+    /// With the vLLM backend, the `endpoint` of the workers' `--kv-events-config`.
+    #[serde(default = "default_kv_events_endpoint")]
+    pub kv_events_endpoint: String,
+    /// With the vLLM backend, the `replay_endpoint` of the workers' `--kv-events-config`.
+    #[serde(default)]
+    pub kv_events_replay_endpoint: Option<String>,
+    /// With the vLLM backend, the `topic` of the workers' `--kv-events-config`.
+    #[serde(default)]
+    pub kv_events_topic: String,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -504,6 +513,11 @@ fn default_mooncake_admin_port() -> u16 {
     9003
 }
 
+/// vLLM's `KVEventsConfig.endpoint`.
+fn default_kv_events_endpoint() -> String {
+    "tcp://*:5557".to_string()
+}
+
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
@@ -525,6 +539,9 @@ impl Default for RouterConfig {
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
+            kv_events_endpoint: default_kv_events_endpoint(),
+            kv_events_replay_endpoint: None,
+            kv_events_topic: String::new(),
             api_key: None,
             metrics: None,
             log_dir: None,
