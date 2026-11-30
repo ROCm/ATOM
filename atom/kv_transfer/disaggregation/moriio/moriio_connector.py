@@ -98,26 +98,76 @@ logger = logging.getLogger("atom")
 _RELEASED_TRANSFERS_KEPT = 65536
 
 
-def _byte_digests(rows: list[Any]) -> list[int]:
-    """Position-weighted byte digest of each tensor in ``rows``.
+# Bytes the verify digests widen to int64 at a time. A multiple of the weight
+# period, so every slice of a row starts its weights at 1 and they are one
+# cached tensor. The digests' memory is bounded by this, not by the request:
+# a whole-row widening (8 bytes a byte) ran a C192 decode rank out of memory.
+_DIGEST_CHUNK = 65521 * 64  # ~4 MB a slice, 32 MB once widened
+_DIGEST_WEIGHTS: dict[Any, Any] = {}
 
-    Read as uint8 so the digest is dtype-agnostic, and stacked so all of them
+
+def _weighted_sum(flat: Any, offset: int = 0) -> Any:
+    """sum(byte * (position % 65521 + 1)) of the uint8 tensor ``flat``, whose
+    first byte sits at ``position = offset`` of the row being digested, as a
+    0-d int64 tensor on its device (no host sync). Sliced, so its scratch is
+    bounded by `_DIGEST_CHUNK`; exact, as the sum stays far inside int64."""
+    import torch
+
+    device = flat.device
+    base = _DIGEST_WEIGHTS.get(device)
+    if base is None:
+        base = torch.arange(_DIGEST_CHUNK, dtype=torch.int64, device=device) % 65521 + 1
+        _DIGEST_WEIGHTS[device] = base
+    total = torch.zeros((), dtype=torch.int64, device=device)
+    n = flat.numel()
+    for lo in range(0, n, _DIGEST_CHUNK):
+        part = flat[lo : lo + _DIGEST_CHUNK]
+        start = offset + lo
+        if start % 65521 == 0:
+            weights = base[: part.numel()]
+        else:
+            weights = (
+                torch.arange(
+                    start, start + part.numel(), dtype=torch.int64, device=device
+                )
+                % 65521
+                + 1
+            )
+        total += torch.sum(part.to(torch.int64) * weights)
+    return total
+
+
+def _select_sum(view: Any, ids: Any) -> Any:
+    """`_weighted_sum` of ``view.index_select(0, ids)`` read as bytes, without
+    selecting more than ~`_DIGEST_CHUNK` bytes of rows at a time."""
+    import torch
+
+    if ids.numel() == 0:
+        return torch.zeros((), dtype=torch.int64, device=view.device)
+    row_bytes = max(view[0].numel() * view.element_size(), 1)
+    group = max(1, _DIGEST_CHUNK // row_bytes)
+    total = torch.zeros((), dtype=torch.int64, device=view.device)
+    for g in range(0, ids.numel(), group):
+        part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
+        total += _weighted_sum(part, g * row_bytes)
+    return total
+
+
+def _byte_digests(rows: Any) -> list[int]:
+    """Position-weighted byte digest of each tensor in ``rows`` (any
+    iterable, consumed one at a time).
+
+    Read as uint8 so the digest is dtype-agnostic, and gathered so all of them
     cost one device sync rather than one each. Weighted because a reused block
     still holds an earlier request's KV, and under a plain byte sum new KV with
     the same total looks like KV that never landed. Weights stay below 2**16,
-    so even a full 32k-token prompt sums far inside int64.
+    so even a full 1M-token prompt sums far inside int64.
     """
     import torch
 
-    flat = [row.reshape(-1).view(torch.uint8) for row in rows]
-    weights = (
-        torch.arange(
-            max(row.numel() for row in flat), dtype=torch.int64, device=flat[0].device
-        )
-        % 65521
-        + 1
-    )
-    sums = [torch.sum(row.to(torch.int64) * weights[: row.numel()]) for row in flat]
+    sums = [_weighted_sum(row.reshape(-1).view(torch.uint8)) for row in rows]
+    if not sums:
+        return []
     return [int(v) for v in torch.stack(sums).tolist()]
 
 
@@ -2059,16 +2109,25 @@ class MoRIIOConnector(KVConnectorBase):
         device = self._page_views[0].device
         body = torch.as_tensor(block_ids[:-1], dtype=torch.int64, device=device)
         tail = torch.as_tensor(block_ids[-1:], dtype=torch.int64, device=device)
-        rows = []
+        totals = []
         for ids in (body, tail):
             for view, cut in zip(self._page_views, plan.cuts):
-                # flatten, not reshape(n, -1): an incremental push of only the last block
-                # leaves the body empty, and reshape(0, -1) is ambiguous.
-                blocks = view.index_select(0, ids).flatten(1)
-                rows.append(
-                    torch.cat([blocks[:, a : a + n] for a, _, n in cut.tolist()], 1)
-                )
-        sums = _byte_digests(rows)
+                spans = cut.tolist()
+                width = sum(n for _, _, n in spans) * view.element_size()
+                group = max(1, _DIGEST_CHUNK // max(width, 1))
+                total = torch.zeros((), dtype=torch.int64, device=device)
+                # A few blocks at a time: the digest of the whole row, sliced.
+                for g in range(0, ids.numel(), group):
+                    # flatten, not reshape(n, -1): an incremental push of only the
+                    # last block leaves the body empty, and reshape(0, -1) is
+                    # ambiguous.
+                    blocks = view.index_select(0, ids[g : g + group]).flatten(1)
+                    part = torch.cat([blocks[:, a : a + n] for a, _, n in spans], 1)
+                    total += _weighted_sum(
+                        part.reshape(-1).view(torch.uint8), g * width
+                    )
+                totals.append(total)
+        sums = [int(v) for v in torch.stack(totals).tolist()]
         n = len(self._page_views)
         return {"regions": list(plan.targets), "body": sums[:n], "tail": sums[n:]}
 
@@ -2138,10 +2197,10 @@ class MoRIIOConnector(KVConnectorBase):
 
         body, tail = units(block_ids[:-1]), units(block_ids[-1:])
         pairs = list(zip(self._page_views, self._page_regions))
-        sums = _byte_digests(
-            [view.index_select(0, body[entry[3:]]) for view, entry in pairs]
-            + [view.index_select(0, tail[entry[3:]]) for view, entry in pairs]
-        )
+        totals = [_select_sum(view, body[entry[3:]]) for view, entry in pairs] + [
+            _select_sum(view, tail[entry[3:]]) for view, entry in pairs
+        ]
+        sums = [int(v) for v in torch.stack(totals).tolist()]
         n = len(self._page_views)
         return [sums[:n], sums[n:]]
 
@@ -2182,14 +2241,20 @@ class MoRIIOConnector(KVConnectorBase):
                 continue
             units = ids.index_select(0, held) // world
             for i in regions:
-                rows = self._page_views[i].index_select(0, units)
-                rows = rows.reshape(len(units), -1).view(torch.uint8).to(torch.int64)
+                view = self._page_views[i]
+                row_bytes = max(view[0].numel() * view.element_size(), 1)
                 weights = (
-                    torch.arange(rows.shape[1], dtype=torch.int64, device=device)
-                    % 65521
+                    torch.arange(row_bytes, dtype=torch.int64, device=device) % 65521
                     + 1
                 )
-                total.index_add_(0, held, (rows * weights).sum(1) * (2 * i + 1))
+                # A few blocks at a time: widened to int64 a block row is 8x
+                # its bytes, and the scratch must not grow with the request.
+                group = max(1, _DIGEST_CHUNK // row_bytes)
+                for g in range(0, units.numel(), group):
+                    rows = view.index_select(0, units[g : g + group])
+                    rows = rows.reshape(rows.shape[0], -1).view(torch.uint8)
+                    sums = (rows.to(torch.int64) * weights).sum(1) * (2 * i + 1)
+                    total.index_add_(0, held[g : g + group], sums)
         return [int(v) for v in total.tolist()]
 
     def _verify_held_landed(self, req_id: ReqId) -> None:
@@ -2393,10 +2458,11 @@ class MoRIIOConnector(KVConnectorBase):
         reused block still holds an earlier request's KV, and under a plain
         byte sum new KV with the same total looks like KV that never landed.
         """
+        import torch
+
         names = list(self.layer_name_to_local_kv_cache_metadata)
-        sums = _byte_digests(
-            [self.kv_caches[name].k_cache.index_select(0, rows) for name in names]
-        )
+        totals = [_select_sum(self.kv_caches[name].k_cache, rows) for name in names]
+        sums = [int(v) for v in torch.stack(totals).tolist()] if totals else []
         return dict(zip(names, sums))
 
     def _verify_landed(self, req_id: ReqId) -> None:
