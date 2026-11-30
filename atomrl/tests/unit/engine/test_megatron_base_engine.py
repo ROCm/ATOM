@@ -177,9 +177,13 @@ def test_dist_checkpoint_save_writes_verification_manifest(
     engine = megatron_engine.MegatronEngine.__new__(megatron_engine.MegatronEngine)
     engine.lr_scheduler = None
     engine._dist_sharded_state_dict = lambda is_loading: state
+    # The save forces the dp_zero optimizer-state gather onto gloo (RCCL truncates it
+    # above ~256 MiB), so it needs the optimizer this stub stands in for.
+    engine.optimizer = SimpleNamespace(get_parameter_state_dp_zero=lambda **kw: {})
 
     assert engine.save_dist_checkpoint(str(tmp_path), global_step=1)
     assert (tmp_path / "tensor_fingerprints_rank_00000.json").is_file()
+    assert engine.optimizer.get_parameter_state_dp_zero._atomrl_gloo is True
 
 
 def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:

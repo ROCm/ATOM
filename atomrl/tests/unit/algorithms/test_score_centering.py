@@ -309,7 +309,7 @@ def test_metrics_report_head_mass_and_truncation() -> None:
         "sc/tail_ratio_mean",
         "sc/correction_abs",
         "sc/sample_weight_mean",
-        "sc/head_coverage_p01",
+        "sc/frac_low_head_mass",
     ):
         assert key in metrics
 

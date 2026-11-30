@@ -104,6 +104,8 @@ def test_token_logprobs_keep_only_the_input_logits_for_backward() -> None:
 
 
 def test_packed_forward_can_return_the_model_dtype() -> None:
+    # _forward_logits_packed imports PackedSeqParams lazily.
+    pytest.importorskip("megatron", reason="Megatron backend is optional in CPU CI")
     e = _engine()
     out = torch.randn(1, 5, 7).to(torch.bfloat16)
     model = lambda **kw: out

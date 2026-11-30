@@ -110,6 +110,93 @@ def _accum_sc(acc: dict[str, float], stats: dict[str, float]) -> None:
             acc[key] = acc.get(key, 0.0) + float(val)
 
 
+def force_gloo_dp_zero_gather(optimizer) -> None:
+    """Make Megatron's dp_zero optimizer-state gather use gloo (CPU), not RCCL.
+
+    ``sharded_param_state_dp_zero`` hard-codes ``use_gloo_comm=False``. On RCCL
+    2.27.7 a world-size-7 ``torch.distributed.gather`` delivers only the first
+    half of each non-root rank's tensor once it is >= ~256 MiB, which saved
+    checkpoints with zeroed main params and Adam moments.
+
+    Every engine that saves ``dp_zero_gather_scatter`` optimizer state must call
+    this, and :func:`check_main_params_match_model` after loading it.
+    """
+    for o in getattr(optimizer, "chained_optimizers", [optimizer]):
+        orig = o.get_parameter_state_dp_zero
+        if getattr(orig, "_atomrl_gloo", False):
+            continue
+
+        def _gloo(*args, _orig=orig, **kwargs):
+            kwargs["use_gloo_comm"] = True
+            return _orig(*args, **kwargs)
+
+        _gloo._atomrl_gloo = True
+        o.get_parameter_state_dp_zero = _gloo
+
+
+def check_main_params_match_model(
+    optimizer, rank: int, tag: str, rtol: float = 1e-2
+) -> None:
+    """Raise if the optimizer's fp32 main param shards disagree with the bf16 model
+    params (they must match to bf16 rounding, ~4e-3 relative). A mismatch means the
+    optimizer state was not restored, and the next step would copy it into the model.
+
+    Either every rank raises or none does. The half-gather zeroes non-root ranks only,
+    so raising locally would leave the healthy ranks in the caller's barrier until the
+    collective watchdog fires, which buries the real error in a timeout.
+    """
+    worst, n, unchecked = 0.0, 0, 0
+    for o in getattr(optimizer, "chained_optimizers", [optimizer]):
+        mgs = getattr(o, "model_float16_groups", None)
+        sgs = getattr(o, "shard_fp32_from_float16_groups", None)
+        if mgs is None or sgs is None:
+            continue  # not a Megatron distributed optimizer: nothing to compare
+        for mg, sg in zip(mgs, sgs):
+            for mp, sp in zip(mg, sg):
+                r = o._get_model_param_range_map(mp)["param"]
+                m = mp.detach().reshape(-1)[r.start : r.end].float()
+                if m.numel() == 0:
+                    continue
+                if sp is None:
+                    # use_precision_aware_optimizer -- which optimizer_cpu_offload
+                    # turns on -- keeps the master weights in the optimizer (in
+                    # pinned host memory when offloaded), not in this list.
+                    get = getattr(o, "_get_main_param_and_optimizer_states", None)
+                    sp = get(mp).get("param") if get is not None else None
+                if sp is None or sp.numel() != m.numel():
+                    unchecked += 1
+                    continue
+                s = sp.detach().reshape(-1).float().to(m.device)
+                rel = float((m - s).abs().max() / (m.abs().max() + 1e-12))
+                worst, n = max(worst, rel), n + 1
+
+    local_bad = worst > rtol
+    any_bad = local_bad
+    if dist.is_initialized():
+        flag = torch.tensor(
+            [1.0 if local_bad else 0.0],
+            device=("cuda" if dist.get_backend() == "nccl" else "cpu"),
+        )
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        any_bad = bool(flag.item())
+    if any_bad:
+        where = "" if local_bad else " (on another rank; this rank's shards match)"
+        raise RuntimeError(
+            f"rank {rank}: optimizer main params do not match the model {tag} "
+            f"(max relative diff {worst:.3e} over {n} shards, {unchecked} not "
+            f"comparable); the checkpoint's optimizer state is corrupt{where}"
+        )
+    logger.info(
+        "rank %d: main params match the model %s "
+        "(max rel diff %.2e, %d shards, %d not comparable)",
+        rank,
+        tag,
+        worst,
+        n,
+        unchecked,
+    )
+
+
 class MegatronBaseEngine(BaseEngine):
     """Shared implementation for concrete Megatron-Core engines."""
 

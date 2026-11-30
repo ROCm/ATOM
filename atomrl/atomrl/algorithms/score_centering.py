@@ -66,6 +66,10 @@ def make_weight_fn(
     if is_mode == "none":
         return torch.ones_like
     if is_mode == "tis":
+        # Truncation needs the sampler and trainer log-probs to differ by more than
+        # log(tis_clip) -- 0.69 nats at the 2.0 default. BF16-rollout mismatch is
+        # ~0.01-0.04 nats, and FP8-rollout KL is ~2e-3, so sc/frac_truncated reads
+        # near zero in both: that is the rule not binding, not a broken capture.
         return lambda r: r.clamp(max=tis_clip)
     if is_mode == "icepop":
         return lambda r: r * ((r >= icepop_low) & (r <= icepop_high)).to(r.dtype)
@@ -243,24 +247,19 @@ def score_centering_pg_loss(
     )
 
     with torch.no_grad():
-        sel = loss_mask.bool()
-        q_mass_sel = st["q_mass"][sel]
         metrics = {
             "sc/sampler_head_mass": _masked_mean(st["q_mass"], loss_mask),
             "sc/train_head_mass": _masked_mean(st["p_mass"], loss_mask),
             "sc/tail_ratio_mean": _masked_mean(st["rho"], loss_mask),
             "sc/correction_abs": _masked_mean(st["correction"].abs(), loss_mask),
             "sc/sample_weight_mean": _masked_mean(st["w_y"], loss_mask),
-            # Additive coverage signal (the quantile below cannot be merged
-            # across rows / workers): share of tokens whose sampler head
-            # holds < 90 % of the mass, i.e. where the tail model carries weight.
+            # Head-coverage signal: share of tokens whose sampler head holds
+            # < 90 % of the mass, i.e. where the tail model carries weight. A
+            # quantile (the paper reports a 1st percentile) cannot be merged
+            # across micro-batches, rows and workers, so it is not reported --
+            # this mean carries the same signal and merges exactly.
             "sc/frac_low_head_mass": _masked_mean(
                 (st["q_mass"] < 0.9).to(pg.dtype), loss_mask
-            ),
-            "sc/head_coverage_p01": (
-                torch.quantile(q_mass_sel[:16_000_000].float(), 0.01).to(pg.dtype)
-                if q_mass_sel.numel() > 0
-                else torch.zeros((), dtype=pg.dtype, device=pg.device)
             ),
         }
         if support_complete:
@@ -338,11 +337,7 @@ def score_centering_loss_from_config(
         global_batch_size=global_batch_size,
     )
     tok = float(mask.sum())
-    stats = {
-        f"{k}_sum": float(v) * tok
-        for k, v in metrics.items()
-        if k != "sc/head_coverage_p01"
-    }
+    stats = {f"{k}_sum": float(v) * tok for k, v in metrics.items()}
     stats["sc_tok"] = tok
     return loss, stats
 

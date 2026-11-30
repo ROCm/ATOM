@@ -368,6 +368,9 @@ class _SelectedLogProbs(torch.autograd.Function):
         return grad, None, None, None
 
 
+_FULL_VOCAB_CHECKED = False
+
+
 def selected_log_probs(
     logits: torch.Tensor,
     ids: torch.Tensor,
@@ -380,6 +383,20 @@ def selected_log_probs(
     Computed and returned in ``promote(logits.dtype, float32)`` (float32 for
     bf16/fp32 logits); the gradient has the logits dtype.
     """
+    global _FULL_VOCAB_CHECKED
+    if not _FULL_VOCAB_CHECKED:
+        # ``ids`` are global vocab ids, so this op needs full-vocab logits -- which is
+        # why every Megatron engine builds ``GPTModel(parallel_output=False)``. Were
+        # one flipped to ``parallel_output=True``, ids would index a TP shard and the
+        # log-probs would be silently wrong, so check once per process (full-vocab
+        # logits are a property of the model build, not of the call).
+        _FULL_VOCAB_CHECKED = True
+        if ids.numel() and int(ids.max()) >= logits.shape[-1]:
+            raise RuntimeError(
+                f"selected_log_probs got {logits.shape[-1]} logit columns but token id "
+                f"{int(ids.max())}: these logits are not full-vocab "
+                "(parallel_output=True?). Use vocab_parallel_selected_log_probs."
+            )
     return _SelectedLogProbs.apply(
         logits, ids.long(), float(temperature), int(chunk_rows)
     )

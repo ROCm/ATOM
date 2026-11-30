@@ -42,8 +42,9 @@ P3 measurements (Qwen3-8B-Base, vLLM 0.23 BF16, k = 32, 128-token responses):
   is off by 4–5.6 nats on average (pre-temperature).
 * Head coverage at T = 1 on a DAPO-Math prompt: 1st-percentile mass 0.93 (min 0.89); on
   open-ended prose 0.74. So the paper's "≥ 99.9 %" does not hold for this base model at T = 1;
-  the tail model carries real weight. Track `sc/head_coverage_p01` in the smoke and run the
-  k sweep (§6.5).
+  the tail model carries real weight. Track `sc/frac_low_head_mass` in the smoke and run the
+  k sweep (§6.5). (A percentile cannot be merged across micro-batches, rows and workers, so
+  the reported coverage metric is that mean, not the paper's 1st percentile.)
 * Capture sets `detokenize=False` (decoding k + 1 candidates per position is pure overhead;
   the trainer decodes token ids itself) and uses `flat_logprobs` for both k = 0 and k > 0.
 
@@ -336,8 +337,9 @@ class PackedSelectedLogProbs(torch.autograd.Function):
 
 `sc/sampler_head_mass`, `sc/train_head_mass`, `sc/tail_ratio_mean` (ρ),
 `sc/correction_abs`, `sc/sample_weight_mean`, `sc/frac_truncated` (TIS) or
-`sc/frac_masked` (IcePop), `sc/head_coverage_p01` (1st percentile of head mass — the paper's
-health signal), plus capture timing `timing/sc_extract_s`. Keep existing `rollout_corr/*`
+`sc/frac_masked` (IcePop), `sc/frac_low_head_mass` (share of tokens whose head holds < 90 %
+of the mass — the health signal, in place of the paper's 1st percentile, which cannot be
+merged across micro-batches, rows and workers), plus capture timing `timing/sc_extract_s`. Keep existing `rollout_corr/*`
 mismatch metrics (computed from `q_y` vs old logprobs) so runs remain comparable to
 examples 1–5.
 
@@ -349,8 +351,14 @@ penalties · `temperature <= 0` · `vllm_cfg.calculate_log_probs == false` ·
 `algorithm.name not in {dapo, grpo}` · `loss_mode == gmpo` · OPD / spec-distill / SFT task ·
 `rollout_is: sequence` / `batch_normalize` · KL loss term · `top_k > max_logprobs` if the user
 pinned it. (Planned relaxation: allow sampler `top_k ≤ score_centering.top_k`, where the
-support always fits in the head — Appendix A.5.) Also: copy `generation_config.json` defaults check (NeMo #5006: vLLM fills
-`min_p`/`repetition_penalty` from it) — assert the effective SamplingParams, not just ours.
+support always fits in the head — Appendix A.5.)
+
+`min_p` and the repetition/presence/frequency penalties are not `vllm_cfg` fields, so there is
+no config to reject: the rollout builds `SamplingParams` explicitly in
+`VLLMRayServer.generate`, which is also what keeps vLLM from filling them from the model's
+`generation_config.json` (those defaults are applied by the `LLM` and OpenAI entrypoints, not
+by `AsyncLLM.generate`). That call rejects any non-neutral value it is passed while capturing
+the head, so adding such a field later cannot silently bias the correction.
 
 ---
 

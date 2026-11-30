@@ -296,6 +296,29 @@ class VLLMRayServer:
         # while capturing the head.
         topk = int(sampling_params.get("topk_logprobs", 0) or 0)
         want_lp = sampling_params.get("logprobs", None) is not None or topk > 0
+        if topk > 0:
+            # Score centering models the sampler tail as ``rho * p``, so any extra
+            # filtering or penalty reshapes q and biases the correction. The
+            # SamplingParams below are built explicitly, which is also what keeps vLLM
+            # from filling min_p or the penalties from the model's
+            # generation_config.json (that only happens in the LLM and OpenAI
+            # entrypoints, not in AsyncLLM.generate) -- but fail loudly if a caller
+            # ever starts passing them.
+            filtered = {
+                k: sampling_params[k]
+                for k, neutral in (
+                    ("min_p", 0.0),
+                    ("repetition_penalty", 1.0),
+                    ("presence_penalty", 0.0),
+                    ("frequency_penalty", 0.0),
+                )
+                if k in sampling_params and float(sampling_params[k]) != neutral
+            }
+            if filtered:
+                raise ValueError(
+                    "capturing the sampler head (score centering) assumes unfiltered, "
+                    f"unpenalized sampling; got {filtered}"
+                )
         sp = SamplingParams(
             n=1,
             max_tokens=int(sampling_params.get("max_tokens", 512)),

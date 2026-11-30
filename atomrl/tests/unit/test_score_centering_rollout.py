@@ -82,6 +82,8 @@ class _FakeEngine:
 
 
 def _server(engine) -> VLLMRayServer:
+    # generate() imports SamplingParams lazily, so only these tests need vLLM.
+    pytest.importorskip("vllm", reason="vLLM is optional in CPU CI")
     srv = VLLMRayServer.__new__(VLLMRayServer)
     srv.engine = engine
     return srv
@@ -100,6 +102,48 @@ def test_generate_requests_flat_topk_and_returns_head_arrays() -> None:
     assert out["logprobs"] == [-0.5, -0.5, -0.5]
     np.testing.assert_array_equal(out["topk_ids"][0], heads[0][0])
     assert out["topk_logprobs"].shape == (3, 4)
+
+
+def test_generate_rejects_filtered_sampling_while_capturing_the_head() -> None:
+    """The tail model is q_v = rho * p_v, so a penalty or min_p biases the correction.
+    vLLM fills these from generation_config.json in its LLM and OpenAI entrypoints, not
+    in AsyncLLM.generate, but a caller could still pass them."""
+    rows, _ = _rows([5, 9, 7], k=4)
+    for extra in (
+        {"min_p": 0.05},
+        {"repetition_penalty": 1.1},
+        {"presence_penalty": 0.2},
+        {"frequency_penalty": -0.2},
+    ):
+        eng = _FakeEngine(lambda sp: _flat(rows))
+        with pytest.raises(ValueError, match="unpenalized"):
+            asyncio.run(
+                _server(eng).generate(
+                    [1, 2], {"max_tokens": 3, "topk_logprobs": 4, **extra}
+                )
+            )
+
+    # Neutral values are what AtomRL itself sends, and must pass.
+    eng = _FakeEngine(lambda sp: _flat(rows))
+    out = asyncio.run(
+        _server(eng).generate(
+            [1, 2],
+            {
+                "max_tokens": 3,
+                "topk_logprobs": 4,
+                "min_p": 0.0,
+                "presence_penalty": 0.0,
+            },
+        )
+    )
+    assert out["topk_logprobs"].shape == (3, 4)
+
+    # Without head capture there is no tail model to bias, so it stays allowed.
+    eng = _FakeEngine(lambda sp: _flat([[(5, -1.0)], [(9, -2.0)], [(7, -3.0)]]))
+    out = asyncio.run(
+        _server(eng).generate([1, 2], {"max_tokens": 3, "logprobs": 0, "min_p": 0.05})
+    )
+    assert out["logprobs"] == [-1.0, -2.0, -3.0]
 
 
 def test_generate_without_topk_keeps_the_old_contract() -> None:

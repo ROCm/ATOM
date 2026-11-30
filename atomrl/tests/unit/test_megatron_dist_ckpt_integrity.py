@@ -9,16 +9,23 @@ only the first half of each non-root rank's tensor once it is >= ~256 MiB.
 Megatron's dp_zero_gather_scatter save gathers each rank's fp32 main params and
 Adam moments that way (use_gloo_comm=False, ~4.4 GiB/rank for Qwen3-8B), so the
 checkpoint held zeros and the first step after a resume wrote them into the model.
+
+Both Megatron engines save that way, so both helpers live in megatron_base_engine
+and both engines call them.
 """
 
 from __future__ import annotations
 
+import os
+import socket
 from types import SimpleNamespace
 
 import pytest
 import torch
-from atomrl.engine.training.megatron_native_engine import (
-    MegatronNativeEngine,
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from atomrl.engine.training.megatron_base_engine import (
+    check_main_params_match_model,
     force_gloo_dp_zero_gather,
 )
 
@@ -50,23 +57,45 @@ def test_forcing_gloo_is_idempotent() -> None:
     assert o.calls == [True]
 
 
-def _engine_with(main: torch.Tensor, model: torch.Tensor):
-    mp = model.to(torch.bfloat16)
-    rng = SimpleNamespace(start=0, end=main.numel())
+def test_both_megatron_engines_force_gloo_and_check_on_load() -> None:
+    """Neither engine may keep the RCCL gather: #3980 fixed only the native one."""
+    import inspect
+
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+    from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
+
+    for engine in (MegatronEngine, MegatronNativeEngine):
+        save = inspect.getsource(engine.save_dist_checkpoint)
+        load = inspect.getsource(engine.load_dist_checkpoint)
+        assert "force_gloo_dp_zero_gather(self.optimizer)" in save, engine.__name__
+        assert "check_main_params_match_model(" in load, engine.__name__
+
+
+def _opt_with(main: torch.Tensor | None, model: torch.Tensor, *, offloaded=None):
+    """A Megatron-distributed-optimizer stand-in holding one param shard.
+
+    ``main=None`` with ``offloaded`` set is the use_precision_aware_optimizer /
+    optimizer_cpu_offload layout: the master weights live in the optimizer (in
+    pinned host memory), not in shard_fp32_from_float16_groups.
+    """
+    mp_ = model.to(torch.bfloat16)
+    rng = SimpleNamespace(start=0, end=model.numel())
     o = SimpleNamespace(
-        model_float16_groups=[[mp]],
+        model_float16_groups=[[mp_]],
         shard_fp32_from_float16_groups=[[main]],
         _get_model_param_range_map=lambda p: {"param": rng},
     )
-    e = object.__new__(MegatronNativeEngine)
-    e.optimizer = SimpleNamespace(chained_optimizers=[o])
-    e._rank = lambda: 0
-    return e
+    if offloaded is not None:
+        o._get_main_param_and_optimizer_states = lambda p: {
+            "param": offloaded,
+            "exp_avg": torch.zeros_like(offloaded),
+        }
+    return SimpleNamespace(chained_optimizers=[o])
 
 
 def test_load_check_passes_when_main_params_match_the_model() -> None:
     w = torch.randn(64)
-    _engine_with(w.clone(), w).check_main_params_match_model("after load")
+    check_main_params_match_model(_opt_with(w.clone(), w), 0, "after load")
 
 
 def test_load_check_rejects_zeroed_main_params() -> None:
@@ -74,4 +103,76 @@ def test_load_check_rejects_zeroed_main_params() -> None:
     main = w.clone()
     main[32:] = 0  # the RCCL half-gather signature
     with pytest.raises(RuntimeError, match="main params"):
-        _engine_with(main, w).check_main_params_match_model("after load")
+        check_main_params_match_model(_opt_with(main, w), 0, "after load")
+
+
+def test_load_check_reads_cpu_offloaded_master_params() -> None:
+    """The offload path stores None in the shard list; reading it must not crash."""
+    w = torch.randn(64)
+    check_main_params_match_model(
+        _opt_with(None, w, offloaded=w.clone()), 0, "after load"
+    )
+
+    corrupt = w.clone()
+    corrupt[32:] = 0
+    with pytest.raises(RuntimeError, match="main params"):
+        check_main_params_match_model(
+            _opt_with(None, w, offloaded=corrupt), 0, "after load"
+        )
+
+
+def test_load_check_skips_optimizers_without_main_param_shards() -> None:
+    """A non-Megatron optimizer has nothing to compare; it must not raise."""
+    check_main_params_match_model(SimpleNamespace(), 0, "after load")
+    o = SimpleNamespace(
+        model_float16_groups=[[torch.randn(8).to(torch.bfloat16)]],
+        shard_fp32_from_float16_groups=[[None]],
+        _get_model_param_range_map=lambda p: {"param": SimpleNamespace(start=0, end=8)},
+    )
+    check_main_params_match_model(
+        SimpleNamespace(chained_optimizers=[o]), 0, "no state"
+    )
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _rank_worker(rank, world, port, out_q):
+    """Only rank 1's shard is corrupt, as the half-gather leaves it."""
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        w = torch.randn(64, generator=torch.Generator().manual_seed(0))
+        main = w.clone()
+        if rank == 1:
+            main[32:] = 0
+        try:
+            check_main_params_match_model(_opt_with(main, w), rank, "after load")
+            out_q.put((rank, "no-raise"))
+        except RuntimeError as exc:
+            out_q.put((rank, "raise-other" if "another rank" in str(exc) else "raise"))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_corruption_on_one_rank_fails_every_rank() -> None:
+    """A local raise would leave the healthy ranks in the caller's barrier until the
+    collective watchdog fires, hiding the corrupt checkpoint behind a timeout."""
+    world = 2
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    port = _free_port()
+    procs = [
+        ctx.Process(target=_rank_worker, args=(r, world, port, q)) for r in range(world)
+    ]
+    for p in procs:
+        p.start()
+    results = dict(q.get(timeout=120) for _ in range(world))
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0
+
+    assert results == {0: "raise-other", 1: "raise"}

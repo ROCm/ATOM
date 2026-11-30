@@ -122,3 +122,22 @@ def test_packed_selected_log_probs_leaves_boundary_and_pad_rows_without_grad() -
     for row in (4, 7, 8, 9):  # last token of each sequence + TP pad rows
         assert (logits.grad[row] == 0).all()
     assert logits.grad[0].abs().sum() > 0
+
+
+def test_sharded_logits_are_rejected_not_silently_scored() -> None:
+    """parallel_output=True would hand this op a TP shard, and global ids would then
+    index the wrong columns. Every Megatron engine builds parallel_output=False, so the
+    check runs once per process -- reset the flag to exercise it."""
+    import atomrl.engine.training.packing as pk
+
+    v, tp = 12, 2
+    full = torch.randn(4, v, dtype=torch.float64)
+    ids = torch.tensor([[v - 1], [0], [3], [7]])
+
+    pk._FULL_VOCAB_CHECKED = False
+    with pytest.raises(RuntimeError, match="not full-vocab"):
+        pk.selected_log_probs(full[:, : v // tp].contiguous(), ids)
+
+    pk._FULL_VOCAB_CHECKED = False
+    out = pk.selected_log_probs(full, ids)  # full vocab still fine
+    assert out.shape == (4, 1)
