@@ -37,6 +37,8 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     engine_budget,
 )
+from atom.model_engine.dp_balance import DpRankBalance
+from atom.model_engine.dp_balance import for_engine as dp_balance_for_engine
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
@@ -329,6 +331,8 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # P/D decode only (`dp_balance.for_engine`).
+    _dp_balance = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -433,11 +437,13 @@ class CoreManager:
         # is built after env/args are finalized), not a runtime-tunable knob.
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
-        # Session id -> rank whose local prefix cache owns the session. Owners
-        # are immutable for the lifetime of the process: moving one turn to a
-        # light rank discards the dominant optimization in agentic workloads,
-        # namely reuse of the accumulated conversation prefix.
+        # Session id -> rank whose local prefix cache owns the session. On an
+        # engine that prefills locally owners never change: moving a turn to a
+        # light rank would recompute the accumulated conversation prefix. On a
+        # P/D decode the prefix only saves a push, so `_dp_balance` may move a
+        # session to the lightest rank past a load margin (`dp_balance.py`).
         self._dp_session_owners: dict[str, int] = {}
+        self._dp_balance = dp_balance_for_engine(config, self.global_engine_count)
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
         # growth is new prefill debt.  Keeping this small scalar per session
@@ -450,6 +456,9 @@ class CoreManager:
             # this at zero. It makes an accidental reintroduction of spill
             # visible in benchmark artifacts.
             "affinity_spill_total": 0,
+            # P/D decode only: a session moved to the lightest rank past the
+            # margin; its prompt is pushed whole, as on a first turn.
+            "affinity_moved_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
             "load_balanced_total": 0,
@@ -1722,6 +1731,13 @@ class CoreManager:
         only the deterministic tie-breaker; it must not override real load.
         """
         session_key = str(session_id).encode("utf-8")
+        balance = self._dp_balance
+        if balance is not None:
+            # A P/D decode: the attention half's per-rank cost, not prefill debt
+            # (it prefills nothing locally), with the same deterministic tie.
+            return balance.lightest(
+                self._rank_reqs, lambda rank: self._session_rank_hash(session_key, rank)
+            )
         best_rank = 0
         best_load = None
         best_hash = -1
@@ -1742,6 +1758,39 @@ class CoreManager:
                 best_load = load
                 best_hash = tie_hash
         return best_rank
+
+    @staticmethod
+    def _session_rank_hash(session_key: bytes, rank: int) -> int:
+        return int.from_bytes(
+            hashlib.blake2b(
+                session_key + rank.to_bytes(4, "little"), digest_size=8
+            ).digest(),
+            "little",
+        )
+
+    def _balance_move_locked(self, session_id: str, owner: int) -> int | None:
+        """P/D decode (`_dp_balance`): the lightest rank a session on ``owner``
+        moves to once ``owner`` is past the load margin (its prompt is pushed by
+        the producer, not recomputed), else None."""
+        balance = self._dp_balance
+        session_key = str(session_id).encode("utf-8")
+        lightest = balance.lightest(
+            self._rank_reqs, lambda rank: self._session_rank_hash(session_key, rank)
+        )
+        now = time.monotonic()
+        if not balance.should_move(self._rank_reqs, owner, lightest, session_id, now):
+            return None
+        logger.debug(
+            "%s: DPA session=%s moved rank%d -> rank%d (load %.2f -> %.2f)",
+            self.label,
+            session_id,
+            owner,
+            lightest,
+            balance.load(self._rank_reqs, owner),
+            balance.load(self._rank_reqs, lightest),
+        )
+        balance.note_move(session_id, now)
+        return lightest
 
     def _flush_credit_updates(self) -> None:
         """Send the successor credit corrections that are due, once, with no
@@ -1822,6 +1871,11 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    balance_move=(
+                        self._balance_move_locked
+                        if self._dp_balance is not None
+                        else None
+                    ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -1855,6 +1909,11 @@ class CoreManager:
                 "inflight_requests_per_rank": list(self._rank_reqs),
                 "queued_prefill_tokens_per_rank": list(self._rank_tokens),
                 "session_count_per_rank": sessions_per_rank,
+                **(
+                    {"inflight_context_tokens_per_rank": list(self._dp_balance.ctx)}
+                    if getattr(self, "_dp_balance", None) is not None
+                    else {}
+                ),
             }
             if self._prefix_router is not None:
                 snapshot["prefix_index"] = self._prefix_router.index_counters()
@@ -1875,6 +1934,10 @@ class CoreManager:
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
+        balance = getattr(self, "_dp_balance", None)
+        if balance is not None:
+            # Until the request finishes: decode reads its whole context.
+            balance.charge(seq.id, dp_rank, prompt_tokens)
 
     def _deliver_terminal_output(self, seq) -> bool:
         """Give an online client the terminal output no STREAM chunk carried.
@@ -1944,6 +2007,8 @@ class CoreManager:
         """``_release_load`` for a caller that already holds ``_lb_lock``."""
         if self._backlog is not None:
             self._backlog.release(seq_id)
+        if self._dp_balance is not None:
+            self._dp_balance.release(seq_id)
         entry = self._seq_load.pop(seq_id, None)
         if entry is None:
             return
@@ -2042,6 +2107,8 @@ class CoreManager:
             # replacement; the public reset applies to all routing state.
             self._dp_session_owners.clear()
             self._dp_session_prompt_tokens.clear()
+            if self._dp_balance is not None:
+                self._dp_balance = DpRankBalance(self._routable_engine_count)
             pending = getattr(self, "_bp_pending", None)
             if pending:
                 logger.warning(

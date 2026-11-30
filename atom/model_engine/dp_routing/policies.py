@@ -62,6 +62,7 @@ class SessionPolicy(LoadPolicy):
         parent_ignored: Callable[[], None],
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
+        balance_move: Callable[[str, int], int | None] | None = None,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -71,6 +72,9 @@ class SessionPolicy(LoadPolicy):
         self.parent_ignored = parent_ignored
         self.rank_reqs = rank_reqs
         self.margin = margin
+        # P/D decode (`dp_balance`): the rank a session moves to past the load
+        # margin, its prompt pushed whole by the producer.
+        self.balance_move = balance_move
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -105,6 +109,12 @@ class SessionPolicy(LoadPolicy):
             if target is not None:
                 owner = target
                 decision = "affinity_spill_total"
+            elif self.balance_move is not None:
+                target = self.balance_move(session, owner)
+                if target is not None:
+                    owner = target
+                    decision = "affinity_moved_total"
+                    self.prompts.pop(session, None)
         self.owners[session] = owner
         return Route(owner, decision, self.prompts.get(session, 0))
 
