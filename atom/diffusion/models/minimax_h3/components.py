@@ -65,6 +65,83 @@ def load_checkpoint_vae(
     return model
 
 
+def route_vae_attention_to_aiter(vae) -> bool:
+    """Send the bundled VAE's unmasked attention to aiter (ATOM_H3_VAE_AITER_ATTN=1).
+
+    The checkpoint's VAE calls its own ``flash_attn(q, k, v)`` on ``[B, S, H, D]``
+    tensors, which lands on torch SDPA -- 44% of a decode on gfx1250. Unmasked,
+    non-causal bf16 calls with head dim 64/128 go to ``aiter.flash_attn_func``
+    (FlyDSL/ASM on gfx1250); masked or other calls keep the original path.
+    """
+    import sys
+
+    attn_mod = None
+    prefix = type(vae).__module__.rsplit(".", 1)[0]
+    for name, mod in list(sys.modules.items()):
+        if name.startswith(prefix) and name.endswith(".attention"):
+            if hasattr(mod, "flash_attn"):
+                attn_mod = mod
+                break
+    if attn_mod is None:
+        logger.warning("VAE attention module not found; leaving SDPA in place")
+        return False
+    original = attn_mod.flash_attn
+    if getattr(original, "_atom_aiter", False):
+        return True
+    try:
+        from aiter import flash_attn_func
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("aiter flash_attn_func unavailable (%s); VAE keeps SDPA", exc)
+        return False
+    seen: set = set()
+
+    def flash_attn(
+        query,
+        key,
+        value,
+        causal=False,
+        mask_mod=None,
+        block_sparse=None,
+        aux_tensors=None,
+    ):
+        if (
+            mask_mod is None
+            and block_sparse is None
+            and aux_tensors is None
+            and not causal
+            and query.is_cuda
+            and query.dtype is torch.bfloat16
+            and query.shape[-1] in (64, 128)
+            and query.shape == key.shape == value.shape
+        ):
+            shape = tuple(query.shape)
+            if shape not in seen and len(seen) < 8:
+                seen.add(shape)
+                logger.info("VAE attention via aiter: q %s", shape)
+            out = flash_attn_func(
+                query.contiguous(),
+                key.contiguous(),
+                value.contiguous(),
+                dropout_p=0.0,
+                causal=False,
+            )
+            return out[0] if isinstance(out, tuple) else out
+        return original(
+            query,
+            key,
+            value,
+            causal=causal,
+            mask_mod=mask_mod,
+            block_sparse=block_sparse,
+            aux_tensors=aux_tensors,
+        )
+
+    flash_attn._atom_aiter = True
+    attn_mod.flash_attn = flash_attn
+    logger.info("VAE attention routed to aiter (%s)", attn_mod.__name__)
+    return True
+
+
 def enable_parallel_tiled_decode(vae, *, group, rank, world_size) -> bool:
     """Point the checkpoint's bundled VAE at our sequence-parallel group.
 

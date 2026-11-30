@@ -861,6 +861,7 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             MiniMaxH3TextEncoder,
             enable_parallel_tiled_decode,
             load_checkpoint_vae,
+            route_vae_attention_to_aiter,
             load_minimax_h3_dit_weights,
         )
         from atom.diffusion.models.minimax_h3.dit import MiniMaxH3DiTModel
@@ -901,6 +902,8 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             device=device,
             dtype=VIDEO_VAE_DECODE_DTYPE,
         )
+        if os.environ.get("ATOM_H3_VAE_AITER_ATTN", "0") == "1":
+            route_vae_attention_to_aiter(video_vae)
         self.parallel_decode = enable_parallel_tiled_decode(
             video_vae,
             group=self.ulysses.group,
