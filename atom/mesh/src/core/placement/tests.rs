@@ -584,7 +584,7 @@ mod c_regular_planning {
                 tokens: Some(&[1u32, 2, 3]),
                 headers: None,
                 stream: false,
-                carries_media: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -603,6 +603,25 @@ mod c_regular_planning {
     }
 
     #[tokio::test]
+    async fn test_single_charges_the_prompt_only_when_streaming() {
+        let src = MockWorkerSource::new().add_worker(make_regular_http("http://m1-w:8000", "m1"));
+        let planner = make_planner(src, MockPolicySource::new());
+        let tokens = [1u32, 2, 3];
+        for (stream, charged) in [(true, 3), (false, 0)] {
+            let descriptor = RequestDescriptor {
+                stream,
+                ..make_descriptor(Some("m1"), None, Some(&tokens), None)
+            };
+            match planner.plan(&descriptor).await.unwrap() {
+                PlacementPlan::Single { prefill_tokens, .. } => {
+                    assert_eq!(prefill_tokens, charged, "stream={stream}");
+                }
+                other => panic!("expected Single, got {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_grpc_single_worker_excludes_http() {
         let src = MockWorkerSource::new()
             .add_worker(make_regular_http("http://h:8000", "m"))
@@ -617,7 +636,7 @@ mod c_regular_planning {
                 tokens: None,
                 headers: None,
                 stream: false,
-                carries_media: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -641,7 +660,7 @@ mod c_regular_planning {
                 tokens: None,
                 headers: None,
                 stream: false,
-                carries_media: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -948,6 +967,58 @@ mod d_pd_planning {
         );
     }
 
+    /// Under idx2idx, decode is selected first and is the bound worker: a failure on it
+    /// moves the session's decode, and the prefill follows to the new rank.
+    #[tokio::test]
+    async fn test_idx2idx_decode_failure_moves_the_prefill_with_it() {
+        let decode_policy = Arc::new(crate::policies::DpStickyPolicy::new());
+        let source = [
+            dp_worker("http://p", 0, prefill()),
+            dp_worker("http://p", 1, prefill()),
+            dp_worker("http://d", 0, WorkerType::Decode),
+            dp_worker("http://d", 1, WorkerType::Decode),
+        ]
+        .into_iter()
+        .fold(MockWorkerSource::new(), MockWorkerSource::add_worker);
+        let policies = MockPolicySource::new()
+            .with_prefill(Arc::new(crate::policies::DpStickyPolicy::new()))
+            .with_decode(decode_policy.clone());
+        let planner = make_planner(source, policies).with_prefill_on_decode_rank(true);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", http::HeaderValue::from_static("session-1"));
+        let descriptor = make_descriptor(Some("m"), None, None, Some(&headers));
+        let PlacementPlan::Pair { decode, .. } = planner.plan(&descriptor).await.unwrap() else {
+            panic!("expected Pair");
+        };
+        assert_eq!(decode.url(), "http://d@0");
+        decode_policy.on_dispatch_failed(Some(&headers), &decode);
+        let PlacementPlan::Pair {
+            prefill, decode, ..
+        } = planner.plan(&descriptor).await.unwrap()
+        else {
+            panic!("expected Pair");
+        };
+        assert_eq!((prefill.url(), decode.url()), ("http://p@1", "http://d@1"));
+    }
+
+    #[tokio::test]
+    async fn test_pair_charges_the_prefill_worker_whether_or_not_streaming() {
+        let planner = make_planner(one_p_one_d_http("m"), MockPolicySource::new());
+        let tokens = [1u32, 2, 3, 4];
+        for stream in [true, false] {
+            let descriptor = RequestDescriptor {
+                stream,
+                ..make_descriptor(Some("m"), None, Some(&tokens), None)
+            };
+            match planner.plan(&descriptor).await.unwrap() {
+                PlacementPlan::Pair { prefill_tokens, .. } => {
+                    assert_eq!(prefill_tokens, 4, "stream={stream}");
+                }
+                other => panic!("expected Pair, got {:?}", other),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_http_1p1d_pair() {
         let planner = make_planner(one_p_one_d_http("m"), MockPolicySource::new());
@@ -978,7 +1049,7 @@ mod d_pd_planning {
                 tokens: None,
                 headers: None,
                 stream: false,
-                carries_media: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1092,7 +1163,7 @@ mod d_pd_planning {
                 tokens: None,
                 headers: None,
                 stream: false,
-                carries_media: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1574,6 +1645,7 @@ mod f_atom_adapter {
             prefill_dp_size: 2,
             prefill_dp_rank: Some(1),
             decode_dp_rank: None,
+            carries_media: false,
         });
         let mut p = json!({"prompt": [1, 2, 3], "stream": true, "max_tokens": 10});
         let mut d = p.clone();
@@ -1739,6 +1811,7 @@ mod f_atom_adapter {
             prefill_dp_size: 4,
             prefill_dp_rank: Some(2),
             decode_dp_rank: Some(2),
+            carries_media: false,
         });
         let mut kv = json!({});
         adapter.enrich_decode_kv(&mut kv, &ctx).unwrap();
@@ -1793,6 +1866,7 @@ mod f_atom_adapter {
             prefill_dp_size: 1,
             prefill_dp_rank: None,
             decode_dp_rank: None,
+            carries_media: false,
         });
         let mut kv = json!({});
         let err = adapter.enrich_decode_kv(&mut kv, &ctx).unwrap_err();
@@ -2351,7 +2425,7 @@ mod h_integration {
             tokens: Some(&tokens),
             headers: Some(&headers),
             stream: false,
-            carries_media: false,
+            ..Default::default()
         };
 
         for _ in 0..2 {
