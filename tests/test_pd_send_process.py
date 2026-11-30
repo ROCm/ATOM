@@ -43,14 +43,14 @@ def harness_connector_module(monkeypatch):
     monkeypatch.setattr(package, "mooncake_connector", mc, raising=False)
 
 
-def minimax_config():
+def minimax_config(pp_rank=0, pp_size=1, layers=2, block_size=16):
     return SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="minimax_m3", num_hidden_layers=2),
+        hf_config=SimpleNamespace(model_type="minimax_m3", num_hidden_layers=layers),
         tensor_parallel_size=1,
         decode_context_parallel_size=1,
-        pipeline_parallel_size=1,
-        parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
-        kv_cache_block_size=16,
+        pipeline_parallel_size=pp_size,
+        parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
+        kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
         kv_transfer_config={
             "kv_connector": "mooncake",
@@ -61,7 +61,7 @@ def minimax_config():
     )
 
 
-def stage_connector(monkeypatch):
+def stage_connector(monkeypatch, config=None):
     """A MiniMax page-staging producer stage, as `__init__` builds it."""
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(mc, "get_tp_group", lambda: group)
@@ -80,22 +80,25 @@ def stage_connector(monkeypatch):
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
     monkeypatch.setenv("ATOM_MOONCAKE_MATCHED_RAILS", "")
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
-    return mc.MooncakeConnector(minimax_config())
+    return mc.MooncakeConnector(config or minimax_config())
 
 
 # What register_kv_caches sets on a stage; taken from the harness's pages.
 REGISTERED = (
-    "pp_rank", "pp_size", "num_hidden_layers", "block_size", "_start_layer",
-    "_num_local_layers", "_per_block_bytes_list", "_block_region_roles",
-    "_block_head_major_runs", "_block_unit_specs", "_block_region_consumer_indices",
+    "_start_layer", "_num_local_layers", "_per_block_bytes_list",
+    "_block_region_roles", "_block_head_major_runs", "_block_unit_specs",
+    "_block_region_consumer_indices",
 )  # fmt: skip
 
 
 def created_state(h, monkeypatch):
-    """The state the send process takes from a stage `__init__` built over the
-    harness's pages; a key the stage lacks raises."""
+    """The state the send process takes from a stage `__init__` built at the
+    harness's PP placement, over its pages; a key the stage lacks raises."""
     executor, context = mc.ThreadPoolExecutor, mc.zmq.Context
-    stage = stage_connector(monkeypatch)
+    config = minimax_config(
+        h.pp_rank, len(h.partition), h.c.num_hidden_layers, h.c.block_size
+    )
+    stage = stage_connector(monkeypatch, config)
     monkeypatch.setattr(mc, "ThreadPoolExecutor", executor)
     monkeypatch.setattr(mc.zmq, "Context", context)
     for key in REGISTERED:
