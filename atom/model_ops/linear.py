@@ -1739,11 +1739,15 @@ class LinearBase(nn.Module):
             assert x_scale is None, "the BF16 fallback takes unquantized input"
             y = tgemm.mm(x, self.weight, self.bias, otype=otype)
         elif (
-            getattr(self, "_qkv_chain_scale", None) is not None
+            getattr(self, "_qkv_chain", False)
+            and getattr(self, "_qkv_chain_scale", None) is not None
             and x_scale is None
             and self.bias is None
         ):
-            # M3 QKV chain: decode rows the chain takes only quantize here (see minimax_m3/qkv_chain.py)
+            # M3 QKV chain: decode rows the chain takes only quantize here (see minimax_m3/qkv_chain.py).
+            # Gate on this layer's own `_qkv_chain` eligibility, not just the cached scale: a weight-cache
+            # client whose kv dtype is not chain-eligible (`_qkv_chain=False`) can be handed a sibling's
+            # `_qkv_chain_scale` (cache key omits kv dtype), and must not enter the NVFP4 chain path.
             from atom.model_ops.minimax_m3 import qkv_chain
 
             y = qkv_chain.qkv_front(
