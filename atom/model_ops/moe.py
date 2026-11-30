@@ -140,6 +140,24 @@ class MoEActivationQuant(Enum):
         return MoEActivationQuant.BF16
 
 
+def declared_input_quant_dtype(config, root_config) -> str | None:
+    """The activation dtype a Quark checkpoint declares for its layers
+    (``global_quant_config.input_tensors.dtype``), or None. A model may pass a
+    sub-config (a VL wrapper's ``text_config``) that lacks the checkpoint's
+    ``quantization_config``, which then lives on the root config. A layer
+    built without a config keeps declaring none."""
+    qc = getattr(config, "quantization_config", None)
+    if qc is None and config is not None:
+        qc = getattr(root_config, "quantization_config", None)
+    try:
+        return (
+            qc.get("global_quant_config", "").get("input_tensors", "").get("dtype", "")
+        )
+    except AttributeError:
+        # global quant config does not exist, no activation loaded
+        return None
+
+
 class FusedMoeWeightScaleSupported(Enum):
     """Supported quantization strategies for MoE weight scales."""
 
@@ -4042,15 +4060,7 @@ class FusedMoE(torch.nn.Module):
             # describe the converted layer's activations.
             a_quant_dtype = None
         else:
-            try:
-                a_quant_dtype = (
-                    config.quantization_config.get("global_quant_config", "")
-                    .get("input_tensors", "")
-                    .get("dtype", "")
-                )
-            except AttributeError:
-                # global quant config does not exist, no activation loaded
-                a_quant_dtype = None
+            a_quant_dtype = declared_input_quant_dtype(config, atom_config.hf_config)
 
         moe = FusedMoEConfig(
             num_experts=self.global_num_experts,

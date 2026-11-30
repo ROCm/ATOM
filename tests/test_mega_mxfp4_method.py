@@ -392,6 +392,43 @@ def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
     assert captured["swiglu_limit"] == 7.0
 
 
+def _m31_vl_config():
+    """MiniMax-M3.1's config as ATOM loads it: the checkpoint's Quark
+    quantization_config on the VL root, none on the text_config the model's
+    layers are built from."""
+    from transformers import PretrainedConfig
+
+    quant = {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "input_tensors": {"dtype": "fp4", "group_size": 32},
+            "weight": {"dtype": "fp4", "group_size": 32},
+        },
+    }
+    root = PretrainedConfig(quantization_config=quant)
+    root.text_config = PretrainedConfig(hidden_size=6144, num_local_experts=128)
+    return root
+
+
+def test_m31_mega_takes_the_checkpoints_mxfp4_activations():
+    """M3.1's experts get the text_config, so the declared activation dtype
+    comes from the root config: Mega builds a4w4."""
+    m3 = pytest.importorskip("atom.models.minimax_m3.model")
+    root = _m31_vl_config()
+    layer_config = m3._get_text_config(root)
+    assert not hasattr(layer_config, "quantization_config")
+
+    a_quant_dtype = moe_mod.declared_input_quant_dtype(layer_config, root)
+
+    assert a_quant_dtype == "fp4"
+    moe = SimpleNamespace(a_quant_dtype=a_quant_dtype)
+    assert moe_mod.MegaMxfp4MoEMethod.mega_quant(moe) == "a4w4"
+
+
+def test_a_layer_without_a_config_declares_no_activation_quant():
+    assert moe_mod.declared_input_quant_dtype(None, _m31_vl_config()) is None
+
+
 @pytest.mark.parametrize("rows", [1, 4, 7, 8, 224, 512])
 def test_m31_mega_takes_every_step(monkeypatch, rows):
     """No fallback: Mega takes M3.1's steps at every row count, a
