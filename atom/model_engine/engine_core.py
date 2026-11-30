@@ -26,7 +26,6 @@ from atom.model_engine.dynamic_chunking import (
     ChunkSizePredictor,
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
-from atom.model_engine.collective_rpc import COLLECTIVE_RPC_CMD
 from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
@@ -539,8 +538,8 @@ class EngineCore:
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
-        """Whether *cmd* waits for a DP round the group agrees on. A lone engine has
-        no group: nothing waits, a ``dp_sync`` call just runs."""
+        """Whether the ``dp_sync`` command *cmd* waits for a DP round the group agrees
+        on. A lone engine has no group: nothing waits, the call just runs."""
         return False
 
     def pause_generation(self, deadline: float) -> None:
@@ -1391,8 +1390,6 @@ class DPEngineCoreProc(EngineCore):
         round (`_run_dp_round_command`): its collectives pair up as the engine's own
         do. Commands reach every engine in one order (`CoreManager`), so the heads
         are the same call."""
-        if cmd != COLLECTIVE_RPC_CMD or not args.get("dp_sync"):
-            return False
         self._dp_round_commands.append((cmd, args))
         return True
 

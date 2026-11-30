@@ -282,7 +282,12 @@ class EngineUtilityHandler:
         while True:
             try:
                 cmd, args = utility_queue.get_nowait()
-                if engine.defer_to_dp_round(cmd, args):
+                if (
+                    cmd == COLLECTIVE_RPC_CMD
+                    and isinstance(args, dict)
+                    and args.get("dp_sync")
+                    and engine.defer_to_dp_round(cmd, args)
+                ):
                     continue  # run later, by every DP engine in the same round
                 change = kv_change(cmd, args)
                 refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
