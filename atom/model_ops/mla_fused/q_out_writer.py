@@ -18,11 +18,13 @@ from atom.utils import envs
 
 class DecodeQ(NamedTuple):
     """What a writer produced: q_out with its NoPE slice written, and the
-    projections the RoPE/cache kernel still takes."""
+    projections the RoPE/cache kernel still takes, or with `rope_cache_done`
+    the whole q_out and the KV-cache write."""
 
-    q_nope: torch.Tensor
-    q_rope: torch.Tensor
+    q_nope: torch.Tensor | None
+    q_rope: torch.Tensor | None
     q_out: torch.Tensor
+    rope_cache_done: bool = False
 
 
 class PrestoredQOut:
@@ -31,6 +33,23 @@ class PrestoredQOut:
     the RoPE/cache kernel (`q_nope_prestored=True`) skips the K-up buffer write
     and re-read. An FP8 q_out rounds through BF16. M >= 64 is provisional,
     pending an isolated GPU sweep."""
+
+    @staticmethod
+    def eligible(layer, q, kv_cache, attn_metadata) -> bool:
+        return (
+            layer.W_K_scale is None
+            and q.shape[0] >= 64
+            and kv_cache.numel() > 0
+            and attn_metadata.slot_mapping.numel() == q.shape[0]
+        )
+
+    @staticmethod
+    def q_out(layer, q, attn_metadata) -> torch.Tensor:
+        return torch.empty(
+            (q.shape[0], layer.num_heads, layer.kv_lora_rank + layer.qk_rope_head_dim),
+            dtype=attn_metadata.dtype_q,
+            device=q.device,
+        )
 
     def prepare(
         self,
@@ -45,18 +64,9 @@ class PrestoredQOut:
         attn_metadata,
         use_qrep,
     ):
-        if (
-            layer.W_K_scale is not None
-            or q.shape[0] < 64
-            or kv_cache.numel() == 0
-            or attn_metadata.slot_mapping.numel() != q.shape[0]
-        ):
+        if not self.eligible(layer, q, kv_cache, attn_metadata):
             return None
-        q_out = torch.empty(
-            (q.shape[0], layer.num_heads, layer.kv_lora_rank + layer.qk_rope_head_dim),
-            dtype=attn_metadata.dtype_q,
-            device=q.device,
-        )
+        q_out = self.q_out(layer, q, attn_metadata)
         q_nope, q_rope = layer._q_proj_and_k_up_proj(
             q,
             x_scale=q_scale,
@@ -64,6 +74,7 @@ class PrestoredQOut:
             q_nope_out=q_out[..., : layer.kv_lora_rank],
         )
         return DecodeQ(q_nope, q_rope, q_out)
+
 
 
 def select_decode_q_writer(layer):

@@ -3736,6 +3736,10 @@ class MLAAttention(nn.Module):
                 )
                 is not None
             ):
+                if pre.rope_cache_done:
+                    # The writer also wrote the RoPE slice and the KV cache, on
+                    # pure decode: only the decode attention is left.
+                    return self._forward_decode(pre.q_out, kv_cache, attn_metadata)
                 q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
             else:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
