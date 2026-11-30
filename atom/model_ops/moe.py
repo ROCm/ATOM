@@ -2742,7 +2742,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
-    # The MoRI kernel of a `mega_quantized_steps_only` layer (init_prepare_finalize).
+    # The MoRI kernel of a layer with `mega_min_rows` (init_prepare_finalize).
     mori_experts = None
 
     @staticmethod
@@ -2838,19 +2838,19 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # installs itself as the whole-pipeline `fused_experts` backend, so the
         # post-routing tail of the inherited `apply` dispatches to it exactly the
         # way it dispatches to the MORI modular kernel.
-        # A layer with `mega_quantized_steps_only` also gets that kernel, with
-        # bf16 rows on its wire as Mega's dispatch takes them: it serves the
-        # steps Mega does not take (`apply`), over the same weights.
+        # A layer with `mega_min_rows` also gets that kernel, with bf16 rows on
+        # its wire as Mega's dispatch takes them: it serves the steps Mega does
+        # not take (`apply`), over the same weights.
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
-        if getattr(layer, "mega_quantized_steps_only", False):
+        if getattr(layer, "mega_min_rows", None) is not None:
             self.routed_rows_wire = None
             super().init_prepare_finalize(layer)
             # Only MoRI v1's modular kernel runs fused_moe on Mega's weights;
             # without it Mega would take every step.
             if type(self.fused_experts) is not FusedMoEModularKernel:
                 raise NotImplementedError(
-                    "MegaMoE quantized-steps-only needs the MoRI v1 all2all "
+                    "MegaMoE mega_min_rows needs the MoRI v1 all2all "
                     "kernel for the steps Mega does not take; got "
                     f"{type(self.fused_experts).__name__} (an all2all backend is "
                     "required, and ATOM_MORI_V2 is unsupported)"
@@ -2868,21 +2868,10 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         self.routed_rows_wire = None
 
     def mega_runs(self, layer: torch.nn.Module, rows: int) -> bool:
-        """Whether Mega, which always quantizes activations, takes a step of
-        `rows` rows across the DP group on a `mega_quantized_steps_only` layer:
-        only where the standard method, on its separated gate/up layout, would
-        quantize them too. Below that it runs bf16 activations, and so does the
-        fallback."""
-        from aiter.fused_moe import resolve_activation_dtype
-
-        a_dtype = resolve_activation_dtype(
-            self.quant_type,
-            layer._mega_w1.dtype,
-            activation=layer.activation,
-            gate_mode=GateMode.SEPARATED,
-            M=rows,
-        )
-        return a_dtype not in (None, dtypes.bf16)
+        """Whether Mega takes a step of `rows` rows across the DP group on a
+        layer with `mega_min_rows`: from that many rows on. Fewer run the
+        fallback, MoRI with fused_moe on Mega's weights."""
+        return rows >= layer.mega_min_rows
 
     def apply(
         self,

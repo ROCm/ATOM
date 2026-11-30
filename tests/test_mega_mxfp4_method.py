@@ -356,28 +356,15 @@ def _mega_method(
 ):
     """A MegaMxfp4MoEMethod after the real init_prepare_finalize on `layer`,
     over a pass-through MoRI transport, recording the inherited apply (Mega's
-    step), fused_moe (the fallback's) and aiter's resolver."""
+    step) and fused_moe (the fallback's)."""
     pytest.importorskip(
         "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
     )
-    from importlib import import_module
-
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega_module
     from atom.model_ops.fused_moe import modular_kernel
 
     state = SimpleNamespace(
-        across_dp=None, fused_moe=[], mega=[], resolved=[], prepared=0, contexts=0
-    )
-
-    def resolve(quant_type, w_dtype, *, activation, gate_mode, M):
-        state.resolved.append((quant_type, w_dtype, activation, gate_mode, M))
-        return moe_mod.dtypes.fp4x2 if M >= 256 else torch.bfloat16
-
-    monkeypatch.setattr(
-        import_module("aiter.fused_moe"),
-        "resolve_activation_dtype",
-        resolve,
-        raising=False,
+        across_dp=None, fused_moe=[], mega=[], prepared=0, contexts=0
     )
 
     def forward_context():
@@ -435,7 +422,7 @@ def m31_method(monkeypatch):
         activation=experts.activation,
         swiglu_limit=experts.swiglu_limit,
         mega_combine_wire=experts.mega_combine_wire,
-        mega_quantized_steps_only=experts.mega_quantized_steps_only,
+        mega_min_rows=experts.mega_min_rows,
     )
     # The Quark checkpoint declares MXFP4 inputs for the routed experts.
     return _mega_method(monkeypatch, layer, a_quant_dtype="fp4")
@@ -496,33 +483,22 @@ def test_m31_mega_builds_the_mori_kernel_next_to_its_own(m31_method):
 
 @pytest.mark.parametrize(
     ("across_dp", "mega"),
-    [((64, 64, 64, 63), False), ((64, 64, 64, 64), True), ((256, 0, 0, 0), True)],
+    [((2, 2, 2, 1), False), ((2, 2, 2, 2), True), ((8, 0, 0, 0), True)],
 )
-def test_m31_mega_takes_a_step_iff_the_standard_method_quantizes(
-    m31_method, across_dp, mega
-):
-    """The choice asks aiter about the group's rows in the standard method's
-    separated layout, so every rank of the group makes it alike."""
+def test_m31_mega_takes_a_step_from_8_group_rows(m31_method, across_dp, mega):
+    """M3.1's floor is 8 rows, one DSpark k=7 request, counted over the DP
+    group, so every rank of the group makes the same choice."""
     m31_method.across_dp = across_dp
     for local_rows in across_dp:
         _apply(m31_method, max(local_rows, 1))
 
     assert len(m31_method.mega) == (4 if mega else 0)
     assert len(m31_method.fused_moe) == (0 if mega else 4)
-    assert set(m31_method.resolved) == {
-        (
-            moe_mod.QuantType.per_1x32,
-            torch.uint8,
-            moe_mod.ActivationType.Swiglu,
-            moe_mod.GateMode.SEPARATED,
-            sum(across_dp),
-        )
-    }
 
 
 def test_m31_fallback_runs_fused_moe_on_megas_interleaved_weights(m31_method):
     layer = m31_method.layer
-    m31_method.across_dp = (2, 2, 2, 2)
+    m31_method.across_dp = (2, 2, 2, 1)
     _apply(m31_method, 2)
 
     ((args, kwargs),) = m31_method.fused_moe
@@ -540,7 +516,7 @@ def test_without_the_group_table_mega_takes_the_step(m31_method):
     _apply(m31_method, 8)
 
     assert len(m31_method.mega) == 1
-    assert not m31_method.fused_moe and not m31_method.resolved
+    assert not m31_method.fused_moe
 
 
 def test_without_the_switch_mega_takes_every_step_as_before(monkeypatch):
@@ -550,8 +526,8 @@ def test_without_the_switch_mega_takes_every_step_as_before(monkeypatch):
 
     assert state.method.mori_experts is None and state.prepared == 0
     assert len(state.mega) == 1
-    # No forward context read and no resolver call: the inherited apply alone.
-    assert state.contexts == 0 and not state.resolved and not state.fused_moe
+    # No forward context read: the inherited apply alone.
+    assert state.contexts == 0 and not state.fused_moe
 
 
 def _mega_layer_without_switch(monkeypatch, a_quant_dtype=None):
@@ -583,8 +559,8 @@ def test_mega_quant_follows_the_declared_activation_quant(
 
 
 def test_the_fallback_runs_bf16_at_every_row_count_it_serves(monkeypatch):
-    """aiter's own resolver, on Mega's own weights: every group row count the
-    choice leaves to the fallback is one fused_moe runs in bf16, as the
+    """aiter's own resolver, on Mega's own weights: every group row count
+    M3.1's floor leaves to the fallback is one fused_moe runs in bf16, as the
     standard method does there (gfx950, the arch Mega runs on)."""
     fused_moe = pytest.importorskip("aiter.fused_moe")
     if not hasattr(fused_moe, "resolve_activation_dtype"):
@@ -609,6 +585,7 @@ def test_the_fallback_runs_bf16_at_every_row_count_it_serves(monkeypatch):
         w2_weight_scale=torch.zeros(experts, hidden, inter // 32, dtype=torch.uint8),
         local_num_experts=experts,
         activation=ActivationType.Swiglu,
+        mega_min_rows=_m31_experts(monkeypatch).mega_min_rows,
     )
     build_mega_weights(layer)
     method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
@@ -656,7 +633,7 @@ def _mori_v2_prepare_finalize():
     [None, _mori_v2_prepare_finalize],
     ids=["no-all2all-backend", "mori-v2"],
 )
-def test_quantized_steps_only_without_mori_v1_is_refused_at_build(
+def test_mega_min_rows_without_mori_v1_is_refused_at_build(
     monkeypatch, prepare_finalize
 ):
     """Without MoRI v1's kernel no step could fall back, so Mega would take
@@ -665,7 +642,7 @@ def test_quantized_steps_only_without_mori_v1_is_refused_at_build(
     layer = _mega_layer(
         activation=experts.activation,
         swiglu_limit=experts.swiglu_limit,
-        mega_quantized_steps_only=True,
+        mega_min_rows=experts.mega_min_rows,
     )
-    with pytest.raises(NotImplementedError, match="quantized-steps-only"):
+    with pytest.raises(NotImplementedError, match="mega_min_rows"):
         _mega_method(monkeypatch, layer, "fp4", prepare_finalize=prepare_finalize)
