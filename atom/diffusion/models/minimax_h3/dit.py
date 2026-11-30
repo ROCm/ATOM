@@ -31,10 +31,10 @@ Precision is not uniform and must not be "cleaned up": patch projections, the
 timestep embedding and both output heads run fp32; the block stack runs bf16.
 """
 
+import contextlib
 import math
-from typing import Any
-
 import os
+from typing import Any
 
 import torch
 from torch import nn
@@ -365,30 +365,42 @@ class MiniMaxH3Attention(nn.Module):
         one preallocated output. Chunk c+1's exchange overlaps chunk c's
         attention, and chunk c's return overlaps chunk c+1's. Attention is per
         head and the head order is kept, so the result equals the unchunked path.
+        Off-GPU (the CPU tests) the chunks run in order on the one stream.
         """
-        cur = torch.cuda.current_stream()
-        comm = ulysses.comm_stream()
+        gpu = q.is_cuda
+        cur = torch.cuda.current_stream() if gpu else None
+        comm = ulysses.comm_stream() if gpu else None
+
+        def on_comm():
+            return torch.cuda.stream(comm) if gpu else contextlib.nullcontext()
+
+        def mark(stream):
+            if not gpu:
+                return None
+            ev = torch.cuda.Event()
+            ev.record(stream)
+            return ev
+
         hc = self.num_heads // chunks
-        ready = torch.cuda.Event()
-        ready.record(cur)
+        ready = mark(cur)
         recv = []
-        with torch.cuda.stream(comm):
-            comm.wait_event(ready)
+        with on_comm():
+            if gpu:
+                comm.wait_event(ready)
             for c in range(chunks):
                 sl = slice(c * hc, (c + 1) * hc)
                 qc = ulysses.scatter_heads(q[:, sl])
                 kc = ulysses.scatter_heads(k[:, sl])
                 vc = ulysses.scatter_heads(v[:, sl])
-                ev = torch.cuda.Event()
-                ev.record(comm)
-                recv.append((qc, kc, vc, ev))
+                recv.append((qc, kc, vc, mark(comm)))
         out = torch.empty(
             (total, self.num_heads, self.head_dim), dtype=q.dtype, device=q.device
         )
         for c, (qc, kc, vc, ev) in enumerate(recv):
-            cur.wait_event(ev)
-            for t in (qc, kc, vc):
-                t.record_stream(cur)
+            if gpu:
+                cur.wait_event(ev)
+                for t in (qc, kc, vc):
+                    t.record_stream(cur)
             oc = self._attend(
                 qc,
                 kc,
@@ -397,16 +409,15 @@ class MiniMaxH3Attention(nn.Module):
                 max_seqlen=max_seqlen,
                 pad_from=pad_from,
             )
-            done = torch.cuda.Event()
-            done.record(cur)
-            with torch.cuda.stream(comm):
-                comm.wait_event(done)
-                oc.record_stream(comm)
+            done = mark(cur)
+            with on_comm():
+                if gpu:
+                    comm.wait_event(done)
+                    oc.record_stream(comm)
                 ulysses.gather_heads_into(oc, out[:, c * hc : (c + 1) * hc])
-        joined = torch.cuda.Event()
-        joined.record(comm)
-        cur.wait_event(joined)
-        out.record_stream(comm)
+        if gpu:
+            cur.wait_event(mark(comm))
+            out.record_stream(comm)
         return self.out_proj(out.view(total, self.num_heads * self.head_dim))
 
     def _attend(
@@ -465,7 +476,6 @@ class MiniMaxH3Attention(nn.Module):
         if (
             ulysses.enabled
             and chunks > 1
-            and x.is_cuda
             and self.num_heads % (chunks * ulysses.world_size) == 0
         ):
             return self._attend_overlapped(
