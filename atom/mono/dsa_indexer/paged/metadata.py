@@ -154,7 +154,8 @@ def _walk_tasks(
             )
     total = tl.sum(need, 0)
     width = tl.maximum((total + CTAS - 1) // CTAS, 1)
-    while tl.sum((need + width - 1) // width, 0) > CTAS:
+    # (pieces past CTAS -- kept off by the host -- would never fit: bounded)
+    while (tl.sum((need + width - 1) // width, 0) > CTAS) & (width < 1 << 20):
         width += 1
     counts = (need + width - 1) // width
     first = tl.cumsum(counts, 0) - counts
@@ -211,6 +212,10 @@ def _walk_plan(
     tl.store(row + 3, tl.where(live, task_offset + (i + 1) * task_need // task_k, 0))
 
 
+# chunks past the even width before a walk plan takes two descriptors a CTA
+FLAT_GAIN = tl.constexpr(8)
+
+
 @triton.jit
 def _walk_plan_one(
     plan,
@@ -253,12 +258,54 @@ def _walk_plan_one(
     num = tl.maximum(tl.sum(tl.where(hit, counts, 0), 0), 1)
     i = task - tl.sum(tl.where(hit, first, 0), 0)
     live = tl.sum(hit.to(tl.int32), 0) > 0
-    row = plan + task * 4
-    tl.store(row, tl.where(live, tok, 0))
-    tl.store(row + 1, tl.where(live, span, 0))
     chunk_offset = tl.sum(tl.where(hit, offset, 0), 0)
-    tl.store(row + 2, tl.where(live, chunk_offset + i * chunks // num, 0))
-    tl.store(row + 3, tl.where(live, chunk_offset + (i + 1) * chunks // num, 0))
+    a0 = tl.where(live, tok, 0)
+    a1 = tl.where(live, span, 0)
+    a2 = tl.where(live, chunk_offset + i * chunks // num, 0)
+    a3 = tl.where(live, chunk_offset + (i + 1) * chunks // num, 0)
+    row = plan + task * 4
+    tl.store(row, a0)
+    tl.store(row + 1, a1)
+    tl.store(row + 2, a2)
+    tl.store(row + 3, a3)
+    if WORLD == 1:
+        # the FULL binary's rows: every piece's chunks end to end, W a CTA
+        e0, e1, e2, e3 = a0, a1, a2, a3
+        f0 = tl.full((), 0, tl.int32)
+        f1 = tl.full((), 0, tl.int32)
+        f3 = tl.full((), 0, tl.int32)
+        total = tl.sum(need, 0)
+        w = tl.maximum((total + CTAS - 1) // CTAS, 1)
+        widest = tl.max(tl.where(counts > 0, (need + counts - 1) // tl.maximum(counts, 1), 0), 0)
+        smallest = tl.min(tl.where(need > 0, need, 1 << 30), 0)
+        if (smallest >= w) & (widest > w + FLAT_GAIN):
+            pfx = tl.cumsum(need, 0) - need
+            lo = task * w
+            hi = tl.minimum(lo + w, total)
+            h1 = (need > 0) & (pfx <= lo) & (pfx + need > lo)
+            h2 = (need > 0) & (pfx > lo) & (pfx < hi)
+            p1 = tl.sum(tl.where(h1, pfx, 0), 0)
+            n1 = tl.sum(tl.where(h1, need, 0), 0)
+            p2 = tl.sum(tl.where(h2, pfx, 0), 0)
+            live1 = (tl.sum(h1.to(tl.int32), 0) > 0) & (lo < total)
+            e0 = tl.where(live1, tl.sum(tl.where(h1, t, 0), 0), 0)
+            e1 = tl.where(live1, tl.sum(tl.where(h1, end - t, 0), 0), 0)
+            e2 = tl.where(live1, lo - p1, 0)
+            e3 = tl.where(live1, tl.minimum(hi, p1 + n1) - p1, 0)
+            live2 = (tl.sum(h2.to(tl.int32), 0) > 0) & live1
+            f0 = tl.where(live2, tl.sum(tl.where(h2, t, 0), 0), 0)
+            f1 = tl.where(live2, tl.sum(tl.where(h2, end - t, 0), 0), 0)
+            f3 = tl.where(live2, hi - p2, 0)
+        row1 = plan + (CTAS + task) * 4
+        tl.store(row1, e0)
+        tl.store(row1 + 1, e1)
+        tl.store(row1 + 2, e2)
+        tl.store(row1 + 3, e3)
+        row2 = plan + (2 * CTAS + task) * 4
+        tl.store(row2, f0)
+        tl.store(row2 + 1, f1)
+        tl.store(row2 + 2, tl.full((), 0, tl.int32))
+        tl.store(row2 + 3, f3)
 
 
 @triton.jit
@@ -432,9 +479,10 @@ def write_step_meta(
         assert peer_reset is not None
         assert 0 <= peer_nonsplit_bytes <= peer_reset.nbytes
         assert peer_nonsplit_bytes % 4 == 0
-    # a piece a row at most, and each needs a task of its own: else the width
-    # search never ends
-    assert n < BLOCKS or not walk_plans, n
+    # each piece needs a task of its own: at most BLOCKS * WALK_ROWS rows, and
+    # past BLOCKS rows only steps of fewer than BLOCKS pieces
+    # (``indexer_dispatch.pieces_fit``)
+    assert n < BLOCKS * ip.WALK_ROWS or not walk_plans, n
     ratios = tuple(walk_plans)
     split_only = (False,) * len(reset_buffers) + (True,) * len(split_reset_buffers)
     resets = tuple(reset_buffers) + tuple(split_reset_buffers)

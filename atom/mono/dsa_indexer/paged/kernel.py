@@ -50,11 +50,14 @@ from atom.mono.dsa_indexer.paged.projection import (
 )
 from atom.mono.dsa_indexer.paged.rowstream import (
     stage_row_split,
+    stage_row_parts,
     stage_row_stream,
     stage_sel_in_blocks,
 )
 from atom.mono.dsa_indexer.paged.score import (
     stage_ilist,
+    stage_ilist_pair,
+    PAIR_MAX,
 )
 from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
 from atom.mono.dsa_indexer.paged.sources import SOURCES
@@ -104,14 +107,50 @@ def _tree_local(c, s, bid, kind, bound_max, base=0, first=0, rows=None):
         slots = ip.list_count(
             ip.kind_bound(kind, raw_max), level, ip.KINDS[kind], seg=segment
         )
-        for task in range(first_task(bid, base), rows * slots, BLOCKS):
-            # Distribute each segment across the rows before its successor;
-            # any second task on a CTA then comes from the final short segment.
-            t, j = first + task % rows, task // rows
-            raw = ld_i32(c["args"]["ibound"], t)
-            stage_ilist(c, t, j, raw, kind, level, bound_max, ip.chunks(bound_max))
+        if const_expr(level == 0 and _pairs(c, kind, rows)):
+            # past BLOCKS rows of one final list each: a CTA's two lists (tasks
+            # f and f + BLOCKS) through one paired select
+            task0 = first_task(bid, base)
+            t1 = first + fx.min(task0, rows - 1)
+            t2 = first + fx.min(task0 + BLOCKS, rows - 1)
+            raw1 = ld_i32(c["args"]["ibound"], t1)
+            raw2 = ld_i32(c["args"]["ibound"], t2)
+            pair = (
+                (slots == 1) & (task0 + BLOCKS < rows)
+                & (fx.max(raw1, raw2) <= PAIR_MAX)
+            )
+            if pair:
+                stage_ilist_pair(c, t1, raw1, t2, raw2, ip.chunks(bound_max))
+            if ~pair:
+                _tree_level(c, rows, slots, bid, base, first, kind, level, bound_max)
+        else:
+            _tree_level(c, rows, slots, bid, base, first, kind, level, bound_max)
         base = base + rows * slots
     return base
+
+
+def _pairs(c, kind, rows):
+    """Whether a rank-local tree pairs its level-0 lists (``stage_ilist_pair``):
+    the FULL and REINDEX binaries (the candidate producer's is at its register
+    limit: a paired select spills it)."""
+    return (
+        kind == "sel"
+        and (c.get("full_only", False) or c.get("reindex_share", False))
+        and rows > BLOCKS
+        and c.get("world", 1) == 1
+        and c.get("compact_selected_rows", False)
+        and c.get("fast_select", False)
+    )
+
+
+@traced
+def _tree_level(c, rows, slots, bid, base, first, kind, level, bound_max):
+    for task in range(first_task(bid, base), rows * slots, BLOCKS):
+        # Distribute each segment across the rows before its successor;
+        # any second task on a CTA then comes from the final short segment.
+        t, j = first + task % rows, task // rows
+        raw = ld_i32(c["args"]["ibound"], t)
+        stage_ilist(c, t, j, raw, kind, level, bound_max, ip.chunks(bound_max))
 
 
 def _tree_tp(c, s, bid, kind, bound_max, base=0):
@@ -234,6 +273,13 @@ def _run_fp4_local(c, s, bid, bound_max):
             if const_expr(2 * s <= BLOCKS):
                 if long_rows:
                     stage_row_split(c, s, bid, ip.chunks(bound_max))
+            elif const_expr(s > BLOCKS):
+                if long_rows:
+                    # one CTA a row, then the rest several CTAs a row
+                    stage_row_stream(
+                        c, bid, ld_i32(c["args"]["ibound"], bid), ip.chunks(bound_max)
+                    )
+                    stage_row_parts(c, s, bid, ip.chunks(bound_max))
             else:
                 if long_rows:
                     for t in range(bid, s, BLOCKS):
@@ -454,7 +500,6 @@ def build_indexer(key: IndexerBuild):
         qxl: fx.Array[fx.Int32, rows * lds_row(qx8_words), 16]
         qxsl: fx.Array[fx.Int32, rows * lds_row(query_rank // 32), 16]
         nbl: fx.Array[fx.Int32, 1, 16]
-        qbf: fx.Array[fx.BFloat16, rows * ip.DIM, 16]
 
     @fx.struct
     class SelectionLds:

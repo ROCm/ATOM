@@ -13,7 +13,7 @@ from atom.mono.runtime.abi import KernelAbi
 
 # rows past one wave run the wide (64-row tile) paths; the step metadata's
 # walk plans hold under BLOCKS rows
-MAX_ROWS = 256
+MAX_ROWS = 384
 
 
 @dataclass(frozen=True)
