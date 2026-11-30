@@ -662,6 +662,29 @@ def _register_deferred_tail_launch() -> None:
         return
     register_deferred_tail_launch()
 
+def _register_ep_combine_tail() -> None:
+    """EP (aiter MegaMoE fused-scatter combine): the combine barrier + reduce + the routed scale + the shared add in
+    one launch (mono/gfx1250/ep_combine_tail); without it, or with an aiter that has no hook, the four launches
+    stay (logged once)."""
+    try:
+        from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+            register_ep_combine_tail,
+        )
+    except ImportError as e:
+        _log_once(
+            "ep_combine_tail",
+            f"MiniMax-M3: the one-launch EP combine tail is not available ({e})",
+            warn=True,
+        )
+        return
+    if not register_ep_combine_tail():
+        _log_once(
+            "ep_combine_tail",
+            "MiniMax-M3: this aiter's MegaMoE combine has no tail hook; the combine, scale and add stay separate",
+            warn=True,
+        )
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
 
@@ -801,6 +824,9 @@ class MiniMaxM3MoE(nn.Module):
         if self._tail_in_ar:
             # gfx1250 TP4 decode: GEMM2 + this tail + the all-reduce in one launch (mono/gfx1250/moe_tail_ar)
             _register_deferred_tail_launch()
+        if self._glue_epilogue is not None and getattr(self.experts, "use_ep", False):
+            # EP decode: the glue epilogue's scale + add go into MegaMoE's combine launch
+            _register_ep_combine_tail()
         self._owner_layer = None
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
         # MLP's kernels (dual stream + glue epilogue + fused router only).
