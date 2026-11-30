@@ -460,19 +460,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         forward_with_state`): `(ple_conv_kernel_size - 1) * ngram_size` rows
         of the dilated convolution's input and `ngram_size - 1` token ids.
         """
-        hf = self.model_runner.config.hf_config
-        offset = super()._midstep_min_offset()
-        if not self._ple_planes:
-            return offset
-        conv_history = (int(hf.ple_conv_kernel_size) - 1) * int(hf.ngram_size)
-        return max(offset, conv_history, self.ngram_context_len)
+        # The allocated planes include the speculative tail. Checkpoints need
+        # only their history windows, just as a resumed prefill reads them.
+        windows = [plane.shape[-1] - self.num_spec for plane in self._ple_planes]
+        return max([super()._midstep_min_offset(), *windows])
 
     def state_transfer(self) -> StateTransfer:
         transfer = super().state_transfer()
-        if transfer.readable_midstep:
-            # The scheduler reserves only positions whose PLE windows lie in
-            # their forward too; `_midstep_targets` asserts the same offset.
-            transfer = replace(transfer, midstep_min_offset=self._midstep_min_offset())
         if not transfer.copies:
             return transfer
         planes = self._ple_planes

@@ -689,7 +689,7 @@ class GDNStateMixin(PoolRowsMixin):
             1,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
         )
 
     def _decode_keep(self) -> str:
@@ -2029,7 +2029,7 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             layout_id,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
             decode_keep=self._decode_keep(),
         )
 

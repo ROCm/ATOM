@@ -798,7 +798,5 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                 runtime, model, metadata, resolved_layer_maps[0]
             )
             if metadata.ple_metadata is not None and gdn_metadata is not None:
-                metadata.ple_metadata.rtp_checkpoint_targets = (
-                    gdn_metadata.ssm_checkpoints
-                )
+                metadata.ple_metadata.checkpoint_targets = gdn_metadata.ssm_checkpoints
             yield

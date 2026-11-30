@@ -15,6 +15,8 @@ from the checkpoint continues from a history its prefix never produced. Both
 arms copy the same bf16 rows and int64 ids, so the bar is bit-exactness.
 """
 
+import copy
+
 import pytest
 import torch
 
@@ -24,11 +26,13 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 
+from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpPLEMetadata
 from atom.model_ops.qwen4_exp.ops.ple import (
     advance_ngram_state,
     dilated_causal_conv1d,
     write_ple_checkpoint_windows,
 )
+from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 
 DEV = "cuda"
 EOS = 7
@@ -149,3 +153,87 @@ def test_a_prefill_resumed_from_a_checkpoint_continues_bit_exactly():
     assert torch.equal(resumed, full[cut:])
     got, want = _windows(conv, ngram, 5), _windows(conv, ngram, 0)
     assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+def test_metadata_checkpoints_preserve_real_ple_forward_and_final_state():
+    """Exercise the shared forward's writer call with production metadata.
+
+    The checkpoint slot matches a prefix rerun, and enabling its write leaves
+    the complete forward's output and final state unchanged.
+    """
+
+    class TinyEmbedding(torch.nn.Module):
+        eos_token_id = 0
+        ngram_size = 3
+
+        def forward(self, ids, starts, context):
+            return torch.nn.functional.one_hot(ids % 8, 8).to(torch.bfloat16)
+
+    class IdentityProjection(torch.nn.Module):
+        def forward(self, values, *, otype):
+            return values.to(otype)
+
+    # Keep the actual gate, n-gram and convolution kernels; only the weight
+    # modules use tiny deterministic data.
+    baseline = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+    torch.nn.Module.__init__(baseline)
+    baseline.hidden_size = 8
+    baseline.hc_count = 1
+    baseline.hc_hidden_size = 8
+    baseline.short_conv_dilation = 3
+    baseline.conv_state_len = 3
+    baseline.ple_embedding = TinyEmbedding()
+    baseline.key_proj = IdentityProjection()
+    baseline.value_proj = IdentityProjection()
+    baseline.norm_key = torch.nn.Identity()
+    baseline.norm_query = torch.nn.Identity()
+    baseline.norm_conv = torch.nn.Identity()
+    baseline.conv1d = torch.nn.Conv1d(
+        8, 8, 2, groups=8, dilation=3, padding=3, bias=False
+    )
+    with torch.no_grad():
+        baseline.conv1d.weight.fill_(0.25)
+    baseline = baseline.to(device=DEV, dtype=torch.bfloat16)
+    checkpointed = copy.deepcopy(baseline)
+
+    torch.manual_seed(2)
+    hidden = torch.randn((70, 8), device=DEV, dtype=torch.bfloat16)
+    ids = torch.arange(70, device=DEV, dtype=torch.int64)
+
+    def make_metadata(checkpoint):
+        return Qwen4ExpPLEMetadata(
+            query_start_loc=_i32([0, 70]),
+            ngram_state=torch.zeros((3, 2), device=DEV, dtype=torch.int64),
+            conv_state=torch.zeros((3, 8, 3), device=DEV, dtype=torch.bfloat16),
+            state_indices_in=_i32([0]),
+            state_indices_out=_i32([2]),
+            has_initial_state=torch.tensor([False], device=DEV),
+            checkpoint_targets=(
+                {"rows": _i32([0]), "slots": _i32([1]), "offs": _i32([64])}
+                if checkpoint
+                else None
+            ),
+        )
+
+    plain_metadata, checkpoint_metadata = make_metadata(False), make_metadata(True)
+    plain_output = baseline.forward_with_state(hidden, ids, plain_metadata)
+    checkpoint_output = checkpointed.forward_with_state(
+        hidden, ids, checkpoint_metadata
+    )
+    torch.testing.assert_close(checkpoint_output, plain_output, rtol=0, atol=0)
+    torch.testing.assert_close(
+        checkpoint_metadata.ngram_state[2],
+        plain_metadata.ngram_state[2],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        checkpoint_metadata.conv_state[2], plain_metadata.conv_state[2], rtol=0, atol=0
+    )
+    torch.testing.assert_close(checkpoint_metadata.ngram_state[1], ids[62:64])
+    prefix_metadata = make_metadata(False)
+    prefix_metadata.query_start_loc = _i32([0, 64])
+    baseline.forward_with_state(hidden[:64], ids[:64], prefix_metadata)
+    torch.testing.assert_close(
+        checkpoint_metadata.conv_state[1], prefix_metadata.conv_state[2], rtol=0, atol=0
+    )

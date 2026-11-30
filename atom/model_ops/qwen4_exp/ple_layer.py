@@ -544,9 +544,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
 
 class Qwen4ExpPLELayer(nn.Module):
-    # RTP may install a per-instance writer for prefix-cache side state.
-    _state_checkpoint_writer = None
-
     def __init__(
         self,
         config,
@@ -729,7 +726,7 @@ class Qwen4ExpPLELayer(nn.Module):
         # conv and SSM state for. A checkpoint inside the forward keeps the
         # PLE windows of the same position beside them, or a request resuming
         # there would continue from whatever the slot held before.
-        targets = getattr(metadata, "checkpoint_targets", None)
+        targets = metadata.checkpoint_targets
         if targets is not None:
             if metadata.num_accepted_tokens is not None:
                 raise RuntimeError(
@@ -745,15 +742,6 @@ class Qwen4ExpPLELayer(nn.Module):
                 targets["rows"],
                 targets["slots"],
                 targets["offs"],
-                history_width=self.ple_embedding.ngram_size - 1,
-                conv_state_len=self.conv_state_len,
-            )
-        checkpoint_writer = getattr(self, "_state_checkpoint_writer", None)
-        if checkpoint_writer is not None:
-            checkpoint_writer(
-                input_ids,
-                normalized,
-                metadata,
                 history_width=self.ple_embedding.ngram_size - 1,
                 conv_state_len=self.conv_state_len,
             )

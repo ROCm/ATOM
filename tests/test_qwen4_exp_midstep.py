@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: MIT
+"""PLE midstep contracts run on CPU CI as well as hosts with the GPU stack."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from aiter_stub import atom_without_aiter
+
+
+@pytest.fixture(scope="module")
+def qwen_modules():
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            attn=load("atom.model_ops.attentions.qwen4_exp_attn"),
+            gdn=load("atom.model_ops.attentions.gdn_attn"),
+            ple=load("atom.model_ops.qwen4_exp.ple_layer"),
+            layout=load("atom.model_ops.attentions.pool_layout.entry_arena"),
+        )
+
+
+@pytest.fixture
+def one_tp_rank(monkeypatch, qwen_modules):
+    monkeypatch.setattr(
+        qwen_modules.gdn, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+
+
+def _builder(qwen_modules):
+    Qwen4ExpMetadataBuilder = qwen_modules.attn.Qwen4ExpMetadataBuilder
+    EntryField = qwen_modules.layout.EntryField
+    builder = object.__new__(Qwen4ExpMetadataBuilder)
+    builder.num_spec = 1
+    builder.replayssm = False
+    builder.ngram_context_len = 2
+    builder.eos_token_id = 7
+    builder._ssm_storage = "kv"
+    builder._qsa_fields = lambda: [
+        EntryField(name, 2, (4, 2, 8), torch.bfloat16) for name in ("k", "v")
+    ]
+    builder.num_state_layers = lambda: 2
+    builder._state_shape_for_runner = lambda: ((3, 4), (2, 2))
+    builder._state_dtypes = lambda: (torch.bfloat16, torch.float32)
+    builder._replayssm_bytes_per_slot = lambda: 0
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            torch_dtype=torch.bfloat16,
+            pipeline_parallel_size=1,
+            enable_rapidserve=False,
+            kv_cache_dtype="bf16",
+            index_cache_dtype=None,
+            kv_cache_block_size=64,
+            enable_dp_attention=False,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_tbo=False,
+            enable_tbo_decode=False,
+            enable_prefix_caching=True,
+            state_checkpoint_interval_tokens=8192,
+            speculative_config=SimpleNamespace(method="mtp"),
+            kv_transfer_config={
+                "kv_connector": "lmcache_offload",
+                "kv_role": "offload",
+            },
+            hf_config=SimpleNamespace(
+                model_type="qwen4_exp_text",
+                num_attention_heads=2,
+                ple_layer_ids=[2],
+                linear_conv_kernel_dim=4,
+                ngram_size=3,
+                ple_conv_kernel_size=4,
+                hidden_size=8,
+                hc_count=2,
+                indexer_compress_ratio=4,
+            ),
+        )
+    )
+    return builder, Qwen4ExpMetadataBuilder
+
+
+@pytest.mark.parametrize("num_spec", [0, 1, 3])
+@pytest.mark.parametrize("midstep", [True, False])
+@pytest.mark.parametrize("ple", [True, False])
+@pytest.mark.parametrize("pages", [True, False])
+def test_ple_widens_the_midstep_offset_on_the_page_and_the_fork_path(
+    monkeypatch, one_tp_rank, qwen_modules, pages, ple, midstep, num_spec
+):
+    """Under `ATOM_GDN_STATE_MIDSTEP=1` a PLE build stays midstep-readable on
+    both paths, PAGE images (an offload tier) and forked slots (none, the
+    default): the PLE layer writes the windows of every checkpoint its GDN
+    layers write, out of the forward's own tokens. So a position needs the
+    dilated convolution's `(4 - 1) * 3 = 9` tokens before it, where the GDN
+    conv window alone needs `4 - 1 = 3`."""
+    monkeypatch.setenv("ATOM_GDN_STATE_MIDSTEP", "1" if midstep else "0")
+    builder, cls = _builder(qwen_modules)
+    builder.num_spec = num_spec
+    config = builder.model_runner.config
+    if not pages:
+        config.kv_transfer_config = None
+    if not ple:
+        config.hf_config.ple_layer_ids = []
+    transfer = cls.state_transfer(builder)
+    assert transfer.copies == pages
+    assert transfer.readable_midstep == midstep
+    assert (transfer.midstep_grid, transfer.midstep_min_offset) == (
+        ((64, 9) if ple else (64, 3)) if midstep else (0, 0)
+    )
+    if pages:
+        assert (":ple_conv=" in transfer.paged_layout_id) == ple
+
+
+@pytest.mark.parametrize("ple", [True, False])
+def test_the_runner_asserts_the_offset_the_scheduler_reserved_with(
+    one_tp_rank, qwen_modules, ple
+):
+    """`_midstep_targets` checks each reservation against the same offset the
+    transfer handed the scheduler: a target 8 tokens into its forward has a
+    whole GDN conv window behind it but not a whole PLE one."""
+    builder, cls = _builder(qwen_modules)
+    if not ple:
+        builder.model_runner.config.hf_config.ple_layer_ids = []
+    builder.model_runner.mamba_k_cache = torch.zeros(2, 8, 3, 4)
+
+    def batch(scheduled):
+        return SimpleNamespace(
+            state_rows=[0],
+            num_cached_tokens=[0],
+            num_scheduled_tokens=[scheduled],
+            state_slots_committed=[1],
+            state_save_all=[[(5, scheduled)]],
+        )
+
+    if ple:
+        with pytest.raises(RuntimeError, match="min offset 9"):
+            cls._midstep_targets(builder, batch(8), 64)
+    else:
+        assert cls._midstep_targets(builder, batch(8), 64) == [(0, 5, 8, 1, 1)]
+    assert cls._midstep_targets(builder, batch(9), 64) == [(0, 5, 9, 1, 1)]
+
+
+def test_a_prefill_step_hands_its_checkpoints_to_the_ple_layer(qwen_modules):
+    builder, cls = _builder(qwen_modules)
+    targets = {"rows": torch.tensor([0]), "slots": torch.tensor([5])}
+    ple = SimpleNamespace(checkpoint_targets=None)
+    metadata = SimpleNamespace(
+        gdn_metadata=SimpleNamespace(ssm_checkpoints=targets), ple_metadata=ple
+    )
+    cls._attach_ple_checkpoints(builder, metadata)
+    assert ple.checkpoint_targets is targets
+
+    # A step that reaches no checkpoint leaves the PLE layer nothing to write.
+    ple.checkpoint_targets = None
+    metadata.gdn_metadata.ssm_checkpoints = None
+    cls._attach_ple_checkpoints(builder, metadata)
+    assert ple.checkpoint_targets is None
+
+    # Checkpoints with no PLE metadata to carry them would be published
+    # without their PLE windows: refuse rather than publish them.
+    metadata.gdn_metadata.ssm_checkpoints = targets
+    metadata.ple_metadata = None
+    with pytest.raises(RuntimeError, match="without PLE metadata"):
+        cls._attach_ple_checkpoints(builder, metadata)
+
+    # A build without PLE has no windows to write.
+    builder, cls = _builder(qwen_modules)
+    builder.model_runner.config.hf_config.ple_layer_ids = []
+    cls._attach_ple_checkpoints(builder, metadata)
+
+
+@pytest.mark.parametrize("checkpoints", [True, False])
+def test_the_ple_layer_writes_the_windows_of_the_step_checkpoints(
+    monkeypatch, qwen_modules, checkpoints
+):
+    """`forward_with_state` writes both windows for exactly the targets the
+    metadata carries, from the step's token ids and convolution input."""
+    ple_layer = qwen_modules.ple
+
+    writes = []
+    monkeypatch.setattr(ple_layer, "advance_ngram_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ple_layer,
+        "write_ple_checkpoint_windows",
+        lambda *args, **kwargs: writes.append((args, kwargs)),
+    )
+    layer = object.__new__(ple_layer.Qwen4ExpPLELayer)
+    torch.nn.Module.__init__(layer)
+    layer.conv_state_len = 9
+    layer.ple_embedding = SimpleNamespace(eos_token_id=7, ngram_size=3)
+    layer.norm_conv = None
+    layer.gated_memory = lambda hidden, ids, starts, context: hidden.unsqueeze(1)
+    layer._apply_norm = lambda norm, value: value
+    layer._short_conv = lambda normalized, *args: torch.zeros_like(normalized)
+
+    hidden = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    ids = torch.arange(3)
+    targets = {
+        "rows": torch.tensor([0]),
+        "slots": torch.tensor([5]),
+        "offs": torch.tensor([3]),
+    }
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 3]),
+        ngram_state="ngram",
+        conv_state="conv",
+        state_indices_in=None,
+        state_indices_out=None,
+        has_initial_state=None,
+        num_accepted_tokens=None,
+        checkpoint_targets=targets if checkpoints else None,
+    )
+    layer.forward_with_state(hidden, ids, metadata)
+    if not checkpoints:
+        assert writes == []
+        return
+    ((args, kwargs),) = writes
+    assert torch.equal(args[0], ids)
+    assert torch.equal(args[1], hidden)
+    assert args[2:5] == ("ngram", "conv", metadata.query_start_loc)
+    assert args[5:] == (targets["rows"], targets["slots"], targets["offs"])
+    assert kwargs == {"history_width": 2, "conv_state_len": 9}
+
+    # A speculative step never reserves checkpoints; one that claims to raises.
+    metadata.num_accepted_tokens = torch.ones(1)
+    with pytest.raises(RuntimeError, match="speculative step"):
+        layer.forward_with_state(hidden, ids, metadata)
