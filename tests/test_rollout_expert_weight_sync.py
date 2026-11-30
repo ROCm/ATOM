@@ -78,6 +78,7 @@ class _FusedMoEDouble(nn.Module):
         FusedMoE._map_global_expert_id_to_local_expert_id
     )
     shared_expert_staging = None
+    expert_relabel = None
 
     def __init__(self, *, dtype=torch.bfloat16, expert_map=None):
         super().__init__()

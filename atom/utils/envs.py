@@ -1297,6 +1297,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
+    # Static expert placement: an .npz giving each MoE layer's experts new ids,
+    # so EP rank id // experts_per_rank serves them (Kimi-K3). Unset = checkpoint ids.
+    "ATOM_EXPERT_PLACEMENT": lambda: _optional_path_env("ATOM_EXPERT_PLACEMENT"),
     # --- Structured output ---
     # Hold tool calls to the declared schemas when the tool parser declares a
     # grammar for them (Kimi-K3) and the structured-output backend is available.
