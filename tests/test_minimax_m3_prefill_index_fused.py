@@ -209,7 +209,7 @@ def test_merge_of_chunk_lists_is_the_packed_selection(dist, pins):
     chunk it reaches, here from the partial selector at a 64-block tile; the
     lists past a row's chunks never written (poison), and entries under the
     row's 16th dropped from some chunks (what a shared floor does) -- merged
-    with CHUNK_BLOCKS: the packed selector's top-k, table and lengths."""
+    with chunk_blocks: the packed selector's top-k, table and lengths."""
     init, local = pins
     chunk, heads, PPB = 64, 2, m.PAGES_PER_SPARSE_BLOCK
     qlens = torch.tensor([3, 0, 9, 6])
