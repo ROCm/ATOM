@@ -13,14 +13,16 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
+    require_available,
     validate_execution_options,
 )
 from atom.utils import envs
@@ -134,6 +136,7 @@ class LLMEngine:
     def prepare_structured_request(self, params, kv_transfer=None, multimodal=False):
         if not is_structured(params):
             return
+        require_available()
         validate_execution_options(
             self.config,
             params,
@@ -338,6 +341,12 @@ class LLMEngine:
         )
         return [resp.get("result", {}) for resp in responses]
 
+    def set_offload_lookups(self, enabled: bool) -> list[dict[str, Any]]:
+        responses = self.core_mgr.broadcast_utility_command_sync(
+            "set_offload_lookups", enabled=enabled
+        )
+        return [resp.get("result", {}) for resp in responses]
+
     def print_mtp_statistics(self):
         self.core_mgr.send_utility_command("get_mtp_stats")
 
@@ -466,9 +475,12 @@ class LLMEngine:
             return num / den if den else 0.0
 
         compressed = totals["compressed_tokens"]
+        chains = self.io_processor.token_prefix_chains
         return {
             "enabled": bool(rank_stats),
             **totals,
+            # This frontend's chain work for token-id prompts, not summed over ranks.
+            "token_prefix_chains": None if chains is None else chains.stats(),
             "hit": rate(totals["cached_tokens"]),
             "compressed_hit": rate(compressed),
             "lost_to_checkpoint": rate(
@@ -678,9 +690,21 @@ class LLMEngine:
         }
 
 
+def serves_greedy_ids(params: SamplingParams) -> bool:
+    """Whether a request can take `ATOM_DP_LM_HEAD_MODE=argmax`'s greedy ids:
+    temperature 0, no logprobs, no structured output or required channel."""
+    return (
+        params.temperature == 0
+        and not params.logprobs
+        and not is_structured(params)
+        and params.required_channel is None
+    )
+
+
 class InputOutputProcessor:
     # Class default: a processor built without `__init__` ships nothing.
     prefix_hash_block_size = 0
+    token_prefix_chains: TokenPrefixChains | None = None
 
     def __init__(self, config, tokenizer, block_size):
         self.config = config
@@ -721,6 +745,11 @@ class InputOutputProcessor:
         if getattr(config, "enable_prefix_caching", False):
             self.prefix_hash_block_size = hash_block_size_for(
                 block_size, config.decode_context_parallel_size
+            )
+            self.token_prefix_chains = TokenPrefixChains(
+                envs.ATOM_TOKENIZE_CACHE_MB << 20,
+                self.prefix_hash_block_size,
+                self._reuse_block_hashes,
             )
 
     @staticmethod
@@ -863,6 +892,12 @@ class InputOutputProcessor:
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
         )
+        greedy_only = envs.ATOM_DP_LM_HEAD_MODE == "argmax"
+        if greedy_only and not serves_greedy_ids(sampling_params):
+            raise ValueError(
+                "ATOM_DP_LM_HEAD_MODE=argmax serves greedy requests only: "
+                "temperature 0, no logprobs, structured output or required tool"
+            )
         if is_structured(sampling_params):
             if sampling_params.required_channel is not None:
                 raise ValueError(
@@ -874,14 +909,30 @@ class InputOutputProcessor:
             self.structured_admission(
                 sampling_params, kv_transfer_params, multimodal_data is not None
             )
+        # A decode leg whose prefill kept the media (`Sequence`'s own test).
+        media_on_prefill = (
+            kv_transfer_params is not None
+            and multimodal_data is None
+            and leaves_media_on_prefill(kv_transfer_params)
+        )
+        if media_on_prefill and self.config.enable_rapidserve:
+            # RapidServe prefills every request on this GPU, with no media.
+            raise ValueError(
+                "RapidServe cannot serve an image decode leg whose prefill "
+                "kept the image"
+            )
         request_validator = getattr(self.config.hf_config, "validate_request", None)
         if request_validator is not None:
             request_validator(
                 num_draft_tokens=self.num_speculative_tokens,
                 multimodal_data=multimodal_data,
+                media_on_prefill_instance=media_on_prefill,
                 enable_dp_attention=self.config.enable_dp_attention,
             )
         n = max(1, int(getattr(sampling_params, "n", 1)))
+        token_prompt = multimodal_data is None and not isinstance(
+            prompt_or_tokens, (str, PrefixEncoding)
+        )
 
         if isinstance(prompt_or_tokens, str):
             prompt_or_tokens = self.encode_prompt(
@@ -893,6 +944,20 @@ class InputOutputProcessor:
         else:
             prefix_encoding = None
             tokens = prompt_or_tokens
+        # Checked on the tokens, not the text: "" encodes to [BOS] on Llama-3,
+        # which runs, and to nothing on Qwen3 or gpt-oss.
+        if len(tokens) == 0:
+            raise ValueError("The decoder prompt cannot be empty")
+        if media_on_prefill:
+            # An image prompt's positions never run past its text's, so the
+            # delta its prefill hands over is at most 0; decode positions then
+            # stay in [1, max_model_len).
+            delta = kv_transfer_params.get("mrope_position_delta", 0)
+            if not 1 - len(tokens) <= delta <= 0:
+                raise ValueError(
+                    "kv_transfer_params['mrope_position_delta'] must be in "
+                    f"[{1 - len(tokens)}, 0] for a {len(tokens)}-token prompt"
+                )
         mrope_positions = None
         mrope_position_delta = 0
         if multimodal_data is not None:
@@ -970,12 +1035,19 @@ class InputOutputProcessor:
         # Runs in an executor or submit thread, not the event loop. Siblings
         # share a prompt and seed, so one chain serves them all.
         if self.prefix_hash_block_size:
+            block_hashes = (
+                None if prefix_encoding is None else prefix_encoding.block_hashes
+            )
+            chains = self.token_prefix_chains
+            if (
+                token_prompt
+                and chains is not None
+                and chains.enabled
+                and envs.ATOM_FRONTEND_PREFIX_HASH
+            ):
+                block_hashes = chains.block_hashes(seqs[0].token_ids)
             ship_prompt_hash_chain(
-                seqs[0],
-                self.prefix_hash_block_size,
-                block_hashes=(
-                    None if prefix_encoding is None else prefix_encoding.block_hashes
-                ),
+                seqs[0], self.prefix_hash_block_size, block_hashes=block_hashes
             )
             for seq in seqs[1:]:
                 seq.prompt_hash_chain = seqs[0].prompt_hash_chain
