@@ -183,7 +183,8 @@ def test_a_bucket_records_on_a_dummy_prefill_of_its_height(aa, tokens):
 
 @pytest.mark.parametrize("tokens", [0, _BUDGET + 1])
 def test_a_bucket_outside_the_token_budget_is_refused(aa, tokens):
-    with pytest.raises(ValueError, match="max_num_batched_tokens"):
+    message = f"bucket {tokens} is outside \\(0, max_num_batched_tokens={_BUDGET}]"
+    with pytest.raises(ValueError, match=message):
         _builder(aa).build_for_token_graph_capture(tokens)
 
 
