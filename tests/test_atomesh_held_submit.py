@@ -4,6 +4,7 @@
 
 """ATOMESH_SUBMIT_MODE=held: workers start over ssh under a pool lease, no sbatch."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -176,14 +177,53 @@ class HeldSubmitTest(unittest.TestCase):
         self.assertIn("RESULT rc=2", result.stdout, result.stderr)
         self.assertEqual(self.gpool_calls(), [])
 
-    def test_the_workflow_offers_the_mode_and_keeps_kills_off_in_it(self):
+    def test_one_node_list_puts_the_workflow_in_held_mode(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
-        mode = workflow[True]["workflow_dispatch"]["inputs"]["atomesh_submit_mode"]
-        self.assertEqual(mode["default"], "sbatch")
-        self.assertEqual(mode["options"], ["sbatch", "held"])
+        held = workflow[True]["workflow_dispatch"]["inputs"]["atomesh_held_nodes"]
+        self.assertEqual(held["default"], "")
+        text = WORKFLOW.read_text()
+        self.assertIn("inputs.atomesh_held_nodes != '' && 'held' || 'sbatch'", text)
+        self.assertIn("ATOMESH_HELD_NODES: ${{", text)
         template = TEMPLATE.read_text()
         self.assertIn("ATOMESH_SUBMIT_MODE: ${{ inputs.submit_mode }}", template)
         self.assertIn("inputs.submit_mode != 'held' && '1' || '0'", template)
+
+    def test_cells_take_their_nodes_from_the_held_list_in_order(self):
+        env = {
+            **os.environ,
+            "ATOMESH_HELD_NODES": "pit2-p03-g42, pit2-p03-g53,pit2-p03-g40",
+            "ATOMESH_1P1D_NODES": "",
+            "ATOMESH_2P1D_NODES": "",
+            "ATOMESH_SLURM_ACCOUNT": "amd-atom",
+            "ATOMESH_SLURM_PARTITION": "amd-spur",
+            "ATOMESH_SLURM_SUBMIT_RUNNER": "atomesh-cicd",
+            "ATOMESH_LOG_ROOT": "/tmp/atomesh-logs",
+            "ATOMESH_MODEL_ROOT": "/models",
+            "ATOMESH_PD_RANK_MAPPING_POLICY": "none",
+        }
+        out = subprocess.run(
+            [
+                "python3",
+                str(ROOT / ".github/scripts/atomesh/pd_matrix.py"),
+                "--config",
+                str(ROOT / ".github/benchmark/models_atomesh.yaml"),
+                "--suite",
+                "smoke",
+                "--output",
+                str(self.tmp / "matrix.json"),
+            ],
+            check=False,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        cells = json.loads((self.tmp / "matrix.json").read_text())["include"]
+        self.assertTrue(cells)
+        held = ["pit2-p03-g42", "pit2-p03-g53", "pit2-p03-g40"]
+        for cell in cells:
+            self.assertEqual(cell["nodes"], held[: cell["num_nodes"]], cell["id"])
 
 
 if __name__ == "__main__":
