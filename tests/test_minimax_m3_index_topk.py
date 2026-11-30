@@ -517,30 +517,52 @@ class TestSelectorDispatch:
     """
 
     @staticmethod
-    def _gfx950_wins(width, emit):
+    def _gfx950_wins(width, emit, decode_max_q=0):
         return m._aiter_selector_wins(
             width,
             emit,
             arch="gfx950",
             selector_rows=1,
             compute_units=256,
+            decode_max_q=decode_max_q,
         )
 
     def test_narrow_rows_stay_on_triton(self):
-        for width in (1, 64, 512, m._AITER_MIN_WIDTH - 1):
+        # Prefill (decode_max_q == 0): below the measured crossover (512 pure /
+        # 768 emit) the Triton selector wins.
+        for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH - 1):
             assert not self._gfx950_wins(width, emit=False)
+        for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT - 1):
             assert not self._gfx950_wins(width, emit=True)
 
     def test_emission_raises_the_bar(self):
-        between = m._AITER_MIN_WIDTH
-        assert between < m._AITER_MIN_WIDTH_WITH_EMIT
+        # A prefill width at/above the pure gate but below the emit gate: aiter
+        # without emission, Triton with it.
+        assert m._AITER_MIN_PREFILL_WIDTH < m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT
+        between = m._AITER_MIN_PREFILL_WIDTH
         assert self._gfx950_wins(between, emit=False)
         assert not self._gfx950_wins(between, emit=True)
 
     def test_wide_rows_take_aiter(self):
-        for width in (m._AITER_MIN_WIDTH_WITH_EMIT, 8192):
+        for width in (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, 8192):
             assert self._gfx950_wins(width, emit=False)
             assert self._gfx950_wins(width, emit=True)
+
+    def test_decode_keeps_the_wider_gate(self):
+        # Decode (decode_max_q > 0) keeps the wider _AITER_MIN_WIDTH /
+        # _AITER_MIN_WIDTH_WITH_EMIT gate, so a width in the prefill band stays on
+        # Triton for decode.
+        assert not self._gfx950_wins(
+            m._AITER_MIN_PREFILL_WIDTH, emit=False, decode_max_q=4
+        )
+        assert not self._gfx950_wins(
+            m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
+        )
+        assert self._gfx950_wins(m._AITER_MIN_WIDTH, emit=False, decode_max_q=4)
+        assert not self._gfx950_wins(m._AITER_MIN_WIDTH, emit=True, decode_max_q=4)
+        assert self._gfx950_wins(
+            m._AITER_MIN_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
+        )
 
     @pytest.mark.parametrize(
         "width,selector_rows,want",
