@@ -718,7 +718,8 @@ class PrefillDelayer:
                 Required even when this rank has no prefillable work.
         """
         if (
-            self.ramp_active
+            self.prefill_ramp
+            and self.ramp_active
             and read_kv_usage is not None
             and self.protects_decode(running_decode_batch)
         ):
