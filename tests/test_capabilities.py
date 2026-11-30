@@ -135,9 +135,11 @@ def test_features_are_reported_separately_from_methods():
 
 
 def test_pause_generation_is_asked_for_where_every_feature_is():
-    features = _Runner().get_worker_capabilities()["features"]
-    assert "pause_generation" in features
-    assert "pause_generation_wait" in features
+    assert "pause_generation" in _Runner().get_worker_capabilities()["features"]
+
+
+def test_the_wait_mode_of_pause_generation_is_reported():
+    assert "pause_generation_wait" in _Runner().get_worker_capabilities()["features"]
 
 
 def test_fp8_is_claimed_by_the_weights_not_by_the_helper():
