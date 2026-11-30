@@ -14,10 +14,9 @@ g = lane / 16; a dwordx4 each, a dwordx2 with ``w8``), and the token rows are
 read at the same K. The K order inside a chunk is a permutation both operands
 share, so the dot is unchanged.
 
-``w8``: the weight is ATOM's per-token FP8 linear as the production GEMM holds
-it -- E4M3 in AITER's (16, 16) preshuffle, ``[N/16][K/32][2][16 rows][16 B]``,
-with an fp32 scale a row. A lane's 8 elements of a q step are then 8 contiguous
-bytes (``preshuffle.w8_offset``), widened to the same bf16 operand exactly
+``w8``: the weight is the ``ptpc_fp8`` plane (``preshuffle``), with an fp32
+scale a row. A lane's 8 elements of a q step are then 8 contiguous bytes
+(``preshuffle.w8_offset``), widened to the same bf16 operand exactly
 (``fp8x8_bf16_pk``): the MFMAs and the K order are the bf16 path's, and the
 row's scale multiplies the reduced sum (``row_value``), loaded before the MFMAs
 so that it lands under them (``pair_scales``).

@@ -99,8 +99,8 @@ class K2Build:
     reduce: bool = field(default=True, metadata={"sym": "r"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
-    # o_proj, shared_gate_up and shared_down are FP8 (E4M3, AITER's 16x16
-    # preshuffle) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
+    # o_proj, shared_gate_up and shared_down are ``ptpc_fp8`` planes
+    # (``preshuffle``) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
     w8: bool = field(default=False, metadata={"sym": "q"})
 
 

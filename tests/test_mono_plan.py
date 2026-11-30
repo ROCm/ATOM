@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The mono framework's trace-time hand-off contract: each breach is reported.
-Also the (16, 16) FP8 preshuffle's addresses (``preshuffle``)."""
+Also the ``ptpc_fp8`` plane's addresses (``preshuffle``)."""
 
 import dataclasses
 

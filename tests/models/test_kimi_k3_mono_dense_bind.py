@@ -4,11 +4,11 @@
 
 """Which dense-projection layouts the K3 mono kernels bind, and which they refuse.
 
-The kernels read a dense weight one of two ways: plain bf16, or the production
-per-token FP8 plane in place (E4M3 in AITER's (16, 16) preshuffle, rows padded
-to the GEMM's 128-row tile, an fp32 scale a padded row). Anything else the
-weight's records describe would be indexed as one of those and read wrong, with
-no error, so ``_dense`` has to refuse it at bind.
+The kernels read a dense weight one of two ways: plain bf16, or the
+``ptpc_fp8`` plane (``preshuffle``) in place, rows padded to the GEMM's 128-row
+tile, an fp32 scale a padded row. Anything else the weight's records describe
+would be indexed as one of those and read wrong, with no error, so ``_dense``
+has to refuse it at bind.
 The binder compares quant types by name, so these run without AITER. So does
 the check of K1's f_b addresses (``kda_plan``) against ``pack_ptpc_fp8``'s
 plane.

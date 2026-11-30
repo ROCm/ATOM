@@ -21,12 +21,11 @@ Two groups are the exception, and each says why:
   up-projection's rank band is copied (that is the whole cost there).
 
 The dense projections (the fused KDA in-projection, ``f_b``, ``o_proj`` and the
-shared experts) are read in place either way: plain bf16, or -- when ATOM's
-online quant made them per-token FP8 -- the production GEMM's own plane, E4M3
-in AITER's (16, 16) preshuffle with rows padded to its tile and an fp32 scale a
-row (``_dense``). Dequantizing them would cost ~150 MB a layer, and excluding
-them from the quant keeps their GEMMs bf16 on every step production serves,
-prefill included.
+shared experts) are read in place either way: plain bf16, or their ``ptpc_fp8``
+planes (``preshuffle``) when ATOM's online quant made them FP8, which
+``_dense`` checks. Dequantizing them would cost ~150 MB a layer, and
+excluding them from the quant keeps their GEMMs bf16 on every step production
+serves, prefill included.
 
 What is *not* copied is everything large: the expert planes (1.2 GB and 616 MB a
 layer) and their E8M0 scales are read exactly where ``FusedMoE`` left them.
@@ -107,15 +106,13 @@ def _plain_bf16(module, name: str, shape: tuple[int, ...]) -> torch.Tensor:
 
 
 def _dense(module, name: str, shape: tuple[int, ...]):
-    """A dense linear's weight and its row scale as the kernels read them:
-    ``_plain_bf16`` (scale ``None``), or the production per-token FP8 plane in
-    place -- E4M3 preshuffled by AITER's ``shuffle_weight`` at its default
-    (16, 16) layout (``shuffle_weights``), rows padded past ``shape[0]`` to the
-    GEMM's tile, an fp32 scale a padded row. ``linear_ptpc_fp8`` checks that
-    much; the kernels index the layout (``preshuffle.w8_offset``) and need the rest
-    checked here, so any other plane those records describe is refused. The
-    shuffle's layout itself is not recorded on the tensor: ATOM's linears
-    shuffle at that default only."""
+    """A dense linear's weight and row scale as the kernels read them: bf16
+    (``_plain_bf16``, scale ``None``) or the ``ptpc_fp8`` plane (``preshuffle``)
+    in place. No bias; for FP8 (with ``linear_ptpc_fp8``): per-token E4M3fn,
+    preshuffled, ``shape`` (rows padded to a multiple of 16), K a multiple of
+    128, an fp32 scale a row, weight and scale contiguous. ``is_shuffled`` does
+    not record the layout, so this relies on ATOM shuffling every linear at
+    (16, 16), ``shuffle_weights``' default."""
     w = _param(module, name)
     # the kernels add no bias, in either layout
     _need(module.bias is None, f"{name} has a bias")
