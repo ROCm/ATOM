@@ -691,6 +691,8 @@ MA_KANC = 0                              # kept across steps (step.MA_KB, MA_KEE
 MA_KEEP = 64                             # [MC_ROWS] f32
 O_MAL = O_MCH + 1024                     # LDS: the waves' (winners, j-bin) counts [8] x 2, + 64 the CTA's bases, + 128 the
 # histogram's junk lanes
+O_HBO = O_MAL + 1024                     # (S2 hbase) [256] this CTA's offset in each bin
+O_HBA = O_MAL + 2048                     # (S2 hbase) [256] keys above each bin
 O_MAP = O_MAL + 4096                     # select_ma_prep's values (before the scorer: past the scorer's LDS) -- (n, lo,
 # -, -), then a thread's (real, pool row) of its 2 keys
 MA_X0 = 64                               # select_ma's row groups from CTA 64 (past the iquant CTAs: the prep in their wait)
@@ -942,8 +944,9 @@ def select_mf(c, ctr, G, mf, kp):
             hx.bar()
             lad = mf + i64(r * 256) * 4
             hv = hx.lload(sm + O_MCH + t * 4, I32)   # (kept: this CTA's count of bin t)
+            hx.lstore(sm + O_MCH + t * 4, I32(0))   # (S2 hbase) pass 2's per-bin LDS ranks
             if hv != 0:
-                hx.atomic_add(lad + i64(t) * 4, hv)
+                hx.lstore(sm + O_HBO + t * 4, hx.atomic_add(lad + i64(t) * 4, hv))   # (S2 hbase) this CTA's offset in bin t
             hx.wait_storecnt0()
             hx.bar()
             if t == 0:
@@ -962,6 +965,7 @@ def select_mf(c, ctr, G, mf, kp):
                     hit = (before < k) & (k <= before + cs[qq])
                     found = hit.select(((255 - 8 * lane - qq) << 16) | (k - before), found)
                     mb = hit.select(cs[qq], mb)
+                    hx.lstore(sm + O_HBA + (255 - 8 * lane - qq) * 4, before)   # (S2 hbase) keys above the bin
                     before = before + cs[qq]
                 found = wave_max(found)
                 mb = wave_max(mb)
@@ -975,24 +979,7 @@ def select_mf(c, ctr, G, mf, kp):
             apx = c["iprod"] == (I32(0) != I32(0))   # (mfapx) a FULL layer: bin j's keys approximate, no list / rank
             if (j >= 1) & (j <= 254) & (apx | (nb <= I32(MF_CAP))):
                 done = I32(1)
-                # this CTA's winners (bins > j) and j-bin keys, from its LDS bins: one device atomic -> its bases
-                ws = wave_incl_scan((t > j).select(hv, I32(0)), lane)
-                ms = wave_incl_scan((t == j).select(hv, I32(0)), lane)
-                if lane == 31:
-                    hx.lstore(sm + O_MAL + wave * 8, fx.Vector.from_elements([ws, ms], I32))
-                hx.bar()
-                if t == 0:
-                    wtot = I32(0)
-                    mtot = I32(0)
-                    for wv in range_constexpr(WAVES):
-                        pr = hx.lload(sm + O_MAL + wv * 8, I32, 2)
-                        wtot = wtot + pr[0]
-                        mtot = mtot + pr[1]
-                    hx.lstore(sm + O_MAL + 64, hx.atomic_add(ctr + i64(r * 32), wtot | (mtot << 16)))
-                hx.bar()
-                bs = hx.lload(sm + O_MAL + 64, I32)
-                wb0 = bs & 0xFFFF
-                mb0 = (bs >> 16) & 0xFFFF
+                # (S2 hbase) no base atomic: the positions from the histogram atomics' returns
                 q = fx.max(hx.gload(c["ibat"] + i64(r) * 4, I32), I32(0))
                 lst = kp + i64(MF_KLIST) + i64(r * MF_CAP) * 8
                 # pass 2: the winners' positions, the j-bin keys -> the row's list; the next round's key loaded before this
@@ -1007,21 +994,14 @@ def select_mf(c, ctr, G, mf, kp):
                     bn = _ma_bin(x, lo, inv)
                     isw = ok & (bn > j)
                     ism = ok & (bn == j)
-                    bw = _ballot(isw)
-                    bm = _ballot(ism)
-                    wbase = I32(0)
-                    mbase = I32(0)
-                    if (lane == 0) & (bw != 0):
-                        wbase = hx.latomic_add_i32_rtn(sm + O_MAL + 72, _popc(bw))
-                    if (lane == 0) & (bm != 0):
-                        mbase = hx.latomic_add_i32_rtn(sm + O_MAL + 76, _popc(bm))
-                    wbase = hx.lane_gather(wbase, I32(0))
-                    mbase = hx.lane_gather(mbase, I32(0))
-                    mpos = mb0 + mbase + _ma_mbcnt(bm)
+                    pos = I32(0)
+                    if isw | ism:   # (hbase26) this CTA's offset in the bin + its LDS rank there
+                        pos = hx.lload(sm + O_HBO + bn * 4, I32) + hx.latomic_add_i32_rtn(sm + O_MCH + bn * 4, I32(1))
+                    mpos = pos
                     ism_e = ism & apx & (mpos < need)   # (mfapx) the first `need` j-bin keys in atomic order
                     if isw | ism_e:
                         _emit_any(c, I32(MODE_SEL), I32(0), I32(1) > I32(0), r, I32(0), q, k, I32(0), c["lvl"], c["lvl"],
-                                  isw.select(wb0 + wbase + _ma_mbcnt(bw), k - need + mpos), I32(0), i)
+                                  isw.select(hx.lload(sm + O_HBA + bn * 4, I32) + pos, k - need + mpos), I32(0), i)
                     if ism & (apx == (I32(0) != I32(0))):
                         hx.gstore(lst + i64(mpos) * 8, fx.Vector.from_elements([x, i], I32))
                 hx.wait_storecnt0()
