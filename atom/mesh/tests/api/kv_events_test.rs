@@ -22,7 +22,10 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use mesh::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+use mesh::{
+    config::BackendType,
+    tokenizer::{traits::Tokenizer, HuggingFaceTokenizer},
+};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
 use zeromq::{PubSocket, Socket, SocketSend, ZmqMessage};
@@ -33,10 +36,10 @@ use crate::common::{
 };
 
 const SAMPLES: &str = include_str!("../fixtures/kv_events/samples.jsonl");
+const VLLM_SAMPLES: &str = include_str!("../fixtures/kv_events/vllm_samples.jsonl");
 
 fn sample(name: &str) -> Bytes {
-    let sample = SAMPLES
-        .lines()
+    let sample = (SAMPLES.lines().chain(VLLM_SAMPLES.lines()))
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|sample| sample["name"] == name)
         .unwrap();
@@ -180,6 +183,58 @@ async fn a_registered_worker_is_followed_until_removed() {
     let (status, _) = call(&app, "DELETE", &format!("/workers/{id}"), None).await;
     assert!(status.is_success(), "{status}");
     sources_once(&app, None, |sources| sources == &json!([])).await;
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
+/// A vLLM worker serves its publishers' configs at `/kv_event_sources`, with no block
+/// size: the router reads it from `/metrics`. A single-rank server launched as DP rank 1
+/// (`--data-parallel-rank 1`) is followed at that rank's only source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
+    let mut publisher = PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    let source = json!({"enable_kv_cache_events": true, "publisher": "zmq",
+        "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+        "hwm": 100000, "max_queue_size": 100000, "topic": ""});
+    worker.set_kv_event_sources(json!({"1": source})).await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="64",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3994);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, _) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The startup clears published meanwhile are rank 0's: dropped, they show the
+    // subscription receives.
+    let joined = |sources: &Value| sources[0]["dropped_batches"].as_u64() > Some(0);
+    let sources = sources_once(&app, Some(&mut publisher), joined).await;
+    let want = json!({"worker": url, "endpoint": format!("tcp://127.0.0.1:{port}"),
+        "dp_rank": 1, "block_size": 128, "connected": true});
+    for (key, value) in want.as_object().unwrap() {
+        assert_eq!(&sources[0][key], value, "{key}");
+    }
+    // The capture is rank 0's: its last byte, the batch's data_parallel_rank, made 1.
+    let mut payload = sample("cleared_then_stored_root").to_vec();
+    *payload.last_mut().unwrap() = 1;
+    publish(&mut publisher, 1, payload.into()).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
 }
