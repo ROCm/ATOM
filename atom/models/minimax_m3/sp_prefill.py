@@ -15,6 +15,7 @@ Port of vLLM #63491 (``vllm/models/minimax_m3/amd/sp_prefill.py``).
 """
 
 import logging
+import math
 import threading
 from dataclasses import dataclass
 
@@ -30,9 +31,6 @@ SP_MIN_TOKENS = envs.ATOM_M3_SP_MIN_TOKENS
 # Every micro-batch of a TBO step needs this many tokens: their hand-offs
 # alternate, so both take one path; below it the phases overlap too little.
 SP_MIN_UBATCH_TOKENS = envs.ATOM_M3_SP_MIN_UBATCH_TOKENS
-SP_MAX_TOKENS = 65536
-# The FlyDSL MoE prefill chain's smallest step (`MIN_PREFILL_TOKENS`).
-_CHAIN_MIN_TOKENS = 3072
 _ROW_ALIGN = 32
 _FP8 = torch.float8_e4m3fn
 
@@ -42,12 +40,13 @@ def _u8(t: torch.Tensor) -> torch.Tensor:
 
 
 class _Coll:
-    """RCCL collectives of one phase on ``comm`` / ``stream``."""
+    """The collectives of one phase: the gathers and reduce-scatter on ``comm`` /
+    ``stream``, the all-to-all through the TP group's."""
 
-    def __init__(self, comm, stream, world: int):
+    def __init__(self, comm, stream, tbo: bool):
         self.comm = comm
         self.stream = stream
-        self.world = world
+        self.tbo = tbo
 
     def all_gather(self, outs: list[torch.Tensor], ins: list[torch.Tensor]) -> None:
         """Each ``[rows, ...]`` shard into its ``[padded, ...]`` output."""
@@ -60,18 +59,15 @@ class _Coll:
         """``[padded, H]`` partial sums -> this rank's ``[rows, H]`` sums."""
         self.comm.reduce_scatter(out, x, stream=self.stream)
 
-    def all_to_all(self, outs: list[torch.Tensor], ins: list[torch.Tensor]) -> None:
-        """Row block r of each input to rank r; row block r of each output from
-        rank r."""
-        w = self.world
-        self.comm.group_start()
-        for x, o in zip(ins, outs):
-            xb, ob = _u8(x), _u8(o)
-            n = xb.numel() // w
-            for r in range(w):
-                self.comm.send(xb[r * n : (r + 1) * n], r, stream=self.stream)
-                self.comm.recv(ob[r * n : (r + 1) * n], r, stream=self.stream)
-        self.comm.group_end()
+    def all_to_all(
+        self, codes: torch.Tensor, scales: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Row block r of ``[padded, C]`` codes and their scales to rank r ->
+        ``[rows, world * C]``, rank r's block at columns ``r * C``. On the current
+        stream (the comm stream under TBO). Under TBO not over the custom IPC
+        buffer: the partner micro-batch's compute-stream collectives on the TP
+        group (the indexer CP exchange) use that buffer meanwhile."""
+        return _tp().all_to_all(codes, 0, -1, scales=scales, use_custom=not self.tbo)
 
 
 def _tp():
@@ -93,12 +89,11 @@ def _run_phase(fn):
         tbo_on_comm,
     )
 
-    world = _tp().world_size
     if tbo_active():
         comm = tbo_get_ubatch_tp_comm(tbo_current_ubatch_id())
-        return tbo_on_comm(lambda: fn(_Coll(comm, tbo_get_comm_stream(), world)))
+        return tbo_on_comm(lambda: fn(_Coll(comm, tbo_get_comm_stream(), True)))
     comm = _tp().device_communicator.pynccl_comm
-    return fn(_Coll(comm, torch.cuda.current_stream(), world))
+    return fn(_Coll(comm, torch.cuda.current_stream(), False))
 
 
 @dataclass(frozen=True)
@@ -147,7 +142,12 @@ def _ubatch_token_range() -> tuple[int, int]:
     return min(tokens.values()), max(tokens.values())
 
 
-def plan(num_tokens: int, max_tokens: int = SP_MAX_TOKENS) -> SeqShard | None:
+def plan(
+    num_tokens: int, chain_min_tokens: int = 0, max_tokens: float = math.inf
+) -> SeqShard | None:
+    """The sharding of a ``num_tokens`` step, or None. ``chain_min_tokens`` /
+    ``max_tokens``: the MoE chain's bounds where a layer runs it (every TBO
+    micro-batch runs it on its own tokens)."""
     from atom.utils.tbo.ubatching import tbo_active
 
     world = _tp().world_size
@@ -156,11 +156,11 @@ def plan(num_tokens: int, max_tokens: int = SP_MAX_TOKENS) -> SeqShard | None:
     if tbo_active():
         smallest, largest = _ubatch_token_range()
         if (
-            smallest < max(SP_MIN_UBATCH_TOKENS, _CHAIN_MIN_TOKENS)
+            smallest < max(SP_MIN_UBATCH_TOKENS, chain_min_tokens)
             or largest > max_tokens
         ):
             return None
-    elif not max(SP_MIN_TOKENS, _CHAIN_MIN_TOKENS) <= num_tokens <= max_tokens:
+    elif not max(SP_MIN_TOKENS, chain_min_tokens) <= num_tokens <= max_tokens:
         return None
     rows = (num_tokens + world - 1) // world
     rows = (rows + _ROW_ALIGN - 1) // _ROW_ALIGN * _ROW_ALIGN
@@ -193,15 +193,13 @@ def _wanted() -> bool:
     )
 
 
-def _native_mxfp8(lin: nn.Module | None) -> bool:
-    """``lin`` takes pre-quantized E4M3 + group32 E8M0 input (`quantize_fp8`);
-    known at construction, before the weights load."""
-    weight = getattr(lin, "weight", None)
+def _native_mxfp8(lin: nn.Module) -> bool:
+    """``lin`` (a `LinearBase`) takes pre-quantized E4M3 + group32 E8M0 input
+    (`quantize_fp8`); known at construction, before the weights load."""
     return (
-        getattr(lin, "native_a8_group_rows", None) in (1, 32)
-        and not getattr(lin, "runs_bf16", False)
-        and weight is not None
-        and weight.dtype == _FP8
+        lin.native_a8_group_rows in (1, 32)
+        and not lin.runs_bf16
+        and lin.weight.dtype == _FP8
     )
 
 
@@ -210,28 +208,43 @@ def _layer_supports_sp(layer: nn.Module) -> bool:
     linears = [attn.qkv_proj, attn.o_proj]
     if not layer.is_moe_layer:
         linears.append(layer.mlp.gate_up_proj)
-    return all(_native_mxfp8(lin) for lin in linears) and not getattr(
-        attn.attn, "per_token_fp8_out", False
+    return (
+        all(_native_mxfp8(lin) for lin in linears) and not attn.attn.per_token_fp8_out
     )
 
 
-def attach_o_proj_full(model: nn.Module, quant_config) -> None:
-    """With ``ATOM_M3_SP_PREFILL``, where every layer of ``model`` can run SP,
-    give each attention an unsharded copy of its o_proj (``o_proj_full``, +3.1 GB
-    per rank at TP4) whose parameters load with the sharded ones (and are recorded
-    loaded through ``weight_loader_fanout``). Anywhere else no copy is made and SP
-    stays off."""
+@dataclass
+class SpState:
+    """A model's SP setup. ``supported`` is known at construction; the rest is
+    set on its first SP-sized step, when the hooks are in place and the experts
+    processed: ``chain`` (per layer, whether its MoE runs the FlyDSL chain) and
+    the chain's token bounds."""
+
+    supported: bool
+    chain: tuple[bool, ...] | None = None
+    chain_min_tokens: int = 0
+    max_tokens: float = math.inf
+
+
+def attach_sp(model: nn.Module, quant_config) -> None:
+    """``model.sp_state``; with ``ATOM_M3_SP_PREFILL``, where every layer of
+    ``model`` can run SP, give each attention an unsharded copy of its o_proj
+    (``o_proj_full``, +3.1 GB per rank at TP4) whose parameters load with the
+    sharded ones (and are recorded loaded through ``weight_loader_fanout``).
+    Anywhere else no copy is made and SP stays off."""
     from atom.model_ops.linear import ReplicatedLinear
 
     layers = model.layers[model.start_layer : model.end_layer]
-    model._sp_supported = _wanted() and all(_layer_supports_sp(x) for x in layers)
-    if envs.ATOM_M3_SP_PREFILL and not model._sp_supported:
+    model.sp_state = SpState(
+        supported=_wanted() and all(_layer_supports_sp(x) for x in layers)
+    )
+    if envs.ATOM_M3_SP_PREFILL and not model.sp_state.supported:
         logger.info(
             "MiniMax-M3 sequence-parallel prefill off: it needs ATOM's own engine "
             "(not a vLLM / SGLang plugin), pure TP (TP > 1, no PP / DP / PCP) and "
             "native MXFP8 attention and dense-MLP linears"
         )
-    if not model._sp_supported:
+    if not model.sp_state.supported:
         return
     for layer in layers:
         attn = layer.self_attn
@@ -269,38 +282,52 @@ def plan_model(model: nn.Module, num_tokens: int) -> SeqShard | None:
     """The token sharding of a sequence-parallel forward of ``model``, or None."""
     from atom.utils.forward_context import get_forward_context
 
-    if not getattr(model, "_sp_supported", False):
+    state = model.sp_state
+    if not state.supported:
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
     ctx = get_forward_context()
     if ctx is None or ctx.context is None or not ctx.context.is_prefill:
         return None
-    layers = model.layers[model.start_layer : model.end_layer]
-    if not hasattr(layers[0], "_sp_flydsl_moe"):
+    if state.chain is None:
         if plan(num_tokens) is None:
             return None
-        # The first SP-sized step: hooks are in place and the experts processed.
-        model._sp_supported = not any(x._forward_pre_hooks for x in layers)
-        for x in layers:
-            x._sp_flydsl_moe = x.is_moe_layer and _flydsl_moe_ok(x.block_sparse_moe)
-        chains = [x.block_sparse_moe for x in layers if x._sp_flydsl_moe]
-        model._sp_max_tokens = min(
-            [SP_MAX_TOKENS] + [_chain_max_tokens(m) for m in chains]
-        )
-        logger.info(
-            "MiniMax-M3 sequence-parallel prefill (from %d tokens, TBO micro-batches "
-            "from %d, up to %d): %s; FlyDSL MXFP4 MoE chain on %d of %d MoE layers",
-            SP_MIN_TOKENS,
-            SP_MIN_UBATCH_TOKENS,
-            model._sp_max_tokens,
-            "on" if model._sp_supported else "off (forward pre-hooks)",
-            len(chains),
-            sum(x.is_moe_layer for x in layers),
-        )
-        if not model._sp_supported:
+        _set_up(model, state)
+        if not state.supported:
             return None
-    return plan(num_tokens, model._sp_max_tokens)
+    return plan(num_tokens, state.chain_min_tokens, state.max_tokens)
+
+
+def _set_up(model: nn.Module, state: SpState) -> None:
+    """On the first SP-sized step: which MoE layers run the chain, its bounds."""
+    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+        MIN_PREFILL_TOKENS,
+        max_prefill_tokens,
+    )
+
+    layers = model.layers[model.start_layer : model.end_layer]
+    state.supported = not any(x._forward_pre_hooks for x in layers)
+    state.chain = tuple(
+        x.is_moe_layer and _flydsl_moe_ok(x.block_sparse_moe) for x in layers
+    )
+    chains = [x.block_sparse_moe for x, c in zip(layers, state.chain) if c]
+    if chains:
+        state.chain_min_tokens = MIN_PREFILL_TOKENS
+        state.max_tokens = min(
+            max_prefill_tokens(m.experts.w2_weight.shape[1], m.experts.top_k)
+            for m in chains
+        )
+    logger.info(
+        "MiniMax-M3 sequence-parallel prefill (from %d tokens, TBO micro-batches "
+        "from %d, up to %s): %s; FlyDSL MXFP4 MoE chain on %d of %d MoE layers",
+        max(SP_MIN_TOKENS, state.chain_min_tokens),
+        max(SP_MIN_UBATCH_TOKENS, state.chain_min_tokens),
+        state.max_tokens,
+        "on" if state.supported else "off (forward pre-hooks)",
+        len(chains),
+        sum(x.is_moe_layer for x in layers),
+    )
 
 
 class GatheredLayerOutput(tuple):
@@ -340,88 +367,65 @@ def _input_phase(sp: SeqShard, layer, embeddings: torch.Tensor):
 def _o_proj_all_to_all(attn, attn_output: torch.Tensor, sp: SeqShard, coll):
     """This rank's heads of every token -> the whole o_proj of this rank's rows,
     through an all-to-all of the MXFP8 codes + scales."""
-    d = attn_output.shape[1]
-    w, rows = sp.world, sp.rows
-    send_q, send_s = _quant(sp.pad(attn_output))
-    recv_q = torch.empty_like(send_q)
-    recv_s = torch.empty_like(send_s)
-    coll.all_to_all([recv_q, recv_s], [send_q, send_s])
-    # block r: rank r's heads of this rank's rows -> [rows, w * d], heads in rank order
-    x_q = recv_q.view(w, rows, d).transpose(0, 1).reshape(rows, w * d)
-    x_s = recv_s.view(w, rows, d // 32).transpose(0, 1).reshape(rows, w * d // 32)
+    # [rows, w * d]: rank r's heads of this rank's rows at columns r * d
+    x_q, x_s = coll.all_to_all(*_quant(sp.pad(attn_output)))
     return attn.o_proj_full(x_q, x_scale=x_s)
 
 
 def _flydsl_moe_ok(moe) -> bool:
     """``moe`` runs as aiter's FlyDSL MXFP4 prefill chain on gathered MXFP4 codes +
-    routing: gfx950, MXFP4 experts in FlyDSL fused_moe's layout with the gate and
-    up rows as two slabs, no pads, biases or expert parallelism, the OAI SwiGLU
-    (1.702 / 7.0), the shared expert an unfused MXFP8 MLP (or none)."""
+    routing: an arch and shapes aiter's chain takes, `Mxfp4MoEMethod` experts in
+    FlyDSL fused_moe's layout with the gate and up rows as two slabs, no pads,
+    biases or expert parallelism, the chain's SwiGLU clamp, the shared expert an
+    unfused MXFP8 MLP (or none)."""
     if not envs.ATOM_M3_SP_FLYDSL_MOE:
         return False
-    try:
-        from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
-            supports_shapes,
-        )
-    except ImportError:
-        logger.info(
-            "SP FlyDSL MoE chain off: this aiter has no MiniMax-M3 MXFP4 prefill "
-            "kernels (ROCm/aiter#8699)"
-        )
-        return False
     from aiter import QuantType, dtypes
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+        SWIGLU_LIMIT,
+        supports_arch,
+        supports_shapes,
+    )
+
+    from atom.model_ops.moe import Mxfp4MoEMethod
 
     experts = moe.experts
     method = experts.quant_method
     shared = moe.shared_experts
-    checks = [
-        (get_gfx() == "gfx950", f"arch {get_gfx()}"),
-        (not moe.fuse_shared_experts, "shared expert fused into the MXFP4 tables"),
-        (
-            getattr(method, "quant_type", None) == QuantType.per_1x32,
-            f"quant {getattr(method, 'quant_type', None)}",
-        ),
-        (not getattr(method, "is_guinterleave", False), "gate/up rows interleaved"),
-        (not getattr(method, "use_triton", False), "Triton MoE weight layout"),
-        (not getattr(method, "hidden_pad", 0), "hidden pad"),
-        (getattr(experts, "w13_bias", None) is None, "w13 bias"),
-        (getattr(experts, "w2_bias", None) is None, "w2 bias"),
-        (getattr(experts, "ep_size", 1) == 1, "expert parallel"),
-        (
-            getattr(experts, "swiglu_limit", None) == 7.0,
-            f"swiglu limit {getattr(experts, 'swiglu_limit', None)}",
-        ),
-        (
-            shared is None or _native_mxfp8(shared.gate_up_proj),
-            "shared expert not native MXFP8",
-        ),
-    ]
-    why = next((w for ok, w in checks if not ok), None)
-    if why is None:
-        w13, w2 = experts.w13_weight, experts.w2_weight
-        routed = moe.gate.weight.shape[0]
-        if w13.dtype not in (dtypes.fp4x2, torch.uint8):
-            why = f"expert weights {w13.dtype}"
-        elif w13.shape[0] != routed:
-            why = f"{w13.shape[0]} expert rows for {routed} routed experts"
-        elif not supports_shapes(w2.shape[1], w2.shape[2] * 2):
-            why = f"shape H {w2.shape[1]} / I {w2.shape[2] * 2}"
+    w13, w2 = experts.w13_weight, experts.w2_weight
+    routed = moe.gate.weight.shape[0]
+    why = None
+    if not supports_arch():
+        why = "arch not supported by the chain"
+    elif moe.fuse_shared_experts:
+        why = "shared expert fused into the MXFP4 tables"
+    elif not isinstance(method, Mxfp4MoEMethod):
+        why = f"quant method {type(method).__name__}"
+    elif method.quant_type != QuantType.per_1x32:
+        why = f"quant {method.quant_type}"
+    elif method.is_guinterleave:
+        why = "gate/up rows interleaved"
+    elif method.use_triton:
+        why = "Triton MoE weight layout"
+    elif method.hidden_pad:
+        why = "hidden pad"
+    elif experts.w13_bias is not None or experts.w2_bias is not None:
+        why = "expert bias"
+    elif experts.ep_size != 1:
+        why = "expert parallel"
+    elif experts.swiglu_limit != SWIGLU_LIMIT:
+        why = f"swiglu limit {experts.swiglu_limit}"
+    elif shared is not None and not _native_mxfp8(shared.gate_up_proj):
+        why = "shared expert not native MXFP8"
+    elif w13.dtype not in (dtypes.fp4x2, torch.uint8):
+        why = f"expert weights {w13.dtype}"
+    elif w13.shape[0] != routed:
+        why = f"{w13.shape[0]} expert rows for {routed} routed experts"
+    elif not supports_shapes(w2.shape[1], w2.shape[2] * 2):
+        why = f"shape H {w2.shape[1]} / I {w2.shape[2] * 2}"
     if why is not None:
         logger.info("SP FlyDSL MoE chain off for this layer: %s", why)
     return why is None
-
-
-def _chain_max_tokens(moe) -> int:
-    """The largest step the chain takes for ``moe``: aiter's MAX_PREFILL_TOKENS,
-    and the 32-bit offsets into its bf16 partial sums, ``(tokens * topk + 1) *
-    hidden * 2`` bytes (`a4w4_prefill_moe`)."""
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
-        MAX_PREFILL_TOKENS,
-    )
-
-    hidden, topk = moe.experts.w2_weight.shape[1], moe.experts.top_k
-    return min(MAX_PREFILL_TOKENS, (2**32 // (2 * hidden) - 1) // topk)
 
 
 def _route(moe, x: torch.Tensor) -> torch.Tensor:
@@ -447,13 +451,12 @@ class FfnInput:
     routing: torch.Tensor | None = None
 
 
-def _post_attention_phase(sp: SeqShard, layer, attn_output, residual):
-    """o_proj, post-attention norm and the FFN input (+ routing) on this rank's
-    rows -> the gathered `FfnInput`, residual."""
+def _post_attention_phase(sp: SeqShard, layer, chain: bool, attn_output, residual):
+    """o_proj, post-attention norm and the FFN input (+ routing, where the MoE
+    runs the ``chain``) on this rank's rows -> the gathered `FfnInput`, residual."""
     hidden = residual.shape[1]
     dev = residual.device
     moe = layer.block_sparse_moe if layer.is_moe_layer else None
-    chain = moe is not None and layer._sp_flydsl_moe
     need_fp8 = moe is None or (chain and moe.shared_experts is not None)
     inp = FfnInput()
     if need_fp8:
@@ -525,6 +528,7 @@ def _moe_chain(sp: SeqShard, moe, inp: FfnInput) -> torch.Tensor:
     from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
         MIN_PREFILL_TOKENS,
         a4w4_prefill_moe,
+        max_prefill_tokens,
     )
 
     t = sp.num_tokens
@@ -550,15 +554,15 @@ def _moe_chain(sp: SeqShard, moe, inp: FfnInput) -> torch.Tensor:
             out=out,
         )
 
-    limit = min(sp.padded, _chain_max_tokens(moe))
+    limit = min(sp.padded, max_prefill_tokens(hidden, k))
     _warm_chain(chain, (hidden, inter, num_experts, k), limit)
     out = torch.empty((sp.padded, hidden), dtype=torch.bfloat16, device=q.device)
     chain(t, out[:t])
     out[t:].zero_()
-    if moe.routed_scaling_factor != 1.0:
-        out[:t] *= moe.routed_scaling_factor
+    shared = None
     if moe.shared_experts is not None:
-        out[:t] += moe.shared_experts(inp.codes[:t], x_scale=inp.scales[:t])
+        shared = moe.shared_experts(inp.codes[:t], x_scale=inp.scales[:t])
+    moe.combine(out[:t], shared)
     return out
 
 
@@ -567,7 +571,7 @@ def _ffn(sp: SeqShard, layer, inp: FfnInput) -> torch.Tensor:
     t = sp.num_tokens
     if not layer.is_moe_layer:
         return sp.pad(layer.mlp(inp.codes[:t], x_scale=inp.scales[:t]))
-    if not layer._sp_flydsl_moe:
+    if inp.fp4 is None:
         return sp.pad(layer.block_sparse_moe(inp.rows[:t]))
     return _moe_chain(sp, layer.block_sparse_moe, inp)
 
@@ -633,7 +637,8 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         attn = layer.self_attn
         qkv = attn.qkv_proj(codes[:t], x_scale=scales[:t])
         attn_output = attn.attend(positions, qkv).reshape(t, -1)
-        inp, residual = _post_attention_phase(sp, layer, attn_output, residual)
+        chain = model.sp_state.chain[idx]
+        inp, residual = _post_attention_phase(sp, layer, chain, attn_output, residual)
         partial = _ffn(sp, layer, inp)
         nxt = layers[idx + 1] if idx + 1 < len(layers) else None
         tap = bool(layer._forward_hooks)

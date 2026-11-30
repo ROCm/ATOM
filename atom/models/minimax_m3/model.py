@@ -378,13 +378,21 @@ class MiniMaxM3MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
         )
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
-            routed_output = routed_output * self.routed_scaling_factor
-
+        shared_output = None
         if self.shared_experts is not None:
-            routed_output = routed_output + self.shared_experts(hidden_states)
+            shared_output = self.shared_experts(hidden_states)
+        return self.combine(routed_output, shared_output).view(orig_shape)
 
-        return routed_output.view(orig_shape)
+    def combine(
+        self, routed_output: torch.Tensor, shared_output: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The routed experts' output scaled, plus the shared expert's, in place on
+        ``routed_output`` (SP prefill's FlyDSL chain output too)."""
+        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+            routed_output.mul_(self.routed_scaling_factor)
+        if shared_output is not None:
+            routed_output.add_(shared_output)
+        return routed_output
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -907,7 +915,7 @@ class MiniMaxM3Model(nn.Module):
             prefix=f"{prefix}.layers",
             layer_num_offset=0,
         )
-        sp_prefill.attach_o_proj_full(self, quant_config)
+        sp_prefill.attach_sp(self, quant_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)

@@ -9,7 +9,6 @@ it loads, the chain's warm-up and token bound, and the SP forward itself, the
 regular MoE's and the chain's, against the regular TP forward, its ranks run as
 threads over emulated collectives."""
 
-import builtins
 import functools
 import sys
 import threading
@@ -39,12 +38,6 @@ def sp(load):
 
 # Patched on the module objects: a stub package resolves a submodule it has not
 # imported yet to a MagicMock, so a dotted-path patch can miss it.
-
-
-@pytest.fixture
-def set_gfx(load, monkeypatch):
-    chip_info = load("aiter.jit.utils.chip_info")
-    return lambda gfx: monkeypatch.setattr(chip_info, "get_gfx", lambda: gfx)
 
 
 @pytest.fixture
@@ -86,7 +79,6 @@ def test_sp_support_is_known_from_the_linears_before_the_weights_load(sp):
         lin(native=False),
         lin(runs_bf16=True),
         lin(dtype=torch.bfloat16),
-        None,
     ):
         assert not sp._native_mxfp8(not_native)
     assert sp._layer_supports_sp(layer()) and sp._layer_supports_sp(layer(moe=True))
@@ -137,12 +129,12 @@ def test_no_unsharded_o_proj_where_sp_cannot_run(sp, monkeypatch):
     monkeypatch.setattr(sp.envs, "ATOM_M3_SP_PREFILL", True, raising=False)
     mixed = Model([layer(), layer(moe=True, native=False)])
     with mock.patch.object(sp, "_wanted", lambda: True):
-        sp.attach_o_proj_full(mixed, None)
+        sp.attach_sp(mixed, None)
     off = Model([layer()])
     with mock.patch.object(sp, "_wanted", lambda: False):
-        sp.attach_o_proj_full(off, None)
+        sp.attach_sp(off, None)
     for model in (mixed, off):
-        assert model._sp_supported is False
+        assert model.sp_state.supported is False
         assert not any(hasattr(x.self_attn, "o_proj_full") for x in model.layers)
     assert sp.plan_model(off, 8192) is None
     never.assert_not_called()
@@ -207,8 +199,8 @@ def sp_everywhere(sp, monkeypatch):
 
 def test_unsharded_o_proj_loads_with_o_proj_and_is_recorded_loaded(load, sp_everywhere):
     model = M3(2)
-    sp_everywhere.attach_o_proj_full(model, "qc")
-    assert model._sp_supported is True
+    sp_everywhere.attach_sp(model, "qc")
+    assert model.sp_state.supported is True
     params = dict(model.named_parameters())
     dispatcher = load("atom.model_loader.weight_dispatch").WeightDispatcher(
         model=model,
@@ -250,60 +242,65 @@ def test_unsharded_o_proj_loads_with_o_proj_and_is_recorded_loaded(load, sp_ever
 )
 def test_unsharded_o_proj_refuses_what_it_cannot_load(sp_everywhere, attention_kw):
     with pytest.raises(ValueError, match="o_proj"):
-        sp_everywhere.attach_o_proj_full(M3(1, **attention_kw), None)
+        sp_everywhere.attach_sp(M3(1, **attention_kw), None)
 
 
 # The FlyDSL MXFP4 MoE chain
 
 
-def fake_moe():
-    method = NS(
-        quant_type=QuantType.per_1x32,
-        is_guinterleave=False,
-        use_triton=False,
-        hidden_pad=0,
-    )
-    experts = NS(
-        quant_method=method,
-        w13_bias=None,
-        w2_bias=None,
-        ep_size=1,
-        swiglu_limit=7.0,
-        w13_weight=torch.empty((8, 1536, 1024), dtype=torch.uint8),
-        w2_weight=torch.empty((8, 2048, 384), dtype=torch.uint8),
-    )
-    return NS(
-        experts=experts,
-        shared_experts=None,
-        fuse_shared_experts=False,
-        gate=NS(weight=torch.empty(8, 2048)),
-    )
+@pytest.fixture
+def mxfp4_method(load):
+    """An `Mxfp4MoEMethod` in the chain's layout, its attributes set directly."""
+    cls = load("atom.model_ops.moe").Mxfp4MoEMethod
+
+    def make():
+        method = cls.__new__(cls)
+        method.quant_type = QuantType.per_1x32
+        method.is_guinterleave = False
+        method.use_triton = False
+        method.hidden_pad = 0
+        return method
+
+    return make
 
 
 @pytest.fixture
-def chain_module(sp, monkeypatch, set_gfx):
-    """aiter#8699's prefill module, taking hidden 2048 / intermediate 768, on gfx950."""
+def fake_moe(mxfp4_method):
+    def make():
+        experts = NS(
+            quant_method=mxfp4_method(),
+            w13_bias=None,
+            w2_bias=None,
+            ep_size=1,
+            swiglu_limit=7.0,
+            w13_weight=torch.empty((8, 1536, 1024), dtype=torch.uint8),
+            w2_weight=torch.empty((8, 2048, 384), dtype=torch.uint8),
+        )
+        return NS(
+            experts=experts,
+            shared_experts=None,
+            fuse_shared_experts=False,
+            gate=NS(weight=torch.empty(8, 2048)),
+        )
+
+    return make
+
+
+@pytest.fixture
+def chain_module(sp, monkeypatch):
+    """aiter#8699's prefill module, taking hidden 2048 / intermediate 768, on an
+    arch it supports."""
     fake = types.ModuleType(CHAIN)
     fake.supports_shapes = lambda hidden, inter: (hidden, inter) == (2048, 768)
+    fake.supports_arch = lambda: True
+    fake.SWIGLU_LIMIT = 7.0
     monkeypatch.setitem(sys.modules, CHAIN, fake)
     monkeypatch.setattr(sp.envs, "ATOM_M3_SP_FLYDSL_MOE", True, raising=False)
-    set_gfx("gfx950")
     return fake
 
 
-@pytest.mark.parametrize("env", [False, True])
-def test_chain_is_off_without_aiters_prefill_module(sp, monkeypatch, set_gfx, env):
-    set_gfx("gfx950")
-    monkeypatch.setattr(sp.envs, "ATOM_M3_SP_FLYDSL_MOE", env, raising=False)
-    monkeypatch.delitem(sys.modules, CHAIN, raising=False)
-    real_import = builtins.__import__
-
-    def no_chain(name, *args, **kwargs):
-        if name.startswith("aiter.ops.flydsl.kernels.minimax_m3_moe_prefill"):
-            raise ModuleNotFoundError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", no_chain)
+def test_chain_off_by_env(sp, chain_module, fake_moe, monkeypatch):
+    monkeypatch.setattr(sp.envs, "ATOM_M3_SP_FLYDSL_MOE", False, raising=False)
     assert sp._flydsl_moe_ok(fake_moe()) is False
 
 
@@ -325,6 +322,7 @@ def _set(path, value):
         _set("experts.quant_method.use_triton", True),
         _set("experts.quant_method.hidden_pad", 64),
         _set("experts.quant_method.quant_type", QuantType.per_Token),
+        _set("experts.quant_method", NS(quant_type=QuantType.per_1x32)),
         _set("experts.w13_bias", torch.zeros(1)),
         _set("experts.ep_size", 2),
         _set("experts.swiglu_limit", None),
@@ -337,6 +335,7 @@ def _set(path, value):
         "triton-layout",
         "hidden-pad",
         "per-token-quant",
+        "not-mxfp4-method",
         "bias",
         "expert-parallel",
         "swiglu-limit",
@@ -345,16 +344,17 @@ def _set(path, value):
         "hidden-size",
     ],
 )
-def test_chain_takes_only_flydsl_fused_moes_two_slab_layout(sp, chain_module, change):
+def test_chain_takes_only_flydsl_fused_moes_two_slab_layout(
+    sp, chain_module, fake_moe, change
+):
     assert sp._flydsl_moe_ok(fake_moe()) is True
     moe = fake_moe()
     change(moe)
     assert sp._flydsl_moe_ok(moe) is False
 
 
-@pytest.mark.parametrize("gfx", ["gfx942", "gfx1250"])
-def test_chain_needs_gfx950(sp, chain_module, set_gfx, gfx):
-    set_gfx(gfx)
+def test_chain_needs_an_arch_aiter_supports(sp, chain_module, fake_moe):
+    chain_module.supports_arch = lambda: False
     assert sp._flydsl_moe_ok(fake_moe()) is False
 
 
@@ -403,28 +403,17 @@ def test_chain_warm_up_retries_a_variant_that_failed(sp, block_m_variants):
 
 @pytest.fixture
 def chain_limits(monkeypatch):
+    """aiter#8699's token bounds: 3072 tokens up, and `max_prefill_tokens`."""
     fake = types.ModuleType(CHAIN)
-    fake.MAX_PREFILL_TOKENS = 65536
+    fake.MIN_PREFILL_TOKENS = 3072
+    fake.max_prefill_tokens = lambda hidden, topk: min(
+        65536, (2**32 // (2 * hidden) - 1) // topk
+    )
     monkeypatch.setitem(sys.modules, CHAIN, fake)
 
 
 def chain_moe_of(hidden, topk):
     return NS(experts=NS(w2_weight=NS(shape=(256, hidden, 384)), top_k=topk))
-
-
-@pytest.mark.parametrize(
-    "hidden, topk, bound",
-    [(6144, 4, 65536), (8192, 4, 65535), (16384, 8, 16383)],
-    ids=["m3.1-max-prefill-tokens", "h8192-topk4", "h16384-topk8"],
-)
-def test_chain_bound_is_aiters_32bit_offset_assert(
-    sp, chain_limits, hidden, topk, bound
-):
-    def fits(n):  # a4w4_prefill_moe's assert
-        return (n * topk + 1) * hidden * 2 <= 2**32
-
-    assert sp._chain_max_tokens(chain_moe_of(hidden, topk)) == bound
-    assert fits(bound) and (bound == 65536 or not fits(bound + 1))
 
 
 # Which steps run SP, and their token shards
@@ -439,7 +428,9 @@ def tp4(sp, monkeypatch):
 
 def test_plan_thresholds_and_shard(sp, tp4, monkeypatch, run_as):
     run_as(None)
-    assert sp.plan(4095) is None and sp.plan(65537) is None
+    assert sp.plan(4095) is None and sp.plan(131072) is not None
+    assert sp.plan(4096, chain_min_tokens=5000) is None
+    assert sp.plan(5000, max_tokens=4999) is None
     s = sp.plan(5000)
     assert (s.num_tokens, s.rows, s.padded, s.rank) == (5000, 1280, 5120, 1)
     monkeypatch.setattr(sp, "_tp", lambda: NS(world_size=1, rank_in_group=0))
@@ -468,10 +459,10 @@ def tbo_ring(*running_tokens):
     [
         ((9000, 9000), True),
         ((9000, 7000), False),
-        ((70000, 30000), False),
+        ((70000, 30000), True),
         ((9000, 9000, 7000), False),
     ],
-    ids=["both-large", "one-below-the-minimum", "one-past-the-maximum", "three"],
+    ids=["both-large", "one-below-the-minimum", "no-maximum-without-chain", "three"],
 )
 def test_tbo_micro_batches_decide_together(sp, tp4, run_as, tokens, runs_sp):
     for ctx in tbo_ring(*tokens):
@@ -488,28 +479,51 @@ def test_tbo_decision_needs_every_micro_batch_context(sp, tp4, run_as):
         sp.plan(9000)
 
 
-def test_sp_stays_within_the_chains_bound(
-    sp, load, tp4, run_as, chain_limits, monkeypatch
-):
-    """At H 8192 / top-k 4 the chain takes up to 65535 tokens: a larger step, or
-    a TBO step with a micro-batch that large, runs the regular forward."""
-    monkeypatch.setattr(sp, "_flydsl_moe_ok", lambda moe: True)
+@pytest.fixture
+def prefill_model(sp, load, monkeypatch):
+    """A two-layer model, its second layer MoE at H 8192 / top-k 4, in a prefill
+    step outside graph capture; ``chain``: whether its MoE runs the chain."""
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     prefill = NS(context=NS(is_prefill=True))
     forward_context = load("atom.utils.forward_context")
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: prefill)
-    layers = [torch.nn.Module(), torch.nn.Module()]
-    for i, x in enumerate(layers):
-        x.is_moe_layer, x.block_sparse_moe = i == 1, chain_moe_of(8192, 4)
-    model = NS(layers=layers, start_layer=0, end_layer=2, _sp_supported=True)
+
+    def make(chain):
+        monkeypatch.setattr(sp, "_flydsl_moe_ok", lambda moe: chain)
+        layers = [torch.nn.Module(), torch.nn.Module()]
+        for i, x in enumerate(layers):
+            x.is_moe_layer, x.block_sparse_moe = i == 1, chain_moe_of(8192, 4)
+        return NS(layers=layers, start_layer=0, end_layer=2, sp_state=sp.SpState(True))
+
+    return make
+
+
+def test_sp_stays_within_the_chains_bound(sp, tp4, run_as, chain_limits, prefill_model):
+    """At H 8192 / top-k 4 the chain takes up to 65535 tokens: a larger step, or
+    a TBO step with a micro-batch that large, runs the regular forward."""
+    model = prefill_model(chain=True)
     run_as(None)
     assert sp.plan_model(model, 65536) is None
     assert sp.plan_model(model, 65535).num_tokens == 65535
+    assert model.sp_state.chain == (False, True)
     for tokens, runs_sp in [((65536, 9000), False), ((65535, 9000), True)]:
         for ctx in tbo_ring(*tokens):
             run_as(ctx)
             n = ctx.forward_context.context.running_tokens
             assert (sp.plan_model(model, n) is not None) is runs_sp
+
+
+@pytest.mark.parametrize("chain", [True, False])
+def test_chain_bounds_apply_only_where_a_layer_runs_it(
+    sp, tp4, run_as, chain_limits, prefill_model, monkeypatch, chain
+):
+    """Below the chain's 3072 tokens, or past its bound, SP runs when no layer
+    runs the chain."""
+    monkeypatch.setattr(sp, "SP_MIN_TOKENS", 2048)
+    model = prefill_model(chain)
+    run_as(None)
+    assert (sp.plan_model(model, 2048) is not None) is not chain
+    assert (sp.plan_model(model, 70000) is not None) is not chain
 
 
 # The SP forward against the regular TP forward. Each rank is a thread running
@@ -577,16 +591,18 @@ class EmulatedColl:
             )
         )
 
-    def all_to_all(self, outs, ins):
-        everyone = self.ranks.exchange([x.contiguous() for x in ins])
+    def all_to_all(self, codes, scales):
+        """aiter's ``all_to_all(x, 0, -1, scales=)``: row block ``rank`` of every
+        rank's input, side by side in rank order."""
+        everyone = self.ranks.exchange([codes.contiguous(), scales.contiguous()])
         rank = self.ranks.local.rank
-        for j, o in enumerate(outs):
-            ob = self.u8(o)
-            n = ob.numel() // WORLD
-            for r in range(WORLD):
-                ob[r * n : (r + 1) * n] = self.u8(everyone[r][j])[
-                    rank * n : (rank + 1) * n
-                ]
+
+        def gathered(j):
+            dtype = everyone[0][j].dtype
+            blocks = [e[j].chunk(WORLD)[rank].view(torch.uint8) for e in everyone]
+            return torch.cat(blocks, dim=1).view(dtype)
+
+        return gathered(0), gathered(1)
 
 
 def lossless_quant(x):
@@ -653,9 +669,11 @@ def routed(x, ids, weights, experts):
 class ChainMoe:
     """A MoE layer the chain takes: top-k experts, scaled, and a shared expert;
     called, the regular path's TP partial. Its MXFP4 weights are placeholders,
-    `ChainKernel` runs the `Mlp` slices."""
+    `ChainKernel` runs the `Mlp` slices; ``combine`` is `MiniMaxM3MoE`'s."""
 
     routed_scaling_factor = 2.5
+    fuse_shared_experts = False
+    combine = None  # set by `replicas`
 
     def __init__(self, gate, experts, shared_experts, kernel):
         self.gate, self.mlps, self.shared_experts = (
@@ -692,7 +710,7 @@ class ChainKernel:
         self.module.__dict__.update(
             MIN_PREFILL_TOKENS=16,
             BM256_FROM_TOKENS=112,
-            MAX_PREFILL_TOKENS=max_prefill_tokens,
+            max_prefill_tokens=lambda hidden, topk: max_prefill_tokens,
             block_m_for=lambda n: 256 if n >= 112 else 128,
             mxfp4_quant=self.mxfp4_quant,
             a4w4_prefill_moe=self.a4w4_prefill_moe,
@@ -790,7 +808,6 @@ def replicas(kinds, aux_layers, kernel=None):
             layer.self_attn = RankAttention(p["qkv"][rank], p["o_proj"], rank)
             layer.input_layernorm, layer.post_attention_layernorm = p["norms"]
             layer.is_moe_layer = kind != "dense"
-            layer._sp_flydsl_moe = kind == "chain"
             if kind == "dense":
                 layer.mlp = Mlp(*p["mlp"][rank])
             else:
@@ -810,6 +827,7 @@ def replicas(kinds, aux_layers, kernel=None):
                 end_layer=len(layers),
                 aux_hidden_state_layers=aux_layers,
                 norm=final_norm,
+                sp_state=NS(chain=tuple(kind == "chain" for kind in kinds)),
             )
         )
     return models
@@ -946,12 +964,14 @@ def test_sp_forward_feeds_torchspecs_layer_hooks(sp, load, monkeypatch):
     ids=["short-last-shard", "a-rank-of-padding-only-past-the-bm256-bound"],
 )
 def test_sp_forward_through_the_moe_chain(
-    sp, monkeypatch, num_tokens, max_prefill_tokens, warm_ups
+    sp, load, monkeypatch, num_tokens, max_prefill_tokens, warm_ups
 ):
     """Dense, then MoE through the chain (routed scaling 2.5, a shared expert):
     the kernel gets every token's codes and routing, in order; the warm-up runs
     each BLOCK_M the step and the chain's bound allow; the partial is the regular
     path's, to bf16 (the kernel's output)."""
+    combine = load("atom.models.minimax_m3.model").MiniMaxM3MoE.combine
+    monkeypatch.setattr(ChainMoe, "combine", combine)
     ranks = Ranks()
     kernel = ChainKernel(ranks, max_prefill_tokens)
     monkeypatch.setitem(sys.modules, CHAIN, kernel.module)
