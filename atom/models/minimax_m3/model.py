@@ -437,6 +437,17 @@ class MiniMaxM3MLP(nn.Module):
         return self.down_proj(x)
 
 
+def _register_ep_combine_tail() -> None:
+    """EP (aiter MegaMoE fused-scatter combine): the combine barrier + reduce +
+    the routed scale + the shared add in one launch
+    (mono/gfx1250/ep_combine_tail)."""
+    from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+        register_ep_combine_tail,
+    )
+
+    register_ep_combine_tail()
+
+
 class MiniMaxM3MoE(nn.Module):
     """MiniMax-M3 routed MoE for MXFP4 checkpoints."""
 
