@@ -3,6 +3,30 @@
 How to reproduce the numbers below: the exact code, the settings, the run, and how each number is computed.
 They are 10-minute measurement points, not official results (see [What these numbers are](#what-these-numbers-are)).
 
+## 2026-11-30: 3D decode attention KV cache hint and token-split programs at c1024
+
+`agentic_20261130.env` on top of the 11-01 to 11-25 env files. Code: `alizaidy/gfx1250-qwen-support` with aiter at 11daa3def
+(upstream a8w4 MoE work) plus the 11-25 branches, the 3D-attention KV cache hint (`AITER_UA3D_KV_CACHE_MOD`, bitwise, default
+off) and the ATOM attention-gate hook fix (with `ATOM_FOLD_ATTN_GATE=1`, current aiter otherwise fails at graph capture:
+`_reduce_segments_split_gfx1250() got an unexpected keyword argument 'output_mx32'`).
+
+| point | 11-25 recipe on 11-30 code | + 11-30 | change | accuracy |
+|---|---:|---:|---:|---|
+| c1024 | 177.6 / 177.9 | **181.1 / 181.5** | +2.0% (KV hint alone 178.5, +0.5%) | 0.5671 / 0.5662 |
+| c384 | 462.8 | 464.4 (KV hint, not set) | +0.3% (noise) | 0.5611 |
+| c256 | 618.0 | - | - | 0.5623 |
+| c64 | 1213.6 | - | - | 0.5651 |
+
+Notes:
+- The 3D decode attention runs at the 2500 W socket power cap (gfx clock ~1.1 GHz at c1024), so its time follows the
+  energy of the KV stream: deeper prefetch does not help, while the non-temporal hint lets the clock rise at the same power
+  (kernel -1.5% at c1024, -5% at c384 shapes).
+- `AITER_GFX12_TOKEN_SPLIT_PROGRAMS=1900` at c1024: with 2048 programs plus one partial segment per sequence-head, about 100
+  programs ran a nearly empty last round (decode attention call -5.8% with the hint in the kernel bench).
+- Not set (10-minute runs): `ATOM_MIXED_STEP=1` with the decode-rows fix -1.5% at c1024 / -8.7% at c384;
+  `ATOM_MOE_ACT_QUANT=fp8` (A8W4 MoE) -1.0% / -0.8% / -1.0% at c1024 / c384 / c64, accuracy unchanged;
+  `AITER_UA_2D_LPT_SPLIT=4` -0.8% at c384.
+
 ## 2026-11-25: GDN verify occupancy, MoE expert lookup, wide router/shared scheduling at c256-c1024
 
 `agentic_20261125.env` on top of the 11-01 to 11-24 env files. Code: `alizaidy/gfx1250-qwen-support` (ATOM dc4686e99, aiter
