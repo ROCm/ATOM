@@ -3127,3 +3127,51 @@ What the tables show:
   power-of-two GPU count per instance, and atomesh has neither weighted
   routing nor P-instance affinity. A 6:2 GPU split, 2P1D (P DEP4 + P DEP2 +
   D DEP2, 8 GPUs), was measured and lost: ITL rose to 12 ms and TTFT to 2.9 s.
+
+### Final-code C1024 functional lifecycle validation (2026-12-01)
+
+**PASS_WITH_NOTES**, independently audited. Tested production code:
+`ba3c7f0bda5987e6a9705b9a67d22f32e8699aa6`. This is a functional load/lifecycle
+check, not a new AgentX/SA performance point, an A/B comparison or output-quality
+validation. The historical measurements above remain unchanged.
+
+- Cold-started one P DEP2 and one D DEP4 on six MI355X GPUs, with a fresh
+  128 GiB Mooncake Store, FP8 KV, FP4 index and DSpark 5 using real rejection
+  sampling (no fixed acceptance length). Four separate warmup requests passed.
+  C1024 used fixed seed 42 and mixed real-code 2K/16K/30K inputs; workload SHA256
+  `5131ce91102118d24520597af5c6b18d04b34dfb6e16b6c38bd49036f10f931a`.
+- The 900-second admission window admitted **66,075** normal requests
+  (899.988815 s admission span). All eventually completed HTTP 200 with actual
+  text and completion markers after natural client drain: **0 failures, empty
+  responses or unexpected cancellations**. This does not mean all completed
+  before the 900-second cutoff. Maximum normal E2E was 153.364 s; GPU residence
+  beyond the 301-second queue boundary was not exercised. That boundary is
+  covered separately by the real CPU Scheduler/Store refusal regression.
+- P's two owners simultaneously reached **128/128 actual state slots** in
+  repeated samples, with real queued requests (693 at the observed boundary).
+  All six P/D owner samples remained fresh and the metrics error counter stayed
+  zero. Store completed 1,664 batch puts / 52,247 items, with failure counters zero.
+- **32 deliberate cold >30K nonce disconnects** were checked separately:
+  16 before output and 16 after output, all expected. Before-output alone does
+  not prove cancellation while still queued on P. Sixteen P resources initially
+  remained pinned after cancellation. Within **65.59 s**, three successive fresh,
+  advancing per-owner samples showed actual state/transfer slots, queues,
+  deferred frees, sources, pins, claims and orphan loads all zero. The cleanup
+  delay's per-request cause has not been established; cleanup was not immediate.
+- P/D worker logs had no ERROR/Traceback or actual timeout; workers remained
+  alive after drain. **Router logs contained 103 P HTTP send ERRORs**, one for
+  each of 103 different measured requests; every one ultimately completed
+  HTTP 200 with text and its completion marker through internal recovery.
+  The router has a RetryExecutor path, but these transient sends' root cause is
+  unlocated. With no A/B, they cannot be attributed to or ruled out as caused by
+  this repair. This is successful functional completion with recovery, not
+  error-free dispatch.
+- Tracked production sources were verified unchanged before/after the run;
+  the deployment mount was writable, not an immutable/read-only mount. Models
+  and Store were stopped, then exact lease `Lee0590` (g10 GPUs 0-5) was released.
+
+Source, records, owner samples, logs and release receipt are retained at
+`/share_nfs/models/lirzhang-codex-pr3976-fix-20261201/run-g10-ba3c7f0b-r5`.
+Independent audits include `R5-CLIENT-RECORDS-AUDIT.json`,
+`R5-FINAL-CLIENT-DRAIN-AUDIT.json`, `R5-SAMPLE-AUDIT.json`,
+`R5-ROUTER-ERROR-AUDIT.json` and `R5-SOURCE-FREEZE-AUDIT.json`.
