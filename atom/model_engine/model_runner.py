@@ -1734,11 +1734,23 @@ class ModelRunner:
             logger.info("forward_vars ring: 1 slot (staging reuse gated on its H2D)")
             return
 
-        assert self.enforce_eager, (
+        assert self.enforce_eager or envs.ATOM_PP_CUDAGRAPH, (
             "pipeline_parallel_size > 1 requires eager execution "
             "(--enforce-eager): the forward_vars ring swaps metadata "
-            "buffers per microbatch, which is incompatible with CUDAGraph replay."
+            "buffers per microbatch, so a graph recorded on one slot reads "
+            "the wrong one on replay. ATOM_PP_CUDAGRAPH=1 records one set "
+            "of prefill token graphs per slot instead."
         )
+        if not self.enforce_eager and (
+            self.config.hf_config.architectures[0]
+            not in ("KimiK3ForCausalLM", "KimiK3ForConditionalGeneration")
+            or self.config.tensor_parallel_size != 1
+            or not self.attn_metadata_builder.supports_token_graph
+        ):
+            raise NotImplementedError(
+                "ATOM_PP_CUDAGRAPH requires Kimi-K3 TP1 with supported prefill "
+                "token-graph attention; use --enforce-eager otherwise"
+            )
 
         def _clone_slot(src: dict) -> dict:
             # CpuGpuBuffers are the per-forward staging buffers, and only their
@@ -1870,7 +1882,13 @@ class ModelRunner:
         """
         if len(self._fv_ring) == 1:
             return
-        self._fv_idx = (self._fv_idx + 1) % len(self._fv_ring)
+        self._select_forward_vars((self._fv_idx + 1) % len(self._fv_ring))
+
+    def _select_forward_vars(self, index: int) -> None:
+        """Make ring slot ``index`` the one the next forward stages into and
+        reads (and the token graphs it records or replays,
+        `ForwardContext.token_graph_variant`)."""
+        self._fv_idx = index
         # Select the slot now; _gate_staging_reuse waits on its existing event
         # before any producer writes. Avoid waiting twice on the same event.
         self.forward_vars = self._fv_ring[self._fv_idx]
@@ -1998,6 +2016,23 @@ class ModelRunner:
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         activation_bytes = max(peak - current, 0)
+
+        if self.config.pipeline_parallel_size > 1 and envs.ATOM_PP_CUDAGRAPH:
+            # All slots share copy-in buffers and the graph pool. Reserve a
+            # stage's largest prefill bucket, not the whole model times slots.
+            sizes = [
+                n
+                for n in envs.ATOM_TOKEN_GRAPH_SIZES
+                if 0 < n <= self.warmup_max_tokens()
+            ]
+            overhead = max(
+                int(activation_bytes * 0.2),
+                int(self._token_graph_bytes_per_token() * max(sizes, default=0)),
+            )
+            logger.info(
+                "PP prefill graph memory estimate: %.2fGB", overhead / (1 << 30)
+            )
+            return overhead
 
         # TR_HYBRID pool ~ per_token * Σ(captured running_tokens). per_token from model
         # geometry (hidden*dtype*layers*k), not a magic constant. Under-reserve is
@@ -3114,6 +3149,7 @@ class ModelRunner:
             spec_decode_metadata=spec_decode_metadata,
             ubatch_slices=forward_mode.ubatch_slices,
             ub_tokens_across_dp=sync.ub_tokens_across_dp,
+            token_graph_variant=self._fv_idx,
         )
 
     @h2d_producer("sampling")
@@ -3761,6 +3797,8 @@ class ModelRunner:
                         box.send(
                             model_output.tensors,
                             model_output.tensors["hidden_states"].shape[0],
+                            copy_sources=envs.ATOM_PP_CUDAGRAPH
+                            and not self.enforce_eager,
                         )
                     else:
                         trimmed = (
@@ -3770,10 +3808,16 @@ class ModelRunner:
                         )
                         if self._pp_pending_send:
                             commit_pp_send_work(self._pp_pending_send)
-                        # The relay hands its payload over (and a trimmed bank
-                        # is a fresh tensor): no clone needed.
+                        # Resident aux is reused even for an eager bucket miss;
+                        # NCCL must clone it before a later forward can overwrite it.
+                        owned_aux = (
+                            ()
+                            if self.pp_aux_relay is not None
+                            and self.pp_aux_relay.resident
+                            else (PP_AUX_KEY,)
+                        )
                         self._pp_pending_send = async_send_intermediate_tensors(
-                            model_output, owned=(PP_AUX_KEY, *trimmed)
+                            model_output, owned=(*owned_aux, *trimmed)
                         )
                     hidden_states = None
                 elif self._is_pure_middle_chunk(batch):
@@ -4712,12 +4756,15 @@ class ModelRunner:
         hf = self.config.hf_config
         dtype_bytes = torch.finfo(self.config.torch_dtype).bits // 8
         _LIVE_TENSORS_PER_LAYER = 2.8
-        per_token = (
-            int(hf.hidden_size)
-            * dtype_bytes
-            * int(hf.num_hidden_layers)
-            * _LIVE_TENSORS_PER_LAYER
-        )
+        layers = int(hf.num_hidden_layers)
+        if self.config.pipeline_parallel_size > 1:
+            from atom.models.utils import get_pp_indices
+
+            start, end = get_pp_indices(
+                layers, get_pp_group().rank_in_group, self.config.pipeline_parallel_size
+            )
+            layers = end - start
+        per_token = int(hf.hidden_size) * dtype_bytes * layers * _LIVE_TENSORS_PER_LAYER
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1:
             per_token *= float(dp_size) ** 0.6
@@ -4799,6 +4846,18 @@ class ModelRunner:
         # this deployment can actually schedule (see the bound below).
         self.capture_sizes = self.config.capture_sizes
         self.capture_sizes.sort(reverse=True)
+        pp_graphs = len(self._fv_ring) > 1
+        if pp_graphs:
+            # ATOM_PP_CUDAGRAPH: only prefill token graphs, one set per ring
+            # slot (`_record_tr_graphs`). A decode request graph would need the
+            # same per-slot recording and a static receive buffer; an empty
+            # ladder leaves every decode on the eager path (`ForwardMode`).
+            logger.info(
+                "PP CUDA graphs: recording prefill token graphs for %d "
+                "forward_vars slots; decode runs eagerly.",
+                len(self._fv_ring),
+            )
+            self.capture_sizes = []
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -4844,7 +4903,7 @@ class ModelRunner:
                 max_bs,
                 self.capture_sizes,
             )
-        assert self.capture_sizes, (
+        assert self.capture_sizes or pp_graphs, (
             f"no cudagraph capture sizes left: the scheduler can only reach "
             f"bs <= min(max_num_seqs={max_seq_bs}, "
             f"max_num_batched_tokens={self.config.max_num_batched_tokens} // "
@@ -5110,13 +5169,27 @@ class ModelRunner:
         # delta; the allocated delta is what the graphs pin live).
         _pool_bytes = max(torch.cuda.memory_reserved() - _rsv_before_capture, 0)
         _alloc_bytes = max(torch.cuda.memory_allocated() - _alloc_before_capture, 0)
-        if self.rank == 0:
+        if self.rank == 0 or pp_graphs:
             logger.info(
                 "CUDA graph capture memory: %d graphs | pool(reserved)=%.2fGB "
                 "allocated=%.2fGB",
                 len(self.req_graph.keys()) + len(TokenGraph.captured_sizes()),
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
+            )
+        if pp_graphs:
+            box = self.pp_mailbox
+            logger.info(
+                "PP prefill graphs: stage=%d slots=%d buckets=%s "
+                "max_send_snapshot_bytes=%d; runtime peak must be measured",
+                get_pp_group().rank_in_group,
+                len(self._fv_ring),
+                TokenGraph.captured_sizes("prefill"),
+                (
+                    0
+                    if box is None or not box.send_enabled
+                    else box.snapshot_bytes(box.out_layout.max_rows)
+                ),
             )
 
         # Post-init memory validation
@@ -5150,7 +5223,15 @@ class ModelRunner:
             return
         if self.attn_metadata_builder.supports_token_graph:
             self._record_tr_graphs()
-        self._record_prefill_req_graphs()
+        if len(self._fv_ring) > 1:
+            # A request graph is one whole recording of slot 0's buffers.
+            if self.attn_metadata_builder.prefill_req_graph_sizes:
+                logger.warning(
+                    "PP CUDA graphs: prefill request graphs are not recorded "
+                    "per forward_vars slot; those prefills run eagerly."
+                )
+        else:
+            self._record_prefill_req_graphs()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
@@ -5167,22 +5248,42 @@ class ModelRunner:
         sizes = sorted(
             {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
         )
-        for running_tokens in sizes:
-            # Every rank records this bucket at once and replays it only
-            # together, a decoding rank included (`ForwardMode.
-            # _pad_to_token_graph`), so the recording's collectives -- the
-            # MoE's DP exchange among them -- are sized for every rank at it.
-            self.running_tokens_per_dp_rank.fill(running_tokens)
-            # A fresh step for each pass: a replaying forward spends its
-            # step's indptrs on the tail (`rows_of`).
-            for mode in (None, "record"):
-                self._run_capture_prefill(
-                    *self._build_capture(
-                        builder.build_for_token_graph_capture, running_tokens
-                    ),
-                    mode,
-                )
-            torch.cuda.synchronize()
+        current = self._fv_idx
+        try:
+            for running_tokens in sizes:
+                # Every rank records this bucket at once and replays it only
+                # together, a decoding rank included (`ForwardMode.
+                # _pad_to_token_graph`), so the recording's collectives -- the
+                # MoE's DP exchange among them -- are sized for every rank at it.
+                self.running_tokens_per_dp_rank.fill(running_tokens)
+                # One recording per forward_vars slot: a segment reads the staging
+                # buffers of the slot it was recorded on (the step's
+                # `scheduled_tokens_gpu` among them), and a PP step replays its
+                # own slot's (`ForwardContext.token_graph_variant`). One slot
+                # without PP.
+                for slot in range(len(self._fv_ring)):
+                    self._select_forward_vars(slot)
+                    if slot != current:
+                        self.h2d_owner.begin()
+                        try:
+                            builder.blank_cache_write_targets()
+                            self.h2d_owner.finish()
+                        except BaseException:
+                            self.h2d_owner.fail()
+                            raise
+                    # A fresh step for each pass: a replaying forward spends its
+                    # step's indptrs on the tail (`rows_of`).
+                    for mode in (None, "record"):
+                        self._run_capture_prefill(
+                            *self._build_capture(
+                                builder.build_for_token_graph_capture, running_tokens
+                            ),
+                            mode,
+                        )
+                torch.cuda.synchronize()
+        finally:
+            self._select_forward_vars(current)
+            reset_forward_context()
         if sizes and self.rank == 0:
             logger.info(
                 "Token graphs recorded for prefill buckets %s",
@@ -5251,13 +5352,27 @@ class ModelRunner:
             context=context,
             running_tokens_per_dp_rank=self.running_tokens_per_dp_rank,
             in_hipgraph=True,
+            token_graph_variant=self._fv_idx,
         )
         get_forward_context().tr_graph = mode
         if mode is not None:
             self.h2d_owner.check_sealed()
+        kwargs = {}
+        pp_group = get_pp_group()
+        if pp_group.world_size > 1:
+            # Match run_model's complete K3 call, including optional arguments.
+            kwargs = {"intermediate_tensors": None, "inputs_embeds": None}
+        if pp_group.world_size > 1 and not pp_group.is_first_rank:
+            # What the previous stage hands over; the recording reads its own
+            # copy (`TokenGraph._input`), which a replay copies the received
+            # tensors into.
+            kwargs["intermediate_tensors"] = self.model.make_empty_intermediate_tensors(
+                context.scheduled_tokens, self.config.torch_dtype, self.device
+            )
         self.model(
             self.forward_vars["input_ids"].gpu[: context.scheduled_tokens],
             context.positions,
+            **kwargs,
         )
 
     def _verify_step_lm_head(self, hidden_states: torch.Tensor) -> None:
