@@ -68,7 +68,10 @@ from torch import nn
 from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.kv_transfer.disaggregation import kv_config_has_producer
-from atom.model_ops.dspark_markov_argmax import markov_weights_unsupported
+from atom.model_ops.dspark_markov_argmax import (
+    dspark_markov_argmax_tp,
+    markov_weights_unsupported,
+)
 from atom.model_ops.dspark_markov_stage1 import (
     BLOCK_K,
     BLOCK_V,
@@ -172,6 +175,21 @@ def _window_rows(
     out_lens.sub_(start16, alpha=ASM_PAGE_SIZE)
     start16.add_(row_req, alpha=P)  # each row's first entry in the flat buffer
     torch.index_select(bt16_flat.unfold(0, P, 1), 0, start16, out=out_tables)
+
+
+# The atomic fold wins at small M (launch-bound) and its edge over the two-stage sharded-TP
+# argmax decays as atomic_max contention grows with the row count. Rank-0 M-sweep (node 013,
+# full 7-position block, atomic vs dspark_markov_argmax_tp): -43% at M<=128, -35% @256, -20%
+# @384, -5% @512, tie (crossover) at M~=768, within +/-2-5% beyond. Gate the atomic path to the
+# clear-win region (<= max_num_seqs's default) and fall back to the shared sharded-TP op above it.
+_MARKOV_ATOMIC_MAX_ROWS = 512
+
+
+def _markov_atomic_fits(bs: int) -> bool:
+    """Whether a ``bs``-row block takes the single-launch atomic fold (small M, launch-bound)
+    rather than the two-stage ``dspark_markov_argmax_tp`` fallback (large M, atomic contention).
+    """
+    return bs <= _MARKOV_ATOMIC_MAX_ROWS
 
 
 # The sharded greedy Markov block below (`_markov_step_atomic` / `_markov_last_atomic` /
@@ -709,7 +727,24 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         tp_group = get_tp_group()
         w1, w2 = markov.markov_w1.weight, markov.markov_w2.weight
         out_ids = anchor_ids.new_empty(bs, num_draft)
-        self._markov_atomic(base_logits, anchor_ids, w1, w2, out_ids, head, tp_group)
+        if _markov_atomic_fits(bs):
+            self._markov_atomic(
+                base_logits, anchor_ids, w1, w2, out_ids, head, tp_group
+            )
+        else:
+            # Past the atomic win region: the shared two-stage sharded-TP argmax, same ids,
+            # no atomic_max contention (per-position, as DeepseekV41DSpark does).
+            for k in range(num_draft):
+                dspark_markov_argmax_tp(
+                    base_logits[:, k],
+                    anchor_ids if k == 0 else out_ids[:, k - 1],
+                    w1,
+                    w2,
+                    out_ids[:, k],
+                    head.vocab_start_idx,
+                    tp_group,
+                    use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+                )
         return out_ids, None
 
     def _markov_atomic(self, base_logits, anchor_ids, w1, w2, out_ids, head, tp_group):

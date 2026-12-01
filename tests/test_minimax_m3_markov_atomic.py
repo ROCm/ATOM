@@ -194,3 +194,19 @@ def test_sharded_head_dispatch_layout(monkeypatch):
         out, _whole_vocab_ids(base, anchors, w1, w2), atol=0, rtol=0
     )
     assert bool((model._mk_packed == EMPTY).all())
+
+
+def test_markov_bs_gate_dispatch():
+    """The bs gate: the single-launch atomic fold runs at M <= the gate, and the
+    two-stage sharded-TP argmax (`dspark_markov_argmax_tp`) takes over above it."""
+    from atom.models.minimax_m3.dspark import (
+        _MARKOV_ATOMIC_MAX_ROWS,
+        _markov_atomic_fits,
+    )
+
+    assert _MARKOV_ATOMIC_MAX_ROWS == 512
+    assert _markov_atomic_fits(1)
+    assert _markov_atomic_fits(128)
+    assert _markov_atomic_fits(_MARKOV_ATOMIC_MAX_ROWS)
+    assert not _markov_atomic_fits(_MARKOV_ATOMIC_MAX_ROWS + 1)
+    assert not _markov_atomic_fits(2048)
