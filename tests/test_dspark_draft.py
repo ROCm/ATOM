@@ -105,10 +105,9 @@ def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     assert md.dspark_ctx_rows.tolist() == [n for n in lens for _ in range(heads)]
 
 
-@pytest.mark.parametrize("tp", [1, 2, 3])
-def test_minimax_m31_dspark_refuses_tp_below_its_kv_heads(monkeypatch, tp):
-    """Until the several-KV-heads tables run on a GPU, the draft needs one KV
-    head per rank (TP >= 4); a P/D producer, which never drafts, is exempt."""
+@pytest.mark.parametrize("tp", [2, 3])
+def test_minimax_m31_dspark_refuses_the_untested_tps(monkeypatch, tp):
+    """The draft runs at TP1 (all 4 KV heads on the rank) or TP >= 4 (one)."""
     from aiter_stub import atom_without_aiter
 
     config = types.SimpleNamespace(num_attention_heads=48, num_key_value_heads=4)
@@ -117,13 +116,10 @@ def test_minimax_m31_dspark_refuses_tp_below_its_kv_heads(monkeypatch, tp):
         monkeypatch.setattr(
             m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp
         )
-        with pytest.raises(ValueError, match=f"needs TP >= 4 .*; got TP {tp}"):
-            m3_dspark.M3DSparkAttention(
-                types.SimpleNamespace(kv_transfer_config={}),
-                config,
-                None,
-                layer_num=0,
-            )
+        with pytest.raises(
+            ValueError, match=f"TP1 and at TP >= its 4 KV heads; got TP {tp}"
+        ):
+            m3_dspark.M3DSparkAttention(None, config, None, layer_num=0)
 
 
 # ---- the base draft's defaults --------------------------------------------

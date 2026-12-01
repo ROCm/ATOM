@@ -2868,9 +2868,9 @@ def test_window_rows_start_each_row_at_its_own_window(window):
         assert tables[row].tolist() == list(range(first, first + P))
 
 
-def test_minimax_m31_dspark_producer_holds_every_kv_head(monkeypatch):
-    """A TP1 P/D producer builds the draft with all 4 KV heads (block tables
-    for several KV heads a rank: `test_dspark_draft.py`)."""
+def test_minimax_m31_dspark_holds_every_kv_head_at_tp1(monkeypatch):
+    """At TP1 the draft is built with all 4 KV heads (its block tables:
+    `test_dspark_draft.py`)."""
     import atom.models.minimax_m3.dspark as m3_dspark
 
     monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -2885,9 +2885,7 @@ def test_minimax_m31_dspark_producer_holds_every_kv_head(monkeypatch):
         max_position_embeddings=4096,
         rope_theta=5e6,
     )
-    atom_config = types.SimpleNamespace(
-        kv_transfer_config={"kv_role": "kv_producer"}, kv_cache_dtype="fp8"
-    )
+    atom_config = types.SimpleNamespace(kv_cache_dtype="fp8")
     attn = m3_dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
     assert attn.num_kv_heads == 4
 

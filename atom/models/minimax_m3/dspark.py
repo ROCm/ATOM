@@ -34,11 +34,10 @@ through the per-row ASM / Gluon decode the target's sparse layers run and a
 page-16 table ``prepare_paged_block`` builds outside the graph; the block's own K/V
 are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
-captured like the other drafts. The per-row decode takes one KV head a row; a
-rank that holds several decodes each block position as one row per KV head.
-Until that runs on a GPU, the draft needs TP >= its KV head count (4); a P/D
-producer only writes context K/V, so it may hold several (all four on a TP1 PP
-stage).
+captured like the other drafts. The per-row decode takes one KV head a row: a
+rank that holds several (all 4 at TP1, e.g. under DP + EP) decodes each block
+position as one row per KV head. The draft runs at TP1 or TP >= 4; TP2 and TP3
+are refused.
 
 Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
   language_model.model.dspark.fc.weight                       [6144, 5 * 6144]
@@ -62,7 +61,6 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 
 from atom.config import QuantizationConfig
-from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.layernorm import GemmaRMSNorm
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -174,14 +172,10 @@ class M3DSparkAttention(nn.Module):
                 f"DSpark draft has {self.total_num_heads} attention heads, which "
                 f"is not divisible by TP size {tp_size}."
             )
-        # A P/D producer never runs the block pass
-        # (`Drafter.context_kv_only`); it only writes context K/V.
-        producer = kv_config_has_producer(atom_config.kv_transfer_config)
-        if self.total_num_kv_heads > tp_size and not producer:
+        if 1 < tp_size < self.total_num_kv_heads:
             raise ValueError(
-                "The MiniMax-M3.1 DSpark draft is tested with one KV head per "
-                f"rank, so it needs TP >= {self.total_num_kv_heads} (its KV head "
-                f"count); got TP {tp_size}."
+                "The MiniMax-M3.1 DSpark draft is tested at TP1 and at TP >= its "
+                f"{self.total_num_kv_heads} KV heads; got TP {tp_size}."
             )
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
@@ -438,8 +432,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             ]
         )
         self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        # KV heads a rank holds: 1 at TP >= the KV head count, several on a
-        # P/D producer below it.
+        # KV heads a rank holds: 1 at TP >= the KV head count, all of them at TP1.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
         # 0 or absent: every block row attends the whole context.
