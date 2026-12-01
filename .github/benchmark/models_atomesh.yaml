@@ -1811,6 +1811,7 @@ models:
       task: gsm8k
       fewshot: 3
       limit: null
+      threshold: 0.90
 
   MiniMax-M3-MXFP4:
     backend: atom
