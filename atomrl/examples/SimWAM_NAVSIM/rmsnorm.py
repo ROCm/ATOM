@@ -20,17 +20,32 @@ def _is_cuda(x) -> bool:
 
 
 class _CKRMSNorm(torch.autograd.Function):
-    """AITER ``rms_norm`` forward; the backward is the RMSNorm formula in fp32."""
+    """AITER ``rms_norm`` forward; the backward is the RMSNorm formula in fp32, or AITER's
+    Triton ``rms_norm_backward`` when ``triton_backward`` and the weight needs no gradient.
+    """
 
     @staticmethod
-    def forward(ctx, x, weight, eps, fn):
+    def forward(ctx, x, weight, eps, fn, triton_backward):
         ctx.save_for_backward(x, weight)
         ctx.eps = eps
+        ctx.triton_backward = triton_backward
         return fn(x, weight, eps)
 
     @staticmethod
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
+        if ctx.triton_backward and not ctx.needs_input_grad[1]:
+            from aiter.ops.triton.normalization.rmsnorm import rms_norm_backward
+
+            n = x.shape[-1]
+            dx, _ = rms_norm_backward(
+                grad.reshape(-1, n),
+                x.reshape(-1, n),
+                weight,
+                ctx.eps,
+                need_weight_grad=False,
+            )
+            return dx.view(x.shape), None, None, None, None
         xf = x.float()
         gw = grad.float() * weight.float()
         r = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + ctx.eps)
@@ -43,10 +58,10 @@ class _CKRMSNorm(torch.autograd.Function):
                 .sum(dim=0)
                 .to(weight.dtype)
             )
-        return dx.to(x.dtype), dw, None, None
+        return dx.to(x.dtype), dw, None, None, None
 
 
-def patch_rmsnorm_class(cls, widths=None) -> bool:
+def patch_rmsnorm_class(cls, widths=None, triton_backward=False) -> bool:
     """Route ``cls.forward`` (an RMSNorm with ``weight`` and ``eps``) to AITER's ``rms_norm``.
 
     For models whose RMSNorm class only the caller knows; ``widths`` limits the route to
@@ -55,7 +70,8 @@ def patch_rmsnorm_class(cls, widths=None) -> bool:
     HIP kernel and any other rank to a slower generic one. The kernel normalizes and
     multiplies by the weight in one pass without the bf16 rounding in between, so it is
     not bit-identical to the eager formula. It has no backward: grad-enabled calls
-    compute the gradients from the formula in fp32.
+    compute the gradients from the formula in fp32, or with ``triton_backward`` the input
+    gradient with AITER's Triton ``rms_norm_backward``.
     Returns False if ``cls`` was already patched.
     """
     if getattr(cls.forward, "_lumen_ck_rmsnorm", False):
@@ -80,7 +96,9 @@ def patch_rmsnorm_class(cls, widths=None) -> bool:
         shape = x.shape
         rows = x.contiguous().view(-1, shape[-1])
         if torch.is_grad_enabled() and (x.requires_grad or self.weight.requires_grad):
-            y = _CKRMSNorm.apply(rows, self.weight, float(self.eps), state["rms"])
+            y = _CKRMSNorm.apply(
+                rows, self.weight, float(self.eps), state["rms"], triton_backward
+            )
         else:
             y = state["rms"](rows, self.weight, float(self.eps))
         return y.view(shape)
