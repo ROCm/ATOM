@@ -22,6 +22,16 @@ from atom.model_ops.engram.host import EngramHost, EngramPrefetcher, EngramReque
 from atom.utils import CpuGpuBuffer, envs
 
 
+
+def _custom_gather_ok(group) -> bool:
+    """Whether the TP group's custom all-gather can run: its custom-allreduce communicator exists, is enabled and has the
+    gather kernel. A group that spans hosts (TP8 over two trays) has the custom communicator disabled: the plain
+    gather runs there."""
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
+
+
 class EngramUva:
     """Hash on the device, read the rows over the bus, reassemble across TP.
 
@@ -145,7 +155,7 @@ class EngramUva:
                 # Rank-major concatenation puts head `h` back at column
                 # `h * head_dim`, so the result needs no transpose; the trailing
                 # columns are the padding an indivisible head count leaves.
-                out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+                out = host._tp_group.all_gather(out, use_custom=_custom_gather_ok(host._tp_group), dim=1)
                 out = out[:, : host.embed_width]
             buffer.gpu[:rows].copy_(out)
             if staged > rows:

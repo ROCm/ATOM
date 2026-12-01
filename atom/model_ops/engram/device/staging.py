@@ -43,6 +43,16 @@ def _expandable_segments() -> bool:
 
 
 @dataclass(frozen=True)
+
+def _custom_gather_ok(group) -> bool:
+    """Whether the TP group's custom all-gather can run: its custom-allreduce communicator exists, is enabled and has the
+    gather kernel. A group that spans hosts (TP8 over two trays) has the custom communicator disabled: the plain
+    gather runs there."""
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
+
+
 class EngramStep:
     """One forward's Engram inputs at fixed addresses, its full width.
 
@@ -294,7 +304,7 @@ class EngramStaging:
         torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
-            out = host._tp_group.all_gather(out, use_custom=True, dim=1)
+            out = host._tp_group.all_gather(out, use_custom=_custom_gather_ok(host._tp_group), dim=1)
             out = out[:, : host.embed_width]
             host.buffers[layer].gpu[:width].copy_(out)
 

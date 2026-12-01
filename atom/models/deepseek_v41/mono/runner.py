@@ -94,6 +94,16 @@ from atom.mono.runtime.widths import WidthBuilds
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
+
+def _custom_gather_ok(group) -> bool:
+    """Whether the TP group's custom all-gather can run: its custom-allreduce communicator exists, is enabled and has the
+    gather kernel. A group that spans hosts (TP8 over two trays) has the custom communicator disabled: the plain
+    gather runs there."""
+    dc = getattr(group, "device_communicator", None)
+    ca = getattr(dc, "ca_comm", None)
+    return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
+
+
 logger = logging.getLogger("atom")
 
 # token parallel from this many rows (and a multiple of the TP size), by TP
@@ -1234,7 +1244,7 @@ class V41MonoDecodeRunner:
         lo = self.rank * n
         taps = [buf[lo : lo + n] for buf in self.aux.buffers]
         mine = torch.stack([hidden[0, lo : lo + n], *taps], dim=1)
-        every = get_tp_group().all_gather(mine, use_custom=True, dim=0)
+        every = get_tp_group().all_gather(mine, use_custom=_custom_gather_ok(get_tp_group()), dim=0)
         for k, buf in enumerate(self.aux.buffers):
             buf[:rows].copy_(every[:, k + 1])
         return self.hidden_out[:rows].copy_(every[:, 0]).unsqueeze(0)
