@@ -1205,10 +1205,31 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             for expert in experts:
                 self._sync.credit_part(buffer, expert, range(buffer.shape[0]))
 
+    def _refresh_derived_weights(self) -> None:
+        """Let each module that keeps a copy derived from its weights at load
+        rebuild it (``refresh_derived_weights``), now that the sync's writes
+        are all in and laid out.
+
+        Every such module, whether this sync wrote to it or not: which weights
+        a copy reads is the module's to know. The copy is rewritten in place,
+        so the last step's graph replays still reading it are waited for.
+        """
+        refresh = [
+            module.refresh_derived_weights
+            for module in self._sync_target_model().modules()
+            if callable(getattr(module, "refresh_derived_weights", None))
+        ]
+        if not refresh:
+            return
+        _synchronize(self.device)
+        for hook in refresh:
+            hook()
+
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
 
-        Relays out its experts, drops the KV computed with the old weights,
+        Relays out its experts, refreshes the copies modules derived from their
+        weights, drops the KV computed with the old weights,
         and waits for its writes: FINISH lets a forward run next, perhaps on
         another stream. A fused FP8 parameter some shards of which never came
         was not written at all, so the sync fails.
@@ -1220,6 +1241,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """
         sync = self._sync
         self._relayout_rewritten_experts()
+        self._refresh_derived_weights()
         if clear_kv_cache:
             self.clear_kv_cache()
         unwritten = sorted(self._packed_weight_accum)

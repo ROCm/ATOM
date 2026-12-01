@@ -67,6 +67,8 @@ _ENV_VARS = (
     "ATOM_MHC_USE_BF16",
     "ATOM_MLA_ABSORB_BF16",
     "ATOM_USE_TRITON_MXFP4_BMM",
+    # Whether a Qwen3.8 hyper-connection keeps an interleaved up weight.
+    "ATOM_QWEN38_HC_SILU_UP_MIX",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
     # Whether loading realigns a fused norm's quantization to the layer after.
