@@ -475,7 +475,8 @@ class MoRIIOConnector(KVConnectorBase):
     def _register_pages(
         self, kv_caches: dict[str, Any], transfer_tensors: Any, num_blocks: int | None
     ) -> None:
-        """Register every PAGE region as one fabric buffer and start the listener.
+        """Register every PAGE and SLOT region as one fabric buffer and start the
+        listener.
 
         The regions all live in the paged KV pool (`kv_pool_memory`), which
         is registered once; each region is then addressed by its offset in the
@@ -495,15 +496,18 @@ class MoRIIOConnector(KVConnectorBase):
             or tt.swa_block_regions
         ):
             raise NotImplementedError(
-                "moriio_backend fabric moves PAGE regions only, and this model "
-                "also keeps per-request state"
+                "moriio_backend fabric moves PAGE and slot_regions only, and this "
+                "model also keeps per-request state outside them"
             )
         regions = [page.region for page in pages]
-        if any(region.reverse_indexed for region in regions):
+        # A request's STATE slot (DeepSeek-V4.1): one unit per region, moved
+        # from the producer's slot to the consumer's in the same batch.
+        slots = list(tt.slot_regions)
+        if any(region.reverse_indexed for region in regions + slots):
             raise NotImplementedError(
-                "moriio_backend fabric addresses PAGE blocks forward only"
+                "moriio_backend fabric addresses PAGE blocks and slots forward only"
             )
-        base, size = pool_span([(r.base_addr, r.total_bytes) for r in regions])
+        base, size = pool_span([(r.base_addr, r.total_bytes) for r in regions + slots])
         view = pages[0].view
         if view is not None and view.device.index is not None:
             device_id = view.device.index
@@ -522,11 +526,16 @@ class MoRIIOConnector(KVConnectorBase):
                 "memory"
             )
         self._page_desc = desc
+        # PAGE regions first, then SLOT regions: `_page_views` and the verify
+        # digests index the PAGE ones by position.
         self._page_regions = [
             _Region.of(f"page.{i}.{r.semantic_role}", "page", r)
             for i, r in enumerate(regions)
+        ] + [
+            _Region.of(f"slot.{i}.{r.semantic_role}", "slot", r)
+            for i, r in enumerate(slots)
         ]
-        self._page_offsets = [int(r.base_addr) - base for r in regions]
+        self._page_offsets = [int(r.base_addr) - base for r in regions + slots]
         views = [page.view for page in pages]
         self._page_views = views if all(v is not None for v in views) else None
         if self._verify_kv and self._page_views is None:
@@ -543,10 +552,13 @@ class MoRIIOConnector(KVConnectorBase):
         self.num_blocks = int(num_blocks or tt.num_blocks)
         self.block_len = self.kv_cache_block_size
         logger.info(
-            "MoRIIO fabric: registered %d PAGE regions (%d B per block) as one "
-            "buffer of %.2f GiB at %#x, %d blocks, vPOD %d",
+            "MoRIIO fabric: registered %d PAGE regions (%d B per block) and %d "
+            "SLOT regions (%d B per slot) as one buffer of %.2f GiB at %#x, %d "
+            "blocks, vPOD %d",
             len(regions),
-            sum(r.unit for r in self._page_regions),
+            sum(r.unit for r in self._page_regions if r.kind == "page"),
+            len(slots),
+            sum(r.unit for r in self._page_regions if r.kind == "slot"),
             size / (1 << 30),
             base,
             self.num_blocks,
@@ -927,6 +939,8 @@ class MoRIIOConnector(KVConnectorBase):
                 remote_handshake_port=meta.remote_handshake_port,
                 remote_dp_rank=meta.remote_dp_rank,
                 remote_tp_size=int(meta.tp_size or 0),
+                local_slot_index=int(getattr(meta, "local_slot_index", -1)),
+                remote_slot_index=int(getattr(meta, "remote_slot_index", -1)),
             )
         except Exception:
             # This runs on the worker's busy_loop, so letting this escape
@@ -1028,6 +1042,22 @@ class MoRIIOConnector(KVConnectorBase):
                 )
                 self._fail_before_transfer(req_id, meta)
                 return
+        elif (
+            self.use_fabric
+            and any(r.kind == "slot" for r in self._page_regions)
+            and (src_slot < 0 or dst_slot < 0)
+        ):
+            # The PAGE units alone would land, and decode would resume from
+            # whatever the destination STATE slot last held.
+            logger.error(
+                "req %s: the fabric layout carries a STATE slot, but the transfer "
+                "names slot %d -> %d; refusing to move the KV without it",
+                req_id,
+                src_slot,
+                dst_slot,
+            )
+            self._fail_before_transfer(req_id, meta)
+            return
         elif self._state_tensors and (src_slot < 0 or dst_slot < 0):
             # The KV alone would land, and decode would resume the recurrent
             # state from whatever its slot last held.
@@ -1340,9 +1370,13 @@ class MoRIIOConnector(KVConnectorBase):
         remote_regions: list[_Region],
         remote_offsets: list[int],
         into_remote: bool,
+        local_slot: int = -1,
+        remote_slot: int = -1,
     ) -> tuple[list[int], list[int], list[int]]:
         """Pool-relative (local offsets, remote offsets, sizes) of one request,
-        read into the local blocks or written into the remote ones."""
+        read into the local blocks or written into the remote ones. A SLOT
+        region moves its one unit from ``local_slot`` to ``remote_slot`` (or
+        back, for a read); `_Region.offset` refuses a slot of -1."""
         written = remote_block_ids if into_remote else local_block_ids
         repeated = repeated_blocks(written)
         if repeated:
@@ -1357,7 +1391,12 @@ class MoRIIOConnector(KVConnectorBase):
         for local, peer, l_base, r_base in zip(
             self._page_regions, remote_regions, self._page_offsets, remote_offsets
         ):
-            for lb, rb in zip(local_block_ids, remote_block_ids):
+            pairs = (
+                [(local_slot, remote_slot)]
+                if local.kind == "slot"
+                else zip(local_block_ids, remote_block_ids)
+            )
+            for lb, rb in pairs:
                 local_offs.append(l_base + local.offset(lb))
                 remote_offs.append(r_base + peer.offset(rb))
                 sizes.append(local.unit)
@@ -1371,10 +1410,17 @@ class MoRIIOConnector(KVConnectorBase):
     def _write_pages(
         self, request: dict[str, Any], engine_id: str, src: list[int], dst: list[int]
     ) -> list[Any]:
-        """Push every PAGE region's source blocks into the consumer's, as one batch."""
+        """Push every PAGE region's source blocks (and every SLOT region's
+        source slot) into the consumer's, as one batch."""
         session, regions, offsets = self._get_or_build_page_session(engine_id)
         l_offs, r_offs, sizes = self._page_batch(
-            src, dst, regions, offsets, into_remote=True
+            src,
+            dst,
+            regions,
+            offsets,
+            into_remote=True,
+            local_slot=int(request.get("src_slot_index", -1)),
+            remote_slot=int(request.get("dst_slot_index", -1)),
         )
         if self._verify_kv:
             request["page_digests"] = self._page_digests(src)
@@ -1582,6 +1628,8 @@ class MoRIIOConnector(KVConnectorBase):
         remote_handshake_port: int,
         remote_dp_rank: int = 0,
         remote_tp_size: int = 0,
+        local_slot_index: int = -1,
+        remote_slot_index: int = -1,
     ) -> None:
         """Issue the reads for all layers of a single request.
 
@@ -1640,6 +1688,8 @@ class MoRIIOConnector(KVConnectorBase):
                 regions,
                 offsets,
                 into_remote=False,
+                local_slot=local_slot_index,
+                remote_slot=remote_slot_index,
             )
             posted = time.monotonic()
             status = self.moriio_wrapper.read_remote_data(
