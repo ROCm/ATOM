@@ -860,6 +860,7 @@ def sparse_attn_v4_paged_2src(
     q_rope: torch.Tensor | None = None,
     k_packed: torch.Tensor | None = None,
     k_rope: torch.Tensor | None = None,
+    quant: dict | None = None,
     prefix: str = "",
 ) -> torch.Tensor:
     """Sparse attention over two KV sources (paged unified_kv + flat kv),
@@ -897,9 +898,15 @@ def sparse_attn_v4_paged_2src(
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
       k_packed / k_rope: fp8 2buff extend K ([T, 512] fp8 / [T, 64] bf16, or the
         [T, 1, *] views produced by the quant kernel — flattened here).
+      quant:             optional keywords for the fused epilogue of
+        ``mla_sparse_prefill_fp8_asm``: ``out`` (fp8), ``out_scale``,
+        ``positions``, ``cos_cache`` and ``sin_cache``. The ASM route passes them
+        in place of ``out`` and returns that fp8 ``out``. Other routes ignore
+        ``quant`` and return bf16.
 
     Returns:
-      out: [T, H, D] bf16.
+      out: [T, H, D] bf16, or the fp8 ``quant["out"]`` when the ASM route used
+        ``quant``.
     """
     if out is not None and not out.is_contiguous():
         raise ValueError("prefill output must be contiguous")
@@ -933,6 +940,8 @@ def sparse_attn_v4_paged_2src(
             and q_packed.shape[1] == _PREFILL_ASM_HEADS
         ):
             try:
+                if quant is not None:
+                    return mla_sparse_prefill_fp8_asm(*args, **quant)
                 return mla_sparse_prefill_fp8_asm(*args, out=out)
             except RuntimeError:
                 # The ASM path has stricter runtime dtype/shape constraints;
