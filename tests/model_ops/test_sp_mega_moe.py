@@ -523,6 +523,7 @@ def test_uneven_steps_pad_into_one_persistent_buffer(monkeypatch):
 
     monkeypatch.setattr(aiter, "topk_gating", Mock(), raising=False)
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     seen = []
 
     def launch(hidden, weights, ids, out=None):
