@@ -9,6 +9,12 @@ import types
 import pytest
 import torch
 
+if not torch.cuda.is_available():
+    pytest.skip(
+        "atom.model_ops.layernorm imports aiter/triton, which needs a ROCm device",
+        allow_module_level=True,
+    )
+
 import atom.model_ops.layernorm as ln
 
 
