@@ -10,6 +10,7 @@ from typing_extensions import Self
 
 from atom.distributed.group_agreement import group_agree
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.hip_fabric import FabricRuntime, choose_transport
 from atom.mono.runtime.hip_ipc import (
     close_ipc_handle,
     get_allocation_base,
@@ -131,7 +132,8 @@ class PeerView:
     """
 
     def __init__(self, make_local, rank: int = 0, npes: int = 1, group=None,
-                 what: str = "peer memory"):  # fmt: skip
+                 what: str = "peer memory", transport: str | None = None,
+                 fabric_nbytes: int | None = None):  # fmt: skip
         if not 0 <= rank < npes:
             raise ValueError(f"rank must be in [0, {npes}), got {rank}")
         self.rank = rank
@@ -140,11 +142,20 @@ class PeerView:
         self.device = torch.device("cuda", torch.cuda.current_device())
         device = self.device
         self._remote_bases: list[int] = []
+        self._remote_maps: list = []
         self._safety_barrier_complete = False
+        # one host (every smaller group than this host's GPU count): HIP IPC, unchanged; a group that cannot fit on one
+        # host (TP8 over two 4-GPU trays): fabric handles (``hip_fabric``)
+        self.transport = choose_transport(npes, torch.cuda.device_count(), transport) if npes > 1 else "ipc"
+        if self.transport == "fabric" and fabric_nbytes is None:
+            raise ValueError("a fabric peer group needs fabric_nbytes (the size of the allocation each rank exports)")
+        self._fabric = FabricRuntime() if self.transport == "fabric" else None
 
         if npes == 1:
             self.local_address = make_local()
             addresses = [self.local_address]
+        elif self.transport == "fabric":
+            addresses = self._exchange_fabric(rank, npes, group, what, fabric_nbytes)
         else:
             import torch.distributed as dist
 
@@ -209,6 +220,54 @@ class PeerView:
             dist.barrier(group=group)
         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
 
+    def _exchange_fabric(self, rank, npes, group, what, nbytes):
+        """Fabric version of the exchange: every rank allocates and exports one fabric allocation of ``nbytes``, the
+        (handle, size) pairs are gathered over ``group`` (a gloo group works across hosts), every rank maps every
+        peer's. The same failure protocol as the HIP IPC path: a failed allocation / export / mapping on any rank is
+        reported to all of them and raises ``MonoUnsupported`` on all (mono is disabled, not the server)."""
+        import torch.distributed as dist
+
+        fabric = self._fabric
+        local_error, mine = None, None
+        try:
+            self._local_map = fabric.allocate(nbytes)
+            self.local_address = self._local_map.va
+            mine = (fabric.export_handle(self._local_map), self._local_map.size)
+        except Exception as error:  # noqa: BLE001 - reported to every rank below
+            local_error = f"{type(error).__name__}: {error}"
+        readiness = [None] * npes
+        dist.all_gather_object(readiness, (local_error, mine), group=group)
+        failed = [(peer, status[0]) for peer, status in enumerate(readiness) if status[0] is not None]
+        if failed:
+            detail = "; ".join(f"rank {peer}: {error}" for peer, error in failed)
+            raise MonoUnsupported(f"{what} fabric allocation/export failed: {detail}")
+        addresses, open_error = [], None
+        for peer_rank, (_, peer) in enumerate(readiness):
+            if peer_rank == rank:
+                addresses.append(self.local_address)
+                continue
+            try:
+                mapping = fabric.open_handle(peer[0], peer[1])
+                self._remote_maps.append(mapping)
+                addresses.append(mapping.va)
+            except Exception as error:  # noqa: BLE001 - reported to every rank below
+                open_error = f"{type(error).__name__}: {error}"
+                break
+        open_status = [None] * npes
+        dist.all_gather_object(open_status, open_error, group=group)
+        failed = [(peer, error) for peer, error in enumerate(open_status) if error is not None]
+        if failed:
+            for mapping in self._remote_maps:
+                try:
+                    fabric.close_mapping(mapping)
+                except Exception:  # noqa: BLE001,S110 - best-effort unwind
+                    pass
+            self._remote_maps.clear()
+            detail = "; ".join(f"rank {peer}: {error}" for peer, error in failed)
+            raise MonoUnsupported(f"{what} fabric open failed: {detail}")
+        dist.barrier(group=group)
+        return addresses
+
     def close(self) -> None:
         """Synchronize every rank, then close remote mappings.
 
@@ -238,6 +297,16 @@ class PeerView:
                 if first_error is None:
                     first_error = exc
         self._remote_bases = failed
+        failed_maps = []
+        for mapping in self._remote_maps:
+            try:
+                self._fabric.close_mapping(mapping)
+            # every mapping is closed, then the first error raised
+            except Exception as exc:  # noqa: BLE001
+                failed_maps.append(mapping)
+                if first_error is None:
+                    first_error = exc
+        self._remote_maps = failed_maps
         if first_error is not None:
             raise first_error
 
@@ -263,6 +332,7 @@ class SymmetricPeerBuffer(PeerView):
         npes: int = 1,
         group=None,
         fine_grained: bool = False,
+        transport: str | None = None,
     ):
         if nbytes <= 0:
             raise ValueError(f"nbytes must be positive, got {nbytes}")
@@ -274,4 +344,11 @@ class SymmetricPeerBuffer(PeerView):
             )
             return self.storage.data_ptr()
 
-        super().__init__(allocate, rank, npes, group, "symmetric peer")
+        super().__init__(
+            allocate, rank, npes, group, "symmetric peer", transport=transport, fabric_nbytes=nbytes
+        )
+        if self.transport == "fabric":
+            # the group spans hosts: the buffer is this rank's fabric allocation (``fine_grained`` is the HIP IPC path's
+            # allocation flavour; the fabric allocation type is ``hip_fabric.ALLOC_TYPE_*``, measured on e17)
+            device = torch.device("cuda", torch.cuda.current_device())
+            self.storage = torch.as_tensor(DeviceBytes(self.local_address, nbytes), device=device)
