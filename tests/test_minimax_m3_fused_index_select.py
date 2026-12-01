@@ -9,14 +9,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from import_guard import skip_if_dependency_missing
+from aiter_stub import atom_without_aiter
 
-try:
-    from atom.model_ops import attention_mha
-    from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
-    from atom.model_ops.minimax_m3 import index_topk
-except ImportError as exc:  # no aiter on a CPU-only runner
-    skip_if_dependency_missing(exc, "atom.model_ops.attention_mha")
+
+@pytest.fixture(scope="module")
+def m():
+    """The modules under test; on a host without a usable AITER (the CPU job)
+    against its stand-ins, kept for the module's tests."""
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            attention_mha=load("atom.model_ops.attention_mha"),
+            index_topk=load("atom.model_ops.minimax_m3.index_topk"),
+        )
 
 
 def _impl(**kw):
@@ -40,16 +44,18 @@ def _md(nvfp4=True, scorer=True):
 
 
 @pytest.fixture
-def aiter_with_select(monkeypatch):
-    monkeypatch.setattr(attention_mha, "FP4_CACHE_DTYPES", ("fp4", "nvfp4"))
+def aiter_with_select(monkeypatch, m):
+    monkeypatch.setattr(m.attention_mha, "FP4_CACHE_DTYPES", ("fp4", "nvfp4"))
 
 
-def _call(impl, rows, md):
-    return SparseMHAPagedAttentionImpl._fused_index_select(impl, rows, md)
+def _call(m, impl, rows, md):
+    return m.attention_mha.SparseMHAPagedAttentionImpl._fused_index_select(
+        impl, rows, md
+    )
 
 
-def test_taken(aiter_with_select):
-    assert _call(_impl(), 64, _md())
+def test_taken(aiter_with_select, m):
+    assert _call(m, _impl(), 64, _md())
 
 
 @pytest.mark.parametrize(
@@ -64,14 +70,14 @@ def test_taken(aiter_with_select):
         ({}, {}, 512),
     ],
 )
-def test_refused(aiter_with_select, impl_kw, md_kw, rows):
-    assert not _call(_impl(**impl_kw), rows, _md(**md_kw))
+def test_refused(aiter_with_select, m, impl_kw, md_kw, rows):
+    assert not _call(m, _impl(**impl_kw), rows, _md(**md_kw))
 
 
-def _sparse_decode_layer(*, skip_index_topk):
+def _sparse_decode_layer(m, *, skip_index_topk):
     """A minimal ``SparseMHAPagedAttentionImpl`` for ``_sparse_decode``, NVFP4 / fused
     index select configured, no GPU op bound beyond what each test monkeypatches."""
-    layer = object.__new__(SparseMHAPagedAttentionImpl)
+    layer = object.__new__(m.attention_mha.SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(layer)
     layer.kv_cache_dtype = layer.index_cache_dtype = "nvfp4"
     layer.indexer_cp_group = None
@@ -100,7 +106,7 @@ def _sparse_decode_ctx(rows):
 
 
 def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
-    monkeypatch,
+    monkeypatch, m
 ):
     """``_sparse_decode`` end to end with fusion taken: the Triton/aiter selector
     (``minimax_m3_index_topk_decode``) never runs, the scorer's output reaches
@@ -127,13 +133,13 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
         topk_idx.fill_(5)  # the kernel's own selection, written back for skip layers
         out.fill_(1)
 
-    monkeypatch.setattr(index_topk, "minimax_m3_index_score_decode", score_decode)
-    monkeypatch.setattr(index_topk, "minimax_m3_index_topk_decode", select_decode)
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_score_decode", score_decode)
+    monkeypatch.setattr(m.index_topk, "minimax_m3_index_topk_decode", select_decode)
 
     ctx = _sparse_decode_ctx(rows)
     q = torch.zeros(rows, heads, 8)
 
-    producer = _sparse_decode_layer(skip_index_topk=False)
+    producer = _sparse_decode_layer(m, skip_index_topk=False)
     producer._sparse_pa_nvfp4_decode = attend
     producer._index_q = torch.zeros(rows, heads, 8)
     # _sparse_decode clears `_index_q` to None at the end (the producer's own cue that
@@ -152,7 +158,7 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
     cached_topk_idx = state["topk"]["value"][0]
     assert bool((cached_topk_idx == 5).all())  # attention's write-back, not garbage
 
-    consumer = _sparse_decode_layer(skip_index_topk=True)
+    consumer = _sparse_decode_layer(m, skip_index_topk=True)
 
     def attend_consumer(
         q, k_cache, topk_idx, block_table, seq_lens, scale, *, out, **kw

@@ -1758,6 +1758,25 @@ def _triton_decode_score(
     return score
 
 
+def _check_uniform_decode(
+    idx_q: torch.Tensor, num_kv_heads: int, max_query_len: int
+) -> int:
+    """The decode index preconditions; returns ``total_q``."""
+    total_q, num_idx_heads, _ = idx_q.shape
+    assert (
+        num_idx_heads == num_kv_heads
+    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
+    assert total_q % max_query_len == 0, (
+        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
+        "decode segment must be uniform, i.e. every request contributes exactly "
+        "max_query_len rows, because the kernels recover a request as "
+        "row // max_query_len. A ragged segment (spec decode where some request "
+        "carries no draft tokens) has to be routed to the prefill path by the "
+        "attention metadata builder."
+    )
+    return total_q
+
+
 @torch.no_grad()
 def minimax_m3_index_score_decode(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
@@ -1774,16 +1793,7 @@ def minimax_m3_index_score_decode(
     max_block]`` (a view of the scorer workspace; only each row's live blocks are written),
     for a consumer that selects the top-k itself (aiter ``sparse_pa_nvfp4_decode(index_score=)``).
     Same scorer call as :func:`minimax_m3_index_topk_decode`."""
-    total_q, num_idx_heads, _ = idx_q.shape
-    assert (
-        num_idx_heads == num_kv_heads
-    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
-    assert total_q % max_query_len == 0, (
-        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
-        "decode segment must be uniform (every request contributes exactly "
-        "max_query_len rows); a ragged segment is routed to the prefill path by "
-        "the attention metadata builder."
-    )
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
     views, _, score_decode = _fp4_index_ops(index_scorer)
     if index_scorer.work_map is None:
         raise ValueError(
@@ -1866,18 +1876,8 @@ def minimax_m3_index_topk_decode(
     (`_aiter_selector_wins`); omitted, the Triton one runs, which derives the
     same bound in registers.
     """
-    total_q, num_idx_heads, _ = idx_q.shape
-    assert (
-        num_idx_heads == num_kv_heads
-    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
-    assert total_q % max_query_len == 0, (
-        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
-        "decode segment must be uniform, i.e. every request contributes exactly "
-        "max_query_len rows, because the kernels below recover a request as "
-        "row // max_query_len. A ragged segment (spec decode where some request "
-        "carries no draft tokens) has to be routed to the prefill path by the "
-        "attention metadata builder."
-    )
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    num_idx_heads = num_kv_heads
     batch = seq_lens.shape[0]
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
     _require_packable(max_block)
