@@ -64,7 +64,7 @@ def main() -> None:
     simwam = Path(os.environ.get("SIMWAM_ROOT", ""))
     navsim = Path(os.environ.get("NAVSIM_DEVKIT_ROOT", simwam / "navsim"))
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--published", type=Path, default=navsim / "navsim" / PUBLISHED)
+    parser.add_argument("--published", type=Path, default=navsim / PUBLISHED)
     parser.add_argument("--logs", type=Path, default=os.environ.get("NAVSIM_LOG_PATH"))
     parser.add_argument(
         "--sensor-blobs", type=Path, default=os.environ.get("NAVSIM_SENSOR_BLOBS_PATH")
