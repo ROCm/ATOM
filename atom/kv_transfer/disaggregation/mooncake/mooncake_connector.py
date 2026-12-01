@@ -1075,9 +1075,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def _unpin(self, req_id) -> None:
         if self._speculative:
-            source = self._early_sources.get(str(req_id))
-            if source is not None:
-                self._pending_early_answers.pop(source.id, None)
             pages = self._spec_pins.pop(str(req_id), None)
             if pages is not None:
                 self._pinned_pages -= pages

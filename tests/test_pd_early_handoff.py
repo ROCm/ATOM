@@ -575,7 +575,7 @@ def test_real_scheduler_commit_dispatch_cannot_take_back_early_source(
     assert not connector._chunked_waiting and not connector._pending_early_answers
 
 
-@pytest.mark.parametrize("cleanup", ["answer", "cancel", "unpin", "forget", "abort"])
+@pytest.mark.parametrize("cleanup", ["answer", "cancel", "forget", "abort"])
 def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cleanup):
     from atom.model_engine.sequence import SequenceStatus, new_block_table
 
@@ -590,8 +590,6 @@ def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cl
         p.note_scheduled_tokens({seq.id: seq}, [1])
     elif cleanup == "cancel":
         p.cancel_preadmission(seq)
-    elif cleanup == "unpin":
-        p._unpin(str(seq.id))
     elif cleanup == "forget":
         p._forget_early_source(str(seq.id))
     else:
