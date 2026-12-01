@@ -87,6 +87,13 @@ ROW_STREAM_MIN = 32768
 # the fewest rows a step's long rows stream (one CTA a row) rather than go
 # through the segment trees (many CTAs a row): a FULL build's, a producer's
 FULL_STREAM_ROWS, PRODUCER_STREAM_ROWS = 65, 24
+# a FULL build of FULL_SPLIT_ROWS..64 rows splits its long rows over two CTAs
+# (``stage_row_split``) past these columns (the trees win on shorter rows)
+FULL_SPLIT_ROWS = 48
+
+
+def full_split_min(s):
+    return 90112 if s < 54 else 81920
 
 
 def _tree(c, s, bid, kind, bound_max, base=0):
@@ -265,6 +272,9 @@ def _raw_max(c, s):
 def _run_fp4_local(c, s, bid, bound_max):
     run_scores4(c, 0, s, bid, ip.chunks(bound_max))
     stream_rows = FULL_STREAM_ROWS if c.get("full_only", False) else PRODUCER_STREAM_ROWS
+    narrow_full = c.get("full_only", False) and FULL_SPLIT_ROWS <= s < FULL_STREAM_ROWS
+    if const_expr(narrow_full):
+        stream_rows = FULL_SPLIT_ROWS
     stream = (
         s >= stream_rows and bound_max > 18432
         and c["select_seg"] >= 2 * 8192 + ip.TOPK_BLOCKS
@@ -272,7 +282,7 @@ def _run_fp4_local(c, s, bid, bound_max):
     if const_expr(stream):
         # decided out here: a traced call inside a dynamic branch would carry
         # the stage dict's methods as branch state -- flat dynamic ifs below
-        long_rows = _raw_max(c, s) > ROW_STREAM_MIN
+        long_rows = _raw_max(c, s) > (full_split_min(s) if narrow_full else ROW_STREAM_MIN)
         if const_expr(c.get("full_only", False)):
             if const_expr(2 * s <= BLOCKS):
                 if long_rows:
