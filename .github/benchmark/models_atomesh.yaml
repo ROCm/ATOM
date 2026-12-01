@@ -1781,9 +1781,12 @@ models:
           osl: 1024
           concurrency: [64]
           prefill:
-            workers: 2
+            # One EP16 instance across two nodes; the launcher adds -dp,
+            # --data-parallel-rank and --data-parallel-master-ip.
+            workers: 1
+            nodes_per_worker: 2
             tp: 8
-            extra_args: "--enable-dp-attention --enable-expert-parallel --all2all-backend high-throughput -dp 2 --data-parallel-size-local 1"
+            extra_args: "--enable-dp-attention --enable-expert-parallel --all2all-backend high-throughput"
           decode:
             workers: 1
             tp: 8
@@ -1798,6 +1801,13 @@ models:
               ATOM_MORIIO_MODE: write
               MORI_SHMEM_HEAP_SIZE: 16G
               HSA_NO_SCRATCH_RECLAIM: "1"
+              # Cross-node EP over MoRI's host proxy; identical on every rank.
+              MORI_ENABLE_HOST_PROXY: "1"
+            prefill:
+              # The DP-sharded LM head all-gathers across the DP group with
+              # aiter's custom all-gather, which is intra-node only; replicate
+              # the head instead. Decode is one node, so it keeps the default.
+              ATOM_DP_LM_HEAD_MODE: default
             decode:
               DECODE_KV_TRANSFER_CONFIG: ""
               ATOM_MORI_V1_LL: "1"
