@@ -108,6 +108,7 @@ from atom.models.minimax_m3.packed_argmax import (
     ranks_best,
     unpack_id,
 )
+from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -180,8 +181,18 @@ def _window_rows(
 
 # Request counts, table widths and ids vary per step: no per-value variants
 # (Triton would otherwise specialize on ==1 and divisibility by 16 and compile
-# a new one mid-serving or mid-capture).
-@triton.jit(do_not_specialize=["bt_stride", "vocab_max", "scheduled_bs", "W"])
+# a new one mid-serving or mid-capture). Likewise the inputs the step hands over
+# (the staged anchors' sources, the allocation) start wherever the runner
+# sliced them: no variant per 16-byte alignment.
+@triton.jit(
+    do_not_specialize=["bt_stride", "vocab_max", "scheduled_bs", "W"],
+    do_not_specialize_on_alignment=[
+        "alloc_ptr",
+        "next_ids_ptr",
+        "positions_ptr",
+        "rows_ptr",
+    ],
+)
 def _block_meta_kernel(
     anchor_ptr,  # [running_bs] int64, each row's anchor position; STAGE: written
     bt_ptr,  # [running_bs, W] int32 page-128 ids, row stride bt_stride
@@ -206,6 +217,8 @@ def _block_meta_kernel(
     PW: tl.constexpr,
     PWP: tl.constexpr,
     PAD_CTX: tl.constexpr,
+    SUB: tl.constexpr,  # page-16 pages per page-128 entry (PAGES_PER_SPARSE_BLOCK)
+    PAGE: tl.constexpr,  # tokens per page-16 page (ASM_PAGE_SIZE)
     STAGE: tl.constexpr,
 ):
     """One request row of the block's metadata, everything the generic torch
@@ -216,21 +229,32 @@ def _block_meta_kernel(
     count. The tables hold only the ``PW`` pages a window can span rather than
     the whole context's; the per-row decode reads a row's table up to its key
     count, so the read is the same. ``STAGE``: also stages the row's anchor id
-    and position (``_stage_anchors_kernel``) before using them."""
+    and position (``stage_anchor_row``, as ``_stage_anchors_kernel``) before
+    using them."""
     i = tl.program_id(0)
     real = i < scheduled_bs
     if STAGE:
-        token = tl.load(next_ids_ptr + i, mask=real, other=0)
-        tl.store(
-            ids_out_ptr + i, tl.minimum(tl.maximum(token, 0), vocab_max).to(tl.int32)
-        )
-        row = tl.load(rows_ptr + i, mask=real, other=0)
-        anchor = tl.load(positions_ptr + row, mask=real, other=0).to(tl.int64)
-        tl.store(anchor_ptr + i, anchor)
+        anchor = stage_anchor_row(
+            ids_out_ptr,
+            anchor_ptr,
+            next_ids_ptr,
+            positions_ptr,
+            rows_ptr,
+            i,
+            real,
+            vocab_max,
+        ).to(tl.int64)
     else:
         anchor = tl.load(anchor_ptr + i)
+    # `real` selects but does not suppress the load, so a padded program
+    # (i >= scheduled_bs) must not read past a device `allocated_pages` that
+    # only holds the scheduled rows: mask the load and fall back to 1 page,
+    # like the staged loads above.
     alloc_tok = (
-        tl.where(real, tl.maximum(tl.load(alloc_ptr + i), 1), 1).to(tl.int64) * ENTRY
+        tl.where(real, tl.maximum(tl.load(alloc_ptr + i, mask=real, other=1), 1), 1).to(
+            tl.int64
+        )
+        * ENTRY
     )
     j = tl.arange(0, TP)
     jm = j < T
@@ -246,15 +270,15 @@ def _block_meta_kernel(
     ctx = tl.where(real, anchor + 1 + T, PAD_CTX)
     tl.store(ctx_ptr + i, ctx.to(tl.int32))
     ctx_eff = tl.minimum(ctx, alloc_tok)
-    start16 = tl.maximum(pos - (WINDOW - 1), 0) // 16
+    start16 = tl.maximum(pos - (WINDOW - 1), 0) // PAGE
     start16 = tl.where(real, start16, 0)
-    tl.store(rows_len_ptr + i * T + j, (ctx_eff - start16 * 16).to(tl.int32), mask=jm)
+    tl.store(rows_len_ptr + i * T + j, (ctx_eff - start16 * PAGE).to(tl.int32), mask=jm)
     e = tl.arange(0, PWP)
     p16 = start16[:, None] + e[None, :]
-    p128 = p16 // 8
+    p128 = p16 // SUB
     em = jm[:, None] & (e[None, :] < PW)
     pgs = tl.load(bt_row + p128, mask=em & (p128 < W), other=0)
-    entry = tl.where(real, pgs * 8 + (p16 % 8), e[None, :] % 8)
+    entry = tl.where(real, pgs * SUB + (p16 % SUB), e[None, :] % SUB)
     out = (i * T + j)[:, None].to(tl.int64) * PW + e[None, :]
     tl.store(rows_bt_ptr + out, entry.to(tl.int32), mask=em)
 
@@ -542,10 +566,10 @@ class M3DSparkAttention(nn.Module):
 
         A length-1 query sees its whole context, so per-row decode is the
         non-causal block attention by construction. The rows read the request's
-        page-16 table and capped length that ``prepare_paged_block`` built
-        (``dspark_bt16_rows`` / ``dspark_ctx_rows``, sliding window applied
-        there), through the same per-row ASM / Gluon decode the target's sparse
-        layers run -- no host sync, fixed shapes, so the block can be captured.
+        page-16 table and capped length that ``build_block_metadata`` (or,
+        unfused, ``prepare_paged_block``) built (``dspark_bt16_rows`` /
+        ``dspark_ctx_rows``, sliding window applied there), through the same
+        per-row ASM / Gluon decode the target's sparse layers run -- no host sync, fixed shapes, so the block can be captured.
         The context is read once per block position, one KV head per rank.
         """
         k16, v16, ks16, vs16 = cache  # page-16 views, see _bound_cache
@@ -698,6 +722,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
+        # `build_block_metadata`'s buffers: keyed by (T, table width), allocated
+        # on its first call.
+        self._meta_key = None
+        self._meta_cap = None
         # `_markov_atomic`'s per-position packed bests, allocated with the
         # block rows
         self._mk_packed = None
@@ -866,9 +894,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """The base block embedding, each row's id chosen in the lookup kernel
         (the anchor at column 0, MASK past it); the same masked lookup and
         all-reduce as the target's ``VocabParallelEmbedding``."""
-        embed = self.embed_tokens
-        if not hasattr(embed, "vocab_start_idx"):
-            return super().embed_block(input_ids, num_draft)
+        embed = self.embed_tokens  # the target's `VocabParallelEmbedding`
         weight = embed.weight
         assert weight.stride(1) == 1
         rows, dim = input_ids.shape[0] * num_draft, weight.shape[1]
@@ -911,9 +937,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         and positions in the same launch."""
         running_bs, T = block_positions.shape
         W = block_tables.shape[1]
-        pw = triton.cdiv(self.sliding_window + T + 16, 16) + 1
-        pw = triton.cdiv(pw, 8) * 8
-        if getattr(self, "_meta_key", None) != (T, pw):
+        pw = triton.cdiv(self.sliding_window + T + ASM_PAGE_SIZE, ASM_PAGE_SIZE) + 1
+        pw = triton.cdiv(pw, 8) * 8  # whole 32-byte rows of int32 entries
+        if self._meta_key != (T, pw):
             max_bs, device = self.max_num_seqs, block_tables.device
             self._meta_key = (T, pw)
             self._meta_cap = None
@@ -944,7 +970,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             scheduled_bs, W,
             T=T, TP=triton.next_power_of_2(T), ENTRY=entry_tokens,
             WINDOW=self.sliding_window, PW=pw, PWP=triton.next_power_of_2(pw),
-            PAD_CTX=pad_ctx_len, STAGE=stage is not None,
+            PAD_CTX=pad_ctx_len, SUB=PAGES_PER_SPARSE_BLOCK, PAGE=ASM_PAGE_SIZE,
+            STAGE=stage is not None,
             num_warps=4,  # [T, PW] tiles of one request row; more warps only idle
         )  # fmt: skip
         attn_metadata.dspark_bt16_rows = rows_bt

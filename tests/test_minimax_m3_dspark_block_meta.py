@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MiniMax-M3.1 DSpark block metadata kernel (`dspark._block_meta_kernel`)
 against the torch path it replaces (the proposer's slots / context lengths,
 `AllocationCap.apply`, `_page16_table`, `_window_rows`): positions, slots and
@@ -113,7 +115,8 @@ def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage):
         next_ids, positions, rows, ids_out, 200063,
         pos, slots, ctx, rows_bt, rows_len,
         scheduled_bs, W, T=T, TP=8, ENTRY=ENTRY, WINDOW=WINDOW, PW=pw,
-        PWP=triton.next_power_of_2(pw), PAD_CTX=pad_ctx, STAGE=stage, num_warps=4,
+        PWP=triton.next_power_of_2(pw), PAD_CTX=pad_ctx, SUB=8, PAGE=16,
+        STAGE=stage, num_warps=4,
     )  # fmt: skip
     torch.testing.assert_close(staged_anchor, anchors)
     if stage:
@@ -171,7 +174,13 @@ def test_build_block_metadata_published_equals_host_upload(running_bs, scheduled
 
     torch.manual_seed(running_bs)
     dev, W = torch.device("cuda"), 96
-    model = SimpleNamespace(sliding_window=WINDOW, max_num_seqs=64, vocab_size=1000)
+    model = SimpleNamespace(
+        sliding_window=WINDOW,
+        max_num_seqs=64,
+        vocab_size=1000,
+        _meta_key=None,
+        _meta_cap=None,
+    )
     block_tables = torch.randint(
         1, 5000, (running_bs, W), dtype=torch.int32, device=dev
     )
@@ -199,3 +208,54 @@ def test_build_block_metadata_published_equals_host_upload(running_bs, scheduled
 
     for got, want in zip(run(alloc_dev), run(alloc_host)):
         assert torch.equal(got, want)
+
+
+def test_staged_block_meta_compiles_once_for_any_input_offset():
+    """The staged launch the warmup makes (`_block_warmup_inputs`: fresh int32
+    ids and rows, int64 positions) and a served step's (the runner's slices,
+    starting anywhere) share ONE compiled variant: the staging sources and the
+    allocation do not specialize on 16-byte alignment, so the first served step
+    compiles nothing."""
+    from types import SimpleNamespace
+
+    from atom.models.minimax_m3.dspark import MiniMaxM3DSpark, _block_meta_kernel
+
+    dev, W, running_bs = torch.device("cuda"), 96, 4
+    # A shape no other test launches, so the variant count is this test's own.
+    model = SimpleNamespace(
+        sliding_window=WINDOW - 64,
+        max_num_seqs=64,
+        vocab_size=1000,
+        _meta_key=None,
+        _meta_cap=None,
+    )
+    block_tables = torch.randint(1, 50, (running_bs, W), dtype=torch.int32, device=dev)
+    anchors = torch.zeros(running_bs, dtype=torch.int64, device=dev)
+    ids_out = torch.zeros(running_bs, dtype=torch.int32, device=dev)
+
+    def launch(offset):
+        big32 = torch.zeros(64, dtype=torch.int32, device=dev)
+        big64 = torch.zeros(64, dtype=torch.int64, device=dev)
+        alloc = torch.ones(64, dtype=torch.int32, device=dev)[offset:][:running_bs]
+        next_ids, rows = big32[offset:][:running_bs], big32[offset + 1 :][:running_bs]
+        out = (
+            torch.empty(running_bs, T, dtype=torch.int64, device=dev),
+            torch.empty(running_bs, T, dtype=torch.int64, device=dev),
+            torch.empty(running_bs, dtype=torch.int32, device=dev),
+        )
+        MiniMaxM3DSpark.build_block_metadata(
+            model, SimpleNamespace(), block_tables, anchors, *out, alloc,
+            running_bs, ENTRY, 1 + T,
+            stage=(next_ids, big64[offset:], rows, ids_out),
+        )  # fmt: skip
+
+    def variants():
+        return sum(len(c[0]) for c in _block_meta_kernel.device_caches.values())
+
+    launch(0)  # the warmup's: every source 16-byte aligned
+    torch.cuda.synchronize()
+    warmed = variants()
+    for offset in (1, 2, 3):  # a served step's slices
+        launch(offset)
+    torch.cuda.synchronize()
+    assert variants() == warmed
