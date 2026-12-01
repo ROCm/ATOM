@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796109322107,
+  "lastUpdate": 1796136046829,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -95906,6 +95906,480 @@ window.BENCHMARK_DATA = {
             "value": 0,
             "unit": "count",
             "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2557056 Run: https://github.com/ROCm/ATOM/actions/runs/46585323846"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "yajizhan@amd.com",
+            "name": "jasen",
+            "username": "Jasen2201"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83e13c966d847010d832358e15615337341e51e1",
+          "message": "[ATOM gRPC] The atom.grpc.v1 service: proto, generated modules, info, Generate, Abort and structured output (#3673)\n\n* [ATOM gRPC] Engine: token-id prompts reuse block-hash chains; an idle EngineCore waits for input\n\nA prompt sent as token ids takes the complete blocks it shares with the\nstored prompt sharing the most leading tokens and hashes only the rest\n(`TokenPrefixChains.block_hashes`). Stored prompts are kept sorted by\ntheir tokens' bytes, so that prompt sorts next to the new one and a lookup\ncompares two, from the first token. The store is a `ByteLRU` sized by\n`ATOM_TOKENIZE_CACHE_MB`; `ATOM_TOKENIZE_CACHE_BLOCK_HASHES=0` turns\nreuse off, and the first 4 reuses are checked against a full\n`chained_block_hashes`, any difference turning reuse off.\n`/debug/cache_stats` serves the counts as `token_prefix_chains`.\n\nWith nothing to run and no KV work pending, `EngineCore.busy_loop` waits\nup to `IDLE_WAIT_S` (10 ms) on the event the input thread sets after each\nitem it queues, so a new request no longer waits the GIL switch interval,\nabout 5 ms, before its first forward.\n\nTwo imports stop loading Triton where nothing needs it:\n`SpeculativeConfig` imports the rejection sampler only past its\nno-forced-acceptance return, and `get_dcp_local_seq_lens` moves into\n`atom/distributed/dcp_layout.py`, which `BlockManager` imports\n(`dcp_ops` re-exports it).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] The atom.grpc.v1 service: proto, generated modules, info, Generate, Abort and structured output\n\n`atom/entrypoints/grpc/atom_grpc.proto` defines `atom.grpc.v1.AtomEngine`,\nATOM's own gRPC service: token ids in, token ids out. It imports\nengine_v1 for `SamplingParams` and `TokenIds`, so a Session carries\nengine_v1 messages unchanged. `PrepareStructuredOutput` takes a chat's\n`StructuredOutput` with the request's sampling, stop ids and\nkv_transfer_params, and answers with the engine_v1 `SamplingParams`\nfields the HTTP chat route derives from them.\n\n`python -m atom.entrypoints.grpc.generate` writes the committed\n`atom_grpc_pb2.py`, `atom_grpc_pb2_grpc.py` and `engine_v1_pb2.py` with\ngrpcio-tools 1.78.0; ruff and black skip them, and\n`tests/test_grpc_proto.py` fails when one differs from what it writes. `pyproject.toml` declares\n`grpcio>=1.78.0` and `protobuf>=6.31.1,<7`.\n\nWith `--grpc-port`, the API server process that owns the engine also\nserves `atom.grpc.v1.AtomEngine` on its own event loop in the\n`AtomGrpcServer` thread, started once the engine exists. A port that\ncannot be bound fails the launch, and the flag is refused with\n`--api-server-count` above 1. `docs/serving_benchmarking_guide.md` lists it.\n\nHealthCheck and GetServerInfo answer from the functions `/health`,\n`/kv_transfer_info` and `/server_info` now share; GetModelInfo returns\nthe model and tokenizer paths, served name, context length, EOS ids, chat\ntemplate, default template kwargs and reasoning markers.\n\nGenerate runs a token-id request through the same checks, in the same\norder, as `/v1/completions`, and answers a refusal with that route's\nstatus and message; n above 1 is refused. A streaming call sends one chunk\nper engine step, then a completion. Stop sequences arrive as token ids,\nwhich `preprocess` and `preprocess_fanout` now accept, dropping empty\nones. Each step's outputs reach the gRPC loop through a flush chained after\nthe HTTP one; a cancelled call and Abort use the HTTP stream teardown.\n\nA Generate request carrying a chat's `StructuredOutput` is admitted with\nthe structured fields ATOM's HTTP chat sets for the same chat, through the\nchat route's own functions, now behind `_configure_chat_structured_output`.\n`PrepareStructuredOutput` answers those fields in an engine_v1\n`SamplingParams` once every rank has prepared the grammar, or the HTTP\nrefusal with its status.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Generate: kv_transfer-only prompts, structured-output 500s, cancel during preprocess, request log\n\n- A prompt given only in kv_transfer_params is admitted: the empty repeated\n  prompt_token_ids is read as absent, and a request with neither is a 400.\n- A structured_output_error finish ends the call with a 500 GenerateError, as\n  HTTP chat raises it (raise_for_structured_error).\n- A call cancelled while preprocess runs drops the seq the executor registers\n  in io_processor.requests once it is made.\n- Generate refuses, with a 400, the SamplingParams fields it does not serve:\n  logprobs, top_logprobs, and the structured-output fields it derives from\n  structured_output. The proto says its stop_strings are not read: the stops\n  are stop_token_sequences.\n- --request-log records each Generate request and each message it writes.\n- tests/test_grpc_server.py drives Generate over ATOM's API server module and\n  a fake engine on CPU.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Abort reaches a Generate call before its submission\n\nGenerate registers its call on entry, not once preprocess has made its seq.\nAbort marks the call; an Abort before submission keeps the request out of the\nengine and ends the call with finish_reason \"aborted\", and one during a\nstructured submission aborts the seq once the submission settles.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Refuse named chat templates under --grpc-port; PrepareStructuredOutput checks top_logprobs\n\n- --grpc-port refuses at startup a tokenizer whose chat_template is a dict of\n  named templates and asks for one with --chat-template: GetModelInfo carries\n  one template, and atomesh's tokenizer reads only a string template.\n- PrepareStructuredOutput checks top_logprobs with logprobs, as SamplingParams\n  does on HTTP chat: top_logprobs without logprobs is a 400.\n- CPU tests for the structured-output path: PrepareStructuredOutput's derived\n  fields (response schema, reasoning end, message-declared tools), Generate\n  admitting a chat with them, and the chat route's 400s (ignore_eos, stop\n  strings, top_logprobs, chat_template_kwargs).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Install the gRPC step flush before the listener starts\n\nstart_grpc_server wrapped the engine's per-step flush only after the\nlistener reported it was up, so a Generate accepted in that window could\nhave its terminal output buffered in StepOutputs with no flush to hand it\nto the call. The wrapper is now installed first; a new test flushes a step\nas the listener starts and fails without the change. Another test pins\nGetModelInfo leaving chat_template unset when the tokenizer has none.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* TokenPrefixChains: an extension too large to store keeps the prompt it extends\n\n_store dropped the record it replaces before ByteLRU.put rejected an entry\nover the whole budget, so neither prompt stayed cached. It now checks\nByteLRU.fits first and replaces the base only when the new record is kept.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* PP head: an idle loop waits for input\n\nWith nothing in flight, nothing scheduled and no KV work pending, the PP\nhead's busy loop waits on the input event like EngineCore.busy_loop\ninstead of spinning on the GIL the input thread needs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests: drop the dcp_ops stub the BlockManager no longer imports\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Drain the gRPC server before the engine closes\n\nShutdown closed the engine while gRPC calls were still running, so they\nwaited on outputs that never came, and the server kept admitting new\ncalls into the closing engine. The lifespan now stops gRPC first: it\nrefuses new calls and lets running ones finish, as uvicorn drains HTTP,\nthen joins the server thread so every call's teardown has run before\n`engine.close()`. A step flushed to the server's closed loop afterwards\nis dropped instead of raising in the engine's output thread.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] End gRPC calls at shutdown instead of draining them\n\nA Session (the RPC the routing path uses) is a long-lived stream that\nonly its client ends, so a drain without a bound would hold shutdown\nfor as long as atomesh keeps its link. Shutdown therefore ends every\nrunning gRPC call, its seq aborted, before the engine closes; stop()\nstill joins the server thread, so a call cancelled mid-preprocess has\ndropped its seq before `engine.close()`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Admit Generate requests past 4 MiB; keep a stream's tokens out of memory\n\ngRPC's server refuses a message past 4 MiB by default, which a long\nprompt's Generate can reach (prompt_token_ids plus its structured\noutput), so the receive limit is lifted as the Session's is. A streamed\nGenerate also no longer keeps every token it sent: its chunks carry\nthem, and only the count is needed for completion_tokens.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Stop the gRPC server on its own loop's main task\n\nstop() ran server.stop on a second task while _serve waited in\nwait_for_termination. Both wait on the same shutdown future; on grpcio\n1.85 _serve can return first, and asyncio.run then cancels the pending\nstop task, so stop() raised CancelledError (the Pre Checkin failure in\ntest_a_generate_past_4_mib_is_admitted). _serve now waits for a stop\nrequest and awaits server.stop itself. With grpcio 1.85.3 a start/stop\nloop failed 127 of 200 before and 0 of 300 after.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* [ATOM gRPC] Test that Generate refuses stop ids with a response schema\n\nGenerate runs the chat route's structured-output check with its stop\nids counted as stop strings, as PrepareStructuredOutput does; this pins\nthe 400 on the Generate path too.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests: pin the too-large-extension guard and the idle wait's clear-first order\n\nThe too-large-extension test now checks that the bytes order and the LRU hold\nthe same single record within budget, which fails once the `fits` check in\n`TokenPrefixChains._store` is removed. A new idle-wait test lands the input\nthread's put and set between the two queue checks, which fails once\n`_wait_for_input` clears the event after the checks instead of before.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* TokenPrefixChains: rehash a reuse when reuse turns off before it finishes\n\nA reusing prompt past the first-uses check read `enabled` in a lock of its\nown, so an older check turning reuse off before the prompt's last lock let\nit ship its reused chain unchecked. The last lock now decides: a reuse it\nfinds with reuse off is hashed again in full.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* GetServerInfo: carry the body of /kv_event_sources\n\nAn ATOM gRPC worker is known to the router only by its gRPC address, so\nthe KV event sources it serves at /kv_event_sources, and the Mooncake\nStore they name, never reached a router following KV events.\nGetServerInfoResponse now carries that body as kv_event_sources_json,\nas it already carries /kv_transfer_info and /server_info. The field is\nadditive; protocol_version stays.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* tests: stop ids given to preprocess reach the seq, and the stop strings stay their fallback\n\nThe gRPC Generate test fakes preprocess, so nothing checked that real\npreprocessing forwards stop_token_sequences to preprocess_fanout, takes\nthe given ids in place of the stop strings, or still encodes the stop\nstrings when no ids are given.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC GetModelInfo names atomesh's tool-call and reasoning parsers\n\nGetModelInfoResponse gains tool_call_parser and reasoning_parser, which\nrouter_parser_names derives from the tool-call parser and reasoning\ndialect ATOM's own server resolved for the model. A worker served under\na path or a name of its own then needs no --tool-call-parser or\n--reasoning-parser on atomesh.\n\n- Tool calls: dsml, dsml_v41, kimi_k3 and minimax keep their names, kimi\n  is atomesh's kimik2 and qwen (the XML format) its qwen_xml. GLM is left\n  to atomesh's model-name mapping, which tells its 4.5 and 4.7 dialects\n  apart.\n- Reasoning: the <think> dialect is qwen3, which starts outside\n  reasoning, since whether the prompt opened the block is decided per\n  request. MiniMax-M3's and Kimi-K3's dialects have no atomesh parser and\n  stay unset.\n\nBoth fields are optional, so protocol_version stays 1.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate carries the DP session-affinity ids\n\nGenerateRequest gains dp_session_id and dp_parent_session_id, the ids\nthe HTTP routes read from x-dynamo-session-id / x-session-id /\nx-correlation-id and x-dynamo-parent-session-id, and Generate passes\nthem to preprocess. CoreManager routes a request by its session only\nunder ATOM_DP_SESSION_AFFINITY, as for HTTP, so a client may send them\nregardless.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC GenerateComplete carries ttft_s, tpot_s and latency_s\n\nThe HTTP routes report ttft_s, tpot_s and latency_s in a response's\nusage; over gRPC atomesh had nothing to render them from. Generate now\nmeasures them as generate_async does: from its arrival to the first\noutput id and to the complete, and tpot as the time from the first to\nthe last output id over the ids after the first. A complete without\noutput ids reports latency only. The fields are additive, so\nprotocol_version stays 1.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate serves unstreamed n above 1, one complete per sibling\n\nGenerate refused every n above 1. It now admits the request as\n/v1/completions does: _coerce_n first, so a greedy n above 1 collapses\nto 1 as on HTTP, then preprocess_fanout makes the siblings and Generate\nwrites one GenerateComplete per sibling as each ends, its new index\nfield naming the sibling. Abort ends every sibling, and the teardown\ncleans each up as the HTTP fan-out does.\n\nTwo shapes stay refused with a 400: a streamed n above 1, whose chunks\nwould need a sibling index of their own, and n above 1 with\nkv_transfer_params, which P/D does not fan out. atomesh's placement\nalready keeps chunked P/D to n = 1. The Session keeps refusing n above 1.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate aborts every sibling a failed submission dispatched\n\nWith data parallelism CoreManager dispatches siblings rank by rank. When\na later rank's send fails, it rolls back only the ranks it never handed\noff and raises, so the siblings already sent keep running. Generate\nmarked the call submitted only after the submission returned, so its\nteardown merely dropped the local entries and those siblings ran to\nmax_tokens with nobody reading them.\n\nGenerate now counts the call as submitted before it submits, so the\nteardown aborts every unfinished sibling, as a dropped HTTP stream\ndoes; an abort of a seq the engine never received is a no-op.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate times each output as the engine delivers it\n\nGenerate took a token's time when its loop dequeued the output. A\nstreamed call dequeues the next output only once the previous chunk's\nwrite returns, so a client slow to read, or flow control, inflated\nttft_s and tpot_s with its own delay. generate_async stamps each output\nin the engine's callback instead.\n\nGenerate's stream callback now stamps each output with the time the\nengine delivers it, and the token times are those stamps; latency_s\nstill runs to the complete. The new test has the engine end its steps\nat 1 s and 2 s and the call read them at 10 s: ttft 1, tpot 0.5,\nlatency 10, streamed or not.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC GetModelInfo says where a streamed chat's usage goes\n\nATOM's HTTP chat places streamed usage by the model's API contract:\nDeepSeek-V4.1's encoder (encoding_dsv41) puts it on the finish chunk,\nwith \"usage\": null on the chunks before it under include_usage, and\nevery other model ends the stream with a usage-only chunk. A router\nrendering ATOM's chats over gRPC could not tell which. GetModelInfo\ngains usage_on_finish (field 11), from the same api_compatibility_for\nthe HTTP routes call.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC GetModelInfo says when a reply starts in reasoning without an opener\n\nATOM's HTTP chat reads a reply as starting inside the reasoning channel\nwhen the prompt ends on the dialect's opener, or when the chat template\ncloses a block it never opens (DeepSeek-R1's) and the render did not\nswitch reasoning off (api_server.reasoning_channel). A router rendering\nATOM's chats saw only the first. GetModelInfo gains\nimplicit_reasoning_opener (field 12), the dialect's opener for such a\ntemplate, and reasoning_toggle_json (field 13), the kwarg that switches\nreasoning with its off and on values.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Give the engine's new test files the full source header\n\nCLAUDE.md's header for a new source file is three lines: SPDX, then the AMD\nand the ATOM Project Contributors copyright notices.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Give the proto, the server and their generated modules the full source header\n\nCLAUDE.md's header for a new source file is three lines: SPDX, then the AMD\nand the ATOM Project Contributors copyright notices. generate.py now writes\nthat header above protoc's output, so the committed engine_v1_pb2.py,\natom_grpc_pb2.py and atom_grpc_pb2_grpc.py carry it and stay exactly what\ngenerate.py writes.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* CoreManager refuses a bad rank hint before registering callbacks\n\n_add_prepared_requests registered each seq's stream callback, then\n_dispatch_to_dp_ranks refused a data_parallel_rank outside the engines;\nno engine got the seq, so no terminal output ever retired its callback,\nand each Generate refused for its rank hint kept one and what it holds.\nThe hints are now validated before any callback is registered, and the\ndispatch reuses them. A Generate test over CoreManager's own callback\nregistry covers it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* CoreManager drops the callbacks of seqs a failed send never delivered\n\nA send that failed partway left the stream callbacks of the seqs no\nengine received in _seq_id_to_callback: no terminal output would ever\nreach them, and an abort broadcast cannot retire them either, so each\nkept its output queue after the request ended. The DP rollback now drops\nthe callbacks of every undispatched rank, whatever the load tracking, and\na failed send to the only engine, the PP head or RapidServe's decode\ndrops the whole batch's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* A Generate cancelled twice settles its structured submission first\n\nGenerate's structured submission ran add_request in a to_thread Task. A\nsecond cancel, as asyncio.run's teardown sends, ended the wait for it after\nthe first, so the seqs were aborted before the executor enqueued them, and\nthe later enqueue ran unaborted. The submission is now the executor's\nFuture, which asyncio.run does not cancel, and a repeated cancel keeps\nwaiting for it before the seqs are aborted.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* A token-id prompt skips the prefix chain store when reuse is off\n\nWith ATOM_TOKENIZE_CACHE_MB=0, ATOM_TOKENIZE_CACHE_BLOCK_HASHES=0 or after\na failed first-uses check, preprocess still ran TokenPrefixChains.block_hashes,\nwhich copied, rehashed and locked for nothing: 6% over main at 120K tokens.\nIt now checks `chains.enabled` first and costs what main does. The idle\nwait's docstring also names the worker KV outputs that set its event.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC admission runs HTTP's full kv_transfer_params check\n\nMain's #3410 made `_validate_kv_transfer_params` the check every route\nthat takes kv_transfer_params runs first: the chunked-receive topology\ncheck plus `check_media_handoff` (`cache_seed`, `mrope_position_delta`).\nGenerate and PrepareStructuredOutput still called only the chunked\ncheck, so malformed handoff metadata reached preprocess.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate runs on the HTTP routes' own engine calls\n\nGenerate calls what /v1/completions calls: generate_async or\ngenerate_async_fanout unstreamed, setup_streaming_request and its\nStreamOutputCollector streamed, so a client that reads slower than the\nengine steps gets the unread chunks merged instead of a queue growing per\nstep. StepOutputs, the per-step flush patch, the timing copy and the abort\nwindows go; Abort cancels the request's calls, which tear down as a\ncancelled call does.\n\nShared with the HTTP routes instead of copied:\n- request_sampling_params builds both routes' SamplingParams; Generate\n  feeds it a CompletionRequest of its fields, defaults included.\n- chat_required_channel: the chat route's tool_choice and thinking check and\n  its required channel.\n- validate_chat_tools and declared_tools check a chat's tools from the\n  fields themselves, so Generate builds no partial chat request.\n- _TokenTiming is the one ttft/tpot/latency accumulator of generate_async\n  and its multimodal and fan-out variants.\n- custom_stops counts stops given as ids in the structured-output check.\n- The engine calls drop the seqs a cancelled preprocess goes on to make, and\n  a failed submission aborts every seq it may have dispatched.\n\nProtocol: GenerateRequest.sampling is atom.grpc.v1.Sampling, the fields\nadmission reads; GetModelInfo names ATOM's tool-call format and reasoning\nend marker, which atomesh maps to its parsers; Session, Frames and\nPrepareStructuredOutput move to the Session PR; the proto header says why\nATOM has an engine protocol of its own.\n\nPackaging: grpcio is the optional grpc extra, which the ATOM image installs;\nthe CPU test lane installs it and grpcio-tools 1.78.0, so the protoc drift\ntest runs; the generator moves to atom/utils/generate_protos.py.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* An Abort ends its Generate calls with CANCELLED\n\nCancelling a Generate handler task sent the client no status, so after an\nAbort the call stayed open until its deadline. Generate now runs its work\nin a task of its own: an Abort cancels the work, whose teardown aborts the\nseqs, and the call then ends with CANCELLED. A client's cancel or the\nserver's shutdown still cancels the call itself, which cancels the work.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* A delivery to a closed event loop is dropped, not raised\n\nA stopped gRPC server closes its loop while the engine runs on, so its\naborted seqs' last outputs reached a closed loop: the step flush raised\npartway, losing the step's chunks for every later loop (HTTP's included),\nand generate_async's callbacks raised once per seq. The flush and those\ncallbacks now drop a delivery to a closed loop (call_soon_unless_closed).\nGetModelInfo reads the parser's NAME and the dialect's end marker directly.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* Format the shutdown test plainly\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC refuses P/D early handoff, and GetServerInfo does not offer it\n\nOver HTTP an early-handoff prefill answers twice: its prefill response at\ndispatch, then a done line when the prefill ends, and the router's\ndisconnect aborts it. Generate would write the first answer and return, so\nthe router got no done signal and neither a cancel nor an Abort reached the\nprefill, which kept running. Generate now refuses\n`kv_transfer_params.early_handoff` with a 400 (`EARLY_HANDOFF`), and\nGetServerInfo leaves `early_handoff` out of /kv_transfer_info's body, so a\nnegotiating router never asks for it over gRPC.\n\n`startup_refusal` reads `tokenizer.chat_template` as GetModelInfo does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC Generate takes a request_id only while no call runs under it\n\nHTTP makes its own request ids, but a gRPC client chooses its own, and the\nengine calls key their per-request state by it (`_stream_loops`,\n`_request_start_times`). An empty id, or a second call under an id still\nrunning, shared that state: the second overwrote the first's start time,\nthe first's cleanup popped the second's entries, and one Abort cancelled\nboth. Generate now answers an empty request_id with a 400 and a running one\nwith a 409, so `live` holds one call per id.\n\nThe contract also names what gRPC leaves out: GetServerInfo's\n/kv_transfer_info body and a request's kv_transfer_params go without\n`early_handoff` (`EARLY_HANDOFF`), and an Abort that overtakes its Generate\ndoes nothing, so a client also cancels the call it leaves.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* gRPC: one call per request_id in the Abort docstring and the request_id comment\n\nThe Abort docstring now ends the request's one Generate call, and the request_id\ncomment tells the 400 for an empty id from the 409 for a running one.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-01T21:25:30+08:00",
+          "tree_id": "f70c973b26952d3b610fb9c29b5cdad76970fdc8",
+          "url": "https://github.com/ROCm/ATOM/commit/83e13c966d847010d832358e15615337341e51e1"
+        },
+        "date": 1796136046021,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 request throughput",
+            "value": 4374.52,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=787414 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 avg latency",
+            "value": 0.21,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=787414 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 p99 latency",
+            "value": 0.32,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=787414 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 p999 latency",
+            "value": 0.65,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=787414 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc1 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=787414 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 request throughput",
+            "value": 13577.49,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2443949 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 avg latency",
+            "value": 1.15,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2443949 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 p99 latency",
+            "value": 1.95,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2443949 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 p999 latency",
+            "value": 3.25,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2443949 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc16 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2443949 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 request throughput",
+            "value": 6871.21,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1236817 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 avg latency",
+            "value": 0.27,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1236817 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 p99 latency",
+            "value": 0.36,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1236817 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 p999 latency",
+            "value": 0.49,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1236817 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc2 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1236817 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 request throughput",
+            "value": 11105.78,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1999040 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 avg latency",
+            "value": 0.33,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1999040 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 p99 latency",
+            "value": 0.57,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1999040 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 p999 latency",
+            "value": 1.09,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1999040 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc4 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1999040 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 request throughput",
+            "value": 13289.14,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2392045 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 avg latency",
+            "value": 0.57,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2392045 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 p99 latency",
+            "value": 1.01,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2392045 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 p999 latency",
+            "value": 1.95,
+            "unit": "ms",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2392045 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-1p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-1p1d-conc8 router=pd policy=round_robin workers=2 prefill=1 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2392045 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 request throughput",
+            "value": 4580.28,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=824450 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 avg latency",
+            "value": 0.2,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=824450 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 p99 latency",
+            "value": 0.27,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=824450 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 p999 latency",
+            "value": 0.45,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=824450 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc1 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=824450 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 request throughput",
+            "value": 13163.16,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2369369 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 avg latency",
+            "value": 1.19,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2369369 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 p99 latency",
+            "value": 2.04,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2369369 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 p999 latency",
+            "value": 3.73,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2369369 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc16 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2369369 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 request throughput",
+            "value": 6657.28,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1198310 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 avg latency",
+            "value": 0.28,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1198310 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 p99 latency",
+            "value": 0.43,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1198310 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 p999 latency",
+            "value": 0.96,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1198310 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc2 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1198310 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 request throughput",
+            "value": 10348.63,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1862754 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 avg latency",
+            "value": 0.36,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1862754 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 p99 latency",
+            "value": 0.67,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1862754 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 p999 latency",
+            "value": 1.68,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1862754 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc4 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1862754 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 request throughput",
+            "value": 13130.16,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2363429 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 avg latency",
+            "value": 0.58,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2363429 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 p99 latency",
+            "value": 1.03,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2363429 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 p999 latency",
+            "value": 2.48,
+            "unit": "ms",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2363429 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-2p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-2p1d-conc8 router=pd policy=round_robin workers=3 prefill=2 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2363429 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 request throughput",
+            "value": 4414.94,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=794689 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 avg latency",
+            "value": 0.21,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=794689 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 p99 latency",
+            "value": 0.29,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=794689 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 p999 latency",
+            "value": 0.53,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=794689 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc1 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc1 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=1 duration_seconds=180 request_number=794689 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 request throughput",
+            "value": 13044.33,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2347980 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 avg latency",
+            "value": 1.2,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2347980 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 p99 latency",
+            "value": 2.05,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2347980 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 p999 latency",
+            "value": 3.58,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2347980 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc16 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc16 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=16 duration_seconds=180 request_number=2347980 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 request throughput",
+            "value": 6861.07,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1234992 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 avg latency",
+            "value": 0.27,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1234992 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 p99 latency",
+            "value": 0.39,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1234992 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 p999 latency",
+            "value": 0.66,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1234992 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc2 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc2 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=2 duration_seconds=180 request_number=1234992 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 request throughput",
+            "value": 10780.53,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1940495 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 avg latency",
+            "value": 0.34,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1940495 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 p99 latency",
+            "value": 0.59,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1940495 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 p999 latency",
+            "value": 1.15,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1940495 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc4 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc4 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=4 duration_seconds=180 request_number=1940495 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 request throughput",
+            "value": 12986.81,
+            "unit": "req/s",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2337625 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 avg latency",
+            "value": 0.59,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2337625 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 p99 latency",
+            "value": 1.04,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2337625 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 p999 latency",
+            "value": 1.83,
+            "unit": "ms",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2337625 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
+          },
+          {
+            "name": "Atomesh-Mocker::pd-chat-3p1d-conc8 failed requests",
+            "value": 0,
+            "unit": "count",
+            "extra": "cell=pd-chat-3p1d-conc8 router=pd policy=round_robin workers=4 prefill=3 decode=1 producers=1 consumers=8 duration_seconds=180 request_number=2337625 Run: https://github.com/ROCm/ATOM/actions/runs/46656200096"
           }
         ]
       }
