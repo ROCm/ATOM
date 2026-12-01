@@ -25,6 +25,7 @@ Usage in training step::
 from __future__ import annotations
 
 import logging
+import os
 from typing import NamedTuple
 
 import torch
@@ -232,7 +233,17 @@ def packed_token_log_probs(
     not_last = torch.ones(total_tokens, dtype=torch.bool, device=device)
     not_last[cu_seqlens[1:].long() - 1] = False
 
-    if _FUSED_CROSS_ENTROPY is not None and logits.is_cuda:
+    # ATOM rollout records torch.log_softmax(logits.float()) after blanking the
+    # padded lm_head tail (logits[..., true_vocab_size:] = -inf; 151669 of 151936
+    # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
+    # and keeps the tail in its denominator, so consistency runs take the
+    # chunked float32 path with the same mask.
+    consistent = os.environ.get("ATOMRL_CONSISTENT", "0") == "1"
+    vocab_mask = int(os.environ.get("ATOMRL_TRAIN_VOCAB_MASK", "0") or 0)
+    if not consistent or vocab_mask >= logits.shape[-1]:
+        vocab_mask = 0
+
+    if _FUSED_CROSS_ENTROPY is not None and logits.is_cuda and not consistent:
         # Fused path: one Triton kernel over the full (total_tokens, V) buffer,
         # with the backward writing dlogits in place. Never materializes a
         # log_softmax tensor, and the boundary rows are dropped *after* the
@@ -260,8 +271,12 @@ def packed_token_log_probs(
     for start in range(0, shifted_logits.shape[0], chunk_size):
         end = min(start + chunk_size, shifted_logits.shape[0])
         z = shifted_logits[start:end]
+        if consistent:
+            z = z.float()
         if temperature != 1.0:
             z = z / temperature
+        if vocab_mask:
+            z[..., vocab_mask:] = float("-inf")
         row_lp = F.log_softmax(z, dim=-1)
         lp_parts.append(row_lp.gather(-1, shifted_targets[start:end]).squeeze(-1))
     return torch.cat(lp_parts, dim=0).float()  # (total - B,)
@@ -364,6 +379,72 @@ def unpack_log_probs(
 
 _original_attn_fn = None  # saved reference to the previous sdpa function
 
+_chunk_meta_cache: tuple | None = None
+
+
+def _chunk_meta(cu_seqlens: torch.Tensor, total: int):
+    """Chunked causal index tensors for ``cu_seqlens``, shared by all layers of a forward."""
+    from atomrl.engine.alignment.qlen1_kernels import causal_chunk_meta
+
+    global _chunk_meta_cache
+    cached = _chunk_meta_cache
+    if cached is not None and cached[0] is cu_seqlens and cached[1] == total:
+        return cached[2]
+    bounds = cu_seqlens.tolist()
+    meta = causal_chunk_meta(bounds, bounds, total, cu_seqlens.device)
+    # Holding the tensor keeps its id unique while it is the cache key.
+    _chunk_meta_cache = (cu_seqlens, total, meta)
+    return meta
+
+
+class _RowwiseAttention(torch.autograd.Function):
+    """Packed causal attention with ATOM decode's q_len=1 arithmetic per row.
+
+    The forward is ``chunked_causal_attention``, the values ATOM decode computes
+    for each token over its own KV prefix. Overlapping key ranges of its chunks
+    rule out the varlen backward on that launch, so the backward differentiates
+    the ordinary causal varlen call on the same Q, K and V. The two kernels
+    agree on short sequences and diverge once a query reads past 2048 keys, so
+    this gradient is not exactly the gradient of the forward.
+    """
+
+    @staticmethod
+    def forward(ctx, q, k, v, cu_seqlens, max_seqlen, softmax_scale):
+        from atomrl.engine.alignment.qlen1_kernels import chunked_causal_attention
+
+        meta = _chunk_meta(cu_seqlens, q.shape[0])
+        out = chunked_causal_attention(q, k, v, meta, softmax_scale)
+        ctx.save_for_backward(q, k, v, cu_seqlens)
+        ctx.max_seqlen = max_seqlen
+        ctx.softmax_scale = softmax_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        from aiter.ops.mha import flash_attn_varlen_func
+
+        q, k, v, cu_seqlens = ctx.saved_tensors
+        with torch.enable_grad():
+            q_ = q.detach().requires_grad_()
+            k_ = k.detach().requires_grad_()
+            v_ = v.detach().requires_grad_()
+            result = flash_attn_varlen_func(
+                q_,
+                k_,
+                v_,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=ctx.max_seqlen,
+                max_seqlen_k=ctx.max_seqlen,
+                dropout_p=0.0,
+                softmax_scale=ctx.softmax_scale,
+                causal=True,
+                return_lse=True,
+            )
+            out = result[0] if isinstance(result, tuple) else result
+            torch.autograd.backward(out, grad_out)
+        return q_.grad, k_.grad, v_.grad, None, None, None
+
 
 def _varlen_attention_forward(
     module: torch.nn.Module,
@@ -413,21 +494,27 @@ def _varlen_attention_forward(
     softmax_scale = scaling if scaling is not None else D ** (-0.5)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in [q, k, v])
 
-    result = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        max_seqlen_k=max_seqlen,
-        dropout_p=dropout,
-        softmax_scale=softmax_scale,
-        causal=True,
-        return_lse=needs_grad,
-    )
-
-    attn_output = result[0] if isinstance(result, tuple) else result
+    if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
+        if dropout != 0.0:
+            raise ValueError("ATOMRL_CONSISTENT=1 needs attention dropout 0")
+        attn_output = _RowwiseAttention.apply(
+            q, k, v, cu_seqlens, max_seqlen, softmax_scale
+        )
+    else:
+        result = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            dropout_p=dropout,
+            softmax_scale=softmax_scale,
+            causal=True,
+            return_lse=needs_grad,
+        )
+        attn_output = result[0] if isinstance(result, tuple) else result
     # Reshape back to (B, S, H_q, D) for HF
     attn_output = attn_output.view(B_dim, S_dim, H_q, D).contiguous()
     return attn_output, None

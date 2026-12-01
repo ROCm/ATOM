@@ -291,6 +291,20 @@ def _apply_lumen_fp8(model: nn.Module, quant_config: dict[str, Any]) -> nn.Modul
 
     Supports both FP8 and BF16 Lumen features (norm, fused_mlp, fused_rope).
     """
+    if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
+        # Train-inference consistency replaces the Lumen features: every op of
+        # the forward runs the kernel ATOM rollout runs.
+        from atomrl.lumen.models.qwen3_atom import enable_atom_forward
+
+        fp8 = bool(
+            (quant_config or {}).get("fp8") or os.environ.get("LUMEN_FP8", "0") == "1"
+        )
+        if fp8 and os.environ.get("LUMEN_FP8_SCALING") != "blockwise2d":
+            raise ValueError(
+                "ATOMRL_CONSISTENT=1 with FP8 training needs LUMEN_FP8_SCALING=blockwise2d"
+            )
+        return enable_atom_forward(model, fp8=fp8)
+
     if not quant_config:
         return model
 

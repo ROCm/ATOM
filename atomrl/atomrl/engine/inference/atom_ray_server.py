@@ -470,7 +470,10 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        with self.engine.weight_sync_session():
+        # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
+        # the ATOM in the release image has only the core manager's.
+        session = getattr(self.engine, "weight_sync_session", None)
+        with (session or self.engine.core_mgr.weight_sync_session)():
             if use_shm:
                 self._update_weights_from_shm_sync(version)
             else:
@@ -984,6 +987,12 @@ class ATOMRayServer:
         return True
 
 
+def _alignment_startup_dir() -> str:
+    """Directory whose ``sitecustomize`` installs the train-inference alignment hooks."""
+    engine_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(engine_dir, "alignment", "startup")
+
+
 class ATOMReplicaManager:
     """Driver-side controller for colocated ATOM rollout actors."""
 
@@ -1064,12 +1073,30 @@ class ATOMReplicaManager:
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
+            if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
+                # The alignment hooks install at interpreter start, in the Ray actor
+                # and in each EngineCore it spawns, before ATOM imports its
+                # attention and scheduler modules.
+                startup_dir = _alignment_startup_dir()
+                existing = os.environ.get("PYTHONPATH", "")
+                env_vars["PYTHONPATH"] = (
+                    startup_dir + os.pathsep + existing if existing else startup_dir
+                )
             for key in (
                 "ATOMRL_ATOM_CHECK_ALIGNMENT",
+                "ATOMRL_ALIGN_STATIC_DECODE",
+                "ATOMRL_ALIGN_POOL_SLOTS",
+                "ATOMRL_ALIGN_SPLIT_KEYS",
+                "ATOMRL_ALIGN_GEMM",
+                "ATOMRL_ALIGN_QK_NORM",
                 "ATOM_ISOLATE_TORCH_COMPILE_CACHE",
                 "ATOM_LOG_LEVEL",
                 "ATOM_USE_TORCH_RMSNORM",
                 "ATOM_FORCE_ATTN_TRITON",
+                "ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE",
+                "ATOM_USE_TRITON_GEMM",
+                "AITER_CONFIG_GEMM_BF16",
+                "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):

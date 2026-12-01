@@ -21,14 +21,14 @@ images:
 
 examples:
   - id: unit-tests
-    title: "AtomRL unit tests (tests/unit, atomrl/tests), GPU tests included"
+    title: "AtomRL unit tests (tests/unit, tests/atomrl), GPU tests included"
     tier: t0
     status: validated
     gpus_per_node: 8
     log_mode: stdout
     command: >-
       cd {atomrl} && PYTHONPATH={atomrl}:$PYTHONPATH
-      python3 -m pytest tests/unit atomrl/tests -q -p no:cacheprovider -rfE
+      python3 -m pytest tests/unit tests/atomrl -q -p no:cacheprovider -rfE
     smoke:
       timeout_min: 120
       stall_min: 30

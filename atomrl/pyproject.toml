@@ -41,4 +41,5 @@ include-package-data = true
 atomrl = [
     "lumen/csrc/*.c",
     "lumen/csrc/*.cu",
+    "lumen/ops/configs/*.csv",
 ]
