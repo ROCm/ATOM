@@ -38,7 +38,9 @@ from examples.SimWAM_NAVSIM.plugin import (
     install_cross_attn_kv,
     install_drop_true_masks,
     install_eval_empty_cache,
+    install_exact_gate,
     install_expand_view,
+    install_fused_ln_modulate,
     install_fused_lora_add,
     install_fused_modulate,
     install_grpo_hook,
@@ -77,7 +79,9 @@ install_aiter_rmsnorm()
 install_triton_rope()
 install_cross_attn_kv()
 install_fused_modulate()
+install_exact_gate()
 install_aiter_layernorm()
+install_fused_ln_modulate()
 install_fused_lora_add()
 install_overlap_reward_logprobs()
 install_eval_empty_cache()

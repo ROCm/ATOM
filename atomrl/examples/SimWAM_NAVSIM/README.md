@@ -92,6 +92,8 @@ With `LUMEN_ENABLE=hf_attn_patch` and the switches under [Faster, not bit-identi
 | `plugin.install_eval_empty_cache` | `SIMWAM_GRPO_EVAL_EMPTY_CACHE` (`1`) | `torch.cuda.empty_cache()` after each eval (-6.4 GB in use afterwards). |
 | `plugin.install_prefill_graph` | `SIMWAM_GRPO_PREFILL_NOCOPY` (`0`) | The prefill graph returns its own outputs instead of a copy. Off: half the prefills then run eagerly for 0.8 GB. |
 | `plugin.install_numa_affinity` | `SIMWAM_GRPO_NUMA_AFFINITY` (`0`) | Pins each rank's threads to its GPU's NUMA node. Off: no gain measured. |
+| `plugin.install_exact_gate` | `SIMWAM_GRPO_EXACT_GATE` (`1`) | `GateModule` (`x + gate * residual`, twice per DiT block) in one AITER launch (`fused_indexed_gated_residual` with `round_intermediate`): the product is rounded to bf16 before the add, as torch does, so the output is the same bit for bit; the backward runs the ops autograd would. Not used with `SIMWAM_GRPO_FUSED_MODULATE=1`. Denoising -4% on Lumen-RL with its own kernel. |
+| `plugin.install_fused_lora_add` | `SIMWAM_GRPO_LORA_NOGRAD_SKIP` (`1`) | With `SIMWAM_GRPO_LORA_CAT`, the no-grad calls keep nothing for a backward (autograd's `needs_input_grad` follows `requires_grad` even under `no_grad`). GPU phases -3.6% on Lumen-RL. |
 | diagnostic | `SIMWAM_GRPO_CAPTURE_OPLOG` (`0`) | Records the copy-like aten ops run while each CUDA graph is captured (what every replay runs again) into `plugin._STATS["capture_oplog"]`. |
 
 ### Faster, not bit-identical
@@ -111,6 +113,8 @@ All on by default unless noted. With them on, the rollout's log-probs equal the 
 | `plugin.install_prefill_graph` | `SIMWAM_GRPO_PREFILL_GRAPH` (`1`) | The video prefill (frozen expert, fixed shapes) replays a CUDA graph. |
 | `plugin.install_cross_attn_kv` | `SIMWAM_GRPO_XATTN_KV` (`1`) | The action expert's cross-attention K/V of the text context is computed once per condition (and on one copy of the context in a batched call) into buffers the CUDA graphs read (+0.76 GB per rank). |
 | `plugin.install_aiter_layernorm` | `SIMWAM_GRPO_AITER_LAYERNORM` (`1`) | Affine `nn.LayerNorm` (the cross-attention input norm) on AITER's Triton `layer_norm`, forward and backward. |
+| `plugin.install_fused_ln_modulate` | `SIMWAM_GRPO_FUSED_LN_MODULATE` (`1`) | `modulate(norm(x), shift, scale)` before self-attention and before the FFN of every DiT block (LayerNorm without affine weights) in one AITER launch each way (`fused_layernorm_indexed_adaln` and its backward; shift / scale gradients in torch), fp32 inside with one bf16 rounding. Needs AITER with the LayerNorm mode of `fused_rmsnorm_indexed_adaln`. GPU phases -6.5% on Lumen-RL with its own kernel. |
+| `plugin.install_fused_lora_add` | `SIMWAM_GRPO_LORA_CAT` (`1`) | Each LoRA layer's `A` is stored right below its frozen base weight in one tensor `[W; A]` (set up after `configure_grpo`, before any capture), so one GEMM gives the base output and `x @ A.T`, and AITER's `fused_gemm_a16w16_mul_add` adds `scaling * mid @ B.T` in fp32 with one rounding: two kernels per adapted layer instead of four; the backward stays on torch GEMMs. GPU phases -5.9% on Lumen-RL with its own kernel. |
 | `plugin.install_fused_modulate` | `SIMWAM_GRPO_FUSED_MODULATE` (`0`) | `modulate` / `GateModule` with `torch.addcmul`. Off: no faster on 4 GPUs. |
 | `plugin.install_fused_lora_add` | `SIMWAM_GRPO_LORA_ADDMM` (`0`) | The second LoRA GEMM accumulates into the base output (`addmm`). Off: about 3% slower. |
 
@@ -147,8 +151,8 @@ Inference is action-only on the current frame, 384×672, 10 steps. Score the sav
 - **DeepSpeed patch removed:** `install_foreach_grad_checks`, which patched DeepSpeed's per-gradient overflow check under `SIMWAM_GRPO_MANUAL_DP=0`, is not ported.
 - **Module split:** manual data parallel and the training graphs are their own modules (`manual_dp.py`, `train_graphs.py`).
 - **AITER imports:** `SIMWAM_GRPO_AITER_FMHA_GRAD` imports `flash_attn_func` from `aiter.ops.triton.attention.mha`, where it lives in AITER main, instead of `aiter.ops.triton.mha`.
-- **Kernels in AITER:** Lumen-RL#51's own Triton kernels are not in this example. The RMSNorm backward uses AITER's `rms_norm_backward` and RoPE uses AITER's cached-table RoPE (`_rope_cached_fwd` / `_rope_cached_bwd`).
-- **Not in this example yet:** fused LayerNorm + modulate, `[W; A]` LoRA and the exact gate, which wait for their AITER ops; AITER's tuned GEMM table; and the FlyDSL VAE convolutions.
+- **Kernels in AITER:** Lumen-RL#51's own Triton kernels (`fused_kernels.py`) are not in this example; `aiter_fusions.py` wraps the AITER ops that replace them, with the same torch backwards. RMSNorm backward: `rms_norm_backward`. RoPE: the cached-table RoPE. LayerNorm + modulate: `fused_layernorm_indexed_adaln`. LoRA up-add: `fused_gemm_a16w16_mul_add`. Exact gate: `fused_indexed_gated_residual`.
+- **Not in this example yet:** AITER's tuned GEMM table (`SIMWAM_GRPO_AITER_GEMM`) and the FlyDSL VAE convolutions.
 
 ## Files
 

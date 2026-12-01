@@ -2419,6 +2419,14 @@ def install_fused_lora_add() -> None:
     alpha=scaling)`` rounds the same way. Inside a batched log-prob call the LoRA matmuls
     still run once per original step (as in ``install_batched_logprobs``), so the weight
     gradients come from the same per-step GEMMs. ``SIMWAM_GRPO_FUSED_LORA=0`` turns it off.
+
+    With ``SIMWAM_GRPO_LORA_CAT`` (default ``1``; ``0`` turns it off), after ``configure_grpo`` each adapter's
+    ``A`` is stored right below the frozen base weight in one tensor ``[W; A]`` (the parameters become views of
+    it, so the optimizer's in-place
+    updates land there), and the forward is one GEMM over ``[W; A]`` that gives the base output and ``x @ A.T``
+    together, then one kernel adding ``scaling * mid @ B.T`` (AITER's ``fused_gemm_a16w16_mul_add``, through ``aiter_fusions.lora_linear``): two kernels per
+    adapted layer instead of four. Not bit-identical to the separate GEMMs; rollout and training take the same
+    path.
     """
     if not _switch("SIMWAM_GRPO_FUSED_LORA", "1"):
         return
@@ -2431,10 +2439,99 @@ def install_fused_lora_add() -> None:
     # SIMWAM_GRPO_LORA_ADDMM=1: the second LoRA GEMM accumulates into the base output (addmm, beta=1), so the
     # scaled add happens inside the GEMM in fp32 with one rounding instead of as a separate bf16 kernel
     _switch("SIMWAM_GRPO_LORA_ADDMM", "0")
+    lora_cat = _switch("SIMWAM_GRPO_LORA_CAT", "1")
+    # SIMWAM_GRPO_LORA_NOGRAD_SKIP (default 1): the no-grad calls (rollout, log-probs, eval) keep nothing for a
+    # backward; autograd's needs_input_grad follows requires_grad even under no_grad, so they otherwise saved a copy
+    _switch("SIMWAM_GRPO_LORA_NOGRAD_SKIP", "1")
+    cat_stats = {"modules": 0, "skipped": 0, "calls": 0, "fallback": 0}
+
+    def gemm(x2, w, b):
+        return torch.nn.functional.linear(x2, w, b)
+
+    def cat_setup(module):
+        base, a = module.base, module.lora_A
+        w = base.weight
+        if not (
+            w.is_cuda
+            and w.dtype == torch.bfloat16
+            and a.dtype == w.dtype
+            and module.lora_B.is_contiguous()
+            and isinstance(module.lora_dropout, torch.nn.Identity)
+            and module.r in (16, 32, 64)
+        ):
+            cat_stats["skipped"] += 1
+            return
+        n = w.shape[0]
+        with torch.no_grad():
+            wa = torch.cat([w, a])
+            ba = (
+                None
+                if base.bias is None
+                else torch.cat([base.bias, base.bias.new_zeros(module.r)])
+            )
+        w.data = wa[:n]
+        a.data = wa[n:]
+        if ba is not None:
+            base.bias.data = ba[:n]
+        module._lora_cat = (wa, ba, wa.data_ptr(), wa[n:].data_ptr())
+        cat_stats["modules"] += 1
+
+    if lora_cat:
+        from simwam.models.wan22.simwam_grpo import ActionGRPOMixin
+
+        configure_previous = ActionGRPOMixin.configure_grpo
+
+        def configure_grpo(self, grpo_cfg):
+            configure_previous(self, grpo_cfg)
+            # before any forward, so the CUDA graphs capture the final weight addresses
+            for module in self.modules():
+                if isinstance(module, LoRALinear):
+                    cat_setup(module)
+            logger.info(
+                "SIMWAM_GRPO_LORA_CAT: %d LoRA layers on [W; A] (%d skipped)",
+                cat_stats["modules"],
+                cat_stats["skipped"],
+            )
+
+        ActionGRPOMixin.configure_grpo = configure_grpo
+        _STATS["lora_cat"] = cat_stats
 
     def forward(self, x):
         if not _RT["SIMWAM_GRPO_FUSED_LORA"]:
             return previous(self, x)
+        cat = self.__dict__.get("_lora_cat")
+        if (
+            cat is not None
+            and _RT["SIMWAM_GRPO_LORA_CAT"]
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and not _chunk_active(x)
+        ):
+            if (
+                self.base.weight.data_ptr() == cat[2]
+                and self.lora_A.data_ptr() == cat[3]
+            ):
+                from examples.SimWAM_NAVSIM.aiter_fusions import lora_linear
+
+                cat_stats["calls"] += 1
+                save = None
+                if _RT["SIMWAM_GRPO_LORA_NOGRAD_SKIP"]:
+                    save = torch.is_grad_enabled() and (
+                        x.requires_grad
+                        or self.lora_A.requires_grad
+                        or self.lora_B.requires_grad
+                    )
+                return lora_linear(
+                    x,
+                    self.lora_A,
+                    self.lora_B,
+                    cat[0],
+                    cat[1],
+                    self.scaling,
+                    gemm,
+                    save,
+                )
+            cat_stats["fallback"] += 1
         if _RT["SIMWAM_GRPO_LORA_ADDMM"] and not _chunk_active(x):
             out = self.base(x)
             mid = self.lora_dropout(x) @ self.lora_A.t()
@@ -2606,6 +2703,158 @@ def install_triton_rope() -> None:
     wvd.rope_apply = rope_apply
     mot.rope_apply = rope_apply
     logger.info("rope_apply runs on AITER's Triton RoPE (fp32)")
+
+
+def install_fused_ln_modulate() -> None:
+    """``modulate(norm(x), shift, scale)`` of the DiT blocks as one Triton kernel each way.
+
+    Before self-attention (``norm1``) and before the FFN (``norm2``) a block normalizes ``x`` with a LayerNorm
+    without affine weights and modulates it with the timestep's shift and scale: a LayerNorm and three
+    element-wise kernels, launch-bound on the action expert's 8 tokens per sample. AITER's
+    ``fused_layernorm_indexed_adaln`` does it in fp32 with one bf16 rounding and its backward computes the
+    input gradient in one kernel (``aiter_fusions.layernorm_modulate``; shift / scale gradients, when
+    needed, in torch). ``MoT._build_expert_attention_io`` and
+    ``MoT._apply_expert_post_block`` are replaced by copies that call it; any other norm or input keeps the
+    original ops. Not bit-identical to them. ``SIMWAM_GRPO_FUSED_LN_MODULATE=0`` turns it off.
+    """
+    if not _switch("SIMWAM_GRPO_FUSED_LN_MODULATE", "1"):
+        return
+    import torch
+    from simwam.models.wan22 import mot
+    from torch import nn
+
+    if getattr(mot.MoT._build_expert_attention_io, "_ln_mod", False):
+        return
+    stats = {"fused": 0, "fallback": 0}
+    half = (torch.bfloat16, torch.float16)
+
+    def ln_mod(norm, x, shift, scale):
+        if (
+            type(norm) is nn.LayerNorm
+            and norm.weight is None
+            and norm.bias is None
+            and x.is_cuda
+            and x.dim() == 3
+            and x.dtype in half
+            and shift.dtype == x.dtype
+            and scale.dtype == x.dtype
+            and shift.dim() == 3
+            and scale.dim() == 3
+            and x.stride(-1) == 1
+            and shift.stride(-1) == 1
+            and scale.stride(-1) == 1
+            and tuple(norm.normalized_shape) == (x.shape[-1],)
+        ):
+            from examples.SimWAM_NAVSIM.aiter_fusions import layernorm_modulate
+
+            out = layernorm_modulate(x, shift, scale, norm.eps)
+            if out is not None:
+                stats["fused"] += 1
+                return out
+        stats["fallback"] += 1
+        return mot.modulate(norm(x), shift, scale)
+
+    def build_expert_attention_io(self, expert, block, x, freqs, t_mod):
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self._split_modulation(block, t_mod)
+        )
+        attn_input = ln_mod(block.norm1, x, shift_msa, scale_msa)
+        q = block.self_attn.norm_q(block.self_attn.q(attn_input))
+        k = block.self_attn.norm_k(block.self_attn.k(attn_input))
+        v = block.self_attn.v(attn_input)
+        q = mot.rope_apply(q, freqs, block.num_heads)
+        k = mot.rope_apply(k, freqs, block.num_heads)
+        use_gradient_checkpointing = bool(
+            getattr(expert, "use_gradient_checkpointing", False)
+        )
+        return (
+            q,
+            k,
+            v,
+            x,
+            gate_msa,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+            use_gradient_checkpointing,
+        )
+
+    def apply_expert_post_block(
+        block,
+        residual_x,
+        mixed_attn_out,
+        gate_msa,
+        shift_mlp,
+        scale_mlp,
+        gate_mlp,
+        context_payload,
+    ):
+        x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
+        if context_payload is not None:
+            context = context_payload.get("context")
+            if context is not None:
+                context_mask = context_payload.get("mask")
+                if context_mask is not None and context_mask.dim() == 3:
+                    context_mask = context_mask.unsqueeze(1)
+                x = x + block.cross_attn(block.norm3(x), context, ctx_mask=context_mask)
+        mlp_input = ln_mod(block.norm2, x, shift_mlp, scale_mlp)
+        return block.gate(x, gate_mlp, block.ffn(mlp_input))
+
+    build_expert_attention_io._ln_mod = True
+    _STATS["ln_modulate"] = stats
+    mot.MoT._build_expert_attention_io = build_expert_attention_io
+    mot.MoT._apply_expert_post_block = staticmethod(apply_expert_post_block)
+    logger.info("DiT blocks run LayerNorm + modulate as one AITER kernel")
+
+
+def install_exact_gate() -> None:
+    """``GateModule`` (``x + gate * residual``) in one Triton kernel that rounds like torch's two ops.
+
+    The kernel computes in fp32 and rounds the product to its dtype before the add, without a fused multiply-add,
+    so the output is bit-identical to the original multiply and add; its backward runs the same ops autograd
+    runs for them (AITER's ``fused_indexed_gated_residual`` with ``round_intermediate``, through
+    ``aiter_fusions.gate_residual``; bf16 operands only). One launch instead of two in every block, rollout and
+    training alike, and no change to the backward. Calls that are not 3-D with a dense last dimension keep
+    the original; with ``SIMWAM_GRPO_FUSED_MODULATE=1`` that patch is used instead. ``SIMWAM_GRPO_EXACT_GATE=0``
+    turns it off.
+    """
+    if not _switch("SIMWAM_GRPO_EXACT_GATE", "1"):
+        return
+    import simwam.models.wan22.wan_video_dit as wvd
+    import torch
+
+    if getattr(wvd.GateModule.forward, "_exact", False):
+        return
+    previous = wvd.GateModule.forward
+    dtypes = {torch.bfloat16, torch.float32}
+    stats = {"fused": 0, "fallback": 0}
+
+    def gate_forward(self, x, gate, residual):
+        if (
+            _RT["SIMWAM_GRPO_EXACT_GATE"]
+            and not _RT.get("SIMWAM_GRPO_FUSED_MODULATE")
+            and x.is_cuda
+            and x.dim() == gate.dim() == residual.dim() == 3
+            and x.is_contiguous()
+            and gate.stride(-1) == residual.stride(-1) == 1
+            and torch.broadcast_shapes(x.shape, gate.shape, residual.shape) == x.shape
+            and {x.dtype, gate.dtype, residual.dtype} <= dtypes
+        ):
+            from examples.SimWAM_NAVSIM.aiter_fusions import gate_residual
+
+            out = gate_residual(x, gate, residual)
+            if out is not None:
+                stats["fused"] += 1
+                return out
+        stats["fallback"] += 1
+        return previous(self, x, gate, residual)
+
+    gate_forward._exact = True
+    _STATS["exact_gate"] = stats
+    wvd.GateModule.forward = gate_forward
+    logger.info(
+        "GateModule runs x + gate * residual in one AITER kernel, bit-identical"
+    )
 
 
 def install_aiter_layernorm() -> None:
