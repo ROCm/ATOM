@@ -612,8 +612,12 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
     original_select = m._select_with_aiter
 
     def tracked_select(*a, **k):
-        served.append(1)
-        return original_select(*a, **k)
+        # Record whether aiter actually served the call: `_select_with_aiter`
+        # returns False when aiter declines, and `_launch_select` then falls back
+        # to Triton, so an attempted call alone is not service.
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
 
     monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
 
@@ -622,7 +626,8 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
         emit_sparse_block_table=emit,
         n_valid_column_per_row=md.n_valid_column_per_row,
     )
-    assert served, "the bounds-enabled prefill call was not served by aiter"
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled prefill call was not served by aiter"
     served.clear()
     tri = minimax_m3_index_topk(
         **kw, emit_sparse_block_table=emit, n_valid_column_per_row=None
@@ -744,9 +749,11 @@ def test_gfx1250_wave32_selector_matches_prefill_fallback(
     original_select = m._select_with_aiter
 
     def tracked_select(*args, **kwargs):
+        # Served, not merely attempted: a declined call returns False and falls
+        # back to Triton.
         nonlocal used_aiter
-        used_aiter = True
-        return original_select(*args, **kwargs)
+        used_aiter = original_select(*args, **kwargs)
+        return used_aiter
 
     monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
     candidate = m.minimax_m3_index_topk(
