@@ -626,16 +626,13 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.o_proj(attn_output)
 
     def _attn_qout(self) -> bool:
-        """ATOM_M3_ATTN_QOUT: the attention writes o_proj's MXFP8 input (needs the aiter ``quant_out`` and a
-        native MXFP8 o_proj that does not run BF16, no TR_HYBRID token graphs and no Ulysses SP); decided once, at the first
-        trace."""
+        """ATOM_M3_ATTN_QOUT: the attention writes o_proj's MXFP8 input (needs a native MXFP8 o_proj that does
+        not run BF16, an NVFP4 KV cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP); decided
+        once, at the first trace."""
         ok = getattr(self, "_qout_ok", None)
         if ok is None:
-            from atom.model_ops.minimax_m3 import attn_qout
-
             ok = self._qout_ok = bool(
                 envs.ATOM_M3_ATTN_QOUT
-                and attn_qout.aiter_supports()
                 and getattr(self.o_proj, "native_a8_group_rows", None) is not None
                 # A BF16-fallback o_proj asserts ``x_scale is None``.
                 and not getattr(self.o_proj, "runs_bf16", False)
@@ -650,7 +647,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 and getattr(self.attn, "sp_columns", None) is None
             )
             if ok:
-                self.attn.impl._qout_enabled = True
+                self.attn.impl.writes_oproj_input = True
         return ok
 
 
