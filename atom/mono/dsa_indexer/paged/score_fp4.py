@@ -39,7 +39,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, T, as_ir_value
 
-from atom.mono.device.mx import FP4, mfma_scaled
+from atom.mono.device.mx import FP4, mfma_scaled, mfma_scaled32
 from atom.mono.device.ops import (
     CM_DEV,
     butterfly,
@@ -437,8 +437,160 @@ def _lz_page(c, raw, st):
 
 def _lz_keys(c, page, nt):
     """A step's loads off the lanes' pages: [4 key tiles, 4 scale words, packed
-    byte shifts] (``_keys_kc2``)."""
+    byte shifts] (``_keys_kc2``); [4 key operands, 2 scale words, row halves]
+    on 32x32 MFMAs (``_keys_kc3``)."""
+    if const_expr(_m32(c)):
+        return _keys_kc3(c, page, nt)
     return _keys_kc2(c, page, nt)
+
+
+def _m32(c):
+    return c.get("mfma32", False) and not c.get("wide_score", False)
+
+
+KC3_N = 7  # a 32x32 step's state: 4 key operands, 2 scale words, row halves
+
+
+def _keys_kc3(c, pv, nt):
+    """The step's loads, lane (g, i) = (lane // 32, lane % 32): n-tile j's key
+    32 j + i (its page from lane 4 j + i // 8), k-tile kt's D block kt x 2 + g
+    (OPUS's B operand); a scale word an n-tile (byte kt x 2 + the row's half of
+    its 64-row group) and the halves packed (bit j)."""
+    a, lane = _stage_args(c), c["lane"]
+    i, g = lane % 32, lane // 32
+    kb, sb, halves = [], [], fx.Int32(0)
+    for j in range_constexpr(2):
+        page = fx.Int64(lane_gather(pv, 4 * j + i // 8))
+        group = page // 8
+        row = (page % 8) * 8 + fx.Int64(i % 8)
+        for kt in range_constexpr(2):
+            kb.append(a["plane"] + group * 4096 + fx.Int64((kt * 2 + g) * 1024) + row * 16)
+        sb.append(a["pscale"] + group * 256 + fx.Int64(g * 128) + (row % 32) * 4)
+        halves = halves | (fx.Int32(row // 32) << j)
+    words = [fx.Int32(global_load(x)) for x in sb]
+    kv = [fx.Vector(global_load(x, 4, nt)) for x in kb]
+    return kv + words + [halves]
+
+
+def _kvs_kc3(words, halves):
+    """The lane's key-scale dword: byte kt x 2 + j, n-tile j's for k-tile kt."""
+    kvs = fx.Int32(0)
+    for j in range_constexpr(2):
+        h = (halves >> j) & 1
+        for kt in range_constexpr(2):
+            kvs = kvs | (((words[j] >> ((h + kt * 2) * 8)) & 255) << ((kt * 2 + j) * 8))
+    return kvs
+
+
+def _rows32(c, rows):
+    """``_rows`` for 32x32 MFMAs, lane (g, i): k-tile kt's query operand (head
+    i, D block kt x 2 + g), its scale dword (byte kt), and the row's weight
+    register -- lane 16 k + s holds half the weight of head (s // 4) x 8 +
+    (k // 2) x 4 + s % 4, the C row of slot s of its lane group (OPUS's)."""
+    lane, lds = c["lane"], c["sel_lds"]["keys"]
+    i, g = lane % 32, lane // 32
+    s = lane % 16
+    w_head = (s // 4) * 8 + g * 4 + s % 4
+    v4 = fx.Vector.make_type(4, fx.Int32)
+    out = []
+    for r in range_constexpr(rows):
+        row = lds + r * ROW_WORDS
+        bound = fx.Int32(fx.ptr_load(lds + (BOUNDS_AT + r)))
+        q = [
+            fx.Vector(fx.ptr_load(row + (i * 16 + (kt * 2 + g) * 4), result_type=v4))
+            for kt in range(2)
+        ]
+        sh = (i // 16) * 8
+        w0 = fx.Int32(fx.ptr_load(row + (Q_WORDS + g * 16 + i % 16)))
+        w1 = fx.Int32(fx.ptr_load(row + (Q_WORDS + (2 + g) * 16 + i % 16)))
+        qs = ((w0 >> sh) & 255) | (((w1 >> sh) & 255) << 8)
+        wv = fx.Float32(
+            fx.Int32(fx.ptr_load(row + (Q_WORDS + QS_WORDS + w_head))).bitcast(fx.Float32)
+        )
+        out.append((bound, q, qs, wv * fx.Float32(0.5)))
+    return out
+
+
+M32_SPLIT = 4  # heads before an item's second MFMA
+
+
+def _epi32(rows, r, acc, part, q0, q1):
+    """Heads [q0, q1) of a row's n-tile chain: relu as x + |x| against half the
+    weight, the slot's weight a DPP broadcast."""
+    w = rows[r][3]
+    for qi in range_constexpr(q0, q1):
+        x = fx.Float32(acc[qi])
+        t = x + fx.Float32(fmath.absf(x))
+        part = _dpp_mul(w, t, qi) if qi == 0 else _dpp_fmac(w, t, part, qi)
+    return part
+
+
+@traced
+def _step32(c, lead, rows, outs, kv, kvs, st, after_mfmas):
+    """``_step`` on 32x32x64 MFMAs: items (row, n-tile) row-major, item k's two
+    MFMAs around item k - 1's epilogue; a row done, its n-tiles' sums meet in
+    one permlane32 swap (key L in lane L) and are stored."""
+    a, lane = _stage_args(c), c["lane"]
+    zero = fx.Vector.filled(16, 0.0, fx.Float32)
+    R = len(rows)
+    items = [(r, j) for r in range(R) for j in range(2)]
+
+    def mf(it, kt, acc):
+        r, j = items[it]
+        _, q, qs, _w = rows[r]
+        return mfma_scaled32(q[kt], kv[j * 2 + kt], acc, qs, kvs, FP4, FP4, kt, kt * 2 + j)
+
+    key = st * ip.STEP + lane
+    totals = [None] * R
+    parts = [[None, None] for _ in range(R)]
+    prev = None
+    for it in range_constexpr(len(items) + 1):
+        cur = None
+        rocdl.sched_barrier(0)
+        if const_expr(it < len(items)):
+            first = mf(it, 0, zero)
+        if const_expr(it == 0):
+            rocdl.sched_barrier(0)
+            after_mfmas()
+        rocdl.sched_barrier(0)
+        p = None
+        if const_expr(it > 0):
+            pr, _pj = items[it - 1]
+            p = _epi32(rows, pr, prev, None, 0, M32_SPLIT)
+        rocdl.sched_barrier(0)
+        if const_expr(it < len(items)):
+            cur = mf(it, 1, first)
+        rocdl.sched_barrier(0)
+        if const_expr(it > 0):
+            pr, pj = items[it - 1]
+            parts[pr][pj] = _epi32(rows, pr, prev, p, M32_SPLIT, 16)
+            if const_expr(pj == 1):
+                totals[pr] = _swap_add(32, parts[pr][0], parts[pr][1])
+                bo.buffer_store(totals[pr], outs[pr], key, cache_modifier=CM_DEV)
+        prev = cur
+    if a["iprod"] != 0:
+        _block_maxima(c, lead, rows, totals, key, st)
+
+
+@traced
+def _walk_lean1_lazy32(c, lead, trow, count, step_of, init, rows, outs, rows_n):
+    for j, state in range(0, fx.Int64(count - 1), 1, init=init):
+        k = fx.Int32(j)
+        raw_in = state[KC3_N]
+        bufs, raws = [], []
+
+        def refill(k=k, raw_in=raw_in, bufs=bufs, raws=raws):
+            page = _lz_page(c, raw_in, step_of(k + 1))
+            bufs.append(_keys_kc3(c, page, rows_n > 1))
+            raws.append(_lz_raw(c, trow, step_of(k + 2)))
+
+        mine = [state[e] for e in range(KC3_N)]
+        kvs = _kvs_kc3(mine[4:6], mine[6])
+        _step32(c, lead, rows, outs, mine[:4], kvs, step_of(k), refill)
+        carried = yield bufs[0] + raws
+    mine = [carried[e] for e in range(KC3_N)]
+    kvs = _kvs_kc3(mine[4:6], mine[6])
+    _step32(c, lead, rows, outs, mine[:4], kvs, step_of(count - 1), lambda: None)
 
 
 @traced
@@ -556,7 +708,7 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
     ``rows_n`` rows, off the keys ``init`` holds in flight: a one-row walk
     (``_walk_l1``) or a multi-row one (``_walk_lean1_lazy``)."""
     a = _stage_args(c)
-    rows = _rows(c, rows_n)
+    rows = _rows32(c, rows_n) if const_expr(_m32(c) and not _l1(c)) else _rows(c, rows_n)
     # a row's window: its bound, so columns past it are dropped
     outs = [
         rsrc(
@@ -571,6 +723,9 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
     # (names bound out here must not be rebound in the loop body, or the
     # rewriter carries them as loop state)
     assert _depth(c) == 1 and c["index_mfma"]
+    if const_expr(_m32(c)):
+        _walk_lean1_lazy32(c, lead, trow, count, step_of, init, rows, outs, rows_n)
+        return
     _walk_lean1_lazy(c, lead, trow, count, step_of, init, rows, outs, rows_n)
 
 

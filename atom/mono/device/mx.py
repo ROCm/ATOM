@@ -81,6 +81,15 @@ def mfma_scaled(a, b, c, sa, sb, a_fmt=FP8, b_fmt=FP8, sa_byte=0, sb_byte=0):
     )
 
 
+def mfma_scaled32(a, b, c, sa, sb, a_fmt=FP8, b_fmt=FP8, sa_byte=0, sb_byte=0):
+    """One 32x32x64 scaled MFMA (gfx950 f8f6f4), ``mfma_scaled``'s operands."""
+    return fx.Vector(
+        rocdl.mfma_scale_f32_32x32x64_f8f6f4(
+            T.vec(16, T.f32), [a, b, c, a_fmt, b_fmt, sa_byte, sa, sb_byte, sb]
+        )
+    )
+
+
 FP4_INV_MAX = (
     1.0 / 6.0
 )  # f32(1/6) = 0x3E2AAAAB: the constant aiter's HIP / FlyDSL RoundUp multiply by
