@@ -1421,6 +1421,11 @@ class ATOMReplicaManager:
         self.rdma_group_name = None
 
     def reload_weights_from_path(self, weight_dir: str) -> None:
+        """Synchronously reload every replica before returning to the caller.
+
+        The ``ray.get`` barrier keeps temporary checkpoint paths valid until
+        all server actors have finished reading them.
+        """
         import ray
 
         ray.get([s.reload_weights_from_path.remote(weight_dir) for s in self.servers])

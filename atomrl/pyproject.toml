@@ -20,6 +20,11 @@ dependencies = [
     "omegaconf>=2.3,<2.4",
 ]
 
+[project.optional-dependencies]
+test = [
+    "tomli>=2.0; python_version < '3.11'",
+]
+
 [project.urls]
 Homepage = "https://github.com/ROCm/ATOM/tree/main/atomrl"
 Repository = "https://github.com/ROCm/ATOM"

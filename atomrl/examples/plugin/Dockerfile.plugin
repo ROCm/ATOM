@@ -17,8 +17,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     pip install --no-cache-dir pytest pyyaml safetensors \
-        omegaconf==2.3.0 "ray[default]==2.60.1"
-ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl" \
+        omegaconf==2.3.0 "ray[default]==2.60.1" \
+        "tomli>=2.0; python_version < '3.11'"
+ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
 
 
@@ -32,8 +33,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     pip install --no-cache-dir pytest pyyaml safetensors \
-        omegaconf==2.3.0 "ray[default]==2.60.1"
-ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl" \
+        omegaconf==2.3.0 "ray[default]==2.60.1" \
+        "tomli>=2.0; python_version < '3.11'"
+ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
 
 

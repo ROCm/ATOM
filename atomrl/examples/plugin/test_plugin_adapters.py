@@ -8,15 +8,20 @@ import ast
 import asyncio
 import importlib
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-import tomllib
 import torch
 import yaml
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,6 +33,10 @@ def test_verl_entry_point_and_all_plugin_packages_are_declared():
     assert config["project"]["entry-points"]["verl.plugins"] == {
         "atomrl": "atomrl.plugin.verl.register:register"
     }
+    assert any(
+        requirement.startswith("tomli")
+        for requirement in config["project"]["optional-dependencies"]["test"]
+    )
 
     for framework in ("verl", "vime", "miles", "slime"):
         package = PROJECT_ROOT / "atomrl" / "plugin" / framework
@@ -66,6 +75,7 @@ def test_plugin_docker_sources_require_explicit_revisions():
         "pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl"
         in dockerfile
     )
+    assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 2
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(
         encoding="utf-8"
     )
@@ -518,6 +528,50 @@ def test_verl_weight_sync_uses_scoped_checkpoint(monkeypatch):
         ("wake", ["kv_cache"]),
     ]
     assert written_paths and not written_paths[0].parent.exists()
+
+
+def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatch):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    entered = threading.Event()
+    release = threading.Event()
+    observed_paths = []
+
+    class SlowManager(_FakeManager):
+        def reload_weights_from_path(self, path):
+            checkpoint = Path(path) / "model.safetensors"
+            assert checkpoint.is_file()
+            observed_paths.append(checkpoint)
+            entered.set()
+            assert release.wait(timeout=5)
+            assert checkpoint.is_file()
+            super().reload_weights_from_path(path)
+
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = SlowManager()
+    adapter._weight_version = 0
+
+    safetensors_torch = types.ModuleType("safetensors.torch")
+    safetensors_torch.save_file = lambda state_dict, path: Path(path).touch()
+    safetensors = types.ModuleType("safetensors")
+    safetensors.__path__ = []
+    safetensors.torch = safetensors_torch
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
+
+    worker = threading.Thread(
+        target=lambda: asyncio.run(
+            adapter.update_weights(iter((("weight", torch.ones(2)),)))
+        )
+    )
+    worker.start()
+    assert entered.wait(timeout=5)
+    assert observed_paths[0].is_file()
+    release.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert adapter._manager.reloaded
+    assert not observed_paths[0].parent.exists()
 
 
 def test_verl_lifecycle_injects_and_detaches_manager(monkeypatch):

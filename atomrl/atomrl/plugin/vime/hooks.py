@@ -17,15 +17,11 @@ All logic is delegated to existing AtomRL modules.
 
 from __future__ import annotations
 
-import logging
 from argparse import Namespace
 from typing import Any
 
 from atomrl.plugin import _megatron_hooks
 from atomrl.plugin._sglang_host_rollout import generate_rollout as _generate_rollout
-
-logger = logging.getLogger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Hook 1: --custom-megatron-init-path
