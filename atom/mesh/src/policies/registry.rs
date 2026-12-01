@@ -9,7 +9,9 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{CacheAwarePolicy, KvTiers, LoadBalancingPolicy, PolicyFactory, TierWeights};
+use super::{
+    AgenticPolicy, CacheAwarePolicy, KvTiers, LoadBalancingPolicy, PolicyFactory, TierWeights,
+};
 use crate::{
     config::types::{PolicyConfig, RouterConfig},
     core::{Worker, WorkerRegistry, WorkerType},
@@ -43,6 +45,16 @@ pub struct PolicyRegistry {
     /// What the KV tiers below a worker's device cache count for in the config of every
     /// cache-aware policy the registry creates
     tier_weights: TierWeights,
+}
+
+/// Drops `worker_url` from the trees of a policy that keeps them.
+fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
+    let policy = policy.as_any();
+    if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
+        cache_aware.remove_worker_by_url(worker_url);
+    } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
+        agentic.remove_worker_by_url(worker_url);
+    }
 }
 
 impl PolicyRegistry {
@@ -96,9 +108,15 @@ impl PolicyRegistry {
     }
 
     fn hand_kv_tiers(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
-        let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>();
-        if let (Some(tiers), Some(cache_aware)) = (self.kv_tiers.get(), cache_aware) {
+        let Some(tiers) = self.kv_tiers.get() else {
+            return;
+        };
+        let policy = policy.as_any();
+        if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
             cache_aware.set_kv_tiers(tiers.clone());
+        } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
+            // The agentic policy counts a worker's device cache alone: the index.
+            agentic.set_kv_events(tiers.index());
         }
     }
 
@@ -355,28 +373,17 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from cache-aware policy if applicable
+    /// Remove a worker from the trees of cache-aware and agentic policies.
     /// This should be called when a worker is being removed
-    pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
-        // Get the policy for this model
+    pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
-            if policy.name() == "cache_aware" {
-                if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    debug!(
-                        "Removed worker {} from cache-aware policy for model {}",
-                        worker_url, model_id
-                    );
-                }
-            }
+            forget_worker(&policy, worker_url);
         }
         // PD mode keeps separate prefill/decode policy instances with their own
         // trees. Skipping them leaves a removed worker as a live tenant, so the
         // next matching prefix routes to a worker that no longer exists.
         for (_, policy) in self.pd_policies() {
-            if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                cache_aware.remove_worker_by_url(worker_url);
-            }
+            forget_worker(policy, worker_url);
         }
     }
 
@@ -708,5 +715,72 @@ mod tests {
         let registry = PolicyRegistry::new(cache_aware);
         let default = registry.get_default_policy();
         assert_eq!(weights(default), TierWeights::default());
+    }
+
+    /// Every worker holds the whole prompt.
+    #[derive(Debug)]
+    struct AllHit;
+
+    impl PrefixMatchProvider for AllHit {
+        fn tiered_hits(
+            &self,
+            tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
+            let all = TieredHit {
+                device: tokens.len() as u32,
+                shared: 0,
+                stored: Some(0),
+            };
+            vec![Some(all); workers.len()]
+        }
+    }
+
+    #[tokio::test]
+    async fn kv_events_reach_every_agentic_policy() {
+        let registry = PolicyRegistry::new(PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 60,
+            max_tree_size: 500,
+        });
+        registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
+        registry.set_kv_tiers(KvTiers::new(Arc::new(AllHit), None));
+        let model = registry.on_worker_added("m", Some("agentic"));
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
+        )];
+        let tokens = [1, 2, 3];
+        let info = super::super::SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        for policy in [
+            registry.get_default_policy(),
+            registry.get_prefill_policy(),
+            model,
+        ] {
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(decision.branch, "hit", "{}", policy.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_workers_leave_agentic_text_trees() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
+        )];
+        let info = super::super::SelectWorkerInfo {
+            request_text: Some("an agent's growing prompt"),
+            ..Default::default()
+        };
+        let policy = registry.get_prefill_policy();
+        let branch = || async { policy.select_with_decision(&workers, &info).await.1.branch };
+        assert_eq!(branch().await, "text_miss");
+        assert_eq!(branch().await, "text_hit");
+        registry.remove_worker_from_trees("m", "http://w:8000");
+        assert_eq!(branch().await, "text_miss");
     }
 }
