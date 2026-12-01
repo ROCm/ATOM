@@ -30,7 +30,14 @@ def _cdiv(a: int, b: int) -> int:
 
 
 class ATOMRawBytesLMCacheMetadata:
-    """Proxy around ``LMCacheMetadata`` with ATOM raw-byte allocation shapes."""
+    """Proxy around ``LMCacheMetadata`` with ATOM raw-byte allocation shapes.
+
+    Each chunk is one opaque record, not a token-major tensor. ``HS_TD`` with
+    shape ``(1, nbytes)`` preserves its byte layout while giving LMCache's
+    object lifecycle a valid record dimension. Its ``get_num_tokens()`` and
+    ``clear()`` count records here; request token ranges remain the token
+    database's responsibility.
+    """
 
     def __init__(
         self,
@@ -76,7 +83,7 @@ class ATOMRawBytesLMCacheMetadata:
         if num_tokens is None:
             num_tokens = int(self.chunk_size)
         nblocks = _cdiv(int(num_tokens), self.atom_block_size)
-        return [torch.Size((nblocks * self.atom_bytes_per_block,))]
+        return [torch.Size((1, nblocks * self.atom_bytes_per_block))]
 
     def get_num_groups(self) -> int:
         return 1

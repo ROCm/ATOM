@@ -234,7 +234,7 @@ def test_gpu_kv_round_trip_through_local_disk_backend(tmp_path: Path):
         lambda obj, source: obj,
     )
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = MemoryFormat.HS_TD
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
@@ -377,7 +377,7 @@ def test_page_major_page_and_full_slot_round_trip_through_local_disk_backend(
     )
 
     try:
-        engine.fmt = MemoryFormat.KV_2LTD
+        engine.fmt = MemoryFormat.HS_TD
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()

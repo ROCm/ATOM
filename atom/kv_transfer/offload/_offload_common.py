@@ -211,9 +211,8 @@ def build_offload_engine(
 
     ``gpu_connector_factory(cfg, meta)`` builds the LMCache
     ``GPUConnectorInterface`` once the validated chunk size and uint8 metadata
-    exist. Returns ``(engine, cfg, meta)``. The metadata forces uint8 shapes;
-    ``fmt`` is a tensor-accepting ``MemoryFormat`` purely to satisfy the
-    LocalCPU allocator.
+    exist. Returns ``(engine, cfg, meta)``. Each uint8 object is one opaque
+    ``HS_TD`` record, so its shape also satisfies LMCache's lifecycle accounting.
     """
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.memory_management import MemoryFormat
@@ -222,6 +221,12 @@ def build_offload_engine(
 
     if cfg is None:
         cfg = offcfg.build_lmcache_config(getattr(config, "kv_transfer_config", None))
+    for option in ("enable_p2p", "enable_pd"):
+        if getattr(cfg, option, False):
+            raise ValueError(
+                f"ATOM raw-byte offload does not support {option}=True: "
+                "opaque records cannot be sliced or moved by tensor token offsets"
+            )
     # Only the worker engine allocates the CPU pool, so the per-stage split is
     # applied here and not on the scheduler-side lookup clients.
     offcfg.scale_cpu_size_for_pp(cfg, config)
@@ -233,7 +238,7 @@ def build_offload_engine(
     engine = LMCacheEngineBuilder.get_or_create(
         engine_id, cfg, meta, gpu_connector, lambda t, s: None, lambda o, s: o
     )
-    engine.fmt = MemoryFormat.KV_2LTD
+    engine.fmt = MemoryFormat.HS_TD
     engine.post_init()
     return engine, cfg, meta
 

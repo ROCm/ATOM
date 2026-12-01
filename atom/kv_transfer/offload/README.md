@@ -1473,17 +1473,18 @@ keyed per chunk; it needs to know nothing about `x`, heads, or paging.
 - **block** — one slot on a segment's dim 0: `segment[block_id]`, a contiguous byte
   run. `bytes_per_block` = Σ `seg_block_bytes` over all segments (one block across
   every layer/tensor).
-- **MemoryObj** — LMCache's storage unit for one chunk. Here it is **not** a typed
-  KV tensor but a flat, contiguous `uint8` blob of `nblocks × bytes_per_block`
-  bytes (`nblocks = chunk_size / block_size`). The honest `MemoryFormat` for raw
-  bytes would be `BINARY`, but LMCache's LocalCPU allocator rejects `BINARY` for a
-  normal MemoryObj allocation. So we set `engine.fmt = KV_2LTD` — any format the
-  allocator *accepts* — purely to pass that check; the value is otherwise inert,
-  because `ATOMRawBytesLMCacheMetadata` already overrides `get_shapes`/`get_dtypes`
-  to force a flat `uint8` of exactly this size. The buffer you get is the opaque
-  blob we want regardless of `fmt`. Internally it is **segment-major, then
-  block-major**:
-
+- **MemoryObj** — LMCache's storage unit for one chunk. ATOM stores one opaque
+  `uint8` record with `HS_TD` shape `(1, nblocks × bytes_per_block)`
+  (`nblocks = ceil(tokens / block_size)`). The singleton axis counts the
+  indivisible record; the trailing axis holds its original bytes. Both raw KV
+  chunks and state checkpoints use this contract. `HS_TD` is supported by the
+  pinned LMCache 0.5.6.dev139 allocator; `BINARY` is not accepted there.
+  `fmt` is **not inert**: LocalCPU cleanup uses its record dimension. Accordingly,
+  `get_num_tokens()` and `clear()` count opaque records for these objects, not
+  covered request tokens. Lookup/retrieve token ranges still come from the token
+  database, and the byte codec flattens each object without changing its payload,
+  size or key. LMCache's token-sliced P2P/PD modes are rejected for this layout.
+  Internally the bytes remain **segment-major, then block-major**:
   ```
   one MemoryObj  (= 1 chunk = nblocks blocks):
     [ L0.K : blk0 blk1 … blk_{n-1} ]   each blk = seg_block_bytes, raw AITER bytes
@@ -1618,7 +1619,7 @@ pass our own `metadata` and `gpu_connector` and otherwise let LMCache run.
 | `lmcache.v1.config.LMCacheEngineConfig` | `from_env()` builds config from `LMCACHE_*` (`config.py`) |
 | `lmcache.v1.metadata.LMCacheMetadata` | base metadata, then wrapped (see below) |
 | `lmcache.v1.cache_engine.LMCacheEngineBuilder` | `get_or_create()` builds the engine; we call `engine.store()` / `engine.retrieve()` / `engine.lookup_unpin()` / `post_init()` |
-| `lmcache.v1.memory_management.MemoryFormat` | `KV_2LTD` fed to `engine.fmt` (allocator check) |
+| `lmcache.v1.memory_management.MemoryFormat` | `HS_TD` fed to `engine.fmt` (one opaque record) |
 | `lmcache.v1.lookup_client.factory.LookupClientFactory` | `create_lookup_server()` (worker) / `create_lookup_client()` (scheduler); client `.lookup()` / `.clear_lookup_status()` |
 
 **Core idea:** LMCache is used as a *storage-orchestration engine*. Chunking, key
@@ -1637,7 +1638,7 @@ LMCache version, these are what to re-check.**
 | **`DenseKVByteCodec`** | *(nothing — new component)* | LMCache has no concept of AITER's paged x-packed byte layout | Owned by `BlockGPUConnector`; does the actual block-byte gather/scatter via Triton |
 | **`DSV4PageSlotCodec`** | *(DSV4-specific component)* | DSV4 PAGE is explicit forward-indexed `block_regions`; SLOT is complete reverse-indexed request state | Selected at DSV4 registration. One codec builds both copy-plan types, but PAGE and SLOT remain separate storage objects with separate cadences |
 | **`DSV4CheckpointCodec` / `DSV4CheckpointStore`** | *(separate request-state checkpoint)* | Request state is one boundary snapshot, not token-chunked PAGE data | AOS1 uses the engine's `StorageManager` directly; it does not replace or fork `LMCacheEngine.store/retrieve` |
-| `engine.fmt = KV_2LTD` + `post_init()` | the format LMCache would pick for allocation | `BINARY` (the honest format for raw bytes) is **rejected** by the LocalCPU allocator; we set an *accepted* format only to pass that check — the real shape is forced by our metadata, so the value is otherwise inert | `_offload_common.py` `build_offload_engine` |
+| `engine.fmt = HS_TD` + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine` |
 | `get_or_create(…, lambda t,s: None, lambda o,s: o)` | LMCache's trailing token-processing / output-transform callbacks | We don't use LMCache's token-shaping hooks — our codec moves raw bytes | Passed as no-op / identity callables |
 | `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
