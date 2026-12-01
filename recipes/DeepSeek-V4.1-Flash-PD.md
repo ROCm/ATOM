@@ -7,9 +7,10 @@ it, for example "1P1D: P DEP4 (4 GPUs) + D DEP8 (8 GPUs), 12 GPUs" or
 `4p8d_dep8`) and the chart's file name keep their original GPU-count names;
 they are only labels.
 
-This recipe covers two P/D deployments of DeepSeek-V4.1-Flash on MI355X:
+This recipe covers these P/D deployments of DeepSeek-V4.1-Flash on MI355X:
 
 - **1P1D on two nodes, 12 GPUs: the AgentX ladder c1-c768.** P DEP4 (4 GPUs) + D TP8 Mono (8 GPUs) at c1-c32, P DEP4 (4 GPUs) + D DEP8 (8 GPUs) at c256-c768. This is the main part below: the chart, the results, and for every point on the chart a complete, copyable launch configuration ([c1](#c1), [c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16), [c32](#c32), [c256](#c256), [c512](#c512), [c768](#c768)).
+- **Several P instances + one D DEP8 at c1280, 14-16 GPUs**, three measured points with their layouts and the settings that differ from the ladder, in [Multi-P points at c1280](#multi-p-points-at-c1280), plus a c2048 limit reference.
 - **1P1D on one node, 8 GPUs** (P DEP4 (4 GPUs) + D DEP4 (4 GPUs), TTFT-optimized for AgentX C256), in the appendix [Single-node 1P1D](#appendix-single-node-1p1d-ttft-optimized-agentx-c256).
 
 ## 1P1D AgentX ladder (c1-c768, 3600 s)
@@ -33,6 +34,10 @@ per lane and seed 42.
   counts) over the successful profiling records, divided by the wall-clock
   span of those records (earliest request start to latest request end), divided
   by all 12 GPUs, P included.
+- **P90 E2E interactivity = 1 / P90(request latency / OSL)** (tokens/s per
+  user including TTFT; per request, aiperf `request_latency` divided by its
+  output tokens, P90 across the same records as y, then inverted). This is
+  InferenceX's `p90_e2e_norm_intvty` (`infx/results/agentic/request_metrics.py`).
 
 **y definition.** y = Σ(ISL+OSL) of successful profiling records ÷ their
 wall-clock span ÷ GPUs (SemiAnalysis InferenceX formula,
@@ -47,17 +52,17 @@ x is unchanged.
 
 ### Points
 
-| Point | Topology (12 GPUs) | D shape | x | y | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
-|---|---|---|---:|---:|---|---|---:|
-| [c1](#c1) | P DEP4 + D TP8 Mono | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1244.6 | 2,830 | 271 / 208 / 416 / 1,809 | 0.778 / 0.777 / 0.803 / 0.966 | 506 |
-| [c2](#c2) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
-| [c4](#c4) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
-| [c8](#c8) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
-| [c16](#c16) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
-| [c32](#c32) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 469.6 | 22,831 | 291 / 195 / 401 / 1,296 | 1.433 / 1.252 / 2.130 / 3.474 | 5,226 |
-| [c256](#c256) | P DEP4 + D DEP8 | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
-| [c512](#c512) | P DEP4 + D DEP8 | MegaMoE, fine capture table, 4 API servers | 203.6 | 273,135 | 1,170 / 689 / 2,110 / 9,448 | 4.588 / 4.604 / 4.913 / 5.639 | 81,508 |
-| [c768](#c768) | P DEP4 + D DEP8, **Store 1 TiB** | MegaMoE, fine capture table, 4 API servers | 160.7 | 375,861 | 2,707 / 1,870 / 5,885 / 14,434 | 5.667 / 5.759 / 6.222 / 6.564 | 114,129 |
+| Point | Topology (12 GPUs) | D shape | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P50 / P90 / P99 (ms) | Requests |
+|---|---|---|---:|---:|---:|---|---|---:|
+| [c1](#c1) | P DEP4 + D TP8 Mono | `--max-num-seqs 1`, capture `[1]`, poll 4 | 1244.6 | 2,830 | 391.5 | 271 / 208 / 416 / 1,809 | 0.778 / 0.777 / 0.803 / 0.966 | 506 |
+| [c2](#c2) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1049.4 | 3,156 | 362.7 | 261 / 228 / 427 / 1,073 | 0.852 / 0.813 / 0.953 / 1.567 | 568 |
+| [c4](#c4) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 1043.8 | 3,839 | 376.1 | 228 / 180 / 402 / 1,053 | 0.838 / 0.811 / 0.958 / 1.449 | 878 |
+| [c8](#c8) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 927.6 | 6,189 | 467.1 | 196 / 159 / 341 / 684 | 0.888 / 0.827 / 1.078 / 1.371 | 1,516 |
+| [c16](#c16) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 378.0 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
+| [c32](#c32) | P DEP4 + D TP8 Mono | `--max-num-seqs 64`, Mono capture table, poll 16 | 469.6 | 22,831 | 256.8 | 291 / 195 / 401 / 1,296 | 1.433 / 1.252 / 2.130 / 3.474 | 5,226 |
+| [c256](#c256) | P DEP4 + D DEP8 | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 133.3 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
+| [c512](#c512) | P DEP4 + D DEP8 | MegaMoE, fine capture table, 4 API servers | 203.6 | 273,135 | 66.8 | 1,170 / 689 / 2,110 / 9,448 | 4.588 / 4.604 / 4.913 / 5.639 | 81,508 |
+| [c768](#c768) | P DEP4 + D DEP8, **Store 1 TiB** | MegaMoE, fine capture table, 4 API servers | 160.7 | 375,861 | 31.6 | 2,707 / 1,870 / 5,885 / 14,434 | 5.667 / 5.759 / 6.222 / 6.564 | 114,129 |
 
 Every point had 0 request errors and was not cancelled. Compiles inside the
 measurement window (FlyDSL AOT / aiter JIT): 0 on P and D for c1, c2, c8 and
@@ -114,12 +119,13 @@ of the PRs in it have been merged or revised since. For each P/D PR the
 table gives two settings: the one used when the ladder was measured, and the
 one to use on main today. "Side" says where the setting goes: P (the prefill
 server), D (the decode server), router (atomesh) or ingress (the encoding
-ingress in front of the router). PR states are as of 2026-11-27.
+ingress in front of the router). PR states are as of 2026-11-30.
 
 | PR | What it does | State | Side | As measured (tree `de7d8ec1c`) | How to configure now | Points that used it | Notes |
 |---|---|---|---|---|---|---|---|
-| [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | open | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Not on main yet. On the current PR head: `ATOM_OFFLOAD_LOAD_EVENT_WAIT`, on by default (`0` turns it off), so set nothing. The PR head removes `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
-| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Early handoff: P answers the router at DP dispatch, so D allocates pages and pulls KV while P is still computing | open | P | `ATOM_PD_EARLY_HANDOFF=1`. Its default was 0, so the variable was set explicitly. | Not on main yet. On the current PR head it is on by default (`1`). Set `ATOM_PD_EARLY_HANDOFF=0` explicitly wherever it should be off. | all (c1-c768) | **Known issue:** if a P step stalls for more than 60 s, early requests can leak a state slot. Once a rank has leaked `--max-num-seqs` slots, it admits no more requests, permanently. Use `0` at c1024 and above until the fix lands; the fix is in progress. Load visibility is correct only with one P instance. With several P instances behind one router, the router's view of P load is wrong. |
+| [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
+| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Early handoff, negotiated per (P, D) pair: P answers the router at DP dispatch, so D allocates pages and pulls KV while P is still computing | open | P, router | `ATOM_PD_EARLY_HANDOFF=1`. Its default was 0, so the variable was set explicitly. | Not on main yet. On #3773's head the default is `0` and P answers at DP dispatch. Set `ATOM_PD_EARLY_HANDOFF=1` on P where P is not saturated (it shortens TTFT), as the ladder commands do; keep `0` where P is saturated, for example one P at c1024 (see [High-concurrency notes](#high-concurrency-notes-c768-and-above)). With the follow-up #3976 (next row) the default becomes `1`. `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` (P, default `1`) lets an early request allocate its source on P before D's write request arrives, while P's pool keeps room for what D may reserve; `0` keeps the D-first gate (for A/B). On the atomesh router, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` stops the router from asking for early handoff on any pair; unset, it asks per request. | all (c1-c768); the [c1280 points](#multi-p-points-at-c1280) used `0` | The ladder ran an older revision of this PR, with one P instance at every point. That revision had two problems. First, if a P step stalled for more than 60 s, an early request could leak a state slot, and a rank that had leaked `--max-num-seqs` slots admitted no more requests; runs at c1024 and above therefore used `0`, and they are not part of this ladder. Second, P's early answer ended the router's load charge for P, so with several P instances the router did not see the prefills still running on each P. The current PR head fixes both: (1) the scheduler aborts a retired early source, and the worker releases its blocks and state slot; (2) the router keeps P's load guard, prefill tokens included, until P reports the prefill's end (line 2 of its answer), so the choice between several P instances follows each P's in-flight prefill load. A pair that cannot do early handoff (an old or non-ATOM D, a DCP decode, D PP > 1, D TP not a multiple of P TP) keeps the legacy relay. These fixes have CPU and router tests; the current head has not been run at c1024 and above, or with several P instances, in this recipe. |
+| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Early handoff answered at schedule: P answers the router when its scheduler first schedules the request's prefill, not while the request queues on P | open (stacked on #3773) | P | Not in the tree and not used. | Not on main yet; needs #3773. `ATOM_PD_EARLY_HANDOFF` defaults to `1`, so set nothing to use it; `ATOM_PD_EARLY_HANDOFF=0` on P turns it off. There is no queue threshold to tune: a request still queued on P holds no pages on D and starts neither P's admission deadline (300 s) nor the lookup deadline (60 s). `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` and `ATOMESH_ATOM_PD_EARLY_HANDOFF` work as with #3773. | none | This is the fix for the long-queue failure of the answer at dispatch (one P at c1024, cold-start warmup: 3,196 of 11,339 responses empty). Its c1024 GPU validation is in progress; no result is claimed here. |
 | [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all (c1-c768) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
 | [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all (c1-c768) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
 | [#3873](https://github.com/ROCm/ATOM/pull/3873) | Late KV params on D: D accepts the chat request first and P's `kv_transfer_params` afterwards, on `/v1/pd/late_kv/chat/completions` | merged 2026-11-26 | D | Not in the tree and not used. | `ATOM_PD_LATE_KV=1` on D. The default is `0`, under which the route answers 404. | none | Use together with #3874. |
@@ -158,7 +164,7 @@ they were not part of the measured points.
 
 - **`MC_TRANSFER_TIMEOUT=300` on P and D.** Mooncake's sync-write timeout is
   30 s when unset; raise it for c768 and above. The ladder points did not
-  set it.
+  set it; the [c1280 points](#multi-p-points-at-c1280) did.
 - **Store placement.** Keep each Store owner at 1024 GiB or less per node,
   and do not put it on a node that runs P or D. On one NIC, the Store's
   registration plus the KV registrations of several ranks above about 2 TiB
@@ -169,8 +175,17 @@ they were not part of the measured points.
   P-rank x D-rank rail takes 35-60 s to set up, while P's lookup times out at
   60 s (`PREFILL_LOOKUP_TIMEOUT`). Before timing, drive enough traffic that
   every P rank has transferred to every D rank.
-- **Early handoff.** Set `ATOM_PD_EARLY_HANDOFF=0` at c1024 and above (see
-  #3773 above).
+- **Early handoff.** The measured revision of #3773 was run only up to c768;
+  c1024 and above, including the c1280 points, used `ATOM_PD_EARLY_HANDOFF=0`.
+  On #3773 alone (answer at DP dispatch, default `0`), set `1` on P where P
+  is not saturated, and keep `0` where P is saturated, for example one P at
+  c1024: there P's queue grows long, D reserves pages for requests still
+  queued on P, and P aborts requests it has already answered when they reach
+  its 300 s admission or 60 s lookup deadline (in a cold-start warmup with
+  one P at c1024, 3,196 of 11,339 responses came back empty). With the
+  follow-up #3976, P answers only when it schedules the request's prefill,
+  so a queued request holds nothing on D and starts neither deadline; the
+  default is `1` there. Its c1024 run is still in progress.
 
 ### Software stack (identical on P and D, every point)
 
@@ -2425,6 +2440,151 @@ aiperf profile --scenario inferencex-agentx-mvp --url http://$P_HOST:$INGRESS_PO
 - The c768 P used UUID-based GPU selection with a local diagnostic patch
   (see [c768](#c768)); the other points used `HIP_VISIBLE_DEVICES=0,1,2,3`.
 
+## Multi-P points at c1280
+
+Three runs at concurrency 1280, each with several P instances and one D DEP8.
+They use the ladder's AgentX scenario, client command (with
+`--concurrency 1280`), 3600 s duration, warm-up and seed, and the same x, y
+and P90 E2E interactivity definitions; y divides by every GPU of the run, P
+included. Each is a single run, not repeated, and none is on the chart.
+Every run had 0 request errors and 0 empty responses.
+
+| Point | Layout (GPUs) | Stack | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P90 (ms) | Requests | D batch / rank | D step (ms) |
+|---|---|---|---:|---:|---:|---|---|---:|---:|---:|
+| c1280 A | 2P1D: P0 DEP4 (4) + P1 DEP4 (4) + D DEP8 (8), 16 GPUs | measured stack | 105.3 | 439,163 | 52.7 | 1,086 / 843 / 1,613 / 6,570 | 8.68 / 9.50 | 181,235 | 52.8 | 30.8 |
+| c1280 B | 2P1D: P0 DEP4 (4) + P1 DEP2 (2) + D DEP8 (8), 14 GPUs | measured stack | 108.8 | 489,488 | 33.9 | 2,297 / 1,547 / 4,492 / 13,714 | 8.30 / 9.19 | 177,199 | 50.4 | 29.6 |
+| c1280 C | as B, 14 GPUs | stack-next | 123.6 | 500,417 | 31.7 | 2,599 / 1,751 / 5,151 / 14,143 | 7.42 / 8.09 | 180,323 | 46.0 | 26.5 |
+
+All columns are measured except D step, which is derived: ITL mean x 3.51
+tokens per forward. y totals: 7,026,608 (A), 6,852,826 (B) and 7,005,842 (C)
+tok/s.
+
+| Point | Store (effective) | P load: new prefill tokens/s per rank / 46K (P0, P1) | Compiles inside the window |
+|---|---|---|---|
+| c1280 A | 1024 GiB (704 + 320 GiB owners) | 0.62, 0.61 | D 1 |
+| c1280 B | **1728 GiB**: configured as A, but a third 704 GiB owner left over from an aborted start stayed attached through the window | 0.80, 0.89 | D 1 |
+| c1280 C | 1024 GiB (704 + 320 GiB owners) | 0.83, 0.90 | 0 |
+
+46K new tokens/s per rank is the per-rank prefill ceiling of a DEP4 P
+instance used for this ratio; for the DEP2 instance it is only an
+approximation.
+
+Reference: public InferenceX data for B300 (Dynamo vLLM FP4, disaggregated,
+c1280) uses P 3x DEP2 + D DEP8, 14 GPUs: x 175.4 / y 576.6K / P90 E2E
+interactivity 66.8 / TTFT P50 751 ms, P90 1,988 ms. Against it, C reaches
+x 70%, y 87% and E2E 47%; A reaches x 60%, y 76% and E2E 79% (with 16 GPUs).
+
+What the points show:
+
+- **A to B (P0 DEP4 + P1 DEP2 instead of 2x DEP4):** two fewer GPUs, y
+  +11.5% and x +3.3%, but P becomes tight (P load 0.80 / 0.89), TTFT mean
+  doubles and E2E falls from 52.7 to 33.9. Because P90 E2E interactivity
+  includes TTFT, P headroom shows up directly in it. B also had a larger
+  effective Store than A (see the Store table), which favours B.
+- **B to C (stack-next):** D's step falls from 29.6 to 26.5 ms (-10.5%) and
+  x rises 13.6%. y rises only 2.2% because P is tight, and TTFT is worse.
+  C ran with the intended 1 TiB Store while B effectively had 1.69 TiB
+  (C evicted 2.08M keys in the window against 0.22M in B), so the B-to-C
+  comparison of TTFT, E2E and y is confounded; x and D step are not affected
+  by the Store.
+- **P instances should be identical.** The router balances P instances by
+  their in-flight request count, not by their capacity. In B and C the two
+  P instances held about the same number of in-flight requests (47-49 each),
+  P0 (DEP4) received about 64% of the arrivals, and the DEP2 instance ran
+  hotter per rank. Future layouts should use N identical DEP2 P instances,
+  as the B300 reference does (c1280: 3x DEP2 + D DEP8), so that equal
+  in-flight counts mean equal load per rank. This has not been measured here.
+- **D is the remaining gap to B300 at c1280:** C's D step of 26.5 ms at 46
+  rows per rank gives ITL P90 8.09 ms; B300's x of 175.4 corresponds to an
+  ITL P90 of about 5.7 ms.
+
+### Settings that differ from the ladder
+
+The c1280 servers use the [c768](#c768) commands with these differences;
+everything not listed is as at c768 (including `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`,
+`ATOM_DP_IDLE_WHEN_BLOCKED=1`, `ATOM_PROMPT_IDS_B64=1`, `share_cache`, D
+MegaMoE and 4 D API servers).
+
+- **Layout.** All P instances of a run on one P node (in B and C, two of its
+  eight GPUs idle), D DEP8 on a D node, Store owners on two further hosts.
+  Each P instance has its own server, DP and handshake ports, selects its
+  GPUs with `ROCR_VISIBLE_DEVICES` set to their GPU UUIDs (the two-file
+  diagnostic patch of [c768](#c768)), and uses its own NICs for Store traffic
+  (`mooncake_store.rdma_devices`; in A, `rdma0,rdma1,rdma2,rdma3` for P0 and
+  `rdma4,rdma5,rdma6,rdma7` for P1). D uses `HIP_VISIBLE_DEVICES=0,...,7`.
+- **P EPLB (every P instance; D keeps EPLB off).**
+  `--enable-eplb --eplb-config '{"load_window_size":128,"rebalance_interval":4096}'`
+  and `ATOM_EPLB_MAX_REBALANCES=1`, no arm file. It needs the empty-window
+  fix ([#3952](https://github.com/ROCm/ATOM/pull/3952), merged 2026-11-30;
+  the runs used a cherry-pick of it). The first rebalance comes after 1024
+  prefill steps per rank, so it lands on the client's real warm-up traffic,
+  not on the synthetic gate and pre-warm requests: in every run each P
+  instance rebalanced once about 5 minutes after the client started
+  (balancedness about 0.60 on DEP4 and 0.75 on DEP2; the move took about
+  1.3 s on DEP4 and 1.7 s on DEP2, no replicated experts), then kept that
+  placement for the rest of the run, 10-22 minutes before the window.
+- **`ATOM_PD_EARLY_HANDOFF=0`** on every P instance: the measured revision of
+  #3773 does not balance several P instances (see
+  [PRs used and how to configure them](#prs-used-and-how-to-configure-them)).
+- **`MC_TRANSFER_TIMEOUT=300`** on P and D.
+- **D capture sizes.** A and B: the c768 fine table (54 sizes). C: 81 sizes,
+  every size from 1 to 64, then every 4 to 128, plus 85:
+  `--cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,68,72,76,80,84,85,88,92,96,100,104,108,112,116,120,124,128]'`.
+  85 x 6 rows (5 speculative tokens + 1) = 510 is the largest graph that
+  still fits MegaMoE's small-input capacity of 512.
+- **Store.** 1024 GiB split across two owner hosts, 704 GiB and 320 GiB, each
+  on NIC `rdma7`, neither on a P or D node; the master runs on the P node.
+  A single 1 TiB owner failed to allocate (ENOMEM at 786 GiB on one host and
+  330 GiB on another, both with a large page cache), hence the split. P, D,
+  router and ingress were started first; the gate, pre-warm and a rail
+  warm-up (every P rank to every D rank) ran only after both owners were
+  ready.
+- **Router.** One atomesh router with every P instance listed
+  (`--prefill` once per P instance), `--prefill-policy cache_aware
+  --decode-policy cache_aware`, built from atomesh main at the time of the
+  runs (the ladder used an older, frozen build).
+
+### Software stack of the c1280 points
+
+- **Measured stack (A, B).** The ladder's image and ten aiter files. D runs
+  the ladder's ATOM tree `de7d8ec1c`; P runs the same tree with the EPLB
+  empty-window fix cherry-picked (`eplb.py`, `envs.py`; merged on main as
+  #3952).
+- **stack-next (C).** P and D both run `de7d8ec1c` + the EPLB empty-window
+  fix (#3952, merged) + ATOM [#3741](https://github.com/ROCm/ATOM/pull/3741)
+  (open, draft: the per-step DP sync packs and reads its rows in one call;
+  host only, no setting). aiter: the ladder's files with the MegaMoE files
+  taken from aiter [#8758](https://github.com/ROCm/aiter/pull/8758) +
+  [#8759](https://github.com/ROCm/aiter/pull/8759) (EP8 small-input knobs,
+  and the DSpark draft MoE on the small-input route), plus the new
+  `mega_moe_v2.py`, and a bf16 GEMM tuning CSV with 11 extra rows for a DEP4
+  head shape that this DEP8 D does not use; 12 files in all. #8758 and #8759
+  were merged into the branch of aiter
+  [#8633](https://github.com/ROCm/aiter/pull/8633), which was closed without
+  being merged, so **none of these aiter changes is on aiter main, and #3741
+  is not on ATOM main**. The D log confirms the draft MoE builds its
+  small-input route (`small-input capacities (256, 512)`) and all 81 graphs.
+  The gain of #8758 + #8759 cannot be separated from the capture table and
+  #3741 in this run.
+
+### c2048 limit reference (not a recommendation)
+
+One c2048 run on stack-next with 3P1D: P0 DEP4 (4) + P1 DEP4 (4) on one node,
+P2 DEP2 (2) on another, D DEP8 (8), 18 GPUs, early handoff off. It is
+listed only to show where one D DEP8 stops.
+
+| Point | Layout (GPUs) | x | y | P90 E2E interactivity (tok/s/user) | TTFT mean / P50 / P90 / P99 (ms) | ITL mean / P90 (ms) | Requests | D batch / rank | D step (ms) |
+|---|---|---:|---:|---:|---|---|---:|---:|---:|
+| c2048 (reference) | 3P1D: P DEP4 + P DEP4 + P DEP2 + D DEP8, 18 GPUs | 61.9 | 456,024 | 14.0 | 5,853 / 5,546 / 9,004 / 13,826 | 14.93 / 16.17 | 223,280 | 126.5 | 52.4 |
+
+D is the bottleneck: 126.5 rows per rank and about 52 ms per step, while P
+was nearly idle (0-12 waiting requests); more P would not help, a second D
+would (not measured). The client was stopped during its post-processing, so
+it wrote no aggregate result; the numbers are computed from its per-request
+export with the same rules (3,629.9 s span, 0 errors). Public InferenceX
+B300 c2048 (P 4x DEP2 + D DEP8, 16 GPUs) is x 120.5 / y 738.1K / P90 E2E
+interactivity 49.8.
+
 ## Appendix: Single-node 1P1D (TTFT-optimized, AgentX C256)
 
 This appendix describes a single-node prefill/decode (P/D) split for
@@ -2476,7 +2636,7 @@ The two-node 1P1D AgentX ladder (c1-c768, P DEP4 + D TP8 Mono or D DEP8,
 | 5 | Store | Mooncake Store on the same host as P/D (optional) | About -2%, within noise. A remote Store works the same way. |
 | 6 | D | `--moe-backend mega` (E19 = E14a + items 6 and 7) | ITL fell from 6.37 to 5.88 ms on Host A, and throughput rose to 7,572 tok/s. |
 | 7 | P | `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` (needs ATOM #3772) | The first forward waits up to 20 ms for a Store load already in flight, instead of recomputing the prefix. |
-| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | P answers the router as soon as it has dispatched the request, so D allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. **Use only with a single P instance** (see [Caveats](#caveats)). |
+| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | P answers the router as soon as it has dispatched the request, so D allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On the current PR head the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
 | 9 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1` (ATOM #3777, merged; on by default on a P/D prefill on main) | A DP rank whose only work is waiting on a Store lookup or load, or on a KV send, no longer forces the group into dummy forwards. Outside the arrival burst, P queueing fell from about 0.22 s to 0.083 s. Ignored while the prefill delayer is on. |
 | 10 | D | `--cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64,96,128]'` | D runs batch 15-20 per rank at C256. The old 16→24 step padded those batches. In a same-host A/B, a step at batch 17 was 2.67 ms faster and at batch 19 2.49 ms faster. Batches 16 and 24 changed by ±0.15 ms. Startup time and cudagraph memory (1.53 GB) were unchanged. |
 
@@ -2536,11 +2696,17 @@ for their current defaults):
 
 3. **ATOM [#3772](https://github.com/ROCm/ATOM/pull/3772)** (open):
    `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS` as measured. The current PR head
-   replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default).
+   replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default) plus the
+   wait itself, `ATOM_OFFLOAD_LOAD_WAIT_HOLD` (on by default).
 4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (open):
-   `ATOM_PD_EARLY_HANDOFF`. It applies only when P uses single-node DP and
-   the router uses the legacy relay. The current PR head turns it on by
-   default.
+   `ATOM_PD_EARLY_HANDOFF`. Off by default on #3773 alone, which answers at
+   DP dispatch (set `1` on P unless P is saturated; see the high-concurrency
+   notes); on by default with the follow-up
+   [#3976](https://github.com/ROCm/ATOM/pull/3976), which answers when P
+   schedules the request. It is negotiated per (P, D) pair: P offers it only
+   with single-node DP and without router-chunked mode, the router asks for
+   it only when D can take the chunked receive, and every other pair keeps
+   the legacy relay.
 5. **ATOM [#3777](https://github.com/ROCm/ATOM/pull/3777)** (merged):
    `ATOM_DP_IDLE_WHEN_BLOCKED`, which includes the `BLOCKED_IDLE_SLEEP_S`
    GIL yield. On main it is on by default on a P/D prefill.
@@ -2753,11 +2919,17 @@ in the D command above.
   --cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64,96,128]' \
 ```
 
-`ATOM_PD_EARLY_HANDOFF` is for **one P instance only**. P answers the router
-once it has dispatched the request, so the router's in-flight count for P
-stays near zero. With several P instances, atomesh's least-loaded choice
-between them then no longer sees each P's queue depth. Leave it unset when
-more than one P serves a router.
+`ATOM_PD_EARLY_HANDOFF` was measured with one P instance. In the measured
+revision, P's answer at dispatch also ended the router's load charge for P,
+so with several P instances atomesh's least-loaded choice no longer saw each
+P's queue depth. The current #3773 head keeps P's load, prefill tokens
+included, until P reports the prefill's end (line 2 of its answer), so the
+choice between several P instances sees the prefills still running. Router
+tests cover this; no multi-P run with early handoff on has been made with
+this recipe. On #3773 alone it is off by default (set `1` on P, keep `0`
+where P is saturated); with the follow-up #3976 it is on by default and P
+answers when it schedules the request's prefill. `ATOM_PD_EARLY_HANDOFF=0`
+on P turns it off.
 
 ### 4. Router and encoding ingress
 
@@ -2925,8 +3097,10 @@ What the tables show:
   without items 6-9, because the burst about 300 s into the window queues
   every request behind a 4-GPU P. Items 6-10 improve the mean, P50, P90 and
   the non-burst tail, but not this.
-- **Early handoff (8) is for a single P instance.** With several P instances
-  behind one router, the router stops seeing P load; see
+- **Early handoff (8) was measured with a single P instance.** In the measured
+  revision, the router stopped seeing P load once P answered early, so
+  several P instances were not balanced; the current #3773 head keeps P
+  charged until its prefill ends, see
   [Best configuration](#best-configuration). Under a burst, D also reserves
   pages for requests still queued on P. In the A/B, D's mean waiting
   requests rose from 1.1 to 7.5, with no preemption and no errors.
