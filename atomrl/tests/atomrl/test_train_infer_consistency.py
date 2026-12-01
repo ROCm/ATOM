@@ -53,6 +53,119 @@ def test_after_import_runs_now_when_already_loaded(monkeypatch, clean_finders):
     assert seen == [mod]
 
 
+def test_after_import_finder_leaves_meta_path_after_firing(
+    tmp_path, monkeypatch, clean_finders
+):
+    (tmp_path / "atomrl_hook_once_mod.py").write_text("VALUE = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    name = "atomrl_hook_once_mod"
+    before = list(sys.meta_path)
+    decode_align.after_import(name, lambda module: None)
+    assert len(sys.meta_path) == len(before) + 1
+    try:
+        importlib.import_module(name)
+    finally:
+        sys.modules.pop(name, None)
+    assert sys.meta_path == before
+
+
+def test_tuned_gemm_patch_delegates_scaled_calls_unchanged():
+    """per_Tensor FP8 linear calls ``mm`` with scale_a/scale_b; BF16 padding must not eat them."""
+    seen: list[tuple] = []
+
+    class _TunedGemm:
+        def mm(
+            self,
+            inp,
+            weights,
+            bias=None,
+            otype=None,
+            scale_a=None,
+            scale_b=None,
+            scale_c=None,
+            out=None,
+        ):
+            seen.append((scale_a, scale_b, scale_c, out))
+            return "raw"
+
+    module = types.SimpleNamespace(TunedGemm=_TunedGemm)
+    decode_align._patch_tuned_gemm(module)
+    x, w = torch.randn(2, 8), torch.randn(4, 8)
+    assert module.TunedGemm().mm(x, w, None, None, scale_a=1, scale_b=2) == "raw"
+    assert module.TunedGemm().mm(x, w, otype=None, scale_c=3, out="o") == "raw"
+    assert seen == [(1, 2, None, None), (None, None, 3, "o")]
+
+
+def test_scheduler_retired_ids_are_bounded_and_leave_a_rerun_request(monkeypatch):
+    monkeypatch.setattr(decode_align, "_sched_retired", {})
+    monkeypatch.setattr(decode_align, "_RETIRE_STAMPS", 3)
+    monkeypatch.setattr(decode_align, "_retired", set())
+
+    class _Scheduler:
+        def postprocess(self, seqs, fwd_output):
+            return seqs
+
+        def preempt(self, seq):
+            return True
+
+        def schedule(self, req_ids=()):
+            batch = types.SimpleNamespace(
+                req_ids=list(req_ids), total_seqs_num=len(req_ids)
+            )
+            return batch, {}
+
+    decode_align._patch_scheduler(types.SimpleNamespace(Scheduler=_Scheduler))
+    sched = _Scheduler()
+    sched.postprocess([types.SimpleNamespace(id=7)], None)
+    assert sched.preempt(types.SimpleNamespace(id=9))
+
+    stamped = [sched.schedule([1])[0].atomrl_retired for _ in range(3)]
+    assert all(set(ids) == {7, 9} for ids in stamped)
+    assert not hasattr(sched.schedule([1])[0], "atomrl_retired")
+    assert decode_align._sched_retired == {}
+    assert decode_align._retired == set()  # the worker's set is not the scheduler's
+
+    sched.preempt(types.SimpleNamespace(id=11))
+    first = sched.schedule([11])[0]
+    assert first.atomrl_retired == (11,)  # the batch frees the old slot ...
+    assert not hasattr(sched.schedule([11])[0], "atomrl_retired")  # ... once
+
+
+def test_startup_dir_ships_sitecustomize_or_fails(monkeypatch):
+    server = pytest.importorskip("atomrl.engine.inference.atom_ray_server")
+    startup = server._alignment_startup_dir()
+    import os
+
+    assert os.path.isfile(os.path.join(startup, "sitecustomize.py"))
+    monkeypatch.setattr(os.path, "isfile", lambda path: False)
+    with pytest.raises(FileNotFoundError, match="sitecustomize.py"):
+        server._alignment_startup_dir()
+
+
+def test_fp8_expert_owners_do_not_keep_modules_alive():
+    import gc
+    import weakref
+
+    experts = pytest.importorskip("atomrl.moe.batch_invariant_fp8_experts")
+    assert isinstance(experts._OWNERS, weakref.WeakSet)
+    owner = torch.nn.Linear(1, 1)
+    experts._OWNERS.add(owner)
+    ref = weakref.ref(owner)
+    del owner
+    gc.collect()
+    assert ref() is None and len(experts._OWNERS) == 0
+
+
+def test_qk_rmsnorm_rejects_a_strided_head_dim():
+    from atomrl.lumen.ops import aligned_bf16
+
+    q = torch.randn(256, 4, dtype=torch.bfloat16).t()  # (4, 256), stride (1, 4)
+    k = torch.randn(128, 4, dtype=torch.bfloat16).t()
+    w = torch.ones(128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unit stride"):
+        aligned_bf16.qk_rmsnorm(q, k, w, w, 1e-6, 128)
+
+
 def test_stable_mm_pads_onto_split_k_one_row(monkeypatch):
     split = {5: 4, 6: 2, 7: 1}
     monkeypatch.setattr(

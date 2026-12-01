@@ -41,10 +41,15 @@ logger = logging.getLogger("atomrl.alignment.decode")
 # req_ids, new token counts, context length after this step, row offset of
 # each sequence in k_out. None while no real batch is active.
 _step = None
-# Requests whose KV was freed. The scheduler lives in another process, so it
-# stamps this set onto the next batch and each worker drops its own copy.
+# Requests whose KV was freed, as the worker knows them: it adds the ids the
+# scheduler stamped on its batches and drops its own copy once a layer has read it.
 _retired: set[int] = set()
 _retired_seen = False
+# Scheduler process: request id -> batches that still carry it. The scheduler
+# does not hear back from the workers, so each id is stamped on this many
+# batches and then forgotten.
+_RETIRE_STAMPS = 256
+_sched_retired: dict[int, int] = {}
 _capacity = 8192
 
 # Each layer keeps its K/V history in one pool of fixed-size slots, so decode
@@ -88,14 +93,40 @@ def install():
     after_import("atom.model_ops.moe", align_moe.patch_moe)
     after_import("atom.model_ops.attention_mha", patch_attention)
     after_import("atom.model_engine.token_logprobs", _patch_score_rows)
-    after_import("atom.model_engine.model_runner", _patch_model_runner)
+    after_import("atom.model_engine.model_runner", _patch_runner_kv_plan)
     after_import("atom.model_engine.scheduler", _patch_scheduler)
 
 
 def _patch_tuned_gemm(module) -> None:
     orig = module.TunedGemm.mm
 
-    def mm(self, inp, weight, bias=None, otype=None, out=None):
+    def mm(
+        self,
+        inp,
+        weight,
+        bias=None,
+        otype=None,
+        scale_a=None,
+        scale_b=None,
+        scale_c=None,
+        out=None,
+        **kwargs,
+    ):
+        # Scaled (per_Tensor FP8) and any other call shape is not BF16 padding's
+        # business: delegate unchanged.
+        extra = {
+            name: value
+            for name, value in (
+                ("scale_a", scale_a),
+                ("scale_b", scale_b),
+                ("scale_c", scale_c),
+            )
+            if value is not None
+        }
+        if extra or kwargs:
+            if out is not None:
+                kwargs["out"] = out
+            return orig(self, inp, weight, bias, otype, **extra, **kwargs)
         return stable_mm(orig, self, inp, weight, bias, otype, out=out)
 
     module.TunedGemm.mm = mm
@@ -156,37 +187,6 @@ def _patch_score_rows(module) -> None:
     _score_rows._atomrl_log_softmax = True
     module._score_rows = _score_rows
     logger.info("aligned decode scores sampled tokens with float32 log_softmax")
-
-
-def _patch_model_runner(module) -> None:
-    """Keep the sampled logprob's block alive for the deferred D2H copy.
-
-    ``tokenIDProcessor`` queues ``gpu_logprobs.to("cpu", non_blocking=True)``
-    on a side stream and reads it one step later. Nothing tells the caching
-    allocator about the side-stream read, so after a few hundred decode steps
-    the next forward reuses the block before the copy runs, and the copy
-    observes that recycled float. ``record_stream`` keeps the block until the
-    side stream's queued work is done.
-    """
-    processor = module.tokenIDProcessor
-    orig_send = processor.send_to_cpu_async
-
-    def send_to_cpu_async(
-        self,
-        gpu_tensor,
-        cpu_tensor_handle,
-        data_ready,
-        copy_done=None,
-        gpu_logprobs=None,
-    ):
-        if gpu_logprobs is not None:
-            gpu_logprobs.record_stream(self.async_copy_stream)
-        return orig_send(
-            self, gpu_tensor, cpu_tensor_handle, data_ready, copy_done, gpu_logprobs
-        )
-
-    processor.send_to_cpu_async = send_to_cpu_async
-    _patch_runner_kv_plan(module)
 
 
 def _history_blocked(fwd_ctx) -> bool:
@@ -838,22 +838,32 @@ def _patch_scheduler(module) -> None:
     def postprocess(self, seqs, fwd_output, *args, **kwargs):
         finished = orig_post(self, seqs, fwd_output, *args, **kwargs)
         for seq in finished or ():
-            _retired.add(int(seq.id))
+            _sched_retired[int(seq.id)] = _RETIRE_STAMPS
         return finished
 
     def preempt(self, seq, *args, **kwargs):
         ok = orig_preempt(self, seq, *args, **kwargs)
         if ok:
-            _retired.add(int(seq.id))
+            _sched_retired[int(seq.id)] = _RETIRE_STAMPS
         return ok
 
     def schedule(self, *args, **kwargs):
         result = orig_schedule(self, *args, **kwargs)
         batch = result[0] if isinstance(result, tuple) and result else None
-        if batch is not None and _retired:
-            # Workers pickle this with the batch. Keep the whole set:
-            # an idle tick may build a batch that never reaches them.
-            batch.atomrl_retired = tuple(_retired)
+        if batch is not None and _sched_retired:
+            # Workers pickle this with the batch. A batch may never reach them
+            # (an idle tick), so an id rides on several batches; it then leaves
+            # this process, so the set stays bounded by the recent retirements.
+            batch.atomrl_retired = tuple(_sched_retired)
+            n = int(getattr(batch, "total_seqs_num", 0) or 0)
+            running = {int(x) for x in list(getattr(batch, "req_ids", ()))[:n]}
+            for req in tuple(_sched_retired):
+                # A preempted request that runs again owns a new slot: stop
+                # naming it, or the workers would free that slot every step.
+                if req in running or _sched_retired[req] <= 1:
+                    del _sched_retired[req]
+                else:
+                    _sched_retired[req] -= 1
         return result
 
     sched.postprocess = postprocess

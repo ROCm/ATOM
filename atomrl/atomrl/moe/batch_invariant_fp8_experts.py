@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+import weakref
 
 import torch
 import triton
@@ -253,13 +254,13 @@ def batch_invariant_fp8_experts_core(
 
 _GEN = [0]
 _HOOK = [None]
-_OWNERS = []
+_OWNERS = weakref.WeakSet()
 
 
 def _bump_generation(*_args, **_kwargs) -> None:
     """Free every cached FP8 expert weight after ``optimizer.step()``."""
     _GEN[0] += 1
-    for owner in _OWNERS:
+    for owner in list(_OWNERS):
         owner.__dict__.pop("_atomrl_fp8_w", None)
     _OWNERS.clear()
 
@@ -282,7 +283,7 @@ def _cached_weights(owner, gate_up, down):
 
             _HOOK[0] = register_optimizer_step_post_hook(_bump_generation)
         owner.__dict__["_atomrl_fp8_w"] = (_GEN[0], weights)
-        _OWNERS.append(owner)
+        _OWNERS.add(owner)
     return weights
 
 
