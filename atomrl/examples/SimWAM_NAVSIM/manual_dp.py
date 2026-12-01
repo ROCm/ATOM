@@ -16,9 +16,9 @@ from __future__ import annotations
 import logging
 import os
 
-logger = logging.getLogger(__name__)
+from examples.SimWAM_NAVSIM.plugin import _GRAD_FLAT, _OFF, _switch
 
-_OFF = {"", "0", "false", "none", "off"}
+logger = logging.getLogger(__name__)
 
 
 class MasterAdamW:
@@ -88,6 +88,15 @@ class MasterAdamW:
             amsgrad=hp.get("amsgrad", False),
         )
         self.loaded = False
+        self.flat_grad = None
+        if _switch("SIMWAM_GRPO_TRAIN_GRAD_FLAT", "1"):
+            # the training graphs write the gradients straight into this buffer, in this order (install_train_graphs)
+            self.flat_grad = torch.empty_like(flat, dtype=self.params[0].dtype)
+            offsets, off = {}, 0
+            for p, n in zip(self.params, sizes):
+                offsets[id(p)] = (off, n, tuple(p.shape))
+                off += n
+            _GRAD_FLAT.update(buf=self.flat_grad, offsets=offsets)
 
     def reset_from_params(self):
         """Restart the master from the current bf16 parameters (e.g. after a weights-only load)."""
@@ -103,13 +112,17 @@ class MasterAdamW:
 
         if grads is None:
             grads = [p.grad for p in self.params]
-        grads = [
-            g if g is not None else torch.zeros_like(p)
-            for g, p in zip(grads, self.params)
-        ]
-        torch.cat([g.reshape(-1) for g in grads], out=self.low)
         buf = self.master.grad
-        buf.copy_(self.low)
+        if self.flat_grad is not None and self._grads_are_flat(grads):
+            # every gradient is its own slice of flat_grad, in order: the concatenation is already there
+            buf.copy_(self.flat_grad)
+        else:
+            grads = [
+                g if g is not None else torch.zeros_like(p)
+                for g, p in zip(grads, self.params)
+            ]
+            torch.cat([g.reshape(-1) for g in grads], out=self.low)
+            buf.copy_(self.low)
         if self.world > 1:
             dist.all_reduce(buf)
             buf.div_(self.world)
@@ -128,6 +141,22 @@ class MasterAdamW:
         if write_back:
             torch._foreach_copy_([p.data for p in self.params], self.low_views)
         return norm
+
+    def _grads_are_flat(self, grads):
+        base = self.flat_grad.data_ptr()
+        size = self.flat_grad.element_size()
+        off = 0
+        for g, p in zip(grads, self.params):
+            n = p.numel()
+            if (
+                g is None
+                or g.data_ptr() != base + off * size
+                or g.numel() != n
+                or not g.is_contiguous()
+            ):
+                return False
+            off += n
+        return True
 
     def _zero1_norm(self, buf):
         import torch

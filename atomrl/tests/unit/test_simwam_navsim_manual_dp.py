@@ -168,3 +168,22 @@ def test_two_ranks_broadcast_and_average():
     torch.testing.assert_close(results[0][2], torch.linalg.vector_norm(flat))
     covered = sorted(i for part in results[0][3] for a, b in part for i in range(a, b))
     assert covered == list(range(flat.numel()))
+
+
+def test_gradients_written_into_the_flat_buffer(monkeypatch):
+    # SIMWAM_GRPO_TRAIN_GRAD_FLAT: the training graphs write .grad as views of flat_grad
+    monkeypatch.setenv("SIMWAM_GRPO_TRAIN_GRAD_FLAT", "1")
+    params = _params(8)
+    grads = _grads(8)
+    expected = _reference_step(params, grads)
+    opt = MasterAdamW(torch.optim.AdamW(params, **HP), clip=None)
+    off = 0
+    for p, g in zip(params, grads):
+        view = opt.flat_grad[off : off + p.numel()].view_as(p)
+        view.copy_(g)
+        p.grad = view
+        off += p.numel()
+    assert opt._grads_are_flat([p.grad for p in params])
+    opt.step()
+    for p, e in zip(params, expected):
+        assert torch.equal(p.detach(), e)

@@ -4,9 +4,10 @@
 
 """CUDA graphs for SimWAM GRPO's grad-enabled ``action_velocity`` (forward and backward).
 
-Needs manual data parallel (``manual_dp.py``). The graphs read the per-step views that
-``plugin.install_batched_logprobs`` records and the mask flag of
-``plugin.install_lean_lumen_attention``. ``SIMWAM_GRPO_TRAIN_GRAPH=0`` installs nothing.
+Needs manual data parallel (``manual_dp.py``). The graphs read the shared state that the
+patches of ``plugin.py`` record: the per-step views of ``install_batched_logprobs``, the
+mask flag of ``install_lean_lumen_attention``, the KV slots and the flat gradient buffer.
+``SIMWAM_GRPO_TRAIN_GRAPH=0`` installs nothing.
 """
 
 from __future__ import annotations
@@ -14,7 +15,21 @@ from __future__ import annotations
 import logging
 import os
 
-from examples.SimWAM_NAVSIM.plugin import _CHUNK, _LEAN_ATTN, _OFF
+from examples.SimWAM_NAVSIM.plugin import (
+    _CHUNK,
+    _GRAD_FLAT,
+    _KV_TRAIN_SLOTS,
+    _LEAN_ATTN,
+    _OFF,
+    _RT,
+    _STATS,
+    _TRAIN_PENDING,
+    _XKV,
+    _capture_oplog,
+    _copy_changed,
+    _kv_shared,
+    _slot_cat_function,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +60,10 @@ def install_train_graphs() -> None:
     Install after ``install_action_velocity_graphs`` (no_grad calls go to that path).
     ``SIMWAM_GRPO_TRAIN_GRAPH=0`` turns this off; ``SIMWAM_GRPO_TRAIN_GRAPH_VERIFY=1`` also runs
     eager forward and backward before each replay and counts outputs and LoRA gradients that
-    are not bit-identical.
+    are not bit-identical. With ``SIMWAM_GRPO_KV_SLOT_TRAIN`` (default ``1``) the shared video K/V buffers of
+    ``install_batched_logprobs`` are the leading rows of static ``[B, Sv + Sa, D]`` buffers, and inside the
+    captured forward the per-layer concatenation with the action K/V writes only the action rows (same values,
+    no copy of the cache, and attention saves the static buffer instead of a new concatenation per layer).
     """
     if os.environ.get("SIMWAM_GRPO_TRAIN_GRAPH", "1").strip().lower() in _OFF:
         return
@@ -73,8 +91,33 @@ def install_train_graphs() -> None:
         "checks": 0,
         "out_maxabs": 0.0,
         "grad_maxabs": 0.0,
+        "kv_slot_cats": 0,
     }
+    _STATS["train_graph"] = stats
     _COND = ("video_kv_cache", "context", "context_mask", "attention_mask")
+    torch_cat = torch.cat
+    slot_cat = _slot_cat_function()
+
+    def train_slot_cat(tensors, dim=0, *, out=None):
+        # inside the capture: the per-layer [cached video K/V, action K/V] concatenation on a shared buffer
+        # that is the leading rows of a static buffer (SIMWAM_GRPO_KV_SLOT_TRAIN) writes only the action rows
+        if out is None and dim == 1 and len(tensors) == 2:
+            a, b = tensors
+            hit = _KV_TRAIN_SLOTS.get(a.data_ptr())
+            if hit is not None and not a.requires_grad:
+                full, sv = hit
+                if (
+                    a.dtype == b.dtype == full.dtype
+                    and a.stride() == full.stride()
+                    and tuple(a.shape) == (full.shape[0], sv, *full.shape[2:])
+                    and tuple(b.shape)
+                    == (full.shape[0], full.shape[1] - sv, *full.shape[2:])
+                ):
+                    stats["kv_slot_cats"] += 1
+                    return slot_cat.apply(b, full, sv)
+        return (
+            torch_cat(tensors, dim) if out is None else torch_cat(tensors, dim, out=out)
+        )
 
     def flat(cond):
         kv = [t for layer in cond["video_kv_cache"] for t in (layer["k"], layer["v"])]
@@ -100,14 +143,33 @@ def install_train_graphs() -> None:
                     static.copy_(value)
             g["fwd"].replay()
             ctx.g = g
+            ctx.params = inputs[g["n_in"] :]
+            _TRAIN_PENDING["n"] += 1
             return g["out"].clone()
 
         @staticmethod
         def backward(ctx, grad_out):
             g = ctx.g
             g["grad_out"].copy_(grad_out)
+            flat = g.get("flat")
+            if flat is not None:
+                # a gradient still held in the flat buffer from an earlier backward would be overwritten
+                ptr = flat.untyped_storage().data_ptr()
+                for p in ctx.params:
+                    if (
+                        p.grad is not None
+                        and p.grad.untyped_storage().data_ptr() == ptr
+                    ):
+                        p.grad = p.grad.clone()
             g["bwd"].replay()
-            grads = tuple(None if x is None else x.clone() for x in g["grads"])
+            _TRAIN_PENDING["n"] = max(0, _TRAIN_PENDING["n"] - 1)
+            if flat is not None:
+                # fresh views, so autograd adopts them as .grad without copying
+                grads = tuple(
+                    flat[a : a + n].view(shape) for a, n, shape in g["flat_meta"]
+                )
+            else:
+                grads = tuple(None if x is None else x.clone() for x in g["grads"])
             return (None,) + (None,) * g["n_in"] + grads
 
     def chunk_views():
@@ -146,11 +208,23 @@ def install_train_graphs() -> None:
         rest = {
             k: v for k, v in cond.items() if k not in _COND and k != "_cuda_graph_tag"
         }
+        # a broadcast input (SIMWAM_GRPO_EXPAND_VIEW) gets dense storage: a static copy with its stride-0 dims would
+        # alias its elements
         inputs = [
-            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device)
+            (
+                t
+                if _kv_shared(t)
+                else (
+                    torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                    if any(st == 0 and n > 1 for st, n in zip(t.stride(), t.shape))
+                    else torch.empty_strided(
+                        t.shape, t.stride(), dtype=t.dtype, device=t.device
+                    )
+                )
+            )
             for t in args
         ]
-        torch._foreach_copy_(inputs, list(args))
+        _copy_changed(inputs, list(args))
         static_views = {}
         for base, (wid, geo) in zip(inputs[2 + n_cond :], geometry):
             static_views[wid] = [
@@ -162,6 +236,8 @@ def install_train_graphs() -> None:
             saved = _CHUNK["views"]
             if static_views:
                 _CHUNK["views"] = static_views
+            if _KV_TRAIN_SLOTS:
+                torch.cat = train_slot_cat
             try:
                 return eager(
                     self,
@@ -172,6 +248,7 @@ def install_train_graphs() -> None:
                 )
             finally:
                 _CHUNK["views"] = saved
+                torch.cat = torch_cat
 
         torch.cuda.synchronize()
         side = torch.cuda.Stream()
@@ -188,13 +265,28 @@ def install_train_graphs() -> None:
         # Capture on the warmup stream: hipBLASLt fails ("operation not permitted when stream is
         # capturing") the first time it sees a new stream inside a capture.
         fwd, bwd = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(fwd, stream=side):
+        with torch.cuda.graph(fwd, stream=side), _capture_oplog("train_fwd"):
             out = run()
         grad_out = torch.zeros_like(out)
-        with torch.cuda.graph(bwd, pool=fwd.pool(), stream=side):
+        flat = _GRAD_FLAT.get("buf") if _RT.get("SIMWAM_GRPO_TRAIN_GRAD_FLAT") else None
+        meta = None
+        if flat is not None and all(id(p) in _GRAD_FLAT["offsets"] for p in params):
+            meta = [_GRAD_FLAT["offsets"][id(p)] for p in params]
+            dst = [flat[a : a + n].view(shape) for a, n, shape in meta]
+        with (
+            torch.cuda.graph(bwd, pool=fwd.pool(), stream=side),
+            _capture_oplog("train_bwd"),
+        ):
             grads = torch.autograd.grad(
                 out, params, grad_outputs=grad_out, allow_unused=True
             )
+            if meta is not None:
+                # the gradients leave the graph in the optimizer's flat buffer instead of one clone each
+                used = [(d, x) for d, x in zip(dst, grads) if x is not None]
+                torch._foreach_copy_([d for d, _ in used], [x for _, x in used])
+                for d, x in zip(dst, grads):
+                    if x is None:
+                        d.zero_()
         torch.cuda.synchronize()
         stats["captures"] += 1
         return {
@@ -205,6 +297,8 @@ def install_train_graphs() -> None:
             "out": out.detach(),
             "grad_out": grad_out,
             "grads": grads,
+            "flat": flat if meta is not None else None,
+            "flat_meta": meta,
         }
 
     def action_velocity(self, latents_action, timestep_action, cond, use_ref=False):
@@ -229,6 +323,7 @@ def install_train_graphs() -> None:
             lean,
             geometry,
             sizes,
+            _XKV["reps"],
         )
         g = graphs.get(key)
         if g is None and lean is False:
