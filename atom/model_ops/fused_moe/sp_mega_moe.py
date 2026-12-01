@@ -12,7 +12,6 @@ Large token shards are tiled locally, with the same tiles on every SP rank.
 
 from __future__ import annotations
 
-import importlib
 import logging
 import math
 
@@ -53,16 +52,16 @@ def local_token_tile(max_num_batched_tokens, world_size):
     return min(math.ceil(max_num_batched_tokens / world_size), MAX_LOCAL_TOKENS)
 
 
-def _weights(layer):
+def _weights(layer, shared=None):
+    """MegaMoeTP's weight kwargs: the layer's MXFP4 experts, and on TP the
+    MXFP8 shared expert ``shared`` its MoE block owns, in the layout of
+    AITER's kernel (`tp_shared_expert_weights`)."""
     weights = {
         "w1": layer.w13_weight,
         "w1_scale": layer.w13_weight_scale,
         "w2": layer.w2_weight,
         "w2_scale": layer.w2_weight_scale,
     }
-    # TP: the MXFP8 shared expert, in the layout of AITER's kernel (the model
-    # sets it, see `tp_shared_expert_weights`).
-    shared = getattr(layer, "tp_mega_shared", None)
     if shared is not None:
         weights.update(shared)
     return weights
@@ -97,10 +96,10 @@ def tp_shared_expert_weights(w1, w1_scale, w2, w2_scale):
     }
 
 
-def _unsupported_layer(layer, tp=False):
+def _unsupported_layer(layer, tp=False, shared=None):
     """Why MegaMoeTP cannot serve this FusedMoE layer, or None. ``tp``: TP
-    MegaMoE, whose shared expert is the model's separate MXFP8 one
-    (``tp_mega_shared``), not one fused into the MXFP4 experts."""
+    MegaMoE, whose shared expert is ``shared``, the MXFP8 one the layer's MoE
+    block owns (`tp_shared_experts`), not one fused into the MXFP4 experts."""
     from aiter import ActivationType, QuantType, dtypes
 
     from atom.model_ops.moe import Mxfp4MoEMethod
@@ -119,8 +118,7 @@ def _unsupported_layer(layer, tp=False):
         or method.intermediate_pad != 0
     ):
         return "needs MXFP4 FlyDSL experts without Triton MoE, GU interleave or padding"
-    # TP: a step the kernel does not take leaves the output TP-partial for the
-    # next fused all-reduce + norm, like the standard MoE.
+    # TP: the MoE block all-reduces a step the kernel does not take itself.
     if (
         layer.reduce_results
         or layer.expert_layout.uses_dispatch_remap
@@ -134,8 +132,8 @@ def _unsupported_layer(layer, tp=False):
                 "needs the MXFP8 shared expert kept apart, not fused into the "
                 "MXFP4 experts (unset ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4)"
             )
-        if getattr(layer, "tp_mega_shared", None) is None:
-            return "needs the model's MXFP8 shared expert (tp_mega_shared)"
+        if shared is None:
+            return "needs the MoE block's MXFP8 shared expert (tp_mega_shared)"
         # (TPMegaMoE._routes runs this routing itself)
         if (
             layer.scoring_func != "sigmoid"
@@ -299,9 +297,9 @@ class SPMegaMoE:
 class TPMegaMoE(SPMegaMoE):
     """Pure TP: every rank holds the same rows. On the steps it takes, one
     launch a layer runs the routed experts, the MXFP8 shared expert and the
-    all-reduce (the kernel's `ar` mode), so the layer's output is all-reduced;
-    the model asks `runs(rows)` per step and leaves every other step's output
-    TP-partial for its next fused all-reduce + norm, as the standard MoE does.
+    all-reduce (the kernel's `ar` mode); the model's MoE block runs its
+    standard path and all-reduces on every other step, so its output is
+    all-reduced on every step.
     """
 
     name = "TP MegaMoE"
@@ -324,15 +322,16 @@ class TPMegaMoE(SPMegaMoE):
         self.coverage: dict[str, list[int]] = {}
         self._steps = 0
         # The routing with the shared expert appended (last expert, weight 1),
-        # keyed by row count M; written in place so graph replays keep their
-        # inputs. Decode / graph-captured steps (small-M, a set bounded by the
-        # cudagraph capture sizes) keep a persistent pair per M, so a captured
-        # graph replays against a stable address. Big-M prefill steps are eager
-        # only (`runs` gates them on `not is_current_stream_capturing`) and
-        # unbounded in distinct M, so they slice one persistent max-size scratch
-        # `[:rows]` instead of retaining a pair per M -> HBM stays bounded.
-        self._shared_routes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        self._big_route_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+        # for every step, eager or graph-captured: one persistent pair of
+        # max_rows rows, allocated here, before the KV pool is sized, and
+        # sliced `[:rows]`. A slice keeps the base address, so a captured
+        # graph replays against it (graphs replay one at a time; TBO, which
+        # would run two micro-batches at once, is refused with this backend),
+        # and its shared column (index `top_k`, which `topk_gating` never
+        # writes) is filled once, here.
+        self._route_scratch = self._new_route_pair(
+            layer, self.max_rows, layer.top_k, layer.w13_weight.device
+        )
 
     def _big(self, rows):
         return bool(self.bigm_rows) and self.bigm_rows <= rows <= self.max_rows
@@ -381,21 +380,14 @@ class TPMegaMoE(SPMegaMoE):
         scaled by the routed scaling factor (the standard MoE scales their sum
         instead), then the shared expert, AITER's last expert, at weight 1.
         One routing launch, as the standard MoE's: `topk_gating` writes the
-        routed columns of a buffer keyed by row count M, whose shared column
-        (index `top_k`) is filled once -- the only column `topk_gating` leaves
-        untouched -- so a graph replay reads the same addresses and nothing
-        recomputes the shared column.
-
-        A big-M step (eager only, never graph-captured) slices one persistent
-        max-size scratch at `[:rows]`, so varied prefill batches cannot grow
-        HBM; a small-M / graph-captured step (a bounded set) keeps a persistent
-        pair per M, for a stable replay address."""
+        routed columns of the first `rows` rows of the persistent route
+        scratch, whose shared column it leaves as filled at init."""
         from aiter import topk_gating
 
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         rows, top_k = router_logits.shape[0], layer.top_k
-        weights, ids = self._route_pair(layer, rows, top_k, router_logits.device)
+        weights, ids = self._route_pair(rows)
         # (as FusedMoE.select_experts: rows past the step's real count -> -1)
         topk_gating(
             weights[:, :top_k],
@@ -409,25 +401,17 @@ class TPMegaMoE(SPMegaMoE):
         )
         return weights, ids
 
-    def _route_pair(self, layer, rows, top_k, device):
-        """The `(weights, ids)` pair `_routes` fills for `rows` rows. A big-M
-        eager step slices one persistent max-size scratch (allocated once; a
-        slice `[:rows]` keeps the same base address and its shared column at
-        index `top_k`); a small-M / graph-captured step keeps a persistent pair
-        per M."""
-        if self._big(rows):
-            if self._big_route_scratch is None:
-                self._big_route_scratch = self._new_route_pair(
-                    layer, self.max_rows, top_k, device
-                )
-            weights, ids = self._big_route_scratch
-            return weights[:rows], ids[:rows]
-        pair = self._shared_routes.get(rows)
-        if pair is None:
-            pair = self._shared_routes[rows] = self._new_route_pair(
-                layer, rows, top_k, device
+    def _route_pair(self, rows):
+        """The `(weights, ids)` pair `_routes` fills for a `rows`-row step:
+        the first `rows` rows of the one persistent scratch, so no step, eager
+        or captured, allocates routing memory."""
+        if rows > self.max_rows:
+            raise ValueError(
+                f"{self.name}: a {rows}-row step exceeds the {self.max_rows} "
+                "rows the route scratch holds"
             )
-        return pair
+        weights, ids = self._route_scratch
+        return weights[:rows], ids[:rows]
 
     @staticmethod
     def _new_route_pair(layer, rows, top_k, device):
@@ -445,10 +429,11 @@ class TPMegaMoE(SPMegaMoE):
             ),
         )
 
-    def forward(self, layer, hidden_states, router_logits):
-        """The MoE block's all-reduced output (routed + shared expert)."""
+    def forward(self, layer, hidden_states, router_logits, shared):
+        """The MoE block's all-reduced output (routed + the MXFP8 shared
+        expert ``shared``, which the block owns)."""
         weights, ids = self._routes(layer, router_logits)
-        self.runtime.set_weights(**_weights(layer))
+        self.runtime.set_weights(**_weights(layer, shared))
         # `ar` pads a row count that is not a multiple of tp itself.
         out = torch.empty_like(hidden_states)
         self.runtime.forward(hidden_states, weights, ids, out=out)
@@ -492,14 +477,27 @@ def _model_layers(model):
     return [module for module in model.modules() if hasattr(module, "sp_mega_moe")]
 
 
-def _plan(config, layers, tp=False):
+def tp_shared_experts(model):
+    """TP MegaMoE: each FusedMoE layer's MXFP8 shared expert, in AITER's
+    layout, from the MoE block that owns both (``experts`` and the
+    ``tp_mega_shared`` kwargs, see `tp_shared_expert_weights`)."""
+    return {
+        block.experts: block.tp_mega_shared
+        for block in model.modules()
+        if getattr(block, "tp_mega_shared", None) is not None
+    }
+
+
+def _plan(config, layers, shared=None):
     """`(hidden, inter, experts, top_k, activation, swiglu_limit)` when MegaMoeTP
-    can run every layer, else why not."""
+    can run every layer, else why not. ``shared``: on TP, each layer's MXFP8
+    shared expert (`tp_shared_experts`); None under SP."""
     reason = _unsupported_config(config)
     if reason is not None:
         return reason
+    tp = shared is not None
     for layer in layers:
-        reason = _unsupported_layer(layer, tp)
+        reason = _unsupported_layer(layer, tp, shared.get(layer) if tp else None)
         if reason is not None:
             return f"{layer.prefix}: {reason}"
     shapes = {
@@ -539,14 +537,17 @@ def initialize_sp_mega_moe(model, config):
     if not layers:
         raise _refuse("the model has no MoE layers", mode)
     group = get_tp_group() if tp else get_pcp_group()
-    plan = _plan(config, layers, tp)
+    shared = tp_shared_experts(model) if tp else None
+    plan = _plan(config, layers, shared)
     if isinstance(plan, str):
         raise _refuse(plan, mode)
     hidden, inter, experts, top_k, activation, swiglu_limit = plan
-    mega_moe_tp = importlib.import_module("aiter.ops.flydsl.mega_moe_tp")
-    MegaMoeTP, MegaMoeTPConfig = mega_moe_tp.MegaMoeTP, mega_moe_tp.MegaMoeTPConfig
-    # (an AITER without MegaMoeSetupError: nothing to catch then)
-    setup_error = getattr(mega_moe_tp, "MegaMoeSetupError", ())
+    from aiter.ops.flydsl.mega_moe_tp import (
+        MegaMoeSetupError,
+        MegaMoeTP,
+        MegaMoeTPConfig,
+    )
+
     # TP: the separate MXFP8 shared expert is one more expert, and one more
     # route per token, in the kernel.
     if tp:
@@ -570,7 +571,7 @@ def initialize_sp_mega_moe(model, config):
                 fit_max_local=True,
                 **(TP_CONFIG if tp else SP_CONFIG),
             ),
-            **_weights(layers[0]),
+            **_weights(layers[0], shared[layers[0]] if tp else None),
             group=group.cpu_group,
             device=layers[0].w13_weight.device,
         )
@@ -581,7 +582,7 @@ def initialize_sp_mega_moe(model, config):
             runtime.prepare(range(1, math.ceil(small / group.world_size) + 1))
         else:
             runtime.prepare_all()
-    except setup_error as exc:
+    except MegaMoeSetupError as exc:
         # AITER raises it on every rank alike, so the collective close() is safe.
         if runtime is not None:
             runtime.close()

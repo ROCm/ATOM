@@ -1494,7 +1494,6 @@ def test_online_quant_method_class_follows_the_online_switch(
         # `mega` selects the MegaMoE method under EP (TP / SP keep Mxfp4).
         lambda: SimpleNamespace(moe_backend=backend, enable_expert_parallel=True),
     )
-    monkeypatch.setattr(moe_ops, "sp_is_enabled", lambda: False)
 
     cls = moe_ops.FusedMoE._online_quant_method_cls(experts)
     assert (cls and cls.__name__) == expected

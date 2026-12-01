@@ -96,6 +96,23 @@ def test_mega_moe_backend_needs_expert_parallelism_or_sp_or_tp(sp, ep, tp, error
         Config._init_moe_backend(config)
 
 
+@pytest.mark.parametrize(
+    "override",
+    [{"enable_tbo": True}, {"enable_tbo_decode": True}, {"weight_sync_runner": True}],
+)
+def test_tp_mega_moe_refuses_tbo_and_weight_sync_runners(override):
+    # One runtime and route scratch serve one step at a time; the shuffled
+    # shared-expert copies are derived once, at load.
+    config = atom_config_double(moe_backend="mega", tensor_parallel_size=4, **override)
+    with pytest.raises(ValueError, match="pure TP does not support"):
+        Config._init_moe_backend(config)
+    # SP keeps its own refusal (`_init_sequence_parallel`), EP is unaffected.
+    for other in ({"sequence_parallel_size": 4}, {"enable_expert_parallel": True}):
+        Config._init_moe_backend(
+            atom_config_double(moe_backend="mega", **other, **override)
+        )
+
+
 def test_minimax_m3_serves_text_only_under_sp():
     config = atom_config_double(
         sequence_parallel_size=4,

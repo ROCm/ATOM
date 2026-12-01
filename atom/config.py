@@ -2776,6 +2776,21 @@ class Config:
                     "moe_backend='mega' without expert parallelism or "
                     "--sequence-parallel-size needs TP >= 2 without PP, DP or PCP"
                 )
+            # One persistent MegaMoeTP runtime and route scratch serve every
+            # step, one at a time: TBO would run two micro-batches on them.
+            if self.enable_tbo or self.enable_tbo_decode:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support TBO "
+                    "(--enable-tbo / --enable-tbo-decode)"
+                )
+            # The shuffled MXFP8 shared-expert copies are derived once, at
+            # load: a sleep would not release them, a weight sync would leave
+            # them stale.
+            if self.weight_sync_runner:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support a runner "
+                    "that sleeps or syncs weights (AsyncLLMEngine)"
+                )
             return
         if self.moe_all2all_backend == "rccl":
             raise ValueError(

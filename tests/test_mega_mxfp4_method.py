@@ -17,23 +17,22 @@ def test_mega_method_is_mxfp4_specialization():
     assert issubclass(moe_mod.MegaMxfp4MoEMethod, moe_mod.Mxfp4MoEMethod)
 
 
-@pytest.mark.parametrize("sp", [False, True])
+@pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("backend_name", ["standard", "mega"])
-def test_mxfp4_method_selection(monkeypatch, backend_name, sp):
+def test_mxfp4_method_selection(monkeypatch, backend_name, ep):
     standard_method = object()
     mega_method = object()
-    config = SimpleNamespace(moe_backend=backend_name, enable_expert_parallel=not sp)
+    config = SimpleNamespace(moe_backend=backend_name, enable_expert_parallel=ep)
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: sp)
     monkeypatch.setattr(moe_mod, "Mxfp4MoEMethod", lambda *_args: standard_method)
     monkeypatch.setattr(moe_mod, "MegaMxfp4MoEMethod", lambda *_args: mega_method)
-
     selected = moe_mod._make_mxfp4_moe_method(object(), object())
 
-    # Under SP, `mega` is SP MegaMoE over the standard method's weights.
-    use_mega = backend_name == "mega" and not sp
+    # `mega` is the EP MegaMoE method; without EP (SP / TP MegaMoE) it runs
+    # over the standard method's weights.
+    use_mega = backend_name == "mega" and ep
     assert selected is (mega_method if use_mega else standard_method)
-    if sp:
+    if not ep:
         # Nor does it hold the layer to the EP backend's requirements.
         moe_mod.FusedMoE._validate_moe_backend(SimpleNamespace(quant_method=selected))
 

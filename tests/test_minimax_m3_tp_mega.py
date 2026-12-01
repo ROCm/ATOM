@@ -4,98 +4,148 @@
 """MiniMax-M3 under TP MegaMoE: a MoE layer's output is all-reduced exactly
 once a step, whichever path the step takes.
 
-The kernel all-reduces the steps it takes; every other step leaves the output
-TP-partial for the next fused all-reduce + norm. The MoE block, the next
-layer's input norm, the final norm and the DSpark tap each decide from the
-step's row count (`MiniMaxM3MoE.tp_mega_serves`), so they must agree for
-every row count, served or not.
+The MoE op owns the decision: the kernel all-reduces the steps it takes, the
+block all-reduces the others itself. So whatever reads the output next -- the
+next layer's input norm, the final norm, the DSpark tap -- skips its own
+all-reduce statically, for every row count.
 """
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
-
-pytest.importorskip("aiter", reason="the MiniMax-M3 model module imports aiter")
-
 import torch
-
-from atom.models.minimax_m3 import model as m3
+from aiter_stub import atom_without_aiter
+from torch import nn
 
 SERVED_MAX = 64
 
 
+@pytest.fixture(scope="module")
+def m3():
+    """The model module; on a host without a usable AITER (the CPU job)
+    against its stand-ins."""
+    with atom_without_aiter() as load:
+        yield load("atom.models.minimax_m3.model")
+
+
 @pytest.fixture
-def stack(monkeypatch):
-    """A TP MegaMoE block and the norm after it, with a backend serving up to
-    SERVED_MAX rows, and a log of every all-reduce of the block's output."""
-    context = {}
-    monkeypatch.setattr(
-        m3,
-        "get_current_atom_config",
-        lambda: SimpleNamespace(
-            compilation_config=SimpleNamespace(static_forward_context=context)
-        ),
-    )
-    reductions = []
-
-    def kernel(experts, hidden, logits):
-        reductions.append("kernel")
-        return hidden * 3
-
-    backend = SimpleNamespace(runs=lambda rows: 0 < rows <= SERVED_MAX, forward=kernel)
-    moe = object.__new__(m3.MiniMaxM3MoE)
-    vars(moe).update(
-        tp_mega=True,
-        layer_name="layers.0.block_sparse_moe",
-        _forward=lambda hidden: hidden * 2,
-        gate=lambda hidden: hidden[:, :2],
-    )
-    object.__setattr__(moe, "experts", SimpleNamespace(sp_mega_moe=backend))
-    context[moe.layer_name] = moe
-
-    def fused(hidden, residual, norm, reduced=False):
-        if not reduced:
-            reductions.append("norm")
-        return hidden + residual, hidden + residual
-
-    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm", fused)
+def reductions(monkeypatch, m3):
+    """A log of every all-reduce: by the kernel, the block, or a consumer
+    (a fused all-reduce norm called without ``reduced``, the DSpark tap)."""
+    log = []
 
     def all_reduce(hidden):
-        reductions.append("tap")
+        log.append("all_reduce")
         return hidden
 
+    def fused(hidden, residual, norm, reduced=False):
+        log.append(("norm", norm, reduced))
+        if not reduced:
+            log.append("all_reduce")
+        return hidden + residual, hidden + residual
+
     monkeypatch.setattr(m3, "tensor_model_parallel_all_reduce", all_reduce)
-    norm = m3._TPMegaInputNorm(Mock(), moe.layer_name)
-    return SimpleNamespace(moe=moe, norm=norm, reductions=reductions)
+    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm", fused)
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
+    return log
+
+
+def _moe(m3, backend):
+    moe = object.__new__(m3.MiniMaxM3MoE)
+    nn.Module.__init__(moe)
+    moe.tp_mega = True
+    moe.tp_mega_shared = {"w1_shared": torch.ones(1)}
+    moe._forward = lambda hidden: hidden * 2
+    moe.gate = lambda hidden: hidden[:, :2]
+    moe.experts = SimpleNamespace(sp_mega_moe=backend)
+    return moe
+
+
+def _backend(reductions, calls):
+    def forward(experts, hidden, logits, shared):
+        calls.append(shared)
+        reductions.append("all_reduce")  # inside the kernel's launch
+        return hidden * 3
+
+    return SimpleNamespace(runs=lambda rows: 0 < rows <= SERVED_MAX, forward=forward)
 
 
 @pytest.mark.parametrize("rows", [1, SERVED_MAX, SERVED_MAX + 1, 4096])
-def test_each_step_reduces_the_moe_output_exactly_once(stack, rows):
+def test_the_moe_op_returns_an_all_reduced_output_on_every_step(m3, reductions, rows):
+    calls = []
+    moe = _moe(m3, _backend(reductions, calls))
     hidden = torch.ones(rows, 4)
-    out = stack.moe.tp_mega_forward(hidden)
+    out = moe.tp_mega_forward(hidden)
     served = rows <= SERVED_MAX
     torch.testing.assert_close(out, hidden * (3 if served else 2))
-    stack.norm.add_norm(out, torch.zeros_like(out))
-    assert stack.reductions == ["kernel" if served else "norm"]
+    assert reductions == ["all_reduce"]
+    # The block hands the backend its own shared expert, explicitly.
+    assert calls == ([moe.tp_mega_shared] if served else [])
 
 
-@pytest.mark.parametrize("rows", [1, SERVED_MAX + 1])
-def test_the_dspark_tap_reduces_only_an_unreduced_output(stack, rows):
-    stack.moe.tp_mega_layer_output(torch.ones(rows, 4), torch.ones(rows, 4))
-    assert stack.reductions == ([] if rows <= SERVED_MAX else ["tap"])
+def test_before_the_backend_exists_the_block_still_reduces(m3, reductions):
+    moe = _moe(m3, None)
+    moe.tp_mega_forward(torch.ones(8, 4))
+    assert reductions == ["all_reduce"]
 
 
-def test_before_the_backend_exists_every_step_is_the_standard_path(stack):
-    stack.moe.experts.sp_mega_moe = None
-    out = stack.moe.tp_mega_forward(torch.ones(8, 4))
-    stack.norm.add_norm(out, torch.zeros_like(out))
-    assert stack.reductions == ["norm"]
+def _decoder(m3, monkeypatch, input_reduced, tp_mega):
+    layer = object.__new__(m3.MiniMaxM3DecoderLayer)
+    nn.Module.__init__(layer)
+    monkeypatch.setattr(m3, "_linear_consumes_per_token_fp8", lambda linear: False)
+    layer.self_attn = lambda positions, hidden_states, hidden_states_scale: (
+        hidden_states
+    )
+    layer.self_attn.qkv_proj = None  # (read by the stubbed check only)
+    layer.is_moe_layer = True
+    layer.block_sparse_moe = lambda hidden: hidden
+    layer.block_sparse_moe.tp_mega = tp_mega
+    layer.input_layernorm = "input_layernorm"
+    layer.post_attention_layernorm = "post_attention_layernorm"
+    layer.input_reduced = input_reduced
+    return layer
 
 
-def test_sibling_layer_prefix():
-    assert m3._sibling_layer_prefix("model.layers.7", 6) == "model.layers.6"
-    with pytest.raises(ValueError):
-        m3._sibling_layer_prefix("model.layers", 6)
+@pytest.mark.parametrize("input_reduced", [True, False])
+def test_the_input_norm_after_a_tp_mega_layer_skips_its_all_reduce(
+    m3, monkeypatch, reductions, input_reduced
+):
+    layer = _decoder(m3, monkeypatch, input_reduced, tp_mega=False)
+    x = torch.ones(SERVED_MAX + 1, 4)
+    layer.forward(None, x, torch.zeros_like(x))
+    norms = [entry for entry in reductions if isinstance(entry, tuple)]
+    assert norms == [
+        ("norm", "input_layernorm", input_reduced),
+        # The attention output is TP-partial: that norm always reduces it.
+        ("norm", "post_attention_layernorm", False),
+    ]
+
+
+@pytest.mark.parametrize("tp_mega", [True, False])
+def test_the_dspark_tap_reduces_only_a_partial_output(
+    m3, monkeypatch, reductions, tp_mega
+):
+    layer = _decoder(m3, monkeypatch, False, tp_mega)
+    out = layer.aux_hidden_state((torch.ones(4, 4), torch.ones(4, 4)))
+    torch.testing.assert_close(out, torch.full((4, 4), 2.0))
+    assert reductions == ([] if tp_mega else ["all_reduce"])
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_the_reduced_flags_follow_the_layer_before(m3, monkeypatch, selected):
+    """`_tp_mega_layer` is what sets `input_reduced` (layer i - 1) and the
+    final norm's flag (the last layer): MoE layers under TP MegaMoE only."""
+    monkeypatch.setattr(m3, "tp_mega_moe_selected", lambda config: selected)
+    monkeypatch.setattr(m3, "get_current_atom_config", lambda: None)
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(m3, "_is_moe_layer", lambda config, i: i != 1)
+    assert [m3._tp_mega_layer(None, i) for i in (-1, 0, 1, 2)] == [
+        False,
+        selected,
+        False,
+        selected,
+    ]
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
+    assert not m3._tp_mega_layer(None, 0)

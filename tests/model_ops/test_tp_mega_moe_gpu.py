@@ -16,13 +16,13 @@ expert, SwiGLU-OAI limit 7):
   + the shared expert, all-reduced), at decode and prefill row counts of the
   small-M and LB tiers;
 * identical outputs on every rank, no watchdog bit;
-* CUDA-graph replay on new inputs equal to the eager run.
+* CUDA-graph replay on new inputs equal to the eager run, with the graphs of
+  every captured row count and eager steps of other row counts interleaved
+  (they all route into one scratch).
 
-Needs >= 4 gfx950 GPUs and an AITER whose MegaMoeTP takes the MXFP8 shared
-expert (``w1_shared``, ROCm/aiter#8270).
+Needs >= 4 gfx950 GPUs.
 """
 
-import inspect
 import os
 import subprocess
 import sys
@@ -36,19 +36,12 @@ HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
 
 
 def _skip_reason():
-    try:
-        import torch
+    import torch
 
-        if torch.cuda.device_count() < 4:
-            return "needs 4 GPUs"
-        if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
-            return "needs gfx950"
-        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
-
-        if "w1_shared" not in inspect.signature(MegaMoeTP.__init__).parameters:
-            return "AITER MegaMoeTP without the MXFP8 shared expert (w1_shared)"
-    except Exception as exc:  # noqa: BLE001 - any import problem is a skip
-        return f"no MegaMoeTP here: {exc!r}"
+    if torch.cuda.device_count() < 4:
+        return "needs 4 GPUs"
+    if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
+        return "needs gfx950"
     return None
 
 
@@ -239,8 +232,8 @@ def _worker():
         w13_weight_scale=fp4_utils.e8m0_shuffle(w.w1s),
         w2_weight=shuffle_weight(w.w2, layout=(16, 16)),
         w2_weight_scale=fp4_utils.e8m0_shuffle(w.w2s),
-        tp_mega_shared=tp_shared_expert_weights(w.sh1, w.sh1s, w.sh2, w.sh2s),
     )
+    shared = tp_shared_expert_weights(w.sh1, w.sh1s, w.sh2, w.sh2s)
     # As initialize_sp_mega_moe builds it, without the big-M path (<= 4096 rows).
     runtime = MegaMoeTP(
         MegaMoeTPConfig(
@@ -256,7 +249,7 @@ def _worker():
             fit_max_local=True,
             **TP_CONFIG,
         ),
-        **_weights(layer),
+        **_weights(layer, shared),
         group=cpu_group,
         device=device,
     )
@@ -308,11 +301,11 @@ def _worker():
         dist.broadcast(x, src=0)
         logits = logits_for(rows, gen)
         backend.runtime.clear_errors()
-        out = backend.forward(layer, x, logits)
+        out = backend.forward(layer, x, logits, shared)
         torch.cuda.synchronize()
         ref, weights, ids = standard(x, logits)
         # The routing the kernel took: the standard one, scaled, + the shared.
-        mw, mi = backend._shared_routes[rows]
+        mw, mi = backend._route_pair(rows)
         routes_ok = (
             torch.equal(mi[:, :TOP_K], ids)
             and bool((mi[:, TOP_K] == ROUTED).all())
@@ -353,7 +346,11 @@ def _worker():
         if not ok:
             failures.append(rows)
 
-    # Graph replay on new inputs == eager (the launch args are baked at capture).
+    # Graph replay on new inputs == eager (the launch args are baked at
+    # capture). Every graph routes into the same scratch, as an eager step of
+    # any row count does: capture them all, then replay them interleaved,
+    # with eager steps of other row counts in between.
+    graphs = {}
     for rows in GRAPH_ROWS:
         gen = torch.Generator(device=device).manual_seed(5 + rows)
         cases = []
@@ -368,37 +365,50 @@ def _worker():
         for case in cases:
             for dst, src in zip(static, case):
                 dst.copy_(src)
-            eager.append(backend.forward(layer, *static).clone())
+            eager.append(backend.forward(layer, *static, shared).clone())
         s = torch.cuda.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(2):
-                backend.forward(layer, *static)
+                backend.forward(layer, *static, shared)
         torch.cuda.current_stream().wait_stream(s)
         torch.cuda.synchronize()
         dist.barrier()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = backend.forward(layer, *static)
-        equal = True
-        for k in (0, 1, 2, 1, 0, 2):
+            captured = backend.forward(layer, *static, shared)
+        graphs[rows] = (graph, static, captured, cases, eager)
+    mismatched = set()
+    gen = torch.Generator(device=device).manual_seed(11)
+    for k in (0, 1, 2, 1, 0, 2):
+        for rows in GRAPH_ROWS[::-1] if k % 2 else GRAPH_ROWS:
+            graph, static, captured, cases, eager = graphs[rows]
             for dst, src in zip(static, cases[k]):
                 dst.copy_(src)
             graph.replay()
-            equal = equal and torch.equal(captured, eager[k])
-        torch.cuda.synchronize()
-        flags = torch.tensor(
-            [backend.runtime.poll_errors(), int(not equal)], device=device
-        )
-        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
-        if rank == 0:
-            print(
-                f"graph rows={rows}: replay==eager {not int(flags[1])} "
-                f"watchdog={int(flags[0])}",
-                flush=True,
+            if not torch.equal(captured, eager[k]):
+                mismatched.add(rows)
+            # An eager step of another row count writes the same scratch.
+            other = 3 * rows + 1
+            x = torch.randn(
+                (other, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
             )
-        if int(flags[0]) or int(flags[1]):
-            failures.append(f"graph{rows}")
+            dist.broadcast(x, src=0)
+            backend.forward(layer, x, logits_for(other, gen), shared)
+    torch.cuda.synchronize()
+    flags = torch.tensor(
+        [backend.runtime.poll_errors(), len(mismatched)], device=device
+    )
+    dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+    if rank == 0:
+        print(
+            f"graphs {GRAPH_ROWS}: replay==eager, interleaved "
+            f"{not int(flags[1])} (mismatched on rank 0: {sorted(mismatched)}) "
+            f"watchdog={int(flags[0])}",
+            flush=True,
+        )
+    if int(flags[0]) or int(flags[1]):
+        failures.append("graphs")
 
     fail = torch.tensor([len(failures)], device=device)
     dist.all_reduce(fail, op=dist.ReduceOp.MAX)

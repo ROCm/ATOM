@@ -13,11 +13,17 @@ from atom.model_ops.fused_moe import sp_mega_moe as fusion
 from atom.model_ops.fused_moe.sp_mega_moe import SPMegaMoE, TPMegaMoE, local_token_tile
 
 
+class _Layer(SimpleNamespace):
+    # Keyed by identity, as the FusedMoE modules are (`tp_shared_experts`).
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+
 def _layer(moe):
     method = object.__new__(moe.Mxfp4MoEMethod)
     method.quant_type = moe.QuantType.per_1x32
     method.fp8_activations = False
-    return SimpleNamespace(
+    return _Layer(
         quant_method=method,
         expert_layout=SimpleNamespace(
             shared_is_routed=False, uses_dispatch_remap=False
@@ -180,8 +186,13 @@ def _pcp_group(monkeypatch, group):
     monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
 
 
-def _model(layer):
-    return SimpleNamespace(modules=lambda: [torch.nn.Identity(), layer])
+def _model(layer, shared=None):
+    """A model of one FusedMoE `layer`; with ``shared``, the TP MoE block that
+    owns it and its MXFP8 shared expert too."""
+    modules = [torch.nn.Identity(), layer]
+    if shared is not None:
+        modules.append(SimpleNamespace(experts=layer, tp_mega_shared=shared))
+    return SimpleNamespace(modules=lambda: modules)
 
 
 def _config(backend="mega", mnbt=1024, tp=False):
@@ -216,7 +227,7 @@ class MegaMoeSetupError(RuntimeError):
     pass
 
 
-def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False):
+def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False, shared=None):
     layer = _servable_layer(sp_modules.moe)
     mega = ModuleType("aiter.ops.flydsl.mega_moe_tp")
     mega.MegaMoeTPConfig = dict
@@ -228,7 +239,9 @@ def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False):
     )
     monkeypatch.setattr(fusion, "_unsupported_config", lambda config: None)
     return layer, partial(
-        fusion.initialize_sp_mega_moe, _model(layer), _config(mnbt=mnbt, tp=tp)
+        fusion.initialize_sp_mega_moe,
+        _model(layer, shared),
+        _config(mnbt=mnbt, tp=tp),
     )
 
 
@@ -368,12 +381,25 @@ def test_mega_backend_selects_the_tp_mode_on_pure_tp_only(override, selected):
     assert fusion.tp_mega_moe_selected(config) is selected
 
 
+@pytest.mark.parametrize("ep", [False, True])
+def test_mega_selects_the_ep_method_only_under_ep(monkeypatch, sp_modules, ep):
+    """`mega` without EP (SP / TP MegaMoE) runs over the standard MXFP4
+    method's weights, and does not hold the layer to the EP method."""
+    moe = sp_modules.moe
+    monkeypatch.setattr(
+        moe,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(moe_backend="mega", enable_expert_parallel=ep),
+    )
+    want = moe.MegaMxfp4MoEMethod if ep else moe.Mxfp4MoEMethod
+    assert moe._mxfp4_moe_method_cls() is want
+
+
 def _tp_servable_layer(moe):
     layer = _servable_layer(moe)
     vars(layer).update(
         local_num_experts=4,
         num_fused_shared_experts=0,
-        tp_mega_shared={"w1_shared": 5, "w1_shared_scale": 6},
         scoring_func="sigmoid",
         use_grouped_topk=False,
         custom_routing_function=None,
@@ -392,21 +418,22 @@ def _tp_servable_layer(moe):
 
 def test_tp_needs_the_mxfp8_shared_expert_kept_apart_and_unreduced(sp_modules):
     layer = _tp_servable_layer(sp_modules.moe)
-    assert fusion._unsupported_layer(layer, tp=True) is None
+    check = partial(fusion._unsupported_layer, layer, True, {"w1_shared": 5})
+    assert check() is None
     # SP serves the fused shared expert only.
     assert "fused shared expert" in fusion._unsupported_layer(layer)
     layer.num_fused_shared_experts = 1
-    assert "kept apart" in fusion._unsupported_layer(layer, tp=True)
+    assert "kept apart" in check()
     layer.num_fused_shared_experts = 0
-    # A step the kernel does not take must stay TP-partial, like the standard MoE.
+    # The MoE block all-reduces a step the kernel does not take; a reducing
+    # FusedMoE would reduce it twice.
     layer.reduce_results = True
-    assert "needs unreduced" in fusion._unsupported_layer(layer, tp=True)
+    assert "needs unreduced" in check()
     layer.reduce_results = False
-    layer.tp_mega_shared = None
+    # The block hands its shared expert over explicitly.
     assert "tp_mega_shared" in fusion._unsupported_layer(layer, tp=True)
-    layer.tp_mega_shared = {}
     layer.scoring_func = "softmax"
-    assert "sigmoid" in fusion._unsupported_layer(layer, tp=True)
+    assert "sigmoid" in check()
 
 
 def _tp_runtime(max_local=16, bigm_m=0, **attrs):
@@ -416,6 +443,18 @@ def _tp_runtime(max_local=16, bigm_m=0, **attrs):
         cfg=SimpleNamespace(world_size=4, rank=0),
         **attrs,
     )
+
+
+def _tp_layer(**attrs):
+    """The expert fields TPMegaMoE reads (its route scratch: top_k, the
+    shared expert's id, the device)."""
+    return SimpleNamespace(
+        top_k=4, local_num_experts=128, w13_weight=torch.empty(0), **attrs
+    )
+
+
+def _tp_backend(runtime, layers=1):
+    return TPMegaMoE(runtime, _tp_layer(), layers, None)
 
 
 @pytest.mark.parametrize("rows", [8, 1, 3, 13])
@@ -440,17 +479,17 @@ def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, ro
     monkeypatch.setattr(aiter, "topk_gating", gating, raising=False)
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
     runtime = _tp_runtime(set_weights=Mock(), forward=launch)
-    backend = TPMegaMoE(runtime, None, 1, None)
+    backend = _tp_backend(runtime)
     layer = SimpleNamespace(
         w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4,
-        tp_mega_shared={"w1_shared": 5, "w1_shared_scale": 6, "w2_shared": 7,
-                        "w2_shared_scale": 8},
         top_k=4, local_num_experts=128, e_score_correction_bias=None,
         renormalize=True, routed_scaling_factor=2.0, scoring_func="sigmoid",
     )  # fmt: skip
+    shared = {"w1_shared": 5, "w1_shared_scale": 6, "w2_shared": 7,
+              "w2_shared_scale": 8}  # fmt: skip
     x = (torch.arange(rows) + 1).bfloat16()[:, None].expand(rows, 8).contiguous()
     before = x.clone()
-    out = backend.forward(layer, x, torch.zeros(rows, 128))
+    out = backend.forward(layer, x, torch.zeros(rows, 128), shared)
     torch.testing.assert_close(out, before * 2)
     torch.testing.assert_close(x, before)
     runtime.set_weights.assert_called_once_with(
@@ -465,7 +504,7 @@ def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, ro
 
 def test_tp_serves_the_small_engine_and_big_m_but_not_between(monkeypatch):
     # 32768 rows a step (8192 local), big-M from 8192 rows (2048 local).
-    backend = TPMegaMoE(_tp_runtime(max_local=8192, bigm_m=2048), None, 1, None)
+    backend = _tp_backend(_tp_runtime(max_local=8192, bigm_m=2048))
     capturing = [False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     top, (low, high) = fusion.TP_SMALL_MAX_ROWS, fusion.TP_STANDARD_ROWS
@@ -485,7 +524,7 @@ def test_tp_serves_the_small_engine_and_big_m_but_not_between(monkeypatch):
     capturing[0] = True
     assert backend.runs(256) and not backend.runs(8192)
     # No big-M path (AITER without it, or a small step budget).
-    small = TPMegaMoE(_tp_runtime(max_local=64), None, 1, None)
+    small = _tp_backend(_tp_runtime(max_local=64))
     assert [small.runs(rows) for rows in (1, 256, 257)] == [True, True, False]
 
 
@@ -495,7 +534,7 @@ def test_tp_steps_count_one_launch_a_layer_and_their_coverage(monkeypatch, host_
         reset=Mock(), error_flag=lambda: torch.zeros(1, dtype=torch.int32),
         poll_errors=lambda: 0,
     )  # fmt: skip
-    backend = TPMegaMoE(runtime, None, 3, None)
+    backend = _tp_backend(runtime, layers=3)
     for rows in (1, 64, 65, 0):
         backend.before_step(rows)
     assert backend.launches == 6
@@ -513,7 +552,10 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
         **{"poll_errors.return_value": 0},
     )
     factory = Mock(return_value=runtime)
-    layer, initialize = _initialize(monkeypatch, sp_modules, factory, 32768, tp=True)
+    shared = {"w1_shared": 5}
+    layer, initialize = _initialize(
+        monkeypatch, sp_modules, factory, 32768, tp=True, shared=shared
+    )
     vars(layer).update(vars(_tp_servable_layer(sp_modules.moe)))
     backend = initialize()
     cfg = factory.call_args.args[0]
@@ -526,14 +568,61 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
     assert (cfg["experts"], cfg["topk"]) == (5, 5)
     assert "bigm_min_tokens" not in cfg and cfg["max_local_tokens"] == 8192
     assert factory.call_args.kwargs["w1_shared"] == 5
-    # The small-batch engine's row counts (4096 rows, 1024 local).
+    # The small-batch engine's row counts (6144 rows, 1536 local).
     local = fusion.TP_SMALL_MAX_ROWS // 4
     assert list(runtime.prepare.call_args.args[0]) == list(range(1, local + 1))
     assert isinstance(backend, TPMegaMoE) and layer.sp_mega_moe is backend
     assert backend.bigm_rows == 8192 and backend.max_rows == 32768
+    # One route scratch for the largest step, allocated at setup.
+    assert backend._route_scratch[1].shape == (32768, 5)
 
 
 def test_tp_refuses_a_fused_shared_expert(monkeypatch, sp_modules):
     _, initialize = _initialize(monkeypatch, sp_modules, Mock(), tp=True)
     with pytest.raises(RuntimeError, match="with TP: experts: needs the MXFP8"):
         initialize()
+
+
+def test_tp_routing_memory_is_one_scratch_for_every_step(monkeypatch):
+    """Every step, eager or recorded into a graph, of any row count, routes
+    into the first rows of one persistent scratch allocated at setup (before
+    the KV pool is sized): nothing is allocated per row count, and the shared
+    column the kernel reads is the one filled at setup."""
+    import aiter
+
+    from atom.utils import forward_context
+
+    def gating(weights, ids, logits, *args, **kw):
+        weights.fill_(0.5)
+        ids.copy_(torch.arange(weights.shape[1], dtype=torch.int32))
+
+    monkeypatch.setattr(aiter, "topk_gating", gating, raising=False)
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    # 6144 + 2048 rows a step at most (2048 local), big-M from 8192 rows.
+    backend = _tp_backend(_tp_runtime(max_local=2048, bigm_m=2048))
+    layer = _tp_layer(
+        e_score_correction_bias=None,
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        scoring_func="sigmoid",
+    )
+    scratch_weights, scratch_ids = backend._route_scratch
+    assert scratch_ids.shape == (8192, 5)
+    allocations = Mock(wraps=torch.ones)
+    monkeypatch.setattr(torch, "ones", allocations)
+    # Decode / captured sizes, eager prefill no graph serves (3073..6144),
+    # the standard band and big-M.
+    for capture, start in [(True, 1), (True, 512), (False, 1), (False, 3073)]:
+        capturing[0] = capture
+        for rows in (start, start + 1, 6144, 8192):
+            weights, ids = backend._routes(layer, torch.zeros(rows, 128))
+            assert weights.shape == (rows, 5) and ids.shape == (rows, 5)
+            assert weights.data_ptr() == scratch_weights.data_ptr()
+            assert ids.data_ptr() == scratch_ids.data_ptr()
+            assert (ids[:, 4] == 128).all() and (weights[:, 4] == 1.0).all()
+            assert (ids[:, :4] == torch.arange(4)).all()
+    allocations.assert_not_called()
+    with pytest.raises(ValueError, match="8193-row step exceeds the 8192 rows"):
+        backend._route_pair(8193)
