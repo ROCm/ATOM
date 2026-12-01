@@ -35,9 +35,9 @@ page-16 table ``prepare_paged_block`` builds outside the graph; the block's own 
 are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
 captured like the other drafts. The per-row decode takes one KV head a row: a
-rank that holds several (all 4 at TP1, e.g. under DP + EP) decodes each block
-position as one row per KV head. The draft runs at TP1 or TP >= 4; TP2 and TP3
-are refused.
+rank that holds several (all 4 at TP1, e.g. under DP + EP; 2 at TP2) decodes
+each block position as one row per KV head. TP has to divide the KV head count
+or be a multiple of it (one replicated head a rank).
 
 Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
   language_model.model.dspark.fc.weight                       [6144, 5 * 6144]
@@ -172,10 +172,12 @@ class M3DSparkAttention(nn.Module):
                 f"DSpark draft has {self.total_num_heads} attention heads, which "
                 f"is not divisible by TP size {tp_size}."
             )
-        if 1 < tp_size < self.total_num_kv_heads:
+        # A rank holds total // tp KV heads, or one replicated head when TP is
+        # a multiple of the KV head count.
+        if self.total_num_kv_heads % tp_size and tp_size % self.total_num_kv_heads:
             raise ValueError(
-                "The MiniMax-M3.1 DSpark draft is tested at TP1 and at TP >= its "
-                f"{self.total_num_kv_heads} KV heads; got TP {tp_size}."
+                f"The DSpark draft's {self.total_num_kv_heads} KV heads neither "
+                f"split evenly over nor replicate across TP {tp_size}."
             )
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)

@@ -2868,12 +2868,13 @@ def test_window_rows_start_each_row_at_its_own_window(window):
         assert tables[row].tolist() == list(range(first, first + P))
 
 
-def test_minimax_m31_dspark_holds_every_kv_head_at_tp1(monkeypatch):
-    """At TP1 the draft is built with all 4 KV heads (its block tables:
-    `test_dspark_draft.py`)."""
+@pytest.mark.parametrize("tp, kv_heads", [(1, 4), (2, 2), (8, 1)])
+def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
+    """TP1 builds the draft with all 4 KV heads, TP2 with 2, TP8 with one
+    replicated head (the block tables: `test_dspark_draft.py`)."""
     import atom.models.minimax_m3.dspark as m3_dspark
 
-    monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp)
     for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm", "get_rope"):
         monkeypatch.setattr(m3_dspark, name, lambda *a, **k: torch.nn.Identity())
     config = types.SimpleNamespace(
@@ -2887,7 +2888,7 @@ def test_minimax_m31_dspark_holds_every_kv_head_at_tp1(monkeypatch):
     )
     atom_config = types.SimpleNamespace(kv_cache_dtype="fp8")
     attn = m3_dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
-    assert attn.num_kv_heads == 4
+    assert attn.num_kv_heads == kv_heads
 
 
 def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkeypatch):
