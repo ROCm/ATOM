@@ -310,12 +310,14 @@ RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
 # happened to produce that night.
 #
 # The index is per line: release_0914/rocm-7.2.0 for a rocm/pytorch base,
-# release_1031/rocm-10.1.0 for the ROCm 10 line (10.2.0 and 10.3.0 are 403 on
-# that index today; 10.1.0 is the newest ROCm 10 build published there, which is
-# also where AITER's own install_triton.sh lands for a 10.x SDK). The ROCm 10
-# line used to be excluded from pinning entirely, which left it on the SDK
-# channel's nightly Triton -- same 3.9 series, but a build nobody had run AITER
-# against.
+# release-1031/rocm-10.3.0 for the ROCm 10 line. The 1031 release went public
+# on the release-1031 index (hyphen; the release_1031 the line first pinned
+# against was pre-release staging and is gone entirely), every ROCm subdir
+# 7.0.0 through 10.3.0 carrying the same git24d5394c build; rocm-10.3.0 matches
+# the line's SDK and is where AITER's own install_triton.sh resolves on it. The
+# ROCm 10 line used to be excluded from pinning entirely, which left it on the
+# SDK channel's nightly Triton -- same 3.9 series, but a build nobody had run
+# AITER against.
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
 ARG TRITON_PIN_VERSION="3.8.0+amd.rocm7.2.0.git7cb7b059"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git7cb7b059"
@@ -418,11 +420,10 @@ ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG AITER_COMMIT="HEAD"
 ARG PREBUILD_KERNELS=1
 ARG MAX_JOBS
-# Keep AITER compiled against the Triton the base image ships (the ROCm 10
-# SDK's 3.8.0 build). Without this, AITER's setup resolves its own Triton
-# from PyPI and the prebuilt kernels then mismatch the runtime Triton.
-# Only meaningful on the rocm10 flavor (the rocm/pytorch apt images carry a
-# Triton AITER already agrees with), but harmless to set everywhere.
+# Keep AITER compiled against the Triton the base image ships (the pinned
+# build). Without this, AITER's setup runs install_triton.sh and resolves its
+# own Triton, and the prebuilt kernels then mismatch the runtime Triton.
+# Harmless to set everywhere.
 ENV AITER_USE_SYSTEM_TRITON=1
 
 RUN pip install --upgrade setuptools_scm
@@ -669,8 +670,12 @@ RUN if ls /tmp/rccl/*.deb >/dev/null 2>&1; then \
 
 # Aiter: copy compiled source tree + re-register editable install
 # (pip install -e creates egg-link automatically, no need to COPY them)
+# AITER_USE_SYSTEM_TRITON for this one command: setup.py runs
+# install_triton.sh without it (the ENV in build_aiter does not cross stages),
+# which re-resolves Triton on its own -- the same build as the pin today, but
+# the pin, not aiter's resolver, owns the image's Triton.
 COPY --from=build_aiter /app/aiter-test /app/aiter-test
-RUN cd /app/aiter-test && pip install -e . --no-build-isolation && \
+RUN cd /app/aiter-test && AITER_USE_SYSTEM_TRITON=1 pip install -e . --no-build-isolation && \
     pip show amd-aiter
 
 # RTL (rocm-trace-lite): lightweight GPU kernel profiler (~250KB, no build deps)
@@ -876,17 +881,17 @@ print('final stack: torch', torch.__version__, '| triton', version('triton'), \
 print('component imports ok: mori, atom (aiter needs a GPU: runtime-only; amdsmi optional)')"; \
     fi
 
-# Guarantee the perf-good Triton survived every install above: re-pin if
+# Guarantee the pinned Triton survived every install above: re-pin if
 # something pulled a different one, then assert the exact version or fail the
-# build -- the image must never silently ship the base image's newer Triton.
-# The pin is for the rocm/pytorch (ROCm 7.x) line only: the ROCm 10 flavor
-# installs Triton from the ROCm 10 SDK channel (ROCM_TRITON_VERSION) and
-# force-reinstalling a rocm7.2.0 wheel there would break the stack, so the
-# rocm10-base flavor is excluded.
+# build -- the image must never silently ship a Triton the prebuilt kernels
+# were not compiled against. The rocm10-base exclusion is gone with its reason:
+# it existed because this re-pin would have force-reinstalled a rocm7.2.0
+# wheel onto the ROCm 10 stack, and the workflow now passes each line's own
+# index and versions.
 ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
 ARG TRITON_PIN_VERSION="3.8.0+amd.rocm7.2.0.git7cb7b059"
 ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git7cb7b059"
-RUN if [ "${ATOM_BASE_IMAGE}" != "rocm10-base" ] && [ -n "${TRITON_PIN_VERSION}" ]; then \
+RUN if [ -n "${TRITON_PIN_VERSION}" ]; then \
         cur="$("${VENV_PYTHON}" -c 'import importlib.metadata as m; print(m.version("triton"))' 2>/dev/null || echo none)"; \
         if [ "${cur}" != "${TRITON_PIN_VERSION}" ]; then \
             echo "[atom_image] Triton drifted to ${cur}; re-pinning ${TRITON_PIN_VERSION}"; \
