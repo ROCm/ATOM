@@ -95,8 +95,9 @@ class AtomEngineServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def Abort(self, request, context):
-        """Ends the request's Generate calls, their requests aborted, with the status
-        CANCELLED. An unknown or finished request_id is not an error.
+        """Ends the request's Generate call, its requests aborted, with the status
+        CANCELLED. An unknown or finished request_id is not an error, so an Abort that
+        overtakes its Generate does nothing: a client also cancels the call it leaves.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

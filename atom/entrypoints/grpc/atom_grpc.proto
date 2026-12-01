@@ -24,8 +24,9 @@ service AtomEngine {
   // while the client keeps up), then a complete. Not streaming: one complete per
   // sibling. An error, when there is one, is the last message.
   rpc Generate(GenerateRequest) returns (stream GenerateResponse);
-  // Ends the request's Generate calls, their requests aborted, with the status
-  // CANCELLED. An unknown or finished request_id is not an error.
+  // Ends the request's Generate call, its requests aborted, with the status
+  // CANCELLED. An unknown or finished request_id is not an error, so an Abort that
+  // overtakes its Generate does nothing: a client also cancels the call it leaves.
   rpc Abort(AbortRequest) returns (AbortResponse);
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
@@ -40,11 +41,13 @@ enum ProtocolVersion {
 }
 
 message GenerateRequest {
-  string request_id = 1;
+  string request_id = 1;  // required, and unique among the running calls (else 409)
   repeated uint32 prompt_token_ids = 2;
   Sampling sampling = 3;
   repeated atom.engine.v1.TokenIds stop_token_sequences = 4;  // the stop strings, tokenized
-  optional string kv_transfer_params_json = 5;  // the HTTP routes' kv_transfer_params
+  // The HTTP routes' kv_transfer_params, without `early_handoff` (`EARLY_HANDOFF`:
+  // not served over gRPC).
+  optional string kv_transfer_params_json = 5;
   optional int32 data_parallel_rank = 6;
   bool stream = 7;
   StructuredOutput structured_output = 8;  // absent: no chat-level input, as on /v1/completions
@@ -160,7 +163,9 @@ message GetServerInfoRequest {}
 
 message GetServerInfoResponse {
   uint32 protocol_version = 1;  // ProtocolVersion.PROTOCOL_VERSION_CURRENT
-  string kv_transfer_info_json = 2;  // the body of /kv_transfer_info
+  // The body of /kv_transfer_info, without `early_handoff` (`EARLY_HANDOFF`: not
+  // served over gRPC).
+  string kv_transfer_info_json = 2;
   string server_info_json = 3;  // the body of /server_info
   string kv_event_sources_json = 4;  // the body of /kv_event_sources
 }

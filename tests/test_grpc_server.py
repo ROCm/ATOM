@@ -342,6 +342,33 @@ def test_abort_ends_the_call_and_every_sibling(serve, stream):
     assert servicer.aborted == set()
 
 
+def test_an_empty_request_id_is_a_400(serve):
+    engine = FakeEngine()
+    request, context = pb.GenerateRequest(prompt_token_ids=[1]), Context()
+    asyncio.run(asyncio.wait_for(serve(engine).Generate(request, context), 10))
+    error = _error(context.written)
+    assert error.http_status == 400
+    assert error.message == grpc_server.REQUEST_ID_REQUIRED
+    assert engine.preprocessed == []
+
+
+def test_a_request_id_already_running_is_a_409(serve):
+    engine = FakeEngine([([5], None)])  # the first call's seq runs on
+    servicer = serve(engine)
+    request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
+
+    async def again_then_abort(call):
+        context = Context()
+        await asyncio.wait_for(servicer.Generate(request, context), 10)
+        error = _error(context.written)
+        assert error.http_status == 409 and "'r' is already running" in error.message
+        assert len(engine.preprocessed) == 1  # the first call's
+        await servicer.Abort(pb.AbortRequest(request_id="r"), None)
+
+    _ended(servicer, request, lambda: engine.running, again_then_abort, Aborted)
+    assert servicer.live == {} and engine.io_processor.requests == {}
+
+
 def test_a_partly_dispatched_fan_out_aborts_every_sibling(serve):
     engine = FakeEngine()
 
@@ -703,7 +730,8 @@ def test_shutdown_ends_running_calls_before_it_returns(serve):
     streaming = stub.Generate(request, timeout=10)
     assert list(next(streaming).chunk.token_ids) == [5]
     engine.release.clear()
-    preprocessing = stub.Generate(request, timeout=10)
+    second = pb.GenerateRequest(request_id="r2", prompt_token_ids=[1], stream=True)
+    preprocessing = stub.Generate(second, timeout=10)
     for _ in range(500):
         if len(engine.preprocessed) == 2:
             break

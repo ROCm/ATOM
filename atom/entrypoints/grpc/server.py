@@ -55,6 +55,9 @@ N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC
 # Its prefill answers twice, at dispatch and when done, which Generate does not carry.
 EARLY_HANDOFF = "kv_transfer_params.early_handoff (P/D) is not served over gRPC"
 ABORTED = "aborted by an Abort for its request_id"
+# The engine calls key their state by request_id, which HTTP makes itself.
+REQUEST_ID_REQUIRED = "request_id is required"
+REQUEST_ID_RUNNING = "request_id {!r} is already running"
 
 
 class AtomEngineServicer(pb_grpc.AtomEngineServicer):
@@ -64,15 +67,27 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
     def __init__(self, api: ModuleType, model_path: str):
         self.api = api
         self.model_path = model_path  # --model, which the tokenizer loads from
-        self.live: dict[str, set[asyncio.Task]] = {}  # request_id: its Generate work
+        self.live: dict[str, asyncio.Task] = {}  # request_id: its Generate work
         self.aborted: set[asyncio.Task] = set()  # the work an Abort cancelled
 
     async def Generate(self, request, context):
         """Admitted as `/v1/completions` admits its ids, plus its chat's structured
         output, and run on the route's engine calls; a refusal answered with its
-        status. n above 1 is served unstreamed only. An Abort ends it CANCELLED."""
-        work = asyncio.create_task(self._generate(request, context))
-        self.live.setdefault(request.request_id, set()).add(work)
+        status. n above 1 is served unstreamed only. An Abort ends it CANCELLED.
+        Its request_id must be set and not already running (409)."""
+        request_id = request.request_id
+        if not request_id or request_id in self.live:
+            error = (
+                HTTPException(409, REQUEST_ID_RUNNING.format(request_id))
+                if request_id
+                else ValueError(REQUEST_ID_REQUIRED)
+            )
+            refusal = pb.GenerateResponse(error=_refusal(error, "Generate"))
+            await self._write(context, request, refusal)
+            return
+        work = self.live[request_id] = asyncio.create_task(
+            self._generate(request, context)
+        )
         try:
             await work  # cancelling this call, by its client or shutdown, cancels it
         except asyncio.CancelledError:
@@ -82,7 +97,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             await context.abort(grpc.StatusCode.CANCELLED, ABORTED)
         finally:
             self.aborted.discard(work)
-            self._forget(request.request_id, work)
+            del self.live[request_id]
 
     async def _generate(self, request, context) -> None:
         api = self.api
@@ -175,7 +190,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
     async def Abort(self, request, context):
         """Ends the request's Generate calls as a cancelled call ends, their seqs
         aborted, then CANCELLED. An unknown or finished request_id is no error."""
-        for work in list(self.live.get(request.request_id, ())):
+        work = self.live.get(request.request_id)
+        if work is not None:
             self.aborted.add(work)
             work.cancel()
         return pb.AbortResponse()
@@ -239,12 +255,6 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         if self.api._request_logger is not None:
             data = MessageToDict(message, preserving_proto_field_name=True)
             self.api._log_request_event(kind, request_id, data)
-
-    def _forget(self, request_id: str, work: asyncio.Task) -> None:
-        live = self.live.get(request_id, set())
-        live.discard(work)
-        if not live:
-            self.live.pop(request_id, None)
 
     async def HealthCheck(self, request, context):
         problem = self.api.health_problem()
