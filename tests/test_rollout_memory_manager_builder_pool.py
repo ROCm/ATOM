@@ -65,7 +65,7 @@ class _Runner(MemoryManagerMixin):
             sleep_keeps_memory_resident=keep_resident,
         )
         self.model = SimpleNamespace(
-            parameters=lambda: [SimpleNamespace(is_cuda=True)], modules=lambda: []
+            parameters=lambda: [SimpleNamespace(is_cuda=True)], modules=list
         )
         self.req_graph = _Buckets(1, 2)
         self.tokenID_processor = SimpleNamespace(clean=lambda: None)
