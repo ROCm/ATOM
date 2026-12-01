@@ -840,12 +840,6 @@ def layer_part(E, Ly, part):
             # it: the grouped path (`early`, its last-column tasks wait for the rows' flags) or no compressor; else the
             # INDEX_QUANT handoff after the compressor rows, as before
             iqonly = early | ((lfl2 & fx.Int64(2)) == fx.Int64(0))
-            if ((lfl2 & fx.Int64(2)) != fx.Int64(0)) & (b >= CS.CROW0):   # (the compressor rows read the GEMM's partials)
-                CS.crow_wk_prefetch(dict(t=t, b=b, cwk=ltab(fp, Ly, "cwk")(), cplan=ltab(fp, Ly, "cplan")(),
-                                         ccap=fx.Int32(ltab(fp, Ly, "ccap")())))   # (wk -> L2 over the wait)
-                if t == 0:   # (c1, C3) the GEMM's own count, not the iq / iw waves'
-                    hx.wait_count(lc + i64(LY.KV_CG if (Lx["MT"] == 1 and not DRS) else LY.KV_C), CTAS, 4)
-                hx.bar()
             if (lfl2 & fx.Int64(2)) != fx.Int64(0):
                 r1b = (lfl2 & fx.Int64(4)) != fx.Int64(0)
                 cc = cwith(c, cpart=fptr(fp, "cpart"), cnw=ltab(fp, Ly, "cnw")(), cape=ltab(fp, Ly, "cape")(),
@@ -855,9 +849,17 @@ def layer_part(E, Ly, part):
                            cprow=fx.Int32(ltab(fp, Ly, "cprow")()), cplane=ltab(fp, Ly, "cplane")(), cscale=ltab(fp, Ly, "iscale")(), ckv=ltab(fp, Ly, "ckv")(),
                            cscore=ltab(fp, Ly, "cscore")(), cstate=ltab(fp, Ly, "cstate")(), btab=ltab(fp, Ly, "btab")(),
                            bstride=fx.Int32(ltab(fp, Ly, "bstride")()), slots=ltab(fp, Ly, "slots")(), crflag=crf, crtag=crtag)
-                CS.stage_crow(cc, r1b)
-                CS.crow_flag(cc)
-                CS.stage_cring(cc, r1b)
+                if b >= CS.CROW0:   # (the compressor rows read the GEMM's partials; the CTAs before CROW0 have no row)
+                    CS.crow_wk_prefetch(dict(t=t, b=b, cwk=ltab(fp, Ly, "cwk")(), cplan=ltab(fp, Ly, "cplan")(),
+                                             ccap=fx.Int32(ltab(fp, Ly, "ccap")())))   # (wk -> L2 over the wait)
+                    # (crpre) the rows' loads that need nothing of the GEMM: in flight over the wait (a 3-deep chain after it)
+                    ccp = cwith(cc, crpre=CS.crow_pre(cc, r1b))
+                    if t == 0:   # (c1, C3) the GEMM's own count, not the iq / iw waves'
+                        hx.wait_count(lc + i64(LY.KV_CG if (Lx["MT"] == 1 and not DRS) else LY.KV_C), CTAS, 4)
+                    hx.bar()
+                    CS.stage_crow(ccp, r1b)
+                    CS.crow_flag(cc)
+                    CS.stage_cring(cc, r1b)
             if ltab(fp, Ly, "ibat")() == fx.Int64(0):   # (no scorer: the INDEX_QUANT handoff here; else inside the scorer)
                 handoff(lc + i64(LY.INDEX_QUANT), t, True)
             if ltab(fp, Ly, "ibat")() != fx.Int64(0):
