@@ -2412,7 +2412,7 @@ class RLTrainer:
             )
             sequences = encoding["input_ids"].to(self._device)
             seq_mask = encoding["attention_mask"].to(self._device)
-            if self._is_distributed:
+            if self._is_distributed and self._world_size > 1:
                 torch.distributed.barrier()
                 shape_tensor = torch.tensor(
                     list(sequences.shape), device=self._device, dtype=torch.long
@@ -2446,7 +2446,9 @@ class RLTrainer:
             sequences = torch.zeros(1, 1, dtype=torch.long, device=self._device)
             seq_mask = torch.zeros(1, 1, dtype=torch.long, device=self._device)
 
-        if self._is_distributed:
+        # a single rank has nothing to share, and with world size 1 any RCCL collective here
+        # makes the first FSDP2 forward hang
+        if self._is_distributed and self._world_size > 1:
             torch.distributed.barrier()
             shape_tensor = torch.tensor(
                 list(sequences.shape), device=self._device, dtype=torch.long
