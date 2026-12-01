@@ -575,6 +575,16 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    def holds_kv_pool(self) -> bool:
+        """Whether this builder owns a KV pool the runner does not: one it allocated
+        itself (DeepSeek-V4.1's arena). A rollout sleep releases and a wake
+        re-allocates it, and clears it with `clear_kv_pools`."""
+        return False
+
+    def clear_kv_pools(self) -> None:
+        """Zero the pool `holds_kv_pool` names; nothing to do for a builder that
+        owns none."""
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a

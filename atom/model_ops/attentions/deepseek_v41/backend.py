@@ -638,6 +638,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    def holds_kv_pool(self) -> bool:
+        return self.cache is not None
+
+    def clear_kv_pools(self) -> None:
+        if self.cache is not None:
+            for allocation in self.cache.allocations:
+                allocation.zero_()
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
