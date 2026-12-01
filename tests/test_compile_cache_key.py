@@ -43,7 +43,7 @@ class _FlagModel(nn.Module):
         return x * self.weight
 
 
-def _trace(monkeypatch, flag):
+def _trace(monkeypatch, flag, rows=4):
     monkeypatch.setenv(_FLAG, flag)
     traced = []
 
@@ -52,7 +52,7 @@ def _trace(monkeypatch, flag):
         return graph.forward
 
     torch._dynamo.reset()
-    x = torch.randn(4, 8)
+    x = torch.randn(rows, 8)
     torch._dynamo.mark_dynamic(x, 0)
     torch.compile(_FlagModel(), backend=capture, fullgraph=True)(x)
     return traced[0]
@@ -111,4 +111,15 @@ def test_the_same_code_on_other_inputs_gets_its_own_key(change):
     )
     assert backends._hash_traced_graph(graph, [x]) != backends._hash_traced_graph(
         graph, [other]
+    )
+
+
+def test_a_dynamic_dim_does_not_key_on_the_first_call_size(monkeypatch, tmp_path):
+    """The first call's size along a dynamic dim (the token count a real
+    request happened to bring) does not change the key: it hashes as a symbol."""
+    four = _backend(monkeypatch, tmp_path, _trace(monkeypatch, "0", rows=4))
+    six = _backend(monkeypatch, tmp_path, _trace(monkeypatch, "0", rows=6))
+    assert (
+        four.compilation_config.local_cache_dir
+        == six.compilation_config.local_cache_dir
     )
