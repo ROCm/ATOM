@@ -1,11 +1,29 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The heavy-CI suites the evaluator writes a Status for.
+"""The heavy-CI suites the evaluator writes a Status for: which changes each
+one runs for, and what its run's definition is.
 
-While each suite's workflow still runs its old ci-gate job, the path lists
-here repeat that job's CI_GATE_PATHS_IGNORE / CI_GATE_PATHS_INCLUDE;
-tests/test_ci_gate_suites.py keeps the two equal.
+Two notions, apart:
+
+- Which changes a suite runs for (`include_globs` / `ignore_globs`). ATOM Test
+  runs for every change that can alter what its PR run executes: the product
+  code but the plugins and ATOMesh, and, since which other files a run
+  executes cannot be proven from the repository's text (a name can be
+  computed at run time), every area a PR run may execute (RUN_AREAS), with its
+  workflow. The plugin and ATOMesh suites run only for their own code and
+  their own workflow: what they share with ATOM Test (how ATOM is installed,
+  the CI's shared scripts, actions and images) and their own CI files are left
+  to ATOM Test, the runs on main, and a suite's label.
+- What a suite's run executes besides the product code, its definition
+  (`ci_definition_globs`): RUN_AREAS and its workflows, for every suite. A PR
+  that changes it changes how the suite's own run tests it, whether or not the
+  change asks for the suite (decide.changes_ci_definition).
+
+tests/test_ci_gate_suites.py classifies every file of the repository and
+checks the lists against what it can derive of each run. While each suite's
+workflow still runs its old ci-gate job, the path lists here repeat that
+job's CI_GATE_PATHS_IGNORE / CI_GATE_PATHS_INCLUDE; the test keeps them equal.
 """
 
 from __future__ import annotations
@@ -25,11 +43,38 @@ class Suite:
     labels: frozenset[str]
     ignore_globs: tuple[str, ...]
     include_globs: tuple[str, ...]
+    ci_definition_globs: tuple[str, ...]
     smoke_job: str | None
     # The pre-cutover workflow's gate: its signal job runs when the gate
     # decided heavy CI is required; its gate job is the verdict.
     old_signal_job: str
     old_gate_job: str
+
+
+# What the repository ships: the packages pyproject.toml declares.
+PRODUCT_DIRS = ("atom/",)
+
+# Where, besides the product code, a suite's PR run may execute or read
+# something: how the product is installed, the CI's scripts, actions, data and
+# images. A workflow file is not here: it defines its own runs, so each suite
+# names its own and those its run reads.
+RUN_AREAS = (
+    "setup.py",
+    "pyproject.toml",
+    "MANIFEST.in",
+    "README.md",  # pyproject.toml's readme: installing reads it
+    ".gitattributes",
+    "scripts/**",
+    "docker/**",
+    ".github/scripts/**",
+    ".github/actions/**",
+    ".github/benchmark/**",
+    ".github/runner-config.yml",
+    ".github/workflows/golden_outputs/**",
+)
+# Docs beside the Python product code: nothing imports or installs them.
+# (ATOMesh's tests build its README in: its suite ignores no docs.)
+_PRODUCT_DOCS = "atom/*.md"
 
 
 def _suite(
@@ -39,11 +84,16 @@ def _suite(
     title: str,
     labels: tuple[str, ...],
     *,
-    ignore: tuple[str, ...] = (),
-    include: tuple[str, ...] = (),
+    own_code: tuple[str, ...],
+    runs_for_run_areas: bool,
+    reads_workflows: tuple[str, ...] = (),
+    ignore: tuple[str, ...],
     smoke_job: str | None = None,
     old_gate_job: str,
 ) -> Suite:
+    own_workflow = (f".github/workflows/{workflow_file}",)
+    read_workflows = tuple(f".github/workflows/{w}" for w in reads_workflows)
+    shared = RUN_AREAS + read_workflows
     return Suite(
         key=key,
         workflow_file=workflow_file,
@@ -54,22 +104,13 @@ def _suite(
         stale_merge_job=f"{title} Result (not run: merge commit not against main)",
         labels=frozenset(labels),
         ignore_globs=ignore,
-        include_globs=include,
+        include_globs=own_code + own_workflow + (shared if runs_for_run_areas else ()),
+        ci_definition_globs=own_workflow + shared,
         smoke_job=smoke_job,
         old_signal_job="Check Pre Checkin Signal",
         old_gate_job=old_gate_job,
     )
 
-
-# What the repository ships: the packages pyproject.toml declares. What else
-# a suite's run executes defines how the run tests them.
-PRODUCT_DIRS = ("atom/",)
-
-_PLUGIN_INCLUDE = (
-    "atom/plugin/**",
-    ".github/scripts/plugin_ci/**",
-    "docker/atom_release.dockerfile",
-)
 
 SUITES: tuple[Suite, ...] = (
     _suite(
@@ -78,27 +119,9 @@ SUITES: tuple[Suite, ...] = (
         "ATOM Test",
         "ATOM Test",
         ("ci:full", "ci:atom"),
-        ignore=(
-            "**/*.md",
-            "docs/**",
-            ".claude/**",
-            "atomrl/**",
-            ".github/workflows/atomrl-*.yaml",
-            "atom/plugin/**",
-            "atom/mesh/**",
-            ".github/benchmark/models_atomesh.yaml",
-            ".github/scripts/atomesh/**",
-            ".github/workflows/atomesh-*.yaml",
-            ".github/workflows/atom-review-bot*.yml",
-            ".github/scripts/atomesh_*.sh",
-            ".github/dashboard/atomesh_*.html",
-            ".github/workflows/atom-vllm-*.yaml",
-            ".github/workflows/atom-sglang-*.yaml",
-            ".github/benchmark/oot_models_accuracy.json",
-            ".github/benchmark/sglang_models_accuracy.json",
-            "LICENSE",
-            ".gitignore",
-        ),
+        own_code=("atom/**",),
+        runs_for_run_areas=True,
+        ignore=(_PRODUCT_DOCS, "atom/plugin/**", "atom/mesh/**"),
         smoke_job="Offline inference smoke test",
         old_gate_job="ATOM Test Gate",
     ),
@@ -108,21 +131,10 @@ SUITES: tuple[Suite, ...] = (
         "ATOM SGLang Test",
         "ATOM SGLang Test",
         ("ci:full", "ci:sglang"),
-        include=_PLUGIN_INCLUDE
-        + (
-            ".github/workflows/atom-sglang-test.yaml",
-            ".github/scripts/atom_sglang_test.sh",
-            ".github/workflows/docker-release.yaml",
-            ".github/benchmark/sglang_models_accuracy.json",
-            "docker/sglang_release.dockerfile",
-        ),
-        ignore=(
-            "**/*.md",
-            "atom/plugin/vllm/**",
-            "atom/plugin/rtpllm/**",
-            ".github/scripts/plugin_ci/run_vllm_ci.sh",
-            ".github/scripts/plugin_ci/vllm_slurm_job.sh",
-        ),
+        own_code=("atom/plugin/**",),
+        runs_for_run_areas=False,
+        reads_workflows=("docker-release.yaml",),  # its SGLang pin
+        ignore=(_PRODUCT_DOCS, "atom/plugin/vllm/**", "atom/plugin/rtpllm/**"),
         old_gate_job="ATOM SGLang Test Gate",
     ),
     _suite(
@@ -131,22 +143,9 @@ SUITES: tuple[Suite, ...] = (
         "ATOM vLLM Test",
         "ATOM vLLM Test",
         ("ci:full", "ci:vllm"),
-        include=_PLUGIN_INCLUDE
-        + (
-            ".github/workflows/atom-vllm-test.yaml",
-            ".github/scripts/atom_oot_test.sh",
-            ".github/scripts/check_mtp_acceptance.sh",
-            ".github/benchmark/oot_models_accuracy.json",
-            "docker/vllm_release.dockerfile",
-            "docker/patches/**",
-        ),
-        ignore=(
-            "**/*.md",
-            "atom/plugin/sglang/**",
-            "atom/plugin/rtpllm/**",
-            ".github/scripts/plugin_ci/run_sglang_ci.sh",
-            ".github/scripts/plugin_ci/sglang_slurm_job.sh",
-        ),
+        own_code=("atom/plugin/**",),
+        runs_for_run_areas=False,
+        ignore=(_PRODUCT_DOCS, "atom/plugin/sglang/**", "atom/plugin/rtpllm/**"),
         old_gate_job="ATOM vLLM Test Gate",
     ),
     _suite(
@@ -155,13 +154,9 @@ SUITES: tuple[Suite, ...] = (
         "Atomesh Accuracy Validation",
         "ATOMesh Accuracy",
         ("ci:full", "ci:mesh"),
-        include=(
-            "atom/mesh/**",
-            ".github/workflows/atomesh-accuracy-validation.yaml",
-            ".github/scripts/accuracy_to_dashboard.py",
-            ".github/scripts/atomesh_pd_accuracy.sh",
-            ".github/benchmark/models_accuracy.json",
-        ),
+        own_code=("atom/mesh/**",),
+        runs_for_run_areas=False,
+        ignore=(),  # its tests build README.md in (include_str!)
         old_gate_job="ATOMesh Accuracy Gate",
     ),
 )

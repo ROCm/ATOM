@@ -443,6 +443,16 @@ def test_a_pass_needs_no_review_when_the_run_is_mains(path):
     assert state(d.decide(labelled, (passed,), SUITE, NOW)) == d.SUCCESS
 
 
+def test_a_plugin_ci_file_alone_does_not_ask_for_the_plugin_suite():
+    # Left to ATOM Test and the label: what asks for a suite and what defines
+    # its run are apart.
+    vllm = next(s for s in SUITES if s.key == "atom-vllm-test")
+    dockerfile = pr(changed=changed("docker/vllm_release.dockerfile"))
+    decision = d.decide(dockerfile, (), vllm, NOW)
+    assert decision.status == (d.SUCCESS, "Not required for this change")
+    assert d.changes_ci_definition(dockerfile.changed, vllm)
+
+
 def test_failed_result_is_failure():
     decision = d.decide(
         pr(**APPROVED), (run((SUITE.result_job, "failure")),), SUITE, NOW

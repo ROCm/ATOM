@@ -323,12 +323,14 @@ def _old_definition_evidence(attempt: Attempt, suite: Suite) -> Evidence:
 
 def changes_ci_definition(changed: ChangedPaths, suite: Suite) -> bool:
     """Whether the PR may change how the suite's run tests it, not only what
-    it tests: a path the run executes (one the suite is relevant to) that is
-    not product code (PRODUCT_DIRS): its workflow, the actions, scripts,
-    Dockerfiles and data it uses, how the product is installed. An incomplete
-    file list may."""
+    it tests: a path of the suite's run definition (`ci_definition_globs`:
+    its workflow, the actions, scripts, Dockerfiles and data it uses, how the
+    product is installed) outside the product code. Whether such a change asks
+    for the suite is another matter (`needs_suite`). An incomplete file list
+    may."""
     return not changed.complete or any(
-        _relevant_to(path, suite) and not path.startswith(PRODUCT_DIRS)
+        not path.startswith(PRODUCT_DIRS)
+        and any(_path_matches(g, path) for g in suite.ci_definition_globs)
         for path in changed.paths
     )
 
