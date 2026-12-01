@@ -937,13 +937,6 @@ class ModelRunner:
         self._kv_pool_memory_provider = None
         self._dynamic_chunking = DynamicChunkingWorker(self)
         self.hf_text_config = get_hf_text_config(hf_config)
-        if self.hf_text_config.model_type in ["llama"] and self.config.torch_dtype in [
-            torch.bfloat16,
-            torch.float16,
-        ]:
-            os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "INT4"
-        if envs.ATOM_ENABLE_GLUON_FUSED_AR:
-            os.environ["AITER_GLUON_FUSED_AR"] = "1"
         # Which attention this model's config asks for. The runner holds the
         # answer, not the question: what makes a model MLA or a hybrid is the
         # selector's to know, and it is asked the same way of a draft.

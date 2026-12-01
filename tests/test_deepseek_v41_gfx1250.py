@@ -638,16 +638,17 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     def build(rank):
         try:
             launcher = step.build(6, rank, part="target", trd=5)[0]
-            with compile_only():
-                launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
+            launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
         except Exception as error:  # noqa: BLE001 - reported below, per rank
             errors[rank] = error
 
     threads = [threading.Thread(target=build, args=(rank,)) for rank in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    # one scope for every thread: scoped_env is for one thread at a time
+    with compile_only():
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     assert not errors, errors
     assert len(seen) == 4 and all(v == {True} for v in seen.values()), seen
     assert (

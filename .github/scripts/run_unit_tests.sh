@@ -13,8 +13,15 @@
 # Other non-unit tests (P/D disaggregation) self-skip via importorskip guards
 # inside the test modules, so they show up as visible SKIPs rather than errors.
 #
+# The tests run in pytest-xdist worker processes (one per CPU by default),
+# each test going to whichever worker is free.
+#
 # Env:
-#   UNIT_TEST_REPORT  JUnit XML output path (default: unit-report.xml)
+#   UNIT_TEST_REPORT   JUnit XML output path (default: unit-report.xml)
+#   UNIT_TEST_WORKERS  pytest-xdist workers (default: auto, one per CPU)
+#   UNIT_TEST_SHARD    i/n: run only shard i of n, whole files split by
+#                      tests/unit_test_file_durations.json
+#                      (tests/unit_test_shard.py); unset runs every file
 set -euo pipefail
 
 REPORT="${UNIT_TEST_REPORT:-unit-report.xml}"
@@ -22,5 +29,6 @@ REPORT="${UNIT_TEST_REPORT:-unit-report.xml}"
 python -m pytest tests/ \
   --ignore=tests/plugin \
   --ignore=tests/entrypoints/test_openai_server.py \
+  -n "${UNIT_TEST_WORKERS:-auto}" --dist worksteal \
   -rs \
   --junitxml="${REPORT}"

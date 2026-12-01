@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -24,8 +25,8 @@ except ModuleNotFoundError:
     # only keeps collection from aborting. Keep a handle so it can be removed the
     # moment those imports have bound their references (see below): left in
     # place, this empty module becomes *the* `torch` for every module collected
-    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in one
-    # process with unpinned order, a later module's `import torch` then finds a
+    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in each
+    # of its processes with unpinned order, a later module's `import torch` then finds a
     # namespace with no `uint8`/`Tensor`/`cuda` and fails at collection -- which
     # aborts the whole ~4100-test run rather than one file. This is the manual
     # equivalent of the `monkeypatch.setitem` restore every other stub in this

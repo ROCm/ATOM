@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Shared fixtures for ATOM unit tests.
 #
 # Nothing here fakes a module. Tests import the same classes the engine
@@ -20,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import unit_test_shard
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -392,3 +395,24 @@ def mxfp4_default_backends(monkeypatch):
     monkeypatch.setattr(linear_mod, "use_fp4_non_shuffle_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "use_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "_mxfp4_n32k4_backend", lambda: False)
+
+
+# ── 5. CI shards ───────────────────────────────────────────────────────────
+
+
+def pytest_collection_modifyitems(config, items):
+    """Under UNIT_TEST_SHARD=i/n, keep only the files of shard i
+    (unit_test_shard.assign)."""
+    shard = unit_test_shard.requested_shard()
+    if shard is None:
+        return
+    index, shards = shard
+    root = Path(str(config.rootpath))
+    file_of = {id(item): item.path.relative_to(root).as_posix() for item in items}
+    shard_of = unit_test_shard.assign(
+        sorted(set(file_of.values())), unit_test_shard.file_durations(), shards
+    )
+    kept = [item for item in items if shard_of[file_of[id(item)]] == index]
+    deselected = [item for item in items if shard_of[file_of[id(item)]] != index]
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = kept

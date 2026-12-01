@@ -4,6 +4,7 @@
 """The unit-test durations report reads pytest's JUnit reports right."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/unit_test_durations.py"
@@ -106,3 +107,57 @@ def test_main_writes_the_table_and_prints_and_appends_the_summary(tmp_path, caps
     assert summary.read_text() == "earlier step\n" + printed
     assert "| 4.5 | 4 | `tests/test_a.py` |" in printed
     assert "tests/sub/test_b.py" not in printed  # only the top 1 of each
+
+
+def test_the_file_durations_table_is_what_the_shards_read(tmp_path):
+    root = _repo(tmp_path)
+    table = tmp_path / "unit_test_file_durations.json"
+
+    durations.main(
+        [
+            str(root / "unit-report.xml"),
+            "--out",
+            str(tmp_path / "durations.txt"),
+            "--file-durations-json",
+            str(table),
+            "--root",
+            str(root),
+        ]
+    )
+
+    assert json.loads(table.read_text()) == {
+        "tests/sub/test_b.py": 2.0,
+        "tests/sub/test_skipped.py": 0.0,
+        "tests/test_a.py": 4.5,
+    }
+
+
+def test_the_file_durations_table_reads_only_the_reports_named_for_it(tmp_path):
+    root = _repo(tmp_path)
+    other = tmp_path / "unit-report-mla-k-copy.xml"
+    other.write_text(
+        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite time="9.0">'
+        '<testcase classname="tests.sub.test_skipped" name="test_k" time="9.0" />'
+        "</testsuite></testsuites>"
+    )
+    out = tmp_path / "durations.txt"
+    table = tmp_path / "unit_test_file_durations.json"
+
+    durations.main(
+        [
+            str(root / "unit-report.xml"),
+            str(other),
+            "--out",
+            str(out),
+            "--file-durations-json",
+            str(table),
+            "--file-durations-reports",
+            str(root / "unit-report.xml"),
+            "--root",
+            str(root),
+        ]
+    )
+
+    # the full table covers both reports; the shards' table only the one named
+    assert "tests/sub/test_skipped.py::test_k" in out.read_text()
+    assert json.loads(table.read_text())["tests/sub/test_skipped.py"] == 0.0

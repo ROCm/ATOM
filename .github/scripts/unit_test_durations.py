@@ -6,16 +6,23 @@ reports.
 
 Writes the full table (every file, then every test, slowest first) to --out,
 and the slowest files and tests as markdown to stdout and to --summary (a
-job's $GITHUB_STEP_SUMMARY). A test's time is pytest's: setup, call and
-teardown; a run's is the report's own (collection included), so the two
+job's $GITHUB_STEP_SUMMARY); with --file-durations-json, each test file's
+seconds, the table the CI shards split the suite by
+(tests/unit_test_file_durations.json), from --file-durations-reports when
+given (the shards' own reports: a file another job runs, skipped in the
+shards, would otherwise carry that job's time), else from every report. A
+test's time is pytest's: setup, call
+and teardown; a run's is the report's own (collection included), so the two
 differ by what no test accounts for.
 
 Usage:
     unit_test_durations.py REPORT.xml [REPORT.xml ...] --out FILE
-        [--summary FILE] [--top N] [--root DIR]
+        [--summary FILE] [--top N] [--root DIR] [--file-durations-json FILE]
+        [--file-durations-reports REPORT.xml [REPORT.xml ...]]
 """
 
 import argparse
+import json
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -136,6 +143,13 @@ def markdown_summary(d: Durations, top: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def file_durations_json(d: Durations) -> str:
+    """Each test file's seconds, the table tests/unit_test_shard.py splits
+    the suite by (tests/unit_test_file_durations.json)."""
+    seconds = {f.file: round(f.seconds, 2) for f in d.files if f.file.endswith(".py")}
+    return json.dumps(dict(sorted(seconds.items())), indent=1) + "\n"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("reports", nargs="+", type=Path)
@@ -143,10 +157,21 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--file-durations-json", type=Path)
+    parser.add_argument("--file-durations-reports", nargs="+", type=Path)
     args = parser.parse_args(argv)
 
     durations = read_reports(args.reports, args.root)
     args.out.write_text(full_table(durations), encoding="utf-8")
+    if args.file_durations_json:
+        table_durations = (
+            read_reports(args.file_durations_reports, args.root)
+            if args.file_durations_reports
+            else durations
+        )
+        args.file_durations_json.write_text(
+            file_durations_json(table_durations), encoding="utf-8"
+        )
     summary = markdown_summary(durations, args.top)
     # In the step's log, and on the job's summary page.
     print(summary, end="")

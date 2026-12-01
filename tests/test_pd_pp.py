@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # PD-disaggregation + pipeline-parallel unit tests (GPU-free).
 
 import logging
@@ -888,9 +890,15 @@ def test_mooncake_tcp_disables_rdma_device_even_when_configured():
 
 
 def test_mooncake_tcp_forces_transfer_engine_transport(monkeypatch):
+    """Only while the TCP engine initializes: an engine the process builds
+    later with its own transport (a Mooncake store, a rail engine) is not
+    forced to TCP."""
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    mooncake_hca.configure_transport(" TCP ")
-    assert os.environ["MC_FORCE_TCP"] == "true"
+    with mooncake_hca.transfer_engine_env(" TCP "):
+        assert os.environ["MC_FORCE_TCP"] == "true"
+    assert "MC_FORCE_TCP" not in os.environ
+    with mooncake_hca.transfer_engine_env("rdma"):
+        assert "MC_FORCE_TCP" not in os.environ
 
 
 def test_mooncake_rdma_preserves_explicit_device():
