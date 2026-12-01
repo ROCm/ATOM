@@ -259,10 +259,13 @@ def test_the_caller_can_own_the_output(monkeypatch, planned):
         m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
 
 
-def _m3_text_config(freq):
+def _m3_text_config(freq, use_sparse=True):
     return types.SimpleNamespace(
         num_hidden_layers=len(freq),
-        sparse_attention_config={"sparse_attention_freq": freq},
+        sparse_attention_config={
+            "use_sparse_attention": use_sparse,
+            "sparse_attention_freq": freq,
+        },
     )
 
 
@@ -274,12 +277,17 @@ def _m3_text_config(freq):
         ([1, 1, 1], "other", True),  # another drafter may read the target's
         ([0, 1, 1], None, True),  # M3's original checkpoints: a dense layer
         ([1, 1], None, True),  # a freq that does not cover every layer
+        ([1, 2, 1], None, True),  # not one literal 1 a layer
+        ("off", None, True),  # use_sparse_attention off
     ],
 )
 def test_a_decode_step_builds_dense_metadata_only_for_a_reader(
     mod, load, freq, drafter, read
 ):
-    text_config = _m3_text_config(freq)
+    if freq == "off":
+        text_config = _m3_text_config([1, 1, 1], use_sparse=False)
+    else:
+        text_config = _m3_text_config(freq)
     if freq == [1, 1]:
         text_config.num_hidden_layers = 3
     if drafter == "dspark":
@@ -322,3 +330,23 @@ def test_finish_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     )
     b.finish_decode(types.SimpleNamespace(total_seqs_num_decode=8), attn, 8, 8, 1)
     assert calls == (["kv_indices", "plan"] if read else [])
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_finish_ubatch_skips_the_unread_micro_batch_kv_indices(mod, monkeypatch, read):
+    calls = []
+    monkeypatch.setattr(mod, "make_sparse_decode_metadata", lambda **kw: None)
+    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
+    monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("kv"))
+    b = object.__new__(mod.AiterAttentionMetadataBuilder)
+    b.block_size, b._has_sparse_attention = 128, True
+    b._dense_decode_metadata_read = read
+    b._get_sparse_attention_block_tables = lambda bt, sl, bs, prefix: bt
+    b._n_valid_column_per_row_buffer = lambda prefix: None
+    b._num_idx_heads, b._index_scorers = HEADS, {}
+    ub = types.SimpleNamespace(running_bs=4)
+    ub_attn = types.SimpleNamespace(
+        block_tables=None, context_lens=None, slot_mapping=None, max_seqlen_k=8
+    )
+    b.finish_ubatch(0, ub, ub_attn, 1)
+    assert calls == (["kv"] if read else [])

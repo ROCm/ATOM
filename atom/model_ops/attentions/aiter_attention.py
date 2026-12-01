@@ -20,6 +20,7 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     make_sparse_decode_metadata,
     make_sparse_prefill_metadata,
 )
+from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.utils import CpuGpuBuffer, envs
 from atom.utils.block_convert import (
     block_table_convert_triton,
@@ -54,14 +55,12 @@ def _dense_decode_metadata_read(text_config, drafter) -> bool:
     and the FlyDSL work plan, has a reader.
 
     A sparse layer reads neither: its pages come from the indexer's top-k and
-    its FlyDSL plans are its own. M3.1 marks every layer sparse in
-    `sparse_attention_freq`; M3's original checkpoints mark dense layers 0, and
-    those read both. A DSpark drafter builds its block's metadata itself; any
-    other drafter may read the target's.
+    its FlyDSL plans are its own. M3.1 has only sparse layers
+    (`every_attention_layer_sparse`); M3's original checkpoints have dense
+    layers, which read both. A DSpark drafter builds its block's metadata
+    itself; any other drafter may read the target's.
     """
-    sparse_cfg = getattr(text_config, "sparse_attention_config", None) or {}
-    freq = sparse_cfg.get("sparse_attention_freq") or ()
-    if len(freq) != getattr(text_config, "num_hidden_layers", None) or not all(freq):
+    if not every_attention_layer_sparse(text_config):
         return True
     if drafter is None:
         return False
@@ -1192,7 +1191,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
+        # The base's work is the micro-batch's kv_indices, which only a dense
+        # layer or another drafter reads (`_dense_decode_metadata_read`).
+        if self._dense_decode_metadata_read:
+            super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):
             self.set_aiter_persistent_worker_buffers(
