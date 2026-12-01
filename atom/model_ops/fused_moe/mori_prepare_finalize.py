@@ -57,16 +57,19 @@ def refuse_unsupported_local_replica(expert_layout) -> None:
 
     The fusion gate keeps such rows off that dispatch, but it reads the global
     EPLB flag: a layer built without EPLB under a global EPLB still gets a
-    ``LOCAL_REPLICA``. This checks the layout the layer actually gets.
+    ``LOCAL_REPLICA`` (the gate fuses under EPLB whatever
+    ``ATOM_FUSE_SHARED_EXPERT`` says). This checks the layout the layer gets.
     """
     if (
         expert_layout.mode is SharedExpertMode.LOCAL_REPLICA
         and not accepts_local_replica_shared_expert()
     ):
         raise NotImplementedError(
-            "This MoE layer fuses its shared expert as a LOCAL_REPLICA, which "
-            "MegaMoE's MoRI dispatch gives wrong output for (ROCm/aiter#8734). "
-            "Set ATOM_FUSE_SHARED_EXPERT=0, or use MegaMoE's compact dispatch."
+            "EPLB does not place this MoE layer, so its shared expert is fused "
+            "as a LOCAL_REPLICA, which MegaMoE's MoRI dispatch gives wrong output "
+            "for (ROCm/aiter#8734). Use MegaMoE's compact dispatch "
+            "(ATOM_MEGA_STAGE1_FUSED=1, ATOM_MEGA_STAGE2_FUSED=1, "
+            "MEGA_DISPATCH_WIRE=fp8 or fp4) or run without EPLB."
         )
 
 
