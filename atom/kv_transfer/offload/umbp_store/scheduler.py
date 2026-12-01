@@ -25,7 +25,10 @@ from typing import Any
 
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import validated_kv_role
+from atom.kv_transfer.offload._offload_common import (
+    max_pending_saves,
+    validated_kv_role,
+)
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_face import (
     K3StateTierSchedulerMixin,
 )
@@ -716,12 +719,41 @@ class _UMBPKimiK3(K3StateTierSchedulerMixin):
     K3's MLA rows resume a prefix only beside the KDA state at its boundary,
     so a K3 request loads KV only at a boundary `BlockManager` picked for both
     legs (`_decide_load_after_alloc` clamps the KV leg to it and refuses any
-    other), and its images move through the state face's queues and channels.
+    other), and its images move through the state face's queues and channels:
+    the engine hands this scheduler the loads, stores and touches it decided
+    (`Scheduler._publish_state_loads` / `_publish_state_stores`), every PP
+    stage's worker moves its own image of each, and the reports come back on
+    the state channels, ANDed over the stages by the PP head.
     """
+
+    #: `MultiConnectorScheduler._state_tier_sub` routes the state face here
+    #: (beside a P/D producer on a prefill node).
+    has_state_tier = True
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
         self._init_state_tier_scheduler()
+        # Each image store pins its checkpoint store entry until every stage
+        # has copied it out, so the stores in flight are bounded like the KV
+        # saves of a pipelined tier: scaled with the stages unless set.
+        pp = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+        self._state_max_pending_saves = max_pending_saves(
+            getattr(config, "kv_transfer_config", None) or {},
+            envs.OFFLOAD_COPY_WORKERS,
+            pp_size=pp,
+        )
+        logger.info(
+            "UMBP offload: Kimi-K3 KDA state tier on (one image object per "
+            "boundary and PP stage); at most %d image stores in flight",
+            self._state_max_pending_saves,
+        )
+
+    @property
+    def max_pending_saves(self) -> int:
+        """The image stores in flight at once (`Scheduler._state_store_pending_cap`
+        reads this). The KV leg's bound is the UMBP scheduler's own
+        (`_may_emit_save`), unchanged."""
+        return self._state_max_pending_saves
 
 
 class UMBPK3StoreScheduler(_UMBPKimiK3, UMBPStoreOffloadScheduler):
