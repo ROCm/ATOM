@@ -214,14 +214,6 @@ class MuseSparkDFlash2(DSparkDraftModel):
         config = atom_config.hf_config
         cfg = config.dflash_config
         self.block_rows = int(cfg["block_size"])
-        if atom_config.speculative_config.num_speculative_tokens != self.block_rows - 1:
-            raise ValueError(
-                f"Muse Spark DFlash2 needs --num-speculative-tokens {self.block_rows - 1}"
-            )
-        if atom_config.kv_cache_dtype != "bf16":
-            raise ValueError(
-                "Muse Spark DFlash2 needs --spec-decode-kv-cache-dtype bf16"
-            )
         if (
             cfg.get("attention_mode") != "gqa"
             or config.is_causal

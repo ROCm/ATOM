@@ -666,7 +666,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return self.model.language_model
 
     @torch.inference_mode()
-    def warmup_prefill_gemms(self, rows: int) -> None:
+    def warmup_prefill_kernels(self, rows: int) -> None:
         if get_gfx() != "gfx1250":
             return
         # First-loading a HIP module while another rank is waiting in a GPU
@@ -675,6 +675,8 @@ class MuseSparkForConditionalGeneration(nn.Module):
         from aiter.dist.parallel_state import get_tp_group
 
         attn = self.language_model.layers[0].self_attn
+        if attn.o_proj.weight.dtype != torch.bfloat16:
+            return
         projections = [attn.o_proj.weight]
         if attn.qkvg_weight is not None:
             projections.append(attn.qkvg_weight)
@@ -684,6 +686,27 @@ class MuseSparkForConditionalGeneration(nn.Module):
         router = self.language_model.layers[0].mlp.gate
         if router.split_weight is not None:
             router(router.split_weight.new_zeros((rows, router.split_weight.size(1))))
+        moe = self.language_model.layers[0].mlp
+        if moe.experts.use_ep and moe.experts.expert_map is not None:
+            # AITER specializes the EP histogram by gate-CTA count. Real
+            # chunked prefills occupy shapes outside the decode graph sweep.
+            # Warm with local scratch before any rank queues a collective.
+            from atom.model_ops.fused_moe_triton import routing_from_dispatched
+
+            gates = rows * moe.top_k
+            ids = torch.zeros(
+                (gates, 1), device=attn.o_proj.weight.device, dtype=torch.int32
+            )
+            weights = torch.ones_like(ids, dtype=torch.float32)
+            for n in range(1, rows + 1):
+                count = n * moe.top_k
+                routing_from_dispatched(
+                    weights[:count],
+                    ids[:count],
+                    moe.experts.expert_map,
+                    moe.experts.w13_weight.shape[0],
+                    None,
+                )
         torch.cuda.synchronize()
         torch.distributed.barrier(group=get_tp_group().cpu_group)
 

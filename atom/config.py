@@ -3374,10 +3374,25 @@ class Config:
             # The one place the draft's pool and dtype are settled: everything
             # downstream (the draft builder, the proposer, the calibration identity)
             # reads `spec.draft_kv_dtype`.
+            requested_draft_dtype = spec.kv_cache_dtype
+            draft_hf = spec.draft_model_hf_config
+            if getattr(draft_hf, "architectures", None) == ["DFlash2DraftModel"]:
+                if spec.method != "dspark":
+                    raise ValueError("Muse Spark DFlash2 requires --method dspark")
+                proposals = int(draft_hf.dflash_config["block_size"]) - 1
+                if spec.num_speculative_tokens != proposals:
+                    raise ValueError(
+                        f"Muse Spark DFlash2 needs --num-speculative-tokens {proposals}"
+                    )
+                if requested_draft_dtype not in (None, "bf16"):
+                    raise ValueError(
+                        "Muse Spark DFlash2 needs --spec-decode-kv-cache-dtype bf16"
+                    )
+                requested_draft_dtype = "bf16"
             spec.draft_kv_dtype = resolve_draft_kv_dtype(
                 self.kv_cache_dtype,
                 own_pool=draft_owns_kv_pool(self),
-                requested=spec.kv_cache_dtype,
+                requested=requested_draft_dtype,
             )
             from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
             from atom.models.minimax_m3.config import draft_dtype_moves
