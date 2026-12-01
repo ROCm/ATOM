@@ -3128,7 +3128,7 @@ What the tables show:
   routing nor P-instance affinity. A 6:2 GPU split, 2P1D (P DEP4 + P DEP2 +
   D DEP2, 8 GPUs), was measured and lost: ITL rose to 12 ms and TTFT to 2.9 s.
 
-### Final-code C1024 functional lifecycle validation (2026-12-01)
+### Earlier ba3 C1024 functional lifecycle validation (2026-12-01)
 
 **PASS_WITH_NOTES**, independently audited. Tested production code:
 `ba3c7f0bda5987e6a9705b9a67d22f32e8699aa6`. This is a functional load/lifecycle
