@@ -21,9 +21,9 @@ def m():
 class TestSelectorDispatch:
     """`_aiter_selector_wins`: which selector a row width is cheaper on.
 
-    The thresholds are a fit to measured device time (the table beside them, gfx950);
-    what is asserted is only that it is applied as stated -- monotone in width,
-    stricter when the call also emits.
+    The thresholds come from measured device and host time (the table beside
+    them, gfx950); what is asserted is only that they are applied as stated --
+    monotone in width, stricter when the call also emits.
     """
 
     @staticmethod
@@ -38,35 +38,38 @@ class TestSelectorDispatch:
         )
 
     def test_narrow_rows_stay_on_triton(self, m):
-        # Prefill (decode_max_q == 0): below the gates (512 pure / 768 emit) the
-        # call stays on the Triton selector.
+        # Prefill (decode_max_q == 0): below 512 without emission, and below the
+        # decode with-emit gate (2048) with it, the call stays on Triton.
         for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH - 1):
             assert not self._gfx950_wins(m, width, emit=False)
-        for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT - 1):
+        for width in (1, 64, 768, 1024, m._AITER_MIN_WIDTH_WITH_EMIT - 1):
             assert not self._gfx950_wins(m, width, emit=True)
 
-    def test_emission_raises_the_bar(self, m):
-        # A prefill width at/above the pure gate but below the emit gate: aiter
-        # without emission, Triton with it.
-        assert m._AITER_MIN_PREFILL_WIDTH < m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT
-        between = m._AITER_MIN_PREFILL_WIDTH
-        assert self._gfx950_wins(m, between, emit=False)
-        assert not self._gfx950_wins(m, between, emit=True)
+    def test_emission_keeps_the_decode_gate_in_prefill(self, m):
+        # The second launch costs ~9us of host time a short eager prefill pays,
+        # so an emitting prefill keeps `_AITER_MIN_WIDTH_WITH_EMIT`: every width
+        # from the lowered prefill gate up to it is aiter without emission and
+        # Triton with it.
+        assert m._AITER_MIN_PREFILL_WIDTH < m._AITER_MIN_WIDTH_WITH_EMIT
+        for width in (
+            m._AITER_MIN_PREFILL_WIDTH,
+            m._AITER_MIN_WIDTH,
+            m._AITER_MIN_WIDTH_WITH_EMIT - 1,
+        ):
+            assert self._gfx950_wins(m, width, emit=False)
+            assert not self._gfx950_wins(m, width, emit=True)
 
     def test_wide_rows_take_aiter(self, m):
-        for width in (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, 8192):
+        for width in (m._AITER_MIN_WIDTH_WITH_EMIT, 8192):
             assert self._gfx950_wins(m, width, emit=False)
             assert self._gfx950_wins(m, width, emit=True)
 
     def test_decode_keeps_the_wider_gate(self, m):
         # Decode (decode_max_q > 0) keeps the wider _AITER_MIN_WIDTH /
-        # _AITER_MIN_WIDTH_WITH_EMIT gate, so a width in the prefill band stays on
+        # _AITER_MIN_WIDTH_WITH_EMIT gate, so the lowered prefill width stays on
         # Triton for decode.
         assert not self._gfx950_wins(
             m, m._AITER_MIN_PREFILL_WIDTH, emit=False, decode_max_q=4
-        )
-        assert not self._gfx950_wins(
-            m, m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
         )
         assert self._gfx950_wins(m, m._AITER_MIN_WIDTH, emit=False, decode_max_q=4)
         assert not self._gfx950_wins(m, m._AITER_MIN_WIDTH, emit=True, decode_max_q=4)
@@ -75,18 +78,16 @@ class TestSelectorDispatch:
         )
 
     def test_prefill_gate_is_gfx950_only(self, m):
-        # The prefill gates (512/768) are measured on gfx950; a non-gfx950,
-        # non-gfx1250 arch keeps the wider decode gate for prefill, so a width in
-        # the prefill band stays on Triton there.
-        for emit in (False, True):
-            assert not m._aiter_selector_wins(
-                m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT,
-                emit,
-                arch="gfx942",
-                selector_rows=1,
-                compute_units=256,
-                decode_max_q=0,
-            )
+        # The 512 prefill gate is measured on gfx950; a non-gfx950, non-gfx1250
+        # arch keeps the wider decode gate for prefill.
+        assert not m._aiter_selector_wins(
+            m._AITER_MIN_PREFILL_WIDTH,
+            False,
+            arch="gfx942",
+            selector_rows=1,
+            compute_units=256,
+            decode_max_q=0,
+        )
         # It still crosses at gfx942's (wider) decode gate.
         assert m._aiter_selector_wins(
             m._AITER_MIN_WIDTH,

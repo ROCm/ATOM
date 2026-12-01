@@ -516,9 +516,9 @@ def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
 
     The dispatch claims only that aiter computes the same answer more cheaply,
     so agreement is the property. 262144 tokens is 2048 columns, the first
-    width `_aiter_selector_wins` takes with emission on in decode
-    (`_AITER_MIN_WIDTH_WITH_EMIT`; prefill's with-emit gate is the lower
-    `_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`, exercised separately below).
+    width `_aiter_selector_wins` takes with emission on
+    (`_AITER_MIN_WIDTH_WITH_EMIT`, in decode and prefill alike; prefill without
+    emission switches at `_AITER_MIN_PREFILL_WIDTH`, exercised below).
     """
     from atom.model_ops.minimax_m3 import index_topk as m2
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_decode_metadata
@@ -574,8 +574,8 @@ def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     "width,emit",
     [
         (m._AITER_MIN_PREFILL_WIDTH, False),
-        (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, True),
-        (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT + 252, True),
+        (m._AITER_MIN_PREFILL_WIDTH + 252, False),
+        (m._AITER_MIN_WIDTH_WITH_EMIT, True),
     ],
 )
 def test_the_prefill_selectors_agree_where_the_dispatch_switches(
@@ -586,10 +586,10 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
     At each prefill gate, the aiter selector must return the same selection as
     the Triton fallback -- the dispatch's only claim is that the cheaper one
     computes the same answer. Each gate is tested with the emission it governs:
-    ``_AITER_MIN_PREFILL_WIDTH`` (512) without emission, and
-    ``_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`` (768, and a ragged width past it) with
-    emission -- an emitting call at 512 stays on Triton, so comparing it there
-    would be vacuous. Ragged prefixes, and the page-16 SHUFFLE emitted table
+    ``_AITER_MIN_PREFILL_WIDTH`` (512, and a ragged width past it) without
+    emission, and ``_AITER_MIN_WIDTH_WITH_EMIT`` (2048) with emission -- an
+    emitting prefill below 2048 stays on Triton, so comparing it there would be
+    vacuous. Ragged prefixes, and the page-16 SHUFFLE emitted table
     (``pages_per_block=8``, ``block_page_stride=8`` -- the
     ``minimax_m3_index_topk`` defaults).
 
