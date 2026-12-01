@@ -108,6 +108,7 @@ from .protocol import (
     BetaChatCompletionRequest,
     BetaCompletionRequest,
     ChatCompletionRequest,
+    ChatCompletionResponse,
     CompletionRequest,
     ModelCard,
     ModelList,
@@ -217,6 +218,13 @@ DEFAULT_PORT = 8000
 # ============================================================================
 
 engine = None
+# `EncoderOnly` under --encoder-only, which builds no engine.
+encoder = None
+# --accept-ec-transfer-params: a chat request's `ec_transfer_params` names
+# where this prefill server reads its image embeddings. Off, they are dropped:
+# only a router that runs the encoder (ATOMesh) may set them.
+accept_ec_transfer_params = False
+_warned_ec_transfer_params = False
 tokenizer: AutoTokenizer | None = None
 # The tool-call format this model emits, resolved once at startup from its
 # chat template. `None` means none was recognised and tool calls, if any, are
@@ -709,6 +717,8 @@ def _validate_context_length(
 
 
 def _get_engine_config():
+    if encoder is not None:
+        return encoder.config
     config = getattr(engine, "config", None)
     if config is None:
         config = getattr(getattr(engine, "io_processor", None), "config", None)
@@ -924,6 +934,206 @@ async def _submit_engine_requests(seqs):
         raise
 
 
+# ---------------------------------------------------------------------------
+# P/D early handoff, negotiated per request.
+# ---------------------------------------------------------------------------
+# P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
+# receive (`chunked_receive`), and the router asks P for it per request
+# (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
+# answers at DP dispatch: an NDJSON body whose line 1 is the usual prefill
+# response with chunked-transfer metadata and whose line 2 is written when the
+# prefill ends, so the router holds P's load for the whole prefill and sees a
+# P failure after the early answer.
+EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
+EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
+# Wire version of `early_handoff` / `chunked_receive`.
+EARLY_HANDOFF_VERSION = 1
+_early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
+
+
+def _mooncake_connector(cfg, role: str) -> dict[str, Any] | None:
+    """This server's Mooncake connector config of `role`, or None."""
+    from atom.kv_transfer.disaggregation.pd_producer import iter_connector_configs
+
+    for sub, _ in iter_connector_configs(cfg.kv_transfer_config or {}):
+        if (
+            sub.get("kv_connector") == "mooncake"
+            and sub.get("kv_role", "kv_producer") == role
+        ):
+            return sub
+    return None
+
+
+def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
+    from atom.utils.network import get_ip
+
+    return producer_endpoint(
+        host=get_ip(),
+        handshake_port=sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT),
+        pp_size=cfg.pipeline_parallel_size,
+        block_size=cfg.kv_cache_block_size,
+        dcp_size=cfg.decode_context_parallel_size,
+    )
+
+
+def _early_handoff_endpoint() -> dict[str, Any] | None:
+    """This P's chunked-transfer endpoint when it can answer early, else None:
+    flag off, no Mooncake producer, multi-node DP, or a core manager that does
+    not learn the DP rank at dispatch (front-end workers, DisaggCoreManager)."""
+    if _early_handoff_endpoint_cache:
+        return _early_handoff_endpoint_cache[0]
+    endpoint = None
+    cfg = engine.config
+    if (
+        envs.ATOM_PD_EARLY_HANDOFF
+        and engine.core_mgr.reports_dp_rank
+        and not cfg.parallel_config.is_multinode_dp
+    ):
+        sub = _mooncake_connector(cfg, "kv_producer")
+        if sub is not None:
+            endpoint = _mooncake_producer_endpoint(cfg, sub)
+            endpoint["tp_size"] = cfg.tensor_parallel_size
+    _early_handoff_endpoint_cache.append(endpoint)
+    return endpoint
+
+
+def chunked_receive_capability(cfg) -> dict[str, Any]:
+    """What this server declares it can receive as a chunked-transfer D.
+
+    `accepts` covers the constraints that depend on D alone; the router adds
+    the one that depends on the pair (D TP a multiple of P TP). Only the DCP
+    clause is shared with the receive's own refusal
+    (`_per_request_state_under_dcp`, in `_validate_chunked_receive`); the PP
+    rule is checked there in `chunked_topology_supported`'s form and the TP
+    rule is restated in the router (`atom.rs`), so those are kept alike by
+    hand.
+    """
+    reason = None
+    if _mooncake_connector(cfg, "kv_consumer") is None:
+        reason = "no Mooncake consumer connector"
+    elif cfg.pipeline_parallel_size != 1:
+        reason = "chunked P/D requires D PP=1"
+    elif _per_request_state_under_dcp(cfg):
+        reason = "chunked P/D does not send per-request state to a DCP decode"
+    return {
+        "version": EARLY_HANDOFF_VERSION,
+        "accepts": reason is None,
+        "tp_size": cfg.tensor_parallel_size,
+        "pp_size": cfg.pipeline_parallel_size,
+        "dcp_size": cfg.decode_context_parallel_size,
+        "reason": reason,
+    }
+
+
+def _per_request_state_under_dcp(cfg) -> bool:
+    # Not checkable at startup on P: P learns D's DCP only from a request.
+    return (
+        cfg.decode_context_parallel_size > 1
+        and cfg.hf_config.model_type
+        in InputOutputProcessor._per_req_cache_model_types()
+    )
+
+
+def _early_handoff_params(
+    kv_transfer_params: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """The chunked copy of a prefill leg whose router asked for early handoff,
+    or None to answer after the prefill as before."""
+    if (
+        not kv_transfer_params
+        or not kv_transfer_params.get("early_handoff")
+        or not kv_transfer_params.get("do_remote_decode")
+        or kv_transfer_params.get("do_remote_prefill")
+        or kv_transfer_params.get("chunked_transfer")
+        or _early_handoff_endpoint() is None
+    ):
+        return None
+    params = {k: v for k, v in kv_transfer_params.items() if k != "early_handoff"}
+    params.update(
+        chunked_transfer=True,
+        transfer_id=f"early-{uuid.uuid4().hex}",
+        # Lets the connector allocate before D's write request when P's pool
+        # provably keeps room (`_may_allocate_before_d`).
+        pd_early_handoff=True,
+    )
+    return params
+
+
+def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
+    """What the router relays to D: P's endpoint, the transfer and the DP rank
+    (`dp_rank`, renamed to `remote_dp_rank` by the relay). No first token: D
+    takes it, and the drafts, from the transfer's final handoff."""
+    return {
+        **_early_handoff_endpoint(),
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "chunked_transfer": True,
+        "transfer_id": transfer_id,
+        "dp_rank": dp_rank,
+    }
+
+
+def _prefill_succeeded(finish_reason: str | None) -> bool:
+    """Whether a finished prefill leg handed its KV off (see
+    `produced_no_handoff`, whose leave reason the engine reports)."""
+    reason = finish_reason or ""
+    return bool(reason) and not (
+        reason == "aborted"
+        or reason.startswith("unschedulable")
+        or reason.endswith("_error")
+    )
+
+
+class _EarlyPrefill:
+    """A prefill whose HTTP answer left at dispatch, until the engine ends it."""
+
+    def __init__(self, seq, token_queue: asyncio.Queue):
+        self.seq = seq
+        self.task = asyncio.create_task(self._drain(token_queue))
+
+    async def _drain(self, token_queue: asyncio.Queue) -> dict[str, Any]:
+        try:
+            while True:
+                item = await token_queue.get()
+                if item.get("finished", False):
+                    reason = item.get("finish_reason")
+                    return {"ok": _prefill_succeeded(reason), "finish_reason": reason}
+        finally:
+            engine.io_processor.requests.pop(self.seq.id, None)
+
+    def abort(self) -> None:
+        """The router gave up on this request: stop computing it."""
+        if not self.task.done():
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(self.seq.id)
+            self.task.cancel()
+
+
+def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
+    """The JSON answer, or for an early-handoff prefill the two-line NDJSON
+    answer (line 1 now, line 2 when the prefill ends)."""
+    early = final_output.get("_early_prefill")
+    if early is None:
+        return JSONResponse(content=body)
+
+    async def lines():
+        try:
+            yield json.dumps(body, separators=(",", ":")) + "\n"
+            done = await asyncio.shield(early.task)
+            yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
+        except BaseException:
+            # The router disconnected (D failed, or its client left), or the
+            # drain failed: nobody will read this prefill.
+            early.abort()
+            raise
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={EARLY_HANDOFF_HEADER: "1"},
+    )
+
+
 async def generate_async(
     prompt_or_tokens: str | list[int] | PrefixEncoding,
     sampling_params: SamplingParams,
@@ -985,6 +1195,10 @@ async def generate_async(
             dp_parent_session_id=dp_parent_session_id,
         )
 
+    early_params = _early_handoff_params(kv_transfer_params)
+    if early_params is not None:
+        kv_transfer_params = early_params
+
     seq = await loop.run_in_executor(None, do_preprocess)
     try:
         _validate_sequence_context_length(seq, sampling_params)
@@ -992,6 +1206,43 @@ async def generate_async(
         engine.io_processor.requests.pop(seq.id, None)
         raise
     await _submit_engine_requests([seq])
+
+    if early_params is not None:
+        dp_rank = seq.pd_routed_dp_rank
+        if dp_rank is None:
+            # Admission happened somewhere that does not report the rank, so
+            # no D could find this source. Fail closed instead of stranding P.
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+            engine.io_processor.requests.pop(seq.id, None)
+            raise RuntimeError("P/D early handoff: DP rank unknown at dispatch")
+        response = {
+            "text": "",
+            "token_ids": new_token_ids(),
+            "logprobs": [] if sampling_params.logprobs else None,
+            "finish_reason": "length",
+            "num_tokens_input": seq.num_prompt_tokens,
+            "num_tokens_output": 0,
+            "ttft": 0.0,
+            "tpot": 0.0,
+            "latency": time.time() - started_at,
+            "num_cached_tokens": 0,
+            "kv_transfer_output_meta_info": _early_handoff_answer(
+                early_params["transfer_id"], int(dp_rank)
+            ),
+            # Read by `_nonstream_response`; no response builder copies it.
+            "_early_prefill": _EarlyPrefill(seq, token_queue),
+        }
+        if return_token_ids:
+            response["prompt_token_ids"] = list(seq.prompt_token_ids)
+        logger.debug(
+            "PD early handoff: request %s transfer %s answered at DP rank %d",
+            request_id,
+            early_params["transfer_id"],
+            dp_rank,
+        )
+        yield response
+        return
 
     _finished_ok = False
     try:
@@ -1375,13 +1626,9 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
             status_code=400,
             detail="Chunked P/D requires D PP=1 and D TP a multiple of positive P TP",
         )
-    # Not checkable at startup: chunked transfer is P's setting, and P learns
-    # D's DCP only from a request.
-    if (
-        cfg.decode_context_parallel_size > 1
-        and cfg.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
-    ):
+    # D declares this clause in /kv_transfer_info through the same predicate
+    # (`chunked_receive_capability`), so a negotiating router never sends it.
+    if _per_request_state_under_dcp(cfg):
         raise HTTPException(
             status_code=400,
             detail="Chunked P/D does not send per-request state to a DCP decode",
@@ -1909,6 +2156,8 @@ async def lifespan(app: FastAPI):
         try:
             if engine is not None:
                 engine.close()
+            if encoder is not None:
+                encoder.close()
         finally:
             try:
                 # After the engine: its output threads flush into the hub.
@@ -1945,6 +2194,35 @@ def _engine_route(path: str, **kwargs):
 async def _publish_frontend_stats_once() -> None:
     board, index = _frontend_stats
     board.publish(index, oldest_waiting_since())
+
+
+# What an encoder-only server answers; every other route needs the engine.
+_ENCODER_ONLY_ROUTES = frozenset(
+    (
+        "/v1/chat/completions",
+        "/beta/chat/completions",
+        "/v1/models",
+        "/health",
+        "/metrics",
+    )
+)
+
+
+@app.middleware("http")
+async def _refuse_engine_routes_without_engine(request: Request, call_next):
+    """Under --encoder-only, refuse the routes the absent engine would serve."""
+    if encoder is None or request.url.path in _ENCODER_ONLY_ROUTES:
+        return await call_next(request)
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "message": f"an encoder-only server does not serve {request.url.path}",
+                "type": "invalid_request_error",
+                "code": 400,
+            }
+        },
+    )
 
 
 @app.middleware("http")
@@ -2393,6 +2671,8 @@ async def _chat_completions(
         is_multimodal = has_media and not (
             pretokenized is not None and leaves_media_on_prefill(kv_transfer_params)
         )
+        if encoder is not None and not is_multimodal:
+            raise ValueError("an encoder-only server takes image requests only")
         # ATOM_PROMPT_IDS_B64 on a P/D prefill leg: the caller sent these ids
         # itself, and the PD router forwards that same field to decode.
         # Echoing them as a JSON list would have the router carry a second
@@ -2425,6 +2705,17 @@ async def _chat_completions(
                 merged_kwargs,
                 request.tools,
             )
+            if encoder is not None:
+                return await _encoder_only_response(
+                    request_id, len(prompt_or_tokens), multimodal_data
+                )
+            if request.ec_transfer_params is not None:
+                if accept_ec_transfer_params:
+                    # The prefill encode reads these rows instead of running
+                    # the tower.
+                    multimodal_data["ec_transfer_params"] = request.ec_transfer_params
+                else:
+                    _warn_ec_transfer_params_dropped()
         elif pretokenized is not None:
             # Reuse prefill IDs to skip template rendering and tokenization.
             prompt_or_tokens = pretokenized
@@ -2537,6 +2828,7 @@ async def _chat_completions(
             )
 
         # Non-streaming
+        final_output: dict[str, Any] = {}
         if is_multimodal and effective_n > 1:
             outputs = await _race_disconnect(
                 generate_async_fanout(
@@ -2662,7 +2954,7 @@ async def _chat_completions(
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.
-        return JSONResponse(content=resp.model_dump(mode="json"))
+        return _nonstream_response(resp.model_dump(mode="json"), final_output)
 
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
@@ -2678,6 +2970,53 @@ async def _chat_completions(
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+def _warn_ec_transfer_params_dropped() -> None:
+    global _warned_ec_transfer_params
+    if not _warned_ec_transfer_params:
+        _warned_ec_transfer_params = True
+        logger.warning(
+            "Dropping ec_transfer_params: start the server with "
+            "--accept-ec-transfer-params to read image embeddings from an "
+            "encoder server"
+        )
+
+
+async def _encoder_only_response(
+    request_id: str, num_prompt_tokens: int, multimodal_data: dict[str, Any]
+) -> JSONResponse:
+    """No choices: where the prefill server reads the image embeddings."""
+    from atom.ec_transfer import EcStoreFull
+
+    try:
+        params = await encoder.encode(multimodal_data)
+    except EcStoreFull as e:
+        # The router sends the request on without these, and prefill encodes.
+        logger.warning("Embedding pool full for %s: %s", request_id, e)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": str(e),
+                    "type": "internal_server_error",
+                    "code": 503,
+                }
+            },
+        )
+    resp = ChatCompletionResponse(
+        id=request_id,
+        created=int(time.time()),
+        model=model_name,
+        choices=[],
+        usage={
+            "prompt_tokens": num_prompt_tokens,
+            "completion_tokens": 0,
+            "total_tokens": num_prompt_tokens,
+        },
+        ec_transfer_params=params,
+    )
+    return JSONResponse(content=resp.model_dump(mode="json", exclude_none=True))
 
 
 @app.post("/v1/completions")
@@ -2910,6 +3249,7 @@ async def _completions(
             )
 
         # Non-streaming
+        final_output: dict[str, Any] = {}
         if max_tokens == 0:
             output = await _zero_token_output(request, prompt_or_tokens)
             resp = (
@@ -2960,7 +3300,7 @@ async def _completions(
                 request_id, model_name, final_output, echo=echo
             )
         _log_request_model("response", request_id, resp)
-        return JSONResponse(content=resp.model_dump(mode="json"))
+        return _nonstream_response(resp.model_dump(mode="json"), final_output)
 
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
@@ -3747,6 +4087,8 @@ async def list_models():
 @_engine_route("/health")
 async def health():
     """Report readiness of all engine workers, not just the HTTP process."""
+    if encoder is not None:
+        return {"status": "ok"}
     if engine is None or not engine.core_mgr.is_healthy():
         raise HTTPException(status_code=503, detail="Engine workers unavailable")
     dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
@@ -3851,23 +4193,16 @@ async def kv_transfer_info():
         "kv_role": kv_role,
         "handshake_port": handshake_port,
     }
-    from atom.kv_transfer.disaggregation.pd_producer import iter_connector_configs
-    from atom.utils.network import get_ip
-
-    for sub, _ in iter_connector_configs(kv_cfg):
-        if (
-            sub.get("kv_connector") == "mooncake"
-            and sub.get("kv_role", "kv_producer") == "kv_producer"
-            and sub.get("enable_chunked_transfer", False)
-        ):
-            info["chunked_transfer"] = producer_endpoint(
-                host=get_ip(),
-                handshake_port=sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT),
-                pp_size=cfg.pipeline_parallel_size,
-                block_size=cfg.kv_cache_block_size,
-                dcp_size=cfg.decode_context_parallel_size,
-            )
-            break
+    producer = _mooncake_connector(cfg, "kv_producer")
+    if producer is not None and producer.get("enable_chunked_transfer", False):
+        # Router-chunked mode: the router dispatches P and D concurrently.
+        info["chunked_transfer"] = _mooncake_producer_endpoint(cfg, producer)
+    elif _early_handoff_endpoint() is not None:
+        # Router-chunked mode takes precedence; otherwise the router may ask
+        # this P for early handoff per request, for a D that can receive it.
+        info["early_handoff"] = {"version": EARLY_HANDOFF_VERSION}
+    if kv_role == "kv_consumer":
+        info["chunked_receive"] = chunked_receive_capability(cfg)
     return info
 
 
@@ -3963,7 +4298,7 @@ async def set_offload_lookups(raw_request: Request):
 
 def main():
     """Main entry point for the server."""
-    global engine
+    global engine, encoder
 
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)
@@ -4036,6 +4371,17 @@ def main():
         ),
     )
     parser.add_argument(
+        "--accept-ec-transfer-params",
+        action="store_true",
+        help=(
+            "Read a chat request's image embeddings from the encoder server its "
+            "ec_transfer_params name (E/P/D prefill). Set it only where clients "
+            "cannot reach this server except through a router that runs the "
+            "encoder and replaces any client-sent ec_transfer_params (ATOMesh); "
+            "without it they are dropped and this server encodes images itself."
+        ),
+    )
+    parser.add_argument(
         "--request-log",
         type=str,
         default=None,
@@ -4057,8 +4403,16 @@ def main():
 
     _setup_frontend(args)
 
-    logger.info(f"Initializing engine with model {args.model}...")
     engine_args = EngineArgs.from_cli_args(args)
+    if engine_args.encoder_only:
+        if args.api_server_count > 1:
+            parser.error("--encoder-only serves from one process")
+        logger.info(f"Initializing the vision encoder of {args.model}...")
+        _setup_reasoning_and_tools(args)
+        encoder = engine_args.create_encoder()
+        _serve(args)
+        return
+    logger.info(f"Initializing engine with model {args.model}...")
     # Remote DP nodes block inside engine startup and never run the API loop.
     # Expose their local mmap metrics on the same configured HTTP port.
     dp_rank = (
@@ -4097,7 +4451,8 @@ def _setup_frontend(args) -> None:
     """Request log, tokenizer, chat template and model name: everything a
     front end needs before the engine exists (shared with front-end workers)."""
     global tokenizer, model_name, default_chat_template_kwargs, _request_logger
-    global custom_message_encoder, fim_format
+    global custom_message_encoder, fim_format, accept_ec_transfer_params
+    accept_ec_transfer_params = getattr(args, "accept_ec_transfer_params", False)
     if args.request_log:
         _request_logger = logging.getLogger("atom.request_log")
         _request_logger.setLevel(logging.INFO)
@@ -4230,6 +4585,66 @@ def _setup_stream_dispatch(args) -> None:
     )
 
 
+def _find_jemalloc() -> str | None:
+    """jemalloc's soname if the dynamic linker can find it, else None.
+
+    LD_PRELOAD takes a soname and resolves it like any other library, so no
+    distro-specific paths are needed.
+    """
+    import ctypes.util
+
+    return ctypes.util.find_library("jemalloc")
+
+
+def _loaded_allocator(maps_path="/proc/self/maps") -> str:
+    """The malloc this process actually runs on: ld.so only warns when an
+    LD_PRELOAD entry fails to load and goes on with glibc malloc."""
+    try:
+        with open(maps_path) as maps:
+            for line in maps:
+                if "jemalloc" in line:
+                    return line.split()[-1]
+    except OSError:
+        pass
+    return "glibc malloc"
+
+
+@contextlib.contextmanager
+def _frontend_allocator_env():
+    """Run the front-end workers on jemalloc.
+
+    Each front-end worker tokenizes and renders very long prompts on many
+    threads (default executor + the tokenizers' rayon pool). With glibc malloc
+    every thread gets its own arena and the freed memory stays there, so a
+    worker's RSS keeps growing for hours. jemalloc returns freed pages to the
+    OS and keeps the thread count (and so the tokenizer parallelism) unchanged.
+
+    LD_PRELOAD is only set while the workers are spawned; this process and the
+    engine processes (started before) keep their allocator. Without jemalloc on
+    the host the workers fall back to glibc malloc with one warning.
+    """
+    old = os.environ.get("LD_PRELOAD")
+    if old is not None and "jemalloc" in old:
+        yield old
+        return
+    lib = _find_jemalloc()
+    if lib is None:
+        logger.warning(
+            "libjemalloc.so.2 not found; front-end workers use glibc malloc "
+            "(their memory grows on long runs; install libjemalloc2 to avoid it)"
+        )
+        yield None
+        return
+    os.environ["LD_PRELOAD"] = f"{lib}:{old}" if old else lib
+    try:
+        yield lib
+    finally:
+        if old is None:
+            os.environ.pop("LD_PRELOAD", None)
+        else:
+            os.environ["LD_PRELOAD"] = old
+
+
 def _start_frontend_workers(args) -> None:
     """--api-server-count > 1: start the hub and spawn the front-end workers,
     which take over the public port. This process then serves management
@@ -4252,15 +4667,21 @@ def _start_frontend_workers(args) -> None:
     )
     ctx = multiprocessing.get_context("spawn")
     processes = []
-    for index in range(args.api_server_count):
-        proc = ctx.Process(
-            target=_frontend_worker_main,
-            args=(args, engine.config, hub.connection_info(index), os.getpid()),
-            name=f"ATOM-APIServer-{index}",
-            daemon=True,
-        )
-        proc.start()
-        processes.append(proc)
+    with _frontend_allocator_env() as allocator:
+        for index in range(args.api_server_count):
+            proc = ctx.Process(
+                target=_frontend_worker_main,
+                args=(args, engine.config, hub.connection_info(index), os.getpid()),
+                name=f"ATOM-APIServer-{index}",
+                daemon=True,
+            )
+            proc.start()
+            processes.append(proc)
+    logger.info(
+        "Front-end workers %s spawned with LD_PRELOAD allocator %s",
+        [proc.pid for proc in processes],
+        allocator or "none",
+    )
     try:
         hub.wait_for_workers(processes)
     except RuntimeError:
@@ -4318,10 +4739,11 @@ def _frontend_worker_main(args, config, info, parent_pid) -> None:
         timeout_keep_alive=args.timeout_keep_alive,
     )
     logger.info(
-        "Front-end worker %d serving %s:%s",
+        "Front-end worker %d serving %s:%s on %s",
         info["index"],
         args.host,
         args.server_port,
+        _loaded_allocator(),
     )
     uvicorn.Server(uv_config).run(sockets=[listener])
 
@@ -4347,7 +4769,7 @@ def _serve(args) -> None:
 
     def _sigint_handler(signum, frame):
         logger.info("Received SIGINT, shutting down engine...")
-        engine.close()
+        (encoder or engine).close()
         import psutil
 
         try:

@@ -2187,7 +2187,18 @@ class EPLBManager:
         physical_load = self.monitor.dump_global_physical_load()
         if physical_load is None:
             return
-        if not self._need_rebalance(physical_load):
+        # One host readback for both the balancedness and the has-load flag.
+        balancedness, has_load = self._compute_balancedness_stats(physical_load)
+        # The window holds no real (non-dummy pure-prefill) load, e.g. only
+        # warm-up/dummy steps ran: a plan from zeros is meaningless, and with
+        # ATOM_EPLB_MAX_REBALANCES it would freeze that placement for good.
+        # Skip without counting and without recording its balancedness. The
+        # flag comes from the all-reduced load, so every rank agrees.
+        if not has_load:
+            logger.info("EPLB gate @interval: window has no load -> SKIP")
+            return
+        self._last_balancedness = balancedness
+        if not self._balancedness_needs_rebalance(balancedness):
             return
         yield from self._execute_rebalance()
 
@@ -2341,6 +2352,9 @@ class EPLBManager:
 
     def _need_rebalance(self, physical_load: torch.Tensor) -> bool:
         balancedness = self._compute_balancedness_and_update(physical_load)
+        return self._balancedness_needs_rebalance(balancedness)
+
+    def _balancedness_needs_rebalance(self, balancedness: float) -> bool:
         if balancedness >= self.rebalance_min_balancedness:
             logger.info(
                 "EPLB gate @interval: balancedness=%.3f >= threshold=%.3f -> SKIP",
@@ -2361,6 +2375,15 @@ class EPLBManager:
         return balancedness
 
     def _compute_balancedness(self, physical_load: torch.Tensor) -> float:
+        return self._compute_balancedness_stats(physical_load)[0]
+
+    def _compute_balancedness_stats(
+        self, physical_load: torch.Tensor
+    ) -> tuple[float, bool]:
+        """Return (balancedness, has_load) of the window with ONE host readback.
+
+        has_load: whether the (globally reduced) window holds any load at all.
+        """
         # Per-GPU balancedness of the live placement on THIS window, from the
         # MEASURED per-physical-slot load: sum each GPU's contiguous slot block
         # into a per-(layer, GPU) load, take per-layer mean/max over GPUs, then
@@ -2374,16 +2397,28 @@ class EPLBManager:
         meta = self.live_metadata
         ep = int(meta.ep_size) if meta is not None else 0
         if ep <= 0 or num_p % ep != 0:
-            return 0.0
+            # No per-GPU view: balancedness 0.0 (always rebalance a loaded
+            # window); only the has-load flag needs the device.
+            return 0.0, bool((load_f != 0).any().item())
         perg = load_f.view(num_l, ep, num_p // ep).sum(dim=2)
         per_layer_max = perg.max(dim=1).values
         per_layer_mean = perg.mean(dim=1)
-        per_layer_bal = torch.ones_like(per_layer_mean)
         nonzero = per_layer_max > 0
-        per_layer_bal[nonzero] = per_layer_mean[nonzero] / per_layer_max[nonzero]
+        # torch.where with a safe denominator, not boolean indexing: no
+        # data-dependent shape, so no implicit sync before the readback below.
+        safe_max = torch.where(nonzero, per_layer_max, torch.ones_like(per_layer_max))
+        per_layer_bal = torch.where(
+            nonzero, per_layer_mean / safe_max, torch.ones_like(per_layer_mean)
+        )
         if self.rebalance_balancedness_agg == "mean":
-            return float(per_layer_bal.mean().item())
-        return float(per_layer_bal.min().item())
+            balancedness = per_layer_bal.mean()
+        else:
+            balancedness = per_layer_bal.min()
+        has_load = nonzero.any()
+        balancedness_value, has_load_value = (
+            torch.stack((balancedness, has_load.to(balancedness.dtype))).cpu().tolist()
+        )
+        return float(balancedness_value), bool(has_load_value)
 
 
 def get_eplb_manager(
