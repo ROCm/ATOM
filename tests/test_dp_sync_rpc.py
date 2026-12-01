@@ -92,12 +92,12 @@ def test_a_dp_sync_command_of_any_kind_waits_and_a_plain_one_runs_at_once():
     ran = []
     handler._execute_utility_command = lambda cmd, args: ran.append(cmd)
     pending = queue.Queue()
-    pending.put_nowait(("clear_kv_cache", {}))
-    pending.put_nowait(("resume_memory", _args(1)))
+    pending.put_nowait(("get_weight_sync_status", {}))
+    pending.put_nowait(("get_weight_sync_status", _args(1)))
 
     handler.process_queue(pending, rank.engine)
 
-    assert ran == ["clear_kv_cache"]
+    assert ran == ["get_weight_sync_status"]
     assert rank.numbers() == [1]
 
 
@@ -109,9 +109,9 @@ def test_a_deferred_command_runs_through_the_whole_command_path_not_deferred_aga
     rank.engine._has_pending_utility = False
     rank.engine.defer_to_dp_round = lambda cmd, args: seen.append("deferred again")
 
-    handler.run_deferred(rank.engine, "resume_memory", _args(1))
+    handler.run_deferred(rank.engine, "get_weight_sync_status", _args(1))
 
-    assert seen == [("resume_memory", False)]
+    assert seen == [("get_weight_sync_status", False)]
     assert rank.engine._has_pending_utility is False, "the flag of the real queue is kept"
 
 
