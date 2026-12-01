@@ -40,12 +40,16 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import moe_plan as MP
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, e8m0_of, handoff, inv_pow2, rsq
 
 H, I, TOPK, NE, CTAS = D.HID, D.MOE_I, D.TOPK, D.EXPERTS, D.CTAS
-UGU, NUG, DNU, NDN = 160, 18, 5, 320
+UGU, NUG, DNU, NDN = 160, I // 32, D.MOE_IPAD // 128, H // 16   # UG groups (32 cols) a rank, the down's K units (128, padded), its 16-col output tiles
+assert I % 32 == 0 and D.MOE_IPAD % 128 == 0 and H % 16 == 0
+KCODES = 4 * DNU   # e8m0 codes a MID row (a 32-col block each; the blocks past NUG: the K pad)
+SHW = I // 2   # bf16-pair words a row of the shared act (4 a 16-row tile: 4 SHT)
 # the production routed-expert tensors (bytes): a 16-row tile, a 32-row scale super-row, an expert
 IP = D.MOE_IPAD                             # I = 576 padded, as the production MoE stores its experts
 W13_TS, W13_KC, W13_E, S13_E = 16 * H // 2, H // 128 * 128, 2 * IP * H // 2, 2 * IP * H // 32
 W2_TS, W2_KC, W2_E, S2_E = 16 * IP // 2, IP // 128 * 128, H * IP // 2, H * IP // 32
-MAXTOK, MROW, CROW, KMID = 16, 640, 32, 640
+MAXTOK, MROW, CROW, KMID = 16, IP, 32, IP   # (the down's K, padded: a MID row's fp8 bytes)
+assert KCODES <= CROW
 DUG = 16                                   # A units in flight (UG)
 MSLOT = 3                                  # experts a CTA stages for the down
 F32, I32, I64, BF16 = fx.Float32, fx.Int32, fx.Int64, fx.BFloat16
@@ -60,7 +64,7 @@ O_UNI = O_LST + NEX * MAXTOK * 4           # int[NEX]
 O_NUNI = O_UNI + NEX * 4                   # int
 O_MQ = O_NUNI + 16                         # fp8 [MSLOT][16][KMID]
 O_MQS = O_MQ + MSLOT * MAXTOK * KMID       # int [MSLOT][16][5] (4 codes a K step)
-O_WTS = O_MQS + MSLOT * MAXTOK * 5 * 4     # f32 [288 + 48] route weights (then 1.0 for the shared pseudo-picks) (LDS: a global load in the down loop would
+O_WTS = O_MQS + MSLOT * MAXTOK * DNU * 4     # f32 [288 + 48] route weights (then 1.0 for the shared pseudo-picks) (LDS: a global load in the down loop would
                                            # wait, by the in-order loadcnt, for the prefetched weights)
 O_VEXP = O_WTS + (288 + 48) * 4           # int[NOV]: an overflow chunk's routed expert
 O_VBASE = O_VEXP + 16 * 4                  # int[NE]: the expert's first overflow chunk
@@ -732,6 +736,15 @@ def ug_routed_tile(c, U):
 
 
 
+def _pad_codes(crow):
+    """The down's K pad codes (blocks NUG .. KCODES - 1) of a MID row's code bytes at crow: 1 (zero data). A plain helper."""
+    if KCODES - NUG == 2:   # (TP4: blocks 18, 19 as one 16-bit store)
+        _stx(crow + i64(NUG), I32(0x0101).to(fx.Int16))
+    else:
+        for k in range(NUG, KCODES):
+            _stx(crow + i64(k), I32(1).to(fx.Int8))
+
+
 @ASTRewriter.transform
 def ug_epilogue(c, ui, g, n, acc):
     """UG unit epilogue: silu(gate) * up -> MXFP8 MID row (token l) of scratch slot ui, cols 32 g .. 32 g + 31."""
@@ -757,9 +770,9 @@ def ug_epilogue(c, ui, g, n, acc):
         _stx(crow + i64(g), code.to(fx.Int8))
         if g == NUG - 1:   # the K pad of the down: cols 576..639 zero, codes 18, 19 = 1
             zv = fx.Vector.from_elements([I32(0)] * 4, I32)
-            for k in range_constexpr(4):
+            for k in range_constexpr((IP - I) // 16):
                 _stx(mrow + i64(I + 16 * k), zv)
-            _stx(crow + i64(18), I32(0x0101).to(fx.Int16))
+            _pad_codes(crow)
 
 
 @ASTRewriter.transform
@@ -786,9 +799,9 @@ def ug_epi_w(c, ui, g, n, x, amx, q):
             _stx(crow + i64(g), code.to(fx.Int8))
             if g == NUG - 1:   # the K pad of the down: cols 576..639 zero, codes 18, 19 = 1
                 zv = fx.Vector.from_elements([I32(0)] * 4, I32)
-                for k in range_constexpr(4):
+                for k in range_constexpr((IP - I) // 16):
                     _stx(mrow + i64(I + 16 * k), zv)
-                _stx(crow + i64(18), I32(0x0101).to(fx.Int16))
+                _pad_codes(crow)
 
 
 @ASTRewriter.transform
@@ -923,10 +936,10 @@ def moe_dn_stage(c):
             v = hx.gload(c["mid8"] + (i64(ui) * MAXTOK + i64(tok)) * MROW + i64(cc * 16), I32, 4)
             m = (tok < n).select(I32(-1), I32(0))
             pend.append((sm + O_MQ + (sl * MAXTOK + tok) * KMID + cc * 16, v, m))
-        tok = fx.min(t, I32(MAXTOK * 5 - 1)) // 5
-        cc = fx.min(t, I32(MAXTOK * 5 - 1)) % 5
+        tok = fx.min(t, I32(MAXTOK * DNU - 1)) // DNU
+        cc = fx.min(t, I32(MAXTOK * DNU - 1)) % DNU
         cv = hx.gload(c["midc"] + (i64(ui) * MAXTOK + i64(tok)) * CROW + i64(cc * 4), I32)
-        pend.append((sm + O_MQS + ((sl * MAXTOK + tok) * 5 + cc) * 4, cv, (tok < n)))
+        pend.append((sm + O_MQS + ((sl * MAXTOK + tok) * DNU + cc) * 4, cv, (tok < n)))
     for (dst, v, m) in pend:
         if fx.const_expr(isinstance(v, fx.Vector)):
             hx.lstore(dst, fx.Vector.from_elements([v[j] & m for j in range(4)], I32), align=16)
@@ -959,7 +972,7 @@ def moe_dn(c):
     def bset(ui):
         sl = ui - x0
         mrow = sm + O_MQ + (sl * MAXTOK + tl) * KMID
-        return [(ldb_l(mrow, ks, l), hx.lload(sm + O_MQS + ((sl * MAXTOK + tl) * 5 + ks) * 4, I32)) for ks in range(DNU)]
+        return [(ldb_l(mrow, ks, l), hx.lload(sm + O_MQS + ((sl * MAXTOK + tl) * DNU + ks) * 4, I32)) for ks in range(DNU)]
 
     def loads(inf):
         tile, ui, tt, e = inf
@@ -1105,7 +1118,7 @@ DNPD = 3                           # routed down tiles in flight a wave (2: with
 DNPRE = 2                          # (dnpre, gradient) K units of the last in-flight tile issued before the MID wait (DNU: all), the rest after it
 TP_TG = 40960
 KB = 8                             # UG K steps in flight a wave
-SHT, SHT_MAX = 4 * NUG, 5          # the shared UG's 72 16-row tiles (8 gate + 8 up rows = 8 MID cols); tiles a shared CTA (4, 5)
+SHT, SHT_MAX = 4 * NUG, -(-4 * NUG // NSC)          # the shared UG's 72 16-row tiles (8 gate + 8 up rows = 8 MID cols); tiles a shared CTA (4, 5)
 SHACT = 16384                      # the rows' shared act LL words [TR][288] (bf16 pairs) past the MoE flags (mflag + SHACT)
 SHA_R, SHA_NB, SHA_SL = 4096, 8, 2304   # (shA) the shared UG's async A rings past c["sm"]: 8 waves x SHA_NB slots
 assert SHA_R + 8 * SHA_NB * SHA_SL <= 160000
@@ -1233,7 +1246,7 @@ def dn_row(c, s):
                     lds_tag_wait(sm + DFL + wr * 4, c["mtag"])
             else:
                 mid_ll(c, mid_row(c, ui, pos), l, pal)
-            B = [(ldb_l(pal, ks, l), hx.lload(pal + 640 + ks * 4, I32)) for ks in range(DNU)]
+            B = [(ldb_l(pal, ks, l), hx.lload(pal + MROW + ks * 4, I32)) for ks in range(DNU)]
         else:
             hx.get(c["mflag"] + i64(ui * NUG + fx.min(l, I32(NUG - 1))) * 8, c["mtag"], 7)
             mrow = c["mid8"] + i64(ui * MAXTOK + pos) * MROW
@@ -1262,7 +1275,7 @@ def dn_row(c, s):
                 lds_tag_wait(sm + DFL + KT * 4, c["mtag"])
         else:
             sh_act_q8(c, r, l, sm)
-        B = [(ldb_l(sm + SHAL, ks, l), hx.lload(sm + SHAL + 640 + ks * 4, I32)) for ks in range(DNU)]
+        B = [(ldb_l(sm + SHAL, ks, l), hx.lload(sm + SHAL + MROW + ks * 4, I32)) for ks in range(DNU)]
         for j in range(NT):
             ra = [lda8_l(sm + SHDL + ((j0 + j) * DNU + ks) * UNIT8, l) for ks in range(DNU)]
             acc = fx.Vector.filled(8, 0.0, F32)
@@ -1353,7 +1366,7 @@ def shared_ug(c, j, TR):
     rows, K steps 5 w .. 5 w + 4 a wave (each tile's 5-WMMA chain as before), the 8 wave partials summed in wave order
     (LDS), wave q the epilogue of tile q: silu_clamp (bf16-rounded) of token l's 8 cols -> 4 bf16 pair LL words
     c["shact"] [l][4 tp ..] (lanes l < TR). The down's shared wave makes the MXFP8 MID row from them (sh_act_q8)."""
-    assert SHACT + TR * 288 * 8 <= 36864   # (below the stage_Apub flags of the same 40 KB half, step.pub)
+    assert SHACT + TR * SHW * 8 <= 36864   # (below the stage_Apub flags of the same 40 KB half, step.pub)
     w, l, sm = c["w"], c["l"], c["sm"]
     tl = l % 16
     rowx = fx.min(tl, I32(TR - 1))
@@ -1424,12 +1437,12 @@ def shared_ug(c, j, TR):
             uv = gv.shuffle_xor(16, 32)
             x.append(silu_clamp(gv, uv))
         if l < TR:
-            a = c["shact"] + i64(l * 288 + (t0 + w) * 4) * 8
+            a = c["shact"] + i64(l * SHW + (t0 + w) * 4) * 8
             hx.put2(a, _pk_bf2(x[0], x[1]), _pk_bf2(x[2], x[3]), c["mtag"])
             hx.put2(a + i64(16), _pk_bf2(x[4], x[5]), _pk_bf2(x[6], x[7]), c["mtag"])
 
 
-PAL, PALW = 199168, 672             # (udir) LDS: a pick wave's MXFP8 MID row (fp8 [640], codes [20] at + 640), between SHAL and X8LO
+PAL, PALW = 199168, MROW + CROW             # (udir) LDS: a pick wave's MXFP8 MID row (fp8 [640], codes [20] at + 640), between SHAL and X8LO
 DFL = PAL + 6 * PALW                # (16-wave dn_row) LDS: a role's MID row in LDS, tagged (int [8])
 LTW = 1 << 20                       # its wait's s_sleep rounds cap (the main wave's own poll is bounded: POLL_TICKS)
 
@@ -1478,12 +1491,12 @@ def mid_ll(c, ad, l, dst):
                 bad = bad | (pg[k][1] != c["mtag"]).select(I32(1), I32(0))
         hx.lstore(dst + l * 32, fx.Vector.from_elements([pg[k][0] for k in range(4)], I32), align=16)
         hx.lstore(dst + l * 32 + 16, fx.Vector.from_elements([pg[k][0] for k in range(4, 8)], I32), align=16)
-        hx.lstore(dst + 640 + l, pg[8][0].to(fx.Int8))
-    if (l >= NUG) & (l < 20):
+        hx.lstore(dst + MROW + l, pg[8][0].to(fx.Int8))
+    if (l >= NUG) & (l < KCODES):
         zv = fx.Vector.from_elements([I32(0)] * 4, I32)
         hx.lstore(dst + l * 32, zv, align=16)
         hx.lstore(dst + l * 32 + 16, zv, align=16)
-        hx.lstore(dst + 640 + l, I32(1).to(fx.Int8))
+        hx.lstore(dst + MROW + l, I32(1).to(fx.Int8))
 
 
 @ASTRewriter.transform
@@ -1492,7 +1505,7 @@ def sh_act_q8(c, r, l, sm):
     then ug_epilogue's MXFP8 of the 32 values (same amax / e8m0 / cvt) -> LDS SHAL [32 l ..] + code SHAL + 640 + l;
     lanes 18, 19: the down's K pad (zeros, code 1)."""
     if l < NUG:
-        ad = c["shact"] + i64(r * 288 + l * 16) * 8
+        ad = c["shact"] + i64(r * SHW + l * 16) * 8
         t0 = hx.clock()
         pg = [hx.peek(ad + i64(8 * k)) for k in range(16)]
         bad = I32(0)
@@ -1516,12 +1529,12 @@ def sh_act_q8(c, r, l, sm):
         words = q8words(v, inv_pow2(code))
         hx.lstore(sm + SHAL + l * 32, fx.Vector.from_elements(words[:4], I32), align=16)
         hx.lstore(sm + SHAL + l * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-        hx.lstore(sm + SHAL + 640 + l, code.to(fx.Int8))
-    if (l >= NUG) & (l < 20):
+        hx.lstore(sm + SHAL + MROW + l, code.to(fx.Int8))
+    if (l >= NUG) & (l < KCODES):
         zv = fx.Vector.from_elements([I32(0)] * 4, I32)
         hx.lstore(sm + SHAL + l * 32, zv, align=16)
         hx.lstore(sm + SHAL + l * 32 + 16, zv, align=16)
-        hx.lstore(sm + SHAL + 640 + l, I32(1).to(fx.Int8))
+        hx.lstore(sm + SHAL + MROW + l, I32(1).to(fx.Int8))
 
 
 @ASTRewriter.transform
