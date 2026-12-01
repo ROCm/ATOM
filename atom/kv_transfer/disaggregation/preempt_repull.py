@@ -567,8 +567,17 @@ class PreemptRepull:
         )
 
     def note_failed_receive(self, seq: Any) -> None:
-        """A re-pulled receive failed; the scheduler recomputes the request."""
+        """A re-pulled receive failed; the scheduler recomputes the request.
+
+        Its transfer is over: drop the consumer's mapping here, on the
+        connector this re-pull holds, as `start` does. The scheduler reads no
+        repull-only member off its connector, which may be a forwarding shell
+        (offload, multi) that does not carry one.
+        """
         seq._repull_receive = None
+        forget = getattr(self.connector, "forget_transfer", None)
+        if callable(forget):
+            forget(seq)
         self.stats["recompute_receive_failed"] += 1
         logger.warning(
             "[repull] seq %s: the re-pulled receive failed; recomputing it [%s]",
