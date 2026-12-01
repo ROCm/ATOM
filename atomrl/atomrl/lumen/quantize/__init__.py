@@ -29,6 +29,7 @@ Usage::
 import logging
 import os as _os
 import re
+import threading
 
 import torch
 from torch import nn
@@ -59,6 +60,33 @@ from atomrl.lumen.quantize.scaling_manager import (
     GRAD_QUANT_TYPES,
     ScalingManager,
 )
+
+_shared_input_quant_cache = threading.local()
+
+
+def _shared_input_quant_get(group, input_tensor, *, consume: bool):
+    cache = getattr(_shared_input_quant_cache, "values", None)
+    if cache is None:
+        return None
+    entry = cache.get(group)
+    if entry is None:
+        return None
+    source, value = entry
+    if source is not input_tensor:
+        cache.pop(group, None)
+        return None
+    if consume:
+        cache.pop(group, None)
+    return value
+
+
+def _shared_input_quant_put(group, input_tensor, value) -> None:
+    cache = getattr(_shared_input_quant_cache, "values", None)
+    if cache is None:
+        cache = {}
+        _shared_input_quant_cache.values = cache
+    cache[group] = (input_tensor, value)
+
 
 __all__ = [
     "GRAD_QUANT_TYPES",
@@ -438,6 +466,37 @@ def _patch_linear_layers(
             module._quant_enabled = True
             module._quant_tensor_id = tensor_id
             module._quant_scaling_type = scaling_type
+            if _os.environ.get(
+                "LUMEN_SHARED_INPUT_QUANT", "0"
+            ) == "1" and scaling_type in ("dynamic", "blockwise2d"):
+                if name.endswith("self_attn.q_proj"):
+                    module._lumen_shared_quant = (
+                        (id(model), name.rsplit(".", 1)[0]),
+                        "put",
+                    )
+                elif name.endswith("self_attn.k_proj"):
+                    module._lumen_shared_quant = (
+                        (id(model), name.rsplit(".", 1)[0]),
+                        "get",
+                    )
+                elif name.endswith("self_attn.v_proj"):
+                    module._lumen_shared_quant = (
+                        (id(model), name.rsplit(".", 1)[0]),
+                        "pop",
+                    )
+                elif name.endswith("mlp.gate_proj"):
+                    module._lumen_shared_quant = (
+                        (id(model), name.rsplit(".", 1)[0]),
+                        "put",
+                    )
+                elif name.endswith("mlp.up_proj"):
+                    module._lumen_shared_quant = (
+                        (id(model), name.rsplit(".", 1)[0]),
+                        "pop",
+                    )
+                if hasattr(module, "_lumen_shared_quant"):
+                    module._lumen_shared_quant_puts = 0
+                    module._lumen_shared_quant_hits = 0
             # Decide frozen-weight caching NOW (before any FSDP wrap): PEFT has
             # already frozen the base weight, so requires_grad is reliable here.
             # Under FSDP the gathered view can falsely report requires_grad=True.
@@ -665,6 +724,7 @@ def _replace_forward(
     module._lumen_scaling_type = scaling_type
     module._lumen_fp8_dtype = fp8_dtype
     module._lumen_act_tensor_id = tensor_id.replace(".weight", ".activation")
+    module._lumen_quant_linear_calls = 0
 
     _delay_wgrad = getattr(module, "delay_wgrad", False)
     _deferred_wgrad = getattr(module, "_deferred_wgrad", None) if _delay_wgrad else None
@@ -702,6 +762,55 @@ def _replace_forward(
         def quant_forward(input_tensor, *args, **kwargs):
             from atomrl.lumen.ops.quantize.linear import quantized_linear
 
+            module._lumen_quant_linear_calls += 1
+            pre_quantized_input = None
+            shared_quant = getattr(module, "_lumen_shared_quant", None)
+            if shared_quant is not None and quantize_activation:
+                group, action = shared_quant
+                if action == "put":
+                    from atomrl.lumen.ops.quantize.linear import quantize_input
+
+                    input_2d = input_tensor.reshape(
+                        -1, input_tensor.shape[-1]
+                    ).contiguous()
+                    descriptor = quantize_input(
+                        input_2d,
+                        scaling_type,
+                        fp8_dtype,
+                        block_size,
+                        manager,
+                        _act_tensor_id,
+                    )
+                    pre_quantized_input = (descriptor.data, descriptor.scale)
+                    _shared_input_quant_put(
+                        group,
+                        input_tensor,
+                        pre_quantized_input,
+                    )
+                    module._lumen_shared_quant_puts += 1
+                else:
+                    pre_quantized_input = _shared_input_quant_get(
+                        group,
+                        input_tensor,
+                        consume=action == "pop",
+                    )
+                    if pre_quantized_input is not None:
+                        module._lumen_shared_quant_hits += 1
+
+            if _os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1":
+                from atomrl.lumen.models._swiglu_fp8_fuse import (
+                    pop_swiglu_fp8_cache,
+                )
+
+                cached = (
+                    pop_swiglu_fp8_cache(input_tensor)
+                    if quantize_activation and pre_quantized_input is None
+                    else None
+                )
+                if cached is not None:
+                    pre_quantized_input = (cached[0], cached[1])
+                    if cached[2] is not None:
+                        manager.update_amax_value(_act_tensor_id, cached[2])
             _maybe_cache_frozen_weight(module, scaling_type, fp8_dtype, block_size)
             w = module.weight
             _wcache = getattr(module, "_fp8_weight_data", None)
@@ -741,6 +850,7 @@ def _replace_forward(
                 fp8_weight_scale=_wscale,
                 pre_quantized_weight=_get_pre_quant_weight(),
                 activation_tensor_id=_act_tensor_id,
+                pre_quantized_input=pre_quantized_input,
             )
 
     else:
@@ -748,6 +858,7 @@ def _replace_forward(
         def quant_forward(input_tensor, *args, **kwargs):
             from atomrl.lumen.ops.quantize.linear import quantized_linear
 
+            module._lumen_quant_linear_calls += 1
             skip_bias_add = getattr(module, "skip_bias_add", False)
             bias = getattr(module, "bias", None)
             bias_for_gemm = None if skip_bias_add else bias

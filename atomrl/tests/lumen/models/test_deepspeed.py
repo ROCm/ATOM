@@ -1,0 +1,510 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""CPU contracts for the optional DeepSpeed integration."""
+
+import os
+import sys
+import types
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+from atomrl.lumen.config import LumenConfig
+from torch import nn
+
+
+def _ds_config(stage=2, **zero_kwargs):
+    return {
+        "bf16": {"enabled": True},
+        "zero_optimization": {"stage": stage, **zero_kwargs},
+    }
+
+
+def _args(**overrides):
+    values = {
+        "micro_batch_size": 2,
+        "gradient_accumulation_steps": 4,
+        "zero_stage": 2,
+        "max_grad_norm": 1.0,
+        "log_interval": 5,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_validate_accepts_supported_zero_stages(stage):
+    from atomrl.lumen.models.deepspeed import validate_deepspeed_quant_config
+
+    validate_deepspeed_quant_config(
+        LumenConfig(
+            format="fp8_e4m3",
+            scaling="none" if stage == 3 else "dynamic",
+        ),
+        _ds_config(stage),
+    )
+
+
+@pytest.mark.parametrize("stage", [0, 4])
+def test_validate_rejects_unvalidated_zero_stages(stage):
+    from atomrl.lumen.models.deepspeed import validate_deepspeed_quant_config
+
+    with pytest.raises(ValueError, match="ZeRO stages 1, 2, and 3"):
+        validate_deepspeed_quant_config(
+            LumenConfig(format="fp8_e4m3", scaling="dynamic"),
+            _ds_config(stage),
+        )
+
+
+def test_validate_rejects_offload_and_zero3_fp8():
+    from atomrl.lumen.models.deepspeed import validate_deepspeed_quant_config
+
+    with pytest.raises(ValueError, match="offload"):
+        validate_deepspeed_quant_config(
+            LumenConfig(scaling="dynamic"),
+            _ds_config(2, offload_optimizer={"device": "cpu"}),
+        )
+
+    with pytest.raises(ValueError, match="ZeRO-3.*BF16 only"):
+        validate_deepspeed_quant_config(
+            LumenConfig(format="fp8_e4m3", scaling="dynamic"),
+            _ds_config(3),
+        )
+
+
+def test_prepare_preserves_model_and_parameter_identity():
+    from atomrl.lumen.models.deepspeed import prepare_deepspeed_model
+
+    model = nn.Sequential(nn.Linear(4, 4))
+    parameter_ids = {name: id(param) for name, param in model.named_parameters()}
+    config = LumenConfig(scaling="none")
+    with patch.object(config, "enable", return_value=(None, model)):
+        manager, prepared = prepare_deepspeed_model(model, config, _ds_config())
+
+    assert manager is None
+    assert prepared is model
+    assert {
+        name: id(param) for name, param in model.named_parameters()
+    } == parameter_ids
+
+
+def test_prepare_rejects_parameter_replacement():
+    from atomrl.lumen.models.deepspeed import prepare_deepspeed_model
+
+    model = nn.Linear(4, 4)
+    config = LumenConfig(scaling="none")
+
+    def replace_parameter(module, **kwargs):
+        module.weight = nn.Parameter(module.weight.detach().clone())
+        return None, module
+
+    with (
+        patch.object(config, "enable", side_effect=replace_parameter),
+        pytest.raises(RuntimeError, match="Parameter identity"),
+    ):
+        prepare_deepspeed_model(model, config, _ds_config())
+
+
+def test_model_provider_uses_zero_init_for_stage3():
+    from atomrl.lumen.models.deepspeed import make_lumen_deepspeed_model_provider
+
+    entered = []
+
+    class ZeroInit:
+        def __init__(self, **kwargs):
+            entered.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_deepspeed = types.ModuleType("deepspeed")
+    fake_deepspeed.zero = SimpleNamespace(Init=ZeroInit)
+    model = nn.Linear(4, 4)
+    config = LumenConfig(scaling="none")
+    with (
+        patch.dict(sys.modules, {"deepspeed": fake_deepspeed}),
+        patch.object(config, "enable", return_value=(None, model)),
+    ):
+        provider = make_lumen_deepspeed_model_provider(
+            lambda: model,
+            config,
+            _ds_config(3),
+        )
+        _, prepared = provider()
+
+    assert prepared is model
+    assert entered[0]["config_dict_or_path"]["zero_optimization"]["stage"] == 3
+
+
+def test_build_config_calculates_global_batch_and_bf16():
+    from atomrl.lumen.models.deepspeed import build_deepspeed_config
+
+    config = build_deepspeed_config(_args(), world_size=8)
+
+    assert config["train_batch_size"] == 64
+    assert config["train_micro_batch_size_per_gpu"] == 2
+    assert config["gradient_accumulation_steps"] == 4
+    assert config["zero_optimization"]["stage"] == 2
+    assert config["bf16"]["enabled"] is True
+    assert config["fp16"]["enabled"] is False
+
+
+def test_initialize_passes_optimizer_scheduler_and_registers_hooks():
+    from atomrl.lumen.models.deepspeed import initialize_deepspeed
+
+    model = nn.Linear(4, 4)
+    optimizer = torch.optim.AdamW(model.parameters())
+    scheduler = MagicMock()
+    engine = SimpleNamespace(
+        data_parallel_group=None, optimizer=optimizer, module=model
+    )
+    initialize = MagicMock(return_value=(engine, optimizer, None, scheduler))
+    fake_deepspeed = types.ModuleType("deepspeed")
+    fake_deepspeed.initialize = initialize
+    manager = MagicMock()
+    manager.config.reduce_amax = False
+    manager.needs_optimizer_step_hook = True
+
+    with (
+        patch.dict(sys.modules, {"deepspeed": fake_deepspeed}),
+        patch(
+            "atomrl.lumen.models.deepspeed.dist.is_initialized",
+            return_value=False,
+        ),
+    ):
+        result = initialize_deepspeed(
+            model,
+            _args(),
+            optimizer=optimizer,
+            scheduler=scheduler,
+            manager=manager,
+        )
+
+    assert result == (engine, optimizer, scheduler)
+    assert initialize.call_args.kwargs["optimizer"] is optimizer
+    assert initialize.call_args.kwargs["lr_scheduler"] is scheduler
+    manager.register_fp8_optimizer_hook.assert_called_once_with(optimizer)
+
+
+def test_hf_mlp_patch_preserves_parameters_and_matches_reference():
+    class LlamaMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(4, 8, bias=False)
+            self.up_proj = nn.Linear(4, 8, bias=False)
+            self.down_proj = nn.Linear(8, 4, bias=False)
+            self.act_fn = torch.nn.functional.silu
+
+        def forward(self, hidden_states):
+            return self.down_proj(
+                self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
+            )
+
+    model = LlamaMLP()
+    inputs = torch.randn(2, 3, 4)
+    expected = model(inputs)
+    parameter_ids = [id(param) for param in model.parameters()]
+
+    activation = types.ModuleType("aiter.ops.triton.fusions.activation")
+    activation.fused_silu_mul = MagicMock()
+    activation.silu_and_mul_backward = MagicMock()
+    with patch.dict(
+        sys.modules,
+        {"aiter.ops.triton.fusions.activation": activation},
+    ):
+        LumenConfig._patch_hf_mlp(model)
+    actual = model(inputs)
+
+    torch.testing.assert_close(actual, expected)
+    assert [id(param) for param in model.parameters()] == parameter_ids
+    assert model._lumen_fused_mlp_patched is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_deepspeed_lumen_norm_patch_preserves_parameter_identity():
+    pytest.importorskip("deepspeed")
+    from atomrl.lumen.models.deepspeed import prepare_deepspeed_model
+
+    class LlamaRMSNorm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(4))
+            self.variance_epsilon = 1e-5
+
+        def forward(self, hidden_states):
+            variance = hidden_states.float().pow(2).mean(-1, keepdim=True)
+            return (hidden_states * torch.rsqrt(variance + self.variance_epsilon)).to(
+                hidden_states.dtype
+            ) * self.weight
+
+    model = nn.Sequential(LlamaRMSNorm()).cuda().to(torch.bfloat16)
+    weight_id = id(model[0].weight)
+    prepare_deepspeed_model(
+        model,
+        LumenConfig(scaling="none", lumen_norm=True),
+        _ds_config(),
+    )
+
+    assert id(model[0].weight) == weight_id
+    model(torch.randn(2, 3, 4, device="cuda", dtype=torch.bfloat16))
+
+
+def test_training_loader_exhaustion_requires_repeat_corpus():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(repeat_corpus=False)
+    trainer.train_loader = []
+
+    with pytest.raises(RuntimeError, match="Training corpus exhausted"):
+        trainer._next_batch(iter(()))
+
+
+def test_train_budget_uses_common_rank_minimum():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.train_loader = [object()] * 3
+    trainer.engine = SimpleNamespace(device=torch.device("cpu"))
+    trainer.args = SimpleNamespace(
+        repeat_corpus=False,
+        max_steps=2,
+        gradient_accumulation_steps=2,
+    )
+    trainer.global_step = 0
+    with (
+        patch("atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_reduce"),
+        pytest.raises(ValueError, match="3 common batches available, 4 required"),
+    ):
+        trainer._validate_train_batch_budget()
+
+
+def test_resumed_train_budget_subtracts_consumed_batches():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.train_loader = [object()] * 5
+    trainer.engine = SimpleNamespace(device=torch.device("cpu"))
+    trainer.args = SimpleNamespace(
+        repeat_corpus=False,
+        max_steps=2,
+        gradient_accumulation_steps=2,
+    )
+    trainer.global_step = 0
+    trainer._resume_batches_in_epoch = 3
+    with (
+        patch("atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_reduce"),
+        pytest.raises(ValueError, match="2 common batches available, 4 required"),
+    ):
+        trainer._validate_train_batch_budget()
+
+
+def test_failed_checkpoint_restore_raises():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(resume_from_checkpoint="/missing/checkpoint")
+    trainer.engine = MagicMock()
+    trainer.engine.load_checkpoint.return_value = (None, None)
+    trainer.manager = None
+    trainer.rank = 0
+
+    with pytest.raises(RuntimeError, match="Failed to load DeepSpeed checkpoint"):
+        trainer._restore_checkpoint()
+
+
+def test_llama31_deepspeed_parser_uses_8b_defaults():
+    from atomrl.lumen.models.llama31.deepspeed.pretrain import get_args
+
+    argv = [
+        "pretrain_llama31.py",
+        "--tokenizer-name-or-path",
+        "/tmp/tokenizer",
+        "--train-data-path",
+        "/tmp/train.jsonl",
+    ]
+    with patch.object(sys, "argv", argv):
+        args = get_args()
+
+    assert args.model_label == "LLaMA3.1"
+    assert args.hidden_size == 4096
+    assert args.intermediate_size == 14336
+    assert args.num_layers == 32
+    assert args.num_attention_heads == 32
+    assert args.num_key_value_heads == 8
+    assert args.vocab_size == 128256
+    assert args.seq_length == 8192
+    assert args.max_position_embeddings == 131072
+    assert args.rope_theta == 500000.0
+    assert args.zero_stage == 2
+
+
+def test_zero3_pretrained_model_activates_hf_deepspeed_before_loading(monkeypatch):
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import build_model
+
+    events = []
+
+    class HfDeepSpeedConfig:
+        def __init__(self, config):
+            events.append(("hf_deepspeed", config["zero_optimization"]["stage"]))
+
+    class LlamaForCausalLM:
+        @classmethod
+        def from_pretrained(cls, path, **kwargs):
+            events.append(("from_pretrained", path))
+            model = MagicMock()
+            model.config.use_cache = True
+            return model
+
+    transformers = types.ModuleType("transformers")
+    transformers.LlamaConfig = MagicMock()
+    transformers.LlamaForCausalLM = LlamaForCausalLM
+    integrations = types.ModuleType("transformers.integrations")
+    integrations.HfDeepSpeedConfig = HfDeepSpeedConfig
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setitem(sys.modules, "transformers.integrations", integrations)
+    args = SimpleNamespace(
+        model_name_or_path="/models/llama",
+        zero_stage=3,
+        _deepspeed_config=_ds_config(3),
+        gradient_checkpointing=False,
+    )
+
+    build_model(args)
+
+    assert events == [
+        ("hf_deepspeed", 3),
+        ("from_pretrained", "/models/llama"),
+    ]
+    assert isinstance(args._hf_deepspeed_config, HfDeepSpeedConfig)
+
+
+def test_checkpoint_client_state_includes_scaling_and_data_position(tmp_path):
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(save_dir=str(tmp_path))
+    trainer.global_step = 7
+    trainer.world_size = 1
+    trainer.train_batches_in_epoch = 3
+    trainer._train_epoch_generator_state = torch.tensor([1, 2, 3])
+    trainer.manager = MagicMock()
+    trainer.manager.state_dict.return_value = {"amax_history": {"x": [1.0]}}
+    trainer.engine = MagicMock()
+
+    def all_gather_object(output, local_state):
+        output[0] = local_state
+
+    with patch(
+        "atomrl.lumen.models.llama2.deepspeed.pretrain.dist.all_gather_object",
+        side_effect=all_gather_object,
+    ):
+        trainer.save_checkpoint()
+
+    client_state = trainer.engine.save_checkpoint.call_args.kwargs["client_state"]
+    assert client_state["global_step"] == 7
+    rank_state = client_state["rank_states"][0]
+    assert rank_state["batches_in_epoch"] == 3
+    assert rank_state["scaling_manager"]["amax_history"]["x"] == [1.0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
+def test_real_deepspeed_bf16_smoke(monkeypatch):
+    deepspeed = pytest.importorskip("deepspeed")
+    from atomrl.lumen.models.deepspeed import initialize_deepspeed
+
+    zero_stage = int(os.environ.get("ATOMRL_DEEPSPEED_SMOKE_STAGE", "2"))
+    for key, value in {
+        "RANK": "0",
+        "LOCAL_RANK": "0",
+        "WORLD_SIZE": "1",
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29672",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    created_group = not torch.distributed.is_initialized()
+    if created_group:
+        deepspeed.init_distributed(dist_backend="nccl")
+    try:
+        torch.cuda.set_device(0)
+        model = torch.nn.Linear(4, 4).cuda().to(torch.bfloat16)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        engine, _, _ = initialize_deepspeed(
+            model,
+            _args(
+                micro_batch_size=2,
+                gradient_accumulation_steps=1,
+                zero_stage=zero_stage,
+                deepspeed_fp8_weight_cache=False,
+            ),
+            optimizer=optimizer,
+        )
+        inputs = torch.randn(2, 4, device="cuda", dtype=torch.bfloat16)
+        loss = engine(inputs).float().square().mean()
+        engine.backward(loss)
+        engine.step()
+        assert torch.isfinite(loss)
+    finally:
+        if created_group and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("ATOMRL_DEEPSPEED_FP8_SMOKE") != "1",
+    reason="explicit DeepSpeed FP8 smoke opt-in required",
+)
+def test_real_deepspeed_zero2_fp8_smoke(monkeypatch):
+    deepspeed = pytest.importorskip("deepspeed")
+    from atomrl.lumen.models.deepspeed import (
+        build_deepspeed_config,
+        initialize_deepspeed,
+        make_lumen_deepspeed_model_provider,
+    )
+
+    for key, value in {
+        "RANK": "0",
+        "LOCAL_RANK": "0",
+        "WORLD_SIZE": "1",
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29673",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    deepspeed.init_distributed(dist_backend="nccl")
+    try:
+        torch.cuda.set_device(0)
+        args = _args(
+            micro_batch_size=2,
+            gradient_accumulation_steps=1,
+            zero_stage=2,
+            deepspeed_fp8_weight_cache=False,
+        )
+        ds_config = build_deepspeed_config(args, world_size=1)
+        provider = make_lumen_deepspeed_model_provider(
+            lambda: torch.nn.Linear(128, 128).cuda().to(torch.bfloat16),
+            LumenConfig(format="fp8_e4m3", scaling="dynamic"),
+            ds_config,
+        )
+        manager, model = provider()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        engine, _, _ = initialize_deepspeed(
+            model,
+            args,
+            optimizer=optimizer,
+            manager=manager,
+        )
+        inputs = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+        loss = engine(inputs).float().square().mean()
+        engine.backward(loss)
+        engine.step()
+        assert torch.isfinite(loss)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
