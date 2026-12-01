@@ -1363,7 +1363,7 @@ def stage_F_cluster(c):
     cb = cg * 80
     op = c["opart"] + i64(b * T * 80) * 4
     if fx.const_expr("eflag" in c):   # (v3 e7) y8 cols 512 kq .. + 511: wo_a CTAs (cgp, q) with cgp in 16 kq .. 16 kq + 15
-        hx.wait_flags(c["eflag"] + i64(kq * 64) * 8, 64, c["etag"], w, l, 8)   # (cgp, q) = 4 cgp + q: 64 consecutive flags
+        hx.wait_flags(c["eflag"] + i64(kq * (KQB // 8)) * 8, KQB // 8, c["etag"], w, l, 8)   # (cgp, q) = 4 cgp + q: 64 consecutive flags
         hx.bar()
     for pp_ in range_constexpr(2):
         pr = w + pp_ * 8
@@ -1371,18 +1371,18 @@ def stage_F_cluster(c):
         mi = pr % 3
         if (pr < 15) & (mi < MT):
             n0 = cb + nt * 16
-            arow = c["y8"] + i64((mi * 16 + l % 16) * NWOA + kq * 512)
-            brow = c["wob"] + i64((n0 + l % 16) * NWOA + kq * 512)
+            arow = c["y8"] + i64((mi * 16 + l % 16) * NWOA + kq * KQB)
+            brow = c["wob"] + i64((n0 + l % 16) * NWOA + kq * KQB)
 
             def fa(i):
                 kb = i * 128
-                return ld_op(arow, kb, l), hx.gload(c["ys"] + i64((mi * 16 + l % 16) * (NWOA // 32) + (kq * 512 + kb) // 32), I32, align=4)
+                return ld_op(arow, kb, l), hx.gload(c["ys"] + i64((mi * 16 + l % 16) * (NWOA // 32) + (kq * KQB + kb) // 32), I32, align=4)
 
             def fb(i):
                 kb = i * 128
-                return ld_op(brow, kb, l), hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * 512 + kb) // 32), I32, align=4)
+                return ld_op(brow, kb, l), hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * KQB + kb) // 32), I32, align=4)
 
-            acc = mx_loop(4, fa, fb)
+            acc = mx_loop(NSB, fa, fb)
             for i in range_constexpr(8):
                 hx.gstore(op + i64((mi * 16 + (l // 16) * 8 + i) * 80 + nt * 16 + l % 16) * 4, acc[i])
     cluster_sync()
