@@ -2348,6 +2348,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Per-transfer offload profiling logs.
     "OFFLOAD_PROFILE": lambda: _flag_env("OFFLOAD_PROFILE"),
+    # save_policy lazy (lazy_save.py): once HBM holds a chunk loaded from the
+    # tier, the tier evicts its copy first and HBM demotes the block again
+    # before it evicts it, so a chunk both tiers hold costs the tier no room.
+    # Off by default; umbp_store refuses it (UMBP has no call that makes an
+    # object the next it evicts).
+    "ATOM_OFFLOAD_LAZY_EXCLUSIVE": lambda: _flag_env("ATOM_OFFLOAD_LAZY_EXCLUSIVE"),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
     # admission; this is how many waiting requests per scheduling pass.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(

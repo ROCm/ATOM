@@ -614,6 +614,14 @@ class LLMEngine:
             key: sum(int(stats.get(key, 0)) for stats in offload_rank_stats)
             for key in offload_keys
         }
+        # Lazy demotions (`LazySaveSchedulerMixin`), only from a lazy tier:
+        # unsaved blocks HBM evicted for want of a clean one, unsaved blocks
+        # held back from eviction now, demotions reported failed.
+        for key in ("lazy_evicted_unsaved", "lazy_held_blocks", "lazy_demotions_failed"):
+            if any(key in stats for stats in offload_rank_stats):
+                offload_totals[key] = sum(
+                    int(stats.get(key, 0)) for stats in offload_rank_stats
+                )
 
         return {
             "enabled": bool(rank_stats),
