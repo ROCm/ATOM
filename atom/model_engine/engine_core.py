@@ -1526,7 +1526,8 @@ class DPEngineCoreProc(EngineCore):
 
         The fourth result is the dp_sync command to run in this round, if every
         rank has the same one first (`defer_to_dp_round`): its sequence number,
-        else None. The vote carries it in the same all-reduce (`_dp_round_head_vote`)."""
+        else None. The vote carries it in the same all-reduce (`_dp_round_head_vote`).
+        """
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
