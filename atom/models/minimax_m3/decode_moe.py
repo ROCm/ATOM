@@ -3,9 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3.1 decode-shape MoE block through aiter's FlyDSL ``mega_moe_tp`` decode ops.
 
-Opt-in (``ATOM_M3_DECODE_MOE=1``, default 0) for 8-128 rows per step; every other row count, and any aiter
-without the ops, keeps the existing ``gate`` + ``FusedMoE`` + shared-expert path. One graph-capturable custom op
-per layer and step runs:
+Opt-in (``ATOM_M3_DECODE_MOE=1``, default 0) for 8-128 rows per step; every other row count keeps the existing
+``gate`` + ``FusedMoE`` + shared-expert path. One graph-capturable custom op per layer and step runs:
 
 1. ``route_quant_small``: split-K router GEMM on the checkpoint's FP32 gate, biased sigmoid top-4 with the routed
    scale folded into the weights, MXFP4 (routed) and MXFP8 (shared expert) quant of the rows;
@@ -17,8 +16,8 @@ per layer and step runs:
 The ops are ``aiter.ops.flydsl.kernels.mega_moe_tp.{decode_router_chain, decode_expert_gemms}`` and
 ``aiter.ops.flydsl.kernels.moe_slots_shared_reduce``. The kernels read the weights in their own layouts: routed w2
 values and scales and the shared expert's values are the bytes ATOM already holds (aiter's (16, 16) preshuffle);
-the routed w13 values are read in place when this aiter's ``get_plan`` takes ``w13_split`` (else a copy with the
-gate / up 16-row blocks interleaved is kept) and the routed w13 and the shared scales are re-laid copies (built once after weight loading, before graph capture).
+the routed w13 values are read in place (``get_plan(w13_split=True)``), and the routed w13 scales and the shared
+scales are re-laid copies (built once after weight loading, before graph capture).
 """
 
 import logging
@@ -49,20 +48,18 @@ def enabled() -> bool:
 
 
 def load_ops():
-    """The aiter decode ops, or None when this aiter does not have all of them."""
-    try:
-        from aiter.ops.flydsl.kernels.mega_moe_tp import (
-            decode_expert_gemms,
-            decode_router_chain,
-        )
-        from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm import (
-            router_line_layout,
-        )
-        from aiter.ops.flydsl.kernels.moe_slots_shared_reduce import (
-            moe_slots_shared_reduce,
-        )
-    except ImportError:
-        return None
+    """The aiter decode ops (imported when the flag is on, at layer construction)."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp import (
+        decode_expert_gemms,
+        decode_router_chain,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_tp.decode_router_gemm import (
+        router_line_layout,
+    )
+    from aiter.ops.flydsl.kernels.moe_slots_shared_reduce import (
+        moe_slots_shared_reduce,
+    )
+
     return (
         decode_router_chain,
         decode_expert_gemms,
@@ -71,25 +68,8 @@ def load_ops():
     )
 
 
-def split_layout_supported(gemms) -> bool:
-    """Whether this aiter's ``get_plan`` takes ``w13_split`` (the GEMM1 tile reads the routed w13 in the
-    preshuffled [E, 2, I/16, block] layout, so no re-laid copy of it is needed)."""
-    import inspect
-
-    try:
-        return "w13_split" in inspect.signature(gemms.get_plan).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 def _u8(t: torch.Tensor) -> torch.Tensor:
     return t.data.view(torch.uint8)
-
-
-def routed_w13_layout(w13: torch.Tensor, e: int = E, i: int = I) -> torch.Tensor:
-    """ATOM's preshuffled routed w13 bytes [E, 2, I/16, ...] (gate / up halves) -> [E, I/16, 2, ...]: the 16-row
-    gate and up blocks interleaved, as the GEMM1 tile reads them."""
-    return w13.view(e, 2, i // 16, -1).transpose(1, 2).contiguous()
 
 
 def routed_w13_scale_layout(w13_scale: torch.Tensor) -> torch.Tensor:
@@ -123,11 +103,6 @@ class DecodeMoe(nn.Module):
         super().__init__()
         self.prefix = prefix
         self.ops = load_ops()
-        if self.ops is None:
-            logger.warning(
-                "ATOM_M3_DECODE_MOE: this aiter lacks the mega_moe_tp decode ops; %s keeps the default MoE path",
-                prefix,
-            )
         self.rows = ROWS
         self._moe = [moe]  # not a submodule
         self.ready = False
@@ -146,8 +121,6 @@ class DecodeMoe(nn.Module):
         gate.weight_loader = gate_loader
 
     def process_weights_after_loading(self):
-        if self.ops is None:
-            return
         moe = self._moe[0]
         why = self._unsupported(moe)
         if why is not None:
@@ -165,15 +138,8 @@ class DecodeMoe(nn.Module):
         self.gate = gate.contiguous()
         self.gate_lines = router_line_layout(self.gate)
         self.bias = moe.e_score_correction_bias.data
-        # an aiter whose GEMM1 tile reads the preshuffled [E, 2, I/16, block] layout in place needs no second w13
-        self.plan_kw = (
-            {"w13_split": True} if split_layout_supported(self.ops[1]) else {}
-        )
-        self.w13 = (
-            _u8(ex.w13_weight)
-            if self.plan_kw
-            else routed_w13_layout(_u8(ex.w13_weight))
-        )
+        # the GEMM1 tile reads the routed w13 in its preshuffled [E, 2, I/16, block] layout, in place
+        self.w13 = _u8(ex.w13_weight)
         self.s13 = routed_w13_scale_layout(
             _u8(ex.w13_weight_scale).view(E, 2 * I, H // 32)
         )
@@ -188,15 +154,10 @@ class DecodeMoe(nn.Module):
         global _logged_extra
         if not _logged_extra:
             _logged_extra = True
-            extra = self.s13.numel() + (0 if self.plan_kw else self.w13.numel())
             logger.info(
-                "ATOM_M3_DECODE_MOE: %s; holds %.0f MiB per MoE layer and rank besides the default path's weights",
-                (
-                    "routed w13 read in place (aiter w13_split)"
-                    if self.plan_kw
-                    else "this aiter cannot read w13 in place: a second re-laid w13 copy is kept"
-                ),
-                extra / 2**20,
+                "ATOM_M3_DECODE_MOE: holds %.0f MiB of re-laid w13 scales per MoE layer and rank besides the "
+                "default path's weights",
+                self.s13.numel() / 2**20,
             )
         self.ready = True
 
@@ -312,7 +273,7 @@ def decode_moe_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Te
     if routed is None:  # a row layout the router kernels do not cover
         return dm._moe[0].default_forward(hidden_states)
     (xq, xs), (q8, s8), weights, ids = routed
-    plan = gemms.get_plan(rows, **dm.plan_kw)
+    plan = gemms.get_plan(rows, w13_split=True)
     slots, shared = gemms.decode_expert_gemms(
         plan,
         xq.view(-1),

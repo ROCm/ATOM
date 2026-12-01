@@ -9,21 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from torch import nn
 
 from atom.models.minimax_m3 import decode_moe as dm
 
 
-def test_routed_w13_layout_interleaves_gate_up_blocks():
-    e, i, rest = 3, 32, 5
-    w = torch.arange(e * 2 * (i // 16) * rest, dtype=torch.int32).to(torch.uint8)
-    w = w.view(e, 2 * (i // 16) * rest)
-    out = dm.routed_w13_layout(w, e, i)
-    src = w.view(e, 2, i // 16, rest)
-    assert out.shape == (e, i // 16, 2, rest) and out.is_contiguous()
-    for blk in range(i // 16):
-        assert torch.equal(out[:, blk, 0], src[:, 0, blk])  # gate block
-        assert torch.equal(out[:, blk, 1], src[:, 1, blk])  # up block
+@pytest.fixture(autouse=True)
+def _no_aiter_ops(monkeypatch):
+    """``DecodeMoe`` imports the aiter ops at construction; the CPU job has no aiter, and every test here that
+    runs the chain installs fake ops itself."""
+    monkeypatch.setattr(dm, "load_ops", lambda: (None, None, None, None))
 
 
 def test_shared_scale_layouts_are_permutations():
@@ -150,10 +146,9 @@ def test_missing_fp32_gate_is_refused():
     assert "FP32" in layer._unsupported(moe)
 
 
-def test_rows_gate_and_ops_missing(monkeypatch):
-    monkeypatch.setattr(dm, "load_ops", lambda: None)
-    layer = dm.DecodeMoe(_fake_moe(), "noops")
-    layer.process_weights_after_loading()  # no ops: stays on the default path
+def test_rows_gate():
+    layer = dm.DecodeMoe(_fake_moe(), "rows")
+    # not ready before process_weights_after_loading
     assert not layer.ready and not layer.runs(16)
     layer.ready = True
     assert (
@@ -166,9 +161,13 @@ class _Ops:
         self.calls = []
         self.router = SimpleNamespace(route_quant_small=self._route)
         self.gemms = SimpleNamespace(
-            get_plan=lambda n, **kw: n, decode_expert_gemms=self._gemms
+            get_plan=self._plan, decode_expert_gemms=self._gemms
         )
         self._routed = routed
+
+    def _plan(self, n, **kw):
+        self.plan_kw = kw
+        return n
 
     def _route(self, x, gate, lines, bias, scale):
         self.calls.append("route")
@@ -195,7 +194,6 @@ def _dispatch_layer(name, routed):
     ops = _Ops(routed)
     layer.ops = ops.tuple()
     layer.ready = True
-    layer.plan_kw = {}
     for n in (
         "gate",
         "gate_lines",
@@ -228,21 +226,14 @@ def test_rows_in_range_run_the_chain():
     ops = _dispatch_layer("d2", _q(16))
     out = dm.decode_moe_forward(torch.zeros(16, dm.H, dtype=torch.bfloat16), "d2")
     assert ops.calls == ["route", "gemms", "reduce"] and out.shape == (16, dm.H)
+    # the GEMM1 tile reads the routed w13 in place
+    assert ops.plan_kw == {"w13_split": True}
 
 
 def test_uncovered_router_input_falls_back():
     ops = _dispatch_layer("d3", None)
     out = dm.decode_moe_forward(torch.zeros(16, dm.H, dtype=torch.bfloat16), "d3")
     assert ops.calls == ["route"] and bool((out == 7).all())
-
-
-def test_split_layout_probe():
-    assert dm.split_layout_supported(
-        SimpleNamespace(get_plan=lambda n, asm=True, w13_split=False: n)
-    )
-    assert not dm.split_layout_supported(
-        SimpleNamespace(get_plan=lambda n, asm=True: n)
-    )
 
 
 def test_weight_discard_sleep_drops_the_views_and_keeps_the_default_path(caplog):
@@ -265,20 +256,20 @@ def _dispatch_layer_obj():
     return layer
 
 
+@pytest.fixture(scope="module")
+def m3_model():
+    """``atom.models.minimax_m3.model``; on the CPU job against the aiter stand-ins."""
+    with atom_without_aiter() as load:
+        yield load("atom.models.minimax_m3.model")
+
+
 @pytest.mark.parametrize(
     "rows,chain", [(1, False), (7, False), (8, True), (128, True), (129, False)]
 )
-def test_model_forward_decides_the_fallback_outside_the_op(monkeypatch, rows, chain):
-    # `atom.models.minimax_m3.model` pulls in the mono decode kernel chain
-    # (`mono.dispatch` -> ... -> `mono.kernels.index_score`), which bakes a
-    # real aiter-sourced integer (`LUT_ENTRIES`) into an `fx.Array[...]`
-    # class-body annotation evaluated at import time; `atom_without_aiter()`'s
-    # MagicMock stand-ins fail that annotation's int check, so this needs a
-    # real aiter and a live CUDA device, neither of which the CPU CI runner
-    # has (same reasoning as tests/test_minimax_m3_sparse_pa_floor.py).
-    pytest.importorskip("aiter")
-    from atom.models.minimax_m3 import model as m
-
+def test_model_forward_decides_the_fallback_outside_the_op(
+    m3_model, monkeypatch, rows, chain
+):
+    m = m3_model
     layer = _dispatch_layer_obj()
     ops = []
     monkeypatch.setattr(
