@@ -133,4 +133,3 @@ def prefill_score_mxfp4(
         max_seq_len,
         sm_scale,
     )
-
