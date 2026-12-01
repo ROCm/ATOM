@@ -14,6 +14,7 @@ lifetime.
 import logging
 import os
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from math import inf
 from time import monotonic
@@ -439,11 +440,18 @@ class StateTierCapability:
 
     `reason` is filled in whenever the tier is off, so the log names which check
     refused it rather than leaving the operator to guess.
+
+    `nominate_at_ready` says when an image is offered to the tier: the moment
+    its checkpoint is READY (an eager tier), or only when the tier asks for it
+    itself (a lazy one, which stores an image as its KV leaves HBM). `backend`
+    names the connector that hosts the tier.
     """
 
     can_store_state: bool
     can_load_state: bool
     reason: str = ""
+    nominate_at_ready: bool = True
+    backend: str = ""
 
     @property
     def hosts_state_tier(self) -> bool:
@@ -552,17 +560,19 @@ def state_tier_capability(config) -> StateTierCapability:
         # `offload_layout` override lives there, not on the composite. Model
         # fields still come from the real config.
         layout_config = _SubConnectorView(config, cfg)
-    if name not in _STATE_TIER_BACKENDS:
+    profile = _STATE_TIER_PROFILES.get(name)
+    if profile is None:
         return replace(none, reason=f"connector {name!r} hosts no state tier")
 
     try:
         layout = select_offload_layout(layout_config)
     except ValueError as exc:  # an unknown explicit override
         return replace(none, reason=str(exc))
-    if layout not in _STATE_TIER_LAYOUTS:
-        return replace(none, reason=f"layout {layout!r} offloads no state")
+    if layout not in profile.layouts:
+        where = "" if name == "lmcache_offload" else f" on {name!r}"
+        return replace(none, reason=f"layout {layout!r} offloads no state{where}")
     pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
-    if pp_size > 1 and not state_tier_spans_pipeline(layout):
+    if pp_size > 1 and layout not in profile.pp_layouts:
         return replace(
             none,
             reason=f"layout {layout!r} keeps no state tier at "
@@ -574,7 +584,12 @@ def state_tier_capability(config) -> StateTierCapability:
     can_load = role in _LOAD_ROLES
     if not (can_store or can_load):
         return replace(none, reason=f"kv_role {role!r} neither saves nor loads")
-    return StateTierCapability(can_store, can_load)
+    return StateTierCapability(
+        can_store,
+        can_load,
+        nominate_at_ready=profile.nominate_at_ready(cfg),
+        backend=name,
+    )
 
 
 def state_tier_cpu_bytes() -> int:
@@ -592,24 +607,6 @@ def state_tier_cpu_bytes() -> int:
     return int(float(os.environ.get("OFFLOAD_STATE_CPU_SIZE", "32")) * (1 << 30))
 
 
-def _lmcache_engine_config(config):
-    """The LMCache config this engine's offload connector builds; raises when
-    LMCache or its config cannot be read."""
-    from atom.kv_transfer.offload.config import build_lmcache_config
-
-    kvcfg = getattr(config, "kv_transfer_config", None) or {}
-    # Under `multi` the lmcache.* keys (chunk_size, offload_layout) live on
-    # the offload SUB-connector, not the composite. Passing the raw
-    # composite here read a zero chunk grid. Unwrap the sub the same way
-    # `state_tier_capability` does, so the gate's chunk size and the tier
-    # the capability check builds stay consistent.
-    if isinstance(kvcfg, dict) and kvcfg.get("kv_connector") == "multi":
-        sub, _why = _offload_subconfig(kvcfg)
-        if sub is not None:
-            kvcfg = sub
-    return build_lmcache_config(kvcfg)
-
-
 def state_tier_cpu_entries(spec, config) -> int:
     """Checkpoint images each worker's state tier keeps.
 
@@ -621,11 +618,18 @@ def state_tier_cpu_entries(spec, config) -> int:
     the same count. Split evenly, a stage with a smaller image would keep
     images whose other parts the largest-image stage had already evicted, and
     a load needs every stage's part. The total across stages is unchanged.
+
+    The budget is the hosting backend's (`_StateTierProfile.cpu_bytes`):
+    `OFFLOAD_STATE_CPU_SIZE` for LMCache, ``umbp_store.state_budget_gib`` for
+    UMBP, where it bounds only the index -- UMBP cannot remove an image, so
+    nothing on the server enforces it.
     """
+    profile, kvcfg = _state_tier_profile(config)
+    budget = profile.cpu_bytes(kvcfg)
     if not spec.pipeline_op_bytes:
-        return state_tier_cpu_bytes() // spec.image_bytes
+        return budget // spec.image_bytes
     stages = int(getattr(config, "pipeline_parallel_size", 1) or 1)
-    return state_tier_cpu_bytes() * stages // spec.pipeline_op_bytes
+    return budget * stages // spec.pipeline_op_bytes
 
 
 def state_tier_chunk_tokens(config) -> int:
@@ -644,38 +648,153 @@ def state_tier_chunk_tokens(config) -> int:
     tier. Call this only when the capability says a tier is hosted; the WARNING
     below is then worth printing, because a missing chunk size really does
     disable the joint KV load.
+
+    The chunk is the hosting backend's: LMCache's ``chunk_size``, or
+    ``umbp_store.chunk_tokens``.
     """
+    profile, kvcfg = _state_tier_profile(config)
     try:
-        return int(_lmcache_engine_config(config).chunk_size)
+        return int(profile.chunk_tokens(kvcfg))
     except Exception:
         # Blind on purpose: this runs at model load, the import reaches a
         # third-party package that may be absent entirely, and the only
         # consequence of not knowing the chunk size is that the joint KV load
         # stays off. Refusing to start would be worse.
         logger.warning(
-            "state offload: could not read the LMCache chunk size; the joint "
+            "state offload: could not read the %s chunk size; the joint "
             "KV load needs it and stays off",
+            profile.label,
             exc_info=True,
         )
         return 0
 
 
 def state_tier_verified_for_s(config) -> float:
-    """`tier_verified_for_s` for one worker's LMCache CPU pool, the floor
-    when it cannot be read. Like `state_tier_chunk_tokens`, call it only when
-    a tier is hosted."""
+    """`tier_verified_for_s` for one worker's CPU tier (LMCache's CPU pool,
+    UMBP's state budget), the floor when it cannot be read. Like
+    `state_tier_chunk_tokens`, call it only when a tier is hosted."""
+    profile, kvcfg = _state_tier_profile(config)
     try:
-        pool_gib = float(_lmcache_engine_config(config).max_local_cpu_size)
+        pool_gib = float(profile.pool_gib(kvcfg))
     except Exception:  # noqa: BLE001 - `state_tier_chunk_tokens` logged why
         logger.warning(
-            "state offload: LMCache's CPU pool size is unknown; a confirmed "
+            "state offload: %s is unknown; a confirmed "
             "state image is trusted for %.0f s",
+            profile.pool_name,
             _TIER_VERIFIED_MIN_S,
         )
         pool_gib = 0.0
     return tier_verified_for_s(pool_gib)
 
 
-#: The connector backends whose worker half can build a `StateOffloadTier`.
-#: `multi` qualifies when it lists exactly one.
-_STATE_TIER_BACKENDS = frozenset({"lmcache_offload"})
+@dataclass(frozen=True)
+class _StateTierProfile:
+    """What one connector backend that hosts the state tier answers.
+
+    Each reader takes the backend's own transfer config (a `multi` composite's
+    sub-connector, unwrapped): `chunk_tokens` the joint KV leg's grid,
+    `pool_gib` what the touch-verification window scales with, `cpu_bytes`
+    the per-worker image budget the index mirrors, `nominate_at_ready`
+    whether a READY checkpoint is offered to the tier at once.
+    """
+
+    label: str
+    pool_name: str
+    layouts: frozenset[str]
+    pp_layouts: frozenset[str]
+    chunk_tokens: Callable[[dict], int]
+    pool_gib: Callable[[dict], float]
+    cpu_bytes: Callable[[dict], int]
+    nominate_at_ready: Callable[[dict], bool]
+
+
+def _lmcache_chunk_tokens(kvcfg: dict) -> int:
+    from atom.kv_transfer.offload.config import build_lmcache_config
+
+    return int(build_lmcache_config(kvcfg).chunk_size)
+
+
+def _lmcache_pool_gib(kvcfg: dict) -> float:
+    from atom.kv_transfer.offload.config import build_lmcache_config
+
+    return float(build_lmcache_config(kvcfg).max_local_cpu_size)
+
+
+def _umbp_chunk_tokens(kvcfg: dict) -> int:
+    from atom.kv_transfer.offload.umbp_store.config import store_chunk_tokens
+
+    return store_chunk_tokens(kvcfg)
+
+
+def _umbp_state_budget_gib(kvcfg: dict) -> float:
+    from atom.kv_transfer.offload.umbp_store.config import state_budget_gib
+
+    return state_budget_gib(kvcfg)
+
+
+def _umbp_nominates_at_ready(kvcfg: dict) -> bool:
+    # An eager KV tier stores each image as its checkpoint turns READY. A lazy
+    # one stores an image beside the KV it belongs to, when HBM demotes that
+    # KV: written at READY, the image would age out of the server's LRU
+    # before its own KV is even stored.
+    from atom.kv_transfer.offload.umbp_store.config import save_policy
+
+    return save_policy(kvcfg) != "lazy"
+
+
+_LMCACHE_PROFILE = _StateTierProfile(
+    label="LMCache",
+    pool_name="LMCache's CPU pool size",
+    layouts=_STATE_TIER_LAYOUTS,
+    pp_layouts=_PP_STATE_TIER_LAYOUTS,
+    chunk_tokens=_lmcache_chunk_tokens,
+    pool_gib=_lmcache_pool_gib,
+    cpu_bytes=lambda _kvcfg: state_tier_cpu_bytes(),
+    nominate_at_ready=lambda _kvcfg: True,
+)
+
+#: The connector backends whose worker half can build a `StateOffloadTier`,
+#: and what each answers. `multi` qualifies when it lists exactly one.
+#: ``umbp_store`` hosts Kimi-K3's KDA images only, beside its MLA rows.
+_STATE_TIER_PROFILES: dict[str, _StateTierProfile] = {
+    "lmcache_offload": _LMCACHE_PROFILE,
+    "umbp_store": _StateTierProfile(
+        label="UMBP",
+        pool_name="the UMBP state budget (umbp_store.state_budget_gib)",
+        layouts=frozenset({"kimi_k3"}),
+        pp_layouts=frozenset({"kimi_k3"}),
+        chunk_tokens=_umbp_chunk_tokens,
+        pool_gib=_umbp_state_budget_gib,
+        cpu_bytes=lambda kvcfg: int(_umbp_state_budget_gib(kvcfg) * (1 << 30)),
+        nominate_at_ready=_umbp_nominates_at_ready,
+    ),
+}
+_STATE_TIER_BACKENDS = frozenset(_STATE_TIER_PROFILES)
+
+
+def _state_tier_backend(config) -> tuple[str | None, dict]:
+    """The connector name and transfer config that host the tier, a `multi`
+    composite's offload sub unwrapped; ``(None, {})`` when there is none.
+
+    Under `multi` the backend's keys (``lmcache.chunk_size``,
+    ``umbp_store.*``, ``offload_layout``) live on the offload SUB-connector,
+    not the composite: reading the composite gave a zero chunk grid once.
+    Unwrapped the same way `state_tier_capability` does, so the gate's chunk
+    size and the tier the capability check builds stay consistent."""
+    kvcfg = getattr(config, "kv_transfer_config", None) or {}
+    if not isinstance(kvcfg, dict):
+        return None, {}
+    if kvcfg.get("kv_connector") == "multi":
+        sub, _why = _offload_subconfig(kvcfg)
+        if sub is None:
+            return None, {}
+        return sub.get("kv_connector"), sub
+    return kvcfg.get("kv_connector"), kvcfg
+
+
+def _state_tier_profile(config) -> tuple[_StateTierProfile, dict]:
+    """The hosting backend's profile and its transfer config. LMCache's when
+    no backend names one: the readers keep their pre-profile answers for a
+    config that carries no transfer config at all."""
+    name, kvcfg = _state_tier_backend(config)
+    return _STATE_TIER_PROFILES.get(name, _LMCACHE_PROFILE), kvcfg

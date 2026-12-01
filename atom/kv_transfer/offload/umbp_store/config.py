@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from math import isfinite
+from numbers import Real
 from typing import Any
 
 from atom.kv_transfer.offload import config as offcfg
@@ -83,6 +85,13 @@ class UMBPStoreOffloadConfig:
     # (`TierIndex`), for ``ATOM_PREFILL_ORDER=cached_first`` ranking only; 0
     # ranks waiting requests by HBM and prefetched lookups alone.
     tier_index_chunks: int = 0
+    # Kimi-K3 only: GiB of KDA state images one worker's stage is expected to
+    # keep on the server, averaged over the PP stages. Advisory -- UMBP has no
+    # per-class quota and ATOM cannot remove an image -- so it only bounds the
+    # scheduler's index of stored images (`state_tier_cpu_entries`) and how
+    # long a confirmed image is trusted without a touch
+    # (`state_tier_verified_for_s`).
+    state_budget_gib: float = 128.0
 
     @property
     def load_pool_bytes(self) -> int:
@@ -102,6 +111,32 @@ def store_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
     return offcfg.connector_integer(
         offcfg.connector_extras(kv_transfer_config), f"{KEY_PREFIX}chunk_tokens", 256
     )
+
+
+def state_budget_gib(kv_transfer_config: Mapping[str, Any] | None) -> float:
+    """``umbp_store.state_budget_gib``, read alone: the engine's state index
+    asks for it before any connector is built (`state_offload`)."""
+    extra = offcfg.connector_extras(kv_transfer_config)
+    return _positive_number(
+        f"{KEY_PREFIX}state_budget_gib",
+        extra.get(f"{KEY_PREFIX}state_budget_gib", 128.0),
+    )
+
+
+def save_policy(kv_transfer_config: Mapping[str, Any] | None) -> str:
+    """``umbp_store.save_policy``, read alone (`state_offload`)."""
+    extra = offcfg.connector_extras(kv_transfer_config)
+    return _save_policy(extra.get(f"{KEY_PREFIX}save_policy", "eager"))
+
+
+def _positive_number(name: str, value: Any) -> float:
+    """A finite number greater than 0."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number")  # noqa: TRY004
+    number = float(value)
+    if not isfinite(number) or number <= 0:
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return number
 
 
 def parse_umbp_store_config(
@@ -166,6 +201,7 @@ def parse_umbp_store_config(
             values.get("tier_index_chunks", 0),
             minimum=0,
         ),
+        state_budget_gib=state_budget_gib(kv_transfer_config),
     )
 
 

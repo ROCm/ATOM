@@ -605,10 +605,17 @@ class BlockManager:
             # built before the switch is read (it needs `checkpoint_spec`,
             # which comes off `state_runtime`). One object, two uses -- the
             # coordinator votes off `hashes` and drains stores into it.
+            #
+            # A READY checkpoint is nominated only for a tier that stores at
+            # READY. A lazy one (UMBP `save_policy: lazy`) leases the images it
+            # wants itself, as their KV leaves HBM (`lease_state_store`).
             if self.paged_state_checkpoints is not None:
                 self.paged_state_checkpoints.attach_offload(
                     self.state_offload,
-                    sink=self.state_tier_capability.can_store_state,
+                    sink=(
+                        self.state_tier_capability.can_store_state
+                        and self.state_tier_capability.nominate_at_ready
+                    ),
                 )
         # The demand funnel: recorded at admission, cut for when a prefill
         # chunk is shortened to land on it, kept when the state pool files it.
