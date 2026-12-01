@@ -208,7 +208,7 @@ The strategy is selected with `--dp-load-balance` (`Config.dp_load_balance`):
 | `round_robin` | none | Load-agnostic rotation (`cursor % n`). |
 | `least_requests` **(default)** | in-flight request count, then prompt-token load | `argmin((num_in_flight_reqs, in_flight_prompt_tokens))` — request count is primary; ties broken by the lighter prompt-token load, then the rotation cursor. |
 | `least_tokens` | combined token load per rank | `argmin(sum_prompt_tokens + ATOM_DP_LB_REQ_EQUIV * num_reqs)`. |
-| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`) or a pool the ranks share (`umbp_pool`). With a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own tier load (`LockstepCostPlacement`). Any other tier (`lmcache_mp`, `umbp_pool`, ...) and P/D engines: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`, the rule before the lockstep one). See below. |
+| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`) or a pool the ranks share (`umbp_pool`). With a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). Any other tier (`lmcache_mp`, `umbp_pool`, ...) and P/D engines: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`, the rule before the lockstep one). See below. |
 | `prefix_spread` | prompt-prefix location, queued prefill per rank | Keep a request on the rank holding its prefix unless that rank has over `2 x ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and another has under `ATOM_DP_PREFIX_IDLE_TOKENS`; then move it there (it loads the prefix from the offload tier). New prefixes: `least_tokens`. See below. |
 
 `least_requests` (the default) keeps the number of in-flight requests even
@@ -274,11 +274,13 @@ Both rules share the request cost and rank backlog below:
   is scored in milliseconds of group step time: the rise of the smooth max of
   the ranks' prefill backlogs when the request's cost there is added, the rise
   of the smooth max of in-flight requests by one times the decode steps a
-  request lives, and the request's own tier load spread over the in-flight
-  requests. Both balance terms follow the busiest rank: a placement that does
-  not raise it costs almost nothing, so ranks well below it are not pulled
-  level with each other, and a request stays on the rank holding its prefix
-  in HBM unless that rank is near the busiest. Ties go to the prefix owner,
+  request lives, and the request's own wait before its prefill -- its tier
+  load plus the prefill already queued on that rank -- spread over the
+  in-flight requests. Both balance terms follow the busiest rank: a placement
+  that does not raise it costs almost nothing, so ranks well below it are not
+  pulled level with each other, and a request stays on the rank holding its
+  prefix in HBM unless that rank is near the busiest or the queue there costs
+  it more than loading the prefix elsewhere. Ties go to the prefix owner,
   then round-robin. `ATOM_DP_LB_REQ_EQUIV` is not read by this rule; it still
   weighs in-flight requests in the backlog rule below.
 - **Backlog placement** (`SharedWorkPlacement`): `argmin(rank_backlog +

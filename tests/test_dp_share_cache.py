@@ -601,7 +601,7 @@ def _reference_scores(backlog, reqs, costs, loads):
         + p.DECODE_MS_PER_LANE
         * p.DECODE_STEPS
         * _reference_rise(reqs, r, 1, p.LANE_TEMP)
-        + p.LOAD_MS_PER_TOKEN * loads[r] / sharing
+        + (p.LOAD_MS_PER_TOKEN * loads[r] + p.PF_MS_PER_TOKEN * backlog[r]) / sharing
         for r in range(len(backlog))
     ]
 
@@ -751,6 +751,24 @@ def test_affinity_keeps_the_owner_unless_it_is_near_the_widest():
     # Owner is the widest by a margin: leave it anyway.
     reqs = [20, 20, 30, 20, 20, 20, 20, 20]
     assert _place(backlog, reqs, [3_000] * n, owner=2, loads=loads) != 2
+
+
+def test_a_cheap_request_leaves_its_owners_queue_below_the_busiest():
+    """The owner holds the prefix in HBM but sits below the busiest rank with
+    a queue of its own. The balance terms do not see ranks below the busiest,
+    so only the own-wait term tells waiting behind that queue (two to three
+    prefill passes) from loading the prefix on an idle rank; a short queue
+    keeps the request home."""
+    n = 8
+    backlog = [39_000, 0, 0, 0, 147_000, 0, 0, 0]
+    reqs = [9] * n
+    costs = [700] * n
+    loads = [118_000] * n
+    loads[0] = 0
+    rank = _place(backlog, reqs, costs, owner=0, loads=loads)
+    assert rank not in (0, 4) and backlog[rank] == 0
+    backlog[0] = 2_000  # less than a pass queued at home: stay
+    assert _place(backlog, reqs, costs, owner=0, loads=loads) == 0
 
 
 def test_ties_go_to_the_owner_then_round_robin():

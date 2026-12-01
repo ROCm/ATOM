@@ -79,18 +79,22 @@ class LockstepCostPlacement:
 
       PF_MS_PER_TOKEN * rise of smooth-max(backlog) by this request's cost on r
       + DECODE_MS_PER_LANE * DECODE_STEPS * rise of smooth-max(in-flight) by 1
-      + LOAD_MS_PER_TOKEN * tokens r loads from the tier / in-flight requests
+      + (LOAD_MS_PER_TOKEN * tokens r loads from the tier
+         + PF_MS_PER_TOKEN * backlog of r) / in-flight requests
 
     Both balance terms follow the busiest rank, so a placement is charged only
     when it raises (or may soon raise) the step everyone waits for; ranks well
     below it are not pulled level with each other. The last term is the
-    request's own wait for its tier load, shared by the in-flight requests a
-    lockstep step serves; it keeps a request on the rank that holds its prefix
-    in HBM unless that rank is near the busiest. The constants were fitted on
-    DeepSeek-V4.1-Flash DEP8 with an agentic workload: the decode step cost per
-    lane of the widest rank, the prefill pass plus the step after it per token
-    of the busiest rank, the mean decode steps of a request, and the tier load
-    time per token. Only their ratios matter, and choices change little when
+    request's own wait before its prefill -- its tier load, and the prefill
+    queued ahead of it on r -- shared by the in-flight requests a lockstep step
+    serves. It keeps a request on the rank that holds its prefix in HBM unless
+    the queue there costs it more than loading the prefix elsewhere; the
+    balance terms do not see ranks below the busiest, so without the queue
+    part a cheap request would wait behind its owner's whole queue. The
+    constants were fitted on DeepSeek-V4.1-Flash DEP8 with an agentic
+    workload: the decode step cost per lane of the widest rank, the prefill
+    pass plus the step after it per token of the busiest rank, the mean decode
+    steps of a request, and the tier load time per token. Only their ratios matter, and choices change little when
     any of them is scaled by 4x either way. `LOAD_MS_PER_TOKEN` is the
     Mooncake Store's, so `ShareCacheRouter` uses this rule only on the tiers in
     `LOCKSTEP_TIERS`. Ties go to the prefix owner, then round-robin.
@@ -120,8 +124,8 @@ class LockstepCostPlacement:
         return [
             self.PF_MS_PER_TOKEN * pf
             + decode_ms * dc
-            + self.LOAD_MS_PER_TOKEN * load / sharing
-            for pf, dc, load in zip(prefill, decode, loads)
+            + (self.LOAD_MS_PER_TOKEN * load + self.PF_MS_PER_TOKEN * queued) / sharing
+            for pf, dc, load, queued in zip(prefill, decode, loads, backlog)
         ]
 
     def __call__(self, backlog, requests, costs, owner, loads):
