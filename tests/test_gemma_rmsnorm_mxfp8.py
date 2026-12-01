@@ -63,6 +63,7 @@ def test_gemma_rmsnorm_mxfp8(rows, with_res):
         quant_config=LayerQuantConfig(
             quant_type=QuantType.per_1x32, quant_dtype=torch.float8_e4m3fn
         ),
+        mxfp8_out=True,
     ).cuda()
     mx.weight.data = norm.weight.data
     out = mx(x, res) if with_res else mx(x)

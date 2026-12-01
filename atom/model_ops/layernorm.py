@@ -811,6 +811,7 @@ class GemmaRMSNorm(nn.Module):
         quant_config: LayerQuantConfig | None = None,
         write_bf16: bool = False,
         fused_allreduce: bool = False,
+        mxfp8_out: bool = False,
     ) -> None:
         super().__init__()
         self.weight = atom_parameter(torch.zeros(hidden_size))
@@ -818,7 +819,10 @@ class GemmaRMSNorm(nn.Module):
         self.use_fused_quant = False
         self.per_token_quant = False
         # per_1x32 FP8 (MXFP8: E4M3 values, an E8M0 scale per 32 columns), the
-        # input of a native MXFP8 linear (`gemma_rmsnorm_mxfp8`)
+        # input of a native MXFP8 linear (`gemma_rmsnorm_mxfp8`). Opt-in
+        # (`mxfp8_out`): a per_1x32 FP8 quant config alone keeps the bf16 norm,
+        # as for every caller whose next consumer wants bf16 (Qwen3-Next's
+        # `write_bf16` / `fused_allreduce` norms).
         self.mxfp8_quant = False
         self.write_bf16 = write_bf16
         if quant_config is not None:
@@ -827,7 +831,8 @@ class GemmaRMSNorm(nn.Module):
             if quant_config.quant_type == QuantType.per_1x128:
                 self.use_fused_quant = True
             elif (
-                quant_config.quant_type == QuantType.per_1x32
+                mxfp8_out
+                and quant_config.quant_type == QuantType.per_1x32
                 and quant_config.quant_dtype == torch.float8_e4m3fn
             ):
                 self.use_fused_quant = True
@@ -843,10 +848,10 @@ class GemmaRMSNorm(nn.Module):
         self.fused_allreduce = (
             fused_allreduce and get_tensor_model_parallel_world_size() > 1
         )
-        if self.mxfp8_quant and (self.fused_allreduce or write_bf16):
+        if mxfp8_out and (not self.mxfp8_quant or self.fused_allreduce or write_bf16):
             raise ValueError(
-                "GemmaRMSNorm's per_1x32 FP8 quant writes neither a bf16 copy nor "
-                "folds a TP all-reduce"
+                "GemmaRMSNorm(mxfp8_out=True) needs a per_1x32 FP8 quant config "
+                "and writes neither a bf16 copy nor folds a TP all-reduce"
             )
         if self.fused_allreduce and self.use_fused_quant:
             granularity = "per-token" if self.per_token_quant else "per-group"

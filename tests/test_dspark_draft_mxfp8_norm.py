@@ -69,18 +69,34 @@ def _norm(m, quant_type=None, dtype=E4M3, **kw):
     return m.layernorm.GemmaRMSNorm(64, quant_config=qc, **kw)
 
 
-def test_gemma_norm_writes_mxfp8_only_for_per_1x32_fp8(m):
-    norm = _norm(m, "per_1x32")
+def test_gemma_norm_writes_mxfp8_only_when_asked_for_per_1x32_fp8(m):
+    norm = _norm(m, "per_1x32", mxfp8_out=True)
     assert norm.use_fused_quant and norm.mxfp8_quant
     for args in ((None,), ("per_1x32", torch.float4_e2m1fn_x2), ("per_1x128",)):
-        norm = _norm(m, *args)
-        assert not norm.mxfp8_quant
+        assert not _norm(m, *args).mxfp8_quant
     assert not _norm(m).use_fused_quant
 
 
-def test_gemma_norm_mxfp8_refuses_what_it_cannot_write(m):
-    with pytest.raises(ValueError, match="per_1x32"):
-        _norm(m, "per_1x32", write_bf16=True)
+def test_a_per_1x32_fp8_config_alone_keeps_the_bf16_norm(m):
+    """Qwen3-Next builds its norms with the MXFP8 checkpoint's config and
+    `write_bf16` (and `fused_allreduce`): they stay the unfused bf16 norm, as
+    before this mode existed, and do not raise."""
+    for kw in ({}, {"write_bf16": True}):
+        norm = _norm(m, "per_1x32", **kw)
+        assert not norm.use_fused_quant and not norm.mxfp8_quant
+
+
+@pytest.mark.parametrize(
+    "args, kw",
+    [
+        (("per_1x32",), {"mxfp8_out": True, "write_bf16": True}),
+        ((None,), {"mxfp8_out": True}),  # asked for without the config
+        (("per_1x32", torch.float4_e2m1fn_x2), {"mxfp8_out": True}),
+    ],
+)
+def test_gemma_norm_mxfp8_refuses_what_it_cannot_write(m, args, kw):
+    with pytest.raises(ValueError, match="mxfp8_out"):
+        _norm(m, *args, **kw)
 
 
 class _Recorder(torch.nn.Module):

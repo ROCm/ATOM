@@ -195,7 +195,9 @@ def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
         norms = []
         for lin, w in zip(projs[:2], weights):
             qc = dspark_draft.mxfp8_input_config(lin) if mxfp8 else None
-            norm = GemmaRMSNorm(H, eps=1e-6, quant_config=qc).cuda()
+            norm = GemmaRMSNorm(
+                H, eps=1e-6, quant_config=qc, mxfp8_out=qc is not None
+            ).cuda()
             norm.weight.data = w
             norms.append(norm)
         out.input_layernorm, out.post_attention_layernorm = norms

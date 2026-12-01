@@ -529,15 +529,19 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         )
         # Each norm writes the quantized input of the native MXFP8 linear it
         # feeds (qkv_proj, gate_up_proj) instead of bf16 + a quantize pass.
+        attn_in = mxfp8_input_config(self.self_attn.qkv_proj)
+        mlp_in = mxfp8_input_config(self.mlp.gate_up_proj)
         self.input_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
-            quant_config=mxfp8_input_config(self.self_attn.qkv_proj),
+            quant_config=attn_in,
+            mxfp8_out=attn_in is not None,
         )
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
-            quant_config=mxfp8_input_config(self.mlp.gate_up_proj),
+            quant_config=mlp_in,
+            mxfp8_out=mlp_in is not None,
         )
 
 
