@@ -4,7 +4,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # 统一 DAPO 启动：MODE=bf16|fp8|atomfp8|atombf16, TRAIN_FP8=0|1, STEPS=N。路径取容器内 $RL_ROOT/$DATA_ROOT。
-# ATOMRL_CONSISTENT=1：训推 logprob 逐位一致，适用于 MODE=atombf16 和 MODE=atomfp8 TRAIN_FP8=1。
+# ATOMRL_CONSISTENT=1：训推 logprob 逐位一致，适用于 MODE=atombf16 和 MODE=atomfp8 TRAIN_FP8=1（Qwen3-8B、Qwen3-30B-A3B）。
 set -uo pipefail
 : "${RL_ROOT:?}"; : "${DATA_ROOT:?}"
 MODE="${MODE:-bf16}"; TRAIN_FP8="${TRAIN_FP8:-0}"; STEPS="${STEPS:-1000}"
@@ -188,6 +188,17 @@ PY_EOF
       else
         export AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE="${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE:-$ATOMRL_DIR/atomrl/lumen/ops/configs/qwen3_fp8_blockscale_bpreshuffle_gemm_gfx950.csv}"
       fi
+    fi
+    if [ -f "$MODEL_PATH/config.json" ] && grep -q '"num_experts"' "$MODEL_PATH/config.json"; then
+      # Qwen3-MoE: ATOM's gate is a BF16 GEMM, so the trainer's router must be too.
+      if [ "${ATOMRL_FP32_MOE_ROUTER:-0}" = "1" ]; then
+        echo "ATOMRL_CONSISTENT=1 on a MoE model needs ATOMRL_FP32_MOE_ROUTER=0" >&2; exit 1
+      fi
+      export ATOMRL_FP32_MOE_ROUTER=0
+      # Gate logits from one Triton tile for every M, and the remaining BF16
+      # linears (lm_head in the FP8 arm) on the row-invariant GEMM.
+      export ATOMRL_BI_ROUTER_GEMM="${ATOMRL_BI_ROUTER_GEMM:-1}"
+      export ATOMRL_ALIGN_GEMM="${ATOMRL_ALIGN_GEMM:-rowinv}"
     fi
     # Decode K/V gather addresses change every step: CUDA graphs need the
     # static decode buffers, otherwise rollout runs eager.

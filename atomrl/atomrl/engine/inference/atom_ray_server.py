@@ -1073,16 +1073,17 @@ class ATOMReplicaManager:
             }
             if dynamo_required:
                 env_vars["TORCHDYNAMO_DISABLE"] = "0"
-            if os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
-                # The alignment hooks install at interpreter start, in the Ray actor
-                # and in each EngineCore it spawns, before ATOM imports its
-                # attention and scheduler modules.
-                startup_dir = _alignment_startup_dir()
-                existing = os.environ.get("PYTHONPATH", "")
-                env_vars["PYTHONPATH"] = (
-                    startup_dir + os.pathsep + existing if existing else startup_dir
-                )
+            # The startup hooks install at interpreter start, in the Ray actor and
+            # in each EngineCore it spawns, before ATOM imports the modules they
+            # patch: FP8 MoE weight sync always, alignment for ATOMRL_CONSISTENT=1.
+            startup_dir = _alignment_startup_dir()
+            existing = os.environ.get("PYTHONPATH", "")
+            env_vars["PYTHONPATH"] = (
+                startup_dir + os.pathsep + existing if existing else startup_dir
+            )
             for key in (
+                "ATOMRL_CONSISTENT",
+                "ATOMRL_BI_ROUTER_GEMM",
                 "ATOMRL_ATOM_CHECK_ALIGNMENT",
                 "ATOMRL_ALIGN_STATIC_DECODE",
                 "ATOMRL_ALIGN_POOL_SLOTS",
