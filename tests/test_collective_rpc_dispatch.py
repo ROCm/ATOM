@@ -86,6 +86,7 @@ class _RunnerMgr:
 class _Engine:
     _has_pending_utility = True
     _is_rl_weights_offloaded = False
+    _kv_pool_released = False
     _weight_sync_fenced = False
     _rl_weights_inconsistent = False
 
@@ -847,6 +848,59 @@ def test_a_partial_weight_release_stops_serving_until_all_rank_resume():
     mgr._replies = _counts(True, True)
     _process_one(h, out, engine, "resume_memory", {"tags": ["weights"]})
     assert not engine._is_rl_weights_offloaded
+
+
+def test_releasing_only_the_kv_pool_holds_the_engine_until_it_is_resumed():
+    """A step with no pool to write fails (V4.1: "CSA2 cache must be allocated
+    before serving"), and a KV-only release held nothing: the engine went on
+    scheduling the requests that were waiting."""
+    h, mgr, out = _handler(replies=_counts(True, True))
+    engine = _Engine()
+    assert not engine._kv_pool_released
+
+    _process_one(h, out, engine, "release_memory", {"tags": ["kv_cache"]})
+    assert engine._kv_pool_released
+    assert not engine._is_rl_weights_offloaded, "the weights are not what is gone"
+
+    _process_one(h, out, engine, "resume_memory", {"tags": ["kv_cache"]})
+    assert not engine._kv_pool_released
+
+
+def test_a_release_that_failed_on_a_rank_still_holds_the_engine():
+    h, mgr, out = _handler(
+        replies=[
+            RpcResult("m", 0, value={"weights_discarded": False}),
+            RpcResult("m", 1, error="RuntimeError: cannot release the pool"),
+        ]
+    )
+    engine = _Engine()
+
+    _process_one(h, out, engine, "release_memory", {"tags": ["kv_cache"]})
+    assert engine._kv_pool_released, "a peer may have freed its pool"
+
+    mgr._replies = [RpcResult("m", 0, error="RuntimeError: resume failed")]
+    _process_one(h, out, engine, "resume_memory", {"tags": ["kv_cache"]})
+    assert engine._kv_pool_released, "a failed resume reopens nothing"
+
+
+def test_the_weights_and_the_pool_hold_the_engine_separately():
+    h, mgr, out = _handler(replies=_counts(True, True))
+    engine = _Engine()
+    mgr._replies = [
+        RpcResult("m", 0, value={"weights_discarded": False}),
+        RpcResult("m", 1, value={"weights_discarded": False}),
+    ]
+
+    _process_one(h, out, engine, "release_memory", {})  # both: the default
+    assert engine._is_rl_weights_offloaded and engine._kv_pool_released
+
+    mgr._replies = _counts(True, True)
+    _process_one(h, out, engine, "resume_memory", {"tags": ["weights"]})
+    assert not engine._is_rl_weights_offloaded
+    assert engine._kv_pool_released, "weights back, pool not: still nothing to serve with"
+
+    _process_one(h, out, engine, "resume_memory", {"tags": ["kv_cache"]})
+    assert not engine._kv_pool_released
 
 
 @pytest.mark.parametrize("field", ["args", "kwargs"])

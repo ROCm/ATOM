@@ -504,7 +504,9 @@ class PPEngineCoreProc(EngineCore):
                     # The head waits for every stage's report before a KV
                     # change, so a fenced stage still reports; one whose
                     # weights, and so its KV pool, are released runs nothing.
-                    if self.kv_transfer_enabled and not self._is_rl_weights_offloaded:
+                    if self.kv_transfer_enabled and not (
+                        self._is_rl_weights_offloaded or self._kv_pool_released
+                    ):
                         self._poll_and_send_kv_status()
                     time.sleep(HELD_POLL_S)
                     continue

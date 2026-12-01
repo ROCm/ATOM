@@ -323,6 +323,7 @@ class Loop:
         p._shutting_down = False
         p._report_backlog = False
         p._is_rl_weights_offloaded = False
+        p._kv_pool_released = False
         p._weight_sync_fenced = False
         p._generation_paused = False
         p._idle_when_blocked = enabled

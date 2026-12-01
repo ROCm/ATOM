@@ -54,6 +54,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._next_idle_kv_drain = 0.0
     engine._has_pending_utility = True
     engine._is_rl_weights_offloaded = False
+    engine._kv_pool_released = False
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
@@ -134,7 +135,12 @@ def test_paused_update_resumed_recomputes_on_the_new_weights():
 
 @pytest.mark.parametrize(
     "flag",
-    ["_is_rl_weights_offloaded", "_weight_sync_fenced", "_generation_paused"],
+    [
+        "_is_rl_weights_offloaded",
+        "_kv_pool_released",
+        "_weight_sync_fenced",
+        "_generation_paused",
+    ],
 )
 def test_each_flag_alone_holds_the_engine(flag):
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
@@ -160,6 +166,20 @@ def test_a_held_engine_reports_kv_transfers_back_but_starts_none(offloaded, repo
     assert calls == reported, "nothing runs while the KV pool may be released"
 
 
+def test_a_released_kv_pool_starts_no_transfer_and_reports_none_either():
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    engine._kv_pool_released = True
+    engine.has_pending_kv_work = lambda: True
+    calls = []
+    engine._advance_idle_kv_transfer = lambda dispatch_new=True: calls.append(
+        dispatch_new
+    )
+
+    engine._report_held_kv_work()
+
+    assert calls == [], "nothing runs while the KV pool is gone"
+
+
 def test_one_held_dp_rank_holds_every_rank():
     reported = []
     closed = []
@@ -172,6 +192,7 @@ def test_one_held_dp_rank_holds_every_rank():
         label="test",
         utility_queue=None,
         _is_rl_weights_offloaded=False,
+        _kv_pool_released=False,
         _weight_sync_fenced=False,
         _generation_paused=True,
         _report_backlog=False,

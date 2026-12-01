@@ -49,6 +49,7 @@ def idle(monkeypatch, request):
     engine.kv_transfer_enabled = False
     engine._ingested_seqs = 0
     engine._is_rl_weights_offloaded = False
+    engine._kv_pool_released = False
     engine._weight_sync_fenced = False
     engine._generation_paused = False
     engine.input_queue = queue.Queue()

@@ -86,6 +86,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
         utility_queue=None,
         kv_transfer_enabled=False,
         _is_rl_weights_offloaded=True,
+        _kv_pool_released=False,
         _is_engine_held=lambda: True,
         _report_held_kv_work=lambda: None,
         _drain_kv_work_at_exit=lambda: None,

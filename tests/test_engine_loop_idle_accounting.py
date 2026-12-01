@@ -107,6 +107,7 @@ class _Engine:
         )
         self.label = "test"
         self._is_rl_weights_offloaded = False
+        self._kv_pool_released = False
         self._weight_sync_fenced = False
         self._generation_paused = False
         self.forwards = 0

@@ -814,6 +814,7 @@ class _Engine:
     def __init__(self):
         self._has_pending_utility = False
         self._is_rl_weights_offloaded = False
+        self._kv_pool_released = False
         self._weight_sync_fenced = False
         self._rl_weights_inconsistent = False
 
