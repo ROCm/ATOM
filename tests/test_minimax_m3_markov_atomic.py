@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: MIT
-"""The MiniMax-M3.1 draft's atomic sharded Markov block
-(`dspark._markov_step_atomic`, `_markov_last_atomic`) against the whole-vocab
-`dspark_markov_argmax` position by position, the TP4 exchange emulated on one
-GPU: the same ids, with ties across ranks and the packed buffers left at their
-reset value."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The atomic fold of `dspark_markov_block_argmax_tp` (`_markov_step_atomic`,
+`_markov_last_atomic`) against the whole-vocab `dspark_markov_argmax` position
+by position, the TP4 exchange emulated on one GPU: the same ids, with ties
+across ranks and the packed buffers left at their reset value; and the
+MiniMax-M3.1 draft's sharded head on top of it. The dispatch itself is tested
+in the CPU lane (`test_minimax_m3_markov_gate.py`)."""
 
 import pytest
 import torch
 
 triton = pytest.importorskip("triton")
 import triton.language as tl
+from thread_group import ThreadGroup
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 W, VS, R, T = 4, 50016, 256, 7
 
 
-pack_max_id = pytest.importorskip("atom.models.minimax_m3.packed_argmax").pack_max_id
+packed_argmax = pytest.importorskip("atom.model_ops.packed_argmax")
+EMPTY = packed_argmax.EMPTY
+pack_max_id = packed_argmax.pack_max_id
+ranks_best = packed_argmax.ranks_best
+unpack_id = packed_argmax.unpack_id
 
 
 @triton.jit
@@ -46,14 +54,14 @@ def _atomic_ids(base, anchors, w1, w2, packed):
     ``[W, T, max_bs]`` and is the buffers' state across blocks."""
     import triton
 
+    from atom.model_ops.dspark_markov_argmax import (
+        _markov_last_atomic,
+        _markov_step_atomic,
+    )
     from atom.model_ops.dspark_markov_stage1 import (
         BLOCK_K,
         BLOCK_V,
         markov_launch_geometry,
-    )
-    from atom.models.minimax_m3.dspark import (
-        _markov_last_atomic,
-        _markov_step_atomic,
     )
 
     bs = base.shape[0]
@@ -84,14 +92,13 @@ def _atomic_ids(base, anchors, w1, w2, packed):
     return out
 
 
-@pytest.mark.parametrize("bs", [1, 3, 16, 64])
+# 65 adds a partial second row tile (MAX_BLOCK_ROW is 64), 512 is the gate.
+@pytest.mark.parametrize("bs", [1, 3, 16, 64, 65, 512])
 def test_atomic_matches_whole_vocab_over_two_blocks(bs):
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     torch.manual_seed(bs)
     dev = torch.device("cuda")
     w1, w2 = _tables(dev)
-    packed = torch.full((W, T, 64), EMPTY, dtype=torch.int64, device=dev)
+    packed = torch.full((W, T, 512), EMPTY, dtype=torch.int64, device=dev)
     # Two blocks in a row on the same buffers: the second reads whatever the
     # first left behind.
     for _ in range(2):
@@ -105,8 +112,6 @@ def test_atomic_matches_whole_vocab_over_two_blocks(bs):
 
 
 def test_ties_across_ranks_pick_the_lowest_id():
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     dev = torch.device("cuda")
     bs = 5
     w1, w2 = _tables(dev)
@@ -137,8 +142,6 @@ def test_pack_max_id_signed_zero_is_one_value():
 
 def test_signed_zero_ties_pick_the_lowest_id():
     """-0.0 and +0.0 are equal: the lowest id wins across ranks, whichever sign."""
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     dev = torch.device("cuda")
     bs = 4
     w1, w2 = _tables(dev)
@@ -167,7 +170,6 @@ def test_sharded_head_dispatch_layout(monkeypatch):
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
-    from atom.models.minimax_m3.packed_argmax import EMPTY
 
     dev = torch.device("cuda")
     bs, vs = 7, 4096
@@ -194,3 +196,164 @@ def test_sharded_head_dispatch_layout(monkeypatch):
         out, _whole_vocab_ids(base, anchors, w1, w2), atol=0, rtol=0
     )
     assert bool((model._mk_packed == EMPTY).all())
+
+
+def test_sharded_head_fallback_above_the_gate(monkeypatch):
+    """Force the >gate path (`MARKOV_ATOMIC_MAX_ROWS = 0`): `dspark_markov_block_argmax_tp`
+    takes the two-stage `dspark_markov_argmax_tp` fallback instead of the atomic fold,
+    and its ids must still match the whole-vocab op."""
+    from types import SimpleNamespace
+
+    from atom.models.minimax_m3 import dspark as mod
+
+    dev = torch.device("cuda")
+    bs, vs = 7, 4096
+    w1 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    w2 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    base = (torch.randn(bs, T, vs, device=dev) * 2).to(torch.bfloat16)
+    anchors = torch.randint(0, vs, (bs,), device=dev, dtype=torch.int32)
+
+    group = SimpleNamespace(
+        world_size=1, all_gather=lambda x, dim, use_custom: x.clone()
+    )
+    monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
+    from atom.model_ops import dspark_markov_argmax as ops
+
+    # force the fallback path
+    monkeypatch.setattr(ops, "MARKOV_ATOMIC_MAX_ROWS", 0)
+    assert not ops.markov_atomic_fits(bs)
+    model = object.__new__(mod.MiniMaxM3DSpark)
+    model.emit_confidence = False
+    model._mk_packed = torch.full((T, 64), EMPTY, dtype=torch.int64, device=dev)
+    model.lm_head = SimpleNamespace(weight=base.view(bs * T, vs), vocab_start_idx=0)
+    model.markov_head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=w1), markov_w2=SimpleNamespace(weight=w2)
+    )
+    out, confidence = model._head_and_sample_sharded(base.view(bs * T, vs), anchors, T)
+    assert confidence is None
+    torch.testing.assert_close(
+        out, _whole_vocab_ids(base, anchors, w1, w2), atol=0, rtol=0
+    )
+
+
+def test_atomic_two_ranks_distinct_blocks_match_whole_vocab(monkeypatch):
+    """world_size=2 sharded atomic fold through the REAL ``_head_and_sample_sharded``
+    + all-gather path, with DISTINCT per-rank winner blocks.
+
+    The single-GPU emulation above (`_atomic_ids`) and the one-rank dispatch tests
+    run at ``world_size=1``: there ``ranks_best``'s ``for j in range(1, W)`` loop is
+    empty, so the per-rank stride ``1 * num_rows + row`` is never read. At ``W=2`` each
+    row's cross-rank winner is read at that stride. Winners alternate ranks with
+    distinct ids and the losing rank holds a lower value at a different id, so a wrong
+    per-rank stride reads the wrong rank's packed word and yields a different argmax --
+    this case fails on a stride bug (valar-cop, #3721)."""
+    from types import SimpleNamespace
+
+    from atom.models.minimax_m3 import dspark as mod
+
+    dev = torch.device("cuda")
+    world, bs, vs, Tn = 2, 6, 4096, T
+    torch.manual_seed(20260)
+    w1 = (torch.randn(world * vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    w2 = (torch.randn(world * vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    # A low floor with two spikes per (row, position): the global max (30) and a
+    # lower runner-up (10) in the OTHER rank, so the spike dominates the Markov
+    # bias (|W1[prev] @ W2^T| ~ 1e-1) and the winner is a known, unique id.
+    base = torch.full((bs, Tn, world * vs), -30.0, device=dev, dtype=torch.bfloat16)
+    win_ids = torch.empty(bs, Tn, dtype=torch.int64)
+    for row in range(bs):
+        win_rank = 1 if row % 2 == 0 else 0  # winners span BOTH ranks
+        lose_rank = 1 - win_rank
+        for k in range(Tn):
+            win = win_rank * vs + (100 + row * 3 + k * 7)
+            lose = lose_rank * vs + (200 + row * 5 + k * 11)
+            base[row, k, win] = 30.0
+            base[row, k, lose] = 10.0
+            win_ids[row, k] = win
+    anchors = torch.randint(0, world * vs, (bs,), device=dev, dtype=torch.int32)
+
+    ref = _whole_vocab_ids(base, anchors, w1, w2)
+    # the spikes dominate the bias, so the whole-vocab op IS the constructed winners,
+    # and those winners genuinely come from both rank blocks (distinct-block property).
+    assert torch.equal(ref.cpu().to(torch.int64), win_ids)
+    rc = ref.cpu().to(torch.int64)
+    assert bool((rc >= vs).any()) and bool((rc < vs).any())
+
+    group = ThreadGroup(world)
+    monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
+    outs = [torch.empty(bs, Tn, dtype=torch.int32, device=dev) for _ in range(world)]
+    packs = [
+        torch.full((Tn, 64), EMPTY, dtype=torch.int64, device=dev) for _ in range(world)
+    ]
+
+    def rank_fn(r):
+        model = object.__new__(mod.MiniMaxM3DSpark)
+        model.emit_confidence = False
+        model._mk_packed = packs[r]
+        shard = base[:, :, r * vs : (r + 1) * vs].reshape(bs * Tn, vs).contiguous()
+        model.lm_head = SimpleNamespace(weight=shard, vocab_start_idx=r * vs)
+        model.markov_head = SimpleNamespace(
+            markov_w1=SimpleNamespace(weight=w1),
+            markov_w2=SimpleNamespace(weight=w2),
+        )
+        out, conf = model._head_and_sample_sharded(shard, anchors, Tn)
+        assert conf is None
+        outs[r].copy_(out)
+
+    group.run(rank_fn)
+    torch.cuda.synchronize()
+    for r in range(world):
+        torch.testing.assert_close(outs[r], ref, atol=0, rtol=0)
+        assert bool((packs[r] == EMPTY).all())  # buffers reset for the next block
+
+
+@triton.jit
+def _ranks_best_id_probe(
+    gathered_ptr, out_ptr, num_rows, W: tl.constexpr, BLOCK: tl.constexpr
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = rows < num_rows
+    tl.store(
+        out_ptr + rows,
+        unpack_id(ranks_best(gathered_ptr, rows, mask, num_rows, W, 1)),
+        mask=mask,
+    )  # fmt: skip
+
+
+def test_ranks_best_distinguishes_rank_major_from_row_major_layout():
+    """``ranks_best`` folds the gathered words as ``[W, num_rows]`` -- rank-major, the
+    all-gather of each rank's whole ``[bs, 2]`` block over ``dim=0`` -- reading rank ``j``
+    at ``j * num_rows + row``. If that per-rank stride were wrong (the words laid out
+    row-major ``[num_rows, W]``, ranks interleaved), it would read the wrong rank's word.
+    With distinct per-row, per-rank winners the two layouts give DIFFERENT ids, and only
+    the rank-major fold matches the true cross-rank argmax -- the sensitivity the
+    world_size=2 case above relies on (valar-cop, #3721)."""
+    dev = torch.device("cuda")
+    W_, bs = 2, 8
+    vals = torch.empty(W_, bs, device=dev)
+    ids = torch.empty(W_, bs, dtype=torch.int32, device=dev)
+    truth = torch.empty(bs, dtype=torch.int64)
+    for row in range(bs):
+        v0, id0 = 1.0 + row, 10 + row
+        v1 = (1.5 + row) if row % 2 == 0 else (0.5 + row)  # rank 1 wins even rows
+        id1 = 1000 + row
+        vals[0, row], ids[0, row] = v0, id0
+        vals[1, row], ids[1, row] = v1, id1
+        truth[row] = id1 if v1 > v0 else id0
+    packed = torch.empty(W_ * bs, dtype=torch.int64, device=dev)
+    _pack_kernel[(W_ * bs,)](vals.reshape(-1), ids.reshape(-1).to(torch.int32), packed)
+    pk = packed.view(W_, bs)
+    rank_major = pk.reshape(-1).contiguous()  # [W, bs]: correct per-rank stride
+    row_major = pk.t().reshape(-1).contiguous()  # [bs, W]: a wrong per-rank stride
+    out_ok = torch.empty(bs, dtype=torch.int32, device=dev)
+    out_bad = torch.empty(bs, dtype=torch.int32, device=dev)
+    blk = triton.next_power_of_2(bs)
+    _ranks_best_id_probe[(1,)](rank_major, out_ok, bs, W=W_, BLOCK=blk)
+    _ranks_best_id_probe[(1,)](row_major, out_bad, bs, W=W_, BLOCK=blk)
+    torch.cuda.synchronize()
+    assert torch.equal(
+        out_ok.cpu().to(torch.int64), truth
+    )  # correct stride -> true argmax
+    assert not torch.equal(out_ok, out_bad)  # a wrong per-rank stride would fail
