@@ -12,12 +12,13 @@ durations = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(durations)
 
 REPORT = """<?xml version="1.0" encoding="utf-8"?>
-<testsuites name="pytest tests"><testsuite name="pytest" tests="5">
+<testsuites name="pytest tests"><testsuite name="pytest" tests="6" time="7.25">
 <testcase classname="" name="tests.sub.test_skipped" time="0.000">
   <skipped message="collection skipped">needs Triton</skipped></testcase>
 <testcase classname="tests.test_a" name="test_fast" time="0.5" />
 <testcase classname="tests.test_a" name="test_slow[1.5-x]" time="3.0" />
-<testcase classname="tests.test_a.TestGroup" name="test_in_class" time="1.0" />
+<testcase classname="tests.test_a.TestCache" name="test_update" time="0.75" />
+<testcase classname="tests.test_a.TestThroughput" name="test_update" time="0.25" />
 <testcase classname="tests.sub.test_b" name="test_b" time="2.0" />
 </testsuite></testsuites>
 """
@@ -31,34 +32,46 @@ def _repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_a_class_in_the_classname_maps_to_its_module_file(tmp_path):
+def test_a_classname_splits_into_its_module_file_and_classes(tmp_path):
     root = _repo(tmp_path)
-    assert durations.module_file("tests.test_a.TestGroup", root) == "tests/test_a.py"
-    assert durations.module_file("tests.sub.test_b", root) == "tests/sub/test_b.py"
-    assert durations.module_file("tests.gone", root) == "tests.gone"
+    split = durations.split_classname
+    assert split("tests.test_a.TestCache", root) == ("tests/test_a.py", ["TestCache"])
+    assert split("tests.sub.test_b", root) == ("tests/sub/test_b.py", [])
+    assert split("tests.gone", root) == ("tests.gone", [])
+
+
+def test_tests_are_named_as_pytest_names_them(tmp_path):
+    root = _repo(tmp_path)
+    tests, _ = durations.read_report(root / "unit-report.xml", root)
+    ids = [t.test_id for t in tests]
+
+    # The same method in two classes stays two tests.
+    assert "tests/test_a.py::TestCache::test_update" in ids
+    assert "tests/test_a.py::TestThroughput::test_update" in ids
+    assert "tests/test_a.py::test_slow[1.5-x]" in ids
+    # A module skipped at collection is reported as its file.
+    assert "tests/sub/test_skipped.py" in ids
+    assert len(set(ids)) == len(ids)
 
 
 def test_files_sum_their_tests_slowest_first(tmp_path):
     root = _repo(tmp_path)
-    tests = durations.slowest_first(
-        durations.read_report(root / "unit-report.xml", root)
-    )
-    files = durations.by_file(tests)
+    d = durations.read_reports([root / "unit-report.xml"], root)
 
-    assert [(f.file, f.seconds, f.tests) for f in files] == [
-        ("tests/test_a.py", 4.5, 3),
+    assert [(f.file, f.seconds, f.tests) for f in d.files] == [
+        ("tests/test_a.py", 4.5, 4),
         ("tests/sub/test_b.py", 2.0, 1),
         ("tests/sub/test_skipped.py", 0.0, 1),
     ]
-    assert [t.test_id for t in tests[:2]] == [
+    assert [t.test_id for t in d.tests[:2]] == [
         "tests/test_a.py::test_slow[1.5-x]",
         "tests/sub/test_b.py::test_b",
     ]
-    # A module skipped at collection is reported as its file.
-    assert tests[-1].test_id == "tests/sub/test_skipped.py"
+    # The run's own time, collection included, apart from the tests'.
+    assert d.run_seconds == 7.25
 
 
-def test_main_writes_the_table_and_appends_the_summary(tmp_path):
+def test_main_writes_the_table_and_prints_and_appends_the_summary(tmp_path, capsys):
     root = _repo(tmp_path)
     out = tmp_path / "durations.txt"
     summary = tmp_path / "summary.md"
@@ -82,10 +95,14 @@ def test_main_writes_the_table_and_appends_the_summary(tmp_path):
 
     assert code == 0
     table = out.read_text()
-    assert table.startswith("5 tests in 3 files, 6.5 s in total\n")
+    assert table.startswith(
+        "6 tests in 3 files: 6.5 s in the tests, 7.2 s for the pytest runs "
+        "(collection included)\n"
+    )
     assert f"report not produced: {missing}" in table
     assert "   3.000  tests/test_a.py::test_slow[1.5-x]" in table
-    text = summary.read_text()
-    assert text.startswith("earlier step\n### Unit test durations")
-    assert "| 4.5 | 3 | `tests/test_a.py` |" in text
-    assert "tests/sub/test_b.py" not in text  # only the top 1 of each
+    printed = capsys.readouterr().out
+    assert printed.startswith("### Unit test durations")
+    assert summary.read_text() == "earlier step\n" + printed
+    assert "| 4.5 | 4 | `tests/test_a.py` |" in printed
+    assert "tests/sub/test_b.py" not in printed  # only the top 1 of each

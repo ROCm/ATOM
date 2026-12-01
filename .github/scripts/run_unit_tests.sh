@@ -23,5 +23,4 @@ python -m pytest tests/ \
   --ignore=tests/plugin \
   --ignore=tests/entrypoints/test_openai_server.py \
   -rs \
-  --durations=30 \
   --junitxml="${REPORT}"

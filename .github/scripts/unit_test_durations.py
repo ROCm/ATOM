@@ -5,8 +5,10 @@
 reports.
 
 Writes the full table (every file, then every test, slowest first) to --out,
-and the slowest files and tests as markdown to --summary (a job's
-$GITHUB_STEP_SUMMARY). A test's time is pytest's: setup, call and teardown.
+and the slowest files and tests as markdown to stdout and to --summary (a
+job's $GITHUB_STEP_SUMMARY). A test's time is pytest's: setup, call and
+teardown; a run's is the report's own (collection included), so the two
+differ by what no test accounts for.
 
 Usage:
     unit_test_durations.py REPORT.xml [REPORT.xml ...] --out FILE
@@ -35,29 +37,45 @@ class FileTime:
     tests: int
 
 
-def module_file(dotted: str, root: Path) -> str:
-    """The test file a JUnit classname names: its longest dotted prefix that is
-    a .py file under root (the rest is a class). The dotted name itself when
-    none is."""
+@dataclass(frozen=True)
+class Durations:
+    tests: list[TestTime]  # slowest first
+    files: list[FileTime]  # slowest first
+    run_seconds: float  # the pytest runs', collection included
+    missing: list[str]  # reports not produced
+
+
+def split_classname(dotted: str, root: Path) -> tuple[str, list[str]]:
+    """The test file a JUnit classname names, its longest dotted prefix that
+    is a .py file under root, and the classes after it. The dotted name itself
+    and no classes when no prefix is a file."""
     parts = dotted.split(".")
     for end in range(len(parts), 0, -1):
         path = Path(*parts[:end]).with_suffix(".py")
         if (root / path).is_file():
-            return path.as_posix()
-    return dotted
+            return path.as_posix(), parts[end:]
+    return dotted, []
 
 
-def read_report(report: Path, root: Path) -> list[TestTime]:
+def read_report(report: Path, root: Path) -> tuple[list[TestTime], float]:
+    """A report's tests, each named as pytest names it (file::Class::test),
+    and the time its runs took."""
+    tree = ET.parse(report).getroot()
     times = []
-    for case in ET.parse(report).getroot().iter("testcase"):
+    for case in tree.iter("testcase"):
         classname = case.get("classname", "")
         name = case.get("name", "")
-        # A module skipped or failed at collection has no classname; its
-        # dotted module path is the name.
-        file = module_file(classname or name, root)
-        test_id = f"{file}::{name}" if classname else file
-        times.append(TestTime(file, test_id, float(case.get("time") or 0.0)))
-    return times
+        seconds = float(case.get("time") or 0.0)
+        if not classname:
+            # A module skipped or failed at collection: its dotted module
+            # path is the name.
+            file, _ = split_classname(name, root)
+            times.append(TestTime(file, file, seconds))
+            continue
+        file, classes = split_classname(classname, root)
+        times.append(TestTime(file, "::".join([file, *classes, name]), seconds))
+    run_seconds = sum(float(s.get("time") or 0.0) for s in tree.iter("testsuite"))
+    return times, run_seconds
 
 
 def by_file(tests: list[TestTime]) -> list[FileTime]:
@@ -70,36 +88,51 @@ def by_file(tests: list[TestTime]) -> list[FileTime]:
     return sorted(files, key=lambda f: (-f.seconds, f.file))
 
 
-def slowest_first(tests: list[TestTime]) -> list[TestTime]:
-    return sorted(tests, key=lambda t: (-t.seconds, t.test_id))
+def read_reports(reports: list[Path], root: Path) -> Durations:
+    # A report is missing when its step did not run (an earlier step
+    # failed); the others are still reported, and the missing one named.
+    tests, run_seconds = [], 0.0
+    for report in reports:
+        if report.is_file():
+            report_tests, report_seconds = read_report(report, root)
+            tests += report_tests
+            run_seconds += report_seconds
+    tests.sort(key=lambda t: (-t.seconds, t.test_id))
+    missing = [str(r) for r in reports if not r.is_file()]
+    return Durations(tests, by_file(tests), run_seconds, missing)
 
 
-def full_table(files: list[FileTime], tests: list[TestTime], missing: list[str]) -> str:
-    total = sum(f.seconds for f in files)
-    lines = [f"{len(tests)} tests in {len(files)} files, {total:.1f} s in total"]
-    lines += [f"report not produced: {m}" for m in missing]
+def headline(d: Durations) -> str:
+    test_seconds = sum(t.seconds for t in d.tests)
+    return (
+        f"{len(d.tests)} tests in {len(d.files)} files: {test_seconds:.1f} s in "
+        f"the tests, {d.run_seconds:.1f} s for the pytest runs (collection "
+        "included)"
+    )
+
+
+def full_table(d: Durations) -> str:
+    lines = [headline(d)]
+    lines += [f"report not produced: {m}" for m in d.missing]
     lines += ["", "seconds  tests  file"]
-    lines += [f"{f.seconds:8.2f} {f.tests:6d}  {f.file}" for f in files]
+    lines += [f"{f.seconds:8.2f} {f.tests:6d}  {f.file}" for f in d.files]
     lines += ["", "seconds  test"]
-    lines += [f"{t.seconds:8.3f}  {t.test_id}" for t in tests]
+    lines += [f"{t.seconds:8.3f}  {t.test_id}" for t in d.tests]
     return "\n".join(lines) + "\n"
 
 
-def markdown_summary(
-    files: list[FileTime], tests: list[TestTime], missing: list[str], top: int
-) -> str:
-    total = sum(f.seconds for f in files)
+def markdown_summary(d: Durations, top: int) -> str:
     lines = [
         "### Unit test durations",
         "",
-        f"{len(tests)} tests in {len(files)} files, {total:.1f} s in total.",
+        f"{headline(d)}.",
         "The full table is in the `unit-test-report` artifact.",
     ]
-    lines += [f"- report not produced: `{m}`" for m in missing]
+    lines += [f"- report not produced: `{m}`" for m in d.missing]
     lines += ["", f"Slowest {top} files:", "", "| s | tests | file |", "|--:|--:|---|"]
-    lines += [f"| {f.seconds:.1f} | {f.tests} | `{f.file}` |" for f in files[:top]]
+    lines += [f"| {f.seconds:.1f} | {f.tests} | `{f.file}` |" for f in d.files[:top]]
     lines += ["", f"Slowest {top} tests:", "", "| s | test |", "|--:|---|"]
-    lines += [f"| {t.seconds:.2f} | `{t.test_id}` |" for t in tests[:top]]
+    lines += [f"| {t.seconds:.2f} | `{t.test_id}` |" for t in d.tests[:top]]
     return "\n".join(lines) + "\n"
 
 
@@ -112,19 +145,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd())
     args = parser.parse_args(argv)
 
-    # A report is missing when its step did not run (an earlier step
-    # failed); the others are still reported, and the missing one named.
-    present = [r for r in args.reports if r.is_file()]
-    missing = [str(r) for r in args.reports if not r.is_file()]
-    tests = slowest_first([t for r in present for t in read_report(r, args.root)])
-    files = by_file(tests)
-
-    args.out.write_text(full_table(files, tests, missing), encoding="utf-8")
+    durations = read_reports(args.reports, args.root)
+    args.out.write_text(full_table(durations), encoding="utf-8")
+    summary = markdown_summary(durations, args.top)
+    # In the step's log, and on the job's summary page.
+    print(summary, end="")
     if args.summary:
-        with args.summary.open("a", encoding="utf-8") as summary:
-            summary.write(markdown_summary(files, tests, missing, args.top))
-    for m in missing:
-        print(f"report not produced: {m}", file=sys.stderr)
+        with args.summary.open("a", encoding="utf-8") as step_summary:
+            step_summary.write(summary)
     return 0
 
 
