@@ -1077,7 +1077,7 @@ def layer_part(E, Ly, part):
         if hx.unlikely((Ly == fx.Int32(L0)) & (b % L0_MID_ONE_IN == 0)):
             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
-    AS.stage_F3(cwith(c, **v3f, NEF=64))
+    AS.stage_F3(cwith(c, **v3f, NEF=AS.NWOA // 32))
     own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)
     # (tpov1) while the peers' partials are in flight: this layer's attention-side Sinkhorn count, then the FFN post's
     # TP-independent loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)

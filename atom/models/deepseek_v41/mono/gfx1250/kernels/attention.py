@@ -28,9 +28,15 @@ T, HID, QL, KVD = D.T_MAX, D.HID, D.Q_RANK, D.KV_DIM
 SS_LAYER_F32 = 2 * T   # per-layer ss region (f32 words): the q / kv sums of squares [2][T]
 NQKV = QL + KVD
 H, HD = D.HEADS, D.KV_DIM
+HPAD = 16   # a query row's heads as WMMA M rows: H heads, the rest of the 16-row tile padding (ragged tile: TP8's 8 heads; the padded rows duplicate the last head's q, are never stored)
+assert H <= HPAD and HPAD % H == 0 or H == HPAD
 NQ = H * HD
-G, OR = 2, 1024
-NWOA, KWOA = G * OR, 8 * HD
+NJ = NQ // (16 * D.CTAS)   # wq_b's 16-column N tiles a CTA (TP4: 2, TP8: 1: every wave's tile index clamped, the idle waves repeat tile 0)
+assert NJ * 16 * D.CTAS == NQ and NJ in (1, 2)
+G, OR = D.GROUPS, D.O_RANK   # wo_a groups a rank, each OR out rows
+NWOA, KWOA = G * OR, 8 * HD   # (a group: 8 heads x HD)
+KQB = NWOA // 4   # wo_b's K a quarter wave (TP4: 512)
+NSB = KQB // 128   # its K128 steps (TP4: 4)
 THREADS, CTAS = D.THREADS, D.CTAS
 REQ, ROWS, KEYS, CL, POOL, KP = D.MAX_REQ, D.ROWS_PER_REQ, 640, D.CL, 2048, 64
 KC = KEYS // CL
@@ -82,7 +88,7 @@ def kv_fp4_of(c):
 
 def smem_layout(TR):
     RPC = 1 if TR <= 8 else 2   # (v3) one row a cluster at c1: 6 x 16 attention CTAs
-    QV = RPC * H
+    QV = RPC * HPAD
     o, off = {}, 0
     for name, nbytes in (("k", RPC * 48 * HP * 2), ("q", QV * HP * 2), ("s", QV * 48 * 4), ("p", QV * KP * 2),
                          ("m", QV * 4), ("l", QV * 4), ("red", QV * 5 * 4), ("red2", QV * 5 * 4),
@@ -176,6 +182,12 @@ def cluster_sync():
     hx.fence_release("cluster")
     hx.cluster_barrier()
     hx.fence_acquire("cluster")
+
+
+def _head_of(qv):
+    """The head of query vector qv (HPAD a row; a padded row of a ragged tile: the last head, its sink weight in range)."""
+    h = qv % HPAD
+    return fx.min(h, I32(H - 1)) if H < HPAD else h
 
 
 def WMERGE(QV):
@@ -675,6 +687,11 @@ def stage_C_pre(c):
 C_PAD = 1280   # (layout) bytes: the code saved, skipped over (the 81bfed6ca addresses past stage C, within ~64 B)
 
 
+def _jtile(j):
+    """wq_b's N tile (of NJ a CTA) of a wave's slot j: TP8 has one tile a CTA, so the waves of the second slot repeat tile 0."""
+    return j if NJ == 2 else I32(0)
+
+
 def C_EPI8(MT):
     """(c1) stage C's epilogue (the 4 quarter partials' sum, the row rstd, RoPE, the q stores) on all 8 waves: wave w
     tile w // 4, rows 2 (w % 4), + 1 of the lane's 8 -- not waves 0 / 3 each 8 rows in series (the same arithmetic)."""
@@ -700,7 +717,7 @@ def stage_C(c):
     llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)   # (p2al CS) upstream size changes absorbed
     if fx.const_expr(MT == 1):
         # (v2) the CTA's 2 tiles x 4 K quarters on the 8 waves (operands in flight), partials summed in LDS by waves 0 / 4
-        jq = w // 4
+        jq = _jtile(w // 4)
         kq = w % 4
         n0q = (b + jq * CTAS) * 16
         arq = c["qr8"] + i64(fx.min(l % 16, I32(c["TR"] - 1))) * QL   # (rows past TR: the last row again, cached)
@@ -718,7 +735,7 @@ def stage_C(c):
         hx.bar()
     if fx.const_expr(C_EPI8(MT)):
         wv = hx.opaque_v(w)   # (in a VGPR: the row / address arithmetic not in SGPRs)
-        j = wv // 4
+        j = _jtile(wv // 4)
         n0 = (b + j * CTAS) * 16
         i0 = 2 * (wv % 4)
         is_rope = n0 % HD >= HD - 64
@@ -737,7 +754,7 @@ def stage_C(c):
             c["stx"](c["q"] + i64(((l // 16) * 8 + i0 + k) * NQ + n0 + l % 16) * 2, rv_.to(BF16))
     else:
         if (w < 6) & (w % 3 < MT):
-            j = w // 3
+            j = _jtile(w // 3)
             mi = w % 3
             n0 = (b + j * CTAS) * 16
             arow = c["qr8"] + i64(mi * 16 + l % 16) * QL
@@ -943,9 +960,9 @@ def stage_D(c):
     if cl < (TR + RPC - 1) // RPC:
         _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
         # the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) fetched now, used at the end
-        rrow = r0 + fx.min(t // 8, I32(QV - 1)) // H   # (the merge: 8 lanes a qv)
+        rrow = r0 + fx.min(t // 8, I32(QV - 1)) // HPAD   # (the merge: 8 lanes a qv)
         if fx.const_expr(WMERGE(QV)):   # (m8w) RoPE lanes l < 16 of wave w: qv 2 w + l // 8
-            rrow = r0 + fx.min(w * 2 + (l % 16) // 8, I32(QV - 1)) // H
+            rrow = r0 + fx.min(w * 2 + (l % 16) // 8, I32(QV - 1)) // HPAD
         if fx.const_expr(TR % RPC != 0):
             rrow = fx.min(rrow, I32(TR - 1))
         rf0 = fx.max(jj * 32 - (HD - 64), I32(0)) // 2
@@ -1012,10 +1029,13 @@ def stage_D(c):
             i = t + it * THREADS
             qv = i // (HD // 8)
             cc = i % (HD // 8)
-            qrow = r0 + qv // H
+            qrow = r0 + qv // HPAD
+            qh = qv % HPAD
+            if fx.const_expr(H < HPAD):   # (ragged tile) the padded rows copy the last head
+                qh = fx.min(qh, I32(H - 1))
             if fx.const_expr(TR % RPC != 0):
                 qrow = fx.min(qrow, I32(TR - 1))
-            hx.async_to_lds_b128(c["q"] + i64((qrow * H + qv % H) * HD + cc * 8) * 2,
+            hx.async_to_lds_b128(c["q"] + i64((qrow * H + qh) * HD + cc * 8) * 2,
                                  sm + o["q"] + (qv * HP + cc * 8) * 2, 0)
         pp = c["apart"] + i64(b * QV * HD) * 2
         hx.wait_asynccnt0()
@@ -1028,18 +1048,18 @@ def stage_D(c):
                 acc = fx.Vector.filled(8, 0.0, F32)
                 for ks in range(HD // 32):
                     d0 = ks * 32 + (l // 16) * 16
-                    av = hx.lload(sm + o["q"] + ((mi * H + l % 16) * HP + d0) * 2, BF16, 16)
+                    av = hx.lload(sm + o["q"] + ((mi * HPAD + l % 16) * HP + d0) * 2, BF16, 16)
                     bv = hx.lload(sm + o["k"] + ((mi * 48 + ni * 16 + l % 16) * HP + d0) * 2, BF16, 16)
                     acc = hx.wmma_bf16(av, bv, acc)
                 for i in range_constexpr(8):
-                    hx.lstore(sm + o["s"] + ((mi * H + (l // 16) * 8 + i) * 48 + ni * 16 + l % 16) * 4, acc[i] * c["scale"])
+                    hx.lstore(sm + o["s"] + ((mi * HPAD + (l // 16) * 8 + i) * 48 + ni * 16 + l % 16) * 4, acc[i] * c["scale"])
         hx.bar()
         sg = t % 5
         a5 = t < QV * 5
         sq = fx.min(t // 5, I32(QV - 1))
         svv = hx.lload(sm + o["s"] + (sq * 48 + sg * 8) * 4, F32, 8)
         sv = [svv[e] for e in range(8)]
-        kvl = hx.lload(sm + o["kvl"] + (sq // H) * 4, I32)   # keys >= this row's kv_len take no weight
+        kvl = hx.lload(sm + o["kvl"] + (sq // HPAD) * 4, I32)   # keys >= this row's kv_len take no weight
         kval = [(jj * KC + sg * 8 + e) < kvl for e in range(8)]
         sv = [kval[e].select(sv[e], F32(-1e30)) for e in range(8)]
         mloc = sv[0]
@@ -1080,8 +1100,8 @@ def stage_D(c):
             # counts: LLVM would unroll constant ones back)
             av = []
             for ks in range_constexpr(2):
-                p0 = hx.lload(sm + o["p"] + ((rr * H + l % 16) * KP + ks * 32 + 8 * hh) * 2, BF16, 8)
-                p1 = hx.lload(sm + o["p"] + ((rr * H + l % 16) * KP + ks * 32 + 16 + 8 * hh) * 2, BF16, 8)
+                p0 = hx.lload(sm + o["p"] + ((rr * HPAD + l % 16) * KP + ks * 32 + 8 * hh) * 2, BF16, 8)
+                p1 = hx.lload(sm + o["p"] + ((rr * HPAD + l % 16) * KP + ks * 32 + 16 + 8 * hh) * 2, BF16, 8)
                 av.append(fx.Vector.from_elements([p0[e] for e in range(8)] + [p1[e] for e in range(8)], BF16))
             for n in range(hx.opaque_s(I32(4))):
                 nd = w * 4 + n
@@ -1099,12 +1119,12 @@ def stage_D(c):
                             parts += [v8[e] for e in range(8)]
                     acc = hx.wmma_bf16(av[ks], fx.Vector.from_elements(parts, BF16), acc)
                 if fx.const_expr(WMERGE(QV)):   # [qv / 4][dim][qv % 4]: the merge's wave reads its 4 qv x 32 dims contiguous
-                    qg = (rr * H + (l // 16) * 8) // 4
+                    qg = (rr * HPAD + (l // 16) * 8) // 4
                     for h2 in range_constexpr(2):
                         hx.gstore(pp + i64(((qg + h2) * HD + nd * 16 + l % 16) * 4) * 2,
                                   fx.Vector.from_elements([acc[4 * h2 + i].to(BF16) for i in range(4)], BF16))
                 else:
-                    hx.gstore(pp + i64((nd * 16 + l % 16) * QV + rr * H + (l // 16) * 8) * 2,
+                    hx.gstore(pp + i64((nd * 16 + l % 16) * QV + rr * HPAD + (l // 16) * 8) * 2,
                               fx.Vector.from_elements([acc[i].to(BF16) for i in range(8)], BF16))
         if fx.const_expr("a1flag" in c):   # (design 8: A1) the partials out: one LL flag; the merge runs on the A2 CTAs
             hx.bar()
@@ -1127,7 +1147,7 @@ def _d_merge_sink(c, w, l):
     QV = c["QV"]
     if fx.const_expr(not WMERGE(QV)):
         return None
-    return hx.gload(c["sink"] + i64(fx.min(w * 2 + l // 16, I32(QV - 1)) % H) * 4, F32)   # (m8w) qv 2 w + l // 16
+    return hx.gload(c["sink"] + i64(_head_of(fx.min(w * 2 + l // 16, I32(QV - 1)))) * 4, F32)   # (m8w) qv 2 w + l // 16
 
 
 def _d_merge_pre(c, cl, jj, w, l, snk):
@@ -1204,7 +1224,7 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
         q08 = (g8 % QG) * QW
         pv8 = [hx.gload(c["apart"] + i64(((c0 + p) * HD + jj * 32 + dd8) * QV + q08) * 2, BF16, QW) for p in range(CL)]
         if t < QV:
-            snk = hx.gload(c["sink"] + i64(t % H) * 4, F32)
+            snk = hx.gload(c["sink"] + i64(_head_of(t)) * 4, F32)
             mp = [hx.gload(c["aml"] + i64((c0 + p) * QV * 2 + t * 2) * 4, F32) for p in range(CL)]
             lp = [hx.gload(c["aml"] + i64((c0 + p) * QV * 2 + t * 2 + 1) * 4, F32) for p in range(CL)]
             M = snk
@@ -1237,7 +1257,9 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
         pq = l % 8
         live_q = l < 16
     if fx.const_expr(TR % RPC != 0):   # the last cluster's rows past TR: not stored
-        live_q = live_q & (r0 + qm // H < TR)
+        live_q = live_q & (r0 + qm // HPAD < TR)
+    if fx.const_expr(H < HPAD):   # (ragged tile) the padded heads are not stored
+        live_q = live_q & (qm % HPAD < H)
     v4 = hx.lload(ob + (qm * 32 + pq * 4) * 4, F32, 4)
     x = [v4[e] for e in range(4)]
     rot = []
@@ -1254,10 +1276,10 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
     code = e8m0_of(amax)
     word = q8words(vals, inv_pow2(code))[0]
     if live_q:
-        row = r0 + qm // H
+        row = r0 + qm // HPAD
         if pq == 0:
-            c["stx"](c["os"] + i64(row * (NQ // 32) + (qm % H) * (HD // 32) + jj), code.to(fx.Int8))
-        c["stx"](c["o8"] + i64(row * NQ + (qm % H) * HD + jj * 32 + pq * 4), word)
+            c["stx"](c["os"] + i64(row * (NQ // 32) + (qm % HPAD) * (HD // 32) + jj), code.to(fx.Int8))
+        c["stx"](c["o8"] + i64(row * NQ + (qm % HPAD) * HD + jj * 32 + pq * 4), word)
     if fx.const_expr("dflag" in c):   # (v3 e6) this (row cluster, key segment)'s o8 / os out: one LL flag
         hx.wait_storecnt0()
         hx.bar()
@@ -1452,7 +1474,7 @@ def tp_allreduce(c, region, tag):
 
 
 NOWN, OWC = 160, 32          # the column owners (wo_b / TP / mHC post): 160 CTAs x 32 hidden cols
-GROUP_ROWS = NWOA // 2       # wo_a out rows a group (1024)
+GROUP_ROWS = OR              # wo_a out rows a group (1024)
 
 
 @ASTRewriter.transform
@@ -1465,18 +1487,18 @@ def stage_F3(c):
         nt = w // 4
         kq = w % 4
         n0 = b * OWC + nt * 16
-        brow = c["wob"] + i64((n0 + l % 16) * NWOA + kq * 512)
-        Bw = [ld_op(brow, s * 128, l) for s in range(4)]
-        Bs = [hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)
-              for s in range(4)]
+        brow = c["wob"] + i64((n0 + l % 16) * NWOA + kq * KQB)
+        Bw = [ld_op(brow, s * 128, l) for s in range(NSB)]
+        Bs = [hx.gload(c["wob_s"] + i64(((n0 + l % 16) // 32) * (NWOA // 32) + (kq * KQB + s * 128) // 32), I32, align=4)
+              for s in range(NSB)]
         hx.wait_flags(c["eflag"], NEF, c["etag"], w, l, 8)
         hx.bar()
         lr = fx.min(l % 16, I32(TR - 1))   # (rows past TR: the last row again, cached)
-        arow = c["y8"] + i64(lr * NWOA + kq * 512)
-        # (f3r) A: all 4 K steps of y8 in flight from the flag's exit (mx_loop's ring)
-        acc = mx_loop(4, lambda s: (ld_op(arow, s * 128, l),
-                                    hx.gload(c["ys"] + i64(lr * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)),
-                      lambda s: (Bw[s], Bs[s]), D=4)
+        arow = c["y8"] + i64(lr * NWOA + kq * KQB)
+        # (f3r) A: all NSB K steps of y8 in flight from the flag's exit (mx_loop's ring)
+        acc = mx_loop(NSB, lambda s: (ld_op(arow, s * 128, l),
+                                    hx.gload(c["ys"] + i64(lr * (NWOA // 32) + (kq * KQB + s * 128) // 32), I32, align=4)),
+                      lambda s: (Bw[s], Bs[s]), D=NSB)
         if fx.const_expr(TR <= 8):
             # (S3 f3q) the wave's K-quarter partial of rows < TR (lanes 0..15 hold rows 0..7) -> LDS [w][16][TR] f32 at
             # sm + 0 (<= 4 KB: below FRONT_LDS); tp3_push sums the 4 quarters itself (no reduce pass, one barrier)
@@ -1594,7 +1616,7 @@ def stage_E4(c):
     the tile's MXFP8 block -> y8 / ys, one LL flag (g, tt). c: t b w l sm o8 os woa woa_s dflag dtag NDF eflag etag stx TR."""
     t, b, w, l, sm, TR = c["t"], c["b"], c["w"], c["l"], c["sm"], c["TR"]
     eb = b - E4_CTA0   # (CTAs past D's: their weights land while D runs)
-    if (eb >= 0) & (eb < 64):
+    if (eb >= 0) & (eb < 32 * G):
         g = eb // 32
         tt = eb % 32
         nt = w // 4
