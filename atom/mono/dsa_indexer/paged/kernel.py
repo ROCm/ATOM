@@ -580,6 +580,7 @@ def build_indexer(key: IndexerBuild):
             "radix_sel": se.rs.ptr, "radix_scan": se.rc.ptr, "radix_before": se.rb.ptr,
             "defer_selected_rows": True,
             "score_depth": 1,
+            "mfma32": True,
             "single_row_depth": 2,
             "wide_single_row_score": True,
             "fast_select": True,
