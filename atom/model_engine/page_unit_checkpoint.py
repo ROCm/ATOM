@@ -420,7 +420,11 @@ class PageUnitCheckpointStore:
         the cache cannot reach would destroy the cache on the way to saying
         no.
         """
-        if not self.has_available_units(count):
+        free = self.pool.num_free
+        if count <= free:  # the steady state, before the generic checks
+            if count <= free - self.pool.num_reusable_free or self._colder_victim() < 0:
+                return True
+        elif not self.has_available_units(count):
             return False
         while True:
             if self.pool.num_free >= count:
