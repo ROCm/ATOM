@@ -253,9 +253,9 @@ def _as_bytes(segment: torch.Tensor) -> torch.Tensor:
     return segment.reshape(-1).view(torch.uint8)
 
 
-def _digest(image: torch.Tensor) -> int:
-    """A 64-bit digest of a flat byte tensor's bytes (copied to the host)."""
-    data = image.reshape(-1).view(torch.uint8).cpu().numpy()
+def _host_digest(host: torch.Tensor) -> int:
+    """A 64-bit digest of a host byte tensor's bytes."""
+    data = host.reshape(-1).view(torch.uint8).numpy()
     try:
         import xxhash
     except ImportError:  # pragma: no cover - the image ships xxhash
@@ -417,7 +417,7 @@ class UMBPStateCodec:
             self._staging.release(lane)
             self._count("loads_missed")
             return False
-        returned = _digest(lane.tensor) if self._verify else None
+        returned = self._digest_of([lane.tensor]) if self._verify else None
         try:
             self._scatter(lane.tensor, self._backend.state_entry_views(slot))
         except BaseException:
@@ -633,11 +633,34 @@ class UMBPStateCodec:
             torch.cuda.synchronize(device)
 
     # -- ATOM_UMBP_STATE_VERIFY ---------------------------------------------------
+    def _digest_of(self, segments) -> int:
+        """The digest of `segments`' bytes in order, copied to the host on the
+        forward's stream like `_gather` -- never on the legacy default stream,
+        which waits for every stream of the device, a PP send or receive in
+        flight included, and stalls the pipeline behind it."""
+        flat = [_as_bytes(s) for s in segments]
+        host = torch.empty(sum(int(t.numel()) for t in flat), dtype=torch.uint8)
+        if flat[0].device.type != "cuda":
+            at = 0
+            for t in flat:
+                host[at : at + t.numel()].copy_(t)
+                at += t.numel()
+            return _host_digest(host)
+
+        def launch():
+            at = 0
+            for t in flat:
+                host[at : at + t.numel()].copy_(t)
+                at += t.numel()
+
+        self._on_forward_stream(flat[0].device, launch)
+        return _host_digest(host)
+
     def _remember_digest(self, prefix_hash: int, image: torch.Tensor) -> None:
         """Keep the first stored image's digest of `prefix_hash`; a later store
         of other bytes under it is counted (the server keeps the first)."""
         h = int(prefix_hash)
-        digest = _digest(image)
+        digest = self._digest_of([image])
         with self._counts_lock:
             first = self._verify_digests.get(h)
             if first is None:
@@ -660,8 +683,7 @@ class UMBPStateCodec:
         """Compare the bytes the server returned and the Active Slot after the
         scatter with the stored image's digest."""
         h = int(prefix_hash)
-        segments = [_as_bytes(s) for s in self._backend.state_entry_views(slot)]
-        restored = _digest(torch.cat(segments) if len(segments) > 1 else segments[0])
+        restored = self._digest_of(self._backend.state_entry_views(slot))
         with self._counts_lock:
             expected = self._verify_digests.get(h)
         if expected is None:
