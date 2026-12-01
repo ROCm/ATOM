@@ -2264,7 +2264,9 @@ class CoreManager:
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
         if kwargs.get("dp_sync"):
-            if _ranks is not None and set(_ranks) != set(range(len(self.control_sockets))):
+            if _ranks is not None and set(_ranks) != set(
+                range(len(self.control_sockets))
+            ):
                 raise ValueError(
                     f"{cmd!r} with dp_sync goes to every engine: the DP group runs it "
                     "together, and one that is missing would hold the others forever"
