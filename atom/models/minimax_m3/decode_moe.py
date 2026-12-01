@@ -199,6 +199,13 @@ class DecodeMoe(nn.Module):
             or tuple(_u8(sh.down_proj.weight_scale).shape) != (H, I // 32)
         ):
             return "shared expert must be MXFP8 [1536, 6144] / [6144, 768] with row-major scales"
+        if (
+            sh.gate_up_proj.native_a8_group_rows != 1
+            or sh.down_proj.native_a8_group_rows != 1
+        ):
+            # only a native 1x32 source keeps row-major scales on gfx950; the generic per_1x32 MXFP8 path
+            # e8m0-shuffles them in place (same shape), which `shared_scale_layouts` would misread
+            return "shared expert must be a native 1x32 MXFP8 source (row-major scales)"
         if not (
             getattr(sh.gate_up_proj.weight, "is_shuffled", False)
             and getattr(sh.down_proj.weight, "is_shuffled", False)

@@ -74,10 +74,12 @@ def _fake_moe(**over):
         gate_up_proj=SimpleNamespace(
             weight=_shuffled(torch.empty(2 * dm.I, dm.H, dtype=torch.float8_e4m3fn)),
             weight_scale=torch.empty(2 * dm.I, dm.H // 32, dtype=torch.uint8),
+            native_a8_group_rows=1,
         ),
         down_proj=SimpleNamespace(
             weight=_shuffled(torch.empty(dm.H, dm.I, dtype=torch.float8_e4m3fn)),
             weight_scale=torch.empty(dm.H, dm.I // 32, dtype=torch.uint8),
+            native_a8_group_rows=1,
         ),
         swiglu_alpha=1.702,
         swiglu_limit=7.0,
@@ -119,6 +121,10 @@ def test_supported_layer_passes_the_gate():
         lambda m: setattr(m.experts.w13_weight, "is_shuffled", False),
         lambda m: setattr(m.shared_experts.gate_up_proj.weight, "is_shuffled", False),
         lambda m: setattr(m.shared_experts.down_proj.weight, "is_shuffled", False),
+        # generic per_1x32 MXFP8 (scales e8m0-shuffled in place) or a 32x32 source
+        lambda m: setattr(m.shared_experts.gate_up_proj, "native_a8_group_rows", None),
+        lambda m: setattr(m.shared_experts.down_proj, "native_a8_group_rows", None),
+        lambda m: setattr(m.shared_experts.gate_up_proj, "native_a8_group_rows", 32),
         lambda m: setattr(m.experts, "top_k", 8),
         lambda m: setattr(m.experts, "scoring_func", "softmax"),
         lambda m: setattr(m.experts, "use_ep", True),
