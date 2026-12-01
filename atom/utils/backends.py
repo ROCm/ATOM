@@ -472,14 +472,17 @@ def _hash_traced_files(files) -> str:
 
 def _hash_traced_graph(graph: fx.GraphModule, example_inputs) -> str:
     """md5 over the graph Dynamo traced: its code, the dtype, shape, strides
-    and device of its example inputs and of its `get_attr` tensors; the graph
-    factor of its compile-cache key.
+    and device of its inputs and of its `get_attr` tensors; the graph factor
+    of its compile-cache key.
 
     The traced graph is the result of everything that shaped it, so this
     covers what no list of factors does: an environment flag read while the
     model was built or traced, by ATOM or by AITER, changes the code or an
     input, and the artifact compiled for one graph is never loaded for
-    another. Dynamic dims hash as their symbols, not the traced sizes.
+    another. An input is described by the value Dynamo traced it as (its
+    placeholder's ``example_value`` / ``val``), so a dynamic dim hashes as its
+    symbol, not the size the first call happened to have; an input without
+    one falls back to its example input.
     """
     import hashlib
     import operator
@@ -490,7 +493,12 @@ def _hash_traced_graph(graph: fx.GraphModule, example_inputs) -> str:
         return value
 
     content = [graph.code]
-    content += [f"input {i}: {describe(v)}" for i, v in enumerate(example_inputs)]
+    placeholders = [n for n in graph.graph.nodes if n.op == "placeholder"]
+    for i, node in enumerate(placeholders):
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if value is None and i < len(example_inputs):
+            value = example_inputs[i]
+        content.append(f"{node.name}: {describe(value)}")
     for node in graph.graph.nodes:
         if node.op == "get_attr":
             value = operator.attrgetter(node.target)(graph)
