@@ -51,7 +51,7 @@ use crate::{
     observability::metrics::metrics_labels,
     protocols::{
         chat::ChatCompletionRequest,
-        common::{ResponseFormat, ToolChoice, ToolChoiceValue},
+        common::{ResponseFormat, StringOrArray, ToolChoice, ToolChoiceValue},
         completion::CompletionRequest,
         generate::GenerateRequest,
         validated::Normalizable,
@@ -70,6 +70,7 @@ use crate::{
             chat_render::{apply_template_controls, ChatControls, ReasoningToggle},
             generation_payload::GenerationPayload,
             inference::ParsedInference,
+            prefix_completion::{take_assistant_prefix, AssistantPrefix},
         },
         RouterTrait,
     },
@@ -100,6 +101,9 @@ pub struct AtomBridgeRuntime {
     pub(crate) reasoning_toggle: Option<ReasoningToggle>,
     /// The ids a chat's logprobs leave out (`TokenBridge.special_token_ids`).
     pub(crate) special_token_ids: Vec<u32>,
+    /// The model's fill-in-the-middle markers (`TokenBridge.fim_markers`):
+    /// what opens the prefix, the hole and the end.
+    pub(crate) fim_markers: Option<[String; 3]>,
     /// What `/v1/messages` reads of the model (`TokenBridge.messages_defaults`).
     pub(crate) messages_model: MessagesModel,
 }
@@ -139,6 +143,10 @@ impl AtomBridgeRuntime {
             })
             .transpose()?;
         let special_token_ids = bridge.getattr("special_token_ids")?.extract::<Vec<u32>>()?;
+        let fim_markers = bridge
+            .getattr("fim_markers")?
+            .extract::<Option<(String, String, String)>>()?
+            .map(|(begin, hole, end)| [begin, hole, end]);
         let messages_model = bridge.getattr("messages_defaults")?.extract::<String>()?;
         let messages_model = MessagesModel::from_json(&messages_model).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("messages_defaults: {e}"))
@@ -162,6 +170,7 @@ impl AtomBridgeRuntime {
             metrics_content_type,
             reasoning_toggle,
             special_token_ids,
+            fim_markers,
             messages_model,
         })
     }
@@ -384,6 +393,9 @@ pub(crate) struct RequestExtras {
     /// When the router took the request: its time to first token runs from
     /// here, as the OpenAI server's runs from its arrival.
     pub arrived_at: Option<Instant>,
+    /// It came through ATOM's `/beta` route, DeepSeek's beta contract: a
+    /// chat's assistant prefix is continued, a completion's `suffix` filled in.
+    pub beta: bool,
 }
 
 /// The session headers, in the OpenAI server's order of preference.
@@ -455,6 +467,7 @@ impl RequestExtras {
         let mut extras = Self {
             dp_session_id,
             dp_parent_session_id,
+            beta: request.uri.path().starts_with("/beta/"),
             ..Self::default()
         };
         if let ParsedInference::Generate(body) = &request.parsed {
@@ -463,8 +476,11 @@ impl RequestExtras {
             }
             extras.data_parallel_rank = body.data_parallel_rank.map(i64::from);
         }
+        // A beta chat's prefix is read off its body as sent.
         let keeps_chat_body = match &request.parsed {
-            ParsedInference::Chat(body) => keeps_chat_body || holds_to_response_format(body),
+            ParsedInference::Chat(body) => {
+                keeps_chat_body || extras.beta || holds_to_response_format(body)
+            }
             _ => false,
         };
         if !keeps_chat_body && !names_any(&request.body, &RAW_KEYS) {
@@ -811,6 +827,56 @@ impl AtomBridgeRouter {
             Err(e) => error::internal_error("response_read_failed", e.to_string()),
         }
     }
+
+    /// A `/beta` chat's trailing assistant prefix (`prefix_completion`), taken
+    /// off its messages, typed and as sent, to be continued after the render.
+    /// Refused where the render is not this chat's (a decode leg's prompt ids)
+    /// or a grammar would constrain the reply from its first token (strict
+    /// tools, which only `/beta` holds to their schemas).
+    fn take_assistant_prefix(
+        &self,
+        body: &mut ChatCompletionRequest,
+        mut chat_body: Option<Arc<Map<String, Value>>>,
+        extras: &RequestExtras,
+    ) -> Result<(Option<AssistantPrefix>, Option<Arc<Map<String, Value>>>), String> {
+        let Some(sent) = chat_body.as_mut().filter(|_| extras.beta) else {
+            return Ok((None, chat_body));
+        };
+        let strict = sent
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|tool| tool.pointer("/function/strict") == Some(&Value::Bool(true)));
+        if strict && sent.get("tool_choice") != Some(&json!("none")) {
+            return Err("strict function tools are not supported by the ATOM Rust \
+                 frontend yet; use the OpenAI server (USE_ATOMESH_ENTRYPOINTS=0)"
+                .into());
+        }
+        let messages = sent.get("messages").and_then(Value::as_array);
+        let controls = self
+            .app_context
+            .chat_controls_of(&self.runtime.served_model_name);
+        let Some(prefix) = take_assistant_prefix(messages.map_or(&[], Vec::as_slice), controls)?
+        else {
+            return Ok((None, chat_body));
+        };
+        if let Some(refusal) = prefix_refusal(body, self.runtime.messages_model.starts_in_reasoning)
+        {
+            return Err(refusal.into());
+        }
+        if extras.prompt_token_ids.is_some() {
+            return Err(
+                "an assistant prefix cannot be combined with image input or prompt_token_ids"
+                    .into(),
+            );
+        }
+        body.messages.pop();
+        if let Some(Value::Array(messages)) = Arc::make_mut(sent).get_mut("messages") {
+            messages.pop();
+        }
+        Ok((Some(prefix), chat_body))
+    }
 }
 
 /// The routes this router serves whose errors the OpenAI server writes in
@@ -858,6 +924,24 @@ fn grammar_refused() -> Response {
 }
 
 /// A chat whose `response_format` the engine holds its reply to.
+/// Why a `/beta` chat's assistant prefix cannot be continued, besides its own
+/// shape: a response format, whose grammar would start a fresh object after
+/// the prefix (as `_chat_completions` refuses it); or a template that begins
+/// inside reasoning with no opener (`starts_in_reasoning`), whose reply's
+/// channel this frontend reads off the prompt, which opens none.
+fn prefix_refusal(body: &ChatCompletionRequest, starts_in_reasoning: bool) -> Option<&'static str> {
+    if holds_to_response_format(body) {
+        return Some(
+            "an assistant prefix cannot be combined with structured output or strict tools",
+        );
+    }
+    starts_in_reasoning.then_some(
+        "an assistant prefix is not supported by the ATOM Rust frontend on a template that \
+         begins inside reasoning without an opener; use the OpenAI server \
+         (USE_ATOMESH_ENTRYPOINTS=0)",
+    )
+}
+
 fn holds_to_response_format(body: &ChatCompletionRequest) -> bool {
     matches!(
         body.response_format,
@@ -884,6 +968,29 @@ fn generate_wants_grammar(body: &GenerateRequest) -> bool {
     body.sampling_params
         .as_ref()
         .is_some_and(|p| p.regex.is_some() || p.ebnf.is_some())
+}
+
+/// A `/beta` completion's `suffix` as the model's fill-in-the-middle prompt
+/// (`_fill_in_the_middle_prompt`), written with its `markers`, refused as the
+/// OpenAI server refuses it; `None` where there is nothing to fill.
+fn fill_in_the_middle(
+    body: &CompletionRequest,
+    markers: Option<&[String; 3]>,
+) -> Result<Option<CompletionRequest>, String> {
+    let Some(suffix) = body.suffix.as_ref() else {
+        return Ok(None);
+    };
+    if body.echo {
+        return Err("echo cannot be combined with suffix".into());
+    }
+    let [begin, hole, end] = markers.ok_or("this model has no fill-in-the-middle format")?;
+    let StringOrArray::String(prompt) = &body.prompt else {
+        return Err("fill-in-the-middle needs 'prompt' as text, not token IDs".into());
+    };
+    let mut filled = body.clone();
+    filled.prompt = StringOrArray::String(format!("{begin}{prompt}{hole}{suffix}{end}"));
+    filled.suffix = None;
+    Ok(Some(filled))
 }
 
 impl std::fmt::Debug for AtomBridgeRouter {
@@ -1038,6 +1145,10 @@ impl RouterTrait for AtomBridgeRouter {
             let typed = serde_json::to_value(&body).ok()?;
             typed.as_object().cloned().map(Arc::new)
         });
+        let (prefix, chat_body) = match self.take_assistant_prefix(&mut body, chat_body, &extras) {
+            Ok(taken) => taken,
+            Err(e) => return error::bad_request("invalid_assistant_prefix", e),
+        };
         // A chat with a response format goes to `submit`, and every chat
         // where tool calls may be held, whose `request_tools` also reads the
         // tools a message declares (K3's dynamic tools).
@@ -1085,12 +1196,13 @@ impl RouterTrait for AtomBridgeRouter {
         ) {
             body.tool_choice = Some(ToolChoice::Value(ToolChoiceValue::Auto));
         }
-        let pipeline = self.pipeline.execute_chat_with(
+        let pipeline = self.pipeline.execute_chat_continuing(
             Arc::new(body),
             headers.cloned(),
             self.model_id(),
             Arc::clone(&self.app_context),
             sent,
+            prefix,
         );
         REQUEST_EXTRAS.scope(extras, pipeline).await
     }
@@ -1125,6 +1237,21 @@ impl RouterTrait for AtomBridgeRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
+        let filled;
+        // `/v1/completions` refuses a `suffix` (`completion_to_generate`).
+        let markers = self.runtime.fim_markers.as_ref();
+        let fim = match RequestExtras::current().beta {
+            true => fill_in_the_middle(body, markers),
+            false => Ok(None),
+        };
+        let body = match fim {
+            Ok(None) => body,
+            Ok(Some(fim)) => {
+                filled = fim;
+                &filled
+            }
+            Err(e) => return error::bad_request("invalid_request", e),
+        };
         let mut synthetic = match completion_to_generate(body) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
@@ -1215,6 +1342,7 @@ class Bridge:
     special_token_ids = []
     prompt_hash_block_size = 0
     messages_defaults = '{}'
+    fim_markers = None
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
     reasoning_toggle = '[\"enable_thinking\", false, true]'
     healthy = True
@@ -1526,6 +1654,48 @@ class Bridge:
         ))
         .await;
         assert_eq!(error["error"]["code"], "x");
+    }
+
+    #[tokio::test]
+    async fn a_beta_request_keeps_its_chat_and_fills_its_completions_middle() {
+        let (_pool, app) = app().await;
+        let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let read = extras(&app, "/beta/chat/completions", chat.clone())
+            .await
+            .unwrap();
+        assert!(read.beta && read.chat_body.is_some());
+        // A prefix is refused with a response format, or on a template that
+        // begins inside reasoning unopened; a plain chat is not.
+        let typed = |body: Value| serde_json::from_value::<ChatCompletionRequest>(body).unwrap();
+        assert!(prefix_refusal(&typed(chat.clone()), false).is_none());
+        assert!(prefix_refusal(&typed(chat.clone()), true).is_some());
+        let mut held = chat.clone();
+        held["response_format"] = json!({"type": "json_object"});
+        assert!(
+            prefix_refusal(&typed(held), false).is_some_and(|e| e.contains("structured output"))
+        );
+
+        let markers = ["<b>".to_string(), "<h>".to_string(), "<e>".to_string()];
+        let completion = |body: Value| serde_json::from_value::<CompletionRequest>(body).unwrap();
+        let fim = completion(json!({"model": "m", "prompt": "def f(", "suffix": "\n"}));
+        let filled = fill_in_the_middle(&fim, Some(&markers)).unwrap().unwrap();
+        assert!(matches!(filled.prompt, StringOrArray::String(p) if p == "<b>def f(<h>\n<e>"));
+        assert!(filled.suffix.is_none());
+        let plain = completion(json!({"model": "m", "prompt": "x"}));
+        assert!(fill_in_the_middle(&plain, None).unwrap().is_none());
+        for (body, markers) in [
+            (json!({"model": "m", "prompt": "x", "suffix": "y"}), None),
+            (
+                json!({"model": "m", "prompt": ["x"], "suffix": "y"}),
+                Some(&markers),
+            ),
+            (
+                json!({"model": "m", "prompt": "x", "suffix": "y", "echo": true}),
+                Some(&markers),
+            ),
+        ] {
+            assert!(fill_in_the_middle(&completion(body), markers).is_err());
+        }
     }
 
     #[test]

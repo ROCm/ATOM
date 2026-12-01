@@ -185,13 +185,36 @@ def test_messages_take_the_templates_switch_and_the_models_sampling():
         generation_config=types.SimpleNamespace(temperature=0.6, top_p=None)
     )
     chat_format = types.SimpleNamespace(
-        reasoning_toggle=("enable_thinking", False, True), takes_mid_system=False
+        reasoning_toggle=("enable_thinking", False, True),
+        takes_mid_system=False,
+        model_starts_in_reasoning=True,
     )
     assert json.loads(token_bridge.messages_defaults(config, chat_format)) == {
         "reasoning_toggle": ["enable_thinking", False, True],
         "takes_mid_system": False,
+        "starts_in_reasoning": True,
         "temperature": 0.6,
     }
+
+
+@pytest.mark.parametrize("adds_bos", [True, False])
+def test_fim_markers_open_with_the_bos_the_servers_ids_start_with(adds_bos):
+    markers = ("<｜fim▁begin｜>", "<｜fim▁hole｜>", "<｜fim▁end｜>")
+    vocab = {"<bos>": 0, **{m: i + 1 for i, m in enumerate(markers)}}
+
+    class Tokenizer:
+        bos_token = "<bos>"
+
+        def get_vocab(self):
+            return vocab
+
+        def encode(self, text, add_special_tokens=True):
+            ids = [0] if adds_bos and add_special_tokens else []
+            return ids + ([vocab[text]] if text in vocab else [])
+
+    begin, hole, end = token_bridge.fim_markers(Tokenizer())
+    assert (begin, hole, end) == ("<bos>" + markers[0], *markers[1:])
+    assert token_bridge.fim_markers(types.SimpleNamespace(get_vocab=dict)) is None
 
 
 # ── submit, outputs, abort ────────────────────────────────────────────────

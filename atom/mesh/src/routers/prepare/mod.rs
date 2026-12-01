@@ -23,6 +23,7 @@ pub(crate) mod chat_template;
 pub(crate) mod fast_tokenizer;
 pub mod generation_payload;
 pub(crate) mod parser_factory_lookup;
+pub(crate) mod prefix_completion;
 pub mod response_context;
 pub(crate) mod stop_decoder_builder;
 pub(crate) mod thread_tokenizer;
@@ -89,6 +90,28 @@ pub fn prepare_chat_with(
     sent: Option<&serde_json::Map<String, serde_json::Value>>,
     reads_prompt_opener: bool,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
+    prepare_chat_continuing(
+        req,
+        headers,
+        model_id,
+        components,
+        sent,
+        reads_prompt_opener,
+        None,
+    )
+}
+
+/// `prepare_chat_with`, its prompt continued by an assistant `prefix`
+/// (`prefix_completion`), whose reply is read as the continuation's.
+pub(crate) fn prepare_chat_continuing(
+    mut req: Arc<ChatCompletionRequest>,
+    headers: Option<HeaderMap>,
+    model_id: Option<String>,
+    components: &AppContext,
+    sent: Option<&serde_json::Map<String, serde_json::Value>>,
+    reads_prompt_opener: bool,
+    prefix: Option<&prefix_completion::AssistantPrefix>,
+) -> Result<(GenerationPayload, ResponseContext), Response> {
     let started = std::time::Instant::now();
     let model_id_str = model_id.as_deref().ok_or_else(|| {
         error!("model_id not set");
@@ -99,8 +122,16 @@ pub fn prepare_chat_with(
     let body_ref = filter_chat_request_by_tool_choice(&req);
 
     let controls = components.chat_controls_of(model_id_str);
-    let (text, prompt_opener) = chat_render::render_chat(&body_ref, sent, &*tokenizer, controls)
-        .map_err(|e| error::bad_request("process_messages_failed", e))?;
+    let (mut text, mut prompt_opener) =
+        chat_render::render_chat(&body_ref, sent, &*tokenizer, controls)
+            .map_err(|e| error::bad_request("process_messages_failed", e))?;
+    let mut answer_started = false;
+    if let Some(prefix) = prefix {
+        let continued = prefix_completion::continue_prompt(text, prompt_opener, prefix)
+            .map_err(|e| error::bad_request("invalid_assistant_prefix", e))?;
+        (text, prompt_opener, answer_started) =
+            (continued.prompt, continued.opener, continued.answer_started);
+    }
     let processed = ProcessedMessages {
         text,
         stop_sequences: body_ref.stop.clone(),
@@ -140,6 +171,10 @@ pub fn prepare_chat_with(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    if answer_started {
+        // The reply continues the answer: none of it is reasoning.
+        Arc::make_mut(&mut req).separate_reasoning = false;
+    }
     let ctx = ResponseContext {
         original: ProtocolRequest::Chat(Arc::clone(&req)),
         model_id,

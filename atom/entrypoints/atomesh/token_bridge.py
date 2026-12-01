@@ -55,6 +55,7 @@ from atom.entrypoints.openai.chat_encoders import (
     resolve_reasoning_toggle,
     template_takes_mid_system,
 )
+from atom.entrypoints.openai.fim import resolve_fim_format
 from atom.entrypoints.openai.logprobs import TokenBytes, special_token_ids
 from atom.entrypoints.openai.model_capabilities import deployment_metadata
 from atom.entrypoints.openai.pd_handoff import (
@@ -125,13 +126,16 @@ class ChatFormat:
         # server finds it (`resolve_reasoning_toggle`, the encoder's included).
         self.reasoning_toggle = resolve_reasoning_toggle(tokenizer, self.encoder)
         self.takes_mid_system = template_takes_mid_system(tokenizer, self.encoder)
+        source = chat_template_source(tokenizer, self.encoder)
+        # The template begins its reply inside reasoning with no opener in the
+        # prompt: read for the grammar's channel, and by Rust, which refuses
+        # a /beta assistant prefix on such a template.
+        self.model_starts_in_reasoning = template_opens_reasoning_implicitly(source)
         if not structured_output.available():
             return  # nothing is held: `channel` is never asked
-        source = chat_template_source(tokenizer, self.encoder)
         self.dialect, _ = resolve_dialect(
             source, render_probe_prompt(tokenizer, self.encoder, tools=False) or ""
         )
-        self.model_starts_in_reasoning = template_opens_reasoning_implicitly(source)
 
     @staticmethod
     def holds_tool_calls(tool_parser_cls: Any) -> bool:
@@ -273,6 +277,8 @@ class TokenBridge:
         # Built on the first chat that asks for logprobs: whether the
         # tokenizer is one `TokenBytes` reads, as the OpenAI server checks it.
         self._token_bytes = None
+        # Read by Rust: how `/beta/completions` writes a `suffix`'s prompt.
+        self.fim_markers = fim_markers(tokenizer)
         # Read by Rust: what `/v1/messages` takes of the model.
         self.messages_defaults = messages_defaults(config, self._format)
         self._max_model_len = getattr(config, "max_model_len", None)
@@ -745,11 +751,32 @@ def _schema_of_generate(json_schema: str | None) -> str | None:
     )
 
 
+def fim_markers(tokenizer: Any) -> tuple[str, str, str] | None:
+    """The model's fill-in-the-middle markers (`resolve_fim_format`) as Rust
+    writes the prompt: what opens the prefix, the hole and the end. Rust
+    encodes without special tokens, so the BOS the OpenAI server's ids start
+    with -- written by the format, or added by the tokenizer -- opens it."""
+    fim = resolve_fim_format(tokenizer)
+    if fim is None:
+        return None
+    bos = fim.bos
+    token = getattr(tokenizer, "bos_token", None)
+    if (
+        not bos
+        and token
+        and tokenizer.encode("")[:1] == [tokenizer.get_vocab().get(token)]
+    ):
+        bos = token
+    return bos + fim.begin, fim.hole, fim.end
+
+
 def messages_defaults(config: Any, chat_format: ChatFormat) -> str:
     """What the OpenAI server's `/v1/messages` reads of the model, as JSON:
     the template's reasoning switch, whether it takes a system message inside
-    the conversation (else such messages fold into user turns), and the
-    `generation_config` sampling a message falls back on."""
+    the conversation (else such messages fold into user turns), whether it
+    begins its reply inside reasoning with no opener (`/beta` refuses an
+    assistant prefix there), and the `generation_config` sampling a message
+    falls back on."""
     generation = getattr(config, "generation_config", None)
     sampling = {
         name: getattr(generation, name, None)
@@ -759,6 +786,7 @@ def messages_defaults(config: Any, chat_format: ChatFormat) -> str:
         {
             "reasoning_toggle": chat_format.reasoning_toggle,
             "takes_mid_system": chat_format.takes_mid_system,
+            "starts_in_reasoning": chat_format.model_starts_in_reasoning,
             **{name: value for name, value in sampling.items() if value is not None},
         }
     )

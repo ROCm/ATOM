@@ -38,6 +38,9 @@ pub(crate) struct MessagesModel {
     /// The model's `generation_config` sampling defaults (`temperature`,
     /// `top_p`, `top_k`), which a message takes where it names none.
     pub sampling_defaults: Map<String, Value>,
+    /// `template_opens_reasoning_implicitly`: the template begins its reply
+    /// inside reasoning with no opener in the prompt.
+    pub starts_in_reasoning: bool,
 }
 
 impl MessagesModel {
@@ -59,6 +62,7 @@ impl MessagesModel {
             takes_mid_system: raw.get("takes_mid_system") == Some(&Value::Bool(true)),
             reasoning_toggle,
             sampling_defaults,
+            starts_in_reasoning: raw.get("starts_in_reasoning") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -897,6 +901,7 @@ mod tests {
             takes_mid_system: true,
             reasoning_toggle: Some(("enable_thinking".into(), json!(false), json!(true))),
             sampling_defaults: Map::from_iter([("temperature".into(), json!(0.6))]),
+            starts_in_reasoning: false,
         };
         let body = json!({
             "model": "claude", "max_tokens": 64, "stop_sequences": ["END"],

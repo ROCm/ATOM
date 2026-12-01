@@ -180,6 +180,25 @@ mesh's gRPC routing already runs.
   `cache_read_input_tokens`, pings in place of withheld reasoning, errors in
   Anthropic's shape. What the chat route refuses (images; regex and EBNF
   grammars) is refused here too.
+* `/beta/chat/completions` and `/beta/completions`, DeepSeek's beta contract
+  as the OpenAI server serves it (`prefix_completion.py`, `fim.py`): a chat
+  whose last message is an assistant message with `prefix: true` is rendered
+  without it and continued by its text (`prepare/prefix_completion.rs`), for
+  Jinja templates and ATOM's encoders alike -- in thinking mode its
+  `reasoning_content` continues the chain of thought and its `content`
+  closes it first (and opens Kimi-K3's answer channel), and a reply that
+  continues the answer is read as answer only; a completion's `suffix` is
+  written into the model's fill-in-the-middle prompt with the markers
+  `resolve_fim_format` finds (`TokenBridge.fim_markers`). Refused as there:
+  a misplaced or malformed prefix, a prefix on a decode leg, `echo` with a
+  `suffix`, a model without FIM markers, an assistant prefix with a
+  `response_format` (its grammar would start a fresh object after the
+  prefix); strict function tools (only `/beta` holds them to their schemas,
+  which `TokenBridge.hold_output` does not yet); and, here only, an
+  assistant prefix on a template that begins inside reasoning without an
+  opener (`model_starts_in_reasoning`), where the reply's channel is not
+  read off the prompt.
+  Other routers answer the `/beta` paths with a 404.
 * `/v1/models`, `/get_model_info`, `/get_server_info`; `/health_generate`
   reports `CoreManager.is_healthy()`.
 * `/health` and `/readiness` as the OpenAI server's `/health`: `{"status":
@@ -329,7 +348,7 @@ submit, the finish-reason mapping, an engine end that fails the request);
 | Phase | Work |
 |---|---|
 | P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice) |
-| P3 | `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
+| P3 | `/v1/responses` checked against the OpenAI server |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
 Each model served this way is checked against the OpenAI server: the prompt
@@ -387,6 +406,12 @@ every endpoint, GSM8K, and a concurrency sweep.
   text it inserts, or a delta whose text the reply does not hold as bytes (a
   replacement character), claims nothing here. A streamed delta's logprobs
   go out with it, not held back while the tool parser holds earlier text.
+* `/beta/completions` takes what `/v1/completions` takes on this router:
+  `echo` is refused, `max_tokens: 0` is not answered with the prompt alone,
+  and `stream_options.include_usage` is not written as DeepSeek's contract
+  writes it (usage on every chunk). An assistant prefix's
+  continuation is read as answer by leaving the reasoning parser out, so a
+  model whose answer has framing of its own other than Kimi-K3's keeps it.
 * `/v1/messages`: a reply's blocks come in the order thinking, text, tool_use
   (the chat's fields), not the order the model wrote them; `message_start`
   names the prompt's tokens without the prefix-cache hit, which
