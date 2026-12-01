@@ -373,6 +373,7 @@ def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
+    sched._speculative = False
     return sched
 
 
@@ -1666,6 +1667,7 @@ def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=True,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
@@ -1911,6 +1913,7 @@ def _head_for_batch(batch, *, dynamic_chunking_active=False):
         _defer_prefix_hash=False,
         pp_size=2,
         pp_max_inflight=2,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=False,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
