@@ -345,8 +345,22 @@ so both would land at the same level and in the same queue pool.
 A plugin frontend (vLLM, SGLang) ignores the flag: it never runs ATOM's
 `ModelRunner`, which is what makes the switch.
 
+`ATOM_GRAPH_SIDE_STREAMS=0` leaves this flag nothing to do in a graph: with
+every branch recorded on the capture stream there is no parallel stream to keep
+out of the launch queue. That is the default on MI355X whenever
+`GPU_MAX_HW_QUEUES` is set above four, which every DeepSeek-V4 and V4.1 recipe
+does, so the flag reaches captured graphs only where the variable is unset or at
+most four, as the Kimi-K3 recipes leave it. The two cover different bindings and
+neither substitutes for the other: `ATOM_GRAPH_SIDE_STREAMS` is for a branch
+queue that shares a command processor pipe with the launch queue, and a separate
+priority pool does not renumber the queues it would share that pipe with; this
+flag is for a branch queue that *is* the launch queue, which dropping the
+branches avoids only by giving up the overlap.
+
 Measured on Kimi-K3, 8x MI355X, `GPU_MAX_HW_QUEUES=2`, C32 128k/1k: without it
-every even captured batch size serialized the shared expert.
+every even captured batch size serialized the shared expert. At the unset
+default of four, a graph's parallel stream lands on the launch queue about a
+quarter of the time rather than half, so expect less than the measured gain.
 
 ### DSpark block sampling
 
