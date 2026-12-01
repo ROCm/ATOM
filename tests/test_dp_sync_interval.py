@@ -426,7 +426,7 @@ def test_a_command_the_group_finds_expired_runs_nowhere_and_fails_everywhere():
     assert not failures
     for e in engines:
         assert _dp_runs(e) == [], f"rank {e.rank} ran it"
-        ((kind, reply),) = e.replies
+        ((_, reply),) = e.replies
         assert reply["request_id"] == "r1" and "none of them ran it" in reply["error"]
 
 
