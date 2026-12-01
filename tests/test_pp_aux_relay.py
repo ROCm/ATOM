@@ -56,16 +56,14 @@ def _pp_group(group):
     return mock.patch("atom.spec_decode.pp_aux_relay.get_pp_group", return_value=group)
 
 
-def _relay(
-    layer_ids, n_layers, resident_range, *, first, last, hidden=8, max_tokens=None
-):
+def _relay(layer_ids, n_layers, resident_range, *, first, last, hidden=8):
     target = _FakeTarget(n_layers, resident_range)
     spec = AuxCaptureSpec(
         layer_ids=tuple(layer_ids), hidden_size=hidden, extract=lambda out, mod: out
     )
     group = types.SimpleNamespace(is_first_rank=first, is_last_rank=last)
     with _pp_group(group):
-        relay = PPAuxRelay(spec, target, max_tokens=max_tokens, dtype=torch.float32)
+        relay = PPAuxRelay(spec, target)
         relay.arm(target)
     return relay, target
 
@@ -232,53 +230,6 @@ def test_relay_send_is_sized_to_the_forward_rows():
         torch.testing.assert_close(sent[:, :16], torch.ones(n, 16))
         torch.testing.assert_close(sent[:, 16:], torch.full((n, 8), 6.0))
         assert relay._send is None, "pack must hand the buffer over"
-
-
-def test_graph_relay_retains_the_capture_destination_between_forwards():
-    relay, target = _relay([-1, 2, 6], 8, (4, 8), first=False, last=False, max_tokens=8)
-    assert relay.resident
-    captured = relay._send
-    pointer = captured.data_ptr()
-    # Capture installs a write into this address. GPU replay does not rerun
-    # the Python assignment that eager hooks use to open a fresh payload.
-    _run_target(relay, target, 8, 8)
-    first = relay.pack(torch.full((8, 16), 2.0), 8)
-    assert first.data_ptr() == pointer
-    for rows, value in ((3, 7.0), (8, 11.0), (1, 13.0)):
-        captured[:rows, 16:].fill_(value)  # the recorded copy's destination
-        packed = relay.pack(torch.full((rows, 16), value + 1), rows)
-        assert packed.shape == (rows, 24)
-        assert packed.is_contiguous() and packed.data_ptr() == pointer
-        torch.testing.assert_close(packed[:, 16:], torch.full((rows, 8), value))
-        torch.testing.assert_close(packed[:, :16], torch.full((rows, 16), value + 1))
-        assert relay._send is captured
-
-
-def test_graph_relay_bucket_miss_still_writes_the_resident_buffer():
-    relay, target = _relay([-1, 2], 8, (0, 4), first=True, last=False, max_tokens=8)
-    pointer = relay._send.data_ptr()
-    for rows in (8, 3, 1, 8):
-        _run_target(relay, target, rows, 8)
-        packed = relay.pack(None, rows)
-        assert packed.data_ptr() == pointer and packed.shape == (rows, 16)
-        torch.testing.assert_close(packed[:, 8:], torch.full((rows, 8), 2.0))
-
-
-def test_graph_relay_without_own_taps_keeps_the_received_payload():
-    relay, _ = _relay([2, 6], 12, (7, 9), first=False, last=False, max_tokens=8)
-    received = torch.randn(3, 16)
-    assert not relay.resident and relay._send is None
-    assert relay.pack(received, 3).data_ptr() == received.data_ptr()
-
-
-def test_graph_last_stage_absorbs_current_aux_without_an_outgoing_buffer():
-    relay, _ = _relay([-1, 2, 6], 8, (4, 8), first=False, last=True, max_tokens=8)
-    drafter = mock.Mock()
-    assert not relay.resident and relay._send is None
-    for rows in (8, 3, 1):
-        incoming = torch.randn(rows, 16)
-        relay.absorb(incoming, drafter)
-        assert drafter.take_relayed_aux.call_args.args[0] is incoming
 
 
 @pytest.mark.parametrize("world_size", [1, 2])
