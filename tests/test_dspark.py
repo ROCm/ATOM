@@ -987,6 +987,8 @@ def _proposer_with_graph_bs(
     monkeypatch.setattr(DSparkProposer, "verify_scheduler", None, raising=False)
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=256,
         eplb_enable=eplb,
@@ -2325,6 +2327,7 @@ def test_first_attention_layer_num_follows_the_kv_binding():
     assert draft.first_attention_layer_num == 17
     cache = types.SimpleNamespace(k_cache=torch.zeros(2))
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = draft
     assert (
         proposer._bound_draft_k_cache(
@@ -2457,6 +2460,8 @@ def _paged_proposer(
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
     p.dcp_world_size = dcp
@@ -2722,6 +2727,8 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
     mod_ps = sys.modules["aiter.dist.parallel_state"]
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
     p.dcp_world_size = dcp_world_size
@@ -2920,6 +2927,7 @@ def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkey
     seen = {}
     monkeypatch.setattr(draft_kv, "draft_kv_builder", lambda runner, hf, model: None)
     p = DSparkProposer.__new__(DSparkProposer)
+    p._fused_meta = False  # the generic block metadata path
     p.speculative_config = types.SimpleNamespace(
         draft_model_hf_config=types.SimpleNamespace(),
         draft_kv_dtype="bf16",  # as `Config` resolved it, under an fp4 target
@@ -2945,6 +2953,8 @@ def test_dtype_q_follows_the_drafts_dtype_not_the_targets():
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     p = DSparkProposer.__new__(DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(kv_cache_dtype="fp4")
     p.dtype = torch.bfloat16
     p.speculative_config = types.SimpleNamespace(draft_kv_dtype="bf16")
@@ -2990,6 +3000,7 @@ def test_k3_dspark_mla_draft_resolves_to_the_generic_extractor():
 
     # ...and that absence must actually route it to the generic extractor.
     proposer = DSparkProposer.__new__(DSparkProposer)
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = dspark.KimiK3DSpark.__new__(dspark.KimiK3DSpark)
     proposer.config = _dspark_proposer_config()
     spec = proposer._aux_capture_spec()
@@ -3043,6 +3054,8 @@ def test_dspark_proposer_hands_the_target_layers_to_the_draft():
         return AuxCaptureSpec(layer_ids, hidden_size, lambda output, block: None)
 
     proposer = proposer_mod.DSparkProposer.__new__(proposer_mod.DSparkProposer)
+
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = types.SimpleNamespace(target_aux_capture_spec=own)
     proposer.config = _dspark_proposer_config()
     target = types.SimpleNamespace(
@@ -3064,6 +3077,8 @@ def test_dspark_proposer_refuses_a_drafts_own_spec_under_pp_before_reading_layer
     calls = []
 
     proposer = proposer_mod.DSparkProposer.__new__(proposer_mod.DSparkProposer)
+
+    proposer._fused_meta = False  # the generic block metadata path
     proposer.model = types.SimpleNamespace(
         target_aux_capture_spec=lambda *args: calls.append(args)
     )
@@ -3305,6 +3320,7 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
     # The served Markov tables: bf16, on the GPU.
     draft.markov_head.to("cuda", torch.bfloat16)
     p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=8,
         pipeline_parallel_size=1,
@@ -3344,6 +3360,8 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     assert draft_cls.block_attention_is_mla is is_mla
 
     p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
+
+    p._fused_meta = False  # the generic block metadata path
     p.config = types.SimpleNamespace(
         max_num_seqs=8, max_model_len=4096, max_num_batched_tokens=1024
     )
