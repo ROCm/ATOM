@@ -6,9 +6,9 @@ import, no overlay, no private tuned CSV). Every opt-in switch (the `ATOM_M3_*` 
 is off by default; the numeric knobs are not all zero by default (`ATOM_PREFILL_DELAYER_TARGET_FILL` defaults to 0.9,
 `ATOM_TOKEN_GRAPH_SIZES` to `256,512,1024,2048,3072`, `ATOM_SCHED_FINISH_HOLD_MAX_MS`/`_MAX_TOKENS` to 500/400,
 `ATOM_SCHED_ITL_RISK_MAX_MS` to 300), and the recipe sets them explicitly. A flag works once the PR named next to it is
-merged. Numbers are from the stack builds described in "Reproducing the stack" (the PR numbers there are the
-live ones as of 2026-11-25; several PRs the builds used were later merged into others, see "PRs the builds used that
-are closed"); read the caveats first.
+merged. Numbers are from the stack builds described in "Reproducing the stack" (built 2026-11-25; PR states below are
+as of 2026-12-01, and several PRs the builds used were later merged into others or closed, see "PRs the builds used
+that are closed"); read the caveats first.
 
 ## Caveats (read before quoting any number)
 
@@ -20,12 +20,12 @@ are closed"); read the caveats first.
    3600 s official numbers.
 3. Interactivity `ix_p90 = 1000 / ITL p90 (ms)`. **Throughput reaches 85% of the reference at every concurrency, but
    interactivity does not at c32 and c64** (77% and 64-74%); the remaining gap is the decode step (+1.5 ms) at c32 and
-   prefill/queueing at c64. This recipe is not yet the user's target of >= 85% on both.
+   prefill/queueing at c64.
 4. The GSM8K gate margin is thin (pooled 8 runs 0.9629 against a 0.9626 line, see "Accuracy gate").
 5. The measured trees carry #3510/#3511 as cherry-picks of the earlier 55-commit-branch commits (`2e833df17`,
    `ad44f6d0f`), whose SP MoE chain imports a private `atom.model_ops.minimax_m3.flydsl_moe` package that public main
    does not have. The PR heads are now single commits on main (#3510 `e7c63d7a9`, #3511 `7c403a3e5`) that import the
-   chain from aiter (`aiter.ops.flydsl.kernels.minimax_m3_moe_prefill`, ROCm/aiter#8699, draft) instead; the numbers
+   chain from aiter (`aiter.ops.flydsl.kernels.minimax_m3_moe_prefill`, ROCm/aiter#8699, merged) instead; the numbers
    below were not repeated with those ported imports (see "Commits needed from #3510/#3511").
 6. The aiter side is the image's aiter plus the listed PRs; three of them (#8548 stack, #8555, #8584 now #8582) carry
    conflict resolutions that the stack builder did by hand (see "Divergences from the PR heads").
@@ -49,9 +49,12 @@ Common to both (the F set, all provided by PRs listed below): `ATOM_PREFILL_DECO
 `ATOM_SCHED_FINISH_HOLD_LEFT=128`, `ATOM_SCHED_FINISH_HOLD_MAX_MS=500`, `ATOM_SCHED_FINISH_HOLD_MAX_TOKENS=400`,
 `ATOM_SCHED_ITL_RISK_MS=4.5`, `ATOM_SCHED_ITL_RISK_MAX_MS=150`, `ATOM_PREFIX_DEMOTE_DECODE=1`,
 `ATOM_M3_PREFILL_TOKEN_GRAPH=1`, `ATOM_TOKEN_GRAPH_SIZES=256,512,1024`, `ATOM_MONO_MAX_ROWS=8`,
-`ATOM_DSPARK_BLOCK_BS_LADDER=1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64`, `ATOM_LM_HEAD_RING=1`,
-`ATOM_DSPARK_FC_RING=1` (both ring flags belong to the retired ATOM #3776/#3786, see the flag table),
 `ATOM_M3_FUSED_INDEX_SELECT=1`, `AITER_FLY_AR_PULL=1`, `ATOM_M3_PREFILL_TOPK_FLYDSL=0`, `ATOM_M3_SP_PREFILL=1`.
+
+The measured trees also set three flags that no live PR provides, so a public build has nothing to set for them:
+`ATOM_DSPARK_BLOCK_BS_LADDER=1,2,...,64` (ATOM #3789, closed as redundant: the draft block already runs at the
+target's padded capture size), `ATOM_LM_HEAD_RING=1` and `ATOM_DSPARK_FC_RING=1` (ATOM #3776/#3786, closed; see the
+flag table).
 
 ### c8 / c16 / c32: "FsW"
 
@@ -59,10 +62,10 @@ Common set plus:
 
 ```
 ATOM_M3_SP_SHARED_LOCAL=1      # owner-local shared expert (#3805)
-ATOM_M3_QKV_CHAIN=1            # QKV front chain, 17-128 decode rows (#3809/#3810, aiter #8607; the measured tree used the
+ATOM_M3_QKV_CHAIN=1            # QKV front chain, 17-128 decode rows (#3810, aiter #8607; the measured tree used the
                                # pre-merge chain #8606/#8607/#8610/#8611, see "PRs the builds used that are closed")
-ATOM_M3_DECODE_MOE=1           # decode MoE chain (old #3787 head, aiter #8548-#8556 incl. the w13_split commit of #8555;
-                               # #3787 is being rewritten onto aiter #8676 fused_moe(shared_folded=True) and the flag goes away)
+ATOM_M3_DECODE_MOE=1           # decode MoE chain (#3787 head a779e6967 on aiter #8548-#8556 incl. the w13_split commit of
+                               # #8555; aiter #8548/#8553/#8555 are closed, see "PRs the builds used that are closed")
 --spec-decode-kv-cache-dtype fp8
 ```
 
@@ -105,7 +108,7 @@ Memory and KV pool (the c64 result depends on them):
 | Flag | Price | Evidence |
 |---|---|---|
 | `ATOM_M3_DECODE_MOE=1` with the old #3787 head | +34 GB/GPU (second re-laid w13 copy), -18.5k KV blocks (90% of the loss to the reference) | Fs boot log |
-| `ATOM_M3_DECODE_MOE=1` with #3787 `a779e6967` + aiter #8555 w13_split (the interface #8676 replaces) | +2.4 GB peak (routed w13 is read in place; 36 MiB held per MoE layer and rank) | FsW boot log: peak_torch 76.39 GB |
+| `ATOM_M3_DECODE_MOE=1` with #3787 `a779e6967` + aiter #8555 w13_split (#8555 and #8676 are closed) | +2.4 GB peak (routed w13 is read in place; 36 MiB held per MoE layer and rank) | FsW boot log: peak_torch 76.39 GB |
 | `ATOM_M3_SP_PREFILL=1` | +3.1 GB/GPU (`o_proj_full`, an unsharded o_proj copy), -1.3k KV blocks | Fs vs Fm |
 | `ATOM_M3_SP_SHARED_LOCAL=1` | +3.1 GiB/GPU (unsharded shared expert, 57 layers), -1.6k KV blocks | Fs3 vs Fs |
 | `--spec-decode-kv-cache-dtype fp8` | draft KV entry 1,986,560 -> 1,827,840 bytes: +8.7% KV blocks (public flag, nothing to port) | FsD/FmK boot logs |
@@ -135,12 +138,14 @@ The gate was run with the SP flags, the chain and the fp8 draft KV on. It is not
 
 All PRs are against `main` unless noted. Merge order (stack bases first):
 
-aiter (aiter main `c7d4f9fe1` as the base of the builds; open PRs as of 2026-11-25):
+aiter (aiter main `c7d4f9fe1` as the base of the builds; the PRs as merged into the build trees on 2026-11-25. As of
+2026-12-01, #8472, #8556, #8574, #8575, #8581, #8582, #8587, #8598, #8599, #8607, #8675 and #8699 are merged into aiter
+main; #8548, #8553, #8555, #8578 and #8676 are closed):
 
-1. `#8548 -> #8553 -> #8555 -> #8556` (decode MoE chain; #8548 now includes the decode router GEMM work of the closed
-   #8551/#8552; the builds' #8555 head is `#8553`'s plus the `w13_split` commit `9e02b0320`). #8676 sits on top of
-   these four and is the final decode-MoE interface (`fused_moe(shared_folded=True)`, tuned rows, `--decode-chain`
-   tuner); the old #3787 head used the mega_moe_tp ops directly.
+1. `#8548 -> #8553 -> #8555 -> #8556` (decode MoE chain; #8548 included the decode router GEMM work of the closed
+   #8551/#8552; the builds' #8555 head is `#8553`'s plus the `w13_split` commit `9e02b0320`). aiter closed #8548, #8553,
+   #8555 and #8676 as a parity port of the decode path aiter main already serves through `mega_moe_tp` (#8270); only
+   #8556's E128 expert sort was merged. The FsW numbers therefore depend on ops that are not in aiter main.
 2. `#8675` (small-M BF16 ring GEMM, policies `rg` for lm_head and `rk` for the DSpark draft fc, selected by `tgemm`
    tuned rows; only the `rk` rows are reached from ATOM today: the `rg` rows need a preshuffled lm_head weight passed
    with `is_shuffled=True`, and `ParallelLMHead.local_logits` still passes the row-major weight, so the lm_head ring
@@ -152,7 +157,7 @@ aiter (aiter main `c7d4f9fe1` as the base of the builds; open PRs as of 2026-11-
 5. `#8578 -> #8582` (o_proj_full 8-wave picks; persistent 4-wave GEMM, tuner backend and o_proj_full rows; #8582
    contains the closed #8584, including the inference-tensor scale-cache-key fix), (`#8599`, MXFP8 small-M config rows, is not in the measured trees and not in the recipe: see below).
 6. `#8581` (prefill top-16 selector inside `topk_per_row_small_k`; present, flag off).
-7. `#8607` (draft) for the QKV front chain: one op, 1-64 rows one launch and 65-128 rows split-K, reading plain
+7. `#8607` for the QKV front chain: one op, 1-64 rows one launch and 65-128 rows split-K, reading plain
    row-major activation codes from `per_group_quant_hip`. The closed #8606 (shuffled quantizer), #8610 and #8611 are
    folded into it (#8606 is withdrawn: the front no longer needs its layout).
 
@@ -178,17 +183,17 @@ ATOM (main `d0dec1480`):
 
 1. `#3721`, `#3722`, `#3723`, `#3724` (any order; each carries the others' `dspark.py` resolution).
 2. `#3775` (scheduler policies), `#3783` (prefill token graphs), `#3784` (mono row cap), `#3785` (fused index select,
-   needs aiter #8575), `#3789` (draft block batch ladder), `#3788` (prefill top-16; code present,
+   needs aiter #8575), `#3788` (prefill top-16; code present,
    `ATOM_M3_PREFILL_TOPK_FLYDSL=0`, needs aiter #8581). `#3776` (LM head ring) and `#3786` (draft fc ring) are closed:
    the draft fc ring is reached through aiter #8675's `rk` tuned rows, while the lm_head ring (`rg`) is not reached
    from ATOM until it keeps the lm_head weight shuffled with `is_shuffled=True`; `ATOM_LM_HEAD_RING` /
    `ATOM_DSPARK_FC_RING` exist only in the measured trees, not in a live PR. Note the measured trees called the draft fc ring through `fc_taps`
    (#3786); #3723's `write_context_kv` calls `self.fc` directly and bypassed `fc_taps`, so the ring was not on that
    fused path there. Whether the tuned-row route covers that call is not measured.
-3. `#3787` (decode MoE chain; the measured head `a779e6967` needs aiter #8548-#8556; the rewrite onto aiter #8676
-   drops `ATOM_M3_DECODE_MOE`).
+3. `#3787` (decode MoE chain, `ATOM_M3_DECODE_MOE`; the measured head `a779e6967` needs aiter #8548-#8556, of which
+   only #8556 is merged).
 4. SP prefill: **#3510 then #3511** (see below), then `#3805` (shared-local), then `#3807` (glue).
-5. `#3809`, `#3810` (QKV chain; draft, need aiter #8607; planned to merge into one thin PR over it).
+5. `#3810` (QKV chain, needs aiter #8607; the closed #3809 is folded into it).
    Also `#3811` (`getattr` fix for `moe.fhmoe`), `#3808` (norm + quant hand-off, no end-to-end gain at c32, not in the
    recipe) and `#3812` (o_proj all-to-all through aiter `all_to_all`, needs aiter #8587, no flag) are stacked on the SP
    prefill base.
@@ -202,8 +207,8 @@ order, on a tree that also contains the private `atom/model_ops/minimax_m3/flyds
 imports (public main has no such package: those two commits alone fail at the first eligible SP prefill).
 
 What a public build should use instead: the current PR heads, #3510 `e7c63d7a9` then #3511 `7c403a3e5` (single commits
-on main). #3511 ports the imports to aiter's `minimax_m3_moe_prefill` package and needs **ROCm/aiter#8699** (draft; it
-is not in the aiter list above because no measured arm contained it). The dependent patches (#3805, #3807, #3811,
+on main). #3511 ports the imports to aiter's `minimax_m3_moe_prefill` package and needs **ROCm/aiter#8699** (merged;
+it is not in the aiter list above because no measured arm contained it). The dependent patches (#3805, #3807, #3811,
 #3812) are stacked on the old private base, so before reproducing the numbers they have to be re-applied on the new
 heads; that rebase and a re-measurement with the ported imports have not been done.
 
@@ -244,15 +249,15 @@ ATOM PRs (ROCm/ATOM):
 | `ATOM_PREFIX_DEMOTE_DECODE` | `1` | #3775 |
 | `ATOM_M3_PREFILL_TOKEN_GRAPH`, `ATOM_TOKEN_GRAPH_SIZES` | `1`, `256,512,1024` | #3783 (`ATOM_TOKEN_GRAPH_SIZES` is on main, default `256,512,1024,2048,3072`) |
 | `ATOM_MONO_MAX_ROWS` | `8` | #3784 |
-| `ATOM_DSPARK_BLOCK_BS_LADDER` | `1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64` | #3789 |
+| `ATOM_DSPARK_BLOCK_BS_LADDER` | `1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64` (measured trees only) | ATOM #3789 is closed as redundant (the draft block already runs at the target's padded capture size): nothing to set |
 | `ATOM_LM_HEAD_RING` | `1` (measured trees only) | ATOM #3776 is closed; aiter #8675 has `rg` rows but they need a preshuffled lm_head weight, which ATOM does not pass yet: no live replacement |
 | `ATOM_DSPARK_FC_RING` | `1` (measured trees only) | ATOM #3786 is closed; aiter #8675 tuned rows (`rk`) replace it, no ATOM flag |
 | `ATOM_M3_FUSED_INDEX_SELECT` | `1` | #3785 and aiter #8575 |
-| `ATOM_M3_DECODE_MOE` | `1` (c8-c32), `0` (c64) | old #3787 head and aiter #8548-#8556; the #3787 rewrite on aiter #8676 drops the flag |
+| `ATOM_M3_DECODE_MOE` | `1` (c8-c32), `0` (c64) | #3787 (measured head `a779e6967`) and aiter #8548-#8556, of which only #8556 is merged |
 | `ATOM_M3_SP_PREFILL` | `1` | #3510/#3511 |
 | `ATOM_M3_SP_SHARED_LOCAL` | `1` (c8-c32 only) | #3805 |
 | (no flag) | SP glue fusion #3807; o_proj all-to-all through aiter `all_to_all` #3812 (needs aiter #8587; the earlier `ATOM_M3_SP_COMM` knob is removed there) | |
-| `ATOM_M3_QKV_CHAIN` | `1` (c8-c32 only) | #3809, #3810 and aiter #8607 (draft) |
+| `ATOM_M3_QKV_CHAIN` | `1` (c8-c32 only) | #3810 and aiter #8607 (merged) |
 | `ATOM_M3_PREFILL_TOPK_FLYDSL` | `0` | #3788 and aiter #8581 (measured: no end-to-end gain; off by default) |
 | `--spec-decode-kv-cache-dtype` | `fp8` | public flag |
 
