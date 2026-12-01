@@ -313,6 +313,9 @@ def test_a_put_that_raised_quarantines_its_lane_and_stops_every_load(
     )
     # A touch answers gone: the index forgets before a request parks on it.
     assert codec.touch(1) is TouchResult.GONE
+    stats = codec.stats()
+    assert (stats["stores_ok"], stats["stores_failed"]) == (1, 1)
+    assert stats["loads_refused"] == 1
     # The quarantined lane keeps the pool's memory past close.
     worker.close()
     assert len(pool_mod._UNSETTLED_ALLOCATIONS) == 1
@@ -329,6 +332,8 @@ def test_a_get_that_raised_quarantines_its_lane_only(stage_worker, server):
     server.raise_on = None
     assert codec._staging.quarantined == 1 and taint.reason(ADDRESS) is None
     assert codec.get(1, 0)
+    stats = codec.stats()
+    assert (stats["loads_ok"], stats["loads_failed"]) == (1, 1)
 
 
 def test_the_staging_pool_refuses_once_every_lane_is_quarantined():
@@ -425,3 +430,36 @@ def test_image_sizes_follow_the_stage(stage_worker):
     for stage, layers in ((0, 9), (7, 5)):
         _worker, memory = stage_worker(stage)
         assert memory.image_bytes == image_bytes(stage) == layers * (672 + 256)
+
+
+def test_a_k3_worker_logs_its_image_traffic_once_a_minute(
+    stage_worker, monkeypatch, caplog
+):
+    import logging
+
+    from atom.kv_transfer.offload.umbp_store import worker as umbp_worker_mod
+
+    worker, memory = stage_worker(1)
+    codec = worker._state_tier.codec
+    _fill_entry(memory, 0, seed=4)
+    assert codec.put(3, (0,), None, received_at=time.monotonic())
+    assert codec.get(3, 1) and not codec.get(4, 1)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker.get_finished()  # not due yet
+        assert "[OFFLOAD-STATE-STATS]" not in caplog.text
+        monkeypatch.setattr(umbp_worker_mod, "_STATE_STATS_INTERVAL_S", 0.0)
+        worker._next_state_stats_at = 0.0
+        worker.get_finished()
+    [line] = [
+        r.getMessage()
+        for r in caplog.records
+        if "OFFLOAD-STATE-STATS" in r.getMessage()
+    ]
+    for field in (
+        "rank=1",
+        "stores_ok=1",
+        "loads_ok=1",
+        "loads_missed=1",
+        "lane_waits=0",
+    ):
+        assert field in line

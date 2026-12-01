@@ -257,3 +257,32 @@ def test_cold_images_are_leased_only_while_the_checkpoint_store_is_short(
         assert op.prefix_hash == 12
     finally:
         sched.close()
+
+
+def test_the_state_face_counts_what_it_handed_the_workers(monkeypatch):
+    monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "1")
+    sched = make_umbp_store_scheduler(_config())
+    eager = make_umbp_store_scheduler(_config("eager"))
+    bm = _k3_block_manager(entries=2)
+    sched.bind_block_manager(bm)
+    store = bm.paged_state_checkpoints.store
+    try:
+        assert store.begin_store(11, src_slot=0) is not None
+        store.complete_inflight()
+        sched.enqueue_state_loads([("r", 11, 0)])
+        sched.enqueue_state_touches([11])
+        sched.build_connector_meta()  # and leases 11 out of the short store
+        stats = sched.get_statistics()
+        assert stats["umbp_state_store_cap"] == 1
+        assert (
+            stats["umbp_state_stores_sent"],
+            stats["umbp_state_loads_sent"],
+            stats["umbp_state_touches_sent"],
+        ) == (1, 1, 1)
+        assert stats["umbp_state_leases_cold"] == 1
+        assert stats["umbp_state_leases_with_kv"] == 0
+        assert "umbp_state_leases_cold" not in eager.get_statistics()
+        assert eager.get_statistics()["umbp_state_stores_sent"] == 0
+    finally:
+        sched.close()
+        eager.close()

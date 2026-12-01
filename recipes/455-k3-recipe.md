@@ -649,3 +649,32 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
 - **The old warmup leaked prefixes.** A dataset warmup replays the measured prompts whatever its seeds (the salt does
   not depend on them), so warm with other prompts ([Benchmark](#benchmark-mlperf-endpoints-agentic)).
 - **32 GPUs** (2P1D, D = DP16 EP16) is not covered here.
+
+## UMBP offload on P (#855, experimental, not validated on GPU)
+
+P can keep the KV that HBM evicts, and the KDA state images it needs, on a UMBP standalone server:
+`multi[moriio kv_producer, umbp_store offload]`. Each stage puts and gets its own MLA rows (221,184 B a 128-token
+chunk; 589,824 B on stage 7 with the DSpark rows) and its own image of each anchor (18-37 MB) to the server its
+process connects to. A prefix is resumed from the tier only where every stage holds both.
+
+```bash
+--kv-transfer-config '{"kv_connector":"multi","connectors":[
+  {"kv_connector":"moriio","kv_role":"kv_producer", ...},
+  {"kv_connector":"umbp_store","kv_role":"offload","kv_connector_extra_config":{
+    "umbp_store.address":"unix:///tmp/umbp/server.sock",
+    "umbp_store.chunk_tokens":128,
+    "umbp_store.save_policy":"lazy",
+    "umbp_store.state_staging_mib":80,
+    "umbp_store.state_budget_gib":128}}]}'
+```
+
+- `chunk_tokens` must equal the KV block (128); the state checkpoints and the prefix cache must be on (the P
+  recipe's `--state-checkpoint-interval-tokens -1` anchor is what the tier stores). `save_policy lazy` stores an
+  image beside its KV when HBM demotes it; `eager` stores both after the prefill.
+- `state_staging_mib` is HBM per stage for two image lanes; registration fails and names the size it needs.
+- Cross-tray lookups (stages 4-7 on the second tray's server) and the cross-host save deadline are not handled yet:
+  run one tray (PP4) until they are.
+- What to watch: `[OFFLOAD-STATE-STATS]` per stage (stores refused = server full, `stores_past_read_window`,
+  `loads_missed`, `touches_gone`, lane waits), the `joint kv:` line (`state_tier` boundaries and `joint_skips`), the
+  scheduler's `umbp_state_*` statistics, and the server's `local_evict_total`. A one-shot image read back stays the
+  server's hottest object until it ages out (UMBP refreshes what it reads, and ATOM cannot remove it).

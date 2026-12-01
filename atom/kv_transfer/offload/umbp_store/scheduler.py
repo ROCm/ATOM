@@ -742,6 +742,9 @@ class _UMBPKimiK3(K3StateTierSchedulerMixin):
             envs.OFFLOAD_COPY_WORKERS,
             pp_size=pp,
         )
+        self._state_stores_sent = 0
+        self._state_loads_sent = 0
+        self._state_touches_sent = 0
         logger.info(
             "UMBP offload: Kimi-K3 KDA state tier on (one image object per "
             "boundary and PP stage); at most %d image stores in flight",
@@ -754,6 +757,27 @@ class _UMBPKimiK3(K3StateTierSchedulerMixin):
         reads this). The KV leg's bound is the UMBP scheduler's own
         (`_may_emit_save`), unchanged."""
         return self._state_max_pending_saves
+
+    def get_statistics(self) -> dict[str, int]:
+        """The UMBP statistics plus the state face's: what was handed to the
+        workers (stores, loads, touches). Read beside the BlockManager's
+        `joint_boundaries` / `state_tier_boundaries` / `joint_skips` and the
+        state index's counters (`state_offload_*` in the checkpoint fates),
+        and the workers' ``[OFFLOAD-STATE-STATS]`` lines."""
+        return {
+            **super().get_statistics(),
+            "umbp_state_store_cap": self._state_max_pending_saves,
+            "umbp_state_stores_sent": self._state_stores_sent,
+            "umbp_state_loads_sent": self._state_loads_sent,
+            "umbp_state_touches_sent": self._state_touches_sent,
+        }
+
+    def build_connector_meta(self):
+        meta = super().build_connector_meta()
+        self._state_stores_sent += len(meta.state_stores)
+        self._state_loads_sent += len(meta.state_loads)
+        self._state_touches_sent += len(meta.state_touches)
+        return meta
 
 
 class UMBPK3StoreScheduler(_UMBPKimiK3, UMBPStoreOffloadScheduler):
@@ -802,6 +826,16 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
         # step's demotions (`_demotion_request`) ride its metadata together.
         self._lease_cold_images()
         return super().build_connector_meta()
+
+    def get_statistics(self) -> dict[str, int]:
+        return {
+            **super().get_statistics(),
+            "umbp_state_leases_with_kv": self.state_leases_with_kv,
+            "umbp_state_leases_cold": self.state_leases_cold,
+            "umbp_state_spent_anchors_skipped": self.state_spent_anchors_skipped,
+            "umbp_state_leases_refused": self.state_leases_refused,
+            "umbp_state_touches_with_kv": self.state_touches_with_kv,
+        }
 
     def _demotion_request(
         self, operation: SaveOperationId, block_ids: list[int], hashes: list

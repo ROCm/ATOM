@@ -75,6 +75,8 @@ logger = logging.getLogger("atom")
 
 # Seconds between two startup probe puts while the server answers False.
 _PROBE_RETRY_INTERVAL_S = 0.5
+# Seconds between two `[OFFLOAD-STATE-STATS]` lines of a Kimi-K3 worker.
+_STATE_STATS_INTERVAL_S = 60.0
 
 
 class TransferSlotPool(_store_pool.TransferSlotPool):
@@ -199,7 +201,38 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         )
         return codec
 
+    # When the next `[OFFLOAD-STATE-STATS]` line is due; see `get_finished`.
+    _next_state_stats_at = 0.0
+
+    def get_finished(self):
+        out = super().get_finished()
+        self._maybe_log_state_stats()
+        return out
+
+    def _maybe_log_state_stats(self) -> None:
+        """Once a minute, this stage's image traffic: stores by outcome (a
+        refused put is a full server; past the read window, metadata that
+        arrived too late), loads by outcome, touches and how many found the
+        image gone, the lanes' waits (time added to a load's TTFT) and
+        quarantine, and the oldest store still outstanding (a server that
+        stopped answering: its data plane has no deadline)."""
+        tier = self._state_tier
+        if tier is None:
+            return
+        now = time.monotonic()
+        if now < self._next_state_stats_at:
+            return
+        self._next_state_stats_at = now + _STATE_STATS_INTERVAL_S
+        stats = tier.codec.stats()
+        logger.info(
+            "[OFFLOAD-STATE-STATS] rank=%s %s oldest_store_s=%.1f",
+            self._rank,
+            " ".join(f"{name}={value}" for name, value in sorted(stats.items())),
+            tier.oldest_store_age_s(),
+        )
+
     def _log_state_tier_up(self, codec, entry_bytes: int, rank: int, layout_id: str):
+        self._next_state_stats_at = time.monotonic() + _STATE_STATS_INTERVAL_S
         logger.info(
             "%s: state tier up, image=%.2f MiB rank=%d world=%d lanes=%d "
             "state_namespace=%s layout=%s",

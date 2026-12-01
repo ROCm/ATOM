@@ -315,6 +315,13 @@ class UMBPStateCodec:
         Raises what the client raises; a put that raised leaves its lane
         quarantined and the server distrusted.
         """
+        try:
+            return self._put(prefix_hash, unit_ids, on_source_released, received_at)
+        except BaseException:
+            self._count("stores_failed")
+            raise
+
+    def _put(self, prefix_hash, unit_ids, on_source_released, received_at) -> bool:
         client = self._worker._client
         if client is None:
             raise CallRefused(f"{self._label}: the worker is not registered")
@@ -362,6 +369,13 @@ class UMBPStateCodec:
         """Load the image of `prefix_hash` into Active Slot `slot`; False on a
         miss (evicted, never stored, another size) or a server this worker no
         longer loads from."""
+        try:
+            return self._get(prefix_hash, slot)
+        except BaseException:
+            self._count("loads_failed")
+            raise
+
+    def _get(self, prefix_hash: int, slot) -> bool:
         client = self._worker._client
         if client is None or self._worker._load_refusal(client) is not None:
             self._count("loads_refused")
