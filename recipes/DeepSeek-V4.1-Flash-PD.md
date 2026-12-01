@@ -124,8 +124,8 @@ ingress in front of the router). PR states are as of 2026-11-30.
 | PR | What it does | State | Side | As measured (tree `de7d8ec1c`) | How to configure now | Points that used it | Notes |
 |---|---|---|---|---|---|---|---|
 | [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
-| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Early handoff, negotiated per (P, D) pair: P answers the router at DP dispatch, so D allocates pages and pulls KV while P is still computing | open | P, router | `ATOM_PD_EARLY_HANDOFF=1`. Its default was 0, so the variable was set explicitly. | Not on main yet. On #3773's head the default is `0` and P answers at DP dispatch. Set `ATOM_PD_EARLY_HANDOFF=1` on P where P is not saturated (it shortens TTFT), as the ladder commands do; keep `0` where P is saturated, for example one P at c1024 (see [High-concurrency notes](#high-concurrency-notes-c768-and-above)). With the follow-up #3976 (next row) the default becomes `1`. `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` (P, default `1`) lets an early request allocate its source on P before D's write request arrives, while P's pool keeps room for what D may reserve; `0` keeps the D-first gate (for A/B). On the atomesh router, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` stops the router from asking for early handoff on any pair; unset, it asks per request. | all (c1-c768); the [c1280 points](#multi-p-points-at-c1280) used `0` | The ladder ran an older revision of this PR, with one P instance at every point. That revision had two problems. First, if a P step stalled for more than 60 s, an early request could leak a state slot, and a rank that had leaked `--max-num-seqs` slots admitted no more requests; runs at c1024 and above therefore used `0`, and they are not part of this ladder. Second, P's early answer ended the router's load charge for P, so with several P instances the router did not see the prefills still running on each P. The current PR head fixes both: (1) the scheduler aborts a retired early source, and the worker releases its blocks and state slot; (2) the router keeps P's load guard, prefill tokens included, until P reports the prefill's end (line 2 of its answer), so the choice between several P instances follows each P's in-flight prefill load. A pair that cannot do early handoff (an old or non-ATOM D, a DCP decode, D PP > 1, D TP not a multiple of P TP) keeps the legacy relay. These fixes have CPU and router tests; the current head has not been run at c1024 and above, or with several P instances, in this recipe. |
-| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Early handoff answered at schedule: P answers the router when its scheduler first schedules the request's prefill, not while the request queues on P | open (stacked on #3773) | P | Not in the tree and not used. | Not on main yet; needs #3773. `ATOM_PD_EARLY_HANDOFF` defaults to `1`, so set nothing to use it; `ATOM_PD_EARLY_HANDOFF=0` on P turns it off. There is no queue threshold to tune: a request still queued on P holds no pages on D and starts neither P's admission deadline (300 s) nor the lookup deadline (60 s). `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` and `ATOMESH_ATOM_PD_EARLY_HANDOFF` work as with #3773. | none | This is the fix for the long-queue failure of the answer at dispatch (one P at c1024, cold-start warmup: 3,196 of 11,339 responses empty). Its c1024 GPU validation is in progress; no result is claimed here. |
+| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Negotiated early handoff: D allocates and pulls KV while P computes; the router keeps P charged until prefill ends | merged 2026-11-30 | P, router | `ATOM_PD_EARLY_HANDOFF=1` was explicit in the frozen measured tree; the c1280 points used `0`. | Main includes #3773, with default `0` and the historical dispatch-time answer. #3976 changes the answer to source allocation at scheduling time and defaults to `1`; `ATOM_PD_EARLY_HANDOFF=0` on P disables it. On atomesh, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` disables negotiation; otherwise the router asks per request. | all (c1-c768); c1280 used `0` | The measured revision had a retired-source leak and released P's router load charge too early. Merged #3773 aborts retired sources and releases worker resources, and keeps the prefill load guard until line 2. Unsupported pairs retain the legacy relay. These lifecycle fixes do not retroactively change the historical measurements. |
+| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P allocates the source for its first scheduled prefill | open, based on main after #3773 | P | Not included in the frozen ladder measurements. | Defaults `ATOM_PD_EARLY_HANDOFF` to `1`; `0` disables it. A not-yet-answered request that queues or is refused admission is not answered or registered, reserves nothing on D and starts neither deadline. An already answered allocation that is rolled back remains registered and timed while it queues again, because D may already have reserved it; it is not answered again. The diagnostic SPECULATIVE switch has been removed. | No new ladder performance point claimed. | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup). Final-code C1024 cold-start, timed-window and drain validation is reported separately; old warmup-only records are not a steady-state performance result. |
 | [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all (c1-c768) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
 | [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all (c1-c768) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
 | [#3873](https://github.com/ROCm/ATOM/pull/3873) | Late KV params on D: D accepts the chat request first and P's `kv_transfer_params` afterwards, on `/v1/pd/late_kv/chat/completions` | merged 2026-11-26 | D | Not in the tree and not used. | `ATOM_PD_LATE_KV=1` on D. The default is `0`, under which the route answers 404. | none | Use together with #3874. |
@@ -175,17 +175,22 @@ they were not part of the measured points.
   P-rank x D-rank rail takes 35-60 s to set up, while P's lookup times out at
   60 s (`PREFILL_LOOKUP_TIMEOUT`). Before timing, drive enough traffic that
   every P rank has transferred to every D rank.
-- **Early handoff.** The measured revision of #3773 was run only up to c768;
-  c1024 and above, including the c1280 points, used `ATOM_PD_EARLY_HANDOFF=0`.
-  On #3773 alone (answer at DP dispatch, default `0`), set `1` on P where P
-  is not saturated, and keep `0` where P is saturated, for example one P at
-  c1024: there P's queue grows long, D reserves pages for requests still
-  queued on P, and P aborts requests it has already answered when they reach
-  its 300 s admission or 60 s lookup deadline (in a cold-start warmup with
-  one P at c1024, 3,196 of 11,339 responses came back empty). With the
-  follow-up #3976, P answers only when it schedules the request's prefill,
-  so a queued request holds nothing on D and starts neither deadline; the
-  default is `1` there. Its c1024 run is still in progress.
+- **Early handoff.** The frozen ladder ran an older revision of #3773 only
+  up to c768; c1024 and above, including the c1280 points, used
+  `ATOM_PD_EARLY_HANDOFF=0`. #3773 is now merged, with its dispatch-time
+  answer and default `0`. This historical answer can start D reservations
+  and transfer deadlines while a request still queues on P.
+  #3976 is based on main and answers only after P allocates the source for
+  the first scheduled prefill, with default `1`. Not-yet-answered requests
+  that queue or are refused stay unanswered and untimed. If an answered
+  allocation is rolled back before dispatch, the request can queue again;
+  it remains registered with its admission deadline running because D may
+  already have reserved it, and it is not answered a second time.
+  `ATOM_PD_EARLY_HANDOFF=0` remains the opt-out;
+  the diagnostic `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` switch is removed.
+  Existing ladder commands retain their measured settings. Final-code C1024
+  lifecycle validation is reported separately, without claiming a new
+  steady-state performance point from the earlier warmup-only run.
 
 ### Software stack (identical on P and D, every point)
 
@@ -2524,7 +2529,7 @@ MegaMoE and 4 D API servers).
   1.3 s on DEP4 and 1.7 s on DEP2, no replicated experts), then kept that
   placement for the rest of the run, 10-22 minutes before the window.
 - **`ATOM_PD_EARLY_HANDOFF=0`** on every P instance: the measured revision of
-  #3773 does not balance several P instances (see
+  #3773 did not retain in-flight prefill load for several P instances (see
   [PRs used and how to configure them](#prs-used-and-how-to-configure-them)).
 - **`MC_TRANSFER_TIMEOUT=300`** on P and D.
 - **D capture sizes.** A and B: the c768 fine table (54 sizes). C: 81 sizes,
@@ -2636,7 +2641,7 @@ The two-node 1P1D AgentX ladder (c1-c768, P DEP4 + D TP8 Mono or D DEP8,
 | 5 | Store | Mooncake Store on the same host as P/D (optional) | About -2%, within noise. A remote Store works the same way. |
 | 6 | D | `--moe-backend mega` (E19 = E14a + items 6 and 7) | ITL fell from 6.37 to 5.88 ms on Host A, and throughput rose to 7,572 tok/s. |
 | 7 | P | `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` (needs ATOM #3772) | The first forward waits up to 20 ms for a Store load already in flight, instead of recomputing the prefix. |
-| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | P answers the router as soon as it has dispatched the request, so D allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On the current PR head the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
+| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | The measured revision answered at dispatch; merged #3773 preserves P's load guard until prefill ends, and #3976 moves the answer to source allocation at scheduling. D then allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On main the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
 | 9 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1` (ATOM #3777, merged; on by default on a P/D prefill on main) | A DP rank whose only work is waiting on a Store lookup or load, or on a KV send, no longer forces the group into dummy forwards. Outside the arrival burst, P queueing fell from about 0.22 s to 0.083 s. Ignored while the prefill delayer is on. |
 | 10 | D | `--cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64,96,128]'` | D runs batch 15-20 per rank at C256. The old 16→24 step padded those batches. In a same-host A/B, a step at batch 17 was 2.67 ms faster and at batch 19 2.49 ms faster. Batches 16 and 24 changed by ±0.15 ms. Startup time and cudagraph memory (1.53 GB) were unchanged. |
 
@@ -2694,16 +2699,14 @@ commands set them; see
 [PRs used and how to configure them](#prs-used-and-how-to-configure-them)
 for their current defaults):
 
-3. **ATOM [#3772](https://github.com/ROCm/ATOM/pull/3772)** (open):
-   `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS` as measured. The current PR head
-   replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default) plus the
+3. **ATOM [#3772](https://github.com/ROCm/ATOM/pull/3772)** (merged):
+   `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS` as measured. Main replaces it with `ATOM_OFFLOAD_LOAD_EVENT_WAIT` (on by default) plus the
    wait itself, `ATOM_OFFLOAD_LOAD_WAIT_HOLD` (on by default).
-4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (open):
-   `ATOM_PD_EARLY_HANDOFF`. Off by default on #3773 alone, which answers at
-   DP dispatch (set `1` on P unless P is saturated; see the high-concurrency
-   notes); on by default with the follow-up
-   [#3976](https://github.com/ROCm/ATOM/pull/3976), which answers when P
-   schedules the request. It is negotiated per (P, D) pair: P offers it only
+4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (merged):
+   `ATOM_PD_EARLY_HANDOFF`, default `0` on main with #3773. The main-based
+   follow-up [#3976](https://github.com/ROCm/ATOM/pull/3976) defaults it to `1`
+   and answers only when P allocates the source for its first scheduled
+   prefill. Set `ATOM_PD_EARLY_HANDOFF=0` to opt out. It is negotiated per (P, D) pair: P offers it only
    with single-node DP and without router-chunked mode, the router asks for
    it only when D can take the chunked receive, and every other pair keeps
    the legacy relay.
@@ -2922,13 +2925,13 @@ in the D command above.
 `ATOM_PD_EARLY_HANDOFF` was measured with one P instance. In the measured
 revision, P's answer at dispatch also ended the router's load charge for P,
 so with several P instances atomesh's least-loaded choice no longer saw each
-P's queue depth. The current #3773 head keeps P's load, prefill tokens
+P's queue depth. Merged #3773 keeps P's load, prefill tokens
 included, until P reports the prefill's end (line 2 of its answer), so the
 choice between several P instances sees the prefills still running. Router
 tests cover this; no multi-P run with early handoff on has been made with
-this recipe. On #3773 alone it is off by default (set `1` on P, keep `0`
-where P is saturated); with the follow-up #3976 it is on by default and P
-answers when it schedules the request's prefill. `ATOM_PD_EARLY_HANDOFF=0`
+this recipe. On main with #3773 it is off by default; #3976 is based on
+main and defaults it on, answering only when P allocates the first scheduled
+prefill's source. The frozen measurements retain their original settings. `ATOM_PD_EARLY_HANDOFF=0`
 on P turns it off.
 
 ### 4. Router and encoding ingress
@@ -3090,8 +3093,8 @@ What the tables show:
 - ATOM #3187 and aiter #7788 were open when this was measured; both have
   since been merged. The commits listed above are the ones measured; the
   merged versions have not been measured with this appendix. The best
-  configuration also depends on ATOM #3772 and #3773 (open) and #3777
-  (merged); their defaults have changed since, see
+  configuration also used earlier revisions of ATOM #3772, #3773 and #3777
+  (all now merged); their defaults have changed since, see
   [PRs used and how to configure them](#prs-used-and-how-to-configure-them).
 - **P99 TTFT is bound by the arrival burst.** P99 is 12.0-12.4 s with or
   without items 6-9, because the burst about 300 s into the window queues
@@ -3099,7 +3102,7 @@ What the tables show:
   the non-burst tail, but not this.
 - **Early handoff (8) was measured with a single P instance.** In the measured
   revision, the router stopped seeing P load once P answered early, so
-  several P instances were not balanced; the current #3773 head keeps P
+  several P instances were not balanced; merged #3773 keeps P
   charged until its prefill ends, see
   [Best configuration](#best-configuration). Under a burst, D also reserves
   pages for requests still queued on P. In the A/B, D's mean waiting
