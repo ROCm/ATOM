@@ -451,6 +451,30 @@ def test_o_proj_exchange_is_aiters_all_to_all(sp, monkeypatch, tbo):
     )
 
 
+@pytest.mark.parametrize("tbo", [False, True])
+def test_run_phase_sets_tbo_and_comm(sp, load, monkeypatch, tbo):
+    """Under TBO a phase is a hand-off on its micro-batch's comm and the comm
+    stream, with ``tbo`` set (its all-to-all off the IPC buffer); outside TBO the
+    TP group's pynccl comm on the current stream."""
+    ubatching = load("atom.utils.tbo.ubatching")
+    pynccl, ubatch_comm, comm_stream = object(), object(), object()
+    monkeypatch.setattr(
+        sp, "_tp", lambda: NS(device_communicator=NS(pynccl_comm=pynccl))
+    )
+    monkeypatch.setattr(ubatching, "tbo_active", lambda: tbo)
+    monkeypatch.setattr(ubatching, "tbo_current_ubatch_id", lambda: 1)
+    monkeypatch.setattr(
+        ubatching, "tbo_get_ubatch_tp_comm", {1: ubatch_comm}.__getitem__
+    )
+    monkeypatch.setattr(ubatching, "tbo_get_comm_stream", lambda: comm_stream)
+    monkeypatch.setattr(ubatching, "tbo_on_comm", lambda fn: fn())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "current")
+    coll = sp._run_phase(lambda c: c)
+    assert coll.tbo is tbo
+    assert coll.comm is (ubatch_comm if tbo else pynccl)
+    assert coll.stream is (comm_stream if tbo else "current")
+
+
 def test_seq_shard_pads_the_last_rank(sp):
     x = torch.arange(10.0).unsqueeze(1)
     assert sp.SeqShard(10, 3, 4, 1).shard(x).flatten().tolist() == [3, 4, 5]
