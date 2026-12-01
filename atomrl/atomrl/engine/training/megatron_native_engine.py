@@ -2103,6 +2103,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         head_ids = self._sc_row_head_ids(
                             t, r, start, local.shape[0], local.device
                         )
+                        # No temperature here: `logits` is already divided by it
+                        # above, as for the non-SC branch.
                         token_lp, head_lp = self._token_head_logprob_train(
                             local,
                             ids_k[1:],

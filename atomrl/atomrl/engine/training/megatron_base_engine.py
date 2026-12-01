@@ -176,30 +176,37 @@ def check_main_params_match_model(
                 worst = math.inf if math.isnan(rel) else max(worst, rel)
                 n += 1
 
-    if unchecked and not n:
-        # Every shard was skipped, so nothing was verified. Reporting a match here
-        # would defeat the check: this is the layout the offload path lands in when
-        # the master tensors come back a different shape than the model shards.
+    # Every shard skipped means nothing was verified. Reporting a match then would
+    # defeat the check: this is the layout the offload path lands in when the
+    # master tensors come back a different shape than the model shards.
+    local_unreadable = bool(unchecked and not n)
+    local_bad = worst > rtol
+    any_unreadable, any_bad = local_unreadable, local_bad
+    if dist.is_initialized():
+        # Both failures go through the one collective, so a rank that fails either
+        # way cannot leave the others waiting in it.
+        flags = torch.tensor(
+            [float(local_unreadable), float(local_bad)],
+            device=("cuda" if dist.get_backend() == "nccl" else "cpu"),
+        )
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        any_unreadable, any_bad = bool(flags[0].item()), bool(flags[1].item())
+    if local_unreadable:
         raise RuntimeError(
             f"rank {rank}: could not compare any of {unchecked} main param shards "
             f"with the model {tag}, so the checkpoint's optimizer state is unverified"
         )
-
-    local_bad = worst > rtol
-    any_bad = local_bad
-    if dist.is_initialized():
-        flag = torch.tensor(
-            [1.0 if local_bad else 0.0],
-            device=("cuda" if dist.get_backend() == "nccl" else "cpu"),
-        )
-        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-        any_bad = bool(flag.item())
-    if any_bad:
-        where = "" if local_bad else " (on another rank; this rank's shards match)"
+    if local_bad:
         raise RuntimeError(
             f"rank {rank}: optimizer main params do not match the model {tag} "
             f"(max relative diff {worst:.3e} over {n} shards, {unchecked} not "
-            f"comparable); the checkpoint's optimizer state is corrupt{where}"
+            f"comparable); the checkpoint's optimizer state is corrupt"
+        )
+    if any_bad or any_unreadable:
+        raise RuntimeError(
+            f"rank {rank}: the checkpoint's optimizer state failed the {tag} check "
+            f"on another rank; this rank's {n} shards match (max relative diff "
+            f"{worst:.3e})"
         )
     logger.info(
         "rank %d: main params match the model %s "

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import socket
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -166,15 +167,22 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _rank_worker(rank, world, port, out_q):
-    """Only rank 1's shard is corrupt, as the half-gather leaves it."""
+def _rank_worker(rank, world, port, out_q, fault):
+    """Only rank 1 is bad: its shard is zeroed, as the half-gather leaves it, or
+    unreadable, so it has nothing it could compare."""
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    # Short timeout: a rank that raises before the collective must fail this test
+    # rather than leave its peer waiting out gloo's 30-minute default.
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=world, timeout=timedelta(seconds=20)
+    )
     try:
         w = torch.randn(64, generator=torch.Generator().manual_seed(0))
         main = w.clone()
-        if rank == 1:
+        if rank == 1 and fault == "zeroed":
             main[32:] = 0
+        if rank == 1 and fault == "unreadable":
+            main = None
         try:
             check_main_params_match_model(_opt_with(main, w), rank, "after load")
             out_q.put((rank, "no-raise"))
@@ -184,21 +192,27 @@ def _rank_worker(rank, world, port, out_q):
         dist.destroy_process_group()
 
 
-def test_corruption_on_one_rank_fails_every_rank() -> None:
+@pytest.mark.parametrize("fault", ["zeroed", "unreadable"])
+def test_a_bad_shard_on_one_rank_fails_every_rank(fault) -> None:
     """A local raise would leave the healthy ranks in the caller's barrier until the
-    collective watchdog fires, hiding the corrupt checkpoint behind a timeout."""
+    collective watchdog fires, hiding the bad checkpoint behind a timeout."""
     world = 2
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     port = _free_port()
     procs = [
-        ctx.Process(target=_rank_worker, args=(r, world, port, q)) for r in range(world)
+        ctx.Process(target=_rank_worker, args=(r, world, port, q, fault))
+        for r in range(world)
     ]
     for p in procs:
         p.start()
-    results = dict(q.get(timeout=120) for _ in range(world))
-    for p in procs:
-        p.join(timeout=60)
-        assert p.exitcode == 0
+    try:
+        results = dict(q.get(timeout=120) for _ in range(world))
+    finally:
+        for p in procs:
+            p.join(timeout=60)
+            if p.is_alive():
+                p.kill()
+    assert all(p.exitcode == 0 for p in procs)
 
     assert results == {0: "raise-other", 1: "raise"}

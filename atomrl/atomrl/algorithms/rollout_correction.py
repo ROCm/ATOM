@@ -654,6 +654,12 @@ def _clean_batch_logprobs(
     # saturated token ``old_log_probs`` is ~0 there too, so the substitution
     # costs nothing. The logged mean tells the two apart.
     unreported = (roll_w == 0.0) & (mask_w > 0)
+    # A captured score-centering head settles it: a position with any finite head
+    # slot was reported, so its 0.0 is real, and SC reads it as q_y next to that
+    # head -- substituting it would move SC's IS weight off the sampler's value.
+    head = batch.tensors.get("rollout_topk_logprobs")
+    if head is not None:
+        unreported &= ~torch.isfinite(head[..., :width, :]).any(-1)
     n_unreported = int(unreported.sum())
     if n_unreported:
         subst_mean = float(old_w[unreported].mean())
