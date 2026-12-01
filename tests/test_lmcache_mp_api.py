@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import ast
 import sys
+import types
 from pathlib import Path
 
 import pytest
 import torch
 
 from atom.kv_transfer.offload.kv_store.client import CallRefused
-from atom.kv_transfer.offload.mp import api
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
+from atom.kv_transfer.offload.mp import api, loading
 from atom.kv_transfer.offload.mp.conformance import native_layout, page_layout
 
 
@@ -164,3 +166,80 @@ def test_parallel_view_supports_pp1_only():
         api.ParallelView(world_size=2, worker_id=0, tp_size=2, pp_size=2)
     with pytest.raises(ValueError, match="outside"):
         api.ParallelView(world_size=2, worker_id=2, tp_size=2)
+
+
+def test_in_repo_spec_is_a_protocol_backend():
+    spec = lmc_backend.SPEC
+    assert isinstance(spec, api.BackendSpec)
+    caps = spec.static_caps(
+        api.ConfigView(kv_role="offload", block_size=4, model_name="m")
+    )
+    # The registration `offload/__init__.py` makes for lmcache_mp, from caps.
+    assert (caps.offload, caps.shared_tier, caps.copies_whole_block_regions) == (
+        True,
+        True,
+        True,
+    )
+
+
+# -- loading -------------------------------------------------------------------
+
+
+def test_the_in_repo_backend_is_the_default_for_now():
+    assert loading.backend_path({}) == loading.INREPO_BACKEND
+    loaded = loading.load_backend({})
+    assert loaded.spec is lmc_backend.SPEC and loaded.api_version == (1, 0)
+
+
+def test_external_selects_lmcache_module_by_default_or_a_configured_one():
+    assert (
+        loading.backend_path({loading.BACKEND_KEY: "external"})
+        == loading.EXTERNAL_BACKEND
+    )
+    assert (
+        loading.backend_path(
+            {loading.BACKEND_KEY: "external", loading.BACKEND_MODULE_KEY: "a.b:SPEC"}
+        )
+        == "a.b:SPEC"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        ({loading.BACKEND_KEY: "auto"}, "inrepo"),
+        ({loading.BACKEND_MODULE_KEY: "a.b:SPEC"}, "external"),
+        ({loading.BACKEND_KEY: "external", loading.BACKEND_MODULE_KEY: "a.b"}, "ATTR"),
+    ],
+)
+def test_ambiguous_backend_selection_is_refused(extra, message):
+    with pytest.raises(ValueError, match=message):
+        loading.backend_path(extra)
+
+
+def test_a_missing_external_backend_does_not_fall_back(monkeypatch):
+    monkeypatch.setitem(sys.modules, "lmcache", None)
+    with pytest.raises(RuntimeError, match="does not fall back"):
+        loading.load_backend({loading.BACKEND_KEY: "external"})
+
+
+def test_an_external_backend_is_version_checked(monkeypatch):
+    module = types.ModuleType("conformance_external_backend")
+    module.SPEC = api.BackendSpec(
+        name="future",
+        api_versions=((2, 0),),
+        static_caps=lambda _cfg: api.StaticCaps(),
+        make_lookup=None,
+        make_transfer=None,
+    )
+    module.NOT_A_SPEC = object()
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    extra = {loading.BACKEND_KEY: "external"}
+    with pytest.raises(ValueError, match="no common"):
+        loading.load_backend(
+            {**extra, loading.BACKEND_MODULE_KEY: f"{module.__name__}:SPEC"}
+        )
+    with pytest.raises(TypeError, match="not an mp.api.BackendSpec"):
+        loading.load_backend(
+            {**extra, loading.BACKEND_MODULE_KEY: f"{module.__name__}:NOT_A_SPEC"}
+        )

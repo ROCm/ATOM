@@ -234,7 +234,7 @@ def test_a_save_carries_the_kda_state_at_its_end_and_pins_it():
         ),
     )
     s._init_plugin_state()
-    s._mp_adapter = SimpleNamespace(end_session=lambda _session: None)
+    s._lookup_backend = SimpleNamespace(end_session=lambda _session: None)
     s._scheduler_deadline_s = 3600.0
     s._transfer_seen_at = {}
     s._finished_frontiers = {}

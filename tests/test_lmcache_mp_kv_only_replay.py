@@ -25,7 +25,6 @@ from atom.kv_transfer.disaggregation.types import (
     LoadOperationId,
 )
 from atom.kv_transfer.offload.mp import deployment
-from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp.native_state_scheduler import (
     NativeStateLMCacheMPConnectorScheduler,
 )
@@ -39,6 +38,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
 )
 from atom.model_engine.sequence import Sequence
+from tests.lmcache_mp_support import patch_scheduler_adapter
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 CHUNK = 8
@@ -146,7 +146,7 @@ def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0):
         adapter.images = images  # the namespace this scheduler registers under
         return adapter
 
-    monkeypatch.setattr(mp_scheduler, "_make_scheduler_adapter", connect)
+    patch_scheduler_adapter(monkeypatch, connect)
     config = with_min_load(
         SimpleNamespace(
             kv_cache_block_size=4,

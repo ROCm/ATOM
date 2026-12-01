@@ -40,6 +40,7 @@ from atom.kv_transfer.offload.metadata import (
     NativeStateTransfer,
     SaveSpec,
 )
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
 from atom.kv_transfer.offload.mp import (
     deployment,
     page_views,
@@ -53,10 +54,14 @@ from atom.kv_transfer.offload.mp.token_shipping import token_list
 from atom.model_engine.sequence import SequenceStatus
 from tests.lmcache_mp_support import bare_mp_scheduler as _bare_mp_scheduler
 from tests.lmcache_mp_support import close_workers, cpu_step_events  # noqa: F401
+from tests.lmcache_mp_support import lookup_backend as _lookup_backend
+from tests.lmcache_mp_support import patch_scheduler_adapter as _patch_scheduler
+from tests.lmcache_mp_support import patch_worker_adapter as _patch_worker
 from tests.lmcache_mp_support import settle as _settle
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 from tests.lmcache_mp_support import start_transfers as _start_transfers
 from tests.lmcache_mp_support import step_event as _step_event
+from tests.lmcache_mp_support import transfer_backend as _transfer_backend
 
 
 def _config(
@@ -156,7 +161,7 @@ def test_dcp8_keeps_shards_and_uses_global_block_boundaries(monkeypatch, nested)
     adapter_module = types.ModuleType("lmcache.integration.atom")
     adapter_module.AtomMPParallelConfig = lambda **kwargs: SimpleNamespace(**kwargs)
     monkeypatch.setitem(sys.modules, "lmcache.integration.atom", adapter_module)
-    strategies = [deployment._parallel_strategy(config, rank) for rank in range(8)]
+    strategies = [_parallel_strategy(config, rank) for rank in range(8)]
     assert {s.world_size for s in strategies} == {8}
     assert {s.worker_id for s in strategies} == set(range(8))
 
@@ -255,12 +260,25 @@ def test_worker_adapter_normalizes_transfer_mode(
         deployment, "_model_namespace", lambda _config, **_kwargs: "test"
     )
 
-    adapter = deployment._make_worker_adapter(
-        _config(extra=extra, model_type="glm_moe_dsa", tp=8, dcp=dcp), rank=1
+    config = _config(extra=extra, model_type="glm_moe_dsa", tp=8, dcp=dcp)
+    adapter = lmc_backend._make_worker_adapter(
+        deployment.worker_context(config, 1, tp_replicas=1),
+        tp_replicas=1,
+        places_tp=False,
     )
 
     assert adapter.transfer_mode == expected
     assert adapter.block_size == 4 * dcp
+
+
+def _parallel_strategy(config, rank, *, places_tp=False):
+    """The `AtomMPParallelConfig` the in-repo backend connects rank ``rank``
+    with."""
+    return lmc_backend._parallel_config(
+        deployment.parallel_view(config, rank),
+        deployment._tp_replication_factor(config),
+        places_tp=places_tp,
+    )
 
 
 def test_parallel_strategy_keeps_every_tp_rank(monkeypatch):
@@ -276,9 +294,7 @@ def test_parallel_strategy_keeps_every_tp_rank(monkeypatch):
         adapter_module,
     )
 
-    strategies = [
-        deployment._parallel_strategy(_config(tp=8, dp=2), rank) for rank in range(8)
-    ]
+    strategies = [_parallel_strategy(_config(tp=8, dp=2), rank) for rank in range(8)]
 
     assert {strategy.world_size for strategy in strategies} == {8}
     assert {strategy.worker_id for strategy in strategies} == set(range(8))
@@ -294,7 +310,7 @@ def test_parallel_strategy_uses_one_worker_per_dpa_engine(monkeypatch):
     adapter_module.AtomMPParallelConfig = AtomMPParallelConfig
     monkeypatch.setitem(sys.modules, "lmcache.integration.atom", adapter_module)
 
-    strategy = deployment._parallel_strategy(
+    strategy = _parallel_strategy(
         _config(
             tp=1,
             dp=8,
@@ -324,13 +340,21 @@ def test_parallel_strategy_collapses_fully_replicated_mla(monkeypatch):
     )
 
     strategies = [
-        deployment._parallel_strategy(_config(tp=8, kv_lora_rank=512), rank)
-        for rank in range(8)
+        _parallel_strategy(_config(tp=8, kv_lora_rank=512), rank) for rank in range(8)
     ]
 
+    # An LMCache without per-group factors: the backend folds the replicas.
     assert {strategy.world_size for strategy in strategies} == {1}
     assert {strategy.worker_id for strategy in strategies} == {0}
     assert {strategy.tp_size for strategy in strategies} == {8}
+
+    # One that places TP itself gets every rank, uncollapsed.
+    placed = [
+        _parallel_strategy(_config(tp=8, kv_lora_rank=512), rank, places_tp=True)
+        for rank in range(8)
+    ]
+    assert {strategy.world_size for strategy in placed} == {8}
+    assert {strategy.worker_id for strategy in placed} == set(range(8))
 
 
 def test_auto_rank_collapse_is_off_for_a_draft_with_its_own_pool(monkeypatch):
@@ -436,13 +460,18 @@ def test_scheduler_reserves_locks_for_every_collapsed_tp_reader(
         deployment, "_model_namespace", lambda _config, **_kwargs: "test"
     )
 
-    adapter = mp_scheduler._make_scheduler_adapter(
-        _config(model_type="glm_moe_dsa", tp=8, dcp=dcp, kv_lora_rank=kv_lora_rank)
-    )
+    config = _config(model_type="glm_moe_dsa", tp=8, dcp=dcp, kv_lora_rank=kv_lora_rank)
+    ctx = deployment.scheduler_context(config)
+    adapter = lmc_backend._make_scheduler_adapter(ctx, places_tp=False)
     key = adapter._create_key([], 0, 0, "req", None)
 
     assert key.num_kv_readers == expected_readers
     assert adapter.block_size == 4 * dcp
+
+    # An LMCache that places TP counts readers from the registration: the
+    # key keeps its own default.
+    placed = lmc_backend._make_scheduler_adapter(ctx, places_tp=True)
+    assert placed._create_key([], 0, 0, "req", None).num_kv_readers == 1
 
 
 @dataclass(frozen=True)
@@ -504,9 +533,11 @@ def test_mp_keys_carry_the_prompts_salt(monkeypatch, cache_seed, salt):
     a seeded prompt carries its `cache_seed`; a text prompt's carries none."""
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     _install_salt_adapters(monkeypatch)
-    adapter = mp_scheduler._make_scheduler_adapter(_config())
+    adapter = lmc_backend._make_scheduler_adapter(
+        deployment.scheduler_context(_config()), places_tp=False
+    )
     client = mp_lookup._MPLookupClient(
-        adapter, config=_config(), timeout=10.0, poll_interval=0.01
+        _lookup_backend(adapter), config=_config(), timeout=10.0, poll_interval=0.01
     )
     sched = _bare_mp_scheduler()
     ChunkedOffloadSchedulerBase.__init__(
@@ -549,37 +580,41 @@ def test_mp_keys_carry_the_prompts_salt(monkeypatch, cache_seed, salt):
     expected = {"request_configs": {"lmcache.tag.cache_salt": salt}} if salt else {}
     assert sent == [expected] * 3
 
-    worker_adapter = deployment._make_worker_adapter(_config(), rank=0)
-    spec = deployment.transfer_spec(
+    worker_adapter = lmc_backend._make_worker_adapter(
+        deployment.worker_context(_config(), 0, tp_replicas=1),
+        tp_replicas=1,
+        places_tp=False,
+    )
+    spec = lmc_backend.transfer_spec(
         token_ids=list(range(8)), block_ids=[[1]], start=0, end=8, cache_salt=salt
     )
     assert isinstance(spec, _FakeLoadStoreOp)
     assert worker_adapter._create_key("load:7", spec).cache_salt == salt
 
 
+def _server_urls(config):
+    return lmc_backend._server_urls(deployment.config_view(config))
+
+
 def test_server_url_normalization_and_single_server_limit():
-    assert deployment._server_urls(_config()) == ["tcp://localhost:5555"]
-    assert deployment._server_urls(
+    assert _server_urls(_config()) == ["tcp://localhost:5555"]
+    assert _server_urls(
         _config(extra={"lmcache.mp.host": "cache-host", "lmcache.mp.port": 6555})
     ) == ["tcp://cache-host:6555"]
-    assert deployment._server_urls(
+    assert _server_urls(
         _config(extra={"lmcache.mp.server_urls": "tcp://cache-host:6555"})
     ) == ["tcp://cache-host:6555"]
 
     with pytest.raises(NotImplementedError, match="exactly one"):
-        deployment._server_urls(
-            _config(extra={"lmcache.mp.server_urls": "host-a:1,host-b:2"})
-        )
+        _server_urls(_config(extra={"lmcache.mp.server_urls": "host-a:1,host-b:2"}))
     with pytest.raises(NotImplementedError, match="exactly one"):
-        deployment._server_urls(_config(extra={"lmcache.mp.server_urls": []}))
+        _server_urls(_config(extra={"lmcache.mp.server_urls": []}))
     with pytest.raises(ValueError, match=r"\[1, 65535\]"):
-        deployment._server_urls(_config(extra={"lmcache.mp.port": 70000}))
+        _server_urls(_config(extra={"lmcache.mp.port": 70000}))
 
 
 def test_model_namespace_reuses_generic_page_namespace(monkeypatch):
     calls = []
-    cfg = object()
-    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _kvc: cfg)
     monkeypatch.setattr(
         deployment.offcfg,
         "build_page_namespace",
@@ -589,14 +624,28 @@ def test_model_namespace_reuses_generic_page_namespace(monkeypatch):
     )
 
     config = _config(model_type="ordinary_mha", tp=4)
-    assert deployment._model_namespace(config) == (
+    assert deployment._model_namespace(config, chunk_tokens=256) == (
         "model::atom-page-v2-layout::lmcache-mp-v3"
     )
-    assert calls == [(config, cfg, 4)]
+    [(called_config, chunk, world)] = calls
+    assert (called_config, chunk.chunk_size, world) == (config, 256, 4)
+
+
+def test_backend_keys_its_namespace_by_the_configured_chunk(monkeypatch):
+    """The in-repo backend names objects with the chunk the configuration
+    gives, as before the protocol: stores written then still hit."""
+    monkeypatch.setattr(
+        deployment.offcfg,
+        "build_page_namespace",
+        lambda _config, cfg, _world: f"page-chunk{cfg.chunk_size}",
+    )
+    config = _config(extra={"lmcache.chunk_size": 512})
+    ctx = deployment.scheduler_context(config)
+    assert lmc_backend._configured_chunk_tokens(ctx.config) == 512
+    assert ctx.namespace(512) == "page-chunk512::lmcache-mp-v3"
 
 
 def test_dcp_mp_namespace_separates_interleave_and_dcp1(monkeypatch):
-    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _: object())
     monkeypatch.setattr(
         deployment.offcfg, "build_page_namespace", lambda *_: "same-page-namespace"
     )
@@ -604,15 +653,13 @@ def test_dcp_mp_namespace_separates_interleave_and_dcp1(monkeypatch):
     namespaces = []
     for interleave in (1, 2, 4):
         config.dcp_config = SimpleNamespace(interleave_size=interleave)
-        namespaces.append(deployment._model_namespace(config))
+        namespaces.append(deployment._model_namespace(config, chunk_tokens=256))
     config.decode_context_parallel_size = 1
-    namespaces.append(deployment._model_namespace(config))
+    namespaces.append(deployment._model_namespace(config, chunk_tokens=256))
     assert len(set(namespaces)) == 4
 
 
 def test_dp_replicas_share_model_namespace_but_not_request_sessions(monkeypatch):
-    cfg = object()
-    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _kvc: cfg)
     monkeypatch.setattr(
         deployment.offcfg,
         "build_page_namespace",
@@ -621,7 +668,9 @@ def test_dp_replicas_share_model_namespace_but_not_request_sessions(monkeypatch)
     rank0 = _config(tp=4, dp=2, dp_rank=0)
     rank1 = _config(tp=4, dp=2, dp_rank=1)
 
-    assert deployment._model_namespace(rank0) == deployment._model_namespace(rank1)
+    assert deployment._model_namespace(
+        rank0, chunk_tokens=256
+    ) == deployment._model_namespace(rank1, chunk_tokens=256)
     assert deployment._mp_session_id(rank0, 0) == "atom-offload-dp0:0"
     assert deployment._mp_session_id(rank1, 0) == "atom-offload-dp1:0"
 
@@ -635,7 +684,7 @@ def test_scheduler_validates_role_before_connecting(monkeypatch):
         connected = True
         raise AssertionError("must not connect")
 
-    monkeypatch.setattr(mp_scheduler, "_make_scheduler_adapter", connect)
+    _patch_scheduler(monkeypatch, connect)
     with pytest.raises(ValueError, match="invalid kv_role"):
         mp_scheduler.LMCacheMPConnectorScheduler(config)
     assert connected is False
@@ -652,13 +701,14 @@ def test_scheduler_closes_adapter_if_local_initialization_fails(monkeypatch):
             self.closed = True
 
     adapter = Adapter()
+    monkeypatch.setattr(lmc_backend, "_server_places_tp", lambda: False)
     monkeypatch.setattr(
-        mp_scheduler,
+        lmc_backend,
         "_make_scheduler_adapter",
-        lambda _config, **_kwargs: adapter,
+        lambda _ctx, **_kwargs: adapter,
     )
 
-    with pytest.raises(ValueError, match="LMCache chunk size"):
+    with pytest.raises(ValueError, match="chunk size"):
         mp_scheduler.LMCacheMPConnectorScheduler(_config())
     assert adapter.closed is True
 
@@ -798,6 +848,9 @@ def test_build_cache_views_rejects_stateful_slot_layouts(field, value):
 
 
 class _LookupAdapter:
+    # Chunk 1: ATOM sends every prompt, and the fake answers what is queued.
+    lmcache_tokens_per_chunk = 1
+
     def __init__(self, results) -> None:
         self.results = deque(results)
         self.submissions = []
@@ -827,7 +880,7 @@ def test_mp_lookup_releases_only_hbm_prefix_after_retrieve_handoff(monkeypatch):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([None, 8])
     client = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=10.0,
         poll_interval=0.01,
@@ -850,7 +903,7 @@ def test_mp_lookup_releases_hit_suffix_outside_retrieve_range(monkeypatch):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([12])
     client = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=10.0,
         poll_interval=0.01,
@@ -893,7 +946,7 @@ def test_mp_lookup_rejects_retrieve_beyond_lookup_hit(monkeypatch):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([8])
     client = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=10.0,
         poll_interval=0.01,
@@ -913,7 +966,7 @@ def test_mp_lookup_timeout_defers_cleanup_until_result(monkeypatch):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([None, None])
     client = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=1.0,
         poll_interval=0.01,
@@ -934,7 +987,7 @@ def test_mp_lookup_pending_cleanup_drops_adapter_bookkeeping(monkeypatch):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([None, None])
     client = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=1.0,
         poll_interval=0.01,
@@ -951,13 +1004,13 @@ def _full_prompt_hit_scheduler(monkeypatch, chunk_size, hit=8):
     monkeypatch.setattr(transfer.time, "sleep", lambda _seconds: None)
     adapter = _LookupAdapter([hit])
     lookup = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=1.0,
         poll_interval=0.01,
     )
     scheduler = _bare_mp_scheduler()
-    scheduler._mp_adapter = adapter
+    scheduler._lookup_backend = lookup._backend
     ChunkedOffloadSchedulerBase.__init__(
         scheduler,
         _config(),
@@ -1059,7 +1112,7 @@ def test_a_withdrawn_promise_frees_its_lookup_locks(monkeypatch):
 
     assert scheduler.load_failed(seq.id) is True
 
-    freed = scheduler._mp_adapter.freed
+    freed = scheduler._lookup_backend.adapter.freed
     assert [(call["start"], call["end"]) for call in freed] == [(0, 12)]
     # Never dispatched: the tier still holds what the request recomputes.
     assert scheduler._save_tracker["9"][1] == 12
@@ -1106,7 +1159,7 @@ def test_mp_lookup_timeout_is_not_recorded_as_a_tier_miss(monkeypatch):
     ticks = iter([0.0, 0.0, 2.0, 0.0])
     monkeypatch.setattr(transfer.time, "monotonic", lambda: next(ticks))
     scheduler, lookup = _full_prompt_hit_scheduler(monkeypatch, chunk_size=4)
-    adapter = lookup._adapter
+    adapter = lookup._backend.adapter
     adapter.results.clear()
     adapter.results.extend([None, None, 8])
     seq = _hit_seq()
@@ -1142,19 +1195,19 @@ def test_block_size_one_full_prompt_hit_stays_declined_when_asked_again(monkeypa
     assert scheduler.get_num_new_matched_tokens(seq) == (0, False)
     assert scheduler.get_num_new_matched_tokens(seq) == (0, False)
     assert "7" not in scheduler._load_specs
-    assert len(lookup._adapter.submissions) == 1
+    assert len(lookup._backend.adapter.submissions) == 1
 
 
 def test_stale_load_failure_does_not_release_current_generation_locks():
     adapter = _LookupAdapter([])
     lookup = mp_lookup._MPLookupClient(
-        adapter,
+        _lookup_backend(adapter),
         config=_config(),
         timeout=1.0,
         poll_interval=0.01,
     )
     scheduler = _bare_mp_scheduler()
-    scheduler._mp_adapter = adapter
+    scheduler._lookup_backend = lookup._backend
     ChunkedOffloadSchedulerBase.__init__(
         scheduler,
         _config(),
@@ -1300,7 +1353,7 @@ def _worker(
     reading what a polling thread polled.
     """
     worker = mp_worker.LMCacheMPConnector(_config(), transfers_off_step=off_step)
-    worker._adapter = adapter
+    worker._backend = _transfer_backend(adapter)
     worker.chunk_size = 8
     _start_transfers(worker)
     return worker
@@ -1323,7 +1376,7 @@ def test_close_unregisters_the_worker_once(monkeypatch, off_step):
     worker = _worker(adapter, off_step=off_step)
     worker.close()
     assert adapter.shutdown_called
-    assert worker._adapter is None
+    assert worker._backend is None
     adapter.shutdown_called = False
     worker.close()
     assert not adapter.shutdown_called
@@ -1364,7 +1417,7 @@ def _finish_load(
     *,
     result: bool = True,
 ) -> None:
-    future = worker._pending_loads[operation_id].future
+    future = worker._pending_loads[operation_id].handle.future
     future.value = result
     future.ready = True
     # The drain thread is what notices; give it a round before the caller asks.
@@ -1377,7 +1430,7 @@ def _finish_save(
     *,
     result: bool = True,
 ) -> None:
-    future = worker._pending_saves[operation_id].future
+    future = worker._pending_saves[operation_id].handle.future
     future.value = result
     future.ready = True
     # The drain thread is what notices; give it a round before the caller asks.
@@ -1528,7 +1581,7 @@ def test_a_load_landing_during_the_forward_is_reported_that_step(
         load_operation=operation,
     )
     worker._submit_load(request, _step_event(worker))
-    future = worker._pending_loads["load:7:1"].future
+    future = worker._pending_loads["load:7:1"].handle.future
     future.value, future.ready = True, True
     assert worker.get_finished().finished_loading == {operation}
 
@@ -1549,7 +1602,8 @@ def test_the_last_look_never_waits_behind_a_submit(fake_lmcache_modules, monkeyp
     adapter.submit_store_request = blocking_submit
     worker = _worker(adapter)
     worker._pending_loads["load:5:1"] = mp_worker._PendingLoad(
-        completion=LoadOperationId(req_id=5, generation=1), future=_WorkerFuture()
+        completion=LoadOperationId(req_id=5, generation=1),
+        handle=lmc_backend._LMCacheHandle(_WorkerFuture()),
     )
     worker._dispatch(
         worker._submit_save, _unprovable_request("save"), _step_event(worker)
@@ -1610,8 +1664,8 @@ def test_worker_future_query_exception_preserves_inflight_transfers(
     )
 
     _settle(worker)
-    load_future = worker._pending_loads["load:10:1"].future
-    save_future = worker._pending_saves["save:11:2"].future
+    load_future = worker._pending_loads["load:10:1"].handle.future
+    save_future = worker._pending_saves["save:11:2"].handle.future
     load_future.query_error = RuntimeError("load query failed")
     save_future.query_error = RuntimeError("save query failed")
     # The first poll to meet its failure stops the engine, on the step thread
@@ -1806,7 +1860,7 @@ def test_worker_failed_future_stops_immediately_without_releasing_lease(
     _settle(worker)
     operations = getattr(worker, f"_pending_{kind}s")
     [pending] = operations.values()
-    pending.future.query_error = ConnectionError("IPC context torn down")
+    pending.handle.future.query_error = ConnectionError("IPC context torn down")
 
     # A load is polled once more by `get_finished`; a save by the drain round
     # that call wakes, whose failure the next call raises.
@@ -1938,7 +1992,7 @@ def test_worker_reports_chunk_source_safe_before_store_terminal(
     )
 
     worker._submit_save(request, _step_event(worker))
-    future = worker._pending_saves["save:81:2"].future
+    future = worker._pending_saves["save:81:2"].handle.future
     future.completed_ranges = [(8, 16)]
     _settle(worker)
     output = worker.get_finished()
@@ -1996,7 +2050,7 @@ def test_collapsed_tp_early_release_waits_only_for_the_single_writer_dma(
     non_writer._is_kv_writer = False
     writer._submit_save(request, _step_event(writer))
     non_writer._submit_save(request, _step_event(non_writer))
-    writer_future = writer._pending_saves["save:91:1"].future
+    writer_future = writer._pending_saves["save:91:1"].handle.future
     writer_future.completed_ranges = [(0, 8)]
     _settle(writer)
 
@@ -2318,11 +2372,7 @@ def test_registers_multiple_layouts_as_views_of_one_engine_group(
     monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", parallel_state)
 
     adapter = _WorkerAdapter()
-    monkeypatch.setattr(
-        mp_worker,
-        "_make_worker_adapter",
-        lambda _config, _rank: adapter,
-    )
+    _patch_worker(monkeypatch, lambda _config, _rank, **_kwargs: adapter)
     worker = mp_worker.LMCacheMPConnector(_config(model_type="ordinary_mha"))
     transfer_tensors = _transfer_tensors()
     worker.register_kv_caches(
@@ -2362,11 +2412,7 @@ def test_registration_collapses_only_backend_declared_tp_replicas(
     monkeypatch.setitem(sys.modules, "aiter.dist.parallel_state", parallel_state)
 
     adapter = _WorkerAdapter()
-    monkeypatch.setattr(
-        mp_worker,
-        "_make_worker_adapter",
-        lambda _config, _rank: adapter,
-    )
+    _patch_worker(monkeypatch, lambda _config, _rank, **_kwargs: adapter)
     config = _config(model_type="glm_moe_dsa", tp=8, dcp=dcp, kv_lora_rank=512)
     adapter.lmcache_tokens_per_chunk = 4 * dcp * 2
     worker = mp_worker.LMCacheMPConnector(config)
@@ -2505,7 +2551,7 @@ def _shipping_pair():
     sched = _bare_mp_scheduler()
     worker = mp_worker.LMCacheMPConnector.__new__(mp_worker.LMCacheMPConnector)
     worker._tokens = WorkerTokens()
-    worker._adapter = None
+    worker._backend = None
     worker.chunk_size = None
     received = []
     worker._received = received
@@ -2611,7 +2657,7 @@ def test_the_session_end_drops_the_workers_copy(monkeypatch):
 
     sched._lookup_client = LookupClient()
     sched._save_tracker, sched._save_inflight = {}, {}
-    sched._mp_adapter = SimpleNamespace(end_session=lambda rid: None)
+    sched._lookup_backend = SimpleNamespace(end_session=lambda rid: None)
     sched._config = SimpleNamespace()
     monkeypatch.setattr(sched, "reconcile_detached_lookups", lambda: None)
     monkeypatch.setattr(sched, "_pending_session_ends", lambda: {"7": seq})
@@ -2667,7 +2713,7 @@ def test_a_chunk_configured_differently_from_the_mp_server_stops_startup(
     one. Ordinary DP=1 and other strategies use the server's chunk as before;
     DP-attention's TP ranks are routable engines too."""
     monkeypatch.setenv("LMCACHE_CHUNK_SIZE", "256")
-    server_512 = SimpleNamespace(lmcache_tokens_per_chunk=512)
+    server_512 = 512
     config = _config(dp=dp, tp=tp, enable_dp_attention=enable_dp_attention)
     config.dp_load_balance = "least_requests"
     deployment.require_chunk_matches_server(server_512, config)
@@ -2677,9 +2723,7 @@ def test_a_chunk_configured_differently_from_the_mp_server_stops_startup(
             deployment.require_chunk_matches_server(server_512, config)
     else:
         deployment.require_chunk_matches_server(server_512, config)
-    deployment.require_chunk_matches_server(
-        SimpleNamespace(lmcache_tokens_per_chunk=256), config
-    )
+    deployment.require_chunk_matches_server(256, config)
     monkeypatch.delenv("LMCACHE_CHUNK_SIZE")
     config.kv_transfer_config = {
         **config.kv_transfer_config,
@@ -2736,8 +2780,7 @@ def _register_checkpointed(monkeypatch, adapter=None, *, off_step=False):
         namespaces.append(kwargs)
         return adapter
 
-    monkeypatch.setattr(mp_worker, "_make_worker_adapter", connect)
-    monkeypatch.setattr(mp_worker, "require_native_state_server", lambda *_a: None)
+    _patch_worker(monkeypatch, connect)
     worker = mp_worker.LMCacheMPConnector(_config(), transfers_off_step=off_step)
     worker.register_kv_caches({}, _checkpointed_transfer_tensors(), 16)
     adapter.namespaces = namespaces
@@ -2946,16 +2989,16 @@ def test_handed_back_futures_are_dropped_while_the_stream_is_idle(
 ):
     """Each holds the server's imported IPC event, whose destruction
     synchronises the device: never mid-forward, unless too many are held."""
-    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
-    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_BATCH", 1)
+    monkeypatch.setattr(mp_worker, "_RETURNED_HANDLES_CAP", 2)
+    monkeypatch.setattr(mp_worker, "_RETURNED_HANDLES_BATCH", 1)
     worker = _worker(_WorkerAdapter())
     stream = mp_worker.torch.cuda.stream
     stream.idle = False
     for _ in range(2):
-        worker._transfer.hand_back(object())
+        worker._transfer.hand_back(lmc_backend._DroppedHandle())
     worker._settle_transfer_thread()
     assert worker._transfer.returned == 2
-    worker._transfer.hand_back(object())
+    worker._transfer.hand_back(lmc_backend._DroppedHandle())
     worker._settle_transfer_thread()
     assert worker._transfer.returned == 2
     stream.idle = True
@@ -2993,7 +3036,7 @@ def test_a_round_during_close_settles_without_the_worker_s_handle(
     request = _unprovable_request("save")
     worker._submit_save(request, _step_event(worker))
     _settle(worker)
-    worker._pending_saves["save:16:1"].future.ready = True
+    worker._pending_saves["save:16:1"].handle.future.ready = True
     transfer = worker._transfer
     real_close = transfer.close
 
@@ -3040,7 +3083,7 @@ def test_a_transfer_that_finished_is_not_failed_while_rounds_are_held(
     release = _hold_the_transfer_thread(worker)
     try:
         [entry] = pending.values()
-        entry.future.ready = True
+        entry.handle.future.ready = True
         now[0] = 1031.0
         worker._settle_transfer_thread()
     finally:
@@ -3087,7 +3130,7 @@ def test_the_fence_names_what_waiting_cannot_clear(fake_lmcache_modules):
     from atom.kv_transfer.offload.mp.transfer import _UnprovableSubmission
 
     inline = mp_worker.LMCacheMPConnector(_config())
-    inline._adapter = _WorkerAdapter()
+    inline._backend = _transfer_backend(_WorkerAdapter())
     with pytest.raises(NotImplementedError, match="transfers_off_step"):
         inline.fence(["7"])
     worker = _worker(_WorkerAdapter())
@@ -3097,7 +3140,7 @@ def test_the_fence_names_what_waiting_cannot_clear(fake_lmcache_modules):
         worker.fence(["7"])
     worker._queued_requests.clear()
     worker._pending_saves["save:7:1"] = mp_worker._PendingSave(
-        completion="7", future=_UnprovableSubmission(), start=0, end=8
+        completion="7", handle=_UnprovableSubmission(), start=0, end=8
     )
     with pytest.raises(RuntimeError, match="submit of save:7:1 raised"):
         worker.fence(["7"])
@@ -3113,7 +3156,8 @@ def test_get_finished_wakes_the_transfer_thread_while_transfers_are_pending(
     worker.get_finished()
     assert looks == []
     worker._pending_loads["load:5:1"] = mp_worker._PendingLoad(
-        completion=LoadOperationId(req_id=5, generation=1), future=_WorkerFuture()
+        completion=LoadOperationId(req_id=5, generation=1),
+        handle=lmc_backend._LMCacheHandle(_WorkerFuture()),
     )
     worker.get_finished()
     assert looks == [mp_worker._LAST_LOOK_WAIT_S]

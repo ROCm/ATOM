@@ -132,7 +132,5 @@ def test_prefix_policy_rejects_mismatched_mp_chunk(policy):
         },
     )
     with pytest.raises(ValueError, match="configured 512.*server 1024"):
-        require_chunk_matches_server(
-            SimpleNamespace(lmcache_tokens_per_chunk=1024), config
-        )
-    require_chunk_matches_server(SimpleNamespace(lmcache_tokens_per_chunk=512), config)
+        require_chunk_matches_server(1024, config)
+    require_chunk_matches_server(512, config)

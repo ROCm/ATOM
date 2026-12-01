@@ -40,16 +40,13 @@ from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_STORE_CHANNEL,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
-from atom.kv_transfer.offload.mp import deployment
+from atom.kv_transfer.offload.mp import api, deployment
 from atom.kv_transfer.offload.mp.deployment import (
     _logical_block_size,
-    _make_worker_adapter,
     _mp_session_id,
     _published_tp_replication_factor,
     _tp_replication_factor,
     _validate_mp_config,
-    require_native_state_server,
-    transfer_spec,
 )
 from atom.kv_transfer.offload.mp.metadata import MPReqMeta
 from atom.kv_transfer.offload.mp.native_state_layout import (
@@ -65,7 +62,7 @@ from atom.kv_transfer.offload.mp.transfer import (
     _PendingSave,
     _remember_operation_tombstone,
     _source_safe_completions,
-    _terminal_future_result,
+    _terminal_handle_result,
     _transfer_deadline_s,
     _transfer_operation_id,
     _UnprovableSubmission,
@@ -85,24 +82,12 @@ _TRANSFER_DRAIN_TIMEOUT_S = 60.0
 # forward and misses it keeps its request in WAITING_FOR_REMOTE_KVS a step
 # longer.
 _LAST_LOOK_WAIT_S = 0.001
-# A handed-back future holds the server's imported IPC event, which is
+# A handed-back handle may hold the server's imported IPC event, which is
 # destroyed only on the forward thread at a step boundary, while its stream is
 # idle. A stream that is never idle (async scheduling) drops a batch per call
 # once this many are held.
-_RETURNED_FUTURES_CAP = 8192
-_RETURNED_FUTURES_BATCH = 64
-
-
-def _takes_recorded_events(adapter: Any) -> bool:
-    return bool(getattr(type(adapter), "ACCEPTS_RECORDED_PRODUCER_EVENTS", False))
-
-
-def _records_its_own_events(adapter: Any) -> bool:
-    """It would record its pooled event on the submitting thread's stream, not
-    behind the forward."""
-    return getattr(adapter, "_producer_events", None) is not None and not (
-        _takes_recorded_events(adapter)
-    )
+_RETURNED_HANDLES_CAP = 8192
+_RETURNED_HANDLES_BATCH = 64
 
 
 class LMCacheMPConnector(KVConnectorBase):
@@ -135,7 +120,8 @@ class LMCacheMPConnector(KVConnectorBase):
         # Set only when the backend publishes PAGE-backed checkpoint images
         # (`_register_native_state_layout`); every transfer then carries one.
         self._native_layout: Any = None
-        self._adapter: Any = None
+        # The `api.TransferBackend` this rank registered with.
+        self._backend: api.TransferBackend | None = None
         self._is_kv_writer = True
         self._pending_saves: dict[str, _PendingSave] = {}
         self._pending_loads: dict[str, _PendingLoad] = {}
@@ -196,7 +182,6 @@ class LMCacheMPConnector(KVConnectorBase):
         )
 
         from aiter.dist.parallel_state import get_tp_group
-        from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 
         tp = get_tp_group()
         rank = int(tp.rank_in_group)
@@ -213,7 +198,6 @@ class LMCacheMPConnector(KVConnectorBase):
                 f"replicated (published factor={published_replication}, "
                 f"TP size={tp_size})"
             )
-        self._is_kv_writer = rank % requested_replication == 0
         views = _build_cache_views(
             transfer_tensors,
             num_blocks=normalized_num_blocks,
@@ -225,36 +209,43 @@ class LMCacheMPConnector(KVConnectorBase):
                 "lmcache_mp block geometry mismatch: "
                 f"views={views.bytes_per_block} transfer_regions={expected}"
             )
-
-        adapter = _make_worker_adapter(self._config, rank)
-        groups = [
-            EngineGroupInfo(
-                engine_group_id=0,
-                layer_indices=layer_indices,
-                tokens_per_block=self.block_size,
-            )
-            for layer_indices in views.layer_groups
-        ]
+        names = list(views.tensors)
+        layout = api.StoreLayout(
+            tensors=views.tensors,
+            groups=tuple(
+                api.KernelGroup(
+                    tensor_names=tuple(names[i] for i in layer_indices),
+                    engine_group_id=0,
+                    tokens_per_block=self.block_size,
+                    tp_replicas=requested_replication,
+                )
+                for layer_indices in views.layer_groups
+            ),
+            num_blocks=normalized_num_blocks,
+        )
+        # One submitter per object: LMCache's owner rule (`api.kv_owner`).
+        self._is_kv_writer = layout.submits(rank)
+        backend = deployment.make_transfer_backend(
+            self._config, rank, tp_replicas=requested_replication
+        )
         try:
-            self._refuse_unfenceable_adapter(adapter)
-            adapter.register_kv_caches(views.tensors, engine_group_infos=groups)
+            self._refuse_unfenceable_backend(backend)
             chunk_size = offcfg._strict_integer(
                 "LMCache MP chunk size",
-                adapter.lmcache_tokens_per_chunk,
+                backend.chunk_tokens,
                 minimum=1,
             )
-            deployment.require_chunk_matches_server(adapter, self._config)
+            deployment.require_chunk_matches_server(chunk_size, self._config)
             if chunk_size % self.block_size:
                 raise ValueError(
                     f"LMCache MP chunk size {chunk_size} must be divisible by "
                     f"ATOM block size {self.block_size}"
                 )
+            backend.register(layout)
         except Exception:
-            shutdown = getattr(adapter, "shutdown", None)
-            if callable(shutdown):
-                shutdown()
+            backend.close()
             raise
-        self._adapter = adapter
+        self._backend = backend
         self.chunk_size = chunk_size
         self._start_transfer_thread(rank)
         logger.info(
@@ -302,18 +293,20 @@ class LMCacheMPConnector(KVConnectorBase):
                 "attention backend did not declare both PAGE and STATE fully "
                 "replicated"
             )
-        self._is_kv_writer = rank % requested_replication == 0
         images = stores_state_images(
             int(getattr(self._config, "state_replay_tokens", 0) or 0)
         )
-        adapter = _make_worker_adapter(
-            self._config, rank, checkpoint_spec=spec, images=images
+        backend = deployment.make_transfer_backend(
+            self._config,
+            rank,
+            tp_replicas=requested_replication,
+            checkpoint_spec=spec,
+            images=images,
         )
         try:
-            self._refuse_unfenceable_adapter(adapter)
-            require_native_state_server(adapter, self._config)
-            deployment.require_chunk_matches_server(adapter, self._config)
-            chunk_size = int(adapter.lmcache_tokens_per_chunk)
+            self._refuse_unfenceable_backend(backend)
+            chunk_size = int(backend.chunk_tokens)
+            deployment.require_chunk_matches_server(chunk_size, self._config)
             layout = build_native_state_mp_layout(
                 transfer_tensors,
                 block_size=self.block_size,
@@ -321,17 +314,16 @@ class LMCacheMPConnector(KVConnectorBase):
                 num_blocks=num_blocks,
                 images=images,
             )
-            adapter.register_kv_caches(
-                {
-                    f"native_state.{i}": tensor
-                    for i, tensor in enumerate(layout.tensors)
-                },
-                engine_group_infos=layout.engine_group_infos(),
+            store_layout = layout.store_layout(
+                deployment.native_state_spec(spec, images=images),
+                tp_replicas=requested_replication,
             )
+            self._is_kv_writer = store_layout.submits(rank)
+            backend.register(store_layout)
         except Exception:
-            adapter.shutdown()
+            backend.close()
             raise
-        self._adapter = adapter
+        self._backend = backend
         self.chunk_size = chunk_size
         self._start_transfer_thread(rank)
         self._native_layout = layout
@@ -354,7 +346,7 @@ class LMCacheMPConnector(KVConnectorBase):
         mapping -- and the memory -- until its worker reaper expires the
         instance (`--worker-reap-timeout-seconds`, 120 s by default), so an
         engine restarted on the same GPUs finds the memory still taken.
-        `AtomMPWorkerAdapter.shutdown` drains in-flight operations, stops the
+        The backend's `close` drains in-flight operations, stops its
         heartbeat and unregisters.
         """
         transfer = self._transfer
@@ -364,20 +356,20 @@ class LMCacheMPConnector(KVConnectorBase):
             stopped = transfer.close(_TRANSFER_DRAIN_TIMEOUT_S)
             self._transfer = None
             if not stopped:
-                # Still inside a submit or a poll on this adapter's futures:
+                # Still inside a submit or a poll on this backend's handles:
                 # leave it registered for the server's reaper rather than tear
                 # it down under a live thread.
                 logger.error(
                     "LMCache MP transfer thread did not stop within %.0fs; "
-                    "skipping the adapter shutdown",
+                    "skipping the backend close",
                     _TRANSFER_DRAIN_TIMEOUT_S,
                 )
                 return
-        adapter, self._adapter = self._adapter, None
-        if adapter is None:
+        backend, self._backend = self._backend, None
+        if backend is None:
             return
         try:
-            adapter.shutdown()
+            backend.close()
         except Exception:
             # Teardown continues; the server's reaper is the backstop.
             logger.warning("LMCache MP worker shutdown failed", exc_info=True)
@@ -386,7 +378,7 @@ class LMCacheMPConnector(KVConnectorBase):
         if not isinstance(metadata, LMCacheOffloadMetadata):
             return
         self._tokens.resolve(metadata)
-        if self._adapter is None or self.chunk_size is None:
+        if self._backend is None or self.chunk_size is None:
             raise RuntimeError("lmcache_mp KV caches are not registered")
 
         self._settle_transfer_thread()
@@ -454,11 +446,11 @@ class LMCacheMPConnector(KVConnectorBase):
         off_step = self._transfers_off_step
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
             return
-        if _records_its_own_events(self._adapter):
+        if self._backend.runtime_caps.records_own_events:
             logger.warning(
-                "LMCache MP adapter %s records producer events at submission; "
+                "LMCache MP backend %s records producer events at submission; "
                 "transfers stay on the forward thread",
-                type(self._adapter).__name__,
+                type(self._backend).__name__,
             )
             return
         self._fences = _ProducerFences()
@@ -469,23 +461,24 @@ class LMCacheMPConnector(KVConnectorBase):
             "LMCache MP transfer thread started rank=%d polls=%s", rank, off_step
         )
 
-    def _refuse_unfenceable_adapter(self, adapter: Any) -> None:
+    def _refuse_unfenceable_backend(self, backend: api.TransferBackend) -> None:
         """Before registration: a worker built to run transfers off the step
-        cannot take an adapter that records its own producer events, which
+        cannot take a backend that records its own producer events, which
         keeps them on the forward thread, where nothing could fence them."""
-        if self._transfers_off_step and _records_its_own_events(adapter):
+        if self._transfers_off_step and backend.runtime_caps.records_own_events:
             raise RuntimeError(
-                f"LMCache MP adapter {type(adapter).__name__} records producer "
+                f"LMCache MP backend {type(backend).__name__} records producer "
                 "events at submission, so its transfers cannot leave the "
                 "forward thread, and this frontend's preemption fence needs "
                 "them to"
             )
 
-    def _submit_kwargs(self) -> dict[str, Any]:
-        """Tell an adapter that can hear it the fence is recorded and reused."""
-        if self._fences is not None and _takes_recorded_events(self._adapter):
-            return {"producer_event_recorded": True}
-        return {}
+    def _fence_recorded(self) -> bool:
+        """Whether to tell the backend the fence is recorded and reused."""
+        return (
+            self._fences is not None
+            and self._backend.runtime_caps.accepts_recorded_fences
+        )
 
     def _producer_fence(self) -> Any:
         """An interprocess event recorded at the current stream position."""
@@ -531,7 +524,7 @@ class LMCacheMPConnector(KVConnectorBase):
         """Forward-thread housekeeping for the submission thread.
 
         Drops the events finished submissions referenced (an interprocess
-        event must not be destroyed on that thread) and the futures its polls
+        event must not be destroyed on that thread) and the handles its polls
         finished, and surfaces a submission that raised.
         """
         transfer = self._transfer
@@ -541,8 +534,8 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer.returned:
             if torch.cuda.current_stream().query():
                 transfer.take_returned()
-            elif transfer.returned > _RETURNED_FUTURES_CAP:
-                transfer.take_returned(_RETURNED_FUTURES_BATCH)
+            elif transfer.returned > _RETURNED_HANDLES_CAP:
+                transfer.take_returned(_RETURNED_HANDLES_BATCH)
         transfer.raise_error()
 
     def _block_slice(self, req: MPReqMeta, start: int, end: int) -> list[int]:
@@ -564,27 +557,29 @@ class LMCacheMPConnector(KVConnectorBase):
             )
         return block_ids
 
-    def _transfer_block_ids(
+    def _transfer_blocks(
         self, req: MPReqMeta, start: int, end: int, *, loading: bool
-    ) -> list[list[int]]:
-        """The block-id list per engine group that one transfer names."""
+    ) -> tuple[list[int], tuple[int, ...]]:
+        """The PAGE block ids and the state image's unit ids (empty: PAGE
+        alone) one transfer names; the backend expands them per engine group
+        (`api.NativeStateSpec.expand_block_ids`)."""
         if self._native_layout is not None:
-            return self._native_block_ids(req, start, end, loading=loading)
+            return self._native_blocks(req, start, end, loading=loading)
         if req.native_state is not None:
             raise ValueError(
                 f"LMCache MP request {req.req_id} carries a state image, but "
                 "no image group was registered"
             )
-        return [self._block_slice(req, start, end)]
+        return self._block_slice(req, start, end), ()
 
-    def _native_block_ids(
+    def _native_blocks(
         self,
         req: MPReqMeta,
         start: int,
         end: int,
         *,
         loading: bool,
-    ) -> list[list[int]]:
+    ) -> tuple[list[int], tuple[int, ...]]:
         state = req.native_state
         if state is None:
             raise ValueError(
@@ -596,7 +591,6 @@ class LMCacheMPConnector(KVConnectorBase):
             )
         if state.boundary_tokens != end or len(req.token_ids) != end:
             raise ValueError("native STATE and PAGE endpoints must match")
-        count = (end - start) // self.chunk_size
         if state.kv_only != (not self._native_layout.images):
             # PAGE alone exactly when the layout registered no image group: the
             # scheduler and this worker asked `stores_state_images` the same.
@@ -607,7 +601,7 @@ class LMCacheMPConnector(KVConnectorBase):
         if state.kv_only:
             if state.unit_ids or state.destination_slot is not None:
                 raise ValueError("a KV-only native transfer moves no image")
-            return [self._block_slice(req, start, end)]
+            return self._block_slice(req, start, end), ()
         if self.restores_into_slot:
             if loading and state.destination_slot is None:
                 raise ValueError("native-state restore requires a destination SLOT")
@@ -622,12 +616,68 @@ class LMCacheMPConnector(KVConnectorBase):
         pages = self._block_slice(req, start, end)
         if set(pages) & set(unit_ids):
             raise ValueError("checkpoint PAGE units must not overlap KV PAGE blocks")
-        return self._native_layout.transfer_block_ids(pages, unit_ids, count)
+        return pages, unit_ids
+
+    def _transfer_request(
+        self, req: MPReqMeta, start: int, end: int, *, loading: bool
+    ) -> api.TransferRequest:
+        """The protocol request for ``[start, end)`` of ``req``."""
+        pages, units = self._transfer_blocks(req, start, end, loading=loading)
+        return api.TransferRequest(
+            block_ids=tuple(pages),
+            start=start,
+            end=end,
+            token_ids=token_list(req.token_ids),
+            cache_salt=req.cache_salt,
+            state_units=tuple(units),
+        )
+
+    def _submit_transfer(
+        self,
+        req: MPReqMeta,
+        start: int,
+        end: int,
+        event: Any,
+        *,
+        loading: bool,
+    ) -> Any:
+        """Submit one transfer to the backend.
+
+        Returns its handle; None when nothing was sent (an invalid descriptor,
+        or the backend refused it: `api.SubmissionRefused`); or an
+        `_UnprovableSubmission` when the submit raised anything else, since the
+        server may have taken the request before the connection failed.
+        """
+        kind = "load" if loading else "save"
+        try:
+            request = self._transfer_request(req, start, end, loading=loading)
+        except Exception:
+            logger.exception(
+                "Invalid LMCache MP %s descriptor for %s", kind, req.req_id
+            )
+            return None
+        submit = self._backend.submit_load if loading else self._backend.submit_save
+        try:
+            return submit(
+                _mp_session_id(self._config, req.req_id),
+                request,
+                event,
+                fence_recorded=self._fence_recorded(),
+            )
+        except api.SubmissionRefused:
+            logger.exception(
+                "Invalid LMCache MP %s descriptor for %s", kind, req.req_id
+            )
+            return None
+        except Exception:
+            logger.exception(
+                "LMCache MP %s submission unprovable for %s", kind, req.req_id
+            )
+            return _UnprovableSubmission()
 
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         assert req.load_spec is not None
         completion = req.load_operation or req.req_id
-        request_id = _mp_session_id(self._config, req.req_id)
         operation_id = _transfer_operation_id("load", completion)
         with self._lock:
             if (
@@ -645,25 +695,20 @@ class LMCacheMPConnector(KVConnectorBase):
             if req.load_spec.transfer_end_tokens is None
             else int(req.load_spec.transfer_end_tokens)
         )
-        try:
-            if start % self.chunk_size or end % self.chunk_size:
-                raise ValueError(
-                    f"load range [{start}, {end}) is not LMCache chunk aligned "
-                    f"({self.chunk_size})"
-                )
-            op = transfer_spec(
-                token_ids=token_list(req.token_ids),
-                block_ids=self._transfer_block_ids(req, start, end, loading=True),
-                start=start,
-                end=end,
-                cache_salt=req.cache_salt,
-            )
-        except Exception:
-            # Nothing was sent: the failure is provable and terminal.
-            logger.exception(
-                "Invalid LMCache MP load descriptor for %s",
+        if start % self.chunk_size or end % self.chunk_size:
+            logger.error(
+                "Invalid LMCache MP load descriptor for %s: range [%d, %d) is "
+                "not LMCache chunk aligned (%d)",
                 req.req_id,
+                start,
+                end,
+                self.chunk_size,
             )
+            handle = None
+        else:
+            handle = self._submit_transfer(req, start, end, event, loading=True)
+        if handle is None:
+            # Nothing was sent: the failure is provable and terminal.
             with self._lock:
                 self._submitting_loads.discard(operation_id)
                 _remember_operation_tombstone(
@@ -673,32 +718,18 @@ class LMCacheMPConnector(KVConnectorBase):
                 )
                 self._immediate_load_failures.add(completion)
             return
-        try:
-            transfer = self._adapter.submit_retrieve_request(
-                request_id,
-                op,
-                event,
-                **self._submit_kwargs(),
-            )
-        except Exception:
-            # The server may have taken the request before the connection
-            # raised, and may still write the destination blocks.
-            logger.exception(
-                "LMCache MP load submission unprovable for %s",
-                req.req_id,
-            )
-            transfer = _UnprovableSubmission()
+        # An `_UnprovableSubmission` holds the destination blocks until the
+        # transfer deadline: the server may still write them.
         with self._lock:
             self._submitting_loads.discard(operation_id)
             self._pending_loads[operation_id] = _PendingLoad(
                 completion=completion,
-                future=transfer,
+                handle=handle,
             )
 
     def _submit_save(self, req: MPReqMeta, event: Any) -> None:
         assert req.save_spec is not None
         completion = req.save_operation or req.req_id
-        request_id = _mp_session_id(self._config, req.req_id)
         operation_id = _transfer_operation_id("save", completion)
         with self._lock:
             if (
@@ -736,55 +767,16 @@ class LMCacheMPConnector(KVConnectorBase):
                 )
                 self._immediate_saves[completion] = None
             return
-        try:
-            op = transfer_spec(
-                token_ids=token_list(req.token_ids),
-                block_ids=self._transfer_block_ids(req, start, end, loading=False),
-                start=start,
-                end=end,
-                cache_salt=req.cache_salt,
-            )
-        except Exception:
-            # Nothing was sent: report a terminal failure so the save settles.
-            logger.exception(
-                "Invalid LMCache MP save descriptor for %s",
-                req.req_id,
-            )
-            with self._lock:
-                self._submitting_saves.discard(operation_id)
-                self._pending_saves[operation_id] = _PendingSave(
-                    completion=completion,
-                    future=None,
-                    start=start,
-                    end=end,
-                )
-            return
-        try:
-            submit = getattr(
-                self._adapter,
-                "submit_store_request_with_chunk_events",
-                self._adapter.submit_store_request,
-            )
-            transfer = submit(
-                request_id,
-                op,
-                event,
-                **self._submit_kwargs(),
-            )
-        except Exception:
-            # The server may have received the request before the connection
-            # raised: keep the source leased until a terminal report, which
-            # the transfer deadline turns into a fail-stop if it never comes.
-            logger.exception(
-                "LMCache MP save submission unprovable for %s",
-                req.req_id,
-            )
-            transfer = _UnprovableSubmission()
+        # None (nothing sent) settles as a terminal failure. An
+        # `_UnprovableSubmission` keeps the source leased until a terminal
+        # report, which the transfer deadline turns into a fail-stop if it
+        # never comes.
+        handle = self._submit_transfer(req, start, end, event, loading=False)
         with self._lock:
             self._submitting_saves.discard(operation_id)
             self._pending_saves[operation_id] = _PendingSave(
                 completion=completion,
-                future=transfer,
+                handle=handle,
                 start=start,
                 end=end,
             )
@@ -814,19 +806,18 @@ class LMCacheMPConnector(KVConnectorBase):
         transfer past its deadline.
         """
         # Heartbeat health is a control-plane signal, not proof that GPU work
-        # submitted before the failure has quiesced. Keep every real future
-        # until its device event is terminal. A pre-submit drop is represented
-        # by None, while LMCache's missing-registration path returns an
-        # event-free terminal False future.
+        # submitted before the failure has quiesced. Keep every real handle
+        # until it is terminal. A descriptor that sent nothing is represented
+        # by None; a backend that dropped a transfer returns a terminal failed
+        # handle.
         terminal_saves = []
         for operation_id, pending in saves:
-            take_ranges = getattr(pending.future, "take_completed_ranges", None)
-            if callable(take_ranges) and isinstance(
+            if pending.handle is not None and isinstance(
                 pending.completion, SaveOperationId
             ):
                 try:
                     into.connector_completions |= _source_safe_completions(
-                        pending.completion, take_ranges()
+                        pending.completion, pending.handle.take_completed_ranges()
                     )
                 except Exception:
                     logger.warning(
@@ -845,7 +836,7 @@ class LMCacheMPConnector(KVConnectorBase):
     def _poll_entry(self, operation_id: str, pending: Any) -> tuple[bool, Any]:
         """Poll one transfer: ``(terminal, result)``, or a fail-stop when it
         is past its deadline and not terminal."""
-        terminal, result = _terminal_future_result(pending.future)
+        terminal, result = _terminal_handle_result(pending.handle)
         if not terminal:
             _enforce_transfer_deadline(
                 operation_id, pending.started_at, self._transfer_deadline_s
@@ -861,7 +852,7 @@ class LMCacheMPConnector(KVConnectorBase):
     ) -> None:
         """Report what `_poll_entries` found terminal; called with `_lock` held.
 
-        ``retire`` takes each finished future, for a polling transfer thread
+        ``retire`` takes each finished handle, for a polling transfer thread
         to hand back; without it the caller, the forward thread, drops them.
         """
         for operation_id, pending, result in terminal_saves:
@@ -885,7 +876,7 @@ class LMCacheMPConnector(KVConnectorBase):
                     )
                 )
             if retire is not None:
-                retire(pending.future)
+                retire(pending.handle)
         for operation_id, pending, result in terminal_loads:
             self._pending_loads.pop(operation_id, None)
             _remember_operation_tombstone(
@@ -898,13 +889,13 @@ class LMCacheMPConnector(KVConnectorBase):
             else:
                 into.finished_loading.add(pending.completion)
             if retire is not None:
-                retire(pending.future)
+                retire(pending.handle)
 
     def _poll_round(self, transfer: _TransferThread) -> bool:
         """One round on the polling transfer thread ``transfer``.
 
         Polls without `_lock` and settles what finished into `_polled` for
-        `get_finished`, handing each finished future back to ``transfer``
+        `get_finished`, handing each finished handle back to ``transfer``
         itself: the round may still run while `close` shuts that thread down.
         Returns whether transfers are still in flight.
         """
@@ -936,7 +927,7 @@ class LMCacheMPConnector(KVConnectorBase):
             for operation_id, entry in pending.items():
                 if req_id_of(entry.completion) not in wanted:
                     continue
-                if isinstance(entry.future, _UnprovableSubmission):
+                if isinstance(entry.handle, _UnprovableSubmission):
                     raise RuntimeError(  # noqa: TRY004 - a state, not a bad argument
                         f"LMCache MP: cannot release {sorted(wanted)}: the submit "
                         f"of {operation_id} raised, so the server may have the "
@@ -974,7 +965,7 @@ class LMCacheMPConnector(KVConnectorBase):
         )
 
     def get_finished(self) -> KVConnectorOutput:
-        if self._adapter is None:
+        if self._backend is None:
             return KVConnectorOutput()
         self._finished_housekeeping()
         transfer = self._transfer
