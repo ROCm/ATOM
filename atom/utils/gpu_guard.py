@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Other processes on this server's GPUs.
 
 A Mono decode kernel holds every CU of its GPU (one CTA per CU, each taking the
@@ -220,3 +221,5 @@ class GpuGuard:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)

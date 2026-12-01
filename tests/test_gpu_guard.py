@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """atom.utils.gpu_guard on a fake KFD sysfs tree (no GPU needed)."""
 
 import time
@@ -109,3 +110,10 @@ def test_visible_gpus_rocr_and_uuid(kfd, monkeypatch, caplog):
     with caplog.at_level("ERROR", logger="atom"):
         assert gpu_guard.visible_gpus() == [0]
     assert "not GPU indices" in caplog.text
+
+
+def test_stop_ends_the_guard_thread(kfd):
+    guard = gpu_guard.GpuGuard("test", interval_s=0.01)
+    assert guard._thread.is_alive()
+    guard.stop()
+    assert not guard._thread.is_alive()

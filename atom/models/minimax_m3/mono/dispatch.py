@@ -92,7 +92,7 @@ class MonoDecode:
         # set per step from the batch (the engine's GPU guard), so TP-uniform
         self.blocked = False
         # token counts of the graphs captured with the mono kernels in them
-        self._graph_mono: set[int] = set()
+        self.graph_tokens: set[int] = set()
         # created on its first eligible step (``LazyRunner``)
         self._mono = LazyRunner(
             lambda: MonoDecodeRunner(
@@ -178,7 +178,7 @@ class MonoDecode:
         if not self._mono.ready(n):
             return False
         if torch.cuda.is_current_stream_capturing():
-            self._graph_mono.add(n)
+            self.graph_tokens.add(n)
         return True
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -207,5 +207,5 @@ def install_mono_decode(
     lm = getattr(model, "language_model", model)
     # the GPU guard's switch, and the token counts of the graphs it must not replay
     model.mono_set_blocked = lm._mono.set_blocked
-    model.mono_graph_tokens = lm._mono._graph_mono
+    model.mono_graph_tokens = lm._mono.graph_tokens
     return model

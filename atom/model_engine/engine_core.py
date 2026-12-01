@@ -345,12 +345,15 @@ class EngineCore:
         self.gpu_guard = GpuGuard(self.label, GUARD_INTERVAL_S)
         # (start time, kind, counts) of the forward in flight, one object so
         # the watchdog thread never pairs one step's start with another's text
-        self._step: tuple[float, str, str] | None = None
+        self._step: tuple[float, str, tuple] | None = None
         # forwards that ran past STEP_WATCHDOG_S, by step kind
         self.long_forwards: dict[str, int] = {}
-        threading.Thread(
+        # set by `exit`; the watchdog holds `self`, so it must end with the engine
+        self._watchdog_stop = threading.Event()
+        self._watchdog = threading.Thread(
             target=self._step_watchdog, daemon=True, name="step-watchdog"
-        ).start()
+        )
+        self._watchdog.start()
 
         self._send_ready_signal()
         logger.info(f"{self.label}: EngineCore fully initialized and ready")
@@ -394,8 +397,7 @@ class EngineCore:
         guard = self.gpu_guard
         hung = None  # the (start, kind, desc) being reported
         next_report = 0.0
-        while True:
-            time.sleep(min(1.0, STEP_WATCHDOG_S / 4))
+        while not self._watchdog_stop.wait(min(1.0, STEP_WATCHDOG_S / 4)):
             try:
                 step, now = self._step, time.monotonic()
                 if hung is not None and (step is None or step[0] != hung[0]):
@@ -428,6 +430,16 @@ class EngineCore:
                     )
             except Exception:
                 logger.exception("%s: step watchdog iteration failed", self.label)
+
+    def _stop_step_threads(self) -> None:
+        """End the step watchdog and the GPU guard (both hold this engine)."""
+        stop = getattr(self, "_watchdog_stop", None)
+        if stop is not None:
+            stop.set()
+            self._watchdog.join(timeout=2.0)
+        guard = getattr(self, "gpu_guard", None)
+        if guard is not None:
+            guard.stop()
 
     def _init_prefill_delayer(self, config: Config, cpu_group=None):
         if (
@@ -522,9 +534,7 @@ class EngineCore:
         if not self.still_running:
             return
         self.still_running = False
-        guard = getattr(self, "gpu_guard", None)
-        if guard is not None:
-            guard.stop()
+        self._stop_step_threads()
         # Frozen weights and KV cache are unreachable *and* uncollectable, so
         # an engine destroyed in-process would read as a GPU memory leak.
         unfreeze_gc_heap()
