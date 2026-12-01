@@ -4,8 +4,9 @@
 """A DP step on which this rank scheduled no request.
 
 The rank still forwards its running rows for its peers' collectives, the LM
-head included; `postprocess` then cuts the logits to its zero scheduled rows
-and samples nothing, handing back only the previous step's deferred output.
+head included (in a prefill, on one padding row); `postprocess` then cuts the
+logits to its zero scheduled rows and samples nothing, handing back only the
+previous step's deferred output.
 
 The runner module is imported against AITER/Triton stand-ins on a CPU job, so
 the wiring runs there too; nothing here touches a GPU.
@@ -100,15 +101,33 @@ def test_postprocess_samples_nothing_without_a_request(monkeypatch):
     assert out.num_rejected.tolist() == []
 
 
-def test_prefill_head_projects_one_padding_row_without_a_request(monkeypatch):
+@pytest.mark.parametrize(
+    "lengths,running_bs,expected",
+    [
+        ((3, 2), 4, [2, 4]),  # padding requests past the scheduled two
+        ((), 2, [0]),  # an idle DP rank: one padding row
+    ],
+)
+def test_prefill_head_projects_the_scheduled_requests_last_tokens(
+    monkeypatch, lengths, running_bs, expected
+):
+    """One row per scheduled request, its last token, out of the running
+    tokens the head gets; a rank with no request projects one padding row."""
     from atom.distributed import ulysses_sp
     from atom.model_ops import embed_head
     from atom.utils.forward_context import AttentionMetaData
 
-    context = types.SimpleNamespace(is_prefill=True, is_draft=False, scheduled_bs=0)
-    # Two padding requests over three padding tokens.
-    metadata = AttentionMetaData(cu_seqlens_q=torch.zeros(3, dtype=torch.int32))
-    fc = types.SimpleNamespace(context=context, attn_metadata=metadata)
+    scheduled = sum(lengths)
+    running_tokens = scheduled + 2
+    cu = torch.zeros(running_bs + 1, dtype=torch.int32)
+    cu[1 : len(lengths) + 1] = torch.tensor(lengths, dtype=torch.int32).cumsum(0)
+    cu[len(lengths) + 1 :] = scheduled
+    context = types.SimpleNamespace(
+        is_prefill=True, is_draft=False, scheduled_bs=len(lengths)
+    )
+    fc = types.SimpleNamespace(
+        context=context, attn_metadata=AttentionMetaData(cu_seqlens_q=cu)
+    )
     head = embed_head.ParallelLMHead.__new__(embed_head.ParallelLMHead)
     torch.nn.Module.__init__(head)
     head.tp_size = 1
@@ -119,13 +138,12 @@ def test_prefill_head_projects_one_padding_row_without_a_request(monkeypatch):
     monkeypatch.setattr(embed_head, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(embed_head, "get_forward_context", lambda: fc)
     monkeypatch.setattr(head, "_can_use_dp_sharded_head", lambda _ctx: False)
-    monkeypatch.setattr(
-        embed_head.tgemm, "mm", lambda x, *_args, **_kwargs: x, raising=False
-    )
+    monkeypatch.setattr(embed_head.tgemm, "mm", lambda x, *_args, **_kwargs: x)
+    hidden = torch.arange(running_tokens, dtype=torch.float32).unsqueeze(-1)
 
-    rows = head(torch.arange(3, dtype=torch.float32).unsqueeze(-1))
+    rows = head(hidden)
 
-    assert rows.squeeze(-1).tolist() == [0]
+    assert rows.squeeze(-1).tolist() == expected
 
 
 @pytest.mark.parametrize("all_greedy", [True, False])
