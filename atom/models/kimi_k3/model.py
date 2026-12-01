@@ -77,7 +77,6 @@ from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
-    make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
     pp_holds_embedding,
@@ -2540,9 +2539,18 @@ class KimiLinearModel(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
-        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "block_residual"], config.hidden_size
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # Capture on a non-first PP stage must receive the same bank layout
+        # as a real upstream forward, including every attention-residual block.
+        hidden = torch.zeros(
+            batch_size, self.config.hidden_size, dtype=dtype, device=device
         )
+        bank = self.block_bank(hidden)
+        if bank is not None:
+            bank.zero_()
+        return IntermediateTensors({"hidden_states": hidden, "block_residual": bank})
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
