@@ -21,6 +21,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `FusedMoE` | `moe.py` | `aiter.fused_moe.fused_moe`, `asm_moe` | Mixture of experts |
 | `RMSNorm` | `layernorm.py` | `rmsnorm2d_fwd`, `rmsnorm2d_fwd_with_add`, `fused_add_rmsnorm_pad` | RMS normalization |
 | `LayerNorm` | `layernorm.py` | `layernorm2d_fwd`, `layernorm2d_fwd_with_add` | Layer normalization |
+| `GemmaRMSNorm` (per_1x32 FP8 mode) | `layernorm.py`, `gemma_rmsnorm_mxfp8.py` | Triton `_gemma_rmsnorm_mxfp8_kernel` | Gemma RMSNorm (`x * (1 + w)`, optional residual add) writing the MXFP8 input (E4M3 values, an E8M0 scale per 32 columns) of the native 1x32 FP8 linear it feeds; chosen by the quant config it is built with (a DSpark draft passes `mxfp8_input_config(linear)`) |
 | `SiluAndMul` | `activation.py` | `aiter.silu_and_mul` | SiLU gated activation |
 | `VocabParallelEmbedding` | `embed_head.py` | `F.embedding` + TP all-reduce | Vocab embedding |
 | `ParallelLMHead` | `embed_head.py` | `tgemm.mm` + `tensor_model_parallel_all_gather` | LM output head |
@@ -609,6 +610,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `linear.py` | `LinearBase`, `ColumnParallelLinear`, `RowParallelLinear`, `QKVParallelLinear`, `MergedColumnParallelLinear`, `ReplicatedLinear`, `MergedReplicatedLinear` |
 | `activation.py` | `SiluAndMul` with fused FP8/MXFP4 quantization |
 | `layernorm.py` | `RMSNorm`, `LayerNorm` with fused allreduce/quant/pad variants |
+| `gemma_rmsnorm_mxfp8.py` | `gemma_rmsnorm_mxfp8`: Gemma RMSNorm -> MXFP8, `GemmaRMSNorm`'s per_1x32 FP8 fused-quant mode |
 | `base_attention.py` | Top-level `Attention` dispatcher with custom op registration |
 | `attention_mha.py` | MHA implementation: prefill (flash), decode (ASM/Triton paged attention) |
 | `attention_mla.py` | `MLAAttention`, `MLAModules` — DeepSeek MLA with compressed KV |

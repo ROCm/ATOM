@@ -43,6 +43,7 @@ from atom.utils import envs
 
 if TYPE_CHECKING:
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+    from atom.quant_spec import LayerQuantConfig
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,67 @@ class VocabShard(NamedTuple):
     start: int
     group: Any
     use_custom: bool
+
+
+class ConcatRows(NamedTuple):
+    """Several linears' weights stacked along the output rows: one GEMM over
+    ``weight`` gives every linear's output, ``width`` columns each."""
+
+    weight: torch.Tensor
+    weight_scale: torch.Tensor
+    group_rows: int  # the native A8 weight's source block rows
+    width: int
+    preshuffled: bool
+
+
+def concat_row_shards(shards) -> ConcatRows | None:
+    """``shards`` (linears, or row views of them: `LinearBase.make_row_view`,
+    `shard_view`) concatenated into one native A8 weight, or None where one
+    GEMM cannot stand in for them: their layouts differ (source block rows,
+    input or output width, preshuffled or not; a (16, 16)-preshuffled weight
+    permutes only within 16-row groups, so shards sharing that layout
+    concatenate in it), one is not native A8 or is dequantized to bf16, or one
+    has a bias. A DSpark draft's context K/V over several layers is one such
+    GEMM (DeepSeek-V4.1, MiniMax-M3.1)."""
+    layouts = {
+        (
+            s.native_a8_group_rows,
+            s.input_size,
+            s.output_size,
+            getattr(s.weight, "is_shuffled", False),
+        )
+        for s in shards
+    }
+    (group_rows, _, width, preshuffled), *others = layouts
+    if (
+        others
+        or group_rows is None
+        or any(s.runs_bf16 for s in shards)
+        or any(s.bias is not None for s in shards)
+    ):
+        return None
+    return ConcatRows(
+        torch.cat([s.weight for s in shards]),
+        torch.cat([s.weight_scale for s in shards]),
+        group_rows,
+        width,
+        preshuffled,
+    )
+
+
+def mxfp8_input_config(lin) -> "LayerQuantConfig | None":
+    """``lin``'s quant config where it takes an MXFP8 input (a native 1x32 FP8
+    weight run as such, not dequantized to bf16): a draft builds the norm in
+    front of it with this, so the norm writes that input (`GemmaRMSNorm`'s
+    per_1x32 FP8 mode) instead of bf16 + a quantize pass. Else None. Fixed
+    when ``lin`` is built."""
+    if (
+        lin.native_a8_group_rows == 1
+        and not lin.runs_bf16
+        and lin.params_dtype == torch.float8_e4m3fn
+    ):
+        return lin.layer_quant_config
+    return None
 
 
 def linear_out(output):
@@ -461,10 +523,28 @@ class AllocationCap:
         return alloc
 
 
+def _pre_norm(norm: nn.Module, x: torch.Tensor, residual: torch.Tensor | None):
+    """``norm(x [+ residual])`` as ``(the next linear's input, its scale or
+    None, the residual)``. A norm with ``use_fused_quant`` writes the next
+    linear's quantized input, ``(q, scale, bf16 or None[, residual])``
+    (`GemmaRMSNorm._forward_fused_fp8`)."""
+    if residual is None:
+        out, residual = norm(x), x
+    else:
+        out = norm(x, residual)
+        if not norm.use_fused_quant:
+            out, residual = out
+    if not norm.use_fused_quant:
+        return out, None, residual
+    return out[0], out[1], out[-1] if len(out) == 4 else residual
+
+
 class DSparkGQADecoderLayer(nn.Module):
     """The forward of a standalone GQA draft layer: pre-norm attention, then a
     pre-norm MLP. A subclass builds ``self_attn``, ``mlp``, ``input_layernorm``
-    and ``post_attention_layernorm``."""
+    and ``post_attention_layernorm``; a norm built with the next linear's quant
+    config (``use_fused_quant``) hands that linear its quantized input, which
+    ``self_attn`` and ``mlp`` then take with ``x_scale``."""
 
     def forward(
         self,
@@ -473,14 +553,17 @@ class DSparkGQADecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Residual add fused into the norm, as in Qwen3DecoderLayer.
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        return self.mlp(hidden_states), residual
+        x, x_scale, residual = _pre_norm(self.input_layernorm, hidden_states, residual)
+        hidden_states = (
+            self.self_attn(positions, x)
+            if x_scale is None
+            else self.self_attn(positions, x, x_scale=x_scale)
+        )
+        x, x_scale, residual = _pre_norm(
+            self.post_attention_layernorm, hidden_states, residual
+        )
+        out = self.mlp(x) if x_scale is None else self.mlp(x, x_scale=x_scale)
+        return out, residual
 
     def write_context_kv(
         self,

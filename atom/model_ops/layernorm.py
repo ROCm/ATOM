@@ -817,12 +817,21 @@ class GemmaRMSNorm(nn.Module):
         self.variance_epsilon = eps
         self.use_fused_quant = False
         self.per_token_quant = False
+        # per_1x32 FP8 (MXFP8: E4M3 values, an E8M0 scale per 32 columns), the
+        # input of a native MXFP8 linear (`gemma_rmsnorm_mxfp8`)
+        self.mxfp8_quant = False
         self.write_bf16 = write_bf16
         if quant_config is not None:
             from aiter import QuantType
 
             if quant_config.quant_type == QuantType.per_1x128:
                 self.use_fused_quant = True
+            elif (
+                quant_config.quant_type == QuantType.per_1x32
+                and quant_config.quant_dtype == torch.float8_e4m3fn
+            ):
+                self.use_fused_quant = True
+                self.mxfp8_quant = True
             elif (
                 quant_config.quant_type == QuantType.per_Token
                 and envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
@@ -834,6 +843,11 @@ class GemmaRMSNorm(nn.Module):
         self.fused_allreduce = (
             fused_allreduce and get_tensor_model_parallel_world_size() > 1
         )
+        if self.mxfp8_quant and (self.fused_allreduce or write_bf16):
+            raise ValueError(
+                "GemmaRMSNorm's per_1x32 FP8 quant writes neither a bf16 copy nor "
+                "folds a TP all-reduce"
+            )
         if self.fused_allreduce and self.use_fused_quant:
             granularity = "per-token" if self.per_token_quant else "per-group"
             supported = (
@@ -923,6 +937,16 @@ class GemmaRMSNorm(nn.Module):
     def _forward_fused_fp8(self, x, residual=None):
         from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
         from aiter.utility.dtypes import fp8
+
+        if self.mxfp8_quant:
+            from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
+
+            out_fp8, out_scale, res_out = gemma_rmsnorm_mxfp8(
+                x, self.weight, self.variance_epsilon, residual
+            )
+            if residual is not None:
+                return out_fp8, out_scale, None, res_out
+            return out_fp8, out_scale, None
 
         if self.per_token_quant:
             # No gemma_norm on aiter's rmsnorm_quant, so the norm and the quant

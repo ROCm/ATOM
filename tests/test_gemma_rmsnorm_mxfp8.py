@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""The MiniMax-M3.1 DSpark draft's fused MXFP8 norm (`draft_fused`)
-against the unfused pair it replaces: GemmaRMSNorm then `quantize_fp8`."""
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""`GemmaRMSNorm` in its per_1x32 FP8 fused-quant mode (`gemma_rmsnorm_mxfp8`,
+the MXFP8 input of the next linear) against the unfused pair it replaces:
+GemmaRMSNorm then `quantize_fp8`."""
 
 import pytest
 import torch
@@ -32,9 +35,12 @@ def _e4m3_code_rank(device):
 @pytest.mark.parametrize("rows", [1, 7, 56, 448])
 @pytest.mark.parametrize("with_res", [False, True])
 def test_gemma_rmsnorm_mxfp8(rows, with_res):
+    from aiter import QuantType
+
     from atom.model_ops.blockscale import quantize_fp8
+    from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
     from atom.model_ops.layernorm import GemmaRMSNorm
-    from atom.models.minimax_m3.draft_fused import gemma_rmsnorm_mxfp8
+    from atom.quant_spec import LayerQuantConfig
 
     torch.manual_seed(rows)
     K = 6144
@@ -51,7 +57,19 @@ def test_gemma_rmsnorm_mxfp8(rows, with_res):
     else:
         ref_y, ref_res = norm(x.clone()), None
     ref_q, ref_s = quantize_fp8(ref_y)
-    q, s, res_out = gemma_rmsnorm_mxfp8(x, norm.weight, 1e-6, res)
+    mx = GemmaRMSNorm(
+        K,
+        eps=1e-6,
+        quant_config=LayerQuantConfig(
+            quant_type=QuantType.per_1x32, quant_dtype=torch.float8_e4m3fn
+        ),
+    ).cuda()
+    mx.weight.data = norm.weight.data
+    out = mx(x, res) if with_res else mx(x)
+    assert len(out) == (4 if with_res else 3) and out[2] is None
+    q, s, res_out = out[0], out[1], out[3] if with_res else None
+    direct = gemma_rmsnorm_mxfp8(x, norm.weight, 1e-6, res)
+    assert torch.equal(direct[0].view(torch.uint8), q.view(torch.uint8))
     if with_res:
         torch.testing.assert_close(res_out, ref_res, atol=0, rtol=0)
     # The e8m0 scales are bit-identical (the norm's last bf16 bit never moved a

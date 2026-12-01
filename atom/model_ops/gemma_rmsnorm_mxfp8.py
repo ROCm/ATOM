@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MXFP8 activation producer for the MiniMax-M3.1 DSpark draft's linears.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Gemma RMSNorm that writes the MXFP8 input of the next linear.
 
-Every draft linear is native MXFP8 (E4M3 values, an E8M0 scale per 32
-columns), and each one quantized its bf16 input in a pass of its own
-(`quantize_fp8`) right after the Gemma RMSNorm in front of qkv_proj and
-gate_up_proj. This kernel writes the quantized pair directly. The value
+A native MXFP8 linear (E4M3 values, an E8M0 scale per 32 columns) behind a
+Gemma RMSNorm otherwise quantizes the norm's bf16 output in a pass of its own
+(`quantize_fp8`). This kernel writes the quantized pair directly. The value
 quantized is the bf16 the unfused norm would have written, and the groups go
 through the same `fp8_groups`, so the pair matches norm-then-quantize up to the
-norm's own fp32 reduction order.
+norm's own fp32 reduction order. `GemmaRMSNorm` runs it in its per_1x32 FP8
+fused-quant mode. aiter has nothing to call for this as-is:
+`fused_rms_mxfp8_quant` takes no Gemma weight or residual, and the FP8 path of
+`fused_qk_rmsnorm_group_quant` writes fp32 scales.
 """
 
 from __future__ import annotations

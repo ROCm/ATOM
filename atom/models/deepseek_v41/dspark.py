@@ -43,7 +43,7 @@ from atom.models.deepseek_v4_dspark import (
     DSparkMarkovHead,
     _DSparkInner,
 )
-from atom.models.dspark_draft import DSparkDraftModel, VocabShard
+from atom.models.dspark_draft import DSparkDraftModel, VocabShard, concat_row_shards
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
 
@@ -518,37 +518,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if any(getattr(a, "wkv_shard", None) is None for a in layers):
             self._context_kv_fused = None
             return None
-        shards = [a.wkv_shard for a in layers]
-        # One GEMM needs one layout. A (16, 16)-preshuffled weight permutes
-        # only within 16-row groups, so stages that share it concatenate into
-        # one in that layout.
-        layouts = {
-            (
-                s.native_a8_group_rows,
-                s.input_size,
-                s.output_size,
-                getattr(s.weight, "is_shuffled", False),
-            )
-            for s in shards
-        }
-        (group_rows, _, width, preshuffled), *others = layouts
-        # BF16 shards have no FP8 weights to fuse: per-stage path.
-        bf16 = any(s.runs_bf16 for s in shards)
-        if (
-            others
-            or group_rows is None
-            or bf16
-            or any(s.bias is not None for s in shards)
-        ):
-            fused = None
-        else:
-            fused = (
-                torch.cat([s.weight for s in shards]),
-                torch.cat([s.weight_scale for s in shards]),
-                group_rows,
-                width,
-                preshuffled,
-            )
+        # One GEMM needs one layout (`concat_row_shards`); BF16 shards have no
+        # FP8 weights to fuse: per-stage path.
+        fused = concat_row_shards([a.wkv_shard for a in layers])
         self._context_kv_fused = fused
         return fused
 
