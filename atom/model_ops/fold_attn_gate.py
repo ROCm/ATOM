@@ -269,7 +269,24 @@ def _hook_globals(G):
         output_gate=None,
         output_rows=None,
         oneshot=False,
+        output_mx32=None,
     ):
+        # aiter's own MXFP8 epilogue (unified_attention(output_mx32=)): not a fold request.
+        # The caller reads the return value (whether output_mx32 was written) only on this path.
+        if output_mx32 is not None:
+            return orig(
+                params,
+                segm_output,
+                segm_max,
+                segm_expsum,
+                NUM_SEGMENTS,
+                TILE_SIZE,
+                segm_tiles=segm_tiles,
+                output_gate=output_gate,
+                output_rows=output_rows,
+                oneshot=oneshot,
+                output_mx32=output_mx32,
+            )
         req = _current()
         if (
             req is not None
