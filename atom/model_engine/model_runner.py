@@ -1592,6 +1592,9 @@ class ModelRunner:
 
         num_scheduled_tokens = np.array([seq_len] * num_seqs, dtype=np.int32)
         total_tokens_num = int(num_scheduled_tokens.sum())
+        warmup_gemms = getattr(self.model, "warmup_prefill_gemms", None)
+        if warmup_gemms is not None:
+            warmup_gemms(total_tokens_num)
 
         dummy_batch = ScheduledBatch(
             seqs=seqs,

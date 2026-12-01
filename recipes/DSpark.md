@@ -274,3 +274,26 @@ DSpark matches the plain target's accuracy:
 
 The numbers above are a snapshot. For the latest data tracked across commits, see
 [rocm.github.io/ATOM/benchmark-dashboard](https://rocm.github.io/ATOM/benchmark-dashboard/).
+
+## Muse Spark Open with DFlash2 on gfx1250
+
+The RadixArk checkpoint uses the target embedding and vocabulary head and
+reads the outputs of Muse layers 1, 16, 30, 44 and 59 (zero-based). Each draft
+block contains the known anchor and seven mask positions. The top-16
+candidate selector proposes seven tokens, which ATOM verifies against the
+target's scaled and softcapped logits. The draft keeps its own BF16 KV pages.
+
+With a local Muse Spark Open Quark MXFP4 checkpoint in `MODEL` and
+`RadixArk/Muse-Spark-Open-DFlash2` downloaded to `DRAFT`, start a four-GPU
+server with attention TP4 and MoE EP4.
+
+```bash
+ATOM_ENABLE_GLUON_FUSED_AR=0 AITER_GLUON_FUSED_AR=0 \
+ATOM_USE_TRITON_MOE=0 ATOM_USE_TRITON_MOE_DECODE=0 ATOM_USE_TRITON_MOE_A4W4=0 \
+python -m atom.entrypoints.openai_server \
+  --model "$MODEL" -tp 4 --enable-expert-parallel --kv-cache-dtype bf16 \
+  --method dspark --draft-model "$DRAFT" --num-speculative-tokens 7 \
+  --spec-decode-kv-cache-dtype bf16 --max-model-len 32768 --max-num-seqs 64 \
+  --cudagraph-capture-sizes '[1,2,4,8,16,32,48,64]' \
+  --max-num-batched-tokens 2048 --gpu-memory-utilization 0.60
+```

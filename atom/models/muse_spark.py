@@ -605,6 +605,9 @@ class MuseSparkTextModel(nn.Module):
 class MuseSparkLMHead(ParallelLMHead):
     """fp32 logits (the reference accumulates and softcaps in fp32)."""
 
+    # Sampling and verification must both apply Muse's output scale and softcap.
+    logits_are_head = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context
@@ -661,6 +664,31 @@ class MuseSparkForConditionalGeneration(nn.Module):
     @property
     def language_model(self) -> MuseSparkTextModel:
         return self.model.language_model
+
+    @torch.inference_mode()
+    def warmup_prefill_gemms(self, rows: int) -> None:
+        if get_gfx() != "gfx1250":
+            return
+        # First-loading a HIP module while another rank is waiting in a GPU
+        # collective can deadlock. Load the prefill projection kernels locally
+        # on every rank before entering the target's first collective.
+        from aiter.dist.parallel_state import get_tp_group
+
+        attn = self.language_model.layers[0].self_attn
+        projections = [attn.o_proj.weight]
+        if attn.qkvg_weight is not None:
+            projections.append(attn.qkvg_weight)
+        for weight in projections:
+            x = weight.new_zeros((rows, weight.size(1)))
+            tgemm.mm(x, weight, otype=x.dtype)
+        router = self.language_model.layers[0].mlp.gate
+        if router.split_weight is not None:
+            router(router.split_weight.new_zeros((rows, router.split_weight.size(1))))
+        torch.cuda.synchronize()
+        torch.distributed.barrier(group=get_tp_group().cpu_group)
+
+    def draft_embedding_and_head(self):
+        return self.language_model.embed_tokens, self.lm_head
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)

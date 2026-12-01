@@ -263,7 +263,7 @@ class DSparkProposer(Drafter):
     def _init_draft_block_buffers(self) -> None:
         """Preallocate the block-pass metadata the separate-draft path rebinds."""
         max_bs = self.config.max_num_seqs
-        t = self.mtp_k
+        t = self.draft_tokens_per_seq
         i64 = {"dtype": torch.int64, "device": self.device}
         i32 = {"dtype": torch.int32, "device": self.device}
         # Block absolute positions, [max_bs, T]; passed into forward_spec.
@@ -475,6 +475,8 @@ class DSparkProposer(Drafter):
         lives in the paged pool addressed by absolute position, so what bounds
         `[context ++ draft]` is the request's own length, not a ring.
         """
+        if hasattr(self.model, "block_rows"):
+            return self.model.block_rows
         window = getattr(self.model, "window_size", None)
         return self.mtp_k if window is None else min(self.mtp_k, int(window))
 

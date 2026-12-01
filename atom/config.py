@@ -1269,7 +1269,12 @@ def _resolve_sequential_drafter_max_spec(
 # listed; they ship inside the target checkpoint and are told by
 # `dspark_block_size`.
 _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
-    {"K3DSparkModel", "DSparkMiniMaxDraftModel", "K3DSparkGQAModel"}
+    {
+        "K3DSparkModel",
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkGQAModel",
+        "DFlash2DraftModel",
+    }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash
