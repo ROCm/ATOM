@@ -18,7 +18,10 @@ Decode (D) is one instance with DP attention and expert-parallel MoE over 8 GPUs
 trays. The MoRIIO connector writes KV and KDA state from P to D over the UALink fabric (`moriio_backend: fabric`, write
 mode). The router is atomesh in PD mode.
 
-Measured results (MLPerf Endpoints agentic workload, whole window, tok/s/GPU = system tok/s / 16):
+Measured results, **old debug method** (see [Benchmark](#benchmark-mlperf-endpoints-agentic): the whole window of a
+1226 / 613-trajectory run, 270 s at c1024, 194 s at c512; tok/s/GPU = system tok/s / 16). The numbers from the
+official v1.0 method are still to be measured; at c1024 its ~20–40 min window should land near the ~1100 tok/s/GPU
+steady state seen inside this run.
 
 | point | tok/s/GPU | tok/s/user | TTFT p50 / p90 | TPOT p50 | DSpark acceptance | run |
 |---|---|---|---|---|---|---|
@@ -87,7 +90,7 @@ GSM8K 5-shot through the router: 0.966–0.968.
     It is in `zejunchen-zejun/ATOM`, branch `zejun/k3-455-1p1d-ualink`, directory `recipes/k3-455-pd/`.
 - **Keep the JIT caches per tray** (`/root/.flydsl` and `/root/.triton`, mounted below). A cold FlyDSL / Triton cache
   stalls a P stage for ~1 s per first-use kernel, and the PP coupling spreads each stall over the pipeline: #813's
-  cold runs overstated P's slow stretches. Warm a new tray (or a code change) with one warmup round before measuring.
+  cold runs overstated P's slow stretches. Warm a new tray (or a code change) with one round of other prompts (not the performance dataset) before measuring.
 
 ## Container (all four trays)
 
@@ -317,8 +320,28 @@ git checkout -q --detach 4b385eb && UV_FROZEN=1 uv sync --frozen
 # dataset: <client>/data/mlperf_agentic_inference_dataset.jsonl
 ```
 
-Use one YAML per point. This one is for c1024. For the other points, set `target_concurrency` and
-`num_trajectories_to_issue`: ceil(C / 613) × 613 trajectories, so 1226 at c1024 and 613 at c512 and c192.
+**Measure the MLPerf Endpoints v1.0 way** (`endpoints_policies` §4.1 / §6, `examples/10_Agentic_Inference`; LLM-Booster
+#578 issuecomment-7303065634). The 11-22 runs and the first 12-01 numbers used an older debug method, with 1226 / 613
+trajectories, a 270 s / 194 s window, a 10-min cap and a warmup that leaked prefixes. Those numbers are not comparable
+to official ones.
+- **Performance window:** from the start to the moment the first user finishes its last trajectory after the
+  trajectory budget is used up (`STOP_PERFORMANCE_TRACKING`). Turns issued before it count; the trajectory tail never
+  does.
+- **Trajectory budget:** k × 613, sized so the window meets the duration.
+  - Official: ≥ 2400 s for C > 32, so c1024 9×613, c512 7×613, c192 4×613. Set
+    `stop_issuing_on_first_user_complete: false`; after the window, the client finishes the trajectories for inline
+    accuracy.
+  - Iteration runs (~20-min window, same method and metrics): c1024 6×613, c512 4×613, c192 2×613, with the stop flag
+    `true` (official optimization mode: same window and metrics, no accuracy tail; not a valid submission).
+  - Budgets are estimates from 12-01's per-turn latencies; check the window length on the first run.
+- **No issue cap:** the budget ends the window. `max_issue_duration_ms` is only a safety cap.
+- **Warmup:** no performance-dataset samples. The salt is `blake2b(repeat_id)` + `blake2b(conversation_id)`,
+  independent of seeds, so a dataset warmup replays the measured prompts and leaves their prefixes in P's cache.
+  Warm the servers with other prompts, or not at all.
+- **Report per point:** `system_tps` (÷ 16 for tok/s/GPU), `e2e_avg_interactivity`, `tps_per_user` (1000 / TPOT p90),
+  TTFT p90, the window length, and the inline accuracy score.
+
+The YAML below is c1024 in iteration mode.
 
 ```yaml
 name: "k3pd-c1024"
@@ -345,11 +368,11 @@ datasets:
       turn_timeout_s: 86400.0
       enable_salt: true
       inject_tool_delay: true
-      num_trajectories_to_issue: 1226
-      stop_issuing_on_first_user_complete: true
+      num_trajectories_to_issue: 3678   # 6 x 613 (iteration); official: 5517 (9 x 613)
+      stop_issuing_on_first_user_complete: true   # official: false
 settings:
   runtime:
-    max_issue_duration_ms: 10m
+    max_issue_duration_ms: 120m   # safety cap only; the budget ends the window
   load_pattern:
     type: agentic_inference
     target_concurrency: 1024
@@ -362,17 +385,8 @@ endpoint_config:
 report_dir: <results>/k3pd-c1024
 ```
 
-The warmup only warms the caches: stop it ~3 minutes after it stops issuing (at c1024 its started trajectories
-otherwise run all their turns, ~1 h). The measured run keeps its full drain, which counts in the whole-window number.
-
-For the warmup YAML, start from the same file and change three things:
-- drop `submission_ref`;
-- add `scheduler_random_seed: 1` and `dataloader_random_seed: 2` under `runtime`;
-- rename `name` and `report_dir`.
-
 ```bash
 cd <client>/endpoints && ulimit -n 524288
-UV_FROZEN=1 uv run inference-endpoint benchmark from-config --config <results>/k3pd-c1024-warmup.yaml --mode perf
 UV_FROZEN=1 uv run inference-endpoint benchmark from-config --config <results>/k3pd-c1024.yaml --mode perf
 cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 ```
@@ -438,7 +452,7 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
 - **Boot batches.** See [Host preparation](#host-preparation-all-four-trays): every fault on 11-28..12-01 came from
   trays booted or loaded at different times; `tools/pp_fabric_probe.py` checks P's pair before a run.
 - **First-use JIT stalls.** Even with warm disk caches, each P stage still loads 4-6 kernel specializations for the
-  first time per run (~0.35 s each). Measure after the warmup round, never on the first minutes of a fresh server.
+  first time per run (~0.35 s each). Measure after a warmup round of other prompts, never on the first minutes of a fresh server.
 - **gyu's prefill stack switches** (both default on): `ATOM_MLA_CHUNK_CARRY` (0 = merge chunks with
   `merge_attn_states` again) and the causal FMHA grid launch. Use them to bisect a P accuracy problem. On 12-01 the
   FlyDSL FP8 prefill path gave wrong outputs on cached-prefix prefills and ASM fixed it (#273); try
@@ -458,5 +472,6 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
   only.
 - **A cross-tray 4-rank group** (TP, DP or EP of 4 split over two trays) needs `ATOM_ENABLE_GLUON_FUSED_AR=0`.
   aiter otherwise builds a Gluon all-reduce whose IPC cannot cross trays. DP8 EP8 and PP8 × TP1 do not hit this.
-- **The warmup and the measured run replay the same trajectories.** Use a different seed for the warmup (above).
+- **The old warmup leaked prefixes.** A dataset warmup replays the measured prompts whatever its seeds (the salt does
+  not depend on them), so warm with other prompts ([Benchmark](#benchmark-mlperf-endpoints-agentic)).
 - **32 GPUs** (2P1D, D = DP16 EP16) is not covered here.
