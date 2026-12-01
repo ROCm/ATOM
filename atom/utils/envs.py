@@ -757,6 +757,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # Qwen3.8 on gfx1250: run each QSA layer's preprocessing (q / k norm + mRoPE,
+    # K / V cache writes, indexer q norm + mRoPE, raw / compressed index key
+    # caches) as one kernel on decode / verify forwards
+    # (atom/models/qwen38/mono/gfx1250_qsa). Off by default.
+    "ATOM_QWEN38_MONO_QSA": lambda: os.getenv("ATOM_QWEN38_MONO_QSA", "0") == "1",
+    # With ATOM_QWEN38_MONO_QSA: also fold the group expansion, the split-K
+    # reduce and the sigmoid output gate into the sparse attention (on by default).
+    "ATOM_QWEN38_MONO_QSA_TAIL": lambda: os.getenv("ATOM_QWEN38_MONO_QSA_TAIL", "1")
+    == "1",
+    # Debug: the first N eager mono QSA forwards also run the production path on
+    # the same caches, log the difference and keep the production result.
+    "ATOM_QWEN38_MONO_QSA_CHECK": lambda: int(
+        os.getenv("ATOM_QWEN38_MONO_QSA_CHECK", "0")
+    ),
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
