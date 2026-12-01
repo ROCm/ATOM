@@ -40,6 +40,7 @@ HRB = (LDS8 + 255) // 256 * 256   # (hda8) the waves' weight rings past the x ro
 HSL = 2176                       # (hda8) a ring slot (BLK8 2112 rounded to 128)
 HNB = 8                          # (hda8) units in flight a wave (TW x 4 K steps)
 LDS8 = HRB + 8 * HNB * HSL       # (hda8) the head's LDS (launch smem >= this; the residual keep at 294912 untouched)
+X8OFF = 16 * HID * 2             # (x8pre) the MXFP8 x rows past 16 bf16 rows of the head input: [16][HID] FP8, then [16][HID // 32] E8M0
 
 
 def _e8m0_of(amax):
@@ -75,30 +76,23 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
             hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), slot + cq * 512 + l * 16, 1)
         hx.async_to_lds_b128(u + i64(2048) + i64(fx.min(l, I32(3)) * 16), slot + 2048 + fx.min(l, I32(3)) * 16, 1)   # (cpol 1: non-temporal, as the product head and shA)
 
+    NX8 = QR * (HID // 16 + HID // 32 // 16)   # (x8pre) 16-byte copies: the QR FP8 rows, then their E8M0 code rows
+    for it in range((NX8 + 255) // 256):   # (x8pre) the producer's MXFP8 rows -> LDS (before the ring: they land first)
+        j = fx.min(t + it * 256, I32(NX8 - 1))
+        isc = j >= I32(QR * (HID // 16))
+        jr = j // (HID // 16)
+        jc = j % (HID // 16)
+        k = j - I32(QR * (HID // 16))
+        kr = k // (HID // 32 // 16)
+        kc = k % (HID // 32 // 16)
+        g = isc.select(i64(16 * HID) + i64(kr * (HID // 32) + kc * 16), i64(jr * HID + jc * 16))
+        ld = isc.select(XC8 + kr * (HID // 32) + kc * 16, jr * XS8 + jc * 16)
+        hx.async_to_lds_b128(x + i64(X8OFF) + g, sm + ld)
     for s_ in range_constexpr(HNB // TW):
         for i in range_constexpr(TW):
             issA(ring + (s_ * TW + i) * HSL, i, s_)
-    hx.bar()
-    for it in range((QR * (HID // 32) + 255) // 256):   # x rows < QR -> MXFP8 (runtime loop: code size); the rows >= QR stay
-        blk = fx.min(t + it * 256, I32(QR * (HID // 32) - 1))   # unset: their logits rows (>= the c1 rows) are never read
-        row = blk // (HID // 32)
-        cb = blk % (HID // 32)
-        xv = [hx.gload(x + (i64(row) * HID + i64(cb * 32 + 8 * q)) * 2, BF16, 8, align=16) for q in range(4)]
-        vals = [xv[q][e].to(F32) for q in range(4) for e in range(8)]
-        am = F32(0.0)
-        for e in range_constexpr(32):
-            am = fx.max(am, abs(vals[e]))
-        code = _e8m0_of(am)
-        inv = ((I32(254) - code) << 23).bitcast(F32)
-        cl = [fx.min(fx.max(vals[e] * inv, F32(-448.0)), F32(448.0)) for e in range(32)]
-        words = []
-        for k in range_constexpr(8):
-            lo = hx.cvt_pk_fp8_w(I32(0), cl[4 * k], cl[4 * k + 1], False)
-            words.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
-        hx.lstore(sm + row * XS8 + cb * 32, fx.Vector.from_elements(words[:4], I32), align=16)
-        hx.lstore(sm + row * XS8 + cb * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-        hx.lstore(sm + XC8 + row * (HID // 32) + cb, code.to(fx.Int8))
-    hx.bar()
+    rocdl.s_wait_asynccnt(HNB * 5)   # (x8pre) this lane's x8 copies landed (the ring's HNB units may still be in flight)
+    hx.bar()   # (x8pre) every lane's copies: the CTA's MXFP8 x rows in LDS (xh_out quantized them; no per-CTA loop)
     acc = [fx.Vector.filled(8, 0.0, F32) for _ in range(TW)]
     xr = sm + (l % 16) * XS8 + (l // 16) * 16
     assert NSW % D == 0

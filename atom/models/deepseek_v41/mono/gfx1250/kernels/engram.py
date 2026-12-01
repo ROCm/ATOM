@@ -454,7 +454,8 @@ def stage_englook(c, e0, ncta, S):
     int64 words), lrecv (the 4 ranks' look bases this step), ltag."""
     t, b, w, l = c["t"], c["b"], c["w"], c["l"]
     TR, rank = c["TR"], c["rank"]
-    q = (b - e0) * 8 + w
+    assert NSLOT * TR * HPR <= 8 * ncta, (TR, ncta)   # (engv2h)
+    q = w * ncta + (b - e0)   # (engv2h) one or two waves a CTA over the englook CTAs
     if (b >= e0) & (b < e0 + ncta) & (q < NSLOT * TR * HPR):
         sl = q // (TR * HPR)
         rem = q % (TR * HPR)
