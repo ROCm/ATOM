@@ -12,6 +12,12 @@ from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import resolve_obj_by_qualname
 
 
+def _fabric_supported() -> bool:
+    from atom.mono.runtime.hip_fabric import fabric_supported
+
+    return fabric_supported()
+
+
 def _gfx() -> str:
     """The chip this is running on, imported on use: a non-GPU install carries
     `aiter` without `aiter.jit`, and this module has to import there."""
@@ -82,10 +88,15 @@ def dp_attention_ranks(atom_config) -> int:
 
 def peer_memory_refusals(atom_config) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of any launch that maps its TP group's peer
-    buffers (HIP IPC): a model's mono kernels and the shared mono LM head
-    alike. HIP IPC cannot reach a GPU on another node."""
+    buffers (HIP IPC, or fabric handles across nodes): a model's mono kernels
+    and the shared mono LM head alike. HIP IPC cannot reach a GPU on another
+    node; a TP group that spans nodes needs the HIP runtime's fabric-handle API
+    (``hip_fabric``)."""
     return [
-        (not atom_config.is_multinode_tp, "TP group spans nodes (HIP IPC peer memory)")
+        (
+            not atom_config.is_multinode_tp or _fabric_supported(),
+            "TP group spans nodes and the HIP runtime has no fabric-handle API",
+        )
     ]
 
 

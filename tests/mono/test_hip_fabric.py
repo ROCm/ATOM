@@ -128,3 +128,55 @@ def test_open_handle_rejects_wrong_size_handle():
         rt.open_handle(b"x" * 8, 1 << 20)
     with pytest.raises(ValueError):
         rt.allocate(0)
+
+
+def _fake_hip_ipc(monkeypatch, lib):
+    import types
+
+    mod = types.ModuleType("atom.mono.runtime.hip_ipc")
+
+    class HipRuntime:
+        def library(self):
+            if isinstance(lib, Exception):
+                raise lib
+            return lib
+
+    mod.HipRuntime = HipRuntime
+    monkeypatch.setitem(sys.modules, "atom.mono.runtime.hip_ipc", mod)
+
+
+class _Lib:
+    pass
+
+
+_FABRIC_SYMS = (
+    "hipMemCreate",
+    "hipMemExportToShareableHandle",
+    "hipMemImportFromShareableHandle",
+    "hipMemAddressReserve",
+    "hipMemMap",
+    "hipMemSetAccess",
+)
+
+
+def test_fabric_supported_all_symbols(monkeypatch):
+    lib = _Lib()
+    for n in _FABRIC_SYMS:
+        setattr(lib, n, lambda *a: 0)
+    _fake_hip_ipc(monkeypatch, lib)
+    assert hf.fabric_supported() is True
+
+
+@pytest.mark.parametrize("missing", _FABRIC_SYMS)
+def test_fabric_supported_missing_symbol(monkeypatch, missing):
+    lib = _Lib()
+    for n in _FABRIC_SYMS:
+        if n != missing:
+            setattr(lib, n, lambda *a: 0)
+    _fake_hip_ipc(monkeypatch, lib)
+    assert hf.fabric_supported() is False
+
+
+def test_fabric_supported_no_library_is_not_an_error(monkeypatch):
+    _fake_hip_ipc(monkeypatch, OSError("libamdhip64.so not found"))
+    assert hf.fabric_supported() is False

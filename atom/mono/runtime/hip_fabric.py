@@ -76,6 +76,29 @@ def choose_transport(npes: int, local_devices: int, explicit: str | None = None)
     return "fabric" if npes > max(int(local_devices), 1) else "ipc"
 
 
+def fabric_supported() -> bool:
+    """Whether this process's HIP runtime has the VMM fabric-handle API (``hipMemCreate`` and the export / import
+    calls): the deployment check that lets a TP group span hosts. Host-only (no device is touched); a missing library
+    or symbol is "not supported", never an error."""
+    try:
+        from atom.mono.runtime.hip_ipc import HipRuntime
+
+        lib = HipRuntime().library()
+        return all(
+            hasattr(lib, name)
+            for name in (
+                "hipMemCreate",
+                "hipMemExportToShareableHandle",
+                "hipMemImportFromShareableHandle",
+                "hipMemAddressReserve",
+                "hipMemMap",
+                "hipMemSetAccess",
+            )
+        )
+    except Exception:  # noqa: BLE001 - a CPU host without HIP
+        return False
+
+
 @dataclass
 class FabricMapping:
     """One mapped fabric allocation: its virtual address range and the physical handle behind it."""
