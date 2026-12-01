@@ -377,7 +377,7 @@ def stage_A(c):
         rsum = ((xs4[0] + xs4[1]) + xs4[2]) + xs4[3]
         am = fx.max(am, am.shuffle_xor(1, 32))
         am = fx.max(am, am.shuffle_xor(2, 32))
-        if act:
+        if act & (c0 >= QL):   # (qdead) the bf16 copy: kv columns only (stage_kv's; the q columns' had no reader)
             c["stx"](c["qkv"] + i64(r * NQKV + cc) * 2, fx.Vector.from_elements(hb, BF16))
         if (c0 < QL) & act:
             code = e8m0_of(am)
