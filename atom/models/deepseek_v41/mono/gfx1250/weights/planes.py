@@ -121,7 +121,8 @@ def pack_shared(shared, reg, name: str):
     )
 
 
-def _maps8():
+def _maps8(ish=None):
+    ish = I if ish is None else ish   # the up rows start past the (padded) gate rows: TP8's shared share is padded 288 -> 320
     lane = np.arange(32)
     r = lane % 16
     bb = np.arange(16)
@@ -134,7 +135,7 @@ def _maps8():
     ug_rows = np.where(
         r[None, :] < 8,
         tp[:, None] * 8 + r[None, :],
-        I + tp[:, None] * 8 + (r[None, :] - 8),
+        ish + tp[:, None] * 8 + (r[None, :] - 8),
     )
     ug_off = np.arange(40)[:, None, None, None] * 128 + wofs[None]
     g, tl = tp // 4, tp % 4
@@ -154,7 +155,7 @@ def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale, out=None):
     ``[2 I / 32][H / 32]``, w2 ``[H][I]`` with ``[H / 32][I / 32]``; into ``out`` when given (every byte written)."""
     dev = gate_up.device
     ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn = [
-        torch.as_tensor(a, device=dev) for a in _maps8()
+        torch.as_tensor(a, device=dev) for a in _maps8(gate_up.shape[0] // 2)
     ]
     ug = gate_up.view(torch.uint8)
     ugs = gate_up_scale.view(torch.uint8).repeat_interleave(32, 0)  # a code a row
