@@ -196,6 +196,43 @@ def test_sharded_head_dispatch_layout(monkeypatch):
     assert bool((model._mk_packed == EMPTY).all())
 
 
+def test_sharded_head_fallback_above_the_gate(monkeypatch):
+    """Force the >gate path (`_MARKOV_ATOMIC_MAX_ROWS = 0`): `_head_and_sample_sharded`
+    takes the two-stage `dspark_markov_argmax_tp` fallback instead of the atomic fold,
+    and its ids must still match the whole-vocab op."""
+    from types import SimpleNamespace
+
+    from atom.models.minimax_m3 import dspark as mod
+    from atom.models.minimax_m3.packed_argmax import EMPTY
+
+    dev = torch.device("cuda")
+    bs, vs = 7, 4096
+    w1 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    w2 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
+    base = (torch.randn(bs, T, vs, device=dev) * 2).to(torch.bfloat16)
+    anchors = torch.randint(0, vs, (bs,), device=dev, dtype=torch.int32)
+
+    group = SimpleNamespace(
+        world_size=1, all_gather=lambda x, dim, use_custom: x.clone()
+    )
+    monkeypatch.setattr(mod, "get_tp_group", lambda: group)
+    monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
+    monkeypatch.setattr(mod, "_MARKOV_ATOMIC_MAX_ROWS", 0)  # force the fallback path
+    assert not mod._markov_atomic_fits(bs)
+    model = object.__new__(mod.MiniMaxM3DSpark)
+    model.emit_confidence = False
+    model._mk_packed = torch.full((T, 64), EMPTY, dtype=torch.int64, device=dev)
+    model.lm_head = SimpleNamespace(weight=base.view(bs * T, vs), vocab_start_idx=0)
+    model.markov_head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=w1), markov_w2=SimpleNamespace(weight=w2)
+    )
+    out, confidence = model._head_and_sample_sharded(base.view(bs * T, vs), anchors, T)
+    assert confidence is None
+    torch.testing.assert_close(
+        out, _whole_vocab_ids(base, anchors, w1, w2), atol=0, rtol=0
+    )
+
+
 def test_markov_bs_gate_dispatch():
     """The bs gate: the single-launch atomic fold runs at M <= the gate, and the
     two-stage sharded-TP argmax (`dspark_markov_argmax_tp`) takes over above it."""
