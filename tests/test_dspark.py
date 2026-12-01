@@ -2868,29 +2868,6 @@ def test_window_rows_start_each_row_at_its_own_window(window):
         assert tables[row].tolist() == list(range(first, first + P))
 
 
-@pytest.mark.parametrize("tp, kv_heads", [(1, 4), (2, 2), (8, 1)])
-def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
-    """TP1 builds the draft with all 4 KV heads, TP2 with 2, TP8 with one
-    replicated head (the block tables: `test_dspark_draft.py`)."""
-    import atom.models.minimax_m3.dspark as m3_dspark
-
-    monkeypatch.setattr(m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp)
-    for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm", "get_rope"):
-        monkeypatch.setattr(m3_dspark, name, lambda *a, **k: torch.nn.Identity())
-    config = types.SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        head_dim=128,
-        hidden_size=6144,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=4096,
-        rope_theta=5e6,
-    )
-    atom_config = types.SimpleNamespace(kv_cache_dtype="fp8")
-    attn = m3_dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
-    assert attn.num_kv_heads == kv_heads
-
-
 def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkeypatch):
     """The draft model reads its KV dtype off the config it is built with: the shallow
     copy carries the draft's (bf16 under a target fp4); the target's keeps its own."""

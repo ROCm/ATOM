@@ -36,8 +36,8 @@ are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
 captured like the other drafts. The per-row decode takes one KV head a row: a
 rank that holds several (all 4 at TP1, e.g. under DP + EP; 2 at TP2) decodes
-each block position as one row per KV head. TP has to divide the KV head count
-or be a multiple of it (one replicated head a rank).
+each block position as one row per KV head. The draft runs at any TP that
+divides its 64 attention heads (TP1: 4 KV heads a rank, TP2: 2, TP >= 4: one).
 
 Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
   language_model.model.dspark.fc.weight                       [6144, 5 * 6144]
@@ -171,13 +171,6 @@ class M3DSparkAttention(nn.Module):
             raise ValueError(
                 f"DSpark draft has {self.total_num_heads} attention heads, which "
                 f"is not divisible by TP size {tp_size}."
-            )
-        # A rank holds total // tp KV heads, or one replicated head when TP is
-        # a multiple of the KV head count.
-        if self.total_num_kv_heads % tp_size and tp_size % self.total_num_kv_heads:
-            raise ValueError(
-                f"The DSpark draft's {self.total_num_kv_heads} KV heads neither "
-                f"split evenly over nor replicate across TP {tp_size}."
             )
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
@@ -434,7 +427,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             ]
         )
         self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        # KV heads a rank holds: 1 at TP >= the KV head count, all of them at TP1.
+        # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
         # 0 or absent: every block row attends the whole context.

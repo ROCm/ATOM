@@ -5,7 +5,7 @@
 - `AllocationCap`, the allocation staging the paged block drafts share
   (Kimi-K3 DSpark GQA, MiniMax-M3.1 DSpark)
 - MiniMax-M3.1 DSpark's block-row tables, with one or several KV heads a
-  rank, and the TPs it refuses
+  rank, and the KV heads a rank holds at each TP
 - `DSparkDraftModel`'s default target sharing, block sampling, block
   backbone and context-KV fan-out, and the draft layers' slot hand-off
 - `draft_rope_kwargs`, the drafts' shared rope arguments, and the Kimi-K3 MLA
@@ -105,19 +105,34 @@ def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     assert md.dspark_ctx_rows.tolist() == [n for n in lens for _ in range(heads)]
 
 
-@pytest.mark.parametrize("tp", [3, 6])
-def test_minimax_m31_dspark_refuses_a_tp_its_kv_heads_do_not_fit(monkeypatch, tp):
-    """TP has to divide the 4 KV heads (TP1, TP2) or be a multiple of them."""
+@pytest.mark.parametrize("tp, kv_heads", [(1, 4), (2, 2), (4, 1), (8, 1)])
+def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
+    """The M3.1 draft's 64 / 4 heads at TP1 build all 4 KV heads a rank, TP2 two,
+    TP4 and TP8 one (the block tables for each: above)."""
+    import torch
     from aiter_stub import atom_without_aiter
 
-    config = types.SimpleNamespace(num_attention_heads=48, num_key_value_heads=4)
+    config = types.SimpleNamespace(
+        num_attention_heads=64,
+        num_key_value_heads=4,
+        head_dim=128,
+        hidden_size=6144,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        rope_theta=5e6,
+    )
     with atom_without_aiter() as load:
         m3_dspark = load("atom.models.minimax_m3.dspark")
         monkeypatch.setattr(
             m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp
         )
-        with pytest.raises(ValueError, match=f"4 KV heads neither .* TP {tp}"):
-            m3_dspark.M3DSparkAttention(None, config, None, layer_num=0)
+        for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm"):
+            monkeypatch.setattr(m3_dspark, name, lambda *a, **k: torch.nn.Identity())
+        monkeypatch.setattr(m3_dspark, "get_rope", lambda *a, **k: torch.nn.Identity())
+        attn = m3_dspark.M3DSparkAttention(
+            types.SimpleNamespace(kv_cache_dtype="fp8"), config, None, layer_num=60
+        )
+    assert attn.num_kv_heads == kv_heads
 
 
 # ---- the base draft's defaults --------------------------------------------

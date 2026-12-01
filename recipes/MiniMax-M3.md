@@ -477,9 +477,8 @@ How ATOM runs it:
   the graph in pre-allocated buffers. The block pass therefore has fixed shapes and is
   CUDA-graph captured for every batch size up to `--max-num-seqs`. The per-row decode takes one
   KV head a row; a rank that holds several decodes each block position as a row per KV head. DSpark
-  runs at any TP that divides the draft's 4 KV heads (TP1 holds all 4 on the rank, e.g. under
-  DP + EP; TP2 two) or is a multiple of them (one replicated head a rank), and refuses the rest
-  (TP3, TP6, ...).
+  runs at any TP that divides the draft's 64 attention heads: TP1 holds all 4 of its KV heads on
+  the rank (e.g. under DP + EP), TP2 two, TP ≥ 4 one.
 
 ## PD Disaggregation
 
