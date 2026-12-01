@@ -348,9 +348,10 @@ A plugin frontend (vLLM, SGLang) ignores the flag: it never runs ATOM's
 `ATOM_GRAPH_SIDE_STREAMS=0` leaves this flag nothing to do in a graph: with
 every branch recorded on the capture stream there is no parallel stream to keep
 out of the launch queue. That is the default on MI355X whenever
-`GPU_MAX_HW_QUEUES` is set above four, which every DeepSeek-V4 and V4.1 recipe
-does, so the flag reaches captured graphs only where the variable is unset or at
-most four, as the Kimi-K3 recipes leave it. The two cover different bindings and
+`GPU_MAX_HW_QUEUES` is set above four, as the DeepSeek-V4 and V4.1 agentic and
+mesh recipes set it (to five), so the flag reaches captured graphs only where
+the variable is unset or at most four, as the Kimi-K3 recipes and the other
+DeepSeek recipes leave it. The two cover different bindings and
 neither substitutes for the other: `ATOM_GRAPH_SIDE_STREAMS` is for a branch
 queue that shares a command processor pipe with the launch queue, and a separate
 priority pool does not renumber the queues it would share that pipe with; this
