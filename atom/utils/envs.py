@@ -254,14 +254,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
-    # With early handoff: let an early request allocate its source (and so be
-    # answered) before D's write request arrives when P's pool provably keeps
-    # room for every registered chunked request (see MooncakeConnectorScheduler.
-    # _may_allocate_before_d). 0 = always wait for D (the D-first gate, which
-    # answers the request when it first reaches the gate); kept for A/B only.
-    "ATOM_PD_EARLY_HANDOFF_SPECULATIVE": lambda: _flag_env(
-        "ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "1"
-    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

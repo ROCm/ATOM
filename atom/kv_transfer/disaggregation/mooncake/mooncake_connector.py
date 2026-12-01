@@ -422,28 +422,27 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.enable_chunked_transfer = (
             kv_transfer_config.get("enable_chunked_transfer", False) or early_handoff
         )
-        # Whether an early request may allocate before D's write request
-        # (`_may_allocate_before_d`). Every use of the state below is behind it.
-        self._speculative = bool(
-            early_handoff and envs.ATOM_PD_EARLY_HANDOFF_SPECULATIVE
-        )
+        # Early producers allocate before D's write request, subject to the
+        # page/state reservation rule. There is no D-first early-answer mode.
+        self._speculative = early_handoff
         self._pool_pages = 0
         if self._speculative:
             # The engine sizes the pool before it builds the scheduler.
             self._pool_pages = int(config.num_kvcache_blocks)
             if self._pool_pages <= 0:
                 raise ValueError(
-                    "ATOM_PD_EARLY_HANDOFF_SPECULATIVE needs a sized KV pool "
+                    "ATOM_PD_EARLY_HANDOFF needs a sized KV pool "
                     f"(num_kvcache_blocks={self._pool_pages})"
                 )
         # The pool is refined to the allocator's usable pages, and the live
-        # state slots are learned, in `bind_block_manager`. Until then (None)
-        # a request with a per-request state slot keeps the gate.
-        self._state_slots: int | None = None
+        # state slots are learned, in `bind_block_manager`, which Scheduler
+        # calls before any admission check.
+        self._state_slots = 0
         self._state_slots_per_req = 1
         # Early sources allocated before D's report, str(request id) -> pages.
         # Keyed like `_awaiting_send`: `send_finished` may name either form.
         self._spec_pins: dict[str, int] = {}
+        self._pinned_pages = 0
         # Those of them holding a per-request state slot (`has_per_req_cache`).
         self._spec_state_pins: set[str] = set()
         # Early sources allocated before D's report, str(request id) -> the
@@ -471,6 +470,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         ):
             raise ValueError("chunked_admission_timeout_s must be finite and positive")
         self._chunked_waiting: dict[ReqId, tuple[Sequence, float]] = {}
+        self._waiting_stateful = 0
+        # Shared across unanswered queue entries until resources change.
+        self._unanswered_page_room: int | None = None
+        self._last_early_handoff_stats: dict[str, int] | None = None
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
@@ -632,6 +635,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Those allocations are now dispatched. Cancellation must drain the
         # worker's source claim, never apply preadmission rollback to them.
         self._producer_admission_undo.clear()
+        if self._speculative and logger.isEnabledFor(logging.DEBUG):
+            stats = self.get_early_handoff_stats()
+            if stats != self._last_early_handoff_stats:
+                logger.debug("[P/D early handoff] lifecycle %s", stats)
+                self._last_early_handoff_stats = stats
         return meta
 
     def cancel_preadmission(self, seq: Sequence) -> None:
@@ -649,15 +657,14 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._unpin(seq.id)
             self._forget_early_source(seq.id)
         if previous_waiting is not None:
-            self._chunked_waiting[seq.id] = previous_waiting
-            self._note_waiting(seq)
+            self._set_waiting(*previous_waiting)
         elif (
             not already_claimed
             and (seq.kv_transfer_params or {}).get("pd_early_handoff")
             and seq.id in self._answered
         ):
             # Answered when this allocation was made, so D may reserve it now:
-            # it waits registered, as a request answered at the gate does.
+            # it waits registered until D reaches it or it can reallocate.
             self._register_waiting(seq, time.monotonic())
         if was_ready:
             self._chunked_ready.add(seq.id)
@@ -681,7 +688,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 # reserves its pages while P computes.
                 self._answer(seq)
         d_reported = seq.id in self._chunked_ready
-        self._chunked_waiting.pop(seq.id, None)
+        self._pop_waiting(seq.id)
         self._chunked_ready.discard(seq.id)
         params = seq.kv_transfer_params or {}
         if (
@@ -693,6 +700,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             # Allocated before D's report: its pages wait on D until D reaches
             # P or the source is released.
             self._spec_pins[str(seq.id)] = len(seq.block_table)
+            self._pinned_pages += len(seq.block_table)
+            self._unanswered_page_room = None
             if seq.has_per_req_cache:
                 self._spec_state_pins.add(str(seq.id))
             self._early_sources[str(seq.id)] = seq
@@ -789,7 +798,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         params = getattr(seq, "kv_transfer_params", None) or {}
         if self.is_producer and params.get("chunked_transfer"):
             aborted = produced_no_handoff(seq)
-            self._chunked_waiting.pop(seq.id, None)
+            self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
             self._forget_early_source(seq.id)
             if params.get("pd_early_handoff"):
@@ -924,14 +933,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if params.get("pd_early_handoff") and seq.id not in self._answered:
             # Not answered yet, so D knows nothing of it: nothing is
             # registered and no admission clock runs.
-            if self._may_allocate_before_d(seq):
-                return True  # answered once allocated (`update_state_after_alloc`)
-            if self._pins_can_admit(seq):
-                # The rule admits it once this P's own pins drain; D holds
-                # nothing for it meanwhile.
-                return False
-            # The D-first gate: D must learn of it before P allocates it.
-            self._answer(seq)
+            return self._may_allocate_before_d(seq)
         now = time.monotonic()
         if seq.id not in self._chunked_waiting:
             self._register_waiting(seq, now)
@@ -942,25 +944,35 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return True
         if not params.get("pd_early_handoff"):
             return False
-        # Otherwise it waits for D's write request (the gate).
+        # An answered request whose allocation was undone may reallocate.
         return self._may_allocate_before_d(seq)
 
     def _register_waiting(self, seq: Sequence, now: float) -> None:
         """Wait for D's write request: start the admission clock and register
         the transfer with the worker, which reports D's arrival."""
-        self._chunked_waiting[seq.id] = (
-            seq,
-            now + self._chunked_admission_timeout_s,
-        )
+        self._set_waiting(seq, now + self._chunked_admission_timeout_s)
         self._pending_chunked_admissions[seq.id] = seq.kv_transfer_params["transfer_id"]
+
+    def _set_waiting(self, seq: Sequence, deadline: float) -> None:
+        previous = self._chunked_waiting.get(seq.id)
+        if previous is not None:
+            self._waiting_stateful -= int(previous[0].has_per_req_cache)
+        self._chunked_waiting[seq.id] = (seq, deadline)
+        self._waiting_stateful += int(seq.has_per_req_cache)
+        self._unanswered_page_room = None
         self._note_waiting(seq)
+
+    def _pop_waiting(self, req_id: ReqId) -> None:
+        previous = self._chunked_waiting.pop(req_id, None)
+        if previous is not None:
+            self._waiting_stateful -= int(previous[0].has_per_req_cache)
+            self._unanswered_page_room = None
 
     # ------------------------------------------------- answering at schedule
     #
     # P answers the router (NDJSON line 1) for an early request when its
     # scheduler first schedules the request's prefill, not at DP dispatch: when
-    # it allocates the source (`update_state_after_alloc`), or, where P may not
-    # allocate before D at all, when the D-first gate first holds it. Until
+    # it allocates the source (`update_state_after_alloc`). Until
     # then D knows nothing of the request, so a request queued behind P's own
     # work makes D reserve no pages and starts neither P's admission clock
     # (`chunked_admission_timeout_s`) nor the worker's lookup clock
@@ -976,14 +988,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._pending_chunked_admissions[seq.id] = transfer_id
         if self._early_answer is not None:
             self._early_answer.send(transfer_id)
-
-    def _pins_can_admit(self, seq: Sequence) -> bool:
-        """Whether the rule admits `seq` without D once this P's pins drain:
-        P may allocate before D, and knows its state slots if `seq` needs one.
-        Otherwise only D's write request can admit it (the gate)."""
-        return self._speculative and not (
-            seq.has_per_req_cache and self._state_slots is None
-        )
 
     # ---------------------------------------------- allocation before D's report
     #
@@ -1004,8 +1008,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # rule refuses is not answered: it waits for the pins to drain (D reaching
     # them, or the worker's lookup timeout releasing a finished one), and D
     # holds nothing for it, so nothing waits on it. Since P answers at
-    # allocation, a registered request is one answered at the gate or one
-    # whose allocation was undone; D therefore reserves only requests P has
+    # allocation, a registered early request is one whose allocation was
+    # undone; D therefore reserves only requests P has
     # allocated or registered, and the old gap (a larger request registered
     # after the pins were taken, reserved by D ahead of a pinned one) cannot
     # form.
@@ -1025,17 +1029,18 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             ]
             heapq.heapify(self._waiting_pages)
 
-    def _largest_waiting_pages(self, exclude: Sequence) -> int:
+    def _largest_waiting_pages(self, exclude: Sequence | None = None) -> int:
         """Prompt pages of the largest registered, unallocated chunked request
         other than `exclude`."""
         heap = self._waiting_pages
         held = []
         try:
             while heap:
-                _, _, req_id = heap[0]
-                if req_id not in self._chunked_waiting:
+                _, identity, req_id = heap[0]
+                waiting = self._chunked_waiting.get(req_id)
+                if waiting is None or id(waiting[0]) != identity:
                     heapq.heappop(heap)
-                elif req_id == exclude.id:
+                elif exclude is not None and req_id == exclude.id:
                     held.append(heapq.heappop(heap))
                 else:
                     return -heap[0][0]
@@ -1046,7 +1051,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def _unpin(self, req_id) -> None:
         if self._speculative:
-            self._spec_pins.pop(str(req_id), None)
+            pages = self._spec_pins.pop(str(req_id), None)
+            if pages is not None:
+                self._pinned_pages -= pages
+                self._unanswered_page_room = None
             self._spec_state_pins.discard(str(req_id))
 
     def _forget_early_source(self, req_id) -> Sequence | None:
@@ -1066,17 +1074,15 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._pool_pages = int(block_manager.kv.num_usable_blocks)
         self._state_slots = int(block_manager.num_state_slots)
         self._state_slots_per_req = int(block_manager.state_slots_per_req)
+        self._unanswered_page_room = None
 
     def _state_room_before_d(self, seq: Sequence) -> bool:
         """The page rule, for per-request state slots: the slots pinned before
         D, plus `seq`'s, plus room for another registered stateful request."""
-        if self._state_slots is None:
-            return False
-        other_waits = any(
-            s.has_per_req_cache and s.id != seq.id
-            for s, _ in self._chunked_waiting.values()
-        )
-        requests = len(self._spec_state_pins) + 1 + int(other_waits)
+        other_waits = self._waiting_stateful
+        if seq.id in self._chunked_waiting:
+            other_waits -= int(self._chunked_waiting[seq.id][0].has_per_req_cache)
+        requests = len(self._spec_state_pins) + 1 + int(other_waits > 0)
         return requests * self._state_slots_per_req <= self._state_slots
 
     def _may_allocate_before_d(self, seq: Sequence) -> bool:
@@ -1084,12 +1090,34 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return False
         if seq.has_per_req_cache and not self._state_room_before_d(seq):
             return False
-        need = (
-            sum(self._spec_pins.values())
-            + self._prompt_pages(seq)
-            + self._largest_waiting_pages(seq)
-        )
-        return need <= self._pool_pages
+        if seq.id not in self._chunked_waiting:
+            # Refused queue entries do not mutate resources. Clean the heap
+            # once per resource change, not once for every waiting request.
+            if self._unanswered_page_room is None:
+                self._unanswered_page_room = (
+                    self._pool_pages
+                    - self._pinned_pages
+                    - self._largest_waiting_pages()
+                )
+            room = self._unanswered_page_room
+        else:
+            room = (
+                self._pool_pages - self._pinned_pages - self._largest_waiting_pages(seq)
+            )
+        return self._prompt_pages(seq) <= room
+
+    def get_early_handoff_stats(self) -> dict[str, int]:
+        """Read-only, O(1) lifecycle counters; also logged on change at DEBUG."""
+        return {
+            "pinned_pages": self._pinned_pages,
+            "pinned_requests": len(self._spec_pins),
+            "state_pins": len(self._spec_state_pins),
+            "early_sources": len(self._early_sources),
+            "registered_waiting": len(self._chunked_waiting),
+            "stateful_waiting": self._waiting_stateful,
+            "answered": len(self._answered),
+            "send_claims": len(self._awaiting_send),
+        }
 
     def _expire_chunked_admission(
         self, seq: Sequence, deadline: float, now: float
