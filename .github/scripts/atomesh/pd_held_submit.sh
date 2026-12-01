@@ -140,10 +140,21 @@ held_stop_workers() {
   done
 }
 
+# A cancelled workflow gives the step about ten seconds before it kills its
+# process tree; stopping the workers over ssh and waiting for the GPU memory
+# to go takes longer, and a submitter killed halfway keeps the lease (run
+# 46529635691). So the cleanup runs in a session of its own and outlives it.
 held_on_signal() {
-  echo "=== held submit interrupted; stopping workers on ${NODE_LIST} ===" >&2
-  held_stop_workers
-  held_release_lease "interrupted"
+  trap '' INT TERM HUP
+  trap - EXIT
+  local log="${SLURM_STATUS_DIR:-${LOG_ROOT}}/held-cleanup.log"
+  echo "=== held submit interrupted; stopping workers on ${NODE_LIST} and releasing ${HELD_LEASE:-no lease} (log: ${log}) ===" >&2
+  setsid bash -c "
+    $(declare -p ATOMESH_GPOOL_BIN ATOMESH_CELL_ID JOB_ID HELD_LEASE NODE_ARRAY HELD_SSH HELD_WORKER_PIDS)
+    $(declare -f held_log held_stop_workers held_release_lease)
+    held_stop_workers
+    held_release_lease interrupted
+  " < /dev/null >> "${log}" 2>&1 &
   exit 143
 }
 
