@@ -188,7 +188,8 @@ def test_flag_enables_chunked_producer_but_not_consumer(monkeypatch):
 def test_early_request_on_an_idle_pool_allocates_before_d(monkeypatch, seq_factory):
     """Nothing else registered: P may allocate at once, so P's prefill overlaps
     the router->D->P hop. Asking registers nothing and answers nothing; the
-    allocation answers it once and registers it with the worker once."""
+    allocation registers its owned source internally; the first positive
+    prefill commit answers it once."""
     p = make_scheduler_connector(monkeypatch, True, early=True)
     seq = seq_factory(list(range(10)), kv_transfer_params=p_params())
     for _ in range(3):  # The scheduler asks on every pass.
