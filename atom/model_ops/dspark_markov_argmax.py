@@ -732,6 +732,8 @@ def dspark_markov_block_argmax_tp(
     sharded block (its confidence head always runs) still calls that one.
     """
     num_rows, num_draft, _ = base_logits.shape
+    if num_rows == 0:
+        return
     if markov_atomic_fits(num_rows):
         _markov_block_atomic(
             base_logits, anchor_ids, markov_w1, markov_w2, out, vocab_start,
