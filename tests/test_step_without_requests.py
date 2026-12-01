@@ -98,3 +98,50 @@ def test_postprocess_samples_nothing_without_a_request(monkeypatch):
 
     assert sampled["ids"].numel() == 0
     assert out.num_rejected.tolist() == []
+
+
+def test_prefill_head_projects_one_padding_row_without_a_request(monkeypatch):
+    from atom.distributed import ulysses_sp
+    from atom.model_ops import embed_head
+    from atom.utils.forward_context import AttentionMetaData
+
+    context = types.SimpleNamespace(is_prefill=True, is_draft=False, scheduled_bs=0)
+    # Two padding requests over three padding tokens.
+    metadata = AttentionMetaData(cu_seqlens_q=torch.zeros(3, dtype=torch.int32))
+    fc = types.SimpleNamespace(context=context, attn_metadata=metadata)
+    head = embed_head.ParallelLMHead.__new__(embed_head.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.tp_size = 1
+    head.weight = torch.nn.Parameter(torch.empty(1), requires_grad=False)
+    head.bias = None
+    monkeypatch.setattr(ulysses_sp, "sp_is_enabled", lambda: False)
+    monkeypatch.setattr(embed_head, "sp_is_enabled", lambda: False)
+    monkeypatch.setattr(embed_head, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(embed_head, "get_forward_context", lambda: fc)
+    monkeypatch.setattr(head, "_can_use_dp_sharded_head", lambda _ctx: False)
+    monkeypatch.setattr(
+        embed_head.tgemm, "mm", lambda x, *_args, **_kwargs: x, raising=False
+    )
+
+    rows = head(torch.arange(3, dtype=torch.float32).unsqueeze(-1))
+
+    assert rows.squeeze(-1).tolist() == [0]
+
+
+@pytest.mark.parametrize("all_greedy", [True, False])
+def test_sampler_launches_no_kernel_without_a_row(monkeypatch, all_greedy):
+    from atom.model_ops import sampler
+
+    for kernel in (
+        "topk_select",
+        "softmax",
+        "mixed_sample_outer_exponential",
+        "fused_mixed_sample",
+    ):
+        monkeypatch.setattr(
+            sampler, kernel, lambda *_, **__: pytest.fail("kernel launched")
+        )
+
+    sampled = sampler.Sampler()(torch.zeros(0, 8), torch.ones(0), all_greedy=all_greedy)
+
+    assert sampled.dtype == torch.int32 and sampled.shape == (0,)

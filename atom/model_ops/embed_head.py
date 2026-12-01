@@ -278,10 +278,11 @@ class ParallelLMHead(VocabParallelEmbedding):
                 if attn_metadata.is_mixed:
                     x = x[attn_metadata.sampled_token_indices].contiguous()
                 else:
-                    # The scheduled requests' last tokens only: a padding
-                    # request has none.
+                    # The scheduled requests' last tokens; a rank with none
+                    # takes one padding row, so nothing below gets an empty batch.
                     bs = context.scheduled_bs
-                    last_indices = attn_metadata.cu_seqlens_q[1 : bs + 1] - 1
+                    cu = attn_metadata.cu_seqlens_q
+                    last_indices = cu[1 : bs + 1] - 1 if bs else cu[:1]
                     # Under Ulysses SP, x is this rank's token shard.
                     x = sp_gather_rows(x, last_indices)
             if self._can_use_dp_sharded_head(context):

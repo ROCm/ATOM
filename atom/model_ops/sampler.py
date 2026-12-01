@@ -186,6 +186,10 @@ class Sampler(nn.Module):
         Returns:
             Sampled token IDs (num_tokens,)
         """
+        # A step with no request has no row to sample.
+        if logits.shape[0] == 0:
+            return torch.empty(0, device=logits.device, dtype=torch.int32)
+
         # Resolve the engine-wide opt-in once: every consumer below (the
         # shared-row and per-row temperature paths, and the filtered path)
         # reads this value instead of each ORing the policy for itself.
