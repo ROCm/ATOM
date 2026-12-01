@@ -9,6 +9,7 @@ GPU GEMM/RoPE arithmetic is stubbed here; bit-exact GPU validation is separate.
 
 import ast
 import importlib.util
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -21,6 +22,8 @@ from test_mla_decode_min_heads import (
     attention_mla,
     native,  # noqa: F401
 )
+
+from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
 
 
 @pytest.fixture
@@ -81,8 +84,12 @@ def projection(monkeypatch):
     writers = {
         "torch": torch,
         "envs": envs,
+        "logging": logging,
         "NamedTuple": NamedTuple,
         "q_nope_prestored_supported": lambda: True,
+        "arch_info": SimpleNamespace(is_tdm_avail=lambda: False, get_arch=str),
+        "kup_qpe_static_reason": kup_qpe_static_reason,
+        "kup_qpe_step_reason": kup_qpe_step_reason,
     }
     exec(  # noqa: S102 - checked-in production module body
         compile(

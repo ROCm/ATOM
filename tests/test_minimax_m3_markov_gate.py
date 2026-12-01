@@ -84,6 +84,12 @@ def test_block_op_falls_back_per_position_above_the_gate(m, spies, bs):
         assert args[5:] == (3, group) and kw == {"use_custom": False}
 
 
+def test_block_op_launches_nothing_for_no_rows(m, spies):
+    base, anchors, w, out = _block_inputs(0)
+    m.ops.dspark_markov_block_argmax_tp(base, anchors, w, w, out, 3, object(), None)
+    assert spies.atomic == [] and spies.tp == []
+
+
 def test_the_gate_and_its_bounded_buffer(m):
     assert m.ops.MARKOV_ATOMIC_MAX_ROWS == 512
     assert m.ops.markov_atomic_fits(512) and not m.ops.markov_atomic_fits(513)

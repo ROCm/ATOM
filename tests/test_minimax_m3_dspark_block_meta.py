@@ -60,11 +60,12 @@ def _reference(block_tables, anchors, alloc_pages, scheduled_bs, pad_ctx):
     return pos, slots, ctx.int(), tables, lens
 
 
+@pytest.mark.parametrize("H", [1, 4])  # KV heads a rank: TP >= 4, TP1
 @pytest.mark.parametrize("stage", [True, False])
 @pytest.mark.parametrize(
     "running_bs,scheduled_bs", [(1, 1), (8, 5), (16, 16), (64, 61)]
 )
-def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage):
+def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage, H):
     import triton
 
     from atom.models.minimax_m3.dspark import _block_meta_kernel
@@ -96,8 +97,8 @@ def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage):
     pos = torch.empty(running_bs, T, dtype=torch.int64, device=dev)
     slots = torch.empty(running_bs, T, dtype=torch.int64, device=dev)
     ctx = torch.empty(running_bs, dtype=torch.int32, device=dev)
-    rows_bt = torch.full((running_bs * T, pw), -7, dtype=torch.int32, device=dev)
-    rows_len = torch.empty(running_bs * T, dtype=torch.int32, device=dev)
+    rows_bt = torch.full((running_bs * T * H, pw), -7, dtype=torch.int32, device=dev)
+    rows_len = torch.empty(running_bs * T * H, dtype=torch.int32, device=dev)
     # the published form: real rows' page counts, stale garbage past them
     alloc = torch.full((running_bs,), -5, dtype=torch.int32, device=dev)
     alloc[:scheduled_bs] = torch.from_numpy(alloc_pages).to(dev)
@@ -115,7 +116,7 @@ def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage):
         next_ids, positions, rows, ids_out, 200063,
         pos, slots, ctx, rows_bt, rows_len,
         scheduled_bs, W, T=T, TP=8, ENTRY=ENTRY, WINDOW=WINDOW, PW=pw,
-        PWP=triton.next_power_of_2(pw), PAD_CTX=pad_ctx, SUB=8, PAGE=16,
+        PWP=triton.next_power_of_2(pw), PAD_CTX=pad_ctx, SUB=8, PAGE=16, H=H,
         STAGE=stage, num_warps=4,
     )  # fmt: skip
     torch.testing.assert_close(staged_anchor, anchors)
@@ -127,11 +128,16 @@ def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage):
     torch.testing.assert_close(pos, r_pos)
     torch.testing.assert_close(slots, r_slots)
     torch.testing.assert_close(ctx, r_ctx)
-    torch.testing.assert_close(rows_len, r_lens)
+    # H rows a block position, position-major, as `prepare_paged_block`
+    # expands them: the same length, page = phys16 * H + head
+    torch.testing.assert_close(rows_len, r_lens.repeat_interleave(H))
     for r in range(running_bs * T):
         n = (int(r_lens[r]) + 15) // 16
         assert n <= pw, (r, n, pw)
-        torch.testing.assert_close(rows_bt[r, :n], r_tables[r, :n], msg=f"row {r}")
+        for h in range(H):
+            torch.testing.assert_close(
+                rows_bt[r * H + h, :n], r_tables[r, :n] * H + h, msg=f"row {r} head {h}"
+            )
 
 
 @pytest.mark.parametrize("bs", [1, 3, 64])
@@ -178,6 +184,7 @@ def test_build_block_metadata_published_equals_host_upload(running_bs, scheduled
         sliding_window=WINDOW,
         max_num_seqs=64,
         vocab_size=1000,
+        kv_heads_per_rank=1,
         _meta_key=None,
         _meta_cap=None,
     )
@@ -226,6 +233,7 @@ def test_staged_block_meta_compiles_once_for_any_input_offset():
         sliding_window=WINDOW - 64,
         max_num_seqs=64,
         vocab_size=1000,
+        kv_heads_per_rank=1,
         _meta_key=None,
         _meta_cap=None,
     )
