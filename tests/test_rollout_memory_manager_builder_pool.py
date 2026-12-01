@@ -173,34 +173,31 @@ def test_weights_are_not_touched_by_a_kv_only_release_and_resume():
     assert runner._weights_discarded is False
 
 
-class TestV41Builder:
-    @pytest.fixture(scope="class")
-    def builder_class(self):
-        pytest.importorskip("aiter", reason="the V4.1 backend reaches AITER")
-        from atom.model_ops.attentions.deepseek_v41.backend import (
-            DeepseekV41MetadataBuilder,
-        )
+def _builder(module, name):
+    """A builder class, or a skip where the GPU stack it imports is not there."""
+    pytest.importorskip("aiter", reason="the attention backends reach AITER")
+    try:
+        return getattr(__import__(module, fromlist=[name]), name)
+    except Exception as exc:  # noqa: BLE001 - triton / aiter fail in more ways than ImportError
+        pytest.skip(f"{module} needs a GPU stack: {type(exc).__name__}")
 
-        return DeepseekV41MetadataBuilder
 
-    def test_it_holds_a_pool_while_its_cache_exists(self, builder_class):
-        assert builder_class.holds_kv_pool(SimpleNamespace(cache=object()))
-        assert not builder_class.holds_kv_pool(SimpleNamespace(cache=None))
+class TestBuilders:
+    def test_v41_holds_a_pool_while_its_cache_exists(self):
+        cls = _builder("atom.model_ops.attentions.deepseek_v41.backend", "DeepseekV41MetadataBuilder")
+        assert cls.holds_kv_pool(SimpleNamespace(cache=object()))
+        assert not cls.holds_kv_pool(SimpleNamespace(cache=None))
 
-    def test_clearing_zeroes_every_allocation_of_the_cache(self, builder_class):
+    def test_v41_clears_every_allocation_of_its_cache(self):
+        cls = _builder("atom.model_ops.attentions.deepseek_v41.backend", "DeepseekV41MetadataBuilder")
         planes = [torch.ones(4), torch.ones(2, 3)]
-        builder = SimpleNamespace(cache=SimpleNamespace(allocations=planes))
 
-        builder_class.clear_kv_pools(builder)
+        cls.clear_kv_pools(SimpleNamespace(cache=SimpleNamespace(allocations=planes)))
 
         assert all(not p.any() for p in planes)
-
-    def test_clearing_without_a_cache_does_nothing(self, builder_class):
-        builder_class.clear_kv_pools(SimpleNamespace(cache=None))
+        cls.clear_kv_pools(SimpleNamespace(cache=None))  # nothing to clear
 
     def test_the_default_builder_owns_no_pool(self):
-        pytest.importorskip("aiter", reason="the backends module reaches AITER")
-        from atom.model_ops.attentions.backends import AttentionMetadataBuilder
-
-        assert AttentionMetadataBuilder.holds_kv_pool(SimpleNamespace()) is False
-        AttentionMetadataBuilder.clear_kv_pools(SimpleNamespace())
+        cls = _builder("atom.model_ops.attentions.backends", "AttentionMetadataBuilder")
+        assert cls.holds_kv_pool(SimpleNamespace()) is False
+        cls.clear_kv_pools(SimpleNamespace())
