@@ -300,7 +300,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "fx8": T * H,
         "fxs": T * H // 32,
         "part": G * 32 * 4,
-        "plog": G * FS.NE * 4,
+        "plog": G * FS.NE * 4 + M.plog_extra(T),   # (c2) + the plog regions that grow with the rows (step.plog_map)
         "cand": G * FS.TOPK * 8,
         "cands": G * FS.TOPK * 4,
         "npre": T * 16,

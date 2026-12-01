@@ -22,6 +22,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, rowoff
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 
 T, HID, QL, KVD = D.T_MAX, D.HID, D.Q_RANK, D.KV_DIM
@@ -246,16 +247,17 @@ def stage_A(c):
                     hx.bar()
                     nv2 = [[hx.gload(c["anw"] + i64(cols[it] + 8 * h) * 2, BF16, 8, align=16) for h in range(4)] for it in range(NB)]
                     xv2 = [[hx.gload(c["x1a"] + i64((blks[it] // 80) * HID + cols[it] + 8 * h) * 2, BF16, 8, align=16) for h in range(4)] for it in range(NB)]
-                    wr = fx.min(w, I32(TR - 1))
-                    pv = [hx.gload(c["part2"] + i64(((l + 32 * kq) * 8 + wr) * 32 + 25) * 4, F32) for kq in range(5)]   # (160 owners)
-                    if w < TR:
-                        sq = F32(0.0)
-                        for kq in range_constexpr(5):
-                            sq = sq + pv[kq]
-                        for o in range_constexpr(5):
-                            sq = sq + sq.shuffle_xor(16 >> o, 32)
-                        if l == 0:
-                            hx.lstore(sm + 8192 + w * 4, rsq(sq * F32(1.0 / HID) + F32(c["norm_eps"])))
+                    for p_ in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
+                        wr = fx.min(rowoff(w, p_), I32(TR - 1))
+                        pv = [hx.gload(c["part2"] + i64(((l + 32 * kq) * MRW(TR) + wr) * 32 + 25) * 4, F32) for kq in range(5)]   # (160 owners)
+                        if rowoff(w, p_) < TR:
+                            sq = F32(0.0)
+                            for kq in range_constexpr(5):
+                                sq = sq + pv[kq]
+                            for o in range_constexpr(5):
+                                sq = sq + sq.shuffle_xor(16 >> o, 32)
+                            if l == 0:
+                                hx.lstore(sm + 8192 + rowoff(w, p_) * 4, rsq(sq * F32(1.0 / HID) + F32(c["norm_eps"])))
                     hx.bar()
                     # this CTA's K half of x8 (TR rows x 80 blocks of 32) quantized once into LDS (front_C's arithmetic):
                     # few registers, then the GEMV reads its A operands from LDS
@@ -410,16 +412,17 @@ def stage_Apub(c):
         hx.wait_flags(c["apflag"], 160, c["aptag"], w, l, 9, backoff=True)
         hx.bar()
         xv = [hx.gload(c["x1a"] + i64(rr * HID + col + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
-        wr = fx.min(w, I32(TR - 1))
-        pv = [hx.gload(c["part2"] + i64(((l + 32 * kq) * 8 + wr) * 32 + 25) * 4, F32) for kq in range(5)]
-        if w < TR:
-            sq = F32(0.0)
-            for kq in range_constexpr(5):
-                sq = sq + pv[kq]
-            for o in range_constexpr(5):
-                sq = sq + sq.shuffle_xor(16 >> o, 32)
-            if l == 0:
-                hx.lstore(sm + 8192 + w * 4, rsq(sq * F32(1.0 / HID) + F32(c["norm_eps"])))
+        for p_ in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
+            wr = fx.min(rowoff(w, p_), I32(TR - 1))
+            pv = [hx.gload(c["part2"] + i64(((l + 32 * kq) * MRW(TR) + wr) * 32 + 25) * 4, F32) for kq in range(5)]
+            if rowoff(w, p_) < TR:
+                sq = F32(0.0)
+                for kq in range_constexpr(5):
+                    sq = sq + pv[kq]
+                for o in range_constexpr(5):
+                    sq = sq + sq.shuffle_xor(16 >> o, 32)
+                if l == 0:
+                    hx.lstore(sm + 8192 + rowoff(w, p_) * 4, rsq(sq * F32(1.0 / HID) + F32(c["norm_eps"])))
         hx.bar()
         if t < TR * 5:
             rsr = hx.lload(sm + 8192 + rr * 4, F32)
@@ -1477,25 +1480,24 @@ def stage_F3(c):
         acc = mx_loop(4, lambda s: (ld_op(arow, s * 128, l),
                                     hx.gload(c["ys"] + i64(lr * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)),
                       lambda s: (Bw[s], Bs[s]), D=4)
-        if fx.const_expr(TR <= 8):
-            # (S3 f3q) the wave's K-quarter partial of rows < TR (lanes 0..15 hold rows 0..7) -> LDS [w][16][TR] f32 at
-            # sm + 0 (<= 4 KB: below FRONT_LDS); tp3_push sums the 4 quarters itself (no reduce pass, one barrier)
-            if l < 16:
-                for i in range_constexpr(TR):
-                    hx.lstore(sm + ((w * 16 + l) * TR + i) * 4, acc[i])
-            hx.bar()
-        else:   # (wider steps: the former reduce pass into the [r][32] payload)
-            hx.lstore(sm + 8192 + ((w * 32 + l) * 8) * 4, acc)
-            hx.bar()
-            if kq == 0:
-                q = [hx.lload(sm + 8192 + (((nt * 4 + qq) * 32 + l) * 8) * 4, F32, 8) for qq in range(4)]
-                for i in range_constexpr(8):
-                    r = (l // 16) * 8 + i
-                    s_ = (q[0][i] + q[1][i]) + (q[2][i] + q[3][i])
-                    if fx.const_expr(i < TR):
-                        if r < TR:
-                            hx.lstore(sm + (r * OWC + nt * 16 + l % 16) * 4, s_)
-            hx.bar()
+        # (S3 f3q) the wave's K-quarter partial of rows < TR (lanes 0..15 hold rows 0..7, lanes 16..31 rows 8..15) -> LDS
+        # [w][16][TR] f32 at sm + F3Q_BASE(TR); tp3_push sums the 4 quarters itself (no reduce pass, one barrier).
+        # (c2: the base is 0 up to 8 rows -- below FRONT_LDS -- and 8192, the F3 partials' scratch, past it: 512 TR B)
+        PB = F3Q_BASE(TR)
+        if l < 16:
+            for i in range_constexpr(min(TR, 8)):
+                hx.lstore(sm + PB + ((w * 16 + l) * TR + i) * 4, acc[i])
+        if fx.const_expr(TR > 8):
+            if l >= 16:
+                for i in range_constexpr(TR - 8):
+                    hx.lstore(sm + PB + ((w * 16 + (l - 16)) * TR + 8 + i) * 4, acc[i])
+        hx.bar()
+
+
+def F3Q_BASE(TR):
+    """LDS offset of stage F3's per-wave partials [w][16][TR] f32 (512 TR bytes): 0 for TR <= 8 (4 KB, below FRONT_LDS), else
+    8192 (the old reduce pass's scratch; the owner's y2 ends at Y2L + 64 TR < 8192)."""
+    return 0 if TR <= 8 else 8192
 
 
 def _tp3_geom(c):
@@ -1515,11 +1517,9 @@ def tp3_push(c, region, tag):
     TR = c["TR"]
 
     def f3v(r, cc):   # (S3 f3q) row r, col cc of the owner's slice: the 4 K quarters of tile cc // 16, summed as before
-        if fx.const_expr(TR <= 8):
-            nt = cc // 16
-            p = [hx.lload(c["sm"] + (((nt * 4 + qq) * 16 + cc % 16) * TR + r) * 4, F32) for qq in range(4)]
-            return (p[0] + p[1]) + (p[2] + p[3])
-        return hx.lload(c["sm"] + (r * OWC + cc) * 4, F32)
+        nt = cc // 16
+        p = [hx.lload(c["sm"] + F3Q_BASE(TR) + (((nt * 4 + qq) * 16 + cc % 16) * TR + r) * 4, F32) for qq in range(4)]
+        return (p[0] + p[1]) + (p[2] + p[3])
 
     wv = []
     for k in range_constexpr(2):
@@ -1618,21 +1618,22 @@ def stage_E4(c):
                       lambda s: (Bw[s], Bs[s]), D=4)
         hx.lstore(sm + ((w * 32 + l) * 8) * 4, acc)
         hx.bar()
-        if fx.const_expr(TR > 8):
-            raise ValueError("e4q: TR <= 8")
-        if w < TR:   # (e4q) wave r = row r, lane l = column l of the tile: sum + quantize in one pass
+        # (c2) TR > 8: a second pass for rows 8..TR-1 (wave w = row 8 + w; those rows' partials sit in lanes 16..31 of
+        # each tile's accumulators); TR <= 8 keeps the one pass (same code as before)
+        for rp_ in range_constexpr(PASSES(TR)):
+          if (w + 8 * rp_) < TR:   # (e4q) wave r = row r, lane l = column l of the tile: sum + quantize in one pass
             from atom.models.deepseek_v41.mono.gfx1250.kernels.front import _wmax
             ntc = l // 16
-            qv = [hx.lload(sm + ((((ntc * 4 + qq) * 32 + l % 16) * 8) + w) * 4, F32) for qq in range(4)]
+            qv = [hx.lload(sm + ((((ntc * 4 + qq) * 32 + 16 * rp_ + l % 16) * 8) + w) * 4, F32) for qq in range(4)]
             s_ = ((qv[0] + qv[1]) + (qv[2] + qv[3])).to(BF16).to(F32)
             amax = _wmax(abs(s_).bitcast(I32)).bitcast(F32)
             code = e8m0_of(amax)
             cl = fx.min(fx.max(s_ * inv_pow2(code), F32(-448.0)), F32(448.0))
             byte = hx.cvt_pk_fp8_w(0, cl, cl, False) & 0xFF
             blk = g * (GROUP_ROWS // 32) + tt
-            c["stx"](c["y8"] + i64(w * NWOA + blk * 32 + l), byte.to(fx.Int8))
+            c["stx"](c["y8"] + i64((w + 8 * rp_) * NWOA + blk * 32 + l), byte.to(fx.Int8))
             if l == 0:
-                c["stx"](c["ys"] + i64(w * (NWOA // 32) + blk), code.to(fx.Int8))
+                c["stx"](c["ys"] + i64((w + 8 * rp_) * (NWOA // 32) + blk), code.to(fx.Int8))
         hx.wait_storecnt0()
         hx.bar_lds()   # (e4q2) the waves' own storecnt 0 publishes y8 / ys (agent scope); no fence
         if t == 0:

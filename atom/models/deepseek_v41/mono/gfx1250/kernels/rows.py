@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# ruff: noqa
+# fmt: off
+"""Row-count conventions of the step kernel for widths past one request (c2-1201). Pure functions of the build's target row
+count TR; they equal the c1 constants for TR <= 8, and a TR <= 8 build must trace to the same IR as before (``rowoff`` returns
+its argument for pass 0, not ``x + 0``)."""
+
+
+def TGx(TR):
+    """Token group width of the front: 8 up to 8 rows, else 16 (the WMMA tile's 16 rows; rows past TR stay zero)."""
+    return 8 if TR <= 8 else 16
+
+
+def PASSES(TR):
+    """Passes of a wave = row (or thread = row x column) mapping: 1 up to 8 rows, else 2 (row = w + 8 * pass)."""
+    return 1 if TR <= 8 else 2
+
+
+def MRW(TR):
+    """Row stride of the mix partials (part2 / part3 / engp): the token group width."""
+    return TGx(TR)
+
+
+def rowoff(x, p):
+    """x + 8 * p for pass p (x itself for pass 0: no extra op in a TR <= 8 build)."""
+    return x if p == 0 else x + 8 * p
+
+
+def X8LS(TR):
+    """LDS offset of the x8_self code rows: X8LO + TR rows x 5120 (c1: 250720). TR <= 14 only
+    (codes + rstd end below RKEEP = 294912)."""
+    return 220000 + max(TR, 6) * 5120   # (a draft launch has TR = 5 rows: the c1 layout, 250720)
+
+
+def PAYB(TR):
+    """First LDS byte past the TP payload ([TR][20] f32 = 80 TR B at sm + 0) for stages that start 'after the payload':
+    roundup(80 TR + 32, 512) = 512 for TR <= 6 (c1 unchanged), 1024 at TR = 12, 1536 at TR = 16."""
+    return -(-(80 * TR + 32) // 512) * 512

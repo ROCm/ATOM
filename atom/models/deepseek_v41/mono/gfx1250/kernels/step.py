@@ -24,6 +24,8 @@ rows are named in layout.py; the indexer's and the MoE's per-step arithmetic is 
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -46,6 +48,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import draft_ctx as CX
 from atom.models.deepseek_v41.mono.gfx1250.kernels import index_score as SC
 from atom.models.deepseek_v41.mono.gfx1250.kernels import topk as TK
 from atom.models.deepseek_v41.mono.gfx1250.kernels import engram as ES
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import PAYB
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import (CL, CTAS, KWOA, NWOA, QL, THREADS, handoff, i64, pf_rows, smem_layout, stage_A,
                          stage_C, stage_D, stage_E, stage_F_cluster, stage_kv, tp_allreduce)
 
@@ -467,6 +470,46 @@ ATT_POST, AMIX_POST, AMIX_L1, ASINK = 440, 444, 448, 452
 CRF_OFF = 1177600        # (B) plog: the compressor rows' new-key flags [parity][T] (past the router flags; site 2)
 
 
+PLOG_C1 = 1179648   # bytes of the c1 plog (buffers.py: G * NE * 4)
+
+
+class PMap(NamedTuple):
+    dstr: int      # bytes a parity of the MoE block (DNF)
+    pubf: int      # its stage_Apub flags' offset in the block
+    engp: int      # Engram gate partials
+    rfl: int       # router flags
+    crf: int       # compressor rows' new-key flags
+    tkg: int       # the top-k CTA's pick copies [parity][8 copies]
+    tkcs: int      # bytes a copy (NP picks x 16 B)
+    score_max: int  # end of the router score words [TR][RNE] x 8 B
+    end: int       # plog bytes this TR needs
+
+
+def plog_map(TR):
+    """(c2) The plog regions that depend on the build's rows TR, one formula for every TR (it returns the c1 offsets at TR = 6):
+    the per-parity MoE block (DNF: LL flags [0, 16384), the shared act words SHACT [TR][288] x 8 B, the stage_Apub flags at
+    pubf = max(36864, past the act words)), the regions after it (ENGP, RFL_OFF, CRF_OFF), which move up by the two parities'
+    growth, and the top-k CTA's pick copies (tkg: 8 copies x tkcs B a parity). The copies stay where c1 has them (plog 26624, in
+    the free gap below UGF 40960, so a c1 build keeps its addresses) while two parities of them fit that gap; past that they go
+    past the (shifted) CRF region, and the gap below UGF becomes the score words' room. TR <= 18 (the MoE flags nuni <= 6 TR
+    [18] x 8 B stay in their 16384 B)."""
+    assert TR <= 18
+    pubf = max(36864, -(-(MS.SHACT + TR * 288 * 8) // 4096) * 4096)
+    dstr = pubf + 4096
+    sh = 2 * (dstr - 40960)
+    tkcs = max(640, (-(-(TR * D.TOPK) // 8) * 8) * 16)
+    inplace = 16 * tkcs <= 40960 - 26624
+    tkg = 26624 if inplace else PLOG_C1 + sh
+    return PMap(dstr, pubf, ENGP + sh, FS.RFL_OFF + sh, CRF_OFF + sh, tkg, tkcs, FS.TKP_OFF if inplace else 40960,
+                PLOG_C1 + sh + (0 if inplace else 16 * tkcs))
+
+
+def plog_extra(T):
+    """(c2) Bytes the plog grows past its c1 size for a T-row step (buffers.py: allocated once at T_MAX; the widest build 18)."""
+    return plog_map(min(T, 18)).end - PLOG_C1
+
+
+
 
 @ASTRewriter.transform
 def target_layer(E, Ly):
@@ -533,6 +576,7 @@ def layer_part(E, Ly, part):
     FRONT_LDS_OFF LCB RECV_HALF), fp cnt scale tep rank TR NL moe_ids."""
     S = E["S"]
     fp, cnt, tep, rank, TR, NL = E["fp"], E["cnt"], E["tep"], E["rank"], E["TR"], E["NL"]
+    PM = plog_map(TR)   # (c2) the plog regions of this build's rows (the c1 offsets at TR = 6)
     fptr, ltab, cwith = S.fptr, S.ltab, S.cwith
     moe_ids = E["moe_ids"]
     DRS = E.get("DRS", False)            # (the draft segment: TRD rows, 128 experts top-3, the draft metadata)
@@ -619,7 +663,7 @@ def layer_part(E, Ly, part):
     RPC = Lx["RPC"]
     DCT = ((TR + RPC - 1) // RPC) * CL       # the D CTAs (row x key segment)
     if fx.const_expr(part != 0):   # (16-wave CTA) part 1: the routed down, every wave; part 2: its push .. the layer's end
-        mfl = plog(DNF) + i64(par) * 40960
+        mfl = plog(DNF) + i64(par) * PM.dstr
         shc, rr_, ss_ = MS.rslot(b)
         cdn = dict(t=t, b=b, w=w, l=l, sm=sm + FLO, rank=rank, recv=c["recv"], row=fx.min(rr_, fx.Int32(TR - 1)), mflag=mfl,
                    mtag=hx.epoch32(tep, Ly, 14), shact=mfl + i64(MS.SHACT), ids_lds=moe_ids == "ids",
@@ -662,7 +706,7 @@ def layer_part(E, Ly, part):
                                    anw=ltab(fp, Ly, "anw")(), x8a=c["x8"], xsa=c["xs"],
                                    engkv=fptr(fp, "engkv") + (lfl(S.ENG_ENTRY) & (Ly != fx.Int32(S.ENG_ROWS[0]))).select(
                                        fx.Int64(ES.T * ES.EN * 2), fx.Int64(0)), enggw=ltab(fp, Ly, "enggw")(), eng=lfl(128),
-                                   engp=plog(ENGP), engflag=engfl, engtag=engtg, **engtp(c["recv"], rank)), TR)
+                                   engp=plog(PM.engp), engflag=engfl, engtag=engtg, **engtp(c["recv"], rank)), TR)
             if hx.unlikely(lastL & (b < 16)):   # (c1 code size: the last layer only, off the hot path)
                 FS.xh_out(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, x1g=plog(X1A), part2=plog(P2A),
                                nw=ltab(fp, Ly, "anw")(), norm_eps=D.RMS_EPS, xh=XHP, pflag=apnfl, ptag=apntg), TR)
@@ -682,7 +726,7 @@ def layer_part(E, Ly, part):
     # ---- A: x from the TP2 owners (apflag), wqkv -> latents (A2 flags)
     keepA = lfl(8 | 128)   # indexer / Engram-next layers: the KV_C handoff (iq / iw partials -> iquant: index-internal, contract 6.4)
     # (fx-v3) the attention input x8 made once: CTAs 224..255 publish it (global + 32 LL flags), A reads it from global
-    pub = dict(pubflag=plog(DNF) + i64(par) * 40960 + i64(36864), pubtag=hx.epoch32(tep, Ly, 15))
+    pub = dict(pubflag=plog(DNF) + i64(par) * PM.dstr + i64(PM.pubf), pubtag=hx.epoch32(tep, Ly, 15))
     # (seam) stage A's x8 comes from the TP2 owners (un-normalized, ffn_post_owner): the publishers run only on the
     # indexer layers, for the normed axn of iw / the compressor GEMM (their pubflag)
     if fx.const_expr(not DRS):   # (c1 code size) no index publishers in the draft launch (lflags 0)
@@ -718,6 +762,12 @@ def layer_part(E, Ly, part):
     # ---- indexer layers: iq / iw / compressor GEMM, iquant / compressor rows, scorer + selection
     if fx.const_expr(not DRS):   # (c1 code size) the draft rows' lflags are 0: no index chain / KV_C handoff in the draft launch
         isidx = lfl(8)
+        # (c2) the TP payload [TR][20] f32 at LDS 0 is 80 TR B: past 512 B for TR > 6, so the index chain's stages (their LDS from
+        # the stage base on: iq / iw / the compressor GEMM / iquant / the compressor rows / the scorer / the selection) start
+        # at sm + PAYX; PAYX = 0 (the same IR, cxi is c, smx is sm) for TR <= 6
+        PAYX = PAYB(TR) - 512
+        cxi = cwith(c, sm=sm + PAYX) if PAYX else c
+        smx = (sm + PAYX) if PAYX else sm
         # (cold) the index chain and the Engram stages: unlikely, so block placement moves them past the layer loop's
         # hot path (the plain layers' C runs straight into D instead of jumping over ~8.7K instructions)
         if hx.unlikely(isidx):
@@ -735,11 +785,11 @@ def layer_part(E, Ly, part):
             if newA:
                 hx.wait_flags(pub["pubflag"], 32, pub["pubtag"], ll_w, ll_l, 9)
             hx.bar()
-            ci = cwith(c, iqw=ltab(fp, Ly, "iqw")(), iqws=ltab(fp, Ly, "iqws")(), iww=ltab(fp, Ly, "iww")(),
+            ci = cwith(cxi, iqw=ltab(fp, Ly, "iqw")(), iqws=ltab(fp, Ly, "iqws")(), iww=ltab(fp, Ly, "iww")(),
                        iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), axn=fptr(fp, "axn"))
             # (P2) a REINDEX layer: waves 6 / 7 (idle through iq / iw) put the scorer's first page batch in LDS now
             if ((ltab(fp, Ly, "lflags")() & fx.Int64(64)) != fx.Int64(0)) & (w >= 6):
-                SC.rx_prefill(cwith(c, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
+                SC.rx_prefill(cwith(cxi, ibound=ltab(fp, Ly, "ibound")(), ibat=ltab(fp, Ly, "ibat")(), icand=ltab(fp, Ly, "icand")(),
                                     btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
                                     irpp=fx.Int32(ltab(fp, Ly, "irpp")())))
             IS.stage_iq(ci)
@@ -749,10 +799,10 @@ def layer_part(E, Ly, part):
             r1 = (lfl1 & fx.Int64(4)) != fx.Int64(0)
             if hascomp:
                 if fx.const_expr(Lx["MT"] == 1):   # (cgk) c1: the K slice over waves 4..7, the 4 partials summed in K order in LDS
-                    CS.stage_cgemm_split(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
+                    CS.stage_cgemm_split(cwith(cxi, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1,
                                          hx.epoch32(tep, Ly, 6))
                 else:
-                    CS.stage_cgemm(cwith(c, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
+                    CS.stage_cgemm(cwith(cxi, cwkv=ltab(fp, Ly, "cwkv")(), axn=fptr(fp, "axn"), cpart=fptr(fp, "cpart")), r1)
                 if fx.const_expr(Lx["MT"] == 1):   # (c1) the GEMM's wave counts itself (KV_CG): only the compressor rows wait
                     if w == CS.CG_WAVE:
                         hx.wait_storecnt0()
@@ -792,15 +842,15 @@ def layer_part(E, Ly, part):
                 # acquire a wave were +0.8 / +0.7 us at the scorer (ktrace L24-36). (C3) FULL the same
                 if b < NIQC:
                     IQ_LFLAG = 508
-                    assert TR * 20 * 4 <= IQ_LCNT
+                    assert TR * 20 * 4 <= IQ_LCNT + PAYX   # (c2) the counters sit just below sm + PAYB; payload 80 TR B
                     iqtag = hx.epoch32(tep, Ly, 2)
                     if (w == 3) & (l == 0):
                         hx.wait_count(lc + i64(LY.KV_C), fx.Int32(KVC_WAVES), 4)
-                        hx.lstore(sm + IQ_LCNT, fx.Int32(0), scope="workgroup")
-                        hx.lstore(sm + IQ_LFLAG, iqtag, scope="workgroup")
+                        hx.lstore(smx + IQ_LCNT, fx.Int32(0), scope="workgroup")
+                        hx.lstore(smx + IQ_LFLAG, iqtag, scope="workgroup")
                     if (w < IQW) & (b * IQW + w < TR * IS.HEADS):
                         if l == 0:
-                            hx.wait_lds_tag(sm + IQ_LFLAG, iqtag)
+                            hx.wait_lds_tag(smx + IQ_LFLAG, iqtag)
             else:
                 hx.wait_storecnt0()
                 hx.bar()
@@ -810,13 +860,13 @@ def layer_part(E, Ly, part):
                     if t == 0:
                         hx.wait_count(lc + i64(LY.KV_C), CTAS, 4)
                     hx.bar()
-            IS.stage_iquant(cwith(c, iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), iq_out=fptr(fp, "iq_out"),
+            IS.stage_iquant(cwith(cxi, iq=fptr(fp, "iq"), iwp=fptr(fp, "iwp"), iq_out=fptr(fp, "iq_out"),
                                   iqs_out=fptr(fp, "iqs_out"), iw_out=fptr(fp, "iw_out")))
             if fx.const_expr(Lx["MT"] == 1 and not DRS):   # (c1) the CTA's last iquant wave counts the CTA
                 if (w < IQW) & (b * IQW + w < TR * IS.HEADS):
                     hx.wait_storecnt0()
                     if l == 0:
-                        if hx.latomic_add_i32_rtn(sm + IQ_LCNT, 1) == fx.min(fx.Int32(IQW), fx.Int32(TR * IS.HEADS) - b * IQW) - 1:
+                        if hx.latomic_add_i32_rtn(smx + IQ_LCNT, 1) == fx.min(fx.Int32(IQW), fx.Int32(TR * IS.HEADS) - b * IQW) - 1:
                             hx.atomic_add(lc + i64(LY.IQ_DONE), 1)
             else:
                 if b < NIQC:   # (R4) this CTA's query rows out: counted (IQ_DONE)
@@ -834,7 +884,7 @@ def layer_part(E, Ly, part):
                 bme = TK.wave_max((lge < TR).select(hx.gload(ltab(fp, Ly, "ibound")() + i64(fx.min(lge, fx.Int32(TR - 1))) * 4, fx.Int32), fx.Int32(0)))
                 early = (((lfl2 & fx.Int64(2)) != fx.Int64(0)) & ((lfl2 & fx.Int64(64)) == fx.Int64(0))
                          & (ltab(fp, Ly, "ibat")() != fx.Int64(0)) & (bme > fx.Int32(SC.GROUPED_MIN_BOUND)))
-            crf = plog(CRF_OFF) + i64(par) * 512
+            crf = plog(PM.crf) + i64(par) * 512
             crtag = hx.epoch32(tep, Ly, 2)
             # (R4) the scorer waits for the iquant CTAs alone (IQ_DONE) when no compressor row of this step is on its way to
             # it: the grouped path (`early`, its last-column tasks wait for the rows' flags) or no compressor; else the
@@ -842,7 +892,7 @@ def layer_part(E, Ly, part):
             iqonly = early | ((lfl2 & fx.Int64(2)) == fx.Int64(0))
             if (lfl2 & fx.Int64(2)) != fx.Int64(0):
                 r1b = (lfl2 & fx.Int64(4)) != fx.Int64(0)
-                cc = cwith(c, cpart=fptr(fp, "cpart"), cnw=ltab(fp, Ly, "cnw")(), cape=ltab(fp, Ly, "cape")(),
+                cc = cwith(cxi, cpart=fptr(fp, "cpart"), cnw=ltab(fp, Ly, "cnw")(), cape=ltab(fp, Ly, "cape")(),
                            cwk=ltab(fp, Ly, "cwk")(), cknw=ltab(fp, Ly, "cknw")(), cplan=ltab(fp, Ly, "cplan")(),
                            wplan=ltab(fp, Ly, "wplan")(), ccap=fx.Int32(ltab(fp, Ly, "ccap")()), wcap=fx.Int32(ltab(fp, Ly, "wcap")()),
                            cmain=fx.Int32(ltab(fp, Ly, "cmain")()), crpp=fx.Int32(ltab(fp, Ly, "crpp")()),
@@ -863,7 +913,7 @@ def layer_part(E, Ly, part):
             if ltab(fp, Ly, "ibat")() == fx.Int64(0):   # (no scorer: the INDEX_QUANT handoff here; else inside the scorer)
                 handoff(lc + i64(LY.INDEX_QUANT), t, True)
             if ltab(fp, Ly, "ibat")() != fx.Int64(0):
-                cs_ = cwith(c, ibat=ltab(fp, Ly, "ibat")(), ibound=ltab(fp, Ly, "ibound")(), iplane=ltab(fp, Ly, "iplane")(),
+                cs_ = cwith(cxi, ibat=ltab(fp, Ly, "ibat")(), ibound=ltab(fp, Ly, "ibound")(), iplane=ltab(fp, Ly, "iplane")(),
                             irpp=fx.Int32(ltab(fp, Ly, "irpp")()), btab=ltab(fp, Ly, "btab")(), bstride=fx.Int32(ltab(fp, Ly, "bstride")()),
                             ilog=ltab(fp, Ly, "ilog")(), ilw=fx.Int32(ltab(fp, Ly, "ilw")()), isel=ltab(fp, Ly, "isel")(),
                             irow=ltab(fp, Ly, "irow")(), cprow=fx.Int32(ltab(fp, Ly, "cprow")()), imain=fx.Int32(ltab(fp, Ly, "imain")()),
@@ -1045,12 +1095,12 @@ def layer_part(E, Ly, part):
                 FS.mix_owner_g(dict(t=tqa, b=ob, fnh=ltab(fp, Lp, "afnh")(), fnl=ltab(fp, Lp, "afnl")(), Rq=fptr(fp, "aRout"),
                                     part2=plog(P2A), cnt2=lc + i64(AMIX_POST)), TR)
         if (b >= FS.ASK0) & (b < FS.ASK0 + FS.NL1):
-            FS.mix_l1(dict(t=tqa, part2=plog(P2A), part3=plog(P3A), cnt2=lc + i64(AMIX_POST), cnt3=lc + i64(AMIX_L1)), b - FS.ASK0)
+            FS.mix_l1(dict(t=tqa, part2=plog(P2A), part3=plog(P3A), cnt2=lc + i64(AMIX_POST), cnt3=lc + i64(AMIX_L1), TR=TR), b - FS.ASK0)
             if b == FS.ASK0 + FS.NL1 - 1:
                 FS.sinkhorn2(dict(t=tqa, w=tqa // 32, l=tqa % 32, sm=sm + FLO + 160000, part3=plog(P3A),
                                   hsc=ltab(fp, Lp, "ahsc")(), hbs=ltab(fp, Lp, "ahbs")(), npre=fptr(fp, "anpre"),
                                   npost=fptr(fp, "anpost"), ncomb=fptr(fp, "ancomb"), rms_eps=D.RMS_EPS, hc_eps=1e-6,
-                                  cnt3=lc + i64(AMIX_L1), done=lc + i64(ASINK)))
+                                  cnt3=lc + i64(AMIX_L1), done=lc + i64(ASINK), TR=TR))
 
     # (tapd) the previous layer's draft context tap (its output aRout, read before this layer's attention post rewrites it)
     # on CTAs RCTA0 .. RCTA0 + 3 (router CTAs: idle from here to their router's gate rows), past its 160 owners' apflags
@@ -1117,7 +1167,7 @@ def layer_part(E, Ly, part):
                           x8pub=lc + i64(LY.X8_PUB), x8n=FS.CL, x1g=plog(X1F), nw=ltab(fp, Ly, "nw")(),
                           postcnt=lc + i64(LY.FFN_POST), norm_eps=D.RMS_EPS, scores=fptr(fp, "plog"),
                           tag=hx.epoch32(tep, Ly, 1), gate_pre=True, ne=RNE, **fpf,
-                          **(dict(rflag=plog(FS.RFL_OFF) + i64(par) * 1024) if FS.RFLAG and not RTK else {})), TR)
+                          **(dict(rflag=plog(PM.rfl) + i64(par) * 1024) if FS.RFLAG and not RTK else {})), TR)
     S.iprefetch(28, nl=31)
     # (mixr2) the FFN mix partials (one call site): the owners but the x8 publishers (b % NRC == 0 below SC0) and the shared
     # CTAs (SC0 ..), and for those, router CTAs RCTA0 .. RCTA0 + MXP + NSC - 1 after their router -- all from the owners'
@@ -1147,12 +1197,12 @@ def layer_part(E, Ly, part):
         if hx.unlikely(b % 16 == 0):
             hx.code_prefetch_from(hx.opaque_v(fx.thread_idx.x), fptr(fp, "cyc") + i64(CODE_END_OFF + 24),
                                   fptr(fp, "cyc") + i64(CODE_END_OFF), 96)
-    mfl = plog(DNF) + i64(par) * 40960
+    mfl = plog(DNF) + i64(par) * PM.dstr
     cr = dict(t=t, b=b, w=w, l=l, sm=sm + FLO, rank=rank, recv=c["recv"], mflag=mfl, mtag=hx.epoch32(tep, Ly, 14),
               shact=mfl + i64(MS.SHACT), ids_lds=moe_ids == "ids", ids=fptr(fp, moe_ids), ktop=RTOPK,
               w13=ltab(fp, Ly, "mw13")(), s13=ltab(fp, Ly, "ms13")(), w2=ltab(fp, Ly, "mw2")(), s2=ltab(fp, Ly, "ms2")(),
               shplane=ltab(fp, Ly, "shplane")(), mid8=fptr(fp, "mid8"), midc=fptr(fp, "midc"), nw=ltab(fp, Ly, "nw")(),
-              x1g=plog(X1F), part2=plog(P2F), norm_eps=D.RMS_EPS,
+              x1g=plog(X1F), part2=plog(P2F), norm_eps=D.RMS_EPS, TR=TR,
               NP=TR * RTOPK, topk=RTOPK, wts=fptr(fp, "wts"), wts_lds=True, x8=fptr(fp, "fx8"), xs=fptr(fp, "fxs"),
               xflag=plog(V3F0 + F_X[0]) + i64(par) * 4096, xtag=hx.epoch32(tep, Ly, F_X[1]), **fpf)
     S.iprefetch(16, nl=31)
@@ -1166,13 +1216,13 @@ def layer_part(E, Ly, part):
             MS.x8_pub(cr, jsh, jsh)   # from here (x8_self: every row already in LDS)
         MS.shared_ug(cr, b - MS.SC0, TR)
         if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
-            FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1)),
+            FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1), TR=TR),
                       b - (MS.SC0 + 6))
             if b == MS.SC0 + 6 + FS.NL1 - 1:
                 FS.sinkhorn2(dict(t=t, w=w, l=l, sm=sm + FLO + 160000, part3=plog(P3F), hsc=ltab(fp, Ly, "hsc")(),
                                   hbs=ltab(fp, Ly, "hbs")(), npre=fptr(fp, "npre"), npost=fptr(fp, "npost"),
                                   ncomb=fptr(fp, "ncomb"), rms_eps=D.RMS_EPS, hc_eps=1e-6,
-                                  cnt3=lc + i64(LY.MIX_L1), done=lc + i64(LY.SINK_DONE)))
+                                  cnt3=lc + i64(LY.MIX_L1), done=lc + i64(LY.SINK_DONE), TR=TR))
     else:
         crr = dict(cr, row=fx.min(rr_, fx.Int32(TR - 1)))
         if rr_ < TR:
@@ -1189,12 +1239,11 @@ def layer_part(E, Ly, part):
         # score reads / selection of its own) -- the same picks, weights and counts (bit for bit). Single-GPU fixture
         # (CT_RTOPK 11-23, NOPSEP cold I$): the UG entry, latest CTA, -2.4 us a layer.
         if fx.const_expr(RTK):
-            assert TR * RNE * 8 <= FS.TKP_OFF and TR * RTOPK * 16 <= 1024
+            assert TR * RNE * 8 <= PM.score_max
             hx.bar()
             MS.union_init(crr)
             hx.bar()
-            tkp = plog(FS.TKP_OFF) + i64(par) * 1024
-            tkg = plog(26624) + i64(par) * 5120   # (tkgrp) 8 copies x 640 B a parity (free up to UGF 40960)
+            tkg = plog(PM.tkg) + i64(par) * (8 * PM.tkcs)   # (tkgrp) 8 copies x tkcs B (c1: 640) a parity (plog_map)
             if b == FS.TKCTA:
                 tkb = [hx.gload(ltab(fp, Ly, "gbias")() + i64(l + 32 * i) * 4, fx.Float32) for i in range(RNE // 32)]
                 FS.topk_v3(dict(t=t, b=b, w=w, l=l, sm=sm + FLO, scores=fptr(fp, "plog"), gbias=ltab(fp, Ly, "gbias")(),
@@ -1209,16 +1258,16 @@ def layer_part(E, Ly, part):
                         pc_ = fx.min(pi_, fx.Int32(NPK - 1))
                         pv_ = fx.Vector.from_elements([hx.lload(sm + FLO + MS.O_PID + pc_ * 4, fx.Int32), tg_,
                                                        hx.lload(sm + FLO + MS.O_WTS + pc_ * 4, fx.Int32), tg_], fx.Int32)
-                        hx.gstore_b128_dev(tkg + i64(w * 640) + i64(pi_) * 16, pv_)
+                        hx.gstore_b128_dev(tkg + i64(w * PM.tkcs) + i64(pi_) * 16, pv_)
             else:
-                FS.topk_take(dict(w=w, l=l, sm=sm + FLO, tkpub=tkg + i64((b % 8) * 640), tag=hx.epoch32(tep, Ly, 1)), TR * RTOPK, MS.O_PID, MS.O_WTS)   # (tkgrp) copy b % 8
+                FS.topk_take(dict(w=w, l=l, sm=sm + FLO, tkpub=tkg + i64((b % 8) * PM.tkcs), tag=hx.epoch32(tep, Ly, 1)), TR * RTOPK, MS.O_PID, MS.O_WTS)   # (tkgrp) copy b % 8
         else:
             tkb = [hx.gload(ltab(fp, Ly, "gbias")() + i64(l + 32 * i) * 4, fx.Float32) for i in range(RNE // 32)]   # (before the scores)
             if fx.const_expr(moe_ids == "ids"):
                 hx.bar()
                 MS.union_init(crr)
             if fx.const_expr(FS.RFLAG):   # every router CTA's scores landed (wave 0: the NRC flags)
-                hx.wait_flags(plog(FS.RFL_OFF) + i64(par) * 1024, FS.NRC, hx.epoch32(tep, Ly, 1), w, l, 12, backoff=True)
+                hx.wait_flags(plog(PM.rfl) + i64(par) * 1024, FS.NRC, hx.epoch32(tep, Ly, 1), w, l, 12, backoff=True)
             if fx.const_expr((moe_ids == "ids") or FS.RFLAG):
                 hx.bar()
             FS.topk_v3(dict(t=t, b=b, w=w, l=l, sm=sm + FLO, scores=fptr(fp, "plog"), gbias=ltab(fp, Ly, "gbias")(),

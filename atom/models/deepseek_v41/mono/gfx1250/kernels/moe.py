@@ -38,6 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import moe_plan as MP
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, e8m0_of, handoff, inv_pow2, rsq
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import PASSES, X8LS as X8LS_FN
 
 H, I, TOPK, NE, CTAS = D.HID, D.MOE_I, D.TOPK, D.EXPERTS, D.CTAS
 UGU, NUG, DNU, NDN = 160, 18, 5, 320
@@ -206,7 +207,7 @@ def ldb_x(c, row, ks, l):
         p = c["sm"] + X8LO + row * H + ks * 128 + (l // 16) * 16
         parts = [hx.lload(p + cc * 32, I32, 4, align=16) for cc in range(4)]
         return (fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32),
-                hx.lload(c["sm"] + X8LS + row * (H // 32) + ks * 4, I32))
+                hx.lload(c["sm"] + X8LS_FN(c.get("TR", 6)) + row * (H // 32) + ks * 4, I32))
     return ldb_g(c["x8"] + i64(row) * H, c["xs"] + i64(row) * (H // 32), ks, l)
 
 
@@ -1122,6 +1123,7 @@ def rslot(b):
 def f0_row(c, r):
     """This CTA's LDS x8 (row 0) = MXFP8 of bf(x1[r] rstd nw) (x8_self's arithmetic, one row)."""
     t, w, l, sm = c["t"], c["w"], c["l"], c["sm"]
+    X8LS_ = X8LS_FN(c.get("TR", 6))   # (c2) the codes / rstd past TR rows of x8 (c1: 250720)
     NV = [hx.gload(c["nw"] + i64(fx.min(t, I32(159)) * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
     hx.wait_flags(c["pflag"], 160, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
@@ -1133,10 +1135,10 @@ def f0_row(c, r):
         for o in range_constexpr(5):
             s = s + s.shuffle_xor(16 >> o, 32)
         if l == 0:
-            hx.lstore(sm + X8LS + 1024, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+            hx.lstore(sm + X8LS_ + 1024, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     if t < 160:
-        rs = hx.lload(sm + X8LS + 1024, F32)
+        rs = hx.lload(sm + X8LS_ + 1024, F32)
         xv = [hx.gload(c["x1g"] + i64(r * H + t * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
         vals = [bf((xv[h][e].to(F32) * rs) * NV[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
         am = F32(0.0)
@@ -1146,9 +1148,8 @@ def f0_row(c, r):
         words = q8words(vals, inv_pow2(code))
         hx.lstore(sm + X8LO + t * 32, fx.Vector.from_elements(words[:4], I32), align=16)
         hx.lstore(sm + X8LO + t * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-        hx.lstore(sm + X8LS + t, code.to(fx.Int8))
+        hx.lstore(sm + X8LS_ + t, code.to(fx.Int8))
     hx.bar()
-
 
 
 @ASTRewriter.transform
@@ -1168,7 +1169,6 @@ def lda8_l(u, l):
     p = u + l * 64
     return (hx.lload(p, I32, 4, align=16), hx.lload(p + 16, I32, 4, align=16), hx.lload(p + 32, I32, 4, align=16),
             hx.lload(p + 48, I32, 4, align=16), hx.lload(u + 2048 + l * 4, I32))
-
 
 
 def pick_id(c, k):
@@ -1353,7 +1353,7 @@ def shared_ug(c, j, TR):
     rows, K steps 5 w .. 5 w + 4 a wave (each tile's 5-WMMA chain as before), the 8 wave partials summed in wave order
     (LDS), wave q the epilogue of tile q: silu_clamp (bf16-rounded) of token l's 8 cols -> 4 bf16 pair LL words
     c["shact"] [l][4 tp ..] (lanes l < TR). The down's shared wave makes the MXFP8 MID row from them (sh_act_q8)."""
-    assert SHACT + TR * 288 * 8 <= 36864   # (below the stage_Apub flags of the same 40 KB half, step.pub)
+    # (the shared act words [TR][288] x 8 B end below the stage_Apub flags of the same parity block: step.plog_map's pubf)
     w, l, sm = c["w"], c["l"], c["sm"]
     tl = l % 16
     rowx = fx.min(tl, I32(TR - 1))
@@ -1403,7 +1403,7 @@ def shared_ug(c, j, TR):
             p = sm + X8LO + rowx * H + (ks0 + kk) * 128 + (l // 16) * 16
             parts = [hx.lload(p + cc * 32, I32, 4, align=16) for cc in range(4)]
             bq = fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32)
-            bs = hx.lload(sm + X8LS + rowx * (H // 32) + (ks0 + kk) * 4, I32)
+            bs = hx.lload(sm + X8LS_FN(TR) + rowx * (H // 32) + (ks0 + kk) * 4, I32)
         acc = [wmma_fp8(avec8(ra[q]), ra[q][4], bq, bs, acc[q]) for q in range(SMX)]
     hx.bar()
     for q in range_constexpr(SMX):
@@ -1529,24 +1529,28 @@ def x8_pub(c, r, lr=0):
     """CTA (r, 0), or a shared CTA (x8_self: every row, LDS row lr = r): its LDS x8 row lr -> the global x8 row r
     (fx8 / fxs) + the row's LL flag (the union UG's B rows)."""
     t = c["t"]
+    X8LS_ = X8LS_FN(c.get("TR", 6))   # (c2) the codes' LDS offset (c1: 250720)
     if t < 160:
         v0 = hx.lload(c["sm"] + X8LO + lr * H + t * 32, I32, 4, align=16)
         v1 = hx.lload(c["sm"] + X8LO + lr * H + t * 32 + 16, I32, 4, align=16)
         hx.stx_dev(c["x8"] + i64(r * H + t * 32), v0)
         hx.stx_dev(c["x8"] + i64(r * H + t * 32 + 16), v1)
     if t < 40:   # the 160 codes as 40 words
-        hx.stx_dev(c["xs"] + i64(r * (H // 32) + t * 4), hx.lload(c["sm"] + X8LS + lr * (H // 32) + t * 4, I32))
+        hx.stx_dev(c["xs"] + i64(r * (H // 32) + t * 4), hx.lload(c["sm"] + X8LS_ + lr * (H // 32) + t * 4, I32))
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
         hx.put(c["xflag"] + i64(r) * 8, I32(0), c["xtag"])
 
 
+UDIR_NP_MAX = 96   # (c2) picks of the step (c1: 64): three 32-lane pick chunks
+
+
 def udir_ok(TR, NP):
     """(c1) the union read straight from the top-k's counts / picks (no moe_union, no sorted lists): every expert has
-    <= TR <= MAXTOK picks (no overflow chunk), the picks fit two lane chunks, and a wave >= TR is idle in the top-k
-    (it waits the x8 row flags there)."""
-    return TR <= MAXTOK and TR < 8 and NP <= 64
+    <= TR <= MAXTOK picks (no overflow chunk), the picks fit two (c2: three) lane chunks, and a wave >= TR (c2: the top-k's
+    second pass included) is idle in the top-k (it waits the x8 row flags there)."""
+    return TR <= MAXTOK and TR < 8 * PASSES(TR) and NP <= UDIR_NP_MAX   # (c2) TR < 8 for one pass (c1), < 16 for two; NP <= 64 -> 96
 
 
 def uni_masks(c):
@@ -1592,15 +1596,24 @@ def uni_pick(c, e, pid, TR):
         n = n + popc(m)
     pk = I32(0)
     p0 = I32(0)
+    K = len(mm)
     for j in range_constexpr(min(TR, MAXTOK)):   # (an expert has <= TR picks: one a row)
-        pj = I32(0)
-        if len(mm) == 1:
-            pj = popc((mm[0] & (I32(0) - mm[0])) - 1)
-            mm = [mm[0] & (mm[0] - 1)]
-        else:
-            a0 = mm[0] != 0
-            pj = a0.select(popc((mm[0] & (I32(0) - mm[0])) - 1), 32 + popc((mm[1] & (I32(0) - mm[1])) - 1))
-            mm = [a0.select(mm[0] & (mm[0] - 1), mm[0]), a0.select(mm[1], mm[1] & (mm[1] - 1))]
+        # (c2) one path for any number of 32-lane pick chunks: the lowest set pick over the chunks (an earlier chunk's if it is
+        # not empty, else the next), then its chunk's lowest bit cleared (a chunk is cleared if every chunk before it is empty).
+        # One chunk: the plain lowest bit; two chunks: the c1 code, op for op.
+        nz = [m != 0 for m in mm[:-1]]
+        lows = [(32 * k + popc((mm[k] & (I32(0) - mm[k])) - 1)) if k else popc((mm[k] & (I32(0) - mm[k])) - 1) for k in range(K)]
+        pj = lows[K - 1]
+        for k_ in range_constexpr(K - 1):
+            k = K - 2 - k_
+            pj = nz[k].select(lows[k], pj)
+        nmm = [nz[0].select(mm[0] & (mm[0] - 1), mm[0]) if K > 1 else mm[0] & (mm[0] - 1)]
+        before = nz[0] if K > 1 else None
+        for k in range_constexpr(1, K):
+            nmm.append(before.select(mm[k], mm[k] & (mm[k] - 1)))
+            if k + 1 < K:
+                before = before | nz[k]
+        mm = nmm
         if j == 0:
             p0 = pj
         pk = (tl == j).select(pj, pk)

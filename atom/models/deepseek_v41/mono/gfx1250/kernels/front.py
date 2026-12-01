@@ -37,6 +37,8 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import engram as ES
 from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF   # (x8pre) the head's MXFP8 quantization of xh
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, cluster_sync, e8m0_of, inv_pow2, pack4, rsq, to_e4m3
 from atom.models.deepseek_v41.mono.gfx1250.kernels.moe import sched_barrier, union_count
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, TGx, rowoff
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import X8LS as X8LS_FN
 
 T, H, NG, TG, CL, NE, TOPK = D.T_MAX, D.HID, 6, 8, D.CL, D.EXPERTS, D.TOPK
 
@@ -832,44 +834,44 @@ def topk_v3(c, TR, pid_off, wts_off, write_ids):
     NE_ = c.get("ne", NE)
     NI_ = NE_ // 32
     TOPK_ = c.get("ktop", TOPK)
-    if w < TR:
-        row = w
-        bias = c["bias"] if "bias" in c else [hx.gload(c["gbias"] + i64(l + 32 * i) * 4, F32) for i in range(NI_)]
-        ipf(16, nl=31)   # (the top-k and the union after it)
-        sw = scores_batch(c["scores"] + i64(row * NE_ + l) * 8, c["tag"], NI_)
-        ks = []
-        for i in range_constexpr(NI_):
-            sc = sw[i].bitcast(F32)
-            u = (sc + bias[i]).bitcast(I32)
-            ks.append((((u >> 31) != 0).select(u ^ I32(0x7FFFFFFF), u), I32(NE_ - 1) - (l + 32 * i), sc))
-        lst = _sort_desc64(ks)[:TOPK_]
-        wl = F32(0.0)
-        sel = I32(0)
-        psc = F32(0.0)
-        for r in range_constexpr(TOPK_):
-            h0 = lst[0]
-            bk = _wmax64(h0)
-            win = _k64(h0[0], h0[1]) == _k64(bk[0], bk[1])
-            wl = wl + win.select(h0[2], F32(0.0))   # (the lane's own picks in pick order: topk_v2's sum order)
-            sel = (l == r).select(I32(NE_ - 1) - bk[1], sel)
-            psc = (l == r).select(bk[2], psc)
-            n = TOPK_ - r - 1   # entries a lane may still need (TOPK_ <= NI_: 6 of 12, the draft's 3 of 4)
-            lst = [tuple(win.select(lst[j + 1][q], lst[j][q]) for q in range(3)) for j in range(n)]
-        for o in range_constexpr(5):
-            if fx.const_expr(o < 4):
-                wl = wl + xdpp(wl.bitcast(I32), 8 >> o).bitcast(F32)
-            else:
-                wl = wl + shx(wl.bitcast(I32), 16).bitcast(F32)
-        if l < TOPK_:
-            wfin = psc * frcp(fx.max(wl, F32(1e-20))) * F32(1.5)
-            if fx.const_expr("tkpub" in c):   # (rtk) the top-k CTA: pick (row, l) -> one 16-byte pair of LL words
-                hx.put2(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
-            hx.lstore(sm + wts_off + (row * TOPK_ + l) * 4, wfin)
-            if fx.const_expr(write_ids):
-                hx.lstore(sm + pid_off + (row * TOPK_ + l) * 4, sel)
-            if fx.const_expr("ucnt" in c):   # (the union's lists initialized before: moe.union_init)
-                union_count(sm, row * TOPK_ + l, sel)
-
+    for p_ in range_constexpr(PASSES(TR)):   # (c2) row = w + 8 p_: the second pass (TR > 8) on waves w < TR - 8; one pass: as c1
+        row = rowoff(w, p_)
+        if row < TR:
+            bias = c["bias"] if "bias" in c else [hx.gload(c["gbias"] + i64(l + 32 * i) * 4, F32) for i in range(NI_)]
+            ipf(16, nl=31)   # (the top-k and the union after it)
+            sw = scores_batch(c["scores"] + i64(row * NE_ + l) * 8, c["tag"], NI_)
+            ks = []
+            for i in range_constexpr(NI_):
+                sc = sw[i].bitcast(F32)
+                u = (sc + bias[i]).bitcast(I32)
+                ks.append((((u >> 31) != 0).select(u ^ I32(0x7FFFFFFF), u), I32(NE_ - 1) - (l + 32 * i), sc))
+            lst = _sort_desc64(ks)[:TOPK_]
+            wl = F32(0.0)
+            sel = I32(0)
+            psc = F32(0.0)
+            for r in range_constexpr(TOPK_):
+                h0 = lst[0]
+                bk = _wmax64(h0)
+                win = _k64(h0[0], h0[1]) == _k64(bk[0], bk[1])
+                wl = wl + win.select(h0[2], F32(0.0))   # (the lane's own picks in pick order: topk_v2's sum order)
+                sel = (l == r).select(I32(NE_ - 1) - bk[1], sel)
+                psc = (l == r).select(bk[2], psc)
+                n = TOPK_ - r - 1   # entries a lane may still need (TOPK_ <= NI_: 6 of 12, the draft's 3 of 4)
+                lst = [tuple(win.select(lst[j + 1][q], lst[j][q]) for q in range(3)) for j in range(n)]
+            for o in range_constexpr(5):
+                if fx.const_expr(o < 4):
+                    wl = wl + xdpp(wl.bitcast(I32), 8 >> o).bitcast(F32)
+                else:
+                    wl = wl + shx(wl.bitcast(I32), 16).bitcast(F32)
+            if l < TOPK_:
+                wfin = psc * frcp(fx.max(wl, F32(1e-20))) * F32(1.5)
+                if fx.const_expr("tkpub" in c):   # (rtk) the top-k CTA: pick (row, l) -> one 16-byte pair of LL words
+                    hx.put2(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
+                hx.lstore(sm + wts_off + (row * TOPK_ + l) * 4, wfin)
+                if fx.const_expr(write_ids):
+                    hx.lstore(sm + pid_off + (row * TOPK_ + l) * 4, sel)
+                if fx.const_expr("ucnt" in c):   # (the union's lists initialized before: moe.union_init)
+                    union_count(sm, row * TOPK_ + l, sel)
 
 
 @ASTRewriter.transform
@@ -932,6 +934,17 @@ NOWN = 160              # the column owners
 RQO = 140000            # LDS: the owner's R'' [TR][4][20] f32 (past the router's LDS: the router CTAs run their mix after it)
 
 
+def KVO(TR):
+    """ffn_post_owner's LDS: the Engram value row (bf16 a thread) past the gate words [TGx(TR) rows][4] f32 at 6144."""
+    return 6144 + 16 * TGx(TR)
+
+
+def BQ(TR):
+    """ffn_post_owner's LDS: the bf16 row tile's offset past the R'' tile [TR][4][OC] f32 (c1: 4384; below it the tile
+    of 8 rows is 4096 B)."""
+    return 4384 if TR <= 8 else TR * 512 + 288
+
+
 def _demb_col(c, r, cc):
     """(plain: no control flow) the draft entry's block row r, col cc (f32): the anchor token's embedding at block
     position r % W = 0, else the noise row (draft_ctx.stage_block_state's R_h)."""
@@ -962,13 +975,13 @@ def post_loads(c, TR):
 
 
 @ASTRewriter.transform
-def ffn_post_owner(c, TR):
+def _post_body(c, TR, p):
     """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
     demb (the block width W), aid, emb, noise in place of y / R / pre / post / comb)."""
     t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
     col0 = b * OC
-    live = t < TR * OC
-    r = fx.min(t // OC, I32(TR - 1))
+    live = (t if p == 0 else t + 256 * p) < TR * OC   # (row 8 p + t // OC < TR; OC = 32: 8 rows a pass)
+    r = fx.min(rowoff(t // OC, p), I32(TR - 1))
     cc = col0 + t % OC
     if fx.const_expr("demb" in c):
         # the draft entry (no layer before it): row r's block state as draft_ctx.stage_block_state defines it -- R_h = the
@@ -984,7 +997,7 @@ def ffn_post_owner(c, TR):
             x = hx.lload(c["ylds"] + (r * OC + t % OC) * 2, BF16).to(F32)
         else:
             x = hx.gload(c["y"] + i64(r * H + cc) * 2, BF16).to(F32)
-        if fx.const_expr("pld" in c):   # (tpov1) issued before the TP poll by post_loads (the same loads)
+        if fx.const_expr("pld" in c and p == 0):   # (tpov1) issued before the TP poll by post_loads (the same loads)
             f, q, pp, cm = c["pld"]
         else:
             f, q, pp, cm = _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
@@ -1001,7 +1014,7 @@ def ffn_post_owner(c, TR):
             if fx.const_expr("erecv" in c):
                 # (engtp) the columns of another rank's shard from its pushes (engram.eng_fetch); the value -> LDS
                 kve = ES.eng_fetch(c, b, r, cc, kvv)
-                hx.lstore(sm + 6272 + t * 2, kve[4].to(BF16))   # (bf16-exact; ends below Y2L)
+                hx.lstore(sm + KVO(TR) + t * 2, kve[4].to(BF16))   # (bf16-exact; ends below Y2L)
             else:
                 kve = kvv
             gw = [hx.gload(c["enggw"] + i64(h * H + cc) * 4, F32) for h in range(4)]
@@ -1010,19 +1023,19 @@ def ffn_post_owner(c, TR):
                 pr += [rq[j] * rq[j], kve[j] * kve[j], rq[j] * gw[j] * kve[j]]
             for o in range_constexpr(5):
                 pr = [v + v.shuffle_xor(16 >> o, 32) for v in pr]
-            if (w < TR) & (l == 0):
+            if (rowoff(w, p) < TR) & (l == 0):
                 for k in range_constexpr(3):
-                    hx.stx_dev(c["engp"] + i64((b * 8 + w) * 16 + 4 * k) * 4, fx.Vector.from_elements(pr[4 * k:4 * k + 4], F32))
+                    hx.stx_dev(c["engp"] + i64((b * MRW(TR) + rowoff(w, p)) * 16 + 4 * k) * 4, fx.Vector.from_elements(pr[4 * k:4 * k + 4], F32))
             hx.wait_storecnt0()
             hx.bar()
             if t == 0:
                 hx.put(c["engflag"] + i64(b) * 8, I32(0), c["engtag"])
             hx.wait_flags(c["engflag"], NOWN, c["engtag"], w, l, 13)
             hx.bar()
-            if w < TR:
+            if rowoff(w, p) < TR:
                 tot = [F32(0.0)] * 12
                 for kq in range_constexpr(NOWN // 32):
-                    src = c["engp"] + i64(((l + 32 * kq) * 8 + w) * 16) * 4
+                    src = c["engp"] + i64(((l + 32 * kq) * MRW(TR) + rowoff(w, p)) * 16) * 4
                     got = [hx.gload(src + i64(16 * k), F32, 4) for k in range(3)]
                     tot = [tot[k] + got[k // 4][k % 4] for k in range(12)]
                 for o in range_constexpr(5):
@@ -1035,11 +1048,11 @@ def ffn_post_owner(c, TR):
                         mag = fsqrt(fx.max(abs(dot), F32(1e-6)))
                         sg = (dot < F32(0.0)).select(F32(0.0) - mag, mag)
                         gsel = (l == j).select(frcp(F32(1.0) + fexp(F32(0.0) - sg)), gsel)
-                    hx.lstore(sm + 6144 + (w * 4 + l) * 4, gsel)
+                    hx.lstore(sm + 6144 + (rowoff(w, p) * 4 + l) * 4, gsel)
             hx.bar()
         gts = [hx.lload(sm + 6144 + (r * 4 + j) * 4, F32) for j in range(4)]
         if fx.const_expr("erecv" in c):
-            kvv[4] = hx.lload(sm + 6272 + t * 2, BF16).to(F32)
+            kvv[4] = hx.lload(sm + KVO(TR) + t * 2, BF16).to(F32)
         rq = [c["eng"].select(bf(rq[j] + gts[j] * kvv[4]).to(F32), rq[j]) for j in range(4)]
     srs = F32(0.0)
     for j in range_constexpr(4):
@@ -1062,12 +1075,12 @@ def ffn_post_owner(c, TR):
             if fx.const_expr("x8a" not in c):
                 hx.stx_dev(c["Rout"] + i64((r * 4 + j) * H + cc) * 2, rq[j].to(BF16))
             else:   # (S1 postv) stage the 4 rows' bf16 in this wave's LDS tile; one b64 store a lane below
-                hx.lstore(sm + RQO + 4384 + ((r * 4 + j) * OC + t % OC) * 2, rq[j].to(BF16))
+                hx.lstore(sm + RQO + BQ(TR) + ((r * 4 + j) * OC + t % OC) * 2, rq[j].to(BF16))
             hx.lstore(sm + RQO + ((r * 4 + j) * OC + t % OC) * 4, rq[j])    # R'' for the mix (LDS [r][4][20] f32)
         if fx.const_expr("x8a" in c):   # (S1 postv) lane l: row j = l // 8, columns 4 (l % 8) .. + 3 of this owner (one wave's own tile)
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
             lq = t % OC
-            w4 = hx.lload(sm + RQO + 4384 + ((r * 4 + lq // 8) * OC + (lq % 8) * 4) * 2, BF16, 4, align=8)
+            w4 = hx.lload(sm + RQO + BQ(TR) + ((r * 4 + lq // 8) * OC + (lq % 8) * 4) * 2, BF16, 4, align=8)
             hx.stx_dev(c["Rout"] + i64((r * 4 + lq // 8) * H + col0 + (lq % 8) * 4) * 2, w4)
         hx.stx_dev(c["x1g"] + i64(r * H + cc) * 2, x1)
         if fx.const_expr("x8a" in c):
@@ -1084,7 +1097,7 @@ def ffn_post_owner(c, TR):
     # readers are past pflag (wait_storecnt0 + bar below), as before.
     assert OC == 32
     llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
-    wq = t // OC
+    wq = rowoff(t // OC, p)
     if (wq < TR) & (t % OC == 0):
         a = F32(0.0)
         z = F32(0.0)
@@ -1096,8 +1109,17 @@ def ffn_post_owner(c, TR):
             z = z + v4[1]
             a = a + v4[2]
             z = z + v4[3]
-        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 24) * 4, a)
-        hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 25) * 4, z)
+        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + wq) * 32 + 24) * 4, a)
+        hx.stx_dev(c["part2"] + i64((b * MRW(TR) + wq) * 32 + 25) * 4, z)
+
+@ASTRewriter.transform
+def ffn_post_owner(c, TR):
+    """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
+    demb (the block width W), aid, emb, noise in place of y / R / pre / post / comb). Rows past 8 (TR > 8) take a second
+    pass of the same body (row = 8 p + t // OC); one count / flag after the passes."""
+    t, b = c["t"], c["b"]
+    for p in range_constexpr(PASSES(TR)):
+        _post_body(c, TR, p)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -1118,20 +1140,24 @@ OPL = (NOWN + NL1 - 1) // NL1   # owners a level-1 CTA (43)
 @ASTRewriter.transform
 def mix_l1(c, j):
     """Level-1 CTA j (< NL1): thread t < TG * 25 = (token, value) sums owners [OPL j, OPL (j + 1)) of part2 -> part3 [j];
-    counted in cnt3. c: t part2 part3 cnt2 cnt3."""
+    counted in cnt3 (c2: TR > 8 rows take 25 TR threads in 2 passes). c: t part2 part3 cnt2 cnt3 (TR: default 6)."""
     t = c["t"]
+    TR = c.get("TR", 6)
     if t == 0:
         hx.wait_count(c["cnt2"], NOWN, 14)
     hx.bar()
-    if t < TG * 25:
-        tok = t // 25
-        v = t % 25
-        k0 = j * OPL
-        pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * 8 + tok) * 32 + v) * 4, F32) for k in range(OPL)]
-        s = F32(0.0)
-        for k in range_constexpr(OPL):
-            s = s + (k0 + k < NOWN).select(pv[k], F32(0.0))
-        hx.stx_dev(c["part3"] + i64((j * 8 + tok) * 32 + v) * 4, s)
+    NT = TG * 25 if TR <= 8 else TR * 25
+    for p in range_constexpr((NT + 255) // 256):
+        ti = t if p == 0 else t + 256 * p
+        if ti < NT:
+            tok = ti // 25
+            v = ti % 25
+            k0 = j * OPL
+            pv = [hx.gload(c["part2"] + i64(((fx.min(k0 + k, I32(NOWN - 1))) * MRW(TR) + tok) * 32 + v) * 4, F32) for k in range(OPL)]
+            s = F32(0.0)
+            for k in range_constexpr(OPL):
+                s = s + (k0 + k < NOWN).select(pv[k], F32(0.0))
+            hx.stx_dev(c["part3"] + i64((j * MRW(TR) + tok) * 32 + v) * 4, s)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -1139,18 +1165,18 @@ def mix_l1(c, j):
 
 
 @ASTRewriter.transform
-def sinkhorn2(c):
+def _sink_body(c, TR, p):
     """CTA 1: front_E2's Sinkhorn (wave = token, lane = comb element) from the 256 owners' partials.
     c: t w l sm, part2, cnt, hsc, hbs, npre, npost, ncomb, rms_eps, hc_eps."""
     t, w, l = c["t"], c["w"], c["l"]
-    row = w
+    row = rowoff(w, p)
     if t == 0:
         hx.wait_count(c["cnt3"], NL1, 14)
     hx.bar()
     lm = l % 25
     # (counted done: ffn_c2 of this CTA waited before) lane l sums owners l, l + 32, .. of all 25 values, then wave sums
     sb = c["sm"] + O_RED + w * 128
-    pv = [hx.gload(c["part3"] + i64((k * 8 + w) * 32 + lm) * 4, F32) for k in range(NL1)]
+    pv = [hx.gload(c["part3"] + i64((k * MRW(TR) + rowoff(w, p)) * 32 + lm) * 4, F32) for k in range(NL1)]
     sacc = F32(0.0)
     for k in range_constexpr(NL1):
         sacc = sacc + pv[k]
@@ -1193,6 +1219,15 @@ def sinkhorn2(c):
         P = dv(P, eps + csum(P))
     if l < 16:
         hx.stx_dev(c["ncomb"] + i64(row * 16 + e) * 4, P)
+
+@ASTRewriter.transform
+def sinkhorn2(c):
+    """CTA 1: front_E2's Sinkhorn (wave = token, lane = comb element) from the 256 owners' partials; rows 8..15 (TR > 8)
+    a second pass of the waves. c: t w l sm, part2, cnt, hsc, hbs, npre, npost, ncomb, rms_eps, hc_eps (TR: default 6)."""
+    t = c["t"]
+    TR = c.get("TR", 6)
+    for p in range_constexpr(PASSES(TR)):
+        _sink_body(c, TR, p)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -1209,7 +1244,7 @@ def mix_owner_g(c, TR):
     if t < NMIX * 4:
         o = t // 4
         j = t % 4
-        wsum = [F32(0.0)] * 8
+        wsum = [F32(0.0)] * max(8, TR)
         fh = [hx.gload(c["fnh"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
         fl = [hx.gload(c["fnl"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
         rqv = [[hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for rr in range(TR)]
@@ -1223,7 +1258,7 @@ def mix_owner_g(c, TR):
             wsum[rr] = s
         if j == 0:
             for rr in range_constexpr(TR):
-                hx.stx_dev(c["part2"] + i64((b * 8 + rr) * 32 + o) * 4, wsum[rr])
+                hx.stx_dev(c["part2"] + i64((b * MRW(TR) + rr) * 32 + o) * 4, wsum[rr])
     if c.get("bs", I32(0)) < I32(RCTA0):   # (S1 m2de) a router CTA's (helper) drain + count: at its UG-start barrier
         hx.wait_storecnt0()
         hx.bar()
@@ -1242,16 +1277,18 @@ def x8_self(c, TR):
     t, w, l, sm = c["t"], c["w"], c["l"], c["sm"]
     hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
-    wr = fx.min(w, I32(TR - 1))
-    pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
-    if w < TR:
-        s = F32(0.0)
-        for k in range_constexpr(NOWN // 32):
-            s = s + pv[k]
-        for o in range_constexpr(5):
-            s = s + s.shuffle_xor(16 >> o, 32)
-        if l == 0:
-            hx.lstore(sm + X8LS + 1024 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+    X8LS_ = X8LS_FN(TR)
+    for p in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
+        wr = fx.min(rowoff(w, p), I32(TR - 1))
+        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
+        if rowoff(w, p) < TR:
+            s = F32(0.0)
+            for k in range_constexpr(NOWN // 32):
+                s = s + pv[k]
+            for o in range_constexpr(5):
+                s = s + s.shuffle_xor(16 >> o, 32)
+            if l == 0:
+                hx.lstore(sm + X8LS_ + 1024 + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     NBK = TR * (H // 32)
     for it in range_constexpr((NBK + 255) // 256):
@@ -1259,7 +1296,7 @@ def x8_self(c, TR):
         if blk < NBK:
             rr = blk // (H // 32)
             bc = blk % (H // 32)
-            rs = hx.lload(sm + X8LS + 1024 + rr * 4, F32)
+            rs = hx.lload(sm + X8LS_ + 1024 + rr * 4, F32)
             xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
@@ -1270,7 +1307,7 @@ def x8_self(c, TR):
             words = q8words(vals, inv_pow2(code))
             hx.lstore(sm + X8LO + rr * H + bc * 32, fx.Vector.from_elements(words[:4], I32), align=16)
             hx.lstore(sm + X8LO + rr * H + bc * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-            hx.lstore(sm + X8LS + rr * (H // 32) + bc, code.to(fx.Int8))
+            hx.lstore(sm + X8LS_ + rr * (H // 32) + bc, code.to(fx.Int8))
     hx.bar()
 
 
@@ -1282,16 +1319,17 @@ def xh_out(c, TR):
     t, b, w, l, sm = c["t"], c["b"], c["w"], c["l"], c["sm"]
     hx.wait_flags(c["pflag"], NOWN, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
-    wr = fx.min(w, I32(TR - 1))
-    pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
-    if w < TR:
-        s = F32(0.0)
-        for k in range_constexpr(NOWN // 32):
-            s = s + pv[k]
-        for o in range_constexpr(5):
-            s = s + s.shuffle_xor(16 >> o, 32)
-        if l == 0:
-            hx.lstore(sm + 6144 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+    for p in range_constexpr(PASSES(TR)):   # (c2) rows 8.. a second pass of the waves
+        wr = fx.min(rowoff(w, p), I32(TR - 1))
+        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MRW(TR) + wr) * 32 + 25) * 4, F32) for k in range(NOWN // 32)]
+        if rowoff(w, p) < TR:
+            s = F32(0.0)
+            for k in range_constexpr(NOWN // 32):
+                s = s + pv[k]
+            for o in range_constexpr(5):
+                s = s + s.shuffle_xor(16 >> o, 32)
+            if l == 0:
+                hx.lstore(sm + 6144 + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     assert TR <= 16   # (x8pre) the MXFP8 rows sit past 16 bf16 rows of the head input
     for it in range_constexpr((TR * 40 + 255) // 256):

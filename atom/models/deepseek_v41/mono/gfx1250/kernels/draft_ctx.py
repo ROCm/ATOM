@@ -405,8 +405,14 @@ CX_DEPTH = 6                                  # K steps in flight a wave (latenc
 CX_STAGE = 8192                               # LDS bytes: a tile's [T][16] bf16, past _lds_sum_out's partials
 
 
+def cx_src(T):
+    """Bytes of a source slot for a step of T rows: CX_SRC (8 rows) up to 8, past it the slot grows with T (c2: the slots
+    must end before the Markov words: CX_OFF + TPR * cx_src(T) <= tail.SOFF2)."""
+    return CX_SRC if T <= CX_TMAX else CX_TILES * T * 3 * 16
+
+
 def _cx_unit(base, src, tile, T, r, j):
-    return base + i64(CX_OFF) + i64(src * CX_SRC) + (i64(tile * T + r) * 3 + i64(j)) * 16
+    return base + i64(CX_OFF) + i64(src * cx_src(T)) + (i64(tile * T + r) * 3 + i64(j)) * 16
 
 
 @ASTRewriter.transform
@@ -533,7 +539,7 @@ def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag
     c.update(t=t, b=b - e0, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
              roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
     if recv is not None:
-        assert T <= CX_TMAX
+        assert T <= 16 and CX_OFF + TPR * cx_src(T) <= (16 * 40960 * 16) + 4 * 4 * 48 * 96 * 16, T   # (c2: T <= 16; slots below the Markov words)
         c.update(recv=recv, rank=rank, rmine=recv[rank], cxtag=tag)
         stage_proj_tp(c, T, nc)
         stage_hnorm(c, T, tp=True)
