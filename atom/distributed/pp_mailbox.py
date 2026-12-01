@@ -45,6 +45,23 @@ depth 2 once the stages are balanced). The sender keeps at most
 ``_MAX_OUTSTANDING_SENDS`` sends' source tensors alive: past that, its compute
 stream waits (an event, not a spin) for the oldest copy.
 
+Host waiting (``ATOM_PP_MAILBOX_HOST_WAIT``). On gfx1250 a stream wait
+(``hipStreamWaitValue64``, or the fabric hop's poll kernel) is resident on the
+GPU while it waits. When a stage waits for its downstream's credit, the waiter
+sits beside the stage's next forward, and a kernel that needs every CU at once
+(q_b's persistent ``_ps2`` GEMM) stalls until the credit comes. #813: every
+re-split that loaded pp4 more made pp3 wait 23-45 ms per microbatch for pp4's
+credit, and each ran 4-6% slower than the split it was meant to beat. With
+``send`` a host thread takes the stage's sends in order, reads the slot's credit
+from the host until it is free, and only then queues the copies and the flag
+write. A read (``ATOM_PP_MAILBOX_HOST_READ``) is a one-thread kernel that copies
+the counter into pinned memory and exits, or an 8-byte copy: never a waiter. The
+stage's thread hands the send over and returns; it blocks only where the GPU
+path's compute stream would wait anyway (more than ``_MAX_OUTSTANDING_SENDS``
+sends outstanding). With ``both`` the receiver also reads the flag from the host
+before it queues the copy-in (its thread blocks in ``recv`` until the payload is
+there). Off by default until measured on the hardware.
+
 The payload also drops what the receiver never reads. Kimi-K3's IntermediateTensors
 carry the whole AttnRes block bank ``[T, blocks, H]`` at every hop, but a stage
 starting at layer ``L`` reads only the ``ceil(L / block_size)`` slots closed
@@ -60,11 +77,15 @@ Scope (v1): Kimi-K3 (``hidden_states`` + ``block_residual`` + DSpark
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import logging
+import queue
 import socket
+import threading
+import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import torch
 
@@ -109,6 +130,7 @@ def _hip():
         "hipMemcpy2DAsync": [vp, sz, vp, sz, sz, sz, i, vp],
         "hipStreamWaitValue64": [vp, vp, u64, u, u64],
         "hipStreamWriteValue64": [vp, vp, u64, u],
+        "hipHostGetDevicePointer": [ctypes.POINTER(vp), vp, u],
     }.items():
         fn = getattr(lib, name)
         fn.argtypes, fn.restype = args, i
@@ -149,6 +171,224 @@ def _hop_group(ranks: list[int], hop: int, rank_in_group: int):
 
 def _stream(stream: torch.cuda.Stream) -> ctypes.c_void_p:
     return ctypes.c_void_p(stream.cuda_stream)
+
+
+HOST_WAITS = ("off", "send", "both")
+HOST_READS = ("kernel", "copy")
+_FIRST_POLL_S = 10e-6
+
+
+class _Stopped(Exception):
+    """A host wait given up because its mailbox is closing."""
+
+
+def wait_counter_ge(
+    read,
+    target: int,
+    *,
+    max_interval_s: float,
+    what: str,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    warn_every_s: float = 60.0,
+    stopping=None,
+) -> int:
+    """Read ``read()`` until it reaches ``target`` and return what it read: once
+    at once, then with sleeps that double from 10 us to ``max_interval_s``. Logs
+    every ``warn_every_s`` while it is stuck (a stuck peer shows as a stuck stage
+    either way; this says which counter). Raises ``_Stopped`` once ``stopping()``
+    is true."""
+    interval = 0.0
+    start = last = clock()
+    while True:
+        value = read()
+        if value >= target:
+            return value
+        if stopping is not None and stopping():
+            raise _Stopped(f"gave up waiting for {what} >= {target} (read {value})")
+        now = clock()
+        if now - last >= warn_every_s:
+            logger.warning(
+                "PP mailbox: still waiting for %s >= %d (read %d) after %.0f s",
+                what, target, value, now - start,
+            )  # fmt: skip
+            last = now
+        interval = min(max(2 * interval, _FIRST_POLL_S), max_interval_s)
+        sleep(interval)
+
+
+class _HostCounter:
+    """Reads a 64-bit counter a peer writes (a fine-grained counter page, or a
+    fabric hop's word) from the host, into pinned memory on a stream of its own.
+    ``kernel``: ``pp_fabric_read``, one system-scope load and exit (the load the
+    fabric wait kernel polls with, so it sees stores that arrive over the fabric).
+    ``copy``: an 8-byte ``hipMemcpyAsync``. Neither stays on the GPU while a
+    stage waits. One per thread: a read is a launch and a stream sync."""
+
+    def __init__(self, device: torch.device, how: str = "kernel"):
+        if how not in HOST_READS:
+            raise ValueError(f"PP mailbox host read {how!r} not in {HOST_READS}")
+        self.how = how
+        self.stream = torch.cuda.Stream(device=device)
+        self.host = torch.zeros(1, dtype=torch.int64, pin_memory=True)
+        self._word = ctypes.c_uint64.from_address(self.host.data_ptr())
+        self._kernels, self._device_word = None, 0
+        if how == "kernel":
+            try:
+                from atom.distributed.pp_fabric import fabric_kernels
+
+                kernels = fabric_kernels(device)  # hipRTC, built once per device
+                ptr = ctypes.c_void_p()
+                _check(
+                    _hip().hipHostGetDevicePointer(
+                        ctypes.byref(ptr), ctypes.c_void_p(self.host.data_ptr()), 0
+                    ),
+                    "map the host word",
+                )
+                self._kernels, self._device_word = kernels, ptr.value
+            except Exception as e:  # noqa: BLE001
+                self.how = "copy"
+                logger.warning(
+                    "PP mailbox: host reads by kernel unavailable (%s); using copies", e
+                )
+
+    def read(self, addr: int) -> int:
+        if self._kernels is not None:
+            self._kernels.read(self.stream, addr, self._device_word)
+        else:
+            _check(
+                _hip().hipMemcpyAsync(
+                    ctypes.c_void_p(self.host.data_ptr()),
+                    ctypes.c_void_p(addr),
+                    8,
+                    _D2H,
+                    _stream(self.stream),
+                ),
+                "read counter",
+            )
+        self.stream.synchronize()
+        return self._word.value
+
+
+@dataclass(eq=False)
+class _SendJob:
+    """One send under host waiting. The sender thread waits on the host until the
+    credit at ``credit_addr`` reaches ``credit_target`` (None: the slot was never
+    used), then runs ``issue`` (the copies and the flag write, no waits) on the
+    send stream after ``ready`` (the compute that made the payload)."""
+
+    seq: int
+    ready: object
+    issue: object
+    sources: tuple = ()
+    credit_addr: int = 0
+    credit_target: int | None = None
+    done: object = None
+    error: BaseException | None = None
+    enqueued: threading.Event = field(default_factory=threading.Event)
+
+
+class _HostWaitSender:
+    """The send side of a mailbox hop under ``ATOM_PP_MAILBOX_HOST_WAIT``: one
+    host thread takes the stage's sends in order, waits on the host for each
+    slot's credit, then queues the payload copies and the flag write. Nothing on
+    the GPU waits for the downstream, so the stage's next forward keeps every CU
+    (#813: the resident credit wait froze pp3's persistent q_b GEMM)."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        stream,
+        counter,
+        max_interval_s: float,
+        *,
+        start: bool = True,
+    ):
+        # The counter (its stream, pinned word, kernels) is made here, on the
+        # stage's thread, so a setup error surfaces at startup, not in the thread.
+        self.device, self.stream, self.counter = device, stream, counter
+        self.max_interval_s = max_interval_s
+        self.error: BaseException | None = None
+        self._stopping = threading.Event()
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(
+            target=self._run, name="pp-mailbox-send", daemon=True
+        )
+        if start:
+            self._thread.start()
+
+    def submit(self, job: _SendJob) -> None:
+        if self.error is not None:
+            raise RuntimeError(
+                "PP mailbox: the host-wait sender failed on an earlier send"
+            ) from self.error
+        self._jobs.put(job)
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        """Stop: a send still waiting for its credit gives up, later ones are
+        dropped (at exit, so the thread is not inside a HIP call while the runtime
+        tears down)."""
+        self._stopping.set()
+        self._jobs.put(None)
+        if self._thread.is_alive():
+            self._thread.join(timeout_s)
+
+    def _run(self) -> None:
+        try:
+            torch.cuda.set_device(self.device)
+        except BaseException as e:
+            self.error = e  # every job fails with it
+            logger.exception("PP mailbox: host-wait sender cannot start")
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            self.process(job)
+
+    def read_credit(self, addr: int) -> int:
+        return self.counter.read(addr)
+
+    def process(self, job: _SendJob) -> None:
+        """Wait for the slot, then queue the send. After a failure every later
+        send fails too (the receiver must not get them out of order); the stage's
+        thread re-raises the error (``PPMailbox._wait_send``, ``submit``)."""
+        try:
+            if self.error is not None:
+                raise RuntimeError(
+                    f"PP mailbox: send {job.seq} dropped after an earlier failure"
+                ) from self.error
+            if job.credit_target is not None:
+                wait_counter_ge(
+                    lambda: self.read_credit(job.credit_addr),
+                    job.credit_target,
+                    max_interval_s=self.max_interval_s,
+                    what=f"the credit of send {job.seq}",
+                    stopping=self._stopping.is_set,
+                )
+            job.done = self.enqueue(job)
+        except BaseException as e:
+            job.error = e  # re-raised on the stage's thread
+            if self.error is None:
+                self.error = e
+                if not isinstance(e, _Stopped):
+                    logger.exception("PP mailbox: host-wait send %d failed", job.seq)
+        finally:
+            # The copies are queued (or failed): drop the payload references, so
+            # the allocator's stream bookkeeping alone keeps them until read.
+            job.issue, job.sources = None, ()
+            job.enqueued.set()
+
+    def enqueue(self, job: _SendJob):
+        s = self.stream
+        with torch.cuda.stream(s):
+            s.wait_event(job.ready)
+            job.issue()
+            done = torch.cuda.Event()
+            done.record(s)
+        for t in job.sources:  # read by the copies just queued
+            if t is not None:
+                t.record_stream(s)
+        return done
 
 
 def closed_bank_blocks(
@@ -279,6 +519,12 @@ class PPMailbox:
     only ``trim_for_nccl`` / ``expand_from_nccl`` apply.
     """
 
+    # GPU waits unless __init__ sets up host waits (also what a mailbox built
+    # without __init__, as the tests and the selftest's pieces do, gets).
+    host_wait = "off"
+    _host_sender: _HostWaitSender | None = None
+    _recv_counter: _HostCounter | None = None
+
     def __init__(
         self,
         *,
@@ -298,12 +544,19 @@ class PPMailbox:
         fabric=None,
         trim_nccl_bank: bool = False,
         check: bool = False,
+        host_wait: str = "off",
+        host_read: str = "kernel",
+        host_poll_us: int = 200,
     ):
         if slots < 1:
             raise ValueError(f"PP mailbox needs at least one slot, got {slots}")
         self.device, self.dtype = device, dtype
         self.hidden, self.total_blocks = hidden, total_blocks
         self.trim_nccl_bank, self.check = trim_nccl_bank, check
+        if host_wait not in HOST_WAITS:
+            raise ValueError(f"PP mailbox host_wait {host_wait!r} not in {HOST_WAITS}")
+        if host_read not in HOST_READS:
+            raise ValueError(f"PP mailbox host_read {host_read!r} not in {HOST_READS}")
         elem = torch.empty((), dtype=dtype).element_size()
         if (hidden * elem) % 8:
             raise ValueError(
@@ -424,13 +677,27 @@ class PPMailbox:
         self.send_enabled = self.send_kind in ("ipc", "fabric")
         self.recv_enabled = self.recv_kind in ("ipc", "fabric")
         self.send_seq = self.recv_seq = 0
-        self._send_done: deque[torch.cuda.Event] = deque()
+        self._send_done: deque = deque()  # torch.cuda.Event, or _SendJob (host waits)
         self.send_stream = (
             torch.cuda.Stream(device=device) if self.send_enabled else None
         )
         self.recv_stream = (
             torch.cuda.Stream(device=device) if self.recv_enabled else None
         )
+        # ATOM_PP_MAILBOX_HOST_WAIT: no stream waits on a peer's counter; a host
+        # thread (send) or the stage's thread (recv, "both") reads it instead.
+        self.host_wait = host_wait
+        self._host_poll_s = host_poll_us * 1e-6
+        if self.send_enabled and host_wait in ("send", "both"):
+            self._host_sender = _HostWaitSender(
+                device,
+                self.send_stream,
+                _HostCounter(device, host_read),
+                self._host_poll_s,
+            )
+            atexit.register(self.close)
+        if self.recv_enabled and host_wait == "both":
+            self._recv_counter = _HostCounter(device, host_read)
 
         def describe(lay, kind, peer) -> str:
             if peer is None:
@@ -448,6 +715,15 @@ class PPMailbox:
         for hop in (self._fabric_in, self._fabric_out):
             if hop is not None:
                 rings.append(f"fabric buffer {hop.buffer.numel() / (1 << 30):.2f} GiB")
+        counter = (
+            self._host_sender.counter
+            if self._host_sender is not None
+            else self._recv_counter
+        )
+        if counter is not None:
+            rings.append(
+                f"host wait {host_wait} ({counter.how} reads, polls up to {host_poll_us} us)"
+            )
         logger.info(
             "PP mailbox: stage %d layers [%d, %d): recv %s, send %s; %d slots%s",
             r, first_layer, end_layer,
@@ -529,7 +805,15 @@ class PPMailbox:
             fabric=fabric_options_from_env(),
             trim_nccl_bank=envs.ATOM_PP_TRIM_BANK,
             check=envs.ATOM_PP_MAILBOX_CHECK,
+            host_wait=envs.ATOM_PP_MAILBOX_HOST_WAIT,
+            host_read=envs.ATOM_PP_MAILBOX_HOST_READ,
+            host_poll_us=envs.ATOM_PP_MAILBOX_HOST_POLL_US,
         )
+
+    def close(self) -> None:
+        """Stop the host-wait sender thread, if any (registered at exit)."""
+        if self._host_sender is not None:
+            self._host_sender.close()
 
     # -- mailbox hops -------------------------------------------------------------------------------------------------
     def send(self, tensors: dict[str, torch.Tensor], rows: int) -> None:
@@ -567,30 +851,92 @@ class PPMailbox:
         ready.record(compute)
         s = self.send_stream
         seq, slot = self.send_seq, self.send_seq % lay.slots
-        with torch.cuda.stream(s):
-            s.wait_event(ready)
-            if self.send_kind == "fabric":
-                self._send_fabric(s, hidden, bank, aux, rows, seq, slot)
-            else:
-                self._send_ipc(s, hidden, bank, aux, rows, seq, slot)
-            done = torch.cuda.Event()
-            done.record(s)
-        for t in (
-            hidden,
-            bank,
-            aux,
-        ):  # sources stay alive until the copies have read them
-            if t is not None:
-                t.record_stream(s)
-        self._send_done.append(done)
+        if self._host_sender is not None:
+            job = self._host_send_job(s, hidden, bank, aux, rows, seq, slot, ready)
+            self._host_sender.submit(job)
+            self._send_done.append(job)
+        else:
+            with torch.cuda.stream(s):
+                s.wait_event(ready)
+                if self.send_kind == "fabric":
+                    self._send_fabric(s, hidden, bank, aux, rows, seq, slot)
+                else:
+                    self._send_ipc(s, hidden, bank, aux, rows, seq, slot)
+                done = torch.cuda.Event()
+                done.record(s)
+            for t in (
+                hidden,
+                bank,
+                aux,
+            ):  # sources stay alive until the copies have read them
+                if t is not None:
+                    t.record_stream(s)
+            self._send_done.append(done)
         while len(self._send_done) > _MAX_OUTSTANDING_SENDS:
-            compute.wait_event(self._send_done.popleft())
+            self._wait_send(compute, self._send_done.popleft())
         self.send_seq += 1
 
-    def _send_ipc(self, s, hidden, bank, aux, rows: int, seq: int, slot: int) -> None:
-        """Same host: the copy engine writes the next stage's ring through IPC."""
+    def _host_send_job(
+        self, s, hidden, bank, aux, rows: int, seq: int, slot: int, ready
+    ) -> _SendJob:
+        """The send as a job for the host-wait thread: the same copies and flag
+        write as the GPU path, without the stream's credit wait."""
+        from atom.distributed import pp_fabric as pf
+
+        lay = self.out_layout
+        if self.send_kind == "fabric":
+            addr = self._fabric_out.word(pf.CREDIT_WORD)
+
+            def issue():
+                self._send_fabric(s, hidden, bank, aux, rows, seq, slot, gpu_wait=False)
+
+        else:
+            addr = self._credit_page + 8 * _COUNTER_WORD
+
+            def issue():
+                self._send_ipc(s, hidden, bank, aux, rows, seq, slot, gpu_wait=False)
+
+        return _SendJob(
+            seq=seq,
+            ready=ready,
+            issue=issue,
+            sources=(hidden, bank, aux),
+            credit_addr=addr,
+            credit_target=seq - lay.slots + 1 if seq >= lay.slots else None,
+        )
+
+    @staticmethod
+    def _wait_send(compute, item) -> None:
+        """Hold the compute stream behind an old send (it bounds the payloads kept
+        alive). A host-wait send must be queued first: the stage's thread blocks
+        until the sender thread has its credit, where the GPU path's compute stream
+        would have waited."""
+        if isinstance(item, _SendJob):
+            item.enqueued.wait()
+            if item.error is not None:
+                raise RuntimeError(
+                    f"PP mailbox: send {item.seq} failed on the host-wait thread"
+                ) from item.error
+            compute.wait_event(item.done)
+        else:
+            compute.wait_event(item)
+
+    def _send_ipc(
+        self,
+        s,
+        hidden,
+        bank,
+        aux,
+        rows: int,
+        seq: int,
+        slot: int,
+        gpu_wait: bool = True,
+    ) -> None:
+        """Same host: the copy engine writes the next stage's ring through IPC.
+        ``gpu_wait=False``: the host-wait thread has already seen the credit."""
         hip, sh, lay = _hip(), _stream(s), self.out_layout
-        if seq >= lay.slots:  # the slot's previous payload must have been read
+        # the slot's previous payload must have been read
+        if gpu_wait and seq >= lay.slots:
             credit = ctypes.c_void_p(self._credit_page + 8 * _COUNTER_WORD)
             _check(
                 hip.hipStreamWaitValue64(
@@ -612,7 +958,15 @@ class PPMailbox:
         )
 
     def _send_fabric(
-        self, s, hidden, bank, aux, rows: int, seq: int, slot: int
+        self,
+        s,
+        hidden,
+        bank,
+        aux,
+        rows: int,
+        seq: int,
+        slot: int,
+        gpu_wait: bool = True,
     ) -> None:
         """Another host on the fabric (pp_fabric.py). Push: one kernel stores the
         payload into the next stage's ring and raises its flag. Pull: the copy
@@ -620,7 +974,7 @@ class PPMailbox:
         from atom.distributed import pp_fabric as pf
 
         hop, lay = self._fabric_out, self.out_layout
-        if seq >= lay.slots:
+        if gpu_wait and seq >= lay.slots:
             hop.wait_ge(s, hop.word(pf.CREDIT_WORD), seq - lay.slots + 1)
         base = hop.slot_base(slot)
         rows_word = hop.word(pf.ROWS_WORD + slot, peer=True)
@@ -703,15 +1057,30 @@ class PPMailbox:
                 if lay.aux_cols
                 else None
             )
-            if hop is not None:
-                hop.wait_ge(r, hop.word(pf.FLAG_WORD), seq + 1)
-                rows_word, base = hop.word(pf.ROWS_WORD + slot), hop.slot_base(slot)
+            flag_addr = (
+                hop.word(pf.FLAG_WORD)
+                if hop is not None
+                else self._ring_page + 8 * _COUNTER_WORD
+            )
+            if self._recv_counter is not None:  # "both": the host sees the flag first
+                wait_counter_ge(
+                    lambda: self._recv_counter.read(flag_addr),
+                    seq + 1,
+                    max_interval_s=self._host_poll_s,
+                    what=f"the flag of recv {seq}",
+                )
+            elif hop is not None:
+                hop.wait_ge(r, flag_addr, seq + 1)
             else:
-                flag = ctypes.c_void_p(self._ring_page + 8 * _COUNTER_WORD)
                 _check(
-                    hip.hipStreamWaitValue64(rh, flag, seq + 1, _WAIT_GTE, _MASK64),
+                    hip.hipStreamWaitValue64(
+                        rh, ctypes.c_void_p(flag_addr), seq + 1, _WAIT_GTE, _MASK64
+                    ),
                     "wait flag",
                 )
+            if hop is not None:
+                rows_word, base = hop.word(pf.ROWS_WORD + slot), hop.slot_base(slot)
+            else:
                 rows_word = self._ring_page + 8 * (_ROWS_WORD + slot)
                 base = self._ring + slot * lay.slot_bytes
             if self.check:

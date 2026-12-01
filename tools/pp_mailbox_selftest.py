@@ -24,7 +24,12 @@ payload (5 bank blocks + 3 DSpark taps)::
 
 ``--check-every 0`` skips the element checks (each is a host sync) for a timing run.
 ``--compute-ms`` makes each stage busy for about that long per microbatch (bf16
-GEMMs on the compute stream), so the copies have something to overlap with.
+GEMMs on the compute stream), so the copies have something to overlap with; a
+comma list gives each rank its own (a slower rank makes its upstream wait for
+credit, which is where ``--host-wait send`` changes how the upstream waits).
+``--host-wait off|send|both`` and ``--host-read kernel|copy`` are
+``ATOM_PP_MAILBOX_HOST_WAIT`` / ``_HOST_READ``: check them here (elements, no
+hang) before a server uses them.
 ``--first-layers`` gives each rank's first layer (default: the first stages of
 #813's 12,13,13,13,12,11,11,8 split); the bank blocks and DSpark aux taps that
 cross each hop follow from it, as in the server.
@@ -111,7 +116,7 @@ def main():
     ap.add_argument("--transport", choices=("mailbox", "nccl"), default="mailbox")
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--max-rows", type=int, default=16384)
-    ap.add_argument("--compute-ms", type=float, default=150.0)
+    ap.add_argument("--compute-ms", type=str, default="150")
     ap.add_argument(
         "--compute-kind", choices=("elementwise", "gemm"), default="elementwise"
     )
@@ -121,6 +126,9 @@ def main():
     ap.add_argument("--fabric", choices=("off", "push", "pull"), default="off")
     ap.add_argument("--fabric-wait", choices=("kernel", "stream"), default="kernel")
     ap.add_argument("--fabric-ctas", type=int, default=32)
+    ap.add_argument("--host-wait", choices=("off", "send", "both"), default="off")
+    ap.add_argument("--host-read", choices=("kernel", "copy"), default="kernel")
+    ap.add_argument("--host-poll-us", type=int, default=200)
     args = ap.parse_args()
 
     local = int(os.environ["LOCAL_RANK"])
@@ -134,6 +142,10 @@ def main():
     else:
         firsts = [sum(SPLIT_813[:s]) for s in range(world)]
     assert len(firsts) == world
+    compute_ms = [float(x) for x in args.compute_ms.split(",")]
+    if len(compute_ms) == 1:
+        compute_ms *= world
+    assert len(compute_ms) == world, "--compute-ms: one value, or one per rank"
     first = firsts[rank]
     end = firsts[rank + 1] if rank + 1 < world else LAYERS
     closed_in = closed_bank_blocks(first, BLOCK, TOTAL_BLOCKS)
@@ -152,6 +164,7 @@ def main():
             aux_cols_in=taps_in * HIDDEN, aux_cols_out=0 if rank == world - 1 else taps_out * HIDDEN,
             max_rows=args.max_rows, slots=args.slots,
             fabric=None if args.fabric == "off" else FabricOptions(args.fabric, args.fabric_wait, args.fabric_ctas),
+            host_wait=args.host_wait, host_read=args.host_read, host_poll_us=args.host_poll_us,
         )  # fmt: skip
     # The compute stand-in, sized to ~compute_ms. "elementwise" (default): in-place FMAs over a 1 GiB tensor. "gemm":
     # bf16 8192^3 matmuls; on gfx1250 / the K3 images these Tensile kernels memory-fault when another stream runs a
@@ -178,7 +191,8 @@ def main():
         unit()
     torch.cuda.synchronize()
     per_gemm_ms = (time.perf_counter() - t) / 20 * 1e3
-    gemms = 0 if args.compute_ms <= 0 else max(1, round(args.compute_ms / per_gemm_ms))
+    my_ms = compute_ms[rank]
+    gemms = 0 if my_ms <= 0 else max(1, round(my_ms / per_gemm_ms))
 
     gen = torch.Generator().manual_seed(1234)  # same row counts on every rank
     rows_of = [
@@ -221,11 +235,14 @@ def main():
     torch.cuda.synchronize()
     dist.barrier()
     wall = time.perf_counter() - t0
+    if box is not None:
+        box.close()
     tot = torch.tensor([bad], device=device)
     dist.all_reduce(tot)
     if rank == 0:
         print(
-            f"[pp_mailbox_selftest] transport={args.transport} stages={world} steps={args.steps} "
+            f"[pp_mailbox_selftest] transport={args.transport} host_wait={args.host_wait} "
+            f"({args.host_read}) stages={world} steps={args.steps} "
             f"compute~{gemms * per_gemm_ms:.0f} ms/step: {wall / args.steps * 1e3:.1f} ms per microbatch, "
             f"mismatched elements {int(tot)}"
         )

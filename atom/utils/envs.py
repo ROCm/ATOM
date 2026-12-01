@@ -1753,6 +1753,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAILBOX_FABRIC_CTAS": lambda: _int_env(
         "ATOM_PP_MAILBOX_FABRIC_CTAS", 32, min_value=1
     ),
+    # Where a mailbox hop waits for the counter its peer writes. off: on the GPU
+    # (hipStreamWaitValue64, or the fabric poll kernel). On gfx1250 that wait is
+    # resident while it waits, and a persistent kernel of the stage's next forward
+    # that needs every CU (q_b's _ps2 GEMM) stalls beside it (LLM-Booster #813: every
+    # re-split that made a stage wait for its downstream's credit ran 4-6% slower).
+    # send: the sender waits for the slot's credit on a host thread, then queues the
+    # payload copies and the flag write (no GPU waiter on the send side). both: the
+    # receiver also waits for the flag on the host before it queues the copy-in.
+    "ATOM_PP_MAILBOX_HOST_WAIT": lambda: _choice_env(
+        "ATOM_PP_MAILBOX_HOST_WAIT", "off", ("off", "send", "both")
+    ),
+    # How a host wait reads its counter. kernel: a one-thread kernel copies it into
+    # pinned memory with a system-scope load (the fabric wait kernel's load) and
+    # exits; it holds a CU for about a microsecond per read, never while waiting.
+    # copy: an 8-byte hipMemcpyAsync into pinned memory (no CU when the runtime gives
+    # it to the copy engine; a shader copy could read a stale cached line of a word
+    # written across the fabric).
+    "ATOM_PP_MAILBOX_HOST_READ": lambda: _choice_env(
+        "ATOM_PP_MAILBOX_HOST_READ", "kernel", ("kernel", "copy")
+    ),
+    # Longest sleep, in microseconds, between two host reads of a mailbox counter
+    # under ATOM_PP_MAILBOX_HOST_WAIT (the wait backs off from 10 us to this).
+    "ATOM_PP_MAILBOX_HOST_POLL_US": lambda: _int_env(
+        "ATOM_PP_MAILBOX_HOST_POLL_US", 200, min_value=1
+    ),
     # Set to 1 to send, on an NCCL PP hop, only the AttnRes bank blocks closed
     # before the next stage's first layer (Kimi-K3); the receiver rebuilds the
     # full bank. Mailbox hops always do. Every stage must agree.

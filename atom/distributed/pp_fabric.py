@@ -182,6 +182,16 @@ extern "C" __global__ void pp_fabric_wait_ge(u64* word, u64 target) {
   }
 }
 
+// Copy a word a peer writes into `out` (host memory): one system-scope load (the
+// wait kernel's coherence, no fence: the host orders what follows), one store, no
+// waiting. pp_mailbox.py's host waits poll a counter with it.
+extern "C" __global__ void pp_fabric_read(u64* word, u64* out) {
+  if (threadIdx.x == 0) {
+    u64 value = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(out, value, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
 // Publish a counter across the fabric (and, when `rows_word` is set, the rows of a
 // slot first), after everything earlier on the stream.
 extern "C" __global__ void pp_fabric_signal(u64* rows_word, u64 rows, u64* word, u64 value) {
@@ -192,7 +202,12 @@ extern "C" __global__ void pp_fabric_signal(u64* rows_word, u64 rows, u64* word,
   }
 }
 """
-KERNEL_NAMES = ("pp_fabric_push", "pp_fabric_wait_ge", "pp_fabric_signal")
+KERNEL_NAMES = (
+    "pp_fabric_push",
+    "pp_fabric_wait_ge",
+    "pp_fabric_read",
+    "pp_fabric_signal",
+)
 
 _HIPRTC = None
 
@@ -376,6 +391,16 @@ class FabricKernels:
             1,
             stream,
             [ctypes.c_void_p(word), ctypes.c_ulonglong(target)],
+        )
+
+    def read(self, stream, word: int, out: int) -> None:
+        """Queue a copy of ``word`` into ``out`` (host-visible memory)."""
+        self._launch(
+            "pp_fabric_read",
+            1,
+            1,
+            stream,
+            [ctypes.c_void_p(word), ctypes.c_void_p(out)],
         )
 
     def signal(
