@@ -2379,6 +2379,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and log the totals once a minute (offload/miss_accounting.py). Off by
     # default; the digest set it keeps costs about 100 bytes a chunk.
     "ATOM_OFFLOAD_MISS_ACCOUNTING": lambda: _flag_env("ATOM_OFFLOAD_MISS_ACCOUNTING"),
+    # umbp_store, Kimi-K3 (debugging): each stage remembers a digest of every
+    # KDA state image it stores and checks a load against it twice -- the bytes
+    # the server returned and the Active Slot after the scatter. Counted in the
+    # stage's [OFFLOAD-STATE-STATS] line (verify_ok / verify_server_mismatch /
+    # verify_slot_mismatch / verify_unknown / verify_put_differs). Off by
+    # default: every store and load copies its image to the host.
+    "ATOM_UMBP_STATE_VERIFY": lambda: _flag_env("ATOM_UMBP_STATE_VERIFY"),
     # Chunks of computed prompts the miss accounting remembers, oldest dropped.
     "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS", 4_000_000

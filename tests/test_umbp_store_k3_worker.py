@@ -273,6 +273,38 @@ def test_an_object_of_another_size_is_a_miss(stage_worker, server):
     assert torch.equal(memory.read_slot(0), before)
 
 
+def test_verify_checks_a_restore_against_the_stored_image(
+    stage_worker, server, monkeypatch
+):
+    monkeypatch.setenv("ATOM_UMBP_STATE_VERIFY", "1")
+    worker, memory = stage_worker(1)
+    codec = worker._state_tier.codec
+    assert codec._verify
+    now = time.monotonic
+    _fill_entry(memory, 2, seed=21)
+    assert codec.put(0xA1, (2,), None, received_at=now())
+    assert codec.get(0xA1, 1)
+    # The server answers with other bytes of the image's size.
+    _fill_entry(memory, 3, seed=22)
+    assert codec.put(0xA2, (3,), None, received_at=now())
+    key = codec.key(0xA2)
+    server.at()[key] = bytes(reversed(server.at()[key]))
+    assert codec.get(0xA2, 1)
+    # An image this process never stored.
+    other = random_bytes(memory.image_bytes, seed=23).numpy().tobytes()
+    server.at()[codec.key(0xA3)] = other
+    assert codec.get(0xA3, 1)
+    # A second store of other bytes under a boundary already stored.
+    _fill_entry(memory, 2, seed=24)
+    assert codec.put(0xA1, (2,), None, received_at=now())
+    stats = codec.stats()
+    assert stats["verify_ok"] == 1
+    assert stats["verify_server_mismatch"] == 1
+    assert stats["verify_unknown"] == 1
+    assert stats["verify_put_differs"] == 1
+    assert "verify_slot_mismatch" not in stats
+
+
 def test_a_store_past_its_read_window_reads_nothing(stage_worker, server):
     worker, memory = stage_worker(1)
     codec = worker._state_tier.codec

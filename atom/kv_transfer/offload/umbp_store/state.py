@@ -50,13 +50,14 @@ import logging
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
+from atom.utils import envs
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import probe_key
 from atom.kv_transfer.offload.kv_store.pool import SlotPoolExhausted
@@ -75,6 +76,10 @@ _MAX_LANES = 8
 #: Seconds between two warnings of one kind.
 _WARNING_INTERVAL_S = 30.0
 _MIB = 1 << 20
+#: ATOM_UMBP_STATE_VERIFY: stored digests kept per stage, oldest dropped, and
+#: how many restores are logged one by one (every mismatch is).
+_VERIFY_DIGESTS_MAX = 1 << 18
+_VERIFY_LOG_FIRST = 20
 
 
 def state_namespace(kv_namespace: str, joint_layout_id: str) -> str:
@@ -248,6 +253,16 @@ def _as_bytes(segment: torch.Tensor) -> torch.Tensor:
     return segment.reshape(-1).view(torch.uint8)
 
 
+def _digest(image: torch.Tensor) -> int:
+    """A 64-bit digest of a flat byte tensor's bytes (copied to the host)."""
+    data = image.reshape(-1).view(torch.uint8).cpu().numpy()
+    try:
+        import xxhash
+    except ImportError:  # pragma: no cover - the image ships xxhash
+        return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
+    return xxhash.xxh64(data).intdigest()
+
+
 class UMBPStateCodec:
     """One stage's KDA checkpoint image as one UMBP object.
 
@@ -292,6 +307,11 @@ class UMBPStateCodec:
         self._counts: Counter = Counter()
         self._counts_lock = threading.Lock()
         self._next_warning_at: dict[str, float] = {}
+        # ATOM_UMBP_STATE_VERIFY: the digest of the first image stored under
+        # each prefix hash (first writer wins on the server too).
+        self._verify = bool(envs.ATOM_UMBP_STATE_VERIFY)
+        self._verify_digests: OrderedDict[int, int] = OrderedDict()
+        self._verify_logged = 0
 
     @property
     def namespace(self) -> str:
@@ -349,6 +369,8 @@ class UMBPStateCodec:
         except BaseException:
             self._release_once_idle(lane, "a state image copy raised")
             raise
+        if self._verify:
+            self._remember_digest(prefix_hash, lane.tensor)
         if on_source_released is not None:
             on_source_released()
         try:
@@ -395,12 +417,15 @@ class UMBPStateCodec:
             self._staging.release(lane)
             self._count("loads_missed")
             return False
+        returned = _digest(lane.tensor) if self._verify else None
         try:
             self._scatter(lane.tensor, self._backend.state_entry_views(slot))
         except BaseException:
             self._release_once_idle(lane, "a state image copy raised")
             raise
         self._staging.release(lane)
+        if self._verify:
+            self._check_restore(prefix_hash, returned, slot)
         # And once after the get, as the KV leg does: a mark placed while it
         # ran is one the look before it missed.
         if self._worker._load_refusal(client) is not None:
@@ -606,6 +631,62 @@ class UMBPStateCodec:
     def _synchronize(device: torch.device) -> None:
         if torch.device(device).type == "cuda":
             torch.cuda.synchronize(device)
+
+    # -- ATOM_UMBP_STATE_VERIFY ---------------------------------------------------
+    def _remember_digest(self, prefix_hash: int, image: torch.Tensor) -> None:
+        """Keep the first stored image's digest of `prefix_hash`; a later store
+        of other bytes under it is counted (the server keeps the first)."""
+        h = int(prefix_hash)
+        digest = _digest(image)
+        with self._counts_lock:
+            first = self._verify_digests.get(h)
+            if first is None:
+                self._verify_digests[h] = digest
+                if len(self._verify_digests) > _VERIFY_DIGESTS_MAX:
+                    self._verify_digests.popitem(last=False)
+        if first is not None and first != digest:
+            self._count("verify_put_differs")
+            logger.error(
+                "[UMBP-STATE-VERIFY] %s rank=%d h=%016x: a second store of this "
+                "boundary carries other bytes (first %016x, now %016x)",
+                self._label,
+                self._rank,
+                h & 0xFFFF_FFFF_FFFF_FFFF,
+                first,
+                digest,
+            )
+
+    def _check_restore(self, prefix_hash: int, returned: int, slot) -> None:
+        """Compare the bytes the server returned and the Active Slot after the
+        scatter with the stored image's digest."""
+        h = int(prefix_hash)
+        segments = [_as_bytes(s) for s in self._backend.state_entry_views(slot)]
+        restored = _digest(torch.cat(segments) if len(segments) > 1 else segments[0])
+        with self._counts_lock:
+            expected = self._verify_digests.get(h)
+        if expected is None:
+            outcome = "verify_unknown"
+        elif returned != expected:
+            outcome = "verify_server_mismatch"
+        elif restored != expected:
+            outcome = "verify_slot_mismatch"
+        else:
+            outcome = "verify_ok"
+        self._count(outcome)
+        bad = outcome in ("verify_server_mismatch", "verify_slot_mismatch")
+        if bad or self._verify_logged < _VERIFY_LOG_FIRST:
+            self._verify_logged += 1
+            (logger.error if bad else logger.info)(
+                "[UMBP-STATE-VERIFY] %s rank=%d h=%016x stored=%s returned=%016x "
+                "slot=%016x %s",
+                self._label,
+                self._rank,
+                h & 0xFFFF_FFFF_FFFF_FFFF,
+                "-" if expected is None else f"{expected:016x}",
+                returned,
+                restored,
+                outcome,
+            )
 
     # -- observability -----------------------------------------------------------
     def _count(self, name: str, n: int = 1) -> None:
