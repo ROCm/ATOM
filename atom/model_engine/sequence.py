@@ -564,6 +564,14 @@ class Sequence:
         # kv_transfer params
         self.kv_transfer_params = kv_transfer_params
         self.kv_transfer_params_output = None
+        # Asked before allocation on each admission pass: a P/D producer sends
+        # the blocks past the local hit and the state whole (BlockManager).
+        self.state_from_peer = False
+        # A pool the ranks share: how many leading hash blocks of the prompt
+        # this rank's pool held when the rest was asked of the other pools
+        # (`BlockManager._fetch_shared_prefix`). -1 = never asked. What a later
+        # hit has past this was copied in.
+        self.shared_prefix_local_blocks = -1
         if kv_transfer_params:
             self.prefix_cache_hit_tokens = kv_transfer_params.get(
                 "prefix_cache_hit_tokens", 0

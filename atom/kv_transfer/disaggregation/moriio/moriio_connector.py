@@ -53,6 +53,7 @@ from atom.kv_transfer.disaggregation.utils import (
     MAX_RDMA_CHUNK_BYTES,
     chunk_tensor_for_rdma,
 )
+from atom.model_engine.prefix_hash import hash_block_size_for
 from atom.model_engine.sequence import Sequence
 from atom.utils import (
     envs,
@@ -242,6 +243,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_before: dict[ReqId, dict[str, int]] = {}
         self._verify_rows: dict[ReqId, Any] = {}
         self._verify_state_before: dict[ReqId, tuple[int, dict[str, int]]] = {}
+        # Reused local prefix blocks, digested before the receive.
+        self._verify_kept: dict[ReqId, tuple[Any, dict[str, int]]] = {}
         self._write_state_digests: dict[ReqId, dict[str, int]] = {}
         self._logged_layout = False
 
@@ -285,6 +288,11 @@ class MoRIIOConnector(KVConnectorBase):
         # per-layer block caches, e.g. DeepSeek-V4). None until registered.
         self._regions: list[_Region] | None = None
         self._region_sessions: dict[EngineId, dict[tuple[int, int, int], Any]] = {}
+        # Region mode, consumer, a layout whose SLOT regions are live request
+        # slots (`KVTransferTensors.slot_regions`): each WRITE_REQ waits for
+        # the device (`_fence_write_requests`). (fence, request id, meta).
+        self._fences_write_requests = False
+        self._fenced_writes: list[tuple[Any, ReqId, ReqMeta]] = []
 
     def register_kv_caches(
         self,
@@ -431,6 +439,13 @@ class MoRIIOConnector(KVConnectorBase):
         cut into unit-aligned chunks under the ``ibv_reg_mr`` limit, so no unit
         straddles two registrations. The compressor-only staging pool is not
         registered: a full SLOT already carries the compressor state.
+
+        A backend that keeps a request's whole state in the slot the request
+        runs on publishes that slot as ``slot_regions`` (DeepSeek-V4.1): one
+        unit a slot in every region, moved straight across like a full SLOT.
+        Being live slots, a consumer's are written by its own forwards until
+        the previous tenant's last one has run, so its requests are fenced
+        (`_fence_write_requests`).
         """
         tt = transfer_tensors
         if tt is None or not tt.block_regions:
@@ -443,18 +458,28 @@ class MoRIIOConnector(KVConnectorBase):
                 "MoRIIO transfer regions are only moved in write mode; set "
                 "moriio_mode=write (or ATOM_MORIIO_MODE=write) on the consumer"
             )
-        if tt.slot_regions or self._verify_kv:
+        live_slots = list(tt.slot_regions)
+        # A slot region cut by TP rank or placed by index, or one beside a
+        # full SLOT or a staging pool, is a codec this mode does not read.
+        partial_slots = live_slots and (
+            tt.swa_block_regions
+            or tt.staging_region is not None
+            or tt.slot_region_tp_segments is not None
+            or tt.slot_region_consumer_indices is not None
+        )
+        if partial_slots or self._verify_kv:
             raise NotImplementedError(
                 "MoRIIO region mode moves PAGE and full SLOT regions only, "
                 "without ATOM_MORIIO_VERIFY"
             )
+        self._fences_write_requests = bool(live_slots) and not self.is_producer
 
         regions = [
             _Region.of(f"page.{i}.{p.region.semantic_role}", "page", p.region)
             for i, p in enumerate(tt.pages)
         ] + [
             _Region.of(f"slot.{i}.{r.semantic_role}", "slot", r)
-            for i, r in enumerate(tt.swa_block_regions)
+            for i, r in enumerate(list(tt.swa_block_regions) + live_slots)
         ]
         device_id = tt.pages[0].view.device.index
         local_meta: dict[str, list[bytes]] = {}
@@ -647,6 +672,9 @@ class MoRIIOConnector(KVConnectorBase):
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
         if self.transfer_mode == "write":
+            if self._fences_write_requests:
+                self._fence_write_requests(metadata.reqs_to_recv)
+                return
             for req_id, meta in metadata.reqs_to_recv.items():
                 self._request_write(req_id, meta)
             return
@@ -669,6 +697,39 @@ class MoRIIOConnector(KVConnectorBase):
                 meta,
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def _fence_write_requests(self, reqs_to_recv: dict[ReqId, ReqMeta]) -> None:
+        """Hold these receives' WRITE_REQs until this device has run what was
+        launched on it so far (`_issue_fenced_writes`).
+
+        A slot or block handed to a new request may have just been freed by
+        one whose last forward is still running -- with deferred output the
+        engine learns a request finished one forward late -- and that forward
+        writes it. The producer's RDMA is ordered against no stream here, so
+        it could land first and be overwritten. This is called on the
+        runner's stream ahead of the step's forward, so an event recorded now
+        fires after every forward that could still write these slots.
+        """
+        if not reqs_to_recv:
+            return
+        import torch
+
+        fence = torch.cuda.Event()
+        fence.record()
+        self._fenced_writes.extend(
+            (fence, req_id, meta) for req_id, meta in reqs_to_recv.items()
+        )
+
+    def _issue_fenced_writes(self) -> None:
+        """Ask for the pushes whose fence has fired. On the worker thread, from
+        ``get_finished``, which the engine keeps calling while a receive waits."""
+        waiting = []
+        for fence, req_id, meta in self._fenced_writes:
+            if fence.query():
+                self._request_write(req_id, meta)
+            else:
+                waiting.append((fence, req_id, meta))
+        self._fenced_writes = waiting
 
     def _locate_transfer_slots(self) -> None:
         """A producer's transfer slots are the top `state_transfer_slots` of its
@@ -803,20 +864,28 @@ class MoRIIOConnector(KVConnectorBase):
             )
 
     @staticmethod
+    def _split_at_kept_prefix(meta: ReqMeta) -> tuple[list[int], list[int], list[int]]:
+        """``(kept, dst, src)``: the leading blocks the consumer already holds,
+        which are not moved, and the blocks past them, paired one to one."""
+        kept = meta.num_computed_blocks
+        local = [int(b) for b in meta.local_block_ids]
+        src = [int(b) for b in (meta.remote_block_ids or [])[kept:]]
+        return local[:kept], local[kept:], src
+
+    def _note_kept_prefix(self, req_id: ReqId, kept_ids: list[int], is_mla: bool):
+        """Under verify, digest the reused prefix so a write into it is caught."""
+        if kept_ids:
+            rows = self._verify_rows_for(kept_ids, is_mla)
+            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+
+    @staticmethod
     def _rejects_transfer_subset(req_id: ReqId, meta: ReqMeta) -> bool:
         """Whether the request asks for a subset neither direction implements.
 
-        Both paths move every advertised block, paired one to one. A request to
-        skip already-computed blocks is safe to over-serve; a source stride is
-        not, because the pairing would put blocks in the wrong place.
+        Reads move every advertised block and writes the blocks past
+        ``num_computed_blocks``, paired one to one; a source stride is not
+        implemented, because that pairing would put blocks in the wrong place.
         """
-        if getattr(meta, "num_computed_blocks", 0):
-            logger.warning(
-                "req %s asks to skip %d already-computed blocks, which this "
-                "connector does not implement; transferring all blocks",
-                req_id,
-                meta.num_computed_blocks,
-            )
         if getattr(meta, "src_block_skip_factor", 1) != 1:
             logger.error(
                 "req %s: src_block_skip_factor=%s is not implemented by the "
@@ -837,8 +906,7 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
-        dst = [int(b) for b in meta.local_block_ids]
-        src = [int(b) for b in (meta.remote_block_ids or [])]
+        kept_ids, dst, src = self._split_at_kept_prefix(meta)
         try:
             self._source_covers(f"req {req_id}", dst, src)
         except ValueError as error:
@@ -883,6 +951,7 @@ class MoRIIOConnector(KVConnectorBase):
             rows = self._verify_rows_for(dst, is_mla)
             self._verify_rows[req_id] = rows
             self._verify_before[req_id] = self._verify_digest(rows)
+            self._note_kept_prefix(req_id, kept_ids, is_mla)
             if self._state_tensors:
                 self._verify_state_before[req_id] = (
                     dst_slot,
@@ -918,6 +987,7 @@ class MoRIIOConnector(KVConnectorBase):
             logger.exception("req %s: could not ask the producer to push KV", req_id)
             self._verify_rows.pop(req_id, None)
             self._verify_before.pop(req_id, None)
+            self._verify_kept.pop(req_id, None)
             self._verify_state_before.pop(req_id, None)
             self._fail_before_transfer(req_id, meta)
             return
@@ -1145,42 +1215,43 @@ class MoRIIOConnector(KVConnectorBase):
         return (idx[:, None] * self.kv_cache_block_size + offsets[None, :]).reshape(-1)
 
     def _verify_digest(self, rows: Any) -> dict[str, int]:
-        """Position-weighted byte digest of each layer's destination rows.
+        """Position-weighted byte digest of each K plane, and each V plane where
+        the layer has one, over the given rows (received blocks or the kept
+        prefix).
 
         Read as uint8 so the digest is dtype-agnostic, and stacked so all
-        layers cost one device sync rather than one each. Weighted because a
+        planes cost one device sync rather than one each. Weighted because a
         reused block still holds an earlier request's KV, and under a plain
         byte sum new KV with the same total looks like KV that never landed.
         """
         import torch
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
-        sample = self.kv_caches[names[0]].k_cache
-        row_bytes = sample[0].numel() * sample.element_size()
+        # V too, as its own entry: a write confined to V changes no K byte.
+        planes = [(name, self.kv_caches[name].k_cache) for name in names] + [
+            (f"{name}.v", self.kv_caches[name].v_cache)
+            for name in names
+            if self.kv_caches[name].v_cache is not None
+            and self.kv_caches[name].v_cache.numel()
+        ]
+        num_bytes = max(
+            rows.numel() * c[0].numel() * c.element_size() for _, c in planes
+        )
         # Weights stay below 2**16, so even a full 32k-token prompt sums far
         # inside int64.
         weights = (
-            torch.arange(
-                rows.numel() * row_bytes, dtype=torch.int64, device=sample.device
-            )
+            torch.arange(num_bytes, dtype=torch.int64, device=planes[0][1].device)
             % 65521
             + 1
         )
-        sums = [
-            torch.sum(
-                self.kv_caches[name]
-                .k_cache.index_select(0, rows)
-                .view(torch.uint8)
-                .reshape(-1)
-                .to(torch.int64)
-                * weights
-            )
-            for name in names
-        ]
-        return dict(zip(names, torch.stack(sums).tolist()))
+        sums = []
+        for _, cache in planes:
+            data = cache.index_select(0, rows).view(torch.uint8).reshape(-1)
+            sums.append(torch.sum(data.to(torch.int64) * weights[: data.numel()]))
+        return dict(zip([key for key, _ in planes], torch.stack(sums).tolist()))
 
     def _verify_landed(self, req_id: ReqId) -> None:
-        """Report layers whose destination never changed across the transfer."""
+        """Report K/V planes whose destination never changed across the transfer."""
         rows = self._verify_rows.pop(req_id, None)
         before = self._verify_before.pop(req_id, None)
         if rows is None or before is None:
@@ -1192,7 +1263,7 @@ class MoRIIOConnector(KVConnectorBase):
             # zeroed buffer; a non-zero one that did not move means an earlier
             # request's bytes were there and the transfer left them alone.
             logger.error(
-                "[moriio-verify] req %s: %d of %d layers unchanged after the "
+                "[moriio-verify] req %s: %d of %d K/V planes unchanged after the "
                 "transfer reported done (first %s, digest %d -> %d, rows=%d) -- "
                 "decode will attend over KV that never arrived",
                 req_id,
@@ -1205,9 +1276,36 @@ class MoRIIOConnector(KVConnectorBase):
             )
         else:
             logger.info(
-                "[moriio-verify] req %s: all %d layers changed",
+                "[moriio-verify] req %s: all %d K/V planes changed (%d rows received)",
                 req_id,
                 len(before),
+                rows.numel(),
+            )
+        self._verify_kept_landed(req_id)
+
+    def _verify_kept_landed(self, req_id: ReqId) -> None:
+        """Report a reused prefix block the receive wrote into."""
+        kept = self._verify_kept.pop(req_id, None)
+        if kept is None:
+            return
+        rows, before = kept
+        after = self._verify_digest(rows)
+        changed = [name for name, value in before.items() if after[name] != value]
+        if changed:
+            logger.error(
+                "[moriio-verify] req %s: %d of %d K/V planes changed in the %d reused "
+                "prefix rows (first %s) -- the receive wrote into blocks it kept",
+                req_id,
+                len(changed),
+                len(before),
+                rows.numel(),
+                changed[0],
+            )
+        else:
+            logger.info(
+                "[moriio-verify] req %s: %d reused prefix rows unchanged",
+                req_id,
+                rows.numel(),
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
@@ -2133,6 +2231,8 @@ class MoRIIOConnector(KVConnectorBase):
             self._service_write_requests()
         else:
             self._issue_ready_reads()
+            if self._fenced_writes:
+                self._issue_fenced_writes()
         done_recving, failed_reads = self._pop_done_transfers()
         for req_id in failed_reads:
             self._hold_failure(req_id)
@@ -2153,6 +2253,7 @@ class MoRIIOConnector(KVConnectorBase):
             for req_id in failed_recving:
                 self._verify_rows.pop(req_id, None)
                 self._verify_before.pop(req_id, None)
+                self._verify_kept.pop(req_id, None)
                 self._verify_state_before.pop(req_id, None)
                 with self._write_reports_lock:
                     self._write_state_digests.pop(req_id, None)
@@ -2202,6 +2303,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     4. Managing transfer_id <-> request_id mappings.
     """
 
+    # Set in `__init__` (`_keeps_region_prefix`).
+    _keeps_region_prefix = False
+    _receive_tally: list[int] | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -2216,6 +2321,28 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.dp_size = config.parallel_config.data_parallel_size
         self.dp_rank = config.parallel_config.data_parallel_rank
         self.host_ip = get_ip()
+        self.block_size = config.kv_cache_block_size
+        self.dcp_size = config.decode_context_parallel_size
+        # Tokens one block-table entry covers, the unit of the reused prefix.
+        self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
+        self.transfer_mode = MoRIIOConnector._transfer_mode_from(kv_transfer_config)
+        # Only a push skips the prefix a consumer holds. For a model the
+        # workers move as transfer regions that is opt-in, and DeepSeek-V4.1's
+        # alone (`ATOM_PD_RECEIVE_KEEPS_PREFIX`): its PAGE units past the hit
+        # and its STATE slot whole (`MoRIIOConnector._region_plan`).
+        self._keeps_region_prefix = _keeps_region_prefix(config.hf_config)
+        self.may_receive_suffix_and_state = (
+            not self.is_producer
+            and self.transfer_mode == "write"
+            and (
+                not _moves_transfer_regions(config.hf_config)
+                or self._keeps_region_prefix
+            )
+        )
+        # Receives, those that kept a prefix, and pages held, copied in and
+        # sent since the last summary line (`_note_receive`); None until the
+        # first.
+        self._receive_tally: list[int] | None = None
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2234,6 +2361,20 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
+    def _same_page_geometry(self, params: dict) -> bool:
+        """Whether the producer pages KV like this consumer (its advertised
+        ``block_size`` / ``dcp_size``); a block offset means nothing otherwise."""
+        return (
+            params.get("block_size") == self.block_size
+            and params.get("dcp_size") == self.dcp_size
+        )
+
+    def receives_suffix_and_state(self, seq: Sequence) -> bool:
+        """Asked when `may_receive_suffix_and_state`: a push from a producer
+        paging KV alike skips the blocks this consumer holds (`num_computed_blocks`)
+        and takes the state whole."""
+        return self._same_page_geometry(seq.kv_transfer_params or {})
+
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
 
@@ -2249,6 +2390,19 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             return len(seq.prompt_token_ids), True
 
         return 0, False
+
+    def receive_rewrites_prefix(self, seq: Sequence) -> bool:
+        # A receive pairs the request's block table with the producer's and
+        # writes it: all of it, the blocks of a cached prefix included, unless
+        # the push skips the prefix this consumer holds
+        # (`receives_suffix_and_state`). The worker then moves the blocks past
+        # it or fails the receive, never the whole table (`_request_write`).
+        params = seq.kv_transfer_params or {}
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return False
+        return not (
+            self.may_receive_suffix_and_state and self.receives_suffix_and_state(seq)
+        )
 
     def build_connector_meta(self) -> ConnectorMetadata:
         """Build a metadata snapshot of pending receive requests.
@@ -2317,12 +2471,77 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 list(seq.block_table),
                 getattr(seq, "state_slot", -1),
             )
+            if self.may_receive_suffix_and_state:
+                # A push skips the prefix this consumer holds when both ends
+                # number blocks alike; otherwise every block moves.
+                keeps_prefix = self._same_page_geometry(params)
+                if not keeps_prefix:
+                    logger.warning(
+                        "req %s: producer block_size=%r dcp_size=%r, consumer "
+                        "%d/%d; receiving every block",
+                        seq.id,
+                        params.get("block_size"),
+                        params.get("dcp_size"),
+                        self.block_size,
+                        self.dcp_size,
+                    )
+                params["num_computed_blocks"] = (
+                    seq.num_cached_tokens // self.hash_block_size if keeps_prefix else 0
+                )
+                if self._keeps_region_prefix:
+                    self._note_receive(seq, params["num_computed_blocks"])
             params["do_remote_prefill"] = False
             logger.debug(
                 "Queued req %s for remote KV loading (%d blocks)",
                 seq.id,
                 len(seq.block_table),
             )
+
+    #: Receives a summary line covers (`_note_receive`).
+    _RECEIVE_SUMMARY_EVERY = 256
+
+    def _note_receive(self, seq: Sequence, kept: int) -> None:
+        """Log what one receive keeps and what the producer sends: one line a
+        request, and a summary every `_RECEIVE_SUMMARY_EVERY`. Only with
+        `ATOM_PD_RECEIVE_KEEPS_PREFIX`, so the log of a run without it is
+        unchanged.
+
+        Of the `kept` pages, those this rank's pool held when the request
+        first asked other pools for its prefix (`Sequence.
+        shared_prefix_local_blocks`) were here already; the rest of the hit
+        was copied in from another pool.
+        """
+        pages = len(seq.block_table)
+        local = getattr(seq, "shared_prefix_local_blocks", -1)
+        held = kept if local < 0 else min(kept, local)
+        copied = kept - held
+        sent = pages - kept
+        logger.info(
+            "PD receive req %s: %s, %d of %d pages kept (%d held here, %d "
+            "copied from other pools), %d from the producer",
+            seq.id,
+            "prefix kept" if kept else "whole",
+            kept,
+            pages,
+            held,
+            copied,
+            sent,
+        )
+        tally = self._receive_tally
+        if tally is None:
+            tally = self._receive_tally = [0, 0, 0, 0, 0]
+        tally[0] += 1
+        tally[1] += bool(kept)
+        tally[2] += held
+        tally[3] += copied
+        tally[4] += sent
+        if tally[0] >= self._RECEIVE_SUMMARY_EVERY:
+            logger.info(
+                "PD receives, last %d: %d kept a prefix; pages held here %d, "
+                "copied from other pools %d, from the producer %d",
+                *tally,
+            )
+            self._receive_tally = None
 
     def request_finished(self, seq: Sequence) -> None:
         """Populate KV transfer output metadata when a request completes.
@@ -2362,6 +2581,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "remote_handshake_port": self.base_handshake_port,
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
+            "block_size": self.block_size,
+            "dcp_size": self.dcp_size,
             "transfer_id": seq.id,
             "first_token_id": first_token_id,
             "draft_token_ids": draft_token_ids,
@@ -2487,6 +2708,22 @@ class _PostFailed:
 
 
 _POST_FAILED = _PostFailed()
+
+
+def _moves_transfer_regions(hf_config: Any) -> bool:
+    """DeepSeek-V4 and V4.1 publish no per-layer caches, so the workers move
+    their KV and state as transfer regions (`MoRIIOConnector._register_regions`)."""
+    arches = getattr(hf_config, "architectures", None) or []
+    return any(str(a).startswith("DeepseekV4") for a in arches)
+
+
+def _keeps_region_prefix(hf_config: Any) -> bool:
+    """Whether a model moved as transfer regions has its consumer keep the
+    prefix it holds: DeepSeek-V4.1 with `ATOM_PD_RECEIVE_KEEPS_PREFIX`."""
+    arches = getattr(hf_config, "architectures", None) or []
+    return bool(envs.ATOM_PD_RECEIVE_KEEPS_PREFIX) and any(
+        str(a).startswith("DeepseekV41") for a in arches
+    )
 
 
 def _zmq_ctx(socket_type: int, addr: str):

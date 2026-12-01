@@ -468,7 +468,7 @@ and catches it; set it when chasing a corruption that does not reproduce.
 
 ## KV pool backend
 
-No variables. The paged KV pool is the engine's own unless a KV connector
+The paged KV pool is the engine's own unless a KV connector
 provides it (`KVConnectorBase.kv_pool_memory`,
 `KVConnectorSchedulerBase.make_block_pool`). The `umbp_pool` connector hands it to
 a MORI-UMBP standalone server so DP ranks share cached prefixes; it is set up
@@ -481,6 +481,33 @@ are documented in `atom/kv_transfer/pool/umbp/settings.py`. It serves
 DeepSeek-V4.1 under data-parallel attention (one runner per engine rank) and
 needs a MORI build whose UMBP L1 client copies into held slots (`Fetch` with
 `dst_slots`); startup refuses other models and tensor-parallel attention.
+
+Two engines may attach to one UMBP server, each under its own `namespace`; one
+that sees only its own devices names where they stand among the server's
+(`device_offset`). That is how a P/D pair shares the pool, with MoRI-IO as the
+prefill-to-decode hand-off: each engine runs `{"kv_connector": "multi",
+"connectors": [<moriio leg>, <umbp_pool leg>]}` (DeepSeek-V4.1 admits `multi` of
+exactly those two, for either `kv_role`; the decode's leg needs
+`"moriio_mode": "write"`). A Mooncake leg beside the pool is refused. The
+prefill engine copies a prefix another rank holds, a decode
+rank's included, and rebuilds the request state by replay; the decode engine
+receives each request whole from its producer, takes no prefix from the pool
+for it, and publishes what it received and what it generates. With
+`ATOM_PD_RECEIVE_KEEPS_PREFIX` the decode engine instead keeps the prefix it
+holds or copies from the pool and receives the pages past it.
+
+The variables below apply only with a pool the DP ranks share. A prefix another
+rank holds is copied into this rank's pool in the background while the request
+waits; they say when that copy starts and what the group does meanwhile.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_POOL_EARLY_COPY** | bool | true | Start a waiting request's prefix copy on any scheduler tick, before the prefill delayer decides, and keep a request whose copy is in flight out of the prefillable count. `0` starts the copy when admission or the prefillable probe first reaches the request. |
+| **ATOM_POOL_COPY_HOLDS_PREFILL** | bool | true | With the early copy: the DP group holds its prefill, within the delayer's bounds and for at most 8 ticks, for a rank whose waiting requests are all mid-copy. `0` counts that rank as blocked, so the group fires and the rank runs a dummy prefill. |
+| **ATOM_POOL_COPY_INPASS_WAIT_MS** | int | 20 | A pass waits this long at most, in all, for the copies its waiting requests are held back for, indexes what landed and schedules those requests in the same pass. A copy takes milliseconds and a pass ends in a step of hundreds, so without the wait a request whose prefix is copied in starts one step late. Each copy is waited for once: one that outlasts the budget stays in flight and is indexed by a later pass. `0` never waits and indexes a copy at the top of the next pass. The pool's `fetched ... blocks from peer pools` log line says in which pass each copy was indexed. |
+| **ATOM_POOL_COPY_WAIT_MS** | int | 300 | On a pass where no rank of the DP group has prefill to admit or a request decoding, and this rank's waiting requests are all mid-copy, wait this long at most for those copies and admit what landed in the same pass; otherwise the pass ends in a dummy step on every rank and the copy is seen only after it. A copy that misses the bound is not waited for again. `0` never waits. |
+| **ATOM_POOL_PROBED_PENDING** | bool | false | The prefill delayer's pending-token count takes a waiting request past its prefix hit in this rank's pool (the memoised admission probe) instead of at its whole prompt: fuller prefill forwards, later first tokens. |
+| **ATOM_POOL_REFRESH_LOCAL_PREFIX** | bool | true | When a waiting request's prefix is asked for from other ranks, mark what this rank already holds of it as just used, so the room made for the rest is not taken from it. |
 
 ## State checkpoints
 
@@ -798,9 +825,10 @@ layout selects bytes.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
+| **ATOM_PD_RECEIVE_KEEPS_PREFIX** | bool | 0 | MoRIIO P/D in write mode, set on the decode (`kv_consumer`), DeepSeek-V4.1. The decode rank keeps the prompt prefix its pool already holds, copies in what the other pools of a shared pool (`umbp_pool`) hold of the rest, the prefill rank's included, and asks the prefill for the pages past that hit only; the request's state slot travels whole whatever the hit. The kept pages are claimed and not written, so in a shared pool another rank may copy them out meanwhile; the prompt's last page is never part of a hit, so at least one page is always pushed. Where the two engines page KV differently the request is received whole as with 0, and a decode worker whose producer names too few source pages fails that receive instead of writing every page. The hit this leaves on the decode side is not the request's reported cache hit, which stays the prefill's. With it the decode logs one line a receive (`PD receive req N: prefix kept, K of M pages kept (H held here, C copied from other pools), S from the producer`) and a summary every 256. 0 = every page of the request is pushed, into fresh pages in a shared pool, and the log is unchanged. Models MoRIIO moves by layer (Kimi-K3) keep their prefix without it. **No effect on a Mooncake hand-off.** |
 | **ATOM_MORIIO_MODE** | str | "" | Decode (`kv_consumer`) only; a prefill serves both modes. `read` pulls the KV with RDMA reads; `write` sends the prefill the decode's block ids and has it push the KV with RDMA writes. Unset uses `moriio_mode` from `--kv-transfer-config`, else `read`. |
 | **ATOM_MORIIO_HANDSHAKE_TIMEOUT_S** | float | 300 | How long a request waits for the handshake with its peer (the prefill, in read mode; the decode, for a prefill in write mode) before it fails. A single handshake gives up after at most 30 s without a reply, so a peer that is gone cannot hold up the others, which share one thread. |
 | **ATOM_MORIIO_WRITE_TIMEOUT_S** | float | 600 | Write mode. A prefill starts no push this many seconds after the decode asked for it and reports it failed instead. A decode that never hears back fails the request `ATOM_PD_FAILED_WRITE_HOLD_S` after that deadline and holds its blocks until then, so a push started just in time can finish. The deadline is wall-clock, so prefill and decode clocks must agree to well within that hold. |
-| **ATOM_MORIIO_VERIFY** | bool | 0 | Debugging. Digest each layer's destination blocks before and after every receive and log, per request, the layers the transfer left unchanged. Costs a device sync per request, and allocates an int64 weight per destination byte (about 150 MB for a 32k-token MLA fp8 prompt) on the worker loop, so it is not meant for runs under load. |
+| **ATOM_MORIIO_VERIFY** | bool | 0 | Debugging. Digest each layer's destination blocks (K, and V where the layer has one) before and after every receive and log, per request, the K/V planes the transfer left unchanged; also digest the prefix blocks the decode kept instead of receiving (`num_computed_blocks`) and log an error if the receive wrote into them. Costs a device sync per request, and allocates an int64 weight per destination byte (about 150 MB for a 32k-token MLA fp8 prompt, plus a second digest over the kept prefix) on the worker loop, so it is not meant for runs under load. |
 
 A failed receive, in either mode, holds its blocks `ATOM_PD_FAILED_WRITE_HOLD_S` before the failure is reported: MoRI marks a batch failed on its first failed work request while the rest of it may still be in flight.

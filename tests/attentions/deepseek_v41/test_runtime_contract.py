@@ -210,7 +210,7 @@ def test_unimplemented_modes_fail_before_loading(override):
         validate_runtime_config(runtime_config(**override))
 
 
-def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
+def test_mp_store_mooncake_and_moriio_are_the_kv_transfers_admitted():
     validate_runtime_config(
         runtime_config(kv_transfer_config={"kv_connector": "lmcache_mp"})
     )
@@ -251,15 +251,38 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
-    for connector in ("lmcache_offload", "moriio"):
-        with pytest.raises(
-            ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-            "umbp_pool",
-        ):
-            validate_runtime_config(
-                runtime_config(kv_transfer_config={"kv_connector": connector})
+    # MoRI-IO P/D moves the same PAGE units and STATE slot as Mooncake's.
+    for role in ("kv_producer", "kv_consumer"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={"kv_connector": "moriio", "kv_role": role}
             )
+        )
+    with pytest.raises(ValueError, match="without an explicit kv_role"):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={"kv_connector": "moriio"})
+        )
+    with pytest.raises(
+        ValueError,
+        match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+        "moriio or umbp_pool",
+    ):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config={"kv_connector": "lmcache_offload"})
+        )
+    # Under `multi` the P/D leg is still Mooncake's alone.
+    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "moriio", "kv_role": "kv_producer"},
+                        {"kv_connector": "lmcache_mp"},
+                    ],
+                }
+            )
+        )
     # `multi` is admitted only as mooncake plus one offload tier.
     with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
         validate_runtime_config(
@@ -272,6 +295,96 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
                 enable_rapidserve=True,
             )
         )
+
+
+UMBP_POOL = {
+    "kv_connector": "umbp_pool",
+    "kv_connector_extra_config": {"address": "unix:///unused"},
+}
+
+
+def multi_config(*connectors):
+    return {"kv_connector": "multi", "connectors": list(connectors)}
+
+
+def replay_config(kv_transfer_config, **overrides):
+    """A shared pool's blocks carry PAGE only: every hit on one replays."""
+    return runtime_config(
+        kv_transfer_config=kv_transfer_config,
+        enable_encoder_swa_bounded_replay=True,
+        kv_cache_block_size=256,
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_moriio_pd_runs_over_the_shared_umbp_pool(role):
+    moriio = {"kv_connector": "moriio", "kv_role": role, "moriio_mode": "write"}
+    validate_runtime_config(replay_config(multi_config(moriio, UMBP_POOL)))
+    # Either order names the same two legs.
+    validate_runtime_config(replay_config(multi_config(UMBP_POOL, moriio)))
+    # As deployed: one DP-attention rank a GPU, each with its own pool.
+    validate_runtime_config(
+        replay_config(
+            multi_config(moriio, UMBP_POOL),
+            enable_dp_attention=True,
+            parallel_config=SimpleNamespace(data_parallel_size=4),
+        )
+    )
+    # The pool's own condition holds under P/D too: the prefill engine's hit on
+    # another rank's blocks has no STATE but the one it replays.
+    with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
+        validate_runtime_config(
+            runtime_config(kv_transfer_config=multi_config(moriio, UMBP_POOL))
+        )
+
+
+def test_the_pd_leg_over_the_pool_keeps_its_explicit_role():
+    with pytest.raises(ValueError, match="without an explicit kv_role"):
+        validate_runtime_config(
+            replay_config(multi_config({"kv_connector": "moriio"}, UMBP_POOL))
+        )
+
+
+@pytest.mark.parametrize(
+    "connectors",
+    [
+        # The pool beside a tier, or beside nothing, is not a P/D deployment.
+        [UMBP_POOL],
+        [UMBP_POOL, {"kv_connector": "mooncake_store"}],
+        [UMBP_POOL, {"kv_connector": "lmcache_mp"}],
+        # P/D takes one companion: a tier or the pool.
+        [
+            {"kv_connector": "moriio", "kv_role": "kv_producer"},
+            UMBP_POOL,
+            {"kv_connector": "mooncake_store"},
+        ],
+        [
+            {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+            {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+        ],
+        # Mooncake's receive does not say what it writes over in a pool other
+        # pools read; over the pool the hand-off is MoRI-IO's.
+        [{"kv_connector": "mooncake", "kv_role": "kv_producer"}, UMBP_POOL],
+        [{"kv_connector": "mooncake", "kv_role": "kv_consumer"}, UMBP_POOL],
+        # MoRI-IO beside a tier was never admitted.
+        [
+            {"kv_connector": "moriio", "kv_role": "kv_producer"},
+            {"kv_connector": "mooncake_store"},
+        ],
+    ],
+)
+def test_other_composites_with_the_pool_are_still_refused(connectors):
+    with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
+        validate_runtime_config(replay_config(multi_config(*connectors)))
+
+
+@pytest.mark.parametrize("tier", ["lmcache_mp", "mooncake_store"])
+def test_the_composites_admitted_before_still_are(tier):
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    validate_runtime_config(
+        replay_config(multi_config(producer, {"kv_connector": tier}))
+    )
 
 
 def vllm_plugin_config(**overrides):

@@ -243,6 +243,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # line, so D parses the body while P works. 0 = route answers 404 and the
     # router falls back to its serial relay.
     "ATOM_PD_LATE_KV": lambda: _flag_env("ATOM_PD_LATE_KV", "0"),
+    # MoRIIO P/D decode side (write mode), DeepSeek-V4.1: keep the prompt
+    # prefix this rank's pool already holds, or can copy from a pool it shares
+    # with other ranks (`umbp_pool`), and have the prefill push only the pages
+    # past it, plus the request's state slot, which always travels whole. 0 =
+    # every page of the request is pushed, into fresh pages in a shared pool.
+    # Other models MoRIIO moves by layer keep their prefix without it. No
+    # effect on a Mooncake hand-off: nothing there reads it.
+    "ATOM_PD_RECEIVE_KEEPS_PREFIX": lambda: _flag_env(
+        "ATOM_PD_RECEIVE_KEEPS_PREFIX", "0"
+    ),
     # Mooncake P/D, prefill (`kv_producer`): offer early handoff in
     # /kv_transfer_info (`early_handoff`). The router asks for it per request
     # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
@@ -1599,6 +1609,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Cap on the blocks held by early-loaded requests, as a fraction of the pool.
     "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC": lambda: _finite_float_env(
         "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", 0.15, allow_zero=True
+    ),
+    # A pool the DP ranks share (`umbp_pool`): start a waiting request's copy
+    # from another rank's pool on any scheduler tick, and keep a request whose
+    # copy is in flight out of the prefillable count. 0 starts the copy when
+    # admission or the prefillable probe first reaches the request.
+    "ATOM_POOL_EARLY_COPY": lambda: os.getenv("ATOM_POOL_EARLY_COPY", "1") == "1",
+    # With the early copy: a rank whose waiting requests are all mid-copy has
+    # the group hold its prefill for it (within the delayer's bounds). 0 counts
+    # that rank as blocked, so the group fires and it runs a dummy prefill.
+    "ATOM_POOL_COPY_HOLDS_PREFILL": lambda: (
+        os.getenv("ATOM_POOL_COPY_HOLDS_PREFILL", "1") == "1"
+    ),
+    # A pool the DP ranks share: on a pass where no rank of the group has
+    # anything to run and this rank's waiting requests are all mid-copy, wait
+    # this long at most (milliseconds) for those copies and admit what landed
+    # in the same pass. Otherwise the pass runs a dummy step on every rank and
+    # the copy is only seen after it. 0 never waits.
+    "ATOM_POOL_COPY_WAIT_MS": lambda: _int_env("ATOM_POOL_COPY_WAIT_MS", 300),
+    # A pool the DP ranks share: a pass waits this long at most (milliseconds,
+    # one budget a pass) for the copies its waiting requests are held back
+    # for, indexes what landed and schedules those requests in the same pass.
+    # A copy takes milliseconds, a pass ends in a step of hundreds: without
+    # the wait a request whose prefix is copied in starts one step late. 0
+    # never waits: a copy is indexed at the top of the next pass.
+    "ATOM_POOL_COPY_INPASS_WAIT_MS": lambda: _int_env(
+        "ATOM_POOL_COPY_INPASS_WAIT_MS", 20
+    ),
+    # A pool the DP ranks share: the prefill delayer's pending tokens count a
+    # waiting request past its prefix hit in this rank's pool (the admission
+    # probe), not at its whole prompt. Fuller prefill forwards, later first
+    # tokens. Off: the upper bound every other configuration uses.
+    "ATOM_POOL_PROBED_PENDING": lambda: (
+        os.getenv("ATOM_POOL_PROBED_PENDING", "0") == "1"
+    ),
+    # A pool the DP ranks share: when a waiting request's prefix is asked for
+    # from other ranks, mark what this rank already holds of it as just used.
+    # Under eviction pressure that part is this rank's oldest copy of the
+    # prefix and would be evicted to make room for the rest.
+    "ATOM_POOL_REFRESH_LOCAL_PREFIX": lambda: (
+        os.getenv("ATOM_POOL_REFRESH_LOCAL_PREFIX", "1") == "1"
     ),
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the

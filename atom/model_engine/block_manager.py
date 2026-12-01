@@ -295,9 +295,7 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
-        # The compressed KV blocks. Same class the sliding window uses for its
-        # own index space — hash eviction has to happen at the same moment in
-        # both or a prefix hit could be honoured by one pool and not the other.
+        # The paged KV blocks: one pool, indexed by prefix hash.
         self.kv: KVBlockPool = make_block_pool(
             config,
             num_blocks,
@@ -308,11 +306,20 @@ class BlockManager:
             reserve_null_block=state_runtime.checkpoint_spec is not None,
             kv_connector=kv_connector,
         )
+        # The connector's word on a request whose prompt a P/D receive writes
+        # whole (`KVConnectorSchedulerBase.receive_rewrites_prefix`); None
+        # without a connector, or with one that receives nothing.
+        self._receive_rewrites_prefix = getattr(
+            kv_connector, "receive_rewrites_prefix", None
+        )
         # Sequences whose prompt chain a content-sharing pool was already asked
         # for (`_fetch_shared_prefix`), by the seed it was asked under.
         self._shared_prefix_asked: WeakKeyDictionary[Sequence, int] = (
             WeakKeyDictionary()
         )
+        # Whether asking marks what this rank already holds of the prefix as
+        # just used, so the room made for the copy is not taken from it.
+        self._refresh_local_prefix = envs.ATOM_POOL_REFRESH_LOCAL_PREFIX
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1004,19 +1011,13 @@ class BlockManager:
     ) -> int:
         """Rightmost boundary every Pool.STATE class can resume from.
 
-        Each class answers "the rightmost boundary <= X that I accept", and no
-        class is monotone in another's answer, so they cannot be applied in
-        series: the largest SWA-complete boundary need not carry a state
-        checkpoint, and walking back to one that does can land on a boundary
-        whose trailing SWA window is gone. `allocate` then calls
-        `swa.claim_cached` for a hash the SWA pool never promised — which is
-        exactly the guarantee that method's docstring asks the caller for.
-
-        So run to a fixpoint: keep passing the candidate around the classes
-        until a full round changes nothing. Every answer is <= its input, so
-        each round either terminates or strictly decreases; 0 is absorbing.
-        Classes that do not apply are the identity, so a build with one class
-        settles on the first round.
+        Each class answers "the rightmost boundary <= X that I accept", and one
+        class need not be monotone in another's answer, so they cannot be
+        applied in series. Run to a fixpoint instead: keep passing the candidate
+        around the classes until a full round changes nothing. Every answer is
+        <= its input, so each round either terminates or strictly decreases; 0
+        is absorbing. `state_caches` holds the state checkpoint cache alone
+        today, so this settles on the first round.
 
         `assume_checkpointed` passes straight through to every class, giving the
         joint counterfactual: not "the answer minus one class's gate" but "the
@@ -1327,30 +1328,27 @@ class BlockManager:
             return 0
         # Step 1: compressed prefix (CSA/HCA/indexer share the block hash and
         # read the WHOLE history, so this stays a full front-to-back chained
-        # match). Record each block's hash for the SWA scan below.
+        # match). Record each block's hash for the state gate below.
         walk = walk_of(seq)
         if block_hashes is None:
             block_hashes = walk.hashes  # read, never extended, below
         else:
             block_hashes += walk.hashes
         compressed_hit = len(walk.hashes)
-        # Step 2: SWA only needs the trailing window before the boundary to be
-        # present (SWA is local). Scan right-to-left within the compressed prefix
-        # for the largest boundary whose window is SWA-cached (vLLM
-        # SlidingWindowManager; simple-hybrid one pass). Reduces compressed_hit
-        # → num_cached_blocks so we never reuse a block whose in-window SWA is
-        # gone (#1417), while out-of-window front blocks (SWA-freed) don't block
-        # the hit —
-        # plus step 3, the per-request state: neither the SSM recurrent state nor
-        # the V4 compressor ring can be rebuilt from cached blocks — the cache
-        # holds the compressor's output, the state is its rolling input window —
-        # so a boundary is only resumable where somebody checkpointed the state.
-        # `_gated_hit` settles the two gates jointly; neither can be applied to
-        # the other's answer.
-        resumable = self._gated_hit(seq, compressed_hit, block_hashes)
-        # A checkpoint far below the compressed hit loses to a bounded replay,
-        # which keeps the whole hit and rebuilds the state at its end.
-        num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
+        # Step 2, the per-request state: neither the SSM recurrent state nor the
+        # V4 compressor ring can be rebuilt from cached blocks -- the cache holds
+        # the compressor's output, the state is its rolling input window -- so a
+        # boundary is only resumable where somebody checkpointed the state
+        # (`_gated_hit`). A P/D receive whose producer pushes the state whole
+        # resumes nothing, so its hash hit stands.
+        if seq.state_from_peer:
+            # Nothing resumes from the prefix: the producer pushes the state.
+            resumable = num_cached_blocks = compressed_hit
+        else:
+            resumable = self._gated_hit(seq, compressed_hit, block_hashes)
+            # A checkpoint far below the compressed hit loses to a bounded
+            # replay, which keeps the whole hit and rebuilds the state at its end.
+            num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
         # Instrumentation: the pre-gate hit, so EngineStats can separate reuse
         # the gates declined (compressed_hit - num_cached_blocks) from reuse
         # lost to compressed eviction (everything above compressed_hit).
@@ -1469,8 +1467,40 @@ class BlockManager:
         )
         return self._no_joint(reason)
 
+    def _lands_whole_in_shared_pool(self, seq: Sequence) -> bool:
+        """Whether `seq`'s prompt KV arrives whole from a P/D producer, into a
+        pool other pools read.
+
+        Such a request takes no prefix hit and starts no copy from other
+        pools. The receive writes every block of its table, by RDMA, which no
+        stream orders: a claimed hit would be published blocks rewritten while
+        another pool copies them out (the pool's rule is that a block is read
+        from outside once its writes have landed, and stays as it is while
+        indexed), and a prefix copied in would be overwritten on arrival. With
+        no hit its blocks are fresh ones, published when the receive has
+        landed (`register_received_prefix`). The answer holds until the
+        connector is told of the allocation, so every probe of one admission
+        agrees with its `allocate`; from then on the request holds its blocks,
+        which is what `_fetch_shared_prefix` goes by.
+
+        Not so where the producer pushes only the pages past the hit
+        (`MoRIIOConnectorScheduler.receives_suffix_and_state`): the connector
+        answers that nothing is rewritten, and the request takes its prefix
+        hit and its copy from other pools like any other.
+        """
+        asks = self._receive_rewrites_prefix
+        return bool(
+            asks is not None
+            and getattr(self.kv, "read_by_other_pools", False)
+            and asks(seq)
+        )
+
     def _walk_prefix(self, seq: Sequence) -> _PrefixWalk:
         """`seq`'s contiguous HBM prefix hit, the costly half of `can_allocate`."""
+        if self._lands_whole_in_shared_pool(seq):
+            return _PrefixWalk(
+                seq.num_tokens, seq.cache_seed, self.kv.index_version, [], []
+            )
         if self.kv.shares_content and self.enable_prefix_caching:
             self._fetch_shared_prefix(seq)
         prompt = self._prompt_hashes(seq)
@@ -1502,6 +1532,16 @@ class BlockManager:
         """
         if self._shared_prefix_asked.get(seq) == seq.cache_seed:
             return
+        if seq.block_table or self._lands_whole_in_shared_pool(seq):
+            # A request to be received whole, before its allocation and after:
+            # parked for the receive it holds its blocks, and admission asks
+            # about a copy on every pass it waits through, when the connector
+            # no longer names it (`_lands_whole_in_shared_pool`). A copy then
+            # would put a second copy of the prefix beside the blocks being
+            # received and hold the request back for it. Not recorded as
+            # asked: preempted after its receive, the request prefills here
+            # and asks then.
+            return
         self._shared_prefix_asked[seq] = seq.cache_seed
         n = self._n_hash_blocks(seq) - 1
         if n <= 0:
@@ -1513,15 +1553,35 @@ class BlockManager:
         local = 0
         while local < n and get(chain[local]) is not None:
             local += 1
+        seq.shared_prefix_local_blocks = local
+        if local and self._refresh_local_prefix and self.copies_shared_prefixes:
+            # The copy below needs room, and so do the copies of other waiting
+            # requests: what this rank already holds of the prefix is the
+            # oldest copy of it here, so it would be the first to go, and the
+            # walk would then miss at block 0 with the rest just copied in.
+            self._refresh_cached_blocks([get(h) for h in chain[:local]])
         if local == n:
             return
-        tokens_of = lambda i: self._hash_block_tokens(seq, local + i)
+
+        def tokens_of(i: int):
+            return self._hash_block_tokens(seq, local + i)
+
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
             self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def _refresh_cached_blocks(self, block_ids: list[int]) -> None:
+        """Tell the pool these cached blocks were just used: a hold and a
+        release each, which makes them its most recently released blocks and,
+        in a pool that keeps the newest copies of shared content, the copy to
+        keep."""
+        self.kv.claim_many(block_ids)
+        free = self.kv.free
+        for block_id in block_ids:
+            free(block_id)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
         """Whether `seq` should wait for its prefix to arrive from other pools.
@@ -1536,6 +1596,31 @@ class BlockManager:
         ):
             return False
         self._fetch_shared_prefix(seq)
+        return self.kv.fetch_pending(seq.id)
+
+    @property
+    def copies_shared_prefixes(self) -> bool:
+        """Whether prefixes other pools hold are copied in in the background."""
+        return bool(
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and getattr(self.kv, "async_fetch", False)
+        )
+
+    def start_shared_prefix_copy(self, seq: Sequence) -> bool:
+        """Ask for `seq`'s prefix now unless it was asked for already
+        (`_fetch_shared_prefix`). True when this call asked. Only with
+        `copies_shared_prefixes`."""
+        if self._shared_prefix_asked.get(seq) == seq.cache_seed:
+            return False
+        self._fetch_shared_prefix(seq)
+        # A request that asks for nothing (`_lands_whole_in_shared_pool`) is
+        # not counted against the caller's copies per tick.
+        return self._shared_prefix_asked.get(seq) == seq.cache_seed
+
+    def shared_prefix_in_flight(self, seq: Sequence) -> bool:
+        """Whether a copy of `seq`'s prefix is in flight. A probe: it starts
+        none (`shared_prefix_pending` does). Only with `copies_shared_prefixes`."""
         return self.kv.fetch_pending(seq.id)
 
     def _admission_walk(self, seq: Sequence) -> _PrefixWalk:
@@ -1626,7 +1711,8 @@ class BlockManager:
         cost, with the walk memoised per seq. The same `_evaluate`, so state
         room, the gates, the replay, checkpoint demand/end, the used hit blocks
         and the fit are re-asked on every call, and the answer is the exact
-        probe's.
+        probe's. One exception: before a P/D receive's first lookup sets
+        `seq.state_from_peer`, planning sees the gated hit that admission lifts.
 
         The walk is reused while nothing it read moved: no `watched` hash was
         evicted or remapped to another block (`_note_index_change`; more than
@@ -1755,8 +1841,11 @@ class BlockManager:
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none.
+        state instead of restoring it, and a P/D producer pushes it whole, so
+        either resumes from none.
         """
+        if seq.state_from_peer:
+            return -1
         if joint_hash != -1:
             return joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
@@ -1786,8 +1875,7 @@ class BlockManager:
           - the hit can be lowered at all: no joint boundary, and a request
             state that is rebuilt by replay (or none);
           - every cache class still accepts the lowered boundary -- the same
-            SWA-window and state gates `can_allocate` applied to the original,
-            so a lowered hit never claims a block whose window is gone;
+            state gate `can_allocate` applied to the original;
           - the pool can give the extra fresh blocks.
         Otherwise leaves `probe` untouched and returns False.
         """
@@ -3466,8 +3554,7 @@ class BlockManager:
         against. Unset means the prompt's remainder, the prefill answer; decode
         passes 1 or 0. Everything else follows from that one number — a class
         needing a long hand-over (V4's ring, 131) simply never qualifies
-        mid-generation, one that hands nothing over (a retaining SWA pool, 0)
-        always does, one that cannot keep a checkpoint at all (`inf`) never
+        mid-generation, one that cannot keep a checkpoint at all (`inf`) never
         does, and a request stopping on this step passes 0 and keeps nothing
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.

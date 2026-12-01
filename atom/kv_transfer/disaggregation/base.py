@@ -168,6 +168,14 @@ class KVConnectorSchedulerBase(ABC):
         """Release threads or sockets the connector holds at engine shutdown."""
 
     supports_pd_admission = False
+    # Whether any receive can skip the local prefix and bring the state whole;
+    # only then is `receives_suffix_and_state` asked.
+    may_receive_suffix_and_state = False
+
+    def receives_suffix_and_state(self, seq: Any) -> bool:
+        """Whether `seq`'s remote prefill receives only the blocks past its local
+        hit, and its per-request state whole (`Sequence.state_from_peer`)."""
+        return False
 
     def stage_state_for_send(self, seq: Any, src_slot: int, dst_slot: int) -> None:
         """Have the workers copy a finished request's state into its transfer
@@ -181,6 +189,17 @@ class KVConnectorSchedulerBase(ABC):
     ) -> int | None:
         """First destination block for this PD load; None for other loads."""
         return None
+
+    def receive_rewrites_prefix(self, seq: Any) -> bool:
+        """Whether `seq` waits for a P/D receive that writes its whole block
+        table, the blocks of a prefix this engine already holds included.
+
+        Asked before allocation. `BlockManager` then gives the request no
+        prefix hit in a pool other pools read (`KVBlockPool.
+        read_by_other_pools`): the receive would rewrite published blocks under
+        a reader no stream of this process orders it against.
+        """
+        return False
 
     @abstractmethod
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
