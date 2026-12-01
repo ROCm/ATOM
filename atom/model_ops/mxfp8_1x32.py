@@ -238,6 +238,38 @@ def mx32_quant_groups(y):
 
 
 @triton.jit
+def mx32_e4m3_bits(v):
+    """fp32 v, |v| <= 448 (finite) -> its e4m3fn byte, RNE (uint8): the
+    hardware conversion's bits, in integer / fp32 arithmetic. A kernel with an
+    fp8 conversion sets the MODE register at entry (s_setreg), which LLVM treats
+    as a memory clobber: its uniform loads then stop being scalar loads (a
+    kernel that waits on an index load before its row loads gets slower)."""
+    bits = v.to(tl.uint32, bitcast=True)
+    sign = (bits >> 24) & 0x80
+    mag = bits & 0x7FFFFFFF
+    # Normal (|v| >= 2^-6): round the fp32 mantissa to 3 bits, RNE, the carry
+    # running into the exponent; rebias 127 -> 7.
+    nrm = ((mag + 0x7FFFF + ((mag >> 20) & 1)) >> 20) - (120 << 3)
+    # Subnormal (|v| < 2^-6): |v| / 2^-9 rounded to an integer, RNE (2^23 trick:
+    # exact for 0 <= x < 2^22); 8 is the smallest normal, encoded alike.
+    a = mag.to(tl.float32, bitcast=True)
+    sub = ((a * 512.0 + 8388608.0) - 8388608.0).to(tl.uint32)
+    code = tl.where(mag < 0x3C800000, sub, nrm)  # 0x3C800000: 2^-6
+    return (code | sign).to(tl.uint8)
+
+
+@triton.jit
+def mx32_quant_groups_bits(y):
+    """`mx32_quant_groups` with the fp8 codes as bytes (`mx32_e4m3_bits`):
+    y [G, 32] fp32 -> (uint8 e4m3 codes [G, 32], e8m0 bytes [G])."""
+    amax = tl.max(tl.abs(y), axis=1)
+    amax = tl.minimum(tl.maximum(amax, 1e-10), 448.0 * 6.646139978924579e35)  # 2^119
+    e, inv = mx32_e8m0(amax)
+    v = tl.minimum(tl.maximum(y * inv[:, None], -448.0), 448.0)
+    return mx32_e4m3_bits(v), e.to(tl.uint8)
+
+
+@triton.jit
 def _mx32_fill_kernel(q_ptr, s_ptr, start, M, K: tl.constexpr, N32K4: tl.constexpr):
     """Rows [start, M): what quantizing a zero row gives (fp8 0, byte 85); rows [M, pad32(M)) of an
     n32k4 buffer: 0x7F."""
@@ -447,6 +479,37 @@ def linear_forward(
     lead = x.shape[:-1]
     x2 = x.reshape(-1, k)
     m = x2.shape[0]
+    if out is None and "_pn_residual" in layer.__dict__:
+        # ATOM_FOLD_POSTNORM: residual add + per-tile sums of squares in the epilogue
+        from atom.model_ops import fold_postnorm
+
+        res = fold_postnorm.linear_wants(layer, m)
+        if res is not None and x_scale is not None and otype == torch.bfloat16:
+            from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
+                gemm_afp8wfp8_preshuffle,
+                residual_ssq_tiles,
+            )
+
+            y = torch.empty((m, n), dtype=otype, device=x.device)
+            ssq = torch.empty(
+                (m, residual_ssq_tiles(m, n)), dtype=torch.float32, device=x.device
+            )
+            xs = gemm_scale_view(x_scale.reshape(-1), m, k)
+            gemm_afp8wfp8_preshuffle(
+                x2,
+                layer.weight,
+                xs,
+                layer.mx1x32_w_scale,
+                dtype=otype,
+                y=y,
+                scale_layout="n32k4",
+                x_scale_group_size=GROUP,
+                w_scale_block_size=(1, GROUP),
+                residual=res.view(m, n),
+                ssq=ssq,
+            )
+            layer.__dict__["_pn_ssq"] = ssq
+            return y.view(*lead, n)
     if out is not None:
         y = out.view(m, n)
         mx1x32_gemm_into_output(x2, x_scale, layer.weight, layer.mx1x32_w_scale, y)

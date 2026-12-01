@@ -25,6 +25,24 @@ from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
+# ATOM_MTP_DRAFT_SPAN_GRAPH (default off): the fused-glue propose (step-0 graph, advance, step graph, advance,
+# step graph, last-pass store) recorded as ONE graph per (running_bs, scheduled_bs, record rows), so the draft span
+# is one replay: no eager glue launches and no graph-launch boundaries between the passes. The passes inside are
+# the same forward + epilogue code the per-pass graphs record. Captured the second time a key is seen (the first
+# runs the per-pass path, warm); a replay redoes only the host half of the glue (shapes, metadata views,
+# max_seqlen_k) and copies the verdict's rejected counts / anchors into the recording's own buffers. Falls back to
+# the per-pass path on a dummy run, without step-0's or the mid-step's graph, a ragged verify, or where the glue's
+# metadata refresh would launch work (FlyDSL plan, 1024-token pages, kv_indices).
+import os as _os
+
+_SPAN_GRAPH = _os.environ.get("ATOM_MTP_DRAFT_SPAN_GRAPH", "0") == "1"
+
+
+def _eager_pass(graph: DraftGraph, running_bs: int, staged: dict):
+    """What `DraftGraph.run` replays (and the epilogue it leaves outside), run directly."""
+    out = graph._to_capture(running_bs, **staged)
+    return out if graph.capture_epilogue else graph._run_epilogue(out, running_bs, **staged)
+
 
 def _pcp_active_for_draft_model(draft_model: nn.Module) -> bool:
     # DeepSeek V2/DSA draft models share this sparse-MLA PCP gate.
@@ -292,7 +310,12 @@ class EagleProposer(Drafter):
         )
 
     def _stage_step0(
-        self, running_bs, scheduled_bs, input_ids, positions, hidden_states,
+        self,
+        running_bs,
+        scheduled_bs,
+        input_ids,
+        positions,
+        hidden_states,
         last_token_indices,
     ):
         """Copy the verify stream into the step-0 pass's buffers as flat rows.
@@ -576,6 +599,8 @@ class EagleProposer(Drafter):
             restore()
             return build_context(**kwargs)
 
+        if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT:
+            self._draft_token_split()  # its buffer, before any capture
         try:
             super().warmup_draft_graphs(build_pristine_context, end_trace)
         finally:
@@ -590,6 +615,16 @@ class EagleProposer(Drafter):
                 ids_dtype=self.step.buffer("input_ids", 0).dtype,
                 query_width=self.mtp_k + 1,
                 max_bs=self.config.max_num_seqs,
+                token_split=(
+                    self._draft_token_split()
+                    if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT
+                    else None
+                ),
+                rs=(
+                    getattr(self, "spec_rs", None)
+                    if envs.ATOM_MTP_FUSED_RS_STORE
+                    else None
+                ),
             )
 
     def _step_warmup_inputs(self, running_bs, **staged):
@@ -786,6 +821,14 @@ class EagleProposer(Drafter):
             num_reject_tokens=num_reject_tokens,
             **mtp_decode_kwargs,
         )
+        token_split = (
+            self._draft_token_split() if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT else None
+        )
+        if token_split is not None:
+            # The value the fused advance writes, so that a recording made from
+            # here (warmup) reads the same buffer a served pass does.
+            token_split.write(attn_metadata.context_lens[:running_bs])
+            workinfos["gfx12_token_split_tiles"] = token_split.metadata()
         for k, v in workinfos.items():
             attn_metadata.__dict__[k] = v
         return workinfos
@@ -806,6 +849,27 @@ class EagleProposer(Drafter):
 
         forward_context = get_forward_context()
         context = forward_context.context
+        # What the runner's fused verify epilogue already wrote for this step
+        # (`verify_epilogue_targets`), if it ran.
+        handoff = self.__dict__.pop("verify_handoff", None)
+        # ATOM_MTP_DRAFT_PRESENCE_PENALTY: this step's requests and no drafts yet,
+        # before the (recorded) passes read them.
+        draft_presence = getattr(self, "draft_presence", None)
+        if draft_presence is not None and not (
+            handoff is not None and handoff.presence_begun
+        ):
+            draft_presence.begin(
+                getattr(self.runner, "_presence_step", None), context.scheduled_bs
+            )
+        if draft_presence is not None:
+            # ATOM_MTP_DRAFT_VOCAB: the staged rows' masks onto the draft columns
+            # (a no-op without a draft vocabulary or where its mask is a view).
+            draft_presence.stage_vocab(context.scheduled_bs)
+        # A mid-step's token split (ATOM_MTP_ADVANCE_TOKEN_SPLIT) is installed by
+        # the advance that precedes it; none may reach step 0 from a last step.
+        if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT:
+            forward_context.attn_metadata.__dict__.pop("gfx12_token_split_tiles", None)
+        staged0 = handoff.staged0 if handoff is not None else None
         if self._fused_glue_applies(context):
             return self._propose_fused_glue(
                 target_token_ids,
@@ -814,7 +878,9 @@ class EagleProposer(Drafter):
                 num_reject_tokens,
                 next_token_ids,
                 last_token_indices,
+                staged0=staged0,
             )
+        assert staged0 is None, "step 0 staged for a propose without the fused glue"
         attn_metadata = forward_context.attn_metadata
         scheduled_bs = context.scheduled_bs
         batch_info = self.runner.forward_vars["batch_info"].gpu
@@ -909,9 +975,11 @@ class EagleProposer(Drafter):
                     running_tokens=(
                         running_bs
                         if i
-                        else running_bs * (self.mtp_k + 1)
-                        if step0_graphed
-                        else input_ids.shape[0]
+                        else (
+                            running_bs * (self.mtp_k + 1)
+                            if step0_graphed
+                            else input_ids.shape[0]
+                        )
                     ),
                     # Only a widened pass runs a height the group agreed on.
                     running_tokens_are_unified=(
@@ -1045,6 +1113,10 @@ class EagleProposer(Drafter):
                     next_input_ids = self.model.compute_draft_ids(
                         sample_hidden_states, out=exported
                     )
+                spec_rs = getattr(self, "spec_rs", None)
+                if spec_rs is not None:
+                    # ATOM_MTP_REJECTION_SAMPLING: this pass's q records.
+                    spec_rs.store_step(i, scheduled_bs, context)
 
                 if i < self.mtp_k - 1:
                     # Read before step 0's rewrite below flips it to decode.
@@ -1149,6 +1221,48 @@ class EagleProposer(Drafter):
             and not envs.ATOM_DEBUG_FORCE_SKIP_DRAFT_MODEL
         )
 
+    def verify_epilogue_targets(
+        self,
+        target_token_ids: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+    ) -> tuple[dict | None, object | None]:
+        """`Drafter.verify_epilogue_targets`: step 0's staging where
+        `_propose_fused_glue` would stage it in one launch (a uniform verify
+        replaying a step-0 recording), and the draft presence penalty."""
+        context = get_forward_context().context
+        stage = None
+        if self._fused_glue_applies(context) and not context.is_dummy_run:
+            running_bs = context.running_bs
+            scheduled_bs = context.scheduled_bs
+            q = self.mtp_k + 1
+            if (
+                self._step0_graphed(context, running_bs)
+                and target_token_ids.shape[0] == scheduled_bs * q
+            ):
+                stage = {
+                    "input_ids": target_token_ids,
+                    "positions": (
+                        target_positions[0]
+                        if target_positions.ndim == 2
+                        else target_positions
+                    ),
+                    "hidden_states": target_hidden_states,
+                    "staged": {
+                        role: self.step0.buffer(role, running_bs)
+                        for role in (
+                            "input_ids",
+                            "positions",
+                            "hidden_states",
+                            "last_token_indices",
+                        )
+                    },
+                    "scheduled_bs": scheduled_bs,
+                    "running_bs": running_bs,
+                    "query_width": q,
+                }
+        return stage, getattr(self, "draft_presence", None)
+
     def _fused_glue_deployment_applies(self) -> bool:
         """The deployment half of `_fused_glue_applies`, decided once."""
         applies = getattr(self, "_fused_glue_deployment", None)
@@ -1178,6 +1292,39 @@ class EagleProposer(Drafter):
             and not _pcp_active_for_draft_model(self.model)
         )
 
+    def _draft_token_split(self):
+        """ATOM_MTP_ADVANCE_TOKEN_SPLIT's `DraftTokenSplit`, made once (outside
+        a capture: `warmup_draft_graphs` asks first), or None."""
+        split = getattr(self, "_token_split", False)
+        if split is False:
+            split = None
+            if self._fused_glue_deployment_applies():
+                from atom.spec_decode.eagle_fused_glue import draft_token_split
+
+                split = draft_token_split(
+                    self.runner.attn_metadata_builder, self.device
+                )
+                if split is not None:
+                    logger.info(
+                        "MTP draft token split: written by the advance kernel "
+                        "(tile %d, %d KV heads)",
+                        split.tile,
+                        split.heads,
+                    )
+            self._token_split = split
+        return split
+
+    def _draft_kv_indices(self) -> bool:
+        """Whether the fused advance generates kv_indices (see
+        ATOM_MTP_SKIP_DRAFT_KV_INDICES)."""
+        gen = getattr(self, "_gen_kv_indices", None)
+        if gen is None:
+            from atom.spec_decode.eagle_fused_glue import draft_reads_kv_indices
+
+            gen = draft_reads_kv_indices(self.runner.attn_metadata_builder)
+            self._gen_kv_indices = gen
+        return gen
+
     def _propose_fused_glue(
         self,
         target_token_ids: torch.Tensor,
@@ -1186,8 +1333,202 @@ class EagleProposer(Drafter):
         num_reject_tokens: torch.Tensor,
         next_token_ids: torch.Tensor,
         last_token_indices: torch.Tensor,
+        staged0: dict | None = None,
+    ) -> torch.Tensor:
+        args = (target_token_ids, target_positions, target_hidden_states, num_reject_tokens, next_token_ids,
+                last_token_indices)
+        if _SPAN_GRAPH:
+            out = self._span_graph_propose(args, staged0)
+            if out is not None:
+                return out
+        return self._propose_fused_glue_impl(*args, staged0=staged0)
+
+    # ---------------------------------------------------------------- ATOM_MTP_DRAFT_SPAN_GRAPH
+    def _span_key(self, args, staged0):
+        """(running_bs, scheduled_bs, record rows), or None where the span graph does not apply."""
+        forward_context = get_forward_context()
+        context = forward_context.context
+        target_token_ids = args[0]
+        q = self.mtp_k + 1
+        running_bs, scheduled_bs = context.running_bs, context.scheduled_bs
+        builder = self.runner.attn_metadata_builder
+        if (
+            context.is_dummy_run
+            or not self._step0_graphed(context, running_bs)
+            or self.step is None
+            or not self.step.is_captured(running_bs)
+            or target_token_ids.shape[0] != scheduled_bs * q
+            or envs.ATOM_PA_FLYDSL
+            or getattr(builder, "block_size", 0) == 1024
+            or not envs.ATOM_MTP_FUSED_RS_STORE
+            or envs.ATOM_MTP_DRAFT_RANK_CHECK
+            or (not envs.ATOM_MTP_SKIP_DRAFT_KV_INDICES or self._draft_kv_indices())
+            or forward_context.attn_metadata.slot_mapping is None
+        ):
+            return None
+        spec_rs = getattr(self, "spec_rs", None)
+        rec_bs = min(int(scheduled_bs), spec_rs.active_bs) if spec_rs is not None else -1
+        return (running_bs, scheduled_bs, rec_bs)
+
+    def _span_graph_propose(self, args, staged0):
+        key = self._span_key(args, staged0)
+        if key is None:
+            self._span_stats["fallback"] = self._span_stats.get("fallback", 0) + 1
+            return None
+        num_reject_tokens, last_token_indices = args[3], args[5]
+        ent = self._span_graphs.get(key)
+        if ent is not None:
+            if (staged0 is not None) != ent["staged0"]:
+                self._span_stats["moved"] = self._span_stats.get("moved", 0) + 1
+                return None
+            if staged0 is None:
+                self._span_stage0(args)
+            # the verdict's rejected counts and anchors into the recording's own copies (a producer that already
+            # wrote them there costs nothing)
+            for src, dst in ((num_reject_tokens, ent["reject"]), (last_token_indices, ent["anchors"])):
+                if src.data_ptr() != dst.data_ptr():
+                    dst.copy_(src)
+            self._span_host_half(args)
+            ent["graph"].replay()
+            self._span_stats["replay"] = self._span_stats.get("replay", 0) + 1
+            return ent["draft_ids"]
+        seen = self._span_seen.get(key, 0) + 1
+        self._span_seen[key] = seen
+        if seen < 2:
+            return None  # the per-pass path warms this key first
+        return self._span_capture(key, args, staged0)
+
+    @property
+    def _span_graphs(self) -> dict:
+        return self.__dict__.setdefault("_span_graphs_d", {})
+
+    @property
+    def _span_seen(self) -> dict:
+        return self.__dict__.setdefault("_span_seen_d", {})
+
+    @property
+    def _span_stats(self) -> dict:
+        return self.__dict__.setdefault("_span_stats_d", {})
+
+    def _span_stage0(self, args):
+        """Step 0's staging (outside the graph: it reads the verify's own buffers), as the impl would."""
+        from atom.spec_decode.eagle_fused_glue import stage_verify_step0
+
+        target_token_ids, target_positions, target_hidden_states, _, next_token_ids, last_token_indices = args
+        context = get_forward_context().context
+        running_bs, scheduled_bs = context.running_bs, context.scheduled_bs
+        return stage_verify_step0(
+            target_token_ids,
+            next_token_ids,
+            last_token_indices,
+            target_positions[0] if target_positions.ndim == 2 else target_positions,
+            target_hidden_states,
+            {
+                role: self.step0.buffer(role, running_bs)
+                for role in ("input_ids", "positions", "hidden_states", "last_token_indices")
+            },
+            scheduled_bs=scheduled_bs,
+            running_bs=running_bs,
+            query_width=self.mtp_k + 1,
+            max_bs=self.config.max_num_seqs,
+        )
+
+    def _span_host_half(self, args):
+        """Everything `_propose_fused_glue_impl` does on the host around its launches (a replay stands in for the
+        launches): the passes' forward-context shapes, step 0's metadata views, max_seqlen_k and the advances'
+        workinfos, leaving the host state where the per-pass path leaves it."""
+        forward_context = get_forward_context()
+        context = forward_context.context
+        attn_metadata = forward_context.attn_metadata
+        scheduled_bs, running_bs = context.scheduled_bs, context.running_bs
+        batch_info = self.runner.forward_vars["batch_info"].gpu
+        builder = self.runner.attn_metadata_builder
+        num_tokens = args[0].shape[0]
+        num_reject_tokens, last_token_indices = args[3], args[5]
+        q = self.mtp_k + 1
+        context.is_draft = True
+        attn_metadata.slot_mapping = attn_metadata.slot_mapping[:num_tokens]
+        for i in range(self.mtp_k):
+            self._publish_draft_shape(
+                forward_context,
+                scheduled_tokens=scheduled_bs if i else num_tokens,
+                running_tokens=running_bs if i else running_bs * q,
+                running_tokens_are_unified=True,
+                scheduled_tokens_gpu=batch_info[0:1] if i else batch_info[1:2],
+            )
+            if i == self.mtp_k - 1:
+                break
+            if i == 0:
+                self._enter_decode_metadata(
+                    scheduled_bs, running_bs, None, last_token_indices, num_reject_tokens, device_writes=False
+                )
+            attn_metadata.max_seqlen_k += 1
+            var = self.runner.forward_vars
+            workinfos = builder.finish_mtp_decode(running_bs, var["slot_mapping"].gpu[:running_bs])
+            if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT:
+                split = self._draft_token_split()
+                if split is not None:
+                    workinfos["gfx12_token_split_tiles"] = split.metadata()
+            for k, v in workinfos.items():
+                attn_metadata.__dict__[k] = v
+
+    def _span_capture(self, key, args, staged0):
+        from atom.utils.h2d import capturing
+
+        if staged0 is None:
+            staged0 = self._span_stage0(args)
+            had_staged0 = False
+        else:
+            had_staged0 = True
+        pool = self.__dict__.get("_span_pool")
+        if pool is None:
+            pool = self.__dict__["_span_pool"] = torch.cuda.graph_pool_handle()
+        # the recording reads the verdict from buffers of its own (the verdict's tensors move between steps)
+        reject, anchors = args[3].clone(), args[5].clone()
+        from atom.model_ops import verify_epilogue as _ve
+
+        if (
+            _ve.persistent_verdict(args[3])
+            and _ve.persistent_verdict(args[5])
+            and args[3].is_contiguous()
+            and args[5].is_contiguous()
+        ):
+            # ATOM_PERSISTENT_VERDICT: record on the fixed verdict rows themselves; a
+            # replay then copies nothing (src is dst)
+            reject, anchors = args[3], args[5]
+        args = args[:3] + (reject, args[4], anchors)
+        graph = torch.cuda.CUDAGraph()
+        # as region_graph records: on the current stream, thread_local (the NCCL watchdog polls hipEventQuery)
+        cur = torch.cuda.current_stream()
+        # (a capture needs a side stream; torch.cuda.graph's own one when serving runs on the default stream)
+        cap_stream = None if cur == torch.cuda.default_stream() else cur
+        with capturing(), torch.cuda.graph(
+            graph, pool, stream=cap_stream, capture_error_mode="thread_local"
+        ):
+            draft_ids = self._propose_fused_glue_impl(*args, staged0=staged0, eager_passes=True)
+        graph.replay()
+        self._span_graphs[key] = dict(
+            graph=graph, draft_ids=draft_ids, reject=reject, anchors=anchors, staged0=had_staged0,
+        )
+        self._span_stats["capture"] = self._span_stats.get("capture", 0) + 1
+        logger.info("ATOM_MTP_DRAFT_SPAN_GRAPH: recorded the draft span at %s", key)
+        return draft_ids
+
+    def _propose_fused_glue_impl(
+        self,
+        target_token_ids: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        num_reject_tokens: torch.Tensor,
+        next_token_ids: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        staged0: dict | None = None,
+        eager_passes: bool = False,
     ) -> torch.Tensor:
         """`propose` with the eager work between passes fused (`eagle_fused_glue`).
+
+        ``eager_passes`` (ATOM_MTP_DRAFT_SPAN_GRAPH's capture): run the passes' recorded code directly instead of
+        replaying their graphs, so an enclosing capture records them.
 
         The passes, their labels, the forward-context shapes and every host
         field of the metadata are `propose`'s. What changes is how the device
@@ -1196,10 +1537,16 @@ class EagleProposer(Drafter):
         staging and draft id export in one launch plus the `kv_indices`
         generation, reading each pass's outputs in place (`borrow`). The draft
         ids are written straight into the ``[scheduled_bs, mtp_k]`` result.
+        ``staged0``: step 0's buffers, already staged by the runner's verify
+        epilogue (`verify_epilogue_targets`).
         """
         from atom.spec_decode.eagle_fused_glue import (
+            ADVANCE_IN_SELECT,
+            SelectAdvance,
             advance_draft_pass,
+            set_select_advance,
             stage_verify_step0,
+            store_last_draft_pass,
         )
 
         forward_context = get_forward_context()
@@ -1230,8 +1577,11 @@ class EagleProposer(Drafter):
         )
         mid_label = self.step.label(scheduled_bs, running_bs)
         # A ragged verify (a sequence short of `q` rows) stages as `propose` does.
-        staged0 = None
-        if step0_graphed and num_tokens == scheduled_bs * q:
+        if staged0 is not None:
+            # The verify epilogue staged exactly what `stage_verify_step0` would.
+            assert step0_graphed and num_tokens == scheduled_bs * q
+            positions_src = staged0["positions"].view(-1)
+        elif step0_graphed and num_tokens == scheduled_bs * q:
             staged0 = stage_verify_step0(
                 target_token_ids,
                 next_token_ids,
@@ -1262,7 +1612,43 @@ class EagleProposer(Drafter):
         step_ids = self.step.buffer("input_ids", running_bs)
         step_hidden = self.step.buffer("hidden_states", running_bs)
         step_positions = self.step.buffer("positions", running_bs)
+        spec_rs = getattr(self, "spec_rs", None)
+        fused_rs_store = envs.ATOM_MTP_FUSED_RS_STORE
+        # ATOM_MTP_ADVANCE_IN_SELECT: in the span graph's recording, each pass's
+        # advance / last-pass tail goes to its select kernel (eagle_fused_glue)
+        adv_in_select = (
+            ADVANCE_IN_SELECT
+            and eager_passes
+            and fused_rs_store
+            and spec_rs is not None
+            and step0_graphed
+        )
         for i in range(self.mtp_k):
+            sel_adv = None
+            if adv_in_select:
+                last = i == self.mtp_k - 1
+                sel_adv = SelectAdvance(
+                    mid=not last,
+                    builder=builder,
+                    draft_ids=draft_ids,
+                    draft_col=i,
+                    scheduled_bs=scheduled_bs,
+                    running_bs=running_bs,
+                    records=spec_rs.record_args(i, scheduled_bs, context),
+                )
+                if not last:
+                    sel_adv.dst_ids = step_ids
+                    sel_adv.dst_hidden = step_hidden
+                    sel_adv.dst_positions = step_positions
+                    sel_adv.num_slot_rows = 0 if context.is_dummy_run else scheduled_bs
+                    if i == 0:
+                        sel_adv.num_reject_tokens = num_reject_tokens
+                        sel_adv.positions_src = positions_src
+                        sel_adv.anchors = last_token_indices
+                    sel_adv.token_split = (
+                        self._draft_token_split() if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT else None
+                    )
+                set_select_advance(sel_adv)
             with record_function(
                 f"propose_eagle[{i}/{self.mtp_k} "
                 f"tok={num_tokens if i == 0 else scheduled_bs} "
@@ -1293,9 +1679,12 @@ class EagleProposer(Drafter):
                             target_hidden_states,
                             last_token_indices,
                         )
-                    out_hidden, out_ids = self.step0.run(
-                        running_bs, borrow=True, **staged0
-                    )
+                    if eager_passes:
+                        out_hidden, out_ids = _eager_pass(self.step0, running_bs, staged0)
+                    else:
+                        out_hidden, out_ids = self.step0.run(
+                            running_bs, borrow=True, **staged0
+                        )
                 elif i == 0:
                     # A model that selects rows itself returns only the
                     # sequences' last rows (ATOM_FUSED_MOE_TAIL_NORM).
@@ -1322,16 +1711,41 @@ class EagleProposer(Drafter):
                         ),
                     )
                 else:
-                    out_hidden, out_ids = self.step.run(
-                        running_bs,
-                        borrow=True,
-                        input_ids=step_ids,
-                        positions=step_positions,
-                        hidden_states=step_hidden,
-                    )
+                    if eager_passes:
+                        out_hidden, out_ids = _eager_pass(
+                            self.step,
+                            running_bs,
+                            dict(input_ids=step_ids, positions=step_positions, hidden_states=step_hidden),
+                        )
+                    else:
+                        out_hidden, out_ids = self.step.run(
+                            running_bs,
+                            borrow=True,
+                            input_ids=step_ids,
+                            positions=step_positions,
+                            hidden_states=step_hidden,
+                        )
+                set_select_advance(None)
+                folded = sel_adv is not None and sel_adv.consumed
+                records = None
+                if spec_rs is not None:
+                    # ATOM_MTP_REJECTION_SAMPLING: this pass's q records, before
+                    # the next pass overwrites the scratch they sit in -- in the
+                    # advance / last-pass launch below with ATOM_MTP_FUSED_RS_STORE.
+                    if fused_rs_store:
+                        records = spec_rs.record_args(i, scheduled_bs, context)
+                    else:
+                        spec_rs.store_step(i, scheduled_bs, context)
 
                 if i == self.mtp_k - 1:
-                    draft_ids[:, i].copy_(out_ids[:scheduled_bs])
+                    if folded:
+                        pass  # the select stored the draft ids and records
+                    elif fused_rs_store:
+                        store_last_draft_pass(
+                            out_ids, draft_ids, i, scheduled_bs, records=records
+                        )
+                    else:
+                        draft_ids[:, i].copy_(out_ids[:scheduled_bs])
                     continue
                 if i == 0:
                     # The host half of the one-row-per-sequence rewrite. The
@@ -1363,6 +1777,17 @@ class EagleProposer(Drafter):
                     num_reject_tokens=num_reject_tokens if i == 0 else None,
                     positions_src=positions_src if i == 0 else None,
                     anchors=last_token_indices if i == 0 else None,
+                    token_split=(
+                        self._draft_token_split()
+                        if envs.ATOM_MTP_ADVANCE_TOKEN_SPLIT
+                        else None
+                    ),
+                    kv_indices=(
+                        not envs.ATOM_MTP_SKIP_DRAFT_KV_INDICES
+                        or self._draft_kv_indices()
+                    ),
+                    records=records,
+                    launch=not folded,
                 )
                 for k, v in workinfos.items():
                     attn_metadata.__dict__[k] = v

@@ -15,6 +15,7 @@ the gated RMSNorm. It reads the K-major checkpoints of ReplaySSM as they are.
 
 import functools
 import logging
+import os
 
 import torch
 
@@ -180,8 +181,9 @@ def verify(
     mx32 = {}
     if out_scale is not None:
         # ATOM_MXFP8_1X32: fp8 `out` and the 1x32 e8m0 bytes of the out_proj's input (flat
-        # `out_scale`, mxfp8_1x32 layout over the GEMM's `out_scale_rows` rows). Only the
-        # chunk-form kernel has that epilogue; otherwise nothing is launched here.
+        # `out_scale`, mxfp8_1x32 layout over the GEMM's `out_scale_rows` rows). The chunk
+        # form and its matrix form (incl. split / unroll) have that epilogue; otherwise
+        # (compact form, token loop) nothing is launched here.
         from aiter.ops.triton.gated_delta_net.fused_gdn_verify_qkvz import (
             fused_gdn_verify_mx32_supported,
         )
@@ -214,6 +216,10 @@ def verify(
         layer.dt_bias,
         layer.gated_norm.weight,
     )
+    # Qwen's grouped Q/K projection supplies one key to both value heads.
+    # ReplaySSM stores that key in each value head's history.
+    if os.environ.get("ATOM_GDN_VERIFY_GROUPED_REPLAY", "0") == "1":
+        mx32["grouped_replay_keys"] = True
     _log_dispatch_verify()
     fused_gdn_verify_qkvz(
         *args,

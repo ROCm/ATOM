@@ -19,10 +19,13 @@ Every scheduler here owns an :class:`~atom.model_engine.engine_stats.EngineStats
 
 from __future__ import annotations
 
+import bisect
 import enum
 import itertools
+import json
 import logging
 import math
+import os
 import struct
 import threading
 import time
@@ -62,6 +65,37 @@ from atom.model_engine.state_runtime import (
 )
 from atom.observability import timeline, tracing
 from atom.utils import envs
+
+_SPEC_STEP_LOG = envs.ATOM_SPEC_STEP_LOG
+_spec_step_file = None
+
+
+def _log_spec_steps(seq, reason, num_tokens) -> None:
+    """ATOM_SPEC_STEP_LOG: one JSON line for a finished request (see envs)."""
+    global _spec_step_file
+    try:
+        if _spec_step_file is None:
+            os.makedirs(_SPEC_STEP_LOG, exist_ok=True)
+            _spec_step_file = open(  # noqa: SIM115 - one handle for the process
+                os.path.join(_SPEC_STEP_LOG, f"spec_steps_{os.getpid()}.jsonl"),
+                "a",
+                buffering=1 << 20,
+            )
+        n_prompt = int(seq.num_prompt_tokens)
+        ids = seq.token_ids
+        rec = {
+            "id": str(seq.id),
+            "reason": str(reason),
+            "n_prompt": n_prompt,
+            "head": [int(t) for t in ids[: min(64, n_prompt)]],
+            "tail": [int(t) for t in ids[max(0, n_prompt - 16) : n_prompt]],
+            "out": [int(t) for t in ids[n_prompt : int(num_tokens)]],
+            "steps": list(getattr(seq, "_spec_emits", [])),
+        }
+        _spec_step_file.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception as e:  # noqa: BLE001 - diagnostics never fail a request
+        logger.warning("ATOM_SPEC_STEP_LOG: %s", e)
+
 
 if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
@@ -1147,7 +1181,9 @@ class Scheduler:
         tick: the batch budget, and under cost balancing the cost left to the
         step's target (largest k with `_chunk_cost(start, k)` <= what is left),
         but never below the balancing floor of `_balance_min_tokens`."""
-        cap_room = self.max_num_batched_tokens - batched_tokens
+        cap_room = (
+            self.max_num_batched_tokens - getattr(self, "_mixed_reserve", 0) - batched_tokens
+        )
         if self._tick_cost_limit == math.inf:
             return max(cap_room, 0)
         left = self._tick_cost_limit - self._tick_cost
@@ -2054,6 +2090,10 @@ class Scheduler:
         # balancing decision and must not see the previous step's cost limit.
         self._tick_cost_limit = math.inf
         self._tick_cost = 0.0
+        # ATOM_MIXED_STEP: leave the running decode batch's rows out of the
+        # prefill half's token budget, so a full-budget prefill (16k chunks at
+        # c1024) still has room for the decode rows that ride the step.
+        self._mixed_reserve = self._mixed_rows_reserve() if envs.ATOM_MIXED_STEP else 0
         skipped_waiting_requests: deque[Sequence] = deque()
         num_scheduled_tokens: list[int] = []
         scheduled_spec_decode_tokens: dict[int, np.ndarray] = {}
@@ -2763,6 +2803,9 @@ class Scheduler:
                     scheduled_seqs, num_scheduled_tokens, is_final_chunk
                 )
 
+            if envs.ATOM_MIXED_STEP:
+                # The decode batch rides this step (atom/model_engine/mixed_step.py).
+                self._attach_mixed_decode(prefill_batch, scheduled_seqs)
             return (prefill_batch, scheduled_seqs)
 
         if self.dummy_prefill:
@@ -2912,6 +2955,142 @@ class Scheduler:
         )
         self._consume_state_forks(scheduled_seqs)
         return (decode_batch, scheduled_seqs)
+
+    # ------------------------------------------------------------------
+    # ATOM_MIXED_STEP
+    # ------------------------------------------------------------------
+    mixed_decode_seqs: dict | None = None
+
+    def _attach_mixed_decode(self, prefill_batch, prefill_seqs) -> None:
+        """Schedule this tick's decode half too and hang it on the prefill batch
+        (`ScheduledBatch.mixed_decode`); its seqs wait in `mixed_decode_seqs`
+        for the engine's post-process. Nothing when no seq decodes or the two
+        halves would not fit one step's rows."""
+        self.mixed_decode_seqs = None
+        if not self.spec_decode_local or self.kv_connector is not None:
+            return
+        decodable = sum(
+            1
+            for seq in self.running
+            if seq.id not in prefill_seqs and not seq.is_partial_prefill
+        )
+        if decodable == 0:
+            return
+        rows = -(-prefill_batch.total_tokens_num // 32) * 32
+        if rows + self._mixed_decode_rows(decodable) + 32 > self.max_num_batched_tokens:
+            return
+        if len(prefill_seqs) + decodable > self.max_num_seqs:
+            return
+        result = self._schedule_mixed_decode(set(prefill_seqs))
+        if result is None:
+            return
+        decode_batch, decode_seqs = result
+        prefill_batch.mixed_decode = decode_batch
+        self.mixed_decode_seqs = decode_seqs
+
+    def _mixed_rows_reserve(self) -> int:
+        """Rows the decode half of a mixed step needs (32-aligned, + the 32-row
+        gap after the prefill rows), from the running seqs; 0 with
+        ATOM_MIXED_RESERVE=0. Never more than half the budget."""
+        if os.environ.get("ATOM_MIXED_RESERVE", "1") != "1" or not self.spec_decode_local:
+            return 0
+        n = sum(1 for seq in self.running if not seq.is_partial_prefill)
+        if n == 0:
+            return 0
+        rows = self._mixed_decode_rows(n) + 32
+        return min(rows, self.max_num_batched_tokens // 2)
+
+    _mixed_ladder: list[int] | None = None
+
+    def _mixed_decode_rows(self, n: int) -> int:
+        """Rows a decode half of `n` seqs occupies in a mixed step, 32-aligned.
+        `forward_mixed` lays it out at its decode shape (`fm_D.running_tokens`):
+        `n` raised to the CUDA-graph ladder rung holding it (`ForwardMode.decide`,
+        eager steps included) x (mtp_k + 1) -- e.g. 230 seqs run as 256 x 4 =
+        1024 rows, not 920. Sizing it at `n` x (mtp_k + 1) let the step's rows
+        pass `max_num_batched_tokens` (slot_mapping overflow, served c1024)."""
+        ladder = self._mixed_ladder
+        if ladder is None:
+            ladder = self._mixed_ladder = self._mixed_decode_ladder()
+        i = bisect.bisect_left(ladder, n)
+        bs = ladder[i] if i < len(ladder) else n
+        return -(-bs * (self.mtp_k + 1) // 32) * 32
+
+    def _mixed_decode_ladder(self) -> list[int]:
+        """The decode batch sizes the runner pads to, as `capture_cudagraph`
+        narrows the declared ladder (sizes past the schedulable decode batch
+        dropped); none when it records no graphs."""
+        if getattr(self.config, "enforce_eager", False):
+            return []
+        width = self.mtp_k + 1
+        max_bs = min(self.max_num_seqs, self.max_num_batched_tokens // width)
+        declared = getattr(self.config, "capture_sizes", None) or []
+        return sorted(s for s in declared if 0 < s <= max_bs)
+
+    def take_mixed_decode_seqs(self) -> dict | None:
+        seqs, self.mixed_decode_seqs = self.mixed_decode_seqs, None
+        return seqs
+
+    def _schedule_mixed_decode(self, exclude: set):
+        """The decode half of `_schedule_gen` for a mixed step: the running
+        seqs not in this step's prefill, as their own decode batch."""
+        scheduled_seqs: dict[int, Sequence] = {}
+        num_scheduled_tokens: list[int] = []
+        scheduled_spec_decode_tokens: dict[int, np.ndarray] = {}
+        num_seqs_decode = 0
+        num_decode_tokens = 0
+        num_new_tokens = self.mtp_k + 1
+        skipped: list[Sequence] = []
+        budget = self.max_num_seqs - len(exclude)
+        while self.running and num_seqs_decode < budget:
+            seq = self.running.popleft()
+            if seq.id in exclude or seq.is_partial_prefill:
+                skipped.append(seq)
+                continue
+            if getattr(seq, "is_first_decode", False) and not seq.block_table:
+                skipped.append(seq)
+                continue
+            if not self.block_manager.can_append(
+                seq, num_new_tokens, self.draft_lookahead
+            ):
+                # No preemption inside a mixed step: the seq waits for the
+                # next (plain) decode step, which may preempt.
+                skipped.append(seq)
+                continue
+            if seq.spec_token_ids.size > 0:
+                scheduled_spec_decode_tokens[seq.id] = seq.spec_token_ids
+            num_seqs_decode += 1
+            num_decode_tokens += num_new_tokens
+            self.block_manager.may_append(
+                seq, num_new_tokens, lookahead=self.draft_lookahead
+            )
+            scheduled_seqs[seq.id] = seq
+            seq.type = SequenceType.DECODE
+            num_scheduled_tokens.append(num_new_tokens)
+            seq.is_first_decode = False
+        # Keep `running`'s order: scheduled first (as the decode half leaves
+        # them), then the rest in their original order.
+        if skipped:
+            self.running.extendleft(reversed(skipped))
+        if scheduled_seqs:
+            self.running.extendleft(reversed(scheduled_seqs.values()))
+        if not scheduled_seqs:
+            return None
+        self._check_draft_writes_allocated(scheduled_seqs.values())
+        decode_batch = ScheduledBatch(
+            seqs=scheduled_seqs,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_tokens_num=num_decode_tokens,
+            total_tokens_num_decode=num_decode_tokens,
+            total_seqs_num=num_seqs_decode,
+            total_seqs_num_prefill=0,
+            total_seqs_num_decode=num_seqs_decode,
+            num_spec_step=self.mtp_k,
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
+        )
+        self._consume_state_forks(scheduled_seqs)
+        return decode_batch, scheduled_seqs
 
     @staticmethod
     def _consume_state_forks(scheduled_seqs: dict[int, Sequence]) -> None:
@@ -4321,6 +4500,16 @@ class Scheduler:
                     self.engine_stats.update_spec(num_new_token)
                 seq.num_rejected = num_rejected
                 seq.num_bonus_tokens = num_bonus
+                if _SPEC_STEP_LOG:
+                    # ATOM_SPEC_STEP_LOG: tokens this step emitted, negative on
+                    # a step that verified no drafts.
+                    if not hasattr(seq, "_spec_emits"):
+                        seq._spec_emits = []
+                    seq._spec_emits.append(
+                        num_new_token
+                        if (num_new_token + num_rejected) > 1
+                        else -num_new_token
+                    )
                 # DSpark Phase 2: stash this step's scheduler-chosen ell on the
                 # seq so the NEXT decode schedule can size its verification to
                 # ell+1. Keyed by req_id (order-safe). Missing -> leave default
@@ -4646,6 +4835,8 @@ class Scheduler:
 
     def _mark_finished(self, seq, reason, num_tokens):
         tracing.finish(seq, reason=reason, num_tokens=num_tokens)
+        if _SPEC_STEP_LOG and reason != "aborted":
+            _log_spec_steps(seq, reason, num_tokens)
         # Set the reason before the connector decides whether to claim the
         # source blocks. This runs exactly once, including early cancellation
         # without sampled output and requests without a stream queue.

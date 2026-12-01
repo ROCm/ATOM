@@ -114,6 +114,13 @@ class DraftPreHook:
 
             layer = mtp.layers[0]
             emb = mtp._local_embedding_weight()
+            # The kernel reads plain row-major bf16 weights: a preshuffled or quantized fc / qkv_proj (or a sharded
+            # embedding) would be read wrongly, so the hook declines (ATOM's path runs) rather than serve that.
+            for name, w in (("embedding", emb), ("fc", getattr(mtp.fc, "weight", None)),
+                            ("qkv_proj", getattr(layer.self_attn.qkv_proj, "weight", None))):
+                if (w is None or w.dtype != torch.bfloat16 or w.dim() != 2 or not w.is_contiguous()
+                        or getattr(w, "is_shuffled", False)):
+                    raise RuntimeError("ATOM_MTP_MONO_PRE: %s weight is not a plain bf16 matrix" % name)
             dev = emb.device
             self.impl = draft_mono.DraftPre(emb, mtp.pre_fc_norm_embedding.weight, mtp.pre_fc_norm_hidden.weight, mtp.fc.weight,
                                             layer.input_layernorm.weight, layer.self_attn.qkv_proj.weight, device=dev)
