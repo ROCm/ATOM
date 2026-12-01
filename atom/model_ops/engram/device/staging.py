@@ -42,8 +42,6 @@ def _expandable_segments() -> bool:
     )
 
 
-@dataclass(frozen=True)
-
 def _custom_gather_ok(group) -> bool:
     """Whether the TP group's custom all-gather can run: its custom-allreduce communicator exists, is enabled and has the
     gather kernel. A group that spans hosts (TP8 over two trays) has the custom communicator disabled: the plain
@@ -53,6 +51,7 @@ def _custom_gather_ok(group) -> bool:
     return ca is not None and not ca.disabled and ca._has_gather_scatter_kernel()
 
 
+@dataclass(frozen=True)
 class EngramStep:
     """One forward's Engram inputs at fixed addresses, its full width.
 
