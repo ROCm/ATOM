@@ -115,7 +115,7 @@ python train.py \
 
 | CLI argument | Function | What it does |
 |---|---|---|
-| `--custom-megatron-init-path` | `custom_megatron_init` | Creates `FP8TrainingManager`, stores on `args` |
+| `--custom-megatron-init-path` | `custom_megatron_init` | Creates the process-local shared `FP8TrainingManager` |
 | `--custom-model-provider-path` | `custom_model_provider` | Builds GPTModel, applies FP8 if configured |
 | `--rollout-function-path` | `generate_rollout` | Replaces vLLM rollout with ATOM |
 | `--custom-megatron-before-train-step-hook-path` | `custom_megatron_before_train_step_hook` | Resets FP8 state |

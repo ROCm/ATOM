@@ -13,10 +13,14 @@ from argparse import Namespace
 from typing import Any
 
 logger = logging.getLogger(__name__)
+_fp8_manager: Any | None = None
 
 
 def megatron_init(args: Namespace) -> None:
     """Create the Lumen FP8 manager after Megatron distributed init."""
+    global _fp8_manager
+
+    _fp8_manager = None
     fp8_config = getattr(args, "atomrl_fp8_config", None)
     if fp8_config is None and os.environ.get("ATOMRL_PLUGIN_TRAIN_FP8") == "1":
         from atomrl.core.config import QuantizationConfig, TrainingQuantConfig
@@ -27,7 +31,6 @@ def megatron_init(args: Namespace) -> None:
                 fp8_recipe="blockwise",
             )
         )
-        args.atomrl_fp8_config = fp8_config
     if fp8_config is None:
         logger.info("atomrl: args.atomrl_fp8_config not set; FP8 disabled")
         return
@@ -48,7 +51,7 @@ def megatron_init(args: Namespace) -> None:
         quant_config = QuantizationConfig(**values)
     else:
         quant_config = fp8_config
-    args._atomrl_fp8_manager = FP8TrainingManager(quant_config)
+    _fp8_manager = FP8TrainingManager(quant_config)
 
 
 def model_provider(
@@ -58,22 +61,60 @@ def model_provider(
 ):
     """Build a Megatron GPTModel and apply Lumen FP8 when configured."""
     from megatron.core.models.gpt import GPTModel
-    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_decoder_block_spec,
+        get_gpt_layer_local_spec,
+        get_gpt_layer_with_transformer_engine_spec,
+    )
     from megatron.training.arguments import core_transformer_config_from_args
     from megatron.training.global_vars import get_args as megatron_get_args
 
     args = megatron_get_args()
+    config = core_transformer_config_from_args(args)
+    use_te = getattr(args, "transformer_impl", "local") == "transformer_engine"
+    num_experts = getattr(args, "num_experts", None)
+    if num_experts:
+        spec_kwargs = {"use_transformer_engine": use_te}
+        if vp_stage is not None:
+            spec_kwargs["vp_stage"] = vp_stage
+        transformer_layer_spec = get_gpt_decoder_block_spec(config, **spec_kwargs)
+    else:
+        layer_kwargs = {
+            "num_experts": num_experts,
+            "moe_grouped_gemm": getattr(args, "moe_grouped_gemm", False),
+            "qk_layernorm": getattr(args, "qk_layernorm", False),
+            "multi_latent_attention": getattr(args, "multi_latent_attention", False),
+        }
+        if use_te:
+            transformer_layer_spec = get_gpt_layer_with_transformer_engine_spec(
+                **layer_kwargs
+            )
+        else:
+            transformer_layer_spec = get_gpt_layer_local_spec(
+                **layer_kwargs,
+                normalization=getattr(args, "normalization", "LayerNorm"),
+            )
+
     model = GPTModel(
-        config=core_transformer_config_from_args(args),
-        transformer_layer_spec=get_gpt_layer_local_spec(),
+        config=config,
+        transformer_layer_spec=transformer_layer_spec,
         vocab_size=args.padded_vocab_size,
         max_sequence_length=args.max_position_embeddings,
         pre_process=pre_process,
         post_process=post_process,
+        fp16_lm_cross_entropy=getattr(args, "fp16_lm_cross_entropy", False),
+        parallel_output=True,
+        share_embeddings_and_output_weights=not getattr(
+            args, "untie_embeddings_and_output_weights", False
+        ),
+        position_embedding_type=getattr(args, "position_embedding_type", "rope"),
+        rotary_percent=getattr(args, "rotary_percent", 1.0),
+        rotary_base=getattr(args, "rotary_base", 10000),
+        rope_scaling=getattr(args, "use_rope_scaling", False),
+        **({"vp_stage": vp_stage} if vp_stage is not None else {}),
     )
-    manager = getattr(args, "_atomrl_fp8_manager", None)
-    if manager is not None:
-        manager.enable(model)
+    if _fp8_manager is not None:
+        _fp8_manager.enable(model)
     return model
 
 
@@ -103,12 +144,11 @@ def post_save_hook(
 
 def reset_fp8_state(args: Any, model: Any) -> None:
     """Reset delayed-scaling state before training or log-prob forwards."""
-    manager = getattr(args, "_atomrl_fp8_manager", None)
-    if manager is None:
+    if _fp8_manager is None:
         return
     chunks = model if isinstance(model, (list, tuple)) else [model]
     for chunk in chunks:
-        manager.reset_fp8_state(chunk)
+        _fp8_manager.reset_fp8_state(chunk)
 
 
 def update_weight_post_write(

@@ -76,6 +76,7 @@ def test_plugin_docker_sources_require_explicit_revisions():
         in dockerfile
     )
     assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 2
+    assert "ENV VIME_ROOT=/workspace/vime" in dockerfile
     assert "ENV MILES_ROOT=/workspace/miles" in dockerfile
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(
         encoding="utf-8"
@@ -163,11 +164,13 @@ def test_megatron_hook_modules_import_without_optional_framework(module_name):
 def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch):
     hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
     created = []
+    managers = []
     fp8_training = types.ModuleType("atomrl.quantization.fp8_training")
 
     class FakeFP8TrainingManager:
         def __init__(self, config):
             created.append(config)
+            managers.append(self)
 
     fp8_training.FP8TrainingManager = FakeFP8TrainingManager
     monkeypatch.setitem(
@@ -176,13 +179,106 @@ def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch)
         fp8_training,
     )
     monkeypatch.setenv("ATOMRL_PLUGIN_TRAIN_FP8", "1")
-    args = SimpleNamespace()
+
+    class ImmutableArgs:
+        def __setattr__(self, name, value):
+            raise TypeError("immutable")
+
+    args = ImmutableArgs()
 
     hooks.megatron_init(args)
 
-    assert created == [args.atomrl_fp8_config]
-    assert args.atomrl_fp8_config.training.fp8 == "fp8"
-    assert args.atomrl_fp8_config.training.fp8_recipe == "blockwise"
+    assert len(created) == 1
+    assert created[0].training.fp8 == "fp8"
+    assert created[0].training.fp8_recipe == "blockwise"
+
+    reset_models = []
+    managers[0].reset_fp8_state = reset_models.append
+    model = object()
+    hooks.reset_fp8_state(args, model)
+    assert reset_models == [model]
+
+
+def test_model_provider_preserves_megatron_architecture_options(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
+    hooks._fp8_manager = None
+    captured = {}
+
+    megatron = types.ModuleType("megatron")
+    megatron.__path__ = []
+    core = types.ModuleType("megatron.core")
+    core.__path__ = []
+    models = types.ModuleType("megatron.core.models")
+    models.__path__ = []
+    gpt = types.ModuleType("megatron.core.models.gpt")
+    gpt.__path__ = []
+
+    class FakeGPTModel:
+        def __init__(self, **kwargs):
+            captured["model"] = kwargs
+
+    gpt.GPTModel = FakeGPTModel
+    layer_specs = types.ModuleType("megatron.core.models.gpt.gpt_layer_specs")
+
+    def local_spec(**kwargs):
+        captured["spec"] = kwargs
+        return "local-spec"
+
+    layer_specs.get_gpt_layer_local_spec = local_spec
+    layer_specs.get_gpt_layer_with_transformer_engine_spec = lambda **kwargs: (
+        "te-spec"
+    )
+    layer_specs.get_gpt_decoder_block_spec = lambda *args, **kwargs: "block-spec"
+    training = types.ModuleType("megatron.training")
+    training.__path__ = []
+    arguments = types.ModuleType("megatron.training.arguments")
+    config = SimpleNamespace()
+    arguments.core_transformer_config_from_args = lambda args: config
+    global_vars = types.ModuleType("megatron.training.global_vars")
+    args = SimpleNamespace(
+        transformer_impl="local",
+        num_experts=None,
+        moe_grouped_gemm=True,
+        qk_layernorm=True,
+        multi_latent_attention=False,
+        normalization="RMSNorm",
+        padded_vocab_size=128,
+        max_position_embeddings=4096,
+        fp16_lm_cross_entropy=False,
+        untie_embeddings_and_output_weights=True,
+        position_embedding_type="rope",
+        rotary_percent=0.5,
+        rotary_base=500000,
+        use_rope_scaling=True,
+    )
+    global_vars.get_args = lambda: args
+    for name, module in (
+        ("megatron", megatron),
+        ("megatron.core", core),
+        ("megatron.core.models", models),
+        ("megatron.core.models.gpt", gpt),
+        ("megatron.core.models.gpt.gpt_layer_specs", layer_specs),
+        ("megatron.training", training),
+        ("megatron.training.arguments", arguments),
+        ("megatron.training.global_vars", global_vars),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    hooks.model_provider(pre_process=True, post_process=True)
+
+    assert captured["spec"] == {
+        "num_experts": None,
+        "moe_grouped_gemm": True,
+        "qk_layernorm": True,
+        "multi_latent_attention": False,
+        "normalization": "RMSNorm",
+    }
+    assert captured["model"]["transformer_layer_spec"] == "local-spec"
+    assert captured["model"]["share_embeddings_and_output_weights"] is False
+    assert captured["model"]["position_embedding_type"] == "rope"
+    assert captured["model"]["rotary_percent"] == 0.5
+    assert captured["model"]["rotary_base"] == 500000
+    assert captured["model"]["rope_scaling"] is True
 
 
 class _FakeManager:
@@ -475,20 +571,21 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     output_iter = iter(outputs)
     observed_sampling_params = []
 
-    def unexpected_generate_group(*args, **kwargs):
-        raise AssertionError("host data source already expands sample groups")
+    def unexpected_generate(*args, **kwargs):
+        raise AssertionError("concurrent rollout must use generate_group")
 
-    def generate(**kwargs):
+    def generate_group(**kwargs):
+        assert kwargs["num_generations"] == 1
         sampling_params = kwargs["sampling_params"]
         observed_sampling_params.append(sampling_params)
         output = next(output_iter)
         if sampling_params.get("logprobs") == 0:
             output["logprobs"] = [-0.25] * len(output["token_ids"])
-        return output
+        return [output]
 
     server = SimpleNamespace(
-        generate=RemoteMethod(generate),
-        generate_group=RemoteMethod(unexpected_generate_group),
+        generate=RemoteMethod(unexpected_generate),
+        generate_group=RemoteMethod(generate_group),
     )
     manager = _FakeManager()
     manager.servers = [server]
@@ -528,12 +625,21 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         return [1.0] * len(samples)
 
     reward_module.batched_async_rm = batched_async_rm
+    async_utils = types.ModuleType(f"{framework}.utils.async_utils")
+    async_runs = []
+
+    def run(coro):
+        async_runs.append(coro)
+        return asyncio.run(coro)
+
+    async_utils.run = run
     for name, module in (
         (framework, package),
         (f"{framework}.rollout", rollout),
         (f"{framework}.rollout.base_types", base_types),
         (f"{framework}.utils", utils),
         (f"{framework}.utils.processing_utils", processing),
+        (f"{framework}.utils.async_utils", async_utils),
         (f"{framework}.utils.types", framework_types),
         (f"{framework}.rollout.rm_hub", reward_module),
     ):
@@ -552,6 +658,7 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     assert generated[0].tokens == [11, 12, 21, 22, 23]
     assert generated[0].rollout_log_probs == [-0.25, -0.25, -0.25]
     assert generated[0].reward == 1.0
+    assert len(async_runs) == 1
     assert generated[0].status == Sample.Status.TRUNCATED
     assert observed_sampling_params[0] == {
         "max_tokens": 3,
@@ -592,11 +699,13 @@ def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
     class RemoteMethod:
         def remote(self, **kwargs):
             ref = SimpleNamespace(
-                output={
-                    "token_ids": [2],
-                    "text": "ok",
-                    "logprobs": [-0.1],
-                }
+                output=[
+                    {
+                        "token_ids": [2],
+                        "text": "ok",
+                        "logprobs": [-0.1],
+                    }
+                ]
             )
             submitted.append(ref)
             return ref
@@ -604,8 +713,8 @@ def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
     manager = _FakeManager()
     manager.max_concurrency = 1
     manager.servers = [
-        SimpleNamespace(generate=RemoteMethod()),
-        SimpleNamespace(generate=RemoteMethod()),
+        SimpleNamespace(generate_group=RemoteMethod()),
+        SimpleNamespace(generate_group=RemoteMethod()),
     ]
     args = SimpleNamespace(
         _atomrl_atom_manager=manager,
@@ -636,11 +745,14 @@ def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
         return []
 
     reward_module.batched_async_rm = batched_async_rm
+    async_utils = types.ModuleType("miles.utils.async_utils")
+    async_utils.run = asyncio.run
     for name, module in (
         ("miles", package),
         ("miles.rollout", rollout),
         ("miles.rollout.base_types", base_types),
         ("miles.utils", utils),
+        ("miles.utils.async_utils", async_utils),
         ("miles.utils.processing_utils", processing),
         ("miles.rollout.rm_hub", reward_module),
     ):
@@ -695,6 +807,29 @@ def test_group_reward_pipeline_scores_each_prompt_group(monkeypatch):
         [1.0, 2.0],
         [3.0],
     ]
+
+
+def test_reward_pipeline_preserves_host_reward_objects(monkeypatch):
+    rollout_adapter = importlib.import_module("atomrl.plugin._sglang_host_rollout")
+    reward_module = types.ModuleType("slime.rollout.rm_hub")
+    reward = {"score": 1.0, "reason": "ok"}
+
+    async def batched_async_rm(_args, samples):
+        return [reward] * len(samples)
+
+    reward_module.batched_async_rm = batched_async_rm
+    monkeypatch.setitem(sys.modules, "slime.rollout.rm_hub", reward_module)
+    sample = SimpleNamespace(reward=None)
+
+    asyncio.run(
+        rollout_adapter._score_samples(
+            "slime",
+            SimpleNamespace(group_rm=False),
+            [[sample]],
+        )
+    )
+
+    assert sample.reward is reward
 
 
 def test_rollout_sleeps_when_generation_raises(monkeypatch):

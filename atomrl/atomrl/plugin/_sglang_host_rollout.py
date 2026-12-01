@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import logging
 from typing import Any
@@ -28,7 +27,7 @@ async def _score_samples(
         if rewards is None or isinstance(rewards, (str, bytes, bytearray, dict)):
             raise TypeError(
                 f"{framework} batched reward function returned "
-                f"{type(rewards).__name__}, expected one numeric reward per sample"
+                f"{type(rewards).__name__}, expected one reward per sample"
             )
         rewards = list(rewards)
         if len(rewards) != len(samples):
@@ -39,7 +38,7 @@ async def _score_samples(
         for sample, reward in zip(samples, rewards, strict=True):
             if getattr(sample, "reward", None) is not None:
                 raise ValueError("host reward pipeline attempted to overwrite a reward")
-            sample.reward = float(reward)
+            sample.reward = reward
 
     if getattr(args, "group_rm", False):
         for group in sample_groups:
@@ -180,20 +179,30 @@ def generate_rollout(
         for offset in range(0, len(plans), max_in_flight):
             batch = plans[offset : offset + max_in_flight]
             refs = [
-                server.generate.remote(
+                server.generate_group.remote(
                     prompt=prompt_ids,
+                    num_generations=1,
                     sampling_params=sampling_params.copy(),
                 )
                 for _, _, prompt_ids, _, server in batch
             ]
-            outputs = ray.get(refs)
-            for (group_index, sample, prompt_ids, sample_rollout_id, _), output in zip(
-                batch, outputs, strict=True
-            ):
+            grouped_outputs = ray.get(refs)
+            for (
+                group_index,
+                sample,
+                prompt_ids,
+                sample_rollout_id,
+                _,
+            ), outputs in zip(batch, grouped_outputs, strict=True):
+                if len(outputs) != 1:
+                    raise RuntimeError(
+                        "ATOM generate_group(num_generations=1) returned "
+                        f"{len(outputs)} outputs"
+                    )
                 results[group_index].append(
                     _apply_output(
                         sample,
-                        output,
+                        outputs[0],
                         prompt_ids=prompt_ids,
                         tokenizer=tokenizer,
                         max_tokens=max_tokens,
@@ -201,7 +210,8 @@ def generate_rollout(
                     )
                 )
 
-        asyncio.run(_score_samples(framework, args, results))
+        async_utils = importlib.import_module(f"{framework}.utils.async_utils")
+        async_utils.run(_score_samples(framework, args, results))
         return base_types.RolloutFnTrainOutput(samples=results)
     finally:
         manager.sleep_all()

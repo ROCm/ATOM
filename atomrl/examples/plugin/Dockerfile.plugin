@@ -69,6 +69,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     git -C /workspace/vime checkout --detach FETCH_HEAD && \
     pip install --no-deps -e /workspace/vime && \
     python -c "import torch; assert torch.version.hip is not None"
+ENV VIME_ROOT=/workspace/vime
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py vime
 

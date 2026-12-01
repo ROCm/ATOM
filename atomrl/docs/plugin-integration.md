@@ -182,11 +182,11 @@ vime startup
   │
   ├─ Megatron distributed init
   │    └─ custom_megatron_init(args)           ← creates FP8TrainingManager
-  │         stores on args._atomrl_fp8_manager
+  │         stores in process-local plugin state (host args may be immutable)
   │
   ├─ Model construction
   │    └─ custom_model_provider(...)           ← builds GPTModel, applies FP8
-  │         reads args._atomrl_fp8_manager
+  │         reads the process-local FP8 manager
   │
   └─ Training loop
        └─ generate_rollout(args, ...)          ← drives ATOM rollout
