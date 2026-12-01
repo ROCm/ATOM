@@ -36,6 +36,8 @@ from examples.SimWAM_NAVSIM.plugin import (
     install_batched_logprobs,
     install_cross_attn_kv,
     install_drop_true_masks,
+    install_exact_gate,
+    install_fused_ln_modulate,
     install_fused_lora_add,
     install_grpo_hook,
     install_lean_lumen_attention,
@@ -44,6 +46,7 @@ from examples.SimWAM_NAVSIM.plugin import (
     install_parallel_pdm_reward,
     install_prefill_graph,
     install_ref_logprob_cache,
+    install_triton_rope,
 )
 from examples.SimWAM_NAVSIM.train_graphs import install_train_graphs
 
@@ -66,7 +69,10 @@ install_action_velocity_graphs()
 install_train_graphs()
 install_parallel_pdm_reward()
 install_aiter_rmsnorm()
+install_triton_rope()
 install_cross_attn_kv()
+install_exact_gate()
+install_fused_ln_modulate()
 install_fused_lora_add()
 install_overlap_reward_logprobs()
 register_default_resolvers()

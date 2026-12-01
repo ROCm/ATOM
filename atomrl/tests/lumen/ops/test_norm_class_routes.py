@@ -106,3 +106,27 @@ def test_rmsnorm_class_route_backward_is_the_fp32_formula(fake_ck):
     routes.unpatch_rmsnorm_class(_Norm)
     assert _Norm.forward.__name__ == "forward"
     assert not getattr(_Norm.forward, "_lumen_ck_rmsnorm", False)
+
+
+def test_rmsnorm_class_route_triton_backward_for_frozen_weights(fake_ck, monkeypatch):
+    seen = []
+
+    def rms_norm_backward(grad, x, weight, eps, need_weight_grad):
+        seen.append((tuple(grad.shape), need_weight_grad))
+        return torch.zeros_like(x), None
+
+    module = types.ModuleType("aiter.ops.triton.normalization.rmsnorm")
+    module.rms_norm_backward = rms_norm_backward
+    monkeypatch.setitem(sys.modules, "aiter.ops.triton.normalization.rmsnorm", module)
+    routes.patch_rmsnorm_class(_Norm, triton_backward=True)
+    norm = _Norm(16).bfloat16()
+    x = torch.randn(2, 3, 16, dtype=torch.bfloat16, requires_grad=True)
+    norm(x).sum().backward()
+    # a trainable weight needs its gradient: the fp32 formula
+    assert seen == []
+    assert norm.weight.grad is not None
+    norm.weight.requires_grad_(False)
+    x.grad = None
+    norm(x).sum().backward()
+    assert seen == [((6, 16), False)]
+    assert torch.equal(x.grad, torch.zeros_like(x))

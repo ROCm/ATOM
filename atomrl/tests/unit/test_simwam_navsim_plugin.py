@@ -53,6 +53,8 @@ def test_defaults():
     assert out["lumen"] == ALL_LUMEN
     for key in NOT_BITEXACT:
         assert out["simwam"][key] == "1", key
+    for key in ("exact_gate", "triton_rope", "triton_rmsnorm_bwd", "fused_ln_modulate"):
+        assert out["simwam"][key] == "0", key
     assert out["simwam"]["lora_seed"] == "42"
     assert out["simwam"]["xattn_grouped"] == "nograd"
 

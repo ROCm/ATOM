@@ -91,6 +91,17 @@ On by default, off in `optimizations_bitexact.yaml` (with `sdpa_drop_true_masks`
 | `prefill_graph` | The frozen video prefill replays a CUDA graph (-4.2%). |
 | `xattn_kv` | Cross-attention K/V of the context once per condition (-8.9%, +0.76 GB per rank). |
 
+### `simwam`, AITER Triton kernels
+
+Off by default until their GPU checks are done. Lumen-RL#51's own Triton kernels are replaced by AITER ops, wrapped in `aiter_fusions.py` with torch backwards. `LORA_CAT` is not ported: no gain beyond noise in an ablation.
+
+| Key | What it does |
+|---|---|
+| `exact_gate` | `GateModule` (`x + gate * residual`, twice per block) in one launch of `fused_indexed_gated_residual` with `round_intermediate`: bit-identical. Denoising -4% on Lumen-RL. |
+| `triton_rope` | `rope_apply` on AITER's cached-table RoPE (GPT-J pairs, fp32) instead of float64 complex arithmetic. |
+| `triton_rmsnorm_bwd` | With `aiter_rmsnorm`, the input gradient in one `rms_norm_backward` launch. Needs [aiter#8979](https://github.com/ROCm/aiter/pull/8979). |
+| `fused_ln_modulate` | `modulate(norm(x), shift, scale)` before self-attention and the FFN in one `fused_layernorm_indexed_adaln` launch each way. Needs [aiter#8980](https://github.com/ROCm/aiter/pull/8980). GPU phases -6.5% on Lumen-RL. |
+
 ## Reference numbers (Lumen-RL, not yet re-measured on this image)
 
 cv350, 4× MI350X, rank 0, median cycle (one rollout plus four optimizer steps) of steps 16–60:
