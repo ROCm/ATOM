@@ -3980,6 +3980,14 @@ class Scheduler:
         seq = self._deferred_sequence(req_id)
         if seq is None or not getattr(seq, "_awaiting_aborted_load_cleanup", False):
             return False
+        # The terminal report of its transfer is what calls this, so no state
+        # load writes its Active Slot any more: the report already settled it
+        # (`_settle_state_load` runs first). Left set, `deallocate` would park
+        # the slot for a report that has come and gone, out of use until the
+        # orphan reconciler's abandon window.
+        joint = getattr(seq, "offload_joint", None)
+        if joint is not None:
+            joint.load_hash = -1
         self._cleanup_aborted_load(seq)
         return True
 
