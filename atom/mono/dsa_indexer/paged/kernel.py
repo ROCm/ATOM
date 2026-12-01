@@ -84,6 +84,9 @@ _CURRENT_STREAM = fx.Stream(None)
 # (``rowstream``) once its longest row passes this many columns; below it the
 # segment tree spreads the lists over the CTAs
 ROW_STREAM_MIN = 32768
+# the fewest rows a step's long rows stream (one CTA a row) rather than go
+# through the segment trees (many CTAs a row): a FULL build's, a producer's
+FULL_STREAM_ROWS, PRODUCER_STREAM_ROWS = 65, 24
 
 
 def _tree(c, s, bid, kind, bound_max, base=0):
@@ -261,8 +264,9 @@ def _raw_max(c, s):
 @traced
 def _run_fp4_local(c, s, bid, bound_max):
     run_scores4(c, 0, s, bid, ip.chunks(bound_max))
+    stream_rows = FULL_STREAM_ROWS if c.get("full_only", False) else PRODUCER_STREAM_ROWS
     stream = (
-        s > 64 and bound_max > 18432
+        s >= stream_rows and bound_max > 18432
         and c["select_seg"] >= 2 * 8192 + ip.TOPK_BLOCKS
     )
     if const_expr(stream):
