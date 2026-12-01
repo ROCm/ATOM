@@ -26,7 +26,7 @@ The two ubatches' compute and communication are fully interleaved: while ubatch 
 
 ### Pure TP
 
-Without DP attention, `--enable-tbo prefill` overlaps each ubatch's TP all-reduce with the other ubatch's compute. It covers models whose all-reduces are a `RowParallelLinear` reduce or a fused all-reduce + RMSNorm, except models whose config refuses it: DeepSeek-V4.1 (prefill TBO needs DP attention) and linear-attention hybrids (GDN / KDA), which refuse TBO in every mode.
+Without DP attention, `--enable-tbo prefill` overlaps each ubatch's TP all-reduce with the other ubatch's compute. It covers models whose all-reduces are a `RowParallelLinear` reduce or a fused all-reduce + RMSNorm, except models whose config refuses it: DeepSeek-V4.1 (prefill TBO needs DP attention), GLM-5.3-Flash, and linear-attention hybrids (GDN / KDA), which refuse TBO in every mode.
 
 ```bash
 --enable-tbo prefill
