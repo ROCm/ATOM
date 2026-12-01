@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """PLE midstep contracts run on CPU CI as well as hosts with the GPU stack."""
 
 from types import SimpleNamespace
