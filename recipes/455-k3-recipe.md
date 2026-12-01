@@ -24,7 +24,8 @@ Measured results (MLPerf Endpoints agentic workload, whole window, tok/s/GPU = s
 |---|---|---|---|---|---|---|
 | c1024 | 747 | 22.4 | 6.23 / 11.68 s | 25.0 ms | 0.39 | 12-01, this file, ASM prefill |
 | c512 | 590 | 40.8 | 1.54 / 2.53 s | 19.3 ms | 0.40 | 12-01, this file, ASM prefill |
-| c192 | 383 | 47.0 | 0.99 / 1.54 s | 13.8 ms | 0.43 | 12-01, this file, ASM prefill |
+| c192 | 439 | 56.9 | 0.97 / 1.53 s | 14.3 ms | 0.32 | 12-01, this file, ASM prefill, DSpark k=6 |
+| c192, k=4 | 383 | 47.0 | 0.99 / 1.54 s | 13.8 ms | 0.43 | 12-01, ASM prefill, DSpark k=4 |
 
 GSM8K 5-shot through the router: 0.9621 (11-28, same code with the FlyDSL prefill). GSM8K is single-turn, so it does not catch the
 cached-prefix bug above; also run the multi-turn check under [Check](#check).
@@ -135,7 +136,7 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   P_SPLIT    PP layer split (default 12,13,13,13,12,11,11,8, #813)
 #   P_PREFILL_ATTN  asm (default: the ASM FP8 prefill attention) | flydsl (gyu's FlyDSL FP8 path: faster, but a
 #              prefill that hits a cached prefix comes out wrong on k3-455-dev as of 12-01, LLM-Booster #273)
-#   DSPARK_K   draft tokens on both ends (default 4); DSPARK_CONFIG: JSON for --dspark-config (default none)
+#   DSPARK_K   draft tokens on both ends (default 6 at c192, else 4); DSPARK_CONFIG: JSON for --dspark-config (default none)
 #   IFNAME  data-plane NIC that reaches the other trays (enp4s0np0 on the G13 / E15 trays)
 set -euo pipefail
 ROLE=${1:?usage: k3pd_server.sh <P|D> <0|4>} FIRST=${2:?usage: k3pd_server.sh <P|D> <0|4>}
@@ -171,7 +172,8 @@ export ATOM_MONO_ENABLE=0 ATOM_PROFILER_TIMEOUT=3600 ROCPROFILER_REGISTER_FORCE_
 export TIKTOKEN_CACHE_DIR=
 # --- both ends: DSpark k=4 with ReplaySSM (one KDA state slot per request), KDA state in fp16
 export ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp16
-SPEC=(--method dspark --draft-model /models/Kimi-K3-DSpark --num-speculative-tokens "${DSPARK_K:-4}")
+DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 6 || echo 4)}   # c192 (12-01): k=6 439 tok/s/GPU vs k=4 383
+SPEC=(--method dspark --draft-model /models/Kimi-K3-DSpark --num-speculative-tokens "$DSPARK_K")
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
 COMMON=(--model /models/Kimi-K3 --served-model-name moonshotai/Kimi-K3 --trust-remote-code --server-port 8000
@@ -299,7 +301,8 @@ docker exec k3pd bash /opt/k3/gsm8k.sh http://<ROUTER_IP>:8100 /root/.cache/logs
   cached prefix, which the agentic benchmark has on almost every turn. Send a second turn that reuses the first
   turn's prefix and compare it with the same second turn under a fresh prefix, greedy: both must read sensibly (they
   need not be identical). Also read DSpark's acceptance off D: `curl -s http://<D0>:8000/debug/mtp_stats`; the
-  12-01 runs had 0.40-0.43, a broken prefill path gave 0.05-0.21.
+  12-01 runs had 0.39-0.43 at k=4 (0.32 at k=6, where later draft positions accept less); a broken prefill path
+  gave 0.05-0.21.
 - To debug a transfer, `ATOM_MORIIO_VERIFY=1` on both ends checks every received PAGE region and state slot against
   the producer's digests, stage by stage.
 - Leave it off for performance runs.
@@ -381,6 +384,7 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | | c1024 | c512 | c192 |
 |---|---|---|---|
 | D max-num-seqs per DP rank | 96 | 64 | 64 |
+| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 6 |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
 | P checkpoint store | 1600 images per stage | same | same |
 | P kernel switches (`AITER_SITUV2_A4W4`, `AITER_FLYDSL_STAGE2_FP8`) | on | on | on |
