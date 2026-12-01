@@ -1246,6 +1246,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_CUSTOM_ALL_GATHER": lambda: (
         os.getenv("ATOM_USE_CUSTOM_ALL_GATHER", "1").lower() == "1"
     ),
+    # Backend of the per-step packed DP metadata all_gather (ForwardMode.decide):
+    # "gloo" (CPU group) or "rccl" (the DP device group; multi-node goes over the
+    # scale-up fabric instead of TCP).
+    "ATOM_DP_SYNC_BACKEND": lambda: os.getenv("ATOM_DP_SYNC_BACKEND", "gloo").lower(),
+    # Debug: every N device-backend syncs also run the gloo all_gather and raise
+    # on any mismatch (0 = off).
+    "ATOM_DP_SYNC_VERIFY": lambda: int(os.getenv("ATOM_DP_SYNC_VERIFY", "0")),
     # DP > 1 (single- or multi-node; not read under PP): after a sync that saw
     # unfinished work, run the cross-DP state all_reduce only every N engine
     # rounds (1 = every round, at most 16; 0 and negative values mean 1).
