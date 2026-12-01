@@ -144,12 +144,15 @@ held_stop_workers() {
 # process tree; stopping the workers over ssh and waiting for the GPU memory
 # to go takes longer, and a submitter killed halfway keeps the lease (run
 # 46529635691). So the cleanup runs in a session of its own and outlives it.
+# Without RUNNER_TRACKING_ID: at the end of a job the runner kills every
+# process that still carries it, which ended the first detached cleanup
+# before its release (run 46571519225).
 held_on_signal() {
   trap '' INT TERM HUP
   trap - EXIT
   local log="${SLURM_STATUS_DIR:-${LOG_ROOT}}/held-cleanup.log"
   echo "=== held submit interrupted; stopping workers on ${NODE_LIST} and releasing ${HELD_LEASE:-no lease} (log: ${log}) ===" >&2
-  setsid bash -c "
+  env -u RUNNER_TRACKING_ID setsid bash -c "
     $(declare -p ATOMESH_GPOOL_BIN ATOMESH_CELL_ID JOB_ID HELD_LEASE NODE_ARRAY HELD_SSH HELD_WORKER_PIDS)
     $(declare -f held_log held_stop_workers held_release_lease)
     held_stop_workers

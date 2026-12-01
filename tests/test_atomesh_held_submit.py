@@ -43,7 +43,8 @@ case "$1" in
   status) cat "${GPOOL_STATUS}" ;;
   acquire) [[ "${GPOOL_REFUSE:-0}" == 1 ]] && { echo "gpool: timed out"; exit 2; }
            echo "GRANTED Labc123"; echo "  pit2-p03-g01  GPUs 0-7" ;;
-  release) exit 0 ;;
+  release) echo "tracking=${RUNNER_TRACKING_ID:-none}" > "${GPOOL_CALLS}.release-env"
+           exit 0 ;;
 esac
 """
 FAKE_JOB = """
@@ -152,9 +153,7 @@ class HeldSubmitTest(unittest.TestCase):
         # The release is slow here, as when GPU memory lingers, and the
         # submitter is long dead by then: the cleanup must not die with it.
         gpool = self.bin / "gpool"
-        gpool.write_text(
-            gpool.read_text().replace("release) exit 0", "release) sleep 2; exit 0")
-        )
+        gpool.write_text(gpool.read_text().replace("exit 0 ;;", "sleep 2; exit 0 ;;"))
         driver = DRIVER.format(
             root=ROOT, job=self.job, tmp=self.tmp, helpers=HELPERS, held=HELD
         )
@@ -166,6 +165,8 @@ class HeldSubmitTest(unittest.TestCase):
             "GPOOL_STATUS": str(self.status),
             "ATOMESH_HELD_POLL_SECONDS": "0.2",
             "WORKER_SECONDS": "15",
+            # The runner kills what carries this when the job ends.
+            "RUNNER_TRACKING_ID": "github_test",
         }
         # To files: the workers outlive the submitter here and would keep a
         # pipe open (on a runner the job's process tree is killed).
@@ -185,6 +186,8 @@ class HeldSubmitTest(unittest.TestCase):
         while "release" not in self.gpool_calls() and time.monotonic() < deadline:
             time.sleep(0.2)
         self.assertEqual(self.gpool_calls()[-1], "release")
+        released_with = Path(f"{self.calls}.release-env").read_text()
+        self.assertEqual(released_with.strip(), "tracking=none")
 
     def test_busy_gpus_stop_the_cell_before_any_worker(self):
         result = self.run_held(BUSY="pit2-p03-g02")
