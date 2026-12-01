@@ -175,7 +175,7 @@ def compute_key(config, rank: int) -> dict:
     # The extensions loaded in this process and the factors they supply (the daemon
     # and the server compute this after loading them); absent, so the key is
     # unchanged, when there are none.
-    if (extension_key := extensions.cache_key()) is not None:
+    if (extension_key := extensions.cache_key("weights")) is not None:
         key["extensions"] = extension_key
     return key
 

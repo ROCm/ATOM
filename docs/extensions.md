@@ -39,15 +39,23 @@ is installed on every node that runs a rank.
 
 ## Keys
 
-The compile cache (`Config.compute_hash`) and the weight cache
-(`weight_cache/key.py: compute_key`) both add `atom.extensions.cache_key()`: the
-loaded extensions (name, version) and the *factors* they supply. Without either
-there is no entry, so the keys of a run without extensions are what they were.
+Two caches are keyed on an extension: the compile cache (`Config.compute_hash`, scope
+`"compile"`) and the weight cache (`weight_cache/key.py: compute_key`, scope
+`"weights"`). Each adds `atom.extensions.cache_key(scope)`: the loaded extensions (name,
+version), always, and the *factors* the extensions supplied for that scope. Without
+either there is no entry, so the keys of a run without extensions are what they were.
 
 An extension whose own configuration (its env var or file, read in `load()`) changes
-what ATOM builds, the traced graph or the model a daemon loads, supplies a factor:
-`atom.extensions.set_cache_factor(name, value)`, a digest of that configuration. Call
-it from `load()` and only there: a key is computed once and fixes the compile-cache
-directory (artifacts are found by (shape, graph index) in it, not by the graph's
-content), so a factor that changes after a key was computed in the process raises
-`RuntimeError`.
+what ATOM builds supplies a factor: `atom.extensions.set_cache_factor(name, digest,
+scope=("compile", "weights"))`, a digest of that configuration.
+
+- The default scope is both. A recipe that changes only what is traced or captured (a
+  kernel backend, a graph shape, a decode path) names `scope=("compile",)`: the weights a
+  [weight-cache daemon](environment_variables.md) holds are as they were, and a daemon
+  must not be replaced for it. A factor that changes the model's weights, or what the
+  daemon loads, takes the default or `("weights",)`.
+- Call it from `load()` and only there. A key is computed once per scope and fixes it (the
+  compile key also fixes the compile-cache directory: artifacts are found by (shape,
+  graph index) in it, not by the graph's content), so a factor that would change a
+  scope's key after that raises `RuntimeError`. A scope whose key has not been computed
+  yet may still change; the check is per scope.

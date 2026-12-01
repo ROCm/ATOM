@@ -83,7 +83,7 @@ def no_extension_state(monkeypatch):
 
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
-    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(extensions, "_keyed", set())
     return extensions
 
 
@@ -121,14 +121,30 @@ def test_hash_follows_the_loaded_extensions_and_their_factors(
     extensions._loaded["ext"] = "1.1"  # another version of it
     assert _hash() not in (base, with_ext)
     extensions._loaded["ext"] = "1.0"
-    extensions._factors["ext"] = "recipe-a"  # what `set_cache_factor` records
+    extensions._factors["ext"] = ("recipe-a", extensions.SCOPES)  # as set_cache_factor
     a = _hash()
     assert a not in (base, with_ext)
-    extensions._factors["ext"] = "recipe-b"
+    extensions._factors["ext"] = ("recipe-b", extensions.SCOPES)
     assert _hash() not in (base, with_ext, a)
 
 
 def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
-    no_extension_state._factors["ext"] = "recipe-a"
+    no_extension_state._factors["ext"] = ("recipe-a", ("compile", "weights"))
     assert _hash() != base
+
+
+def test_a_compile_factor_changes_the_hash_and_a_weights_factor_does_not(
+    no_extension_state,
+):
+    extensions = no_extension_state
+    base = _hash()
+    extensions._factors["graph"] = ("g1", ("compile",))
+    compiled = _hash()
+    assert compiled != base
+    extensions._factors["graph"] = ("g2", ("compile",))
+    assert _hash() not in (base, compiled)
+
+    extensions._factors.clear()
+    extensions._factors["model"] = ("m1", ("weights",))
+    assert _hash() == base, "a recipe that only changes the weights leaves the graph key"

@@ -2002,12 +2002,17 @@ def test_a_server_learns_what_its_daemon_holds_beside_the_weights(loop, client):
     assert client.daemon_load_extra() == 7 << 20
 
 
-def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path, monkeypatch):
+def _fresh_extensions(monkeypatch, loaded=None):
     from atom import extensions
 
-    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_loaded", dict(loaded or {}))
     monkeypatch.setattr(extensions, "_factors", {})
-    monkeypatch.setattr(extensions, "_keyed", False)
+    monkeypatch.setattr(extensions, "_keyed", set())
+    return extensions
+
+
+def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path, monkeypatch):
+    extensions = _fresh_extensions(monkeypatch)
     native = key.compute_key(_key_config(tmp_path), 0)
     assert "extensions" not in native  # the key is what it was
     extensions._loaded["ext"] = "1.0"
@@ -2020,16 +2025,35 @@ def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path, monkeypatc
 
 def test_an_extensions_own_configuration_is_in_the_key(tmp_path, monkeypatch):
     # A daemon started under recipe A must not serve a server started under B.
-    from atom import extensions
-
-    monkeypatch.setattr(extensions, "_loaded", {"ext": "1.0"})
-    monkeypatch.setattr(extensions, "_factors", {})
-    monkeypatch.setattr(extensions, "_keyed", False)
+    extensions = _fresh_extensions(monkeypatch, {"ext": "1.0"})
     extensions.set_cache_factor("ext", "recipe-a")
     a = key.compute_key(_key_config(tmp_path), 0)
-    monkeypatch.setattr(extensions, "_factors", {"ext": "recipe-b"})
+    monkeypatch.setattr(extensions, "_factors", {"ext": ("recipe-b", extensions.SCOPES)})
     b = key.compute_key(_key_config(tmp_path), 0)
 
     assert key._diff_key(a, b) == [
         "extensions.factors.ext: daemon=recipe-a client=recipe-b"
     ]
+
+
+def test_a_compile_only_recipe_leaves_the_daemons_weights_valid(tmp_path, monkeypatch):
+    # What a recipe changes in the traced / captured graph does not change the weights
+    # a daemon holds: it must not make the next server replace the daemon.
+    extensions = _fresh_extensions(monkeypatch, {"ext": "1.0"})
+    extensions.set_cache_factor("ext", "graph-a", scope=("compile",))
+    a = key.compute_key(_key_config(tmp_path), 0)
+    monkeypatch.setattr(extensions, "_factors", {"ext": ("graph-b", ("compile",))})
+    b = key.compute_key(_key_config(tmp_path), 0)
+
+    assert key._diff_key(a, b) == []
+    assert a["extensions"]["factors"] == {}
+
+
+def test_a_factor_for_both_scopes_or_the_weights_changes_the_key(tmp_path, monkeypatch):
+    extensions = _fresh_extensions(monkeypatch, {"ext": "1.0"})
+    base = key.compute_key(_key_config(tmp_path), 0)
+    for scope in (("weights",), ("compile", "weights")):
+        extensions._factors.clear()
+        extensions._factors["ext"] = ("r1", scope)
+        changed = key.compute_key(_key_config(tmp_path), 0)
+        assert key._diff_key(base, changed) == ["extensions.factors.ext: daemon=<missing> client=r1"]
