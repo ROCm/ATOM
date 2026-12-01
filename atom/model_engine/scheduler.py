@@ -3993,9 +3993,6 @@ class Scheduler:
         self.waiting.remove(seq)
         self._uncount_inflight_load(seq)
         self.preempt_repull.note_failed_receive(seq)
-        forget = getattr(self.kv_connector, "forget_transfer", None)
-        if callable(forget):
-            forget(seq)
         seq.status = SequenceStatus.WAITING
         seq.kv_transfer_params["do_remote_prefill"] = False
         self.block_manager.deallocate(seq)
