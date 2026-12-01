@@ -33,7 +33,14 @@ class StateOffloadTier:
     Neither side can hold a second opinion about what is stored.
     """
 
-    def __init__(self, codec, *, max_workers: int = 1, staging_lanes: int = 2) -> None:
+    def __init__(
+        self,
+        codec,
+        *,
+        max_workers: int = 1,
+        staging_lanes: int = 2,
+        thread_name_prefix: str = "lmc-state",
+    ) -> None:
         self.codec = codec
         # Two lanes, not one queue. A load is on the TTFT critical path and a
         # store is not; a single serial executor made that unenforceable -- a
@@ -41,10 +48,10 @@ class StateOffloadTier:
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
         self._load_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-load"
+            max_workers=max_workers, thread_name_prefix=f"{thread_name_prefix}-load"
         )
         self._store_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="lmc-state-store"
+            max_workers=max_workers, thread_name_prefix=f"{thread_name_prefix}-store"
         )
         # `staging_lanes` gates *concurrency* between the load and store lanes,
         # not standing HBM. `StagedTransfer._tls = threading.local()` keys the
@@ -105,8 +112,8 @@ class StateOffloadTier:
             oldest = min(self._store_submitted_at.values())
         return max(0.0, monotonic() - oldest)
 
-    def submit_store(self, op, unit_ids, ready_event) -> None:
-        """Pack the checkpoint image in `unit_ids` for LMCache, under `op`.
+    def submit_store(self, op, unit_ids, ready_event, *, received_at=None) -> None:
+        """Pack the checkpoint image in `unit_ids` for the CPU tier, under `op`.
 
         `op` is a `StateStoreOperationId`; the bytes are keyed by
         `op.prefix_hash` and the report is keyed by the whole operation, so
@@ -117,11 +124,17 @@ class StateOffloadTier:
         store waits on it before the packer reads them. The units are pinned by
         the engine for the length of this transfer, so nothing writes them after
         that copy.
+
+        `received_at`, when given, is when the worker took the store, on its
+        own monotonic clock; it reaches the codec's `put`, which must not read
+        the units once they may have been reclaimed (UMBP's).
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
         self._register(
-            self._store_executor.submit(self._do_store, op, unit_ids, ready_event)
+            self._store_executor.submit(
+                self._do_store, op, unit_ids, ready_event, received_at
+            )
         )
 
     def submit_load(self, req_id: str, h: int, slot: int) -> None:
@@ -154,7 +167,7 @@ class StateOffloadTier:
         self._load_executor.shutdown(wait=True)
         self._store_executor.shutdown(wait=True)
 
-    def _do_store(self, op, unit_ids, ready_event) -> None:
+    def _do_store(self, op, unit_ids, ready_event, received_at=None) -> None:
         # `release_source` fires from `codec.put` once `pack`'s gather+D2H
         # drain, before `batched_put`: the GPU has stopped reading the units, so
         # they go back now instead of staying out of the pool across the CPU
@@ -164,6 +177,8 @@ class StateOffloadTier:
             release_source=lambda: self._source_released.add(op),
             report_terminal=lambda ok: self._settle_store_locked(op, ok),
         )
+        # Only a codec that times its source read is handed the receipt.
+        receipt = {} if received_at is None else {"received_at": received_at}
         stored = False
         try:
             wait_save_fence(ready_event)
@@ -173,6 +188,7 @@ class StateOffloadTier:
                         int(op.prefix_hash),
                         unit_ids,
                         on_source_released=lifecycle.release_source,
+                        **receipt,
                     )
                 )
         except Exception:  # deliberately blind
