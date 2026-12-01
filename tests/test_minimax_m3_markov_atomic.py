@@ -1,26 +1,29 @@
 # SPDX-License-Identifier: MIT
-"""The MiniMax-M3.1 draft's atomic sharded Markov block
-(`dspark._markov_step_atomic`, `_markov_last_atomic`) against the whole-vocab
-`dspark_markov_argmax` position by position, the TP4 exchange emulated on one
-GPU: the same ids, with ties across ranks and the packed buffers left at their
-reset value."""
-
-import threading
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""The atomic fold of `dspark_markov_block_argmax_tp` (`_markov_step_atomic`,
+`_markov_last_atomic`) against the whole-vocab `dspark_markov_argmax` position
+by position, the TP4 exchange emulated on one GPU: the same ids, with ties
+across ranks and the packed buffers left at their reset value; and the
+MiniMax-M3.1 draft's sharded head on top of it. The dispatch itself is tested
+in the CPU lane (`test_minimax_m3_markov_gate.py`)."""
 
 import pytest
 import torch
 
 triton = pytest.importorskip("triton")
 import triton.language as tl
+from thread_group import ThreadGroup
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 W, VS, R, T = 4, 50016, 256, 7
 
 
-pack_max_id = pytest.importorskip("atom.models.minimax_m3.packed_argmax").pack_max_id
-ranks_best = pytest.importorskip("atom.models.minimax_m3.packed_argmax").ranks_best
-unpack_id = pytest.importorskip("atom.models.minimax_m3.packed_argmax").unpack_id
+packed_argmax = pytest.importorskip("atom.model_ops.packed_argmax")
+EMPTY = packed_argmax.EMPTY
+pack_max_id = packed_argmax.pack_max_id
+ranks_best = packed_argmax.ranks_best
+unpack_id = packed_argmax.unpack_id
 
 
 @triton.jit
@@ -50,14 +53,14 @@ def _atomic_ids(base, anchors, w1, w2, packed):
     ``[W, T, max_bs]`` and is the buffers' state across blocks."""
     import triton
 
+    from atom.model_ops.dspark_markov_argmax import (
+        _markov_last_atomic,
+        _markov_step_atomic,
+    )
     from atom.model_ops.dspark_markov_stage1 import (
         BLOCK_K,
         BLOCK_V,
         markov_launch_geometry,
-    )
-    from atom.models.minimax_m3.dspark import (
-        _markov_last_atomic,
-        _markov_step_atomic,
     )
 
     bs = base.shape[0]
@@ -88,14 +91,13 @@ def _atomic_ids(base, anchors, w1, w2, packed):
     return out
 
 
-@pytest.mark.parametrize("bs", [1, 3, 16, 64])
+# 65 adds a partial second row tile (MAX_BLOCK_ROW is 64), 512 is the gate.
+@pytest.mark.parametrize("bs", [1, 3, 16, 64, 65, 512])
 def test_atomic_matches_whole_vocab_over_two_blocks(bs):
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     torch.manual_seed(bs)
     dev = torch.device("cuda")
     w1, w2 = _tables(dev)
-    packed = torch.full((W, T, 64), EMPTY, dtype=torch.int64, device=dev)
+    packed = torch.full((W, T, 512), EMPTY, dtype=torch.int64, device=dev)
     # Two blocks in a row on the same buffers: the second reads whatever the
     # first left behind.
     for _ in range(2):
@@ -109,8 +111,6 @@ def test_atomic_matches_whole_vocab_over_two_blocks(bs):
 
 
 def test_ties_across_ranks_pick_the_lowest_id():
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     dev = torch.device("cuda")
     bs = 5
     w1, w2 = _tables(dev)
@@ -141,8 +141,6 @@ def test_pack_max_id_signed_zero_is_one_value():
 
 def test_signed_zero_ties_pick_the_lowest_id():
     """-0.0 and +0.0 are equal: the lowest id wins across ranks, whichever sign."""
-    from atom.models.minimax_m3.packed_argmax import EMPTY
-
     dev = torch.device("cuda")
     bs = 4
     w1, w2 = _tables(dev)
@@ -171,7 +169,6 @@ def test_sharded_head_dispatch_layout(monkeypatch):
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
-    from atom.models.minimax_m3.packed_argmax import EMPTY
 
     dev = torch.device("cuda")
     bs, vs = 7, 4096
@@ -201,13 +198,12 @@ def test_sharded_head_dispatch_layout(monkeypatch):
 
 
 def test_sharded_head_fallback_above_the_gate(monkeypatch):
-    """Force the >gate path (`_MARKOV_ATOMIC_MAX_ROWS = 0`): `_head_and_sample_sharded`
+    """Force the >gate path (`MARKOV_ATOMIC_MAX_ROWS = 0`): `dspark_markov_block_argmax_tp`
     takes the two-stage `dspark_markov_argmax_tp` fallback instead of the atomic fold,
     and its ids must still match the whole-vocab op."""
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
-    from atom.models.minimax_m3.packed_argmax import EMPTY
 
     dev = torch.device("cuda")
     bs, vs = 7, 4096
@@ -221,8 +217,11 @@ def test_sharded_head_fallback_above_the_gate(monkeypatch):
     )
     monkeypatch.setattr(mod, "get_tp_group", lambda: group)
     monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
-    monkeypatch.setattr(mod, "_MARKOV_ATOMIC_MAX_ROWS", 0)  # force the fallback path
-    assert not mod._markov_atomic_fits(bs)
+    from atom.model_ops import dspark_markov_argmax as ops
+
+    # force the fallback path
+    monkeypatch.setattr(ops, "MARKOV_ATOMIC_MAX_ROWS", 0)
+    assert not ops.markov_atomic_fits(bs)
     model = object.__new__(mod.MiniMaxM3DSpark)
     model.emit_confidence = False
     model._mk_packed = torch.full((T, 64), EMPTY, dtype=torch.int64, device=dev)
@@ -235,82 +234,6 @@ def test_sharded_head_fallback_above_the_gate(monkeypatch):
     torch.testing.assert_close(
         out, _whole_vocab_ids(base, anchors, w1, w2), atol=0, rtol=0
     )
-
-
-def test_markov_bs_gate_dispatch():
-    """The bs gate: the single-launch atomic fold runs at M <= the gate, and the
-    two-stage sharded-TP argmax (`dspark_markov_argmax_tp`) takes over above it."""
-    from atom.models.minimax_m3.dspark import (
-        _MARKOV_ATOMIC_MAX_ROWS,
-        _markov_atomic_fits,
-    )
-
-    assert _MARKOV_ATOMIC_MAX_ROWS == 512
-    assert _markov_atomic_fits(1)
-    assert _markov_atomic_fits(128)
-    assert _markov_atomic_fits(_MARKOV_ATOMIC_MAX_ROWS)
-    assert not _markov_atomic_fits(_MARKOV_ATOMIC_MAX_ROWS + 1)
-    assert not _markov_atomic_fits(2048)
-
-
-class _ThreadGroup:
-    """``world_size`` ranks as threads on one GPU; ``all_gather(dim=0)`` is a
-    barrier + ``cat``, so the real ``_markov_atomic`` all-gather and the
-    ``ranks_best`` per-rank stride run as the production paths do, without a
-    process group -- the idiom of ``tests/test_dspark_markov_sample_tp.py``. One
-    rank holds the lock at a time (releasing only while it waits in the
-    collective), so kernel launches never interleave across ranks."""
-
-    def __init__(self, world_size):
-        self.world_size = world_size
-        self._barrier = threading.Barrier(world_size)
-        self._parts = [None] * world_size
-        self._local = threading.local()
-        self._lock = threading.Lock()
-
-    @property
-    def rank_in_group(self):
-        return self._local.rank
-
-    def run(self, fn):
-        errors = []
-
-        def body(rank):
-            self._local.rank = rank
-            self._lock.acquire()
-            try:
-                fn(rank)
-            except BaseException as e:  # noqa: BLE001 -- re-raised below
-                errors.append(e)
-                self._barrier.abort()
-            finally:
-                self._lock.release()
-
-        threads = [
-            threading.Thread(target=body, args=(r,)) for r in range(self.world_size)
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors:
-            raise errors[0]
-
-    def all_gather(self, t, use_custom=False, dim=0):
-        assert dim == 0
-        torch.cuda.synchronize()
-        self._parts[self.rank_in_group] = t.clone()
-        self._wait()
-        out = torch.cat(self._parts, dim=0)
-        self._wait()
-        return out
-
-    def _wait(self):
-        self._lock.release()
-        try:
-            self._barrier.wait()
-        finally:
-            self._lock.acquire()
 
 
 def test_atomic_two_ranks_distinct_blocks_match_whole_vocab(monkeypatch):
@@ -327,7 +250,6 @@ def test_atomic_two_ranks_distinct_blocks_match_whole_vocab(monkeypatch):
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
-    from atom.models.minimax_m3.packed_argmax import EMPTY
 
     dev = torch.device("cuda")
     world, bs, vs, Tn = 2, 6, 4096, T
@@ -357,7 +279,7 @@ def test_atomic_two_ranks_distinct_blocks_match_whole_vocab(monkeypatch):
     rc = ref.cpu().to(torch.int64)
     assert bool((rc >= vs).any()) and bool((rc < vs).any())
 
-    group = _ThreadGroup(world)
+    group = ThreadGroup(world)
     monkeypatch.setattr(mod, "get_tp_group", lambda: group)
     monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
     outs = [torch.empty(bs, Tn, dtype=torch.int32, device=dev) for _ in range(world)]
