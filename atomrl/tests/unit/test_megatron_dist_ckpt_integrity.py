@@ -141,17 +141,23 @@ def test_load_check_reads_cpu_offloaded_master_params() -> None:
         )
 
 
-def test_load_check_skips_optimizers_without_main_param_shards() -> None:
-    """A non-Megatron optimizer has nothing to compare; it must not raise."""
+def test_load_check_stays_quiet_without_any_optimizer_state() -> None:
+    """A non-Megatron optimizer has no main params at all; nothing to verify."""
     check_main_params_match_model(SimpleNamespace(), 0, "after load")
+
+
+def test_load_check_raises_when_no_shard_could_be_compared() -> None:
+    """Shards existed but none was readable, so nothing was verified. Reporting a
+    match here would defeat the check -- which is what it used to do."""
     o = SimpleNamespace(
         model_float16_groups=[[torch.randn(8).to(torch.bfloat16)]],
         shard_fp32_from_float16_groups=[[None]],
         _get_model_param_range_map=lambda p: {"param": SimpleNamespace(start=0, end=8)},
     )
-    check_main_params_match_model(
-        SimpleNamespace(chained_optimizers=[o]), 0, "no state"
-    )
+    with pytest.raises(RuntimeError, match="could not compare"):
+        check_main_params_match_model(
+            SimpleNamespace(chained_optimizers=[o]), 0, "no state"
+        )
 
 
 def _free_port() -> int:

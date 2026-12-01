@@ -571,6 +571,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
             clear_stale_instances()
 
+        # Lets selected_log_probs prove its logits are the full head, not a
+        # vocab-parallel shard (parallel_output=False below).
+        self._vocab_size = int(hf["vocab_size"])
         model = GPTModel(
             config=tfcfg,
             transformer_layer_spec=spec,

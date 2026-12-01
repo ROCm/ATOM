@@ -176,6 +176,15 @@ def check_main_params_match_model(
                 worst = math.inf if math.isnan(rel) else max(worst, rel)
                 n += 1
 
+    if unchecked and not n:
+        # Every shard was skipped, so nothing was verified. Reporting a match here
+        # would defeat the check: this is the layout the offload path lands in when
+        # the master tensors come back a different shape than the model shards.
+        raise RuntimeError(
+            f"rank {rank}: could not compare any of {unchecked} main param shards "
+            f"with the model {tag}, so the checkpoint's optimizer state is unverified"
+        )
+
     local_bad = worst > rtol
     any_bad = local_bad
     if dist.is_initialized():
@@ -448,6 +457,7 @@ class MegatronBaseEngine(BaseEngine):
             targets.view(-1, 1),
             temperature=temperature,
             chunk_rows=chunk,
+            vocab_size=getattr(self, "_vocab_size", None),
         )[:, 0]
 
     def _token_head_logprob_train(
@@ -466,7 +476,11 @@ class MegatronBaseEngine(BaseEngine):
 
         ids = torch.cat([targets.view(-1, 1).long(), head_ids.long()], dim=1)
         out = selected_log_probs(
-            logits, ids, temperature=temperature, chunk_rows=chunk_rows
+            logits,
+            ids,
+            temperature=temperature,
+            chunk_rows=chunk_rows,
+            vocab_size=getattr(self, "_vocab_size", None),
         )
         return out[:, 0], out[:, 1:]
 

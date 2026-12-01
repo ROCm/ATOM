@@ -141,3 +141,40 @@ def test_sharded_logits_are_rejected_not_silently_scored() -> None:
     pk._FULL_VOCAB_CHECKED = False
     out = pk.selected_log_probs(full, ids)  # full vocab still fine
     assert out.shape == (4, 1)
+
+
+def test_vocab_size_catches_a_shard_the_id_heuristic_misses() -> None:
+    """Every id below the shard width, so ids.max() sees nothing wrong -- the shard
+    scores against V/tp columns and the log-probs are silently off by ~1.3 nats."""
+    import atomrl.engine.training.packing as pk
+
+    v, tp = 12, 2
+    full = torch.randn(4, v, dtype=torch.float64)
+    ids = torch.tensor([[0], [1], [2], [3]])
+    shard = full[:, : v // tp].contiguous()
+
+    pk._FULL_VOCAB_CHECKED = False
+    assert not torch.allclose(
+        pk.selected_log_probs(shard, ids), pk.selected_log_probs(full, ids)
+    )  # what it used to do
+
+    with pytest.raises(RuntimeError, match="not full-vocab"):
+        pk.selected_log_probs(shard, ids, vocab_size=v)
+    out = pk.selected_log_probs(full, ids, vocab_size=v)
+    assert out.shape == (4, 1)
+    # Megatron pads the head up to a TP multiple, so wider than the vocab is fine.
+    pad = torch.cat([full, torch.randn(4, 4, dtype=torch.float64)], dim=-1)
+    assert pk.selected_log_probs(pad, ids, vocab_size=v).shape == (4, 1)
+
+
+def test_a_zero_token_call_does_not_disarm_the_id_heuristic() -> None:
+    """The flag used to latch before the check, so an empty first call spent it."""
+    import atomrl.engine.training.packing as pk
+
+    v = 12
+    full = torch.randn(4, v, dtype=torch.float64)
+    pk._FULL_VOCAB_CHECKED = False
+    pk.selected_log_probs(full[:0], torch.zeros(0, 1, dtype=torch.long))
+    assert pk._FULL_VOCAB_CHECKED is False
+    with pytest.raises(RuntimeError, match="not full-vocab"):
+        pk.selected_log_probs(full[:, : v // 2].contiguous(), torch.tensor([[v - 1]]))
