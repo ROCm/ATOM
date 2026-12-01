@@ -7,6 +7,7 @@ unchanged, in a process of its own over one HIP IPC mapping of the stage's paged
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -23,6 +24,7 @@ import torch
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     mooncake_producer_connectors,
+    producer_chunked_transfer,
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
 from atom.utils import envs
@@ -57,11 +59,8 @@ def send_process_enabled(config) -> bool:
     producers = mooncake_producer_connectors(config)
     if not producers:
         return False
-    # ATOM_PD_EARLY_HANDOFF turns a producer's chunked transfer on as well.
-    if (
-        not minimax_page_staging(config)
-        or envs.ATOM_PD_EARLY_HANDOFF
-        or any(c.get("enable_chunked_transfer", False) for c in producers)
+    if not minimax_page_staging(config) or any(
+        producer_chunked_transfer(c) for c in producers
     ):
         raise RuntimeError(
             "ATOM_PD_SEND_PROCESS serves a MiniMax page-staging Mooncake producer "
@@ -208,6 +207,78 @@ class StageLink:
             self.proc.join(5)
 
 
+@functools.cache
+def stage_class():
+    """`SendProcessStage`, built once on first use: the connector needs AITER."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+    class SendProcessStage(mc.MooncakeConnector):
+        """A Mooncake producer stage whose P->D sends run in its send process: no
+        engine, send workers or NIC registration of its own."""
+
+        _send_process: StageLink | None = None
+
+        @classmethod
+        def kv_budget_reserve_bytes(cls, config) -> int:
+            reserve = super().kv_budget_reserve_bytes(config)
+            return reserve + SEND_PROCESS_RESERVE_BYTES
+
+        def _init_transfer_engine(self, ib_device: str) -> None:
+            if mc._resolve_matched_rails(
+                self.protocol, self.ib_devices, envs.ATOM_MOONCAKE_MATCHED_RAILS
+            ):
+                raise RuntimeError("ATOM_PD_SEND_PROCESS runs no matched rails")
+            # The send process starts the P->D engine; this process needs none.
+            self.transfer_engine, self.rpc_port, self.engine_id = None, 0, "pd-send"
+
+        def _make_send_executor(self) -> None:
+            return None
+
+        def _register_and_serve(self, tt) -> None:
+            """Hand the stage's P->D sends to its send process; staged pages only."""
+            views = dict(enumerate(tt.block_tensor_views))
+            if (
+                self._has_slot_regions
+                or tt.swa_block_regions
+                or tt.index_staging_region is not None
+                or not views
+                or len(views) != len(tt.block_regions)
+                or not all(
+                    v.is_cuda and v.dtype == torch.uint8 and v.is_contiguous()
+                    for v in views.values()
+                )
+            ):
+                raise RuntimeError(
+                    "ATOM_PD_SEND_PROCESS sends staged PAGE regions only: no slot, "
+                    "window or index staging regions"
+                )
+            self._send_process = start(self, views)
+
+        def record_kv_cache_ready(self, req_ids: list) -> None:
+            if req_ids:
+                # Its relay thread waits on it, then tells the send process.
+                event = torch.cuda.Event(blocking=True)
+                event.record(torch.cuda.current_stream(self._cuda_device))
+                self._send_process.ready(event, req_ids)
+
+        def cache_saved_prefills(self, entries: dict) -> None:
+            self._send_process.saved(entries)
+
+        def get_finished(self):
+            released = self._send_process.poll_done()  # raises once it is gone
+            if released:
+                with self._completion_lock:
+                    self.done_sending.update(released)
+            return super().get_finished()
+
+        def close(self) -> None:
+            if self._send_process is not None:
+                self._send_process.close()
+            super().close()
+
+    return SendProcessStage
+
+
 class ReadyTable:
     """Transfers whose KV the stage reported complete: the newest ``keep``, as
     the stage remembers its expired ready events."""
@@ -306,11 +377,6 @@ def _connector_class():
                             staging[offset : offset + dst_bytes],
                             plan,
                         )
-
-        def cache_saved_prefills(self, entries: dict) -> None:
-            with self._completed_prefills_cv:
-                self._completed_prefills.update(entries)
-                self._completed_prefills_cv.notify_all()
 
         def _execute_transfer(self, request_data: dict) -> None:
             transfer = self._transfer

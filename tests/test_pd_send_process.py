@@ -39,8 +39,14 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
     mc,
 )
 
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
+from atom.kv_transfer.disaggregation.types import (
+    KVTransferRegion,
+    KVTransferTensors,
+    PageRegion,
+)
 from atom.mono.runtime import hip_ipc
 
 SRC, DST = [3, 1, 2], [2, 0, 3]
@@ -89,7 +95,7 @@ def minimax_config(
 
 
 def stage_connector(monkeypatch, *, send_process, rails="", config=None):
-    """A MiniMax page-staging producer stage, as `__init__` builds it."""
+    """A MiniMax page-staging producer stage, as the factory builds it."""
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(mc, "get_tp_group", lambda: group)
     monkeypatch.setattr(mc, "get_dp_group", lambda: group)
@@ -113,7 +119,15 @@ def stage_connector(monkeypatch, *, send_process, rails="", config=None):
     monkeypatch.setenv("ATOM_PD_SEND_PROCESS", "1" if send_process else "0")
     monkeypatch.setenv("ATOM_MOONCAKE_MATCHED_RAILS", rails)
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
-    return mc.MooncakeConnector(config or minimax_config()), engines
+    connector = KVConnectorFactory.create_connector(config or minimax_config())
+    return connector, engines
+
+
+def send_stage():
+    """`protocol.producer`'s stand-in as a send-process stage."""
+    stage = protocol.producer()[0]
+    stage.__class__ = sp.stage_class()
+    return stage
 
 
 def free_port():
@@ -131,7 +145,7 @@ REGISTERED = (
 
 
 def created_state(h, monkeypatch):
-    """The state `start` takes from a stage `__init__` built at the harness's PP
+    """The state `start` takes from a stage the factory built at the harness's PP
     placement, over its pages; a key the stage lacks raises."""
     executor, context = mc.ThreadPoolExecutor, mc.zmq.Context
     config = minimax_config(
@@ -433,7 +447,7 @@ def link_to(child, monkeypatch, label="pd-send-pp0"):
 def test_the_stage_reports_a_done_once_and_stops_its_send_process(
     spawnable, monkeypatch
 ):
-    stage = protocol.producer()[0]
+    stage = send_stage()
     stage._send_process = link_to(children.bound_then_done, monkeypatch)
     deadline = time.monotonic() + 30
     finished = set()
@@ -576,7 +590,7 @@ def test_serve_registers_staging_only_and_warms_each_cut_before_listening(
 def test_the_stage_raises_once_its_send_process_dies_or_fails(
     child, message, spawnable, monkeypatch
 ):
-    stage = protocol.producer()[0]
+    stage = send_stage()
     stage._send_process = link_to(child, monkeypatch)
     deadline = time.monotonic() + 30
     try:
@@ -662,11 +676,11 @@ def gone(process):
 def test_the_flag_is_off_unless_set_and_refused_where_it_cannot_serve(monkeypatch):
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "1")
     assert not sp.send_process_enabled(minimax_config())
-    base = mc.MooncakeConnector.kv_budget_reserve_bytes(minimax_config())
+    base = KVConnectorFactory.kv_budget_reserve_bytes(minimax_config())
     assert base == staging_reserve_bytes(minimax_config()) > 0
     monkeypatch.setenv("ATOM_PD_SEND_PROCESS", "1")
     assert sp.send_process_enabled(minimax_config())
-    reserve = mc.MooncakeConnector.kv_budget_reserve_bytes(minimax_config())
+    reserve = KVConnectorFactory.kv_budget_reserve_bytes(minimax_config())
     assert reserve == base + sp.SEND_PROCESS_RESERVE_BYTES
     assert not sp.send_process_enabled(minimax_config(role="kv_consumer"))
     with pytest.raises(RuntimeError, match="without chunked transfer only"):
@@ -683,16 +697,16 @@ def test_the_flag_is_off_unless_set_and_refused_where_it_cannot_serve(monkeypatc
 def test_a_send_process_stage_starts_no_engine_and_no_send_workers(monkeypatch):
     stage, engines = stage_connector(monkeypatch, send_process=False)
     assert len(engines) == 1 and stage._send_executor is not None
-    assert not stage._send_process_mode
+    assert type(stage) is mc.MooncakeConnector
     stage, engines = stage_connector(monkeypatch, send_process=True)
-    assert stage._send_process_mode and not engines
+    assert type(stage) is sp.stage_class() and not engines
     assert stage.transfer_engine is None and stage._send_executor is None
     with pytest.raises(RuntimeError, match="no matched rails"):
         stage_connector(monkeypatch, send_process=True, rails="ionic_0,ionic_1")
 
 
 def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
-    stage = protocol.producer()[0]
+    stage = send_stage()
     stage._completed_prefills = {}
     link = stage._send_process = MagicMock()
     event, stream = MagicMock(), object()
@@ -715,7 +729,7 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
 
 @pytest.mark.parametrize("extra", [None, "slot", "window", "index", "host"])
 def test_registration_sends_staged_pages_only(extra, monkeypatch):
-    stage = protocol.producer()[0]
+    stage = send_stage()
     started = []
     monkeypatch.setattr(sp, "start", lambda c, views: started.append(views) or "link")
     view = SimpleNamespace(
@@ -729,11 +743,33 @@ def test_registration_sends_staged_pages_only(extra, monkeypatch):
     )
     stage._has_slot_regions = extra == "slot"
     if extra is None:
-        stage._start_send_process(tt)
+        stage._register_and_serve(tt)
         assert stage._send_process == "link" and list(started[0]) == [0, 1]
     else:
         with pytest.raises(RuntimeError, match="staged PAGE regions only"):
-            stage._start_send_process(tt)
+            stage._register_and_serve(tt)
+
+
+def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
+    monkeypatch,
+):
+    stage, _ = stage_connector(monkeypatch, send_process=True)
+    stage.transfer_engine = MagicMock()  # where a NIC registration would land
+    started = []
+    monkeypatch.setattr(
+        sp, "start", lambda c, views: started.append((c, views)) or "link"
+    )
+    view = SimpleNamespace(is_cuda=True, dtype=torch.uint8, is_contiguous=lambda: True)
+    pages = (ctypes.c_ubyte * 48)()
+    region = KVTransferRegion(ctypes.addressof(pages), len(pages), 4)
+    transfer = KVTransferTensors(
+        pages=[PageRegion(region, view=view)], slot_regions=[], swa_block_regions=[]
+    )
+    transfer.set_block_count(12)
+    stage.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    assert started == [(stage, {0: view})] and stage._send_process == "link"
+    stage.transfer_engine.batch_register_memory.assert_not_called()
+    stage.transfer_engine.register_memory.assert_not_called()
 
 
 # ---- T6: a send process as start, create and serve build it ----

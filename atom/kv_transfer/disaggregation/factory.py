@@ -546,11 +546,22 @@ class KVConnectorFactory:
         # An unparsable `multi` (None) reserves nothing: building it raises
         # before any buffer is allocated.
         for name, leaf_config in cls.leaf_connectors(config) or ():
-            entry = cls._registry[name]
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(name, leaf_config)
             total += klass.kv_budget_reserve_bytes(leaf_config)
         return total
+
+    @classmethod
+    def _worker_class(cls, name: str, config: Any) -> type:
+        """The worker connector class backend *name* builds for *config*."""
+        entry = cls._registry[name]
+        mod = importlib.import_module(entry["worker_module"])
+        if name == "mooncake":
+            from atom.kv_transfer.disaggregation.mooncake import send_process
+
+            # ATOM_PD_SEND_PROCESS: a producer stage sends from its own process.
+            if send_process.send_process_enabled(config):
+                return send_process.stage_class()
+        return getattr(mod, entry["worker_class"])
 
     @classmethod
     def create_connector(
@@ -577,8 +588,7 @@ class KVConnectorFactory:
         entry = cls._registry[backend_name]
 
         if role == "worker":
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(backend_name, config)
         elif role == "scheduler":
             mod = importlib.import_module(entry["scheduler_module"])
             klass = getattr(mod, entry["scheduler_class"])

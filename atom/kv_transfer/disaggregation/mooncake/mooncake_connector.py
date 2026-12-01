@@ -43,7 +43,6 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     chunked_topology_supported,
 )
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
-from atom.kv_transfer.disaggregation.mooncake import send_process
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -61,6 +60,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
 )
@@ -418,7 +418,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # request, only for a D that declared it can receive chunked transfer.
         early_handoff = bool(self.is_producer and envs.ATOM_PD_EARLY_HANDOFF)
         self.enable_chunked_transfer = (
-            kv_transfer_config.get("enable_chunked_transfer", False) or early_handoff
+            producer_chunked_transfer(kv_transfer_config)
+            if self.is_producer
+            else kv_transfer_config.get("enable_chunked_transfer", False)
         )
         # Whether an early request may allocate before D's write request
         # (`_may_allocate_before_d`). Every use of the state below is behind it.
@@ -1196,9 +1198,6 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
-    # The same for the send process (send_process.py): off unless __init__ says so.
-    _send_process_mode: bool = False
-    _send_process: send_process.StageLink | None = None
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -1230,10 +1229,6 @@ class MooncakeConnector(KVConnectorBase):
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
         self.is_consumer = not self.is_producer
-        # The P->D send path runs in a process of its own (send_process.py).
-        self._send_process_mode = (
-            self.is_producer and send_process.send_process_enabled(config)
-        )
 
         # Networking config
         self.http_port = kv_transfer_config.get("http_port", 8000)
@@ -1303,13 +1298,7 @@ class MooncakeConnector(KVConnectorBase):
                 self.tp_rank,
             )
 
-        if self._send_process_mode:
-            if matched_rails:
-                raise RuntimeError("ATOM_PD_SEND_PROCESS runs no matched rails")
-            # The send process starts the P->D engine; this process needs none.
-            self.transfer_engine, self.rpc_port, self.engine_id = None, 0, "pd-send"
-        else:
-            self._init_transfer_engine(ib_device)
+        self._init_transfer_engine(ib_device)
 
         if matched_rails and self.is_producer:
             # _resolve_matched_rails requires exactly one primary HCA.
@@ -1340,9 +1329,7 @@ class MooncakeConnector(KVConnectorBase):
             send_worker_count(kv_transfer_config) if self.is_producer else 0
         )
         if self.is_producer:
-            self._send_executor = (
-                None if self._send_process_mode else self._make_send_executor()
-            )
+            self._send_executor = self._make_send_executor()
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the device has drained
@@ -1588,16 +1575,11 @@ class MooncakeConnector(KVConnectorBase):
 
     @classmethod
     def kv_budget_reserve_bytes(cls, config) -> int:
-        """The KV staging pool (producer), landing pool (consumer) and send process.
+        """The KV staging pool (producer) and landing pool (consumer).
 
-        ``register_kv_caches`` allocates them after the KV cache is sized.
+        ``register_kv_caches`` allocates both after the KV cache is sized.
         """
-        child = (
-            send_process.SEND_PROCESS_RESERVE_BYTES
-            if send_process.send_process_enabled(config)
-            else 0
-        )
-        return staging_reserve_bytes(config) + landing_reserve_bytes(config) + child
+        return staging_reserve_bytes(config) + landing_reserve_bytes(config)
 
     def register_kv_caches(
         self,
@@ -1737,10 +1719,11 @@ class MooncakeConnector(KVConnectorBase):
         else:
             self._start_layer = 0
 
-        if self._send_process_mode:
-            self._start_send_process(tt)
-            return
+        self._register_and_serve(tt)
 
+    def _register_and_serve(self, tt) -> None:
+        """Register this rank's KV, staging and landing with the NIC, then start
+        its side channel."""
         # Chunk all regions for RDMA memory registration
         reg_ptrs: list[int] = []
         reg_sizes: list[int] = []
@@ -1847,26 +1830,6 @@ class MooncakeConnector(KVConnectorBase):
         # peer simply never hears back, and every request hangs until the client
         # gives up.
         self._await_listener()
-
-    def _start_send_process(self, tt) -> None:
-        """Hand this stage's P->D sends to its send process; staged pages only."""
-        views = dict(enumerate(tt.block_tensor_views))
-        if (
-            self._has_slot_regions
-            or tt.swa_block_regions
-            or tt.index_staging_region is not None
-            or not views
-            or len(views) != len(tt.block_regions)
-            or not all(
-                v.is_cuda and v.dtype == torch.uint8 and v.is_contiguous()
-                for v in views.values()
-            )
-        ):
-            raise RuntimeError(
-                "ATOM_PD_SEND_PROCESS sends staged PAGE regions only: no slot, "
-                "window or index staging regions"
-            )
-        self._send_process = send_process.start(self, views)
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
@@ -2016,13 +1979,6 @@ class MooncakeConnector(KVConnectorBase):
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
         """Record when this prefill batch's KV writes become visible to staging."""
-        if self._send_process is not None:
-            if req_ids:
-                # Its relay thread waits on it, then tells the send process.
-                event = torch.cuda.Event(blocking=True)
-                event.record(torch.cuda.current_stream(self._cuda_device))
-                self._send_process.ready(event, req_ids)
-            return
         if (
             not self.is_producer
             or (self._index_staging_pool_size == 0 and self._kv_staging is None)
@@ -2080,6 +2036,12 @@ class MooncakeConnector(KVConnectorBase):
         with self._completed_prefills_lock:
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
+
+    def cache_saved_prefills(self, entries: dict) -> None:
+        """Keep saved prefills' blocks for the write listener to look up."""
+        with self._completed_prefills_cv:
+            self._completed_prefills.update(entries)
+            self._completed_prefills_cv.notify_all()
 
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
@@ -2171,17 +2133,15 @@ class MooncakeConnector(KVConnectorBase):
                             )
                         self._completed_prefills_cv.notify_all()
                     continue
-                entry = {
-                    "block_ids": meta.local_block_ids,
-                    "swa_block_ids": meta.local_swa_block_ids,
-                    "slot_index": meta.local_slot_index,
-                }
-                if self._send_process is not None:
-                    self._send_process.saved({req_id: entry})
-                    continue
-                with self._completed_prefills_cv:
-                    self._completed_prefills[req_id] = entry
-                    self._completed_prefills_cv.notify_all()
+                self.cache_saved_prefills(
+                    {
+                        req_id: {
+                            "block_ids": meta.local_block_ids,
+                            "swa_block_ids": meta.local_swa_block_ids,
+                            "slot_index": meta.local_slot_index,
+                        }
+                    }
+                )
                 logger.debug(
                     "[PRODUCER] Cached %d prefill blocks (slot=%d) for req %s",
                     len(meta.local_block_ids),
@@ -2544,8 +2504,6 @@ class MooncakeConnector(KVConnectorBase):
         batch the worker already took, are dropped rather than sent while this
         process goes away; none is posted after this returns."""
         if self.is_producer:
-            if self._send_process is not None:
-                self._send_process.close()
             return
         with self._write_cv:
             self._write_closed = True
@@ -2578,11 +2536,6 @@ class MooncakeConnector(KVConnectorBase):
             raise RuntimeError(
                 "Mooncake consumer could not post a write request"
             ) from self._write_request_error
-        if self._send_process is not None:
-            released = self._send_process.poll_done()  # raises once it is gone
-            if released:
-                with self._completion_lock:
-                    self.done_sending.update(released)
         if self._landing is not None:
             self._landing.sweep()
         self._expire_pending_recvs()
