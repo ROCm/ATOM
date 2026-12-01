@@ -250,8 +250,9 @@ direct_register_custom_op(
 # is split is known only inside the micro-batch threads, so each op decides
 # that at run time: in a micro-batch of `ATOM_TBO_TP_AR_MODE=overlap` (the
 # default) the all-reduce runs on the comm stream, overlapping the partner
-# micro-batch's compute; otherwise -- unsplit steps, decode, "inline" -- the
-# op runs aiter's collective as without TBO, on the compute stream.
+# micro-batch's compute -- a split decode step of `--enable-tbo all` too;
+# otherwise -- unsplit steps, "inline" -- the op runs aiter's collective as
+# without TBO, on the compute stream.
 
 
 def _tbo_overlaps() -> bool:
@@ -377,20 +378,25 @@ def tbo_fused_allreduce_rmsnorm_quant(
     (`quant_type` "per_token" or "per_group"), `(out, residual_out, scale,
     bf16)`: `bf16` the normed activation if `emit_bf16`, else empty -- the
     schema has no optional output. An overlapping micro-batch runs the
-    all-reduce as a hand-off and the norm and quant after it
-    (`layernorm.per_token_fp8_quant`, `layernorm.rms_norm_per_group_fp8_quant`)
-    instead."""
+    all-reduce as a hand-off and the norm and quant after it, in one kernel
+    (`layernorm.add_rms_norm_per_token_fp8_quant`,
+    `layernorm.rms_norm_per_group_fp8_quant`) instead."""
     if _tbo_overlaps():
         from atom.model_ops.layernorm import (
-            add_rms_norm,
-            per_token_fp8_quant,
+            add_rms_norm_per_token_fp8_quant,
             rms_norm_per_group_fp8_quant,
         )
 
         reduced = _tbo_tp_all_reduce(x)
         if quant_type == "per_token":
-            normed = add_rms_norm(reduced, residual, weight, eps, gemma_norm)
-            out, scale, bf16, residual_out = per_token_fp8_quant(normed, emit_bf16)
+            out, scale, bf16, residual_out = add_rms_norm_per_token_fp8_quant(
+                reduced,
+                residual,
+                weight,
+                eps,
+                emit_bf16=emit_bf16,
+                gemma_norm=gemma_norm,
+            )
         else:
             out, scale, bf16, residual_out = rms_norm_per_group_fp8_quant(
                 reduced,

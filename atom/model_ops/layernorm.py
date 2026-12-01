@@ -210,7 +210,8 @@ def _aiter_rms_quant_fake(
         # FP8 per-block: scale=(M, ⌈N/128⌉) fp32, or E8M0 when the consuming
         # linear's weight scales are (`e8m0_scale`). Preshuffle GEMM expects
         # column-major; allocate (num_groups, M) row-major then view as
-        # (M, num_groups). Matches GemmaRMSNorm._forward_fused_fp8.
+        # (M, num_groups). The bytes match GemmaRMSNorm._forward_fused_fp8's,
+        # whose scale has strides (1, M); the GEMM reads the data pointer.
         out = torch.empty((M, N), dtype=fp8, device=x.device)
         num_groups = N // 128
         scale_dtype = torch.float8_e8m0fnu if e8m0_scale else torch.float32
@@ -1089,6 +1090,38 @@ def rms_norm_per_group_fp8_quant(
     if residual is not None:
         return out_fp8, out_scale, out_bf16, res_out
     return out_fp8, out_scale, out_bf16
+
+
+def add_rms_norm_per_token_fp8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    emit_bf16: bool,
+    gemma_norm: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Residual add, RMSNorm (Gemma's if ``gemma_norm``) and per-token FP8 quant
+    in one kernel: ``(fp8, scale, bf16, residual_out)``. ``bf16`` is the normed
+    activation if ``emit_bf16``, else None."""
+    from aiter.utility.dtypes import fp8
+
+    out_fp8 = torch.empty(x.shape, dtype=fp8, device=x.device)
+    out_scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
+    out_bf16 = torch.empty_like(x) if emit_bf16 else None
+    res_out = torch.empty_like(x)
+    fused_qk_rmsnorm_per_token_quant(
+        out_fp8,
+        out_scale,
+        x,
+        weight,
+        eps,
+        q_out_unquantized=out_bf16,
+        q_res_out=res_out,
+        q_residual=residual,
+        gemma_norm=gemma_norm,
+    )
+    return out_fp8, out_scale, out_bf16, res_out
 
 
 def fused_allreduce_gemma_rms_norm(

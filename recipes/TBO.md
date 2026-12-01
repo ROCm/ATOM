@@ -21,7 +21,7 @@ The two ubatches' compute and communication are fully interleaved: while ubatch 
 
 - **Best fit**: DP attention + Expert Parallel ([MORI](https://github.com/ROCm/mori) all-to-all) on large MoE models, especially multi-node where communication cost is high
 - **Also works**: DP attention + all_gather/reduce_scatter (without EP)
-- **Also works**: pure TP, prefill only (see below)
+- **Also works**: pure TP, prefill (see below)
 - **Requires**: at least 2 GPUs (`-tp 2` or higher)
 
 ### Pure TP
@@ -35,7 +35,7 @@ ATOM_TBO_TP_AR_MODE=overlap         # default: the all-reduce runs on the comm s
 ATOM_TBO_TP_AR_MODE=inline          # no overlap: the fused all-reduce kernel on the compute stream
 ```
 
-Unsplit steps and decode keep the fused all-reduce kernel.
+Unsplit steps keep the fused all-reduce kernel, and so does decode under `--enable-tbo prefill`. With `--enable-tbo all`, split decode steps hand off their all-reduces the same way; that combination is not yet validated on GPU.
 
 ## CLI usage
 

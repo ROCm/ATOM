@@ -9,7 +9,6 @@ the all-reduce to the comm stream and which run aiter's fused kernel
 CPU only: the kernels, the communicator and the TBO hooks are faked."""
 
 import importlib
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -128,21 +127,25 @@ def kernels(mods, monkeypatch):
         if kwargs.get("q_out_unquantized") is not None:
             kwargs["q_out_unquantized"].copy_(summed / 2)
 
+    def token_quant(*args, **kwargs):  # fused_qk_rmsnorm_per_token_quant
+        calls.append(("token_quant", args, kwargs))
+        out, scale, x = args[:3]
+        summed = x + kwargs["q_residual"]
+        normed = summed / (2 if kwargs["gemma_norm"] else 3)
+        kwargs["q_res_out"].copy_(summed)
+        out.copy_(normed.sign())
+        scale.copy_(normed.abs().amax(-1, keepdim=True))
+        if kwargs.get("q_out_unquantized") is not None:
+            kwargs["q_out_unquantized"].copy_(normed)
+
     def add_rms_norm(x, weight, residual, eps, dim):  # rmsnorm2d_fwd_with_add_
         calls.append(("add_rms_norm", (x, weight, residual, eps, dim)))
         return (x + residual) / 3, x + residual
 
-    def get_hip_quant(quant_type):
-        def quant(x, quant_dtype):
-            calls.append(("quant", quant_type, x, quant_dtype))
-            return x.sign().to(quant_dtype), x.abs().amax(-1, keepdim=True)
-
-        return quant
-
     ln = mods.ln
     monkeypatch.setattr(ln, "fused_qk_rmsnorm_group_quant", group_quant)
+    monkeypatch.setattr(ln, "fused_qk_rmsnorm_per_token_quant", token_quant)
     monkeypatch.setattr(ln, "rmsnorm2d_fwd_with_add_", add_rms_norm)
-    monkeypatch.setattr(sys.modules["aiter"], "get_hip_quant", get_hip_quant)
     dtypes = importlib.import_module("aiter.utility.dtypes")
     monkeypatch.setattr(dtypes, "fp8", FP8, raising=False)
     return calls
@@ -349,29 +352,31 @@ def test_a_split_step_norms_the_reduction(mods, kernels, split_step, gemma_norm)
 
 @pytest.mark.parametrize("emit_bf16", [False, True], ids=["fp8", "fp8 and bf16"])
 @pytest.mark.parametrize("gemma_norm", [True, False], ids=["gemma", "plain"])
-def test_a_split_per_token_quant_norms_then_quantizes(
+def test_a_split_per_token_quant_is_one_kernel(
     mods, kernels, split_step, gemma_norm, emit_bf16
 ):
     x, residual, weight = _inputs()
     out, residual_out, scale, bf16 = mods.mdo.tbo_fused_allreduce_rmsnorm_quant(
         x, residual, weight, EPS, "per_token", 128, emit_bf16, False, gemma_norm
     )
-    _handed_off(split_step.log, x)
+    reduced = _handed_off(split_step.log, x)
 
-    norm, (name, quant_type, quantized, quant_dtype) = kernels
-    assert norm[0] == ("group_quant" if gemma_norm else "add_rms_norm")
-    assert name == "quant" and quant_type is mods.ln.QuantType.per_Token
-    assert quant_dtype is FP8
+    ((name, args, kwargs),) = kernels
+    assert name == "token_quant"
+    assert _same(args, (out, scale, reduced, weight, EPS))
+    assert kwargs["q_residual"] is residual and kwargs["q_res_out"] is residual_out
+    assert kwargs["gemma_norm"] is gemma_norm
+    assert out.dtype == FP8 and scale.shape == (3, 1)
     summed = TP * x + residual
     normed = summed / (2 if gemma_norm else 3)
-    torch.testing.assert_close(quantized, normed)
     torch.testing.assert_close(out.float(), normed.sign())
     torch.testing.assert_close(scale, normed.abs().amax(-1, keepdim=True))
     torch.testing.assert_close(residual_out, summed)
     if emit_bf16:
-        assert bf16 is quantized
+        assert bf16 is kwargs["q_out_unquantized"]
+        torch.testing.assert_close(bf16, normed)
     else:
-        assert bf16.numel() == 0
+        assert kwargs["q_out_unquantized"] is None and bf16.numel() == 0
 
 
 @pytest.mark.parametrize("emit_bf16", [False, True], ids=["fp8", "fp8 and bf16"])
