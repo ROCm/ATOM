@@ -614,7 +614,9 @@ def cbar():
 
 def ugt_base(wv):
     """(ugt) wave wv's (0..7, scalar) ring in LDS past c["sm"]."""
-    return (wv < 3).select(UGT_R1 + wv * UGT_WB, (wv < 5).select(UGT_R2 + (wv - 3) * UGT_WB, UGT_R3 + (wv - 5) * UGT_WB))
+    if UGT_N1 == 3:
+        return (wv < 3).select(UGT_R1 + wv * UGT_WB, (wv < 5).select(UGT_R2 + (wv - 3) * UGT_WB, UGT_R3 + (wv - 5) * UGT_WB))
+    return (wv < UGT_N1).select(UGT_R1 + wv * UGT_WB, (wv < 3).select(UGT_RX + (wv - UGT_N1) * UGT_WB, (wv < 5).select(UGT_R2 + (wv - 3) * UGT_WB, UGT_R3 + (wv - 5) * UGT_WB)))
 
 
 @ASTRewriter.transform
@@ -1123,6 +1125,13 @@ SHACT = 16384                      # the rows' shared act LL words [TR][288] (bf
 SHA_R, SHA_NB, SHA_SL = 4096, 8, 2304   # (shA) the shared UG's async A rings past c["sm"]: 8 waves x SHA_NB slots
 assert SHA_R + 8 * SHA_NB * SHA_SL <= 160000
 SHAL = 198000                      # LDS (down CTA): the row's shared MID row (fp8 [640], then codes [20] at SHAL + 640)
+# Waves 0..2's rings must sit below O_WTS (the route weights: a ring over it overwrote them, TP8: O_WTS = 49264 is below the 3rd
+# ring's end 2816 + 3 * 16384; TP4: 61936 is not). N1 rings fit there; the others go past the shared-down slice SHDL (the TP8 slice
+# is 3 K units, the TP4 one 5: the TP8 SHDL ends at 162224), below SHAL.
+UGT_N1 = min(3, (O_WTS - UGT_R1) // UGT_WB)
+UGT_RX = (SHDL + 8 * DNU * UNIT8 + 1023) // 1024 * 1024
+assert UGT_N1 == 3 or UGT_RX + (3 - UGT_N1) * UGT_WB <= SHAL, (UGT_N1, UGT_RX)
+assert UGT_R1 + UGT_N1 * UGT_WB <= O_WTS and UGT_R1 >= O_LST
 
 
 def rslot(b):
