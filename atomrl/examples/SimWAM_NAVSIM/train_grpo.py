@@ -49,6 +49,7 @@ from examples.SimWAM_NAVSIM.plugin import (
     install_parallel_pdm_reward,
     install_prefill_graph,
     install_ref_logprob_cache,
+    install_triton_rope,
 )
 from examples.SimWAM_NAVSIM.train_graphs import install_train_graphs
 
@@ -73,6 +74,7 @@ install_train_graphs()
 install_parallel_pdm_reward()
 install_compiled_rmsnorm()
 install_aiter_rmsnorm()
+install_triton_rope()
 install_cross_attn_kv()
 install_fused_modulate()
 install_aiter_layernorm()

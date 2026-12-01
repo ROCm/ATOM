@@ -101,6 +101,8 @@ All on by default unless noted. With them on, the rollout's log-probs equal the 
 | `plugin.install_batched_logprobs` | `SIMWAM_GRPO_BATCHED_GEMM` (`1`) | In the batched log-prob call each GEMM runs once over all steps instead of once per step. |
 | `plugin.install_batched_logprobs` | `SIMWAM_GRPO_BATCHED_LOGP_NOGRAD` (`1`) | The rollout's old and reference log-probs are batched the same way, so the rollout scores a chain with the same kernels as the training. Keep it with `SIMWAM_GRPO_BATCHED_GEMM`. |
 | `plugin.install_aiter_rmsnorm` | `SIMWAM_GRPO_AITER_RMSNORM` (`1`) | SimWAM's `RMSNorm` on AITER's CK `rms_norm`; the backward computes the input gradient from the RMSNorm formula in fp32. |
+| `plugin.install_aiter_rmsnorm` | `SIMWAM_GRPO_TRITON_RMSNORM_BWD` (`1`) | That input gradient in one launch: AITER's Triton `rms_norm_backward`, with 1 / rms computed in the kernel and no weight gradient (the norm weights are frozen). Needs AITER with `rms_norm_backward`. |
+| `plugin.install_triton_rope` | `SIMWAM_GRPO_TRITON_ROPE` (`1`) | `rope_apply` on AITER's Triton cached-table RoPE (GPT-J pairs, fp32), forward and backward, instead of float64 complex arithmetic (casts, complex multiply, casts back). |
 | `plugin.install_drop_true_masks` | `SIMWAM_GRPO_AITER_ATTN_BWD` (`1`) | Grad-enabled maskless calls keep torch's flash forward and run the backward with AITER's flash-attention backward, deterministic by default (`SIMWAM_GRPO_AITER_ATTN_BWD_DETERMINISTIC`). |
 | `plugin.install_drop_true_masks` | `SIMWAM_GRPO_AITER_FMHA_GRAD` (`0`; `1`; `all`) | Grad-enabled (`all`: every) maskless call on AITER's Triton `flash_attn_func`. Off: it makes the training log-probs differ from the rollout's again. |
 | `plugin.install_prefill_graph` | `SIMWAM_GRPO_PREFILL_GRAPH` (`1`) | The video prefill (frozen expert, fixed shapes) replays a CUDA graph. |
@@ -142,7 +144,8 @@ Inference is action-only on the current frame, 384×672, 10 steps. Score the sav
 - **DeepSpeed patch removed:** `install_foreach_grad_checks`, which patched DeepSpeed's per-gradient overflow check under `SIMWAM_GRPO_MANUAL_DP=0`, is not ported.
 - **Module split:** manual data parallel and the training graphs are their own modules (`manual_dp.py`, `train_graphs.py`).
 - **AITER imports:** `SIMWAM_GRPO_AITER_FMHA_GRAD` imports `flash_attn_func` from `aiter.ops.triton.attention.mha`, where it lives in AITER main, instead of `aiter.ops.triton.mha`.
-- **Not in this example yet:** the switches that need this example's own Triton kernels (Triton RMSNorm backward, Triton RoPE, fused LayerNorm + modulate, `[W; A]` LoRA, exact gate), AITER's tuned GEMM table, and the FlyDSL VAE convolutions; they come as separate changes.
+- **Kernels in AITER:** Lumen-RL#51's own Triton kernels are not in this example. The RMSNorm backward uses AITER's `rms_norm_backward` and RoPE uses AITER's cached-table RoPE (`_rope_cached_fwd` / `_rope_cached_bwd`).
+- **Not in this example yet:** fused LayerNorm + modulate, `[W; A]` LoRA and the exact gate, which wait for their AITER ops; AITER's tuned GEMM table; and the FlyDSL VAE convolutions.
 
 ## Files
 

@@ -2294,10 +2294,14 @@ def install_aiter_rmsnorm() -> None:
     grad-enabled calls go through an autograd Function whose backward computes the input
     gradient from the RMSNorm formula in fp32 (the norm weights are frozen here; a weight
     gradient is computed too if one is needed). Only bf16 with the widths checked below.
-    ``SIMWAM_GRPO_AITER_RMSNORM=0`` turns it off.
+    ``SIMWAM_GRPO_AITER_RMSNORM=0`` turns it off. With ``SIMWAM_GRPO_TRITON_RMSNORM_BWD``
+    (default ``1``) the input gradient is AITER's Triton ``rms_norm_backward`` in one launch,
+    computing 1 / rms in the kernel and no weight gradient; ``0`` uses the chain of fp32
+    element-wise and reduction kernels instead.
     """
     if os.environ.get("SIMWAM_GRPO_AITER_RMSNORM", "1").strip().lower() in _OFF:
         return
+    _switch("SIMWAM_GRPO_TRITON_RMSNORM_BWD", "1")
     import torch
     from simwam.models.wan22 import wan_video_dit as wvd
 
@@ -2317,6 +2321,18 @@ def install_aiter_rmsnorm() -> None:
         @staticmethod
         def backward(ctx, grad):
             x, weight = ctx.saved_tensors
+            if _RT["SIMWAM_GRPO_TRITON_RMSNORM_BWD"] and not ctx.needs_input_grad[1]:
+                from aiter.ops.triton.normalization.rmsnorm import rms_norm_backward
+
+                n = x.shape[-1]
+                dx, _ = rms_norm_backward(
+                    grad.reshape(-1, n),
+                    x.reshape(-1, n),
+                    weight,
+                    ctx.eps,
+                    need_weight_grad=False,
+                )
+                return dx.view(x.shape), None, None
             xf = x.float()
             gw = grad.float() * weight.float()
             r = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + ctx.eps)
@@ -2482,6 +2498,114 @@ def install_fused_modulate() -> None:
     mot.modulate = modulate
     wvd.GateModule.forward = gate_forward
     logger.info("modulate and GateModule use torch.addcmul")
+
+
+def install_triton_rope() -> None:
+    """SimWAM's ``rope_apply`` on AITER's Triton RoPE, forward and backward.
+
+    SimWAM rotates q and k in float64 complex arithmetic: a cast to float64, a complex
+    multiply and a cast back, each a separate kernel, and the same again in the backward.
+    Consecutive pairs of each head are rotated (GPT-J style), so AITER's cached-table RoPE
+    (``_rope_cached_fwd`` / ``_rope_cached_bwd``, GPT-J, front half of the table reused)
+    does it in one launch each way, in fp32 from the cos / sin of the table. The input and
+    output stay ``[B, S, H*D]``; the kernel reads and writes them as strided ``[S, B, H, D]``
+    views. Not bit-identical to the float64 path. Calls that are not bf16 on the GPU with a
+    complex ``[S or 1, 1, D/2]`` table and a power-of-two head width keep SimWAM's function.
+    ``SIMWAM_GRPO_TRITON_ROPE=0`` turns it off.
+    """
+    if not _switch("SIMWAM_GRPO_TRITON_ROPE", "1"):
+        return
+    import simwam.models.wan22.wan_video_dit as wvd
+    import torch
+    from simwam.models.wan22 import mot
+
+    if getattr(wvd.rope_apply, "_triton", False):
+        return
+    original = wvd.rope_apply
+    stats = {"triton": 0, "fallback": 0}
+    tables = {}
+    gptj = 1  # aiter.ops.triton.rope.rope.RotateStyle.GPTJ
+
+    def cos_sin(freqs, seq):
+        # fp32 tables [S, 1, 1, D/2] per (table, length); built eagerly before any capture
+        key = (freqs.data_ptr(), tuple(freqs.shape), seq)
+        hit = tables.get(key)
+        if hit is None:
+            fr = torch.view_as_real(freqs).float()
+            hit = tuple(
+                fr[..., i].unsqueeze(2).expand(seq, 1, 1, fr.shape[2]).contiguous()
+                for i in (0, 1)
+            )
+            if not torch.cuda.is_current_stream_capturing():
+                tables[key] = hit
+        return hit
+
+    def rotate(x, cos, sin, heads, backward):
+        from aiter.ops.triton.rope import rope
+
+        b, s, width = x.shape
+        d = width // heads
+        out = torch.empty((b, s, heads, d), dtype=x.dtype, device=x.device)
+        fn = rope._rope_cached_bwd if backward else rope._rope_cached_fwd
+        fn(
+            x.view(b, s, heads, d).transpose(0, 1),
+            out.transpose(0, 1),
+            cos,
+            sin,
+            None,
+            None,
+            gptj,
+            True,
+            False,
+            False,
+        )
+        return out.view(b, s, width)
+
+    class _Rope(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, cos, sin, heads):
+            ctx.save_for_backward(cos, sin)
+            ctx.heads = heads
+            return rotate(x, cos, sin, heads, backward=False)
+
+        @staticmethod
+        def backward(ctx, grad):
+            cos, sin = ctx.saved_tensors
+            return (
+                rotate(grad.contiguous(), cos, sin, ctx.heads, True),
+                None,
+                None,
+                None,
+            )
+
+    def rope_apply(x, freqs, num_heads):
+        if not _RT["SIMWAM_GRPO_TRITON_ROPE"]:
+            return original(x, freqs, num_heads)
+        d = x.shape[-1] // num_heads if x.dim() == 3 else 0
+        if (
+            x.dtype != torch.bfloat16
+            or not x.is_cuda
+            or x.dim() != 3
+            or not x.is_contiguous()
+            or not torch.is_complex(freqs)
+            or not freqs.is_cuda
+            or freqs.dim() != 3
+            or freqs.shape[1] != 1
+            or freqs.shape[0] not in (1, x.shape[1])
+            or d != 2 * freqs.shape[-1]
+            or d & (d - 1)
+        ):
+            stats["fallback"] += 1
+            return original(x, freqs, num_heads)
+        cos, sin = cos_sin(freqs, x.shape[1])
+        stats["triton"] += 1
+        return _Rope.apply(x, cos, sin, num_heads)
+
+    rope_apply._triton = True
+    _STATS["triton_rope"] = stats
+    wvd.rope_apply = rope_apply
+    mot.rope_apply = rope_apply
+    logger.info("rope_apply runs on AITER's Triton RoPE (fp32)")
 
 
 def install_aiter_layernorm() -> None:
