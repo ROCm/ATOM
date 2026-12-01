@@ -91,7 +91,9 @@ def _setup(m):
     p.model = SimpleNamespace(
         kv_pool_spec=None, build_block_metadata=build_block_metadata
     )
-    runner = SimpleNamespace(forward_vars=fv, drafter=p, block_size=128)
+    runner = SimpleNamespace(
+        forward_vars=fv, drafter=p, block_size=128, verify_head=None
+    )
     p.runner = runner
     return runner, p, group, received
 
