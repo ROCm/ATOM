@@ -1794,3 +1794,64 @@ def ug_union_help(c, i, TR):
 
 UGH_TAG = 2048 + 64                 # (ug_union_help) past O_RED8: the helpers' amax tags (int [8]); MOE_LDS covers it
 
+
+
+# ---- LDS map audit (build time): every absolute LDS offset of the routed MoE CTA, as [start, end) bytes ------------------------------
+# The MoE's LDS offsets are constants, not an allocator, and several depend on the TP width (MID rows IP wide, the shared down
+# slice DNU K units): TP8 moved O_WTS below the UG TDM rings (the rings overwrote the route weights). This table lists them all and
+# asserts, at import, that (a) the regions live through the whole routed CTA are pairwise disjoint, (b) no UG TDM ring of any wave
+# overlaps one of them, (c) the rings are disjoint from each other, (d) the arrays are big enough for TR rows. Intentional overlaps
+# (the rings over the lists / union arrays / MQ rows the udir path does not use, over O_RED8 past the UG's own words, over the dead
+# X8LO row) are the ones named in `_LDS_REUSED`.
+def lds_regions():
+    """(name -> (start, end)) of the regions live through the routed CTA's UG and down."""
+    return {
+        "O_PID": (O_PID, O_PID + 288 * 4),
+        "O_WTS": (O_WTS, O_WTS + (288 + 48) * 4),
+        "O_VEXP": (O_VEXP, O_VEXP + 16 * 4),
+        "O_VBASE": (O_VBASE, O_VBASE + NE * 4),
+        "O_CNT2": (O_CNT2, O_CNT2 + NE * 4),
+        "O_OVP": (O_OVP, O_OVP + 288 * 4),
+        "O_OVN": (O_OVN, O_OVN + 16),
+        "O_RED8_own": (O_RED8, O_RED8 + UGH_TAG + 64),           # the UG's own words: amax rounds, arrival counters, helper tags
+        "SHDL": (SHDL, SHDL + 8 * DNU * UNIT8),                   # the shared down slice
+        "SHAL": (SHAL, SHAL + MROW + CROW),                       # the shared MID row + codes
+        "PAL": (PAL, PAL + 6 * PALW),                             # the picks' MID rows
+        "DFL": (DFL, DFL + 8 * 4),                                # the rows' LDS tags
+        "DRED": (DRED, DRED + 7 * 512 + 256),                     # the down's partials + packed words
+    }
+
+
+def lds_rings():
+    """(wave -> (start, end)) of the UG TDM rings (ugt_base)."""
+    out = {}
+    for wv in range(8):
+        if UGT_N1 == 3:
+            b = UGT_R1 + wv * UGT_WB if wv < 3 else (UGT_R2 + (wv - 3) * UGT_WB if wv < 5 else UGT_R3 + (wv - 5) * UGT_WB)
+        else:
+            b = (UGT_R1 + wv * UGT_WB if wv < UGT_N1 else (UGT_RX + (wv - UGT_N1) * UGT_WB if wv < 3 else
+                 (UGT_R2 + (wv - 3) * UGT_WB if wv < 5 else UGT_R3 + (wv - 5) * UGT_WB)))
+        out[wv] = (b, b + UGT_WB)
+    return out
+
+
+def _lds_audit():
+    reg, rings = lds_regions(), lds_rings()
+    names = sorted(reg, key=lambda n: reg[n][0])
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            assert reg[a][1] <= reg[b][0] or reg[b][1] <= reg[a][0], ("LDS regions overlap", a, reg[a], b, reg[b])
+    for wv, (s, e) in rings.items():
+        for n, (rs, re_) in reg.items():
+            assert e <= rs or re_ <= s, ("UG ring of wave %d overlaps %s" % (wv, n), (s, e), (rs, re_))
+    ws = sorted(rings)
+    for i, a in enumerate(ws):
+        for b in ws[i + 1:]:
+            assert rings[a][1] <= rings[b][0] or rings[b][1] <= rings[a][0], ("UG rings overlap", a, rings[a], b, rings[b])
+    assert max(e for _, e in rings.values()) <= 320 * 1024 and MOE_LDS <= SHDL, (MOE_LDS, SHDL)
+    for tr in (6, 12, 16):   # the arrays are sized for TR rows of TOPK picks and the shared pseudo-picks (O_WTS / O_PID)
+        assert tr * D.TOPK + 3 * MAXTOK <= 288 + 48 and tr * D.TOPK <= 288, ("O_PID / O_WTS too small for TR", tr)
+
+
+_LDS_REUSED = ("O_LST", "O_UNI", "O_NUNI", "O_MQ", "O_MQS", "O_RED8 past its own words", "X8LO / X8LS (the dead x8 row)")
+_lds_audit()
