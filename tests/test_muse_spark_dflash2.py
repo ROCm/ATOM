@@ -23,6 +23,21 @@ def test_muse_draft_config():
     assert config.dspark_noise_token_id == 200002
 
 
+def test_draft_block_allocates_an_anchor_and_seven_proposal_rows():
+    cls = gpu_stack_import("atom.spec_decode.dspark_proposer").DSparkProposer
+    proposer = cls.__new__(cls)
+    proposer.device = torch.device("cpu")
+    proposer.mtp_k = 7
+    proposer.config = SimpleNamespace(max_num_seqs=2)
+    proposer.model = SimpleNamespace(block_rows=8, block_attention_is_mla=False)
+    proposer._init_draft_block_buffers()
+    assert proposer._blk_positions.shape == (2, 8)
+    assert proposer._blk_slots.shape == (16,)
+    assert proposer._blk_offsets.tolist() == list(range(1, 9))
+    assert proposer._blk_cu_seqlens_q.tolist() == [0, 8, 16]
+    assert proposer.mtp_k == 7
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_paged_window_and_bidirectional_block():
     attention = gpu_stack_import("atom.model_ops.attentions.dflash2").block_attention
@@ -81,17 +96,18 @@ def test_two_tap_blocks_do_not_mix_requests(side):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_selector_starts_at_anchor_and_walks_seven_slots():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_selector_starts_at_anchor_and_walks_seven_slots(dtype):
     selector = gpu_stack_import("atom.models.muse_spark_dflash2").CandidateSelector
     torch.manual_seed(94)
     b, n, rank, k, vocab = 3, 7, 8, 4, 32
-    hidden = torch.randn(b, n, rank, device="cuda")
+    hidden = torch.randn(b, n, rank, device="cuda", dtype=dtype)
     anchor = torch.tensor([11, 17, 29], device="cuda")
     ids = torch.randint(vocab, (b, n, k), dtype=torch.int32, device="cuda")
     unary = torch.randn(b, n, k, device="cuda")
     selector_data = SimpleNamespace(
-        predecessor_codebook=torch.randn(vocab, rank, device="cuda"),
-        successor_codebook=torch.randn(vocab, rank, device="cuda"),
+        predecessor_codebook=torch.randn(vocab, rank, device="cuda", dtype=dtype),
+        successor_codebook=torch.randn(vocab, rank, device="cuda", dtype=dtype),
         hidden_projection=torch.nn.Identity(),
     )
     got = selector.forward(selector_data, hidden, anchor, ids, unary)

@@ -15,12 +15,15 @@ ATOM supports these DSpark drafts:
 | **DeepSeek-V4-Pro** | in-checkpoint (`mtp.*` namespace) | auto-detected via the `dspark_block_size` config field — no `--draft-model` | target's pool | — |
 | **Kimi-K3** | [Inferact/Kimi-K3-DSpark](https://huggingface.co/Inferact/Kimi-K3-DSpark) (MLA) | `--draft-model` | extra rows in the target's MLA pool | sharded with the target |
 | **Kimi-K3** | [RadixArk/Kimi-K3-DSpark](https://huggingface.co/RadixArk/Kimi-K3-DSpark) (SpecForge DFlash, GQA) | `--draft-model` | its own pool, `--kv_cache_dtype` | not sharded: every rank holds the whole context |
+| **Muse Spark Open** | [RadixArk/Muse-Spark-Open-DFlash2](https://huggingface.co/RadixArk/Muse-Spark-Open-DFlash2) | `--draft-model` | its own BF16 pool | validated at DCP1 with attention TP4 and MoE EP4 |
 
 Everything downstream of loading — the parallel block draft, the verify paths,
 and `--dspark-config` knobs — is shared between them. The confidence-scheduled
 ragged verify needs a draft that returns confidence: the V4 draft does, the two
 Kimi-K3 drafts do not (neither loads its checkpoint's `confidence_head`), so
 with them `confidence_schedule` / `ragged` pick no per-request verify length.
+Muse Spark Open uses seven proposals per block with the fixed-length verify path.
+See the [four-GPU launch recipe](#muse-spark-open-with-dflash2-on-gfx1250).
 
 ## Preparing environment
 
