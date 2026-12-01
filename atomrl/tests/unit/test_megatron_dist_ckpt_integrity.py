@@ -57,6 +57,16 @@ def test_forcing_gloo_is_idempotent() -> None:
     assert o.calls == [True]
 
 
+def test_forcing_gloo_skips_optimizers_without_dp_zero_state() -> None:
+    """use_distributed_optimizer=false builds no dp_zero state and has no such
+    method, so patching it must not crash the save."""
+    plain, dist_opt = SimpleNamespace(), _Opt()
+    force_gloo_dp_zero_gather(SimpleNamespace(chained_optimizers=[plain, dist_opt]))
+    assert not hasattr(plain, "get_parameter_state_dp_zero")
+    dist_opt.get_parameter_state_dp_zero(use_gloo_comm=False)
+    assert dist_opt.calls == [True]  # the real one is still patched
+
+
 def test_both_megatron_engines_force_gloo_and_check_on_load() -> None:
     """Neither engine may keep the RCCL gather: #3980 fixed only the native one."""
     import inspect
@@ -102,6 +112,16 @@ def test_load_check_rejects_zeroed_main_params() -> None:
     w = torch.randn(64)
     main = w.clone()
     main[32:] = 0  # the RCCL half-gather signature
+    with pytest.raises(RuntimeError, match="main params"):
+        check_main_params_match_model(_opt_with(main, w), 0, "after load")
+
+
+def test_load_check_rejects_nan_main_params() -> None:
+    """NaN is corruption, but max() drops it (nan > x is False) and so does the
+    rtol test, so an unguarded check reports a NaN shard as matching."""
+    w = torch.randn(64)
+    main = w.clone()
+    main[7] = float("nan")
     with pytest.raises(RuntimeError, match="main params"):
         check_main_params_match_model(_opt_with(main, w), 0, "after load")
 

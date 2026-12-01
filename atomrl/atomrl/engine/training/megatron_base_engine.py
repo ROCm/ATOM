@@ -12,6 +12,7 @@ loss, optimizer, scheduler, and data-parallel helpers.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from contextlib import nullcontext
 from typing import Any
@@ -122,8 +123,10 @@ def force_gloo_dp_zero_gather(optimizer) -> None:
     this, and :func:`check_main_params_match_model` after loading it.
     """
     for o in getattr(optimizer, "chained_optimizers", [optimizer]):
-        orig = o.get_parameter_state_dp_zero
-        if getattr(orig, "_atomrl_gloo", False):
+        # use_distributed_optimizer=false builds no dp_zero state and has no such
+        # method; Megatron's chained save path skips those optimizers too.
+        orig = getattr(o, "get_parameter_state_dp_zero", None)
+        if orig is None or getattr(orig, "_atomrl_gloo", False):
             continue
 
         def _gloo(*args, _orig=orig, **kwargs):
@@ -168,7 +171,10 @@ def check_main_params_match_model(
                     continue
                 s = sp.detach().reshape(-1).float().to(m.device)
                 rel = float((m - s).abs().max() / (m.abs().max() + 1e-12))
-                worst, n = max(worst, rel), n + 1
+                # A NaN shard is corrupt, but max() drops it (nan > x is False)
+                # and so would the rtol test, so it would read as matching.
+                worst = math.inf if math.isnan(rel) else max(worst, rel)
+                n += 1
 
     local_bad = worst > rtol
     any_bad = local_bad
