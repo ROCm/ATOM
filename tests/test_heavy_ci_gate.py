@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import json
 import os
 import shutil
@@ -1086,7 +1089,12 @@ def test_workflow_wiring_preserves_existing_checks_and_separates_noop_reviews():
             )
             smoke = config["jobs"]["offline-smoke-test"]
             assert smoke["needs"] == ["ci-gate"]
-            assert smoke["if"] == "${{ !cancelled() }}"
+            # Not behind the approval gate: it runs whenever the gate job ran.
+            # When that job failed (an error, a manual run's authorization),
+            # its outputs are empty and every step would skip anyway.
+            assert smoke["if"] == (
+                "${{ !cancelled() && needs.ci-gate.result == 'success' }}"
+            )
             assert (
                 smoke["env"]["SMOKE_REQUESTED"]
                 == "${{ needs.ci-gate.outputs.smoke_requested }}"

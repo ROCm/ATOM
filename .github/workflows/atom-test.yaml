@@ -65,6 +65,18 @@ jobs:
       smoke_requested: ${{ steps.gate.outputs.smoke_requested }}
       pr_check_takeover: ${{ steps.gate.outputs.pr_check_takeover }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Checkout ATOM repo
         uses: actions/checkout@v6
 
@@ -177,7 +189,10 @@ jobs:
 
   offline-smoke-test:
     needs: [ci-gate]
-    if: ${{ !cancelled() }}
+    # After the gate decided (its outputs say whether to smoke-test): when it
+    # failed (an error, a manual run's authorization), every step would skip
+    # anyway, and this way nothing holding secrets runs.
+    if: ${{ !cancelled() && needs.ci-gate.result == 'success' }}
     # Not behind the approval/label gate: this runs on every PR, unlike the
     # accuracy matrix, which only opens on an approval or a ci:* label. It
     # needs `ci-gate` only so an approval run can take over the check from a
