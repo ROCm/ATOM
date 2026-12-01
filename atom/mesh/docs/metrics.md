@@ -111,7 +111,7 @@ Defaults are the CLI defaults.
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
 | | `no_tokens` | The request has no tokens: no worker. | |
-| `dp_sticky` | `hit`, `new`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
+| `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker. | |
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
 | | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
@@ -156,6 +156,13 @@ to a worker (URL and DP rank) in router memory:
   and no request of the session has failed since it was last placed;
 - `new`: first request of the session; it goes to the worker with the fewest
   live sessions, ties broken by load;
+- `inherit`: first request of a session whose `x-dynamo-parent-session-id`
+  header names another session that is pinned, not idle for too long, has no
+  failed request since it was placed, and whose worker is healthy: the session
+  goes to its parent's worker, so a subagent reuses its parent's prefix cache,
+  and is pinned there like a `new` one. Nested subagents chain through their
+  direct parent. Otherwise the session is `new`; the header is ignored for an
+  established, rebound or expired session;
 - `rebind`: the pinned worker is unhealthy, removed or circuit-open, or under
   idx2idx not among the prefill candidates the decode's rank leaves, or a
   request of the session failed on the pinned worker with a server error or got
@@ -294,7 +301,7 @@ session ID:
 
 ```promql
 sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]))
-  / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|rebind|expired"}[5m]))
+  / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired"}[5m]))
 ```
 
 Session worker changes per session request:
@@ -302,7 +309,7 @@ Session worker changes per session request:
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|rebind|expired"}[5m]))
+    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired"}[5m]))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:

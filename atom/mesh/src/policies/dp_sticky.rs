@@ -1,7 +1,9 @@
 //! Data-parallel worker routing with session affinity.
 //!
 //! Requests carrying `X-Session-ID` are pinned to the first healthy worker
-//! selected for that session. A new session goes to the worker holding the
+//! selected for that session. A new session whose `X-Dynamo-Parent-Session-ID`
+//! names a live session goes to that parent's worker, so an agent's subagents
+//! reuse its prefix cache. Any other new session goes to the worker holding the
 //! fewest live sessions (load breaks ties); requests without a session ID use
 //! minimum-load balancing. A stale mapping is replaced when its worker is no
 //! longer healthy or a candidate (another DP rank under idx2idx), the session
@@ -27,7 +29,7 @@ use crate::{
     core::Worker,
     observability::metrics::{
         metrics_labels::{
-            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_NEW, AFFINITY_REBIND,
+            AFFINITY_EXPIRED, AFFINITY_HIT, AFFINITY_INHERIT, AFFINITY_NEW, AFFINITY_REBIND,
             WORKER_CHANGE_RANK_MAPPING,
         },
         MeshMetrics,
@@ -37,6 +39,8 @@ use crate::{
 
 const SESSION_REASSIGNMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 const NO_SESSION: &str = "no_session";
+/// Parent session of a subagent's session (sent by aiperf AgentX and Dynamo clients).
+const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 #[derive(Debug)]
 struct StickyAssignment {
@@ -167,8 +171,31 @@ impl DpStickyPolicy {
         Some(index)
     }
 
-    /// Returns the selection with the session outcome (hit, new, rebind,
-    /// expired, or no_session for requests without a session ID).
+    /// The healthy worker of a new session's live parent session, if any. A
+    /// parent that is idle for too long or whose binding a failure released
+    /// has no worker to share. Caller must hold `assign_lock`.
+    fn parent_session_worker(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        headers: Option<&http::HeaderMap>,
+        session_id: &str,
+        now: Instant,
+    ) -> Option<usize> {
+        let parent = headers?
+            .get(PARENT_SESSION_HEADER)?
+            .to_str()
+            .ok()
+            .filter(|parent| !parent.is_empty() && *parent != session_id)?;
+        let assignment = self.assignments.get(parent)?;
+        if Self::is_expired(&assignment, now) || assignment.failed {
+            return None;
+        }
+        Self::healthy_worker_for_identity(workers, &assignment.worker)
+    }
+
+    /// Returns the selection with the session outcome: hit, new, inherit (a
+    /// new session placed on its parent's worker), rebind, expired, or
+    /// no_session for requests without a session ID.
     fn select_worker_impl(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -210,7 +237,14 @@ impl DpStickyPolicy {
             }
         };
 
-        let Some(selected_index) = self.select_new_session_worker(workers, now, &avoid) else {
+        let inherited = if outcome == AFFINITY_NEW {
+            self.parent_session_worker(workers, info.headers, session_id, now)
+        } else {
+            None
+        };
+        let Some(selected_index) =
+            inherited.or_else(|| self.select_new_session_worker(workers, now, &avoid))
+        else {
             return (None, outcome);
         };
         self.assignments.insert(
@@ -224,6 +258,11 @@ impl DpStickyPolicy {
                 avoid,
             },
         );
+        let outcome = if inherited.is_some() {
+            AFFINITY_INHERIT
+        } else {
+            outcome
+        };
         (Some(selected_index), outcome)
     }
 }
@@ -574,6 +613,211 @@ mod tests {
             worker_changes(&handle.render()),
             [r#"mesh_session_worker_change_total{pool="prefill",reason="rank_mapping"} 1"#]
         );
+    }
+
+    fn child_headers(session_id: &str, parent: &str) -> http::HeaderMap {
+        let mut headers = headers(session_id);
+        // aiperf sends the mixed-case name; HTTP header names are case-insensitive.
+        headers.insert("X-Dynamo-Parent-Session-ID", parent.parse().unwrap());
+        headers
+    }
+
+    /// Routes one request and returns the selected worker with its branch.
+    async fn route_with(
+        policy: &DpStickyPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &http::HeaderMap,
+    ) -> (Option<usize>, &'static str) {
+        let info = SelectWorkerInfo {
+            headers: Some(headers),
+            ..Default::default()
+        };
+        let (selected, decision) = policy.select_with_decision(workers, &info).await;
+        (selected, decision.branch)
+    }
+
+    #[tokio::test]
+    async fn new_session_with_known_parent_goes_to_the_parent_worker() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        // Least sessions would pick rank 1; the subagents follow their parent to rank 0.
+        for child in ["child-1", "child-2"] {
+            assert_eq!(
+                route_with(&policy, &ranks, &child_headers(child, "parent")).await,
+                (Some(0), "inherit")
+            );
+        }
+        // A nested subagent chains through its direct parent.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("grandchild", "child-1")).await,
+            (Some(0), "inherit")
+        );
+        // The inherited session is then pinned like any other.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child-1", "parent")).await,
+            (Some(0), "hit")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("child-2")).await,
+            (Some(0), "hit")
+        );
+        // A session without a parent still goes to the rank with the fewest sessions.
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_with_unknown_parent_uses_fewest_sessions() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session-1")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "missing")).await,
+            (Some(1), "new")
+        );
+        // An empty or self-referencing parent is ignored.
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("empty", "")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("self", "self")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_header_does_not_move_an_established_session() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("session", "parent")).await,
+            (Some(1), "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_header_is_ignored_for_rebound_and_expired_sessions() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("session")).await,
+            (Some(1), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(0), "new")
+        );
+        // Expired: reassigned by session count (rank 1 holds fewer live sessions), not to the parent.
+        expire(&policy, "session");
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("session", "parent")).await,
+            (Some(1), "expired")
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_parent_worker_falls_back_to_fewest_sessions() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        ranks[0].set_healthy(false);
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_parent_falls_back_to_fewest_sessions() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        ranks[1].set_healthy(false);
+        for session in ["a", "b"] {
+            assert_eq!(
+                route_with(&policy, &ranks, &headers(session)).await,
+                (Some(0), "new")
+            );
+        }
+        ranks[1].set_healthy(true);
+        expire(&policy, "parent");
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(1), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_with_a_failed_request_falls_back_to_fewest_sessions() {
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("parent")).await,
+            (Some(0), "new")
+        );
+        assert_eq!(
+            route_with(&policy, &ranks, &headers("other")).await,
+            (Some(1), "new")
+        );
+        // The parent's binding is released, so its child is placed like a new session.
+        policy.on_dispatch_failed(Some(&headers("parent")), &ranks[0]);
+        assert_eq!(
+            route_with(&policy, &ranks, &child_headers("child", "parent")).await,
+            (Some(0), "new")
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_session_dispatch_is_not_a_worker_change() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = DpStickyPolicy::new();
+        let ranks = dp_workers();
+
+        assert_eq!(route(&policy, &ranks, "prefill", "parent").await, 0);
+        let child = child_headers("child", "parent");
+        for _ in 0..2 {
+            let (selected, _) = route_with(&policy, &ranks, &child).await;
+            assert_eq!(selected, Some(0));
+            policy.on_dispatch("prefill", Some(&child), &ranks[0]);
+        }
+        assert!(worker_changes(&handle.render()).is_empty());
     }
 
     #[tokio::test]
