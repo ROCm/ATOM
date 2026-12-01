@@ -16,6 +16,7 @@ expert, SwiGLU-OAI limit 7):
   + the shared expert, all-reduced), at decode and prefill row counts of the
   small-M and LB tiers;
 * identical outputs on every rank, no watchdog bit;
+* no memory kept per row count across eager steps of 32 new row counts;
 * CUDA-graph replay on new inputs against the eager run (within rounding: the
   kernel is not bitwise reproducible, eager reruns included), with the graphs
   of every captured row count and eager steps of other row counts
@@ -348,6 +349,30 @@ def _worker():
             )
         if not ok:
             failures.append(rows)
+
+    # Eager steps of 32 new row counts, most not a multiple of tp, keep no
+    # memory per row count (AITER's own padding would keep ~38 MB a count).
+    gen = torch.Generator(device=device).manual_seed(3)
+    sweep = range(3073, 3105)
+    torch.cuda.synchronize()
+    mem0 = torch.cuda.memory_allocated()
+    for rows in sweep:
+        x = torch.randn(
+            (rows, HIDDEN), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        dist.broadcast(x, src=0)
+        backend.forward(layer, x, logits_for(rows, gen), shared)
+    del x
+    torch.cuda.synchronize()
+    grown = torch.cuda.memory_allocated() - mem0
+    if rank == 0:
+        print(
+            f"eager rows {sweep[0]}..{sweep[-1]}: memory grew "
+            f"{grown / 2**20:.1f} MiB {'ok' if grown < 8 * 2**20 else 'FAIL'}",
+            flush=True,
+        )
+    if grown >= 8 * 2**20:
+        failures.append("memory")
 
     # Graph replay on new inputs == eager (the launch args are baked at
     # capture). Every graph routes into the same scratch, as an eager step of

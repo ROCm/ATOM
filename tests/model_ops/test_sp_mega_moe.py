@@ -449,6 +449,7 @@ def _tp_runtime(max_local=16, bigm_m=0, **attrs):
 def _tp_layer(**attrs):
     """The expert fields TPMegaMoE reads (its route scratch: top_k, the
     shared expert's id, the device)."""
+    attrs.setdefault("hidden_size", 8)
     return SimpleNamespace(
         top_k=4, local_num_experts=128, w13_weight=torch.empty(0), **attrs
     )
@@ -461,17 +462,20 @@ def _tp_backend(runtime, layers=1):
 @pytest.mark.parametrize("rows", [8, 1, 3, 13])
 def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, rows):
     """Routed weights scaled by the routed scale, then the shared expert (the
-    last expert, weight 1); the output buffer is the caller's, the kernel pads
-    a row count that is not a multiple of tp itself."""
+    last expert, weight 1); the output buffer is the caller's. A row count
+    that is not a multiple of tp is padded here, in the persistent buffers:
+    zero activations routed to no expert (the shared column untouched), their
+    outputs dropped."""
     import aiter
 
     from atom.utils import forward_context
 
     launches = []
 
-    def launch(hidden, weights, ids, *, out):
-        launches.append((hidden.shape[0], weights.clone(), ids.clone()))
-        out.copy_(hidden * 2)
+    def launch(hidden, weights, ids, out=None):
+        launches.append((hidden.clone(), weights.clone(), ids.clone()))
+        y = hidden * 2
+        return y if out is None else out.copy_(y)
 
     def gating(weights, ids, logits, bias, renormalize, scale, *, score_func, **kw):
         weights.copy_(torch.full_like(weights, 0.25) * scale)
@@ -481,6 +485,7 @@ def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, ro
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
     runtime = _tp_runtime(set_weights=Mock(), forward=launch)
     backend = _tp_backend(runtime)
+    backend._pad_x.fill_(7.0)  # stale rows from an earlier step
     layer = SimpleNamespace(
         w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4,
         top_k=4, local_num_experts=128, e_score_correction_bias=None,
@@ -498,9 +503,53 @@ def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, ro
         w1_shared=5, w1_shared_scale=6, w2_shared=7, w2_shared_scale=8,
     )  # fmt: skip
     ((launched, weights, ids),) = launches
-    assert launched == rows
-    assert (weights[:, :4] == 0.5).all() and (weights[:, 4] == 1.0).all()
-    assert (ids[:, :4] == torch.arange(4)).all() and (ids[:, 4] == 128).all()
+    padded = -(-rows // 4) * 4
+    assert launched.shape[0] == padded
+    torch.testing.assert_close(launched[:rows], before)
+    assert (launched[rows:] == 0).all()
+    assert (weights[:rows, :4] == 0.5).all() and (weights[:, 4] == 1.0).all()
+    assert (ids[:rows, :4] == torch.arange(4)).all() and (ids[:, 4] == 128).all()
+    assert (weights[rows:, :4] == 0).all() and (ids[rows:, :4] == -1).all()
+
+
+def test_uneven_steps_pad_into_one_persistent_buffer(monkeypatch):
+    """Every row count that is not a multiple of tp reaches AITER as the same
+    persistent activation and route buffers, sliced: nothing is kept per row
+    count (AITER's own padding would keep a copy per count), and big-M steps
+    pass through unpadded (AITER splits them itself)."""
+    import aiter
+
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(aiter, "topk_gating", Mock(), raising=False)
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
+    seen = []
+
+    def launch(hidden, weights, ids, out=None):
+        seen.append((hidden.shape[0], hidden.data_ptr(), weights.data_ptr()))
+        y = torch.zeros(hidden.shape[0], 8, dtype=torch.bfloat16)
+        return y if out is None else out.copy_(y)
+
+    runtime = _tp_runtime(
+        max_local=2048, bigm_m=2048, set_weights=Mock(), forward=launch
+    )
+    backend = _tp_backend(runtime)
+    layer = _tp_layer(
+        w13_weight_scale=2, w2_weight=3, w2_weight_scale=4,
+        e_score_correction_bias=None, renormalize=True,
+        routed_scaling_factor=1.0, scoring_func="sigmoid",
+    )  # fmt: skip
+    assert backend._pad_x.shape == (8188, 8)
+    for rows in range(3073, 3081):
+        backend.forward(layer, torch.ones(rows, 8), torch.zeros(rows, 128), {})
+    pad, routes = backend._pad_x.data_ptr(), backend._route_scratch[0].data_ptr()
+    for rows, (launched, x_ptr, w_ptr) in zip(range(3073, 3081), seen):
+        assert launched % 4 == 0 and launched - rows < 4
+        assert w_ptr == routes
+        assert x_ptr == (pad if rows % 4 else x_ptr)
+    # Big-M (from 8189 rows) is handed over as is.
+    backend.forward(layer, torch.ones(8189, 8), torch.zeros(8189, 128), {})
+    assert seen[-1][0] == 8189 and seen[-1][1] != pad
 
 
 def test_tp_serves_every_row_count(monkeypatch):
@@ -513,7 +562,8 @@ def test_tp_serves_every_row_count(monkeypatch):
     assert all(backend.runs(rows) for rows in range(1, 32769))
     capturing[0] = True
     assert all(backend.runs(rows) for rows in (1, 897, 1024, 6145, 8191, 8192))
-    assert [backend.tier(r) for r in (1, 1024, 7168, 8191, 8192, 32768)] == [
+    # `ar` splits ceil(rows / 4) a rank: big-M from 2048 local rows, 8189.
+    assert [backend.tier(r) for r in (1, 1024, 7168, 8188, 8189, 32768)] == [
         "small-batch engine"
     ] * 4 + ["big-M"] * 2
     # No big-M path (AITER without it for the shape, or a small step budget).
@@ -529,8 +579,16 @@ def _tp_forward_backend(monkeypatch, capturing):
     monkeypatch.setattr(aiter, "topk_gating", Mock(), raising=False)
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    def launch(hidden, weights, ids, out=None):
+        y = torch.zeros(hidden.shape[0], hidden.shape[1])
+        return y if out is None else out.copy_(y)
+
     runtime = _tp_runtime(
-        max_local=2048, bigm_m=2048, set_weights=Mock(), forward=Mock()
+        max_local=2048,
+        bigm_m=2048,
+        set_weights=Mock(),
+        forward=Mock(side_effect=launch),
     )
     layer = _tp_layer(
         w13_weight_scale=2, w2_weight=3, w2_weight_scale=4,
@@ -544,21 +602,24 @@ def _tp_forward_backend(monkeypatch, capturing):
 def test_a_captured_big_m_step_is_refused(monkeypatch, capturing):
     """Big-M launches cannot be captured: a graph that would record one fails
     (graphs are recorded at startup), instead of falling back. Eager big-M
-    steps and captured steps below the threshold run the kernel."""
+    steps and captured steps below the threshold run the kernel. The
+    threshold is AITER's `ceil(rows / tp) >= bigm_m`: 8189 rows at TP4."""
     backend, layer, runtime = _tp_forward_backend(monkeypatch, capturing)
-    for rows in (1, 8191):
+    for rows in (1, 8188):
         backend.forward(layer, torch.zeros(rows, 8), torch.zeros(rows, 128), {})
     assert runtime.forward.call_count == 2
-    big = partial(
-        backend.forward, layer, torch.zeros(8192, 8), torch.zeros(8192, 128), {}
-    )
-    if not capturing:
-        big()
-        assert runtime.forward.call_count == 3
-        return
-    with pytest.raises(RuntimeError, match="8192-row CUDA graph reaches AITER's big-M"):
-        big()
-    assert runtime.forward.call_count == 2
+    for rows in range(8189, 8193):
+        big = partial(
+            backend.forward, layer, torch.zeros(rows, 8), torch.zeros(rows, 128), {}
+        )
+        if not capturing:
+            big()
+            continue
+        with pytest.raises(
+            RuntimeError, match=f"{rows}-row CUDA graph reaches AITER's big-M"
+        ):
+            big()
+    assert runtime.forward.call_count == (2 if capturing else 6)
 
 
 def test_tp_steps_count_one_launch_a_layer_and_their_coverage(monkeypatch, host_copies):
@@ -605,7 +666,7 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
     # Every local row count of the small-batch engine (below big-M's 2048).
     assert list(runtime.prepare.call_args.args[0]) == list(range(1, 2048))
     assert isinstance(backend, TPMegaMoE) and layer.sp_mega_moe is backend
-    assert backend.bigm_rows == 8192 and backend.max_rows == 32768
+    assert backend.bigm_rows == 8189 and backend.max_rows == 32768
     # One route scratch for the largest step, allocated at setup.
     assert backend._route_scratch[1].shape == (32768, 5)
 

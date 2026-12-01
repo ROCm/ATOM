@@ -301,9 +301,11 @@ class TPMegaMoE(SPMegaMoE):
         super().__init__(runtime, layer, num_layers, group)
         tp = runtime.cfg.world_size
         self.max_rows = runtime.max_local_tokens * tp
+        self.tp = tp
         # Global rows from which AITER runs its big-M kernel (0: never, also
-        # when the step budget stays below it).
-        bigm_rows = runtime.bigm_m * tp if runtime.bigm_m else 0
+        # when the step budget stays below it): `ar` splits a step's rows
+        # `ceil(rows / tp)` a rank, big-M from `bigm_m` local rows.
+        bigm_rows = (runtime.bigm_m - 1) * tp + 1 if runtime.bigm_m else 0
         self.bigm_rows = bigm_rows if bigm_rows <= self.max_rows else 0
         # Coverage: steps / rows per AITER path.
         self.coverage: dict[str, list[int]] = {}
@@ -318,6 +320,17 @@ class TPMegaMoE(SPMegaMoE):
         # writes) is filled once, here.
         self._route_scratch = self._new_route_pair(
             layer, self.max_rows, layer.top_k, layer.w13_weight.device
+        )
+        # The small-batch engine takes a multiple of tp rows; AITER would pad
+        # any other count into a copy it keeps per row count, so a step is
+        # padded here instead, into one persistent activation buffer for the
+        # largest small-engine step (big-M splits uneven rows itself, keeping
+        # nothing).
+        small_rows = self.bigm_rows - 1 if self.bigm_rows else self.max_rows
+        self._pad_x = torch.empty(
+            (math.ceil(small_rows / tp) * tp, layer.hidden_size),
+            dtype=torch.bfloat16,
+            device=layer.w13_weight.device,
         )
 
     def _big(self, rows):
@@ -352,23 +365,25 @@ class TPMegaMoE(SPMegaMoE):
             for tier, (steps, rows) in sorted(self.coverage.items())
         )
 
-    def _routes(self, layer, router_logits):
+    def _routes(self, layer, router_logits, padded=None):
         """The routing as AITER takes it: the top-k routed experts, weights
         scaled by the routed scaling factor (the standard MoE scales their sum
         instead), then the shared expert, AITER's last expert, at weight 1.
         One routing launch, as the standard MoE's: `topk_gating` writes the
         routed columns of the first `rows` rows of the persistent route
-        scratch, whose shared column it leaves as filled at init."""
+        scratch, whose shared column it leaves as filled at init. ``padded``
+        (> rows): the pair spans that many rows, the pad rows routed nowhere
+        but to the shared expert (their activations are zero)."""
         from aiter import topk_gating
 
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         rows, top_k = router_logits.shape[0], layer.top_k
-        weights, ids = self._route_pair(rows)
+        weights, ids = self._route_pair(padded or rows)
         # (as FusedMoE.select_experts: rows past the step's real count -> -1)
         topk_gating(
-            weights[:, :top_k],
-            ids[:, :top_k],
+            weights[:rows, :top_k],
+            ids[:rows, :top_k],
             router_logits,
             layer.e_score_correction_bias,
             layer.renormalize,
@@ -376,6 +391,9 @@ class TPMegaMoE(SPMegaMoE):
             score_func=layer.scoring_func,
             num_valid_rows=pass_scheduled_tokens_gpu(rows),
         )
+        if padded and padded > rows:
+            weights[rows:, :top_k].zero_()
+            ids[rows:, :top_k].fill_(-1)
         return weights, ids
 
     def _route_pair(self, rows):
@@ -421,11 +439,22 @@ class TPMegaMoE(SPMegaMoE):
                 f"ATOM_TOKEN_GRAPH_SIZES, x the speculative tokens per request) "
                 f"below {self.bigm_rows} rows"
             )
-        weights, ids = self._routes(layer, router_logits)
         self.runtime.set_weights(**_weights(layer, shared))
-        # `ar` pads a row count that is not a multiple of tp itself.
         out = torch.empty_like(hidden_states)
-        self.runtime.forward(hidden_states, weights, ids, out=out)
+        if rows % self.tp == 0 or self._big(rows):
+            weights, ids = self._routes(layer, router_logits)
+            self.runtime.forward(hidden_states, weights, ids, out=out)
+            return out
+        # The small engine's rows up to a multiple of tp, in the persistent
+        # buffers: zero activations, routed to no expert; their outputs dropped.
+        padded = rows + self.tp - rows % self.tp
+        weights, ids = self._routes(layer, router_logits, padded)
+        x = self._pad_x[:padded]
+        x[:rows].copy_(hidden_states)
+        x[rows:].zero_()
+        # (out=None: a view of AITER's output buffer, valid until its next
+        # forward, of the padded rows)
+        out.copy_(self.runtime.forward(x, weights, ids)[:rows])
         return out
 
     def close(self):
