@@ -25,6 +25,22 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
+@triton.jit
+def stage_anchor_row(
+    ids_out, positions_out, next_token_ids, positions, rows, i, real, vocab_max
+):
+    """Stage row ``i``'s anchor token and position (token 0 at position 0 on a
+    row that is not ``real``) and return the position. Shared by
+    `_stage_anchors_kernel` and a draft's fused block-metadata kernel."""
+    # Seatbelt: markov_w1 is a raw nn.Embedding, so a -1 anchor traps it.
+    token = tl.load(next_token_ids + i, mask=real, other=0)
+    tl.store(ids_out + i, tl.minimum(tl.maximum(token, 0), vocab_max))
+    row = tl.load(rows + i, mask=real, other=0)
+    anchor = tl.load(positions + row, mask=real, other=0)
+    tl.store(positions_out + i, anchor)
+    return anchor
+
+
 @triton.jit(do_not_specialize=["scheduled_bs", "vocab_max"])
 def _stage_anchors_kernel(
     ids_out,
@@ -38,12 +54,16 @@ def _stage_anchors_kernel(
     """One of the `running_bs` rows; one past `scheduled_bs` is token 0 at
     position 0."""
     i = tl.program_id(0)
-    real = i < scheduled_bs
-    # Seatbelt: markov_w1 is a raw nn.Embedding, so a -1 anchor traps it.
-    token = tl.load(next_token_ids + i, mask=real, other=0)
-    tl.store(ids_out + i, tl.minimum(tl.maximum(token, 0), vocab_max))
-    row = tl.load(rows + i, mask=real, other=0)
-    tl.store(positions_out + i, tl.load(positions + row, mask=real, other=0))
+    stage_anchor_row(
+        ids_out,
+        positions_out,
+        next_token_ids,
+        positions,
+        rows,
+        i,
+        i < scheduled_bs,
+        vocab_max,
+    )
 
 
 class DSparkProposer(Drafter):
@@ -83,8 +103,8 @@ class DSparkProposer(Drafter):
         if self._with_draft:
             self._init_draft_block_buffers()
         # A draft that builds its block metadata in one kernel reads each
-        # request's allocated pages from the step's batched upload
-        # (`ModelRunner.prepare_sample` fills it), not a copy of its own.
+        # request's allocated pages from the step's batched `sampling` upload
+        # (`stage_sampling` fills it), not a copy of its own.
         self._fused_meta = (
             self._with_draft
             and not self.model.block_attention_is_mla
@@ -94,12 +114,27 @@ class DSparkProposer(Drafter):
             self.metadata_buffers["draft_alloc_pages"] = _sampling_buffer(
                 self.config.max_num_seqs, self.device
             )
-        # Requests whose `draft_alloc_pages` this step's `prepare_sample`
-        # published (0: none); consumed, and reset, by `prepare_paged_block`.
-        self.alloc_published = 0
+        # Requests whose `draft_alloc_pages` this step's `stage_sampling`
+        # published (0: none); consumed, and reset, by the fused branch of
+        # `_build_paged_block_metadata`.
+        self._alloc_published = 0
 
-    _fused_meta = False  # set in `__init__` for a draft with a fused block kernel
-    alloc_published = 0
+    def stage_sampling(self, batch, bs: int, group) -> None:
+        """A fused-metadata draft's allocated pages: each request's block-table
+        length, which is what the table staged for this step holds, published
+        with the step's `sampling` inputs. Only where every request of the batch
+        has a table (`ScheduledBatch.block_tables` skips those without one), so
+        the rows line up with the scheduled requests in order."""
+        if not self._fused_meta:
+            return
+        tables = batch.block_tables
+        published = bs if len(tables) == bs else 0
+        if published:
+            self.metadata_buffers["draft_alloc_pages"].np[:bs] = [
+                len(table) for table in tables
+            ]
+        group.set_counts({"draft_alloc_pages": published or None})
+        self._alloc_published = published
 
     def _fused_block(self, forward_context) -> bool:
         """Whether the block's metadata comes from `build_block_metadata`."""
@@ -174,7 +209,7 @@ class DSparkProposer(Drafter):
             return self.block_greedy
         return self.block
 
-    def _block_warmup_inputs(self, running_bs, *, anchor_positions, **_):
+    def _block_warmup_inputs(self, running_bs, *, anchor_ids, anchor_positions, **_):
         """A plausible warmup batch, in whichever terms the context is addressed.
 
         Both flavors want the anchor that leaves the whole block reachable and
@@ -197,6 +232,16 @@ class DSparkProposer(Drafter):
             anchor_positions.fill_(int(self.model.window_size))
             return
         anchor_positions.zero_()
+        stage = None
+        if self._fused_block(fc):
+            # Serving stages the anchors in the metadata kernel itself
+            # (`propose`), a variant of its own: warm THAT one, with the
+            # dtypes serving hands over (int32 token ids and anchor rows, int64
+            # positions), so a served step compiles nothing. Token 0 at row 0
+            # of zero positions stages the same anchors at 0.
+            ids = torch.zeros(running_bs, dtype=torch.int32, device=self.device)
+            positions = torch.zeros(1, dtype=torch.int64, device=self.device)
+            stage = (ids, positions, ids, anchor_ids)
         self._build_paged_block_metadata(
             fc,
             fc.attn_metadata,
@@ -204,6 +249,7 @@ class DSparkProposer(Drafter):
             scheduled_bs=running_bs,
             # Anchors at 0, so every row's context is exactly the block.
             max_seqlen_k=1 + self.draft_tokens_per_seq,
+            stage=stage,
         )
 
     def _block_head(self, out, running_bs, *, anchor_ids, **_):
@@ -993,18 +1039,18 @@ class DSparkProposer(Drafter):
         # own metadata (causal defaults True), so this never leaks back.
         attn_metadata.causal = False
 
-        published, self.alloc_published = self.alloc_published, 0
         fused = self._fused_block(forward_context)
-        # Warmup/capture runs this unstaged (the anchors are already in place);
-        # the replay's staged launch writes the same buffers.
+        # Warmup and serving both stage the anchors in the fused launch, into
+        # the same buffers the capture reads.
         assert fused or stage is None, "anchors staged only by the fused route"
         if fused:
             # Everything below for a non-MLA block, in one launch (MiniMax-M3.1).
+            published, self._alloc_published = self._alloc_published, 0
             fv = self.runner.forward_vars
             block_tables = fv["block_tables"].gpu[:running_bs]
             slots = self._blk_slots[: running_bs * T].view(running_bs, T)
             ctx_lens = self._blk_ctx_lens[:running_bs]
-            # `prepare_sample` publishes one step's pages per propose, for the
+            # `stage_sampling` publishes one step's pages per propose, for the
             # scheduled requests in order.
             # A count that does not match this step's requests is not used: the
             # lengths of the block table stand in.
@@ -1315,7 +1361,7 @@ class DSparkProposer(Drafter):
             # Upper bound rather than a .max() host sync: every context_len is
             # at most the target pass's longest sequence plus the block.
             max_seqlen_k=int(attn_metadata.max_seqlen_k) + T,
-            **({} if stage is None else {"stage": stage}),
+            stage=stage,
         )
 
         # `[bs, T]` against a paged KV cache however the target just ran. Left

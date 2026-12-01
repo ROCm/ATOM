@@ -346,6 +346,12 @@ class Drafter(abc.ABC):
         greedy pair. Only a DSpark drafter arms it."""
         return None
 
+    def stage_sampling(self, batch, bs: int, group) -> None:
+        """Stage this drafter's own members of the runner's `sampling`
+        publication for ``batch``'s ``bs`` requests into their host buffers and
+        claim their counts in ``group`` (`ModelRunner.prepare_sample`). Base:
+        none."""
+
     # ---- draft passes ----
     def _declare_draft_graphs(self) -> tuple[DraftGraph, ...]:
         """Declare this drafter's warmable forwards. Opt-in.
