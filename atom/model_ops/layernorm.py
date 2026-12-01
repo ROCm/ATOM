@@ -6,6 +6,8 @@ import inspect
 
 import aiter
 import torch
+import triton
+import triton.language as tl
 from aiter import (
     QuantType,
     layernorm2d_fwd,
@@ -796,6 +798,145 @@ def fused_ar_gemma_per_token_supported() -> bool:
     return True
 
 
+def _gemma_rmsnorm_hip_supported() -> bool:
+    """Whether aiter's HIP fused_qk_rmsnorm_group_quant supports the active GPU.
+
+    That HIP kernel emits CDNA-only ``v_pk_mul_f32`` instructions, which fail
+    hipcc JIT compilation on RDNA wave32 GPUs (``gfx11*`` / ``gfx120*``).
+    On those GPUs, ``GemmaRMSNorm`` routes to the fused wave32 Triton kernel.
+    """
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        arch = get_gfx_runtime() or ""
+        return not arch.startswith(("gfx11", "gfx120"))
+    except (ImportError, RuntimeError):
+        return True
+
+
+# Evaluated once at import time as a plain bool so TorchDynamo traces without
+# graph breaks while preserving the CDNA fast path unchanged.
+_GEMMA_RMSNORM_USE_TRITON: bool = not _gemma_rmsnorm_hip_supported()
+
+
+@triton.jit
+def _gemma_rmsnorm_triton_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    out_ptr,
+    res_out_ptr,
+    x_row_stride,
+    res_row_stride,
+    out_row_stride,
+    res_out_row_stride,
+    N,
+    eps,
+    HAS_RESIDUAL: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        r = tl.load(res_ptr + row * res_row_stride + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        x = x + r
+        tl.store(
+            res_out_ptr + row * res_out_row_stride + cols,
+            x.to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    var = tl.sum(x * x, axis=0) / N
+    rstd = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * rstd * (1.0 + w)
+    tl.store(
+        out_ptr + row * out_row_stride + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _triton_gemma_rmsnorm_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    return torch.empty_like(x_2d)
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_fake)
+def _triton_gemma_rmsnorm_nores(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    M, N = x_2d.shape
+    out = torch.empty_like(x_2d)
+    BLOCK_N = triton.next_power_of_2(N)
+    num_warps = 4 if BLOCK_N <= 2048 else 8
+    _gemma_rmsnorm_triton_kernel[(M,)](
+        x_2d,
+        x_2d,
+        weight,
+        out,
+        out,
+        x_2d.stride(0),
+        x_2d.stride(0),
+        out.stride(0),
+        out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=False,
+        BLOCK_N=BLOCK_N,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def _triton_gemma_rmsnorm_res_fake(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x_2d), torch.empty_like(x_2d)
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_res_fake)
+def _triton_gemma_rmsnorm_res(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    residual_2d: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, N = x_2d.shape
+    out = torch.empty_like(x_2d)
+    res_out = torch.empty_like(x_2d)
+    BLOCK_N = triton.next_power_of_2(N)
+    num_warps = 4 if BLOCK_N <= 2048 else 8
+    _gemma_rmsnorm_triton_kernel[(M,)](
+        x_2d,
+        residual_2d,
+        weight,
+        out,
+        res_out,
+        x_2d.stride(0),
+        residual_2d.stride(0),
+        out.stride(0),
+        res_out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=True,
+        BLOCK_N=BLOCK_N,
+        num_warps=num_warps,
+    )
+    return out, res_out
+
+
 class GemmaRMSNorm(nn.Module):
     """RMS normalization for Gemma.
 
@@ -888,14 +1029,23 @@ class GemmaRMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        ori_shape = x.shape
+        x_2d = x.reshape(-1, ori_shape[-1])
+        if _GEMMA_RMSNORM_USE_TRITON:
+            if residual is not None:
+                residual_2d = residual.reshape(-1, ori_shape[-1])
+                out, res_out = _triton_gemma_rmsnorm_res(
+                    x_2d, self.weight, residual_2d, self.variance_epsilon
+                )
+                return out.view(ori_shape), res_out.view(ori_shape)
+            out = _triton_gemma_rmsnorm_nores(x_2d, self.weight, self.variance_epsilon)
+            return out.view(ori_shape)
+
         # Use the aiter HIP fused_qk_rmsnorm_group_quant kernel in no-quant mode
         # (q_out_scale=None) to perform Gemma RMSNorm + optional residual add.
         # Same math as the Triton kernel: out = rmsnorm(x [+ residual]) * (1 + w),
         # but executed by the aiter kernel for higher achieved bandwidth.
         from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
-
-        ori_shape = x.shape
-        x_2d = x.view(-1, ori_shape[-1])
 
         out = torch.empty_like(x_2d)
         if residual is not None:
@@ -943,6 +1093,13 @@ class GemmaRMSNorm(nn.Module):
             if residual is not None:
                 return out_fp8, out_scale, out_bf16, res_out
             return out_fp8, out_scale, out_bf16
+
+        if _GEMMA_RMSNORM_USE_TRITON:
+            raise NotImplementedError(
+                "GemmaRMSNorm per-group fused FP8 quant requires aiter's HIP "
+                "fused_qk_rmsnorm_group_quant kernel (CDNA v_pk_mul_f32), "
+                "which is unsupported on RDNA (gfx11*/gfx120*) architectures."
+            )
 
         transpose_scale = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         group_size = 128
@@ -1086,8 +1243,6 @@ def fused_allreduce_gemma_rms_norm_quant(
 # ---------------------------------------------------------------------------
 # Fused Q/K RMSNorm Triton kernel
 # ---------------------------------------------------------------------------
-import triton
-import triton.language as tl
 
 
 @triton.jit
