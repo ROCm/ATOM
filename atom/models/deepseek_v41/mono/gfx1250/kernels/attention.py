@@ -664,7 +664,7 @@ def stage_C_pre(c):
         rp_ = [hx.gload(c["rpos"] + i64((l // 16) * 8 + 2 * (wv_ % 4) + i) * 8, fx.Int64) for i in range(2)]
     preQ = None
     if MT == 1:   # (contract 6.5) this wave's wqb K steps issued before the wait
-        n0p = (b + (w // 4) * CTAS) * 16
+        n0p = (b + _jtile(w // 4) * CTAS) * 16
         brp = c["wqb"] + i64(n0p + l % 16) * QL
         preQ = [(ld_op(brp, cq_step(w % 4, i) * 128, l),
                  hx.gload(c["wqb_s"] + i64(((n0p + l % 16) // 32) * (QL // 32) + cq_step(w % 4, i) * 4), I32, align=4))
@@ -672,13 +672,13 @@ def stage_C_pre(c):
     # the epilogue's RoPE cos / sin (position -> table row: two dependent loads a row) before the wait: they do not
     # depend on A2, and after it they were the epilogue's critical path (two serial round trips behind the GEMV)
     if fx.const_expr(C_EPI8(MT)):   # (c1) the epilogue on 8 waves: wave w tile w // 4, rows 2 (w % 4), + 1 of its 8
-        n0_p = (b + (wv_ // 4) * CTAS) * 16
+        n0_p = (b + _jtile(wv_ // 4) * CTAS) * 16
         fi_p = fx.max((n0_p % HD + l % 16 - (HD - 64)) // 2, I32(0))
         rcs = [(hx.gload(c["rcos"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32),
                 hx.gload(c["rsin"] + (rp_[i] * 32 + i64(fi_p)) * 2, BF16).to(F32)) for i in range(2)]   # (rope_cs's loads)
         return preQ, rcs
     mi_p = fx.min(w % 3, I32(MT - 1))
-    n0_p = (b + (w // 3) * CTAS) * 16
+    n0_p = (b + _jtile(w // 3) * CTAS) * 16
     fi_p = fx.max((n0_p % HD + l % 16 - (HD - 64)) // 2, I32(0))
     rcs = [rope_cs(c, mi_p * 16 + (l // 16) * 8 + i, fi_p) for i in range(8)]
     return preQ, rcs
