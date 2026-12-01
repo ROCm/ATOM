@@ -53,3 +53,30 @@ def test_the_table_names_test_files():
         f.startswith("tests/") and f.endswith(".py") for f in seconds
     )
     assert all(s >= 0 for s in seconds.values())
+
+
+PATTERNS = ("test_*.py", "*_test.py")
+
+
+def test_the_suite_is_the_files_pytest_would_collect(tmp_path):
+    for name in (
+        "test_a.py",
+        "sub/b_test.py",
+        "sub/test_c.py",
+        "helper.py",
+        "conftest.py",
+    ):
+        (tmp_path / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "tests" / name).write_text("")
+    assert shard.suite_files(tmp_path, PATTERNS) == [
+        "tests/sub/b_test.py",
+        "tests/sub/test_c.py",
+        "tests/test_a.py",
+    ]
+
+
+def test_the_shards_of_this_repository_split_its_suite():
+    root = shard.FILE_DURATIONS.parents[1]
+    files = [shard.files_of_shard(root, PATTERNS, i, 3) for i in (1, 2, 3)]
+    assert sum(len(f) for f in files) == len(set().union(*files))
+    assert set().union(*files) == set(shard.suite_files(root, PATTERNS))

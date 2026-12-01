@@ -8,17 +8,13 @@ Writes the full table (every file, then every test, slowest first) to --out,
 and the slowest files and tests as markdown to stdout and to --summary (a
 job's $GITHUB_STEP_SUMMARY); with --file-durations-json, each test file's
 seconds, the table the CI shards split the suite by
-(tests/unit_test_file_durations.json), from --file-durations-reports when
-given (the shards' own reports: a file another job runs, skipped in the
-shards, would otherwise carry that job's time), else from every report. A
-test's time is pytest's: setup, call
-and teardown; a run's is the report's own (collection included), so the two
-differ by what no test accounts for.
+(tests/unit_test_file_durations.json). A test's time is pytest's: setup,
+call and teardown; a run's is the report's own (collection included), so the
+two differ by what no test accounts for.
 
 Usage:
     unit_test_durations.py REPORT.xml [REPORT.xml ...] --out FILE
         [--summary FILE] [--top N] [--root DIR] [--file-durations-json FILE]
-        [--file-durations-reports REPORT.xml [REPORT.xml ...]]
 """
 
 import argparse
@@ -158,19 +154,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--top", type=int, default=30)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--file-durations-json", type=Path)
-    parser.add_argument("--file-durations-reports", nargs="+", type=Path)
     args = parser.parse_args(argv)
 
     durations = read_reports(args.reports, args.root)
     args.out.write_text(full_table(durations), encoding="utf-8")
     if args.file_durations_json:
-        table_durations = (
-            read_reports(args.file_durations_reports, args.root)
-            if args.file_durations_reports
-            else durations
-        )
         args.file_durations_json.write_text(
-            file_durations_json(table_durations), encoding="utf-8"
+            file_durations_json(durations), encoding="utf-8"
         )
     summary = markdown_summary(durations, args.top)
     # In the step's log, and on the job's summary page.

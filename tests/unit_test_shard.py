@@ -8,10 +8,14 @@ shard, the longest first, each to the shard with the least time so far
 (longest-processing-time first), by the per-file times in
 unit_test_file_durations.json, which .github/scripts/unit_test_durations.py
 writes from a run's JUnit reports (--file-durations-json); a file the table
-does not list counts as the table's median. Every process of a run computes
-the same assignment from the same collected files.
+does not list counts as the table's median. The files split are every test
+file under tests/ on disk, so every process of a run (each pytest-xdist
+worker) computes the same assignment before collecting, and collects only
+its shard's files (tests/conftest.py, pytest_ignore_collect).
 """
 
+import fnmatch
+import functools
 import json
 import os
 import statistics
@@ -49,3 +53,26 @@ def assign(files: list[str], seconds: dict[str, float], count: int) -> dict[str,
         shard_of[f] = least + 1
         load[least] += cost[f]
     return shard_of
+
+
+def is_test_file(name: str, patterns: tuple[str, ...]) -> bool:
+    """Whether a file name matches one of pytest's ``python_files`` patterns."""
+    return any(fnmatch.fnmatch(name, p) for p in patterns)
+
+
+def suite_files(root: Path, patterns: tuple[str, ...]) -> list[str]:
+    """Every test file under root/tests, relative to root."""
+    return sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "tests").rglob("*.py")
+        if is_test_file(path.name, patterns)
+    )
+
+
+@functools.cache
+def files_of_shard(
+    root: Path, patterns: tuple[str, ...], index: int, count: int
+) -> frozenset[str]:
+    """The test files (relative to root) shard ``index`` of ``count`` runs."""
+    shard_of = assign(suite_files(root, patterns), file_durations(), count)
+    return frozenset(f for f, s in shard_of.items() if s == index)

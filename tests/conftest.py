@@ -400,19 +400,21 @@ def mxfp4_default_backends(monkeypatch):
 # ── 5. CI shards ───────────────────────────────────────────────────────────
 
 
-def pytest_collection_modifyitems(config, items):
-    """Under UNIT_TEST_SHARD=i/n, keep only the files of shard i
-    (unit_test_shard.assign)."""
+def pytest_ignore_collect(collection_path, config):
+    """Under UNIT_TEST_SHARD=i/n, collect only the test files of shard i
+    (unit_test_shard.files_of_shard): the others are not even imported."""
     shard = unit_test_shard.requested_shard()
-    if shard is None:
-        return
-    index, shards = shard
+    patterns = tuple(config.getini("python_files"))
     root = Path(str(config.rootpath))
-    file_of = {id(item): item.path.relative_to(root).as_posix() for item in items}
-    shard_of = unit_test_shard.assign(
-        sorted(set(file_of.values())), unit_test_shard.file_durations(), shards
-    )
-    kept = [item for item in items if shard_of[file_of[id(item)]] == index]
-    deselected = [item for item in items if shard_of[file_of[id(item)]] != index]
-    config.hook.pytest_deselected(items=deselected)
-    items[:] = kept
+    if (
+        shard is None
+        or collection_path.is_dir()
+        or not unit_test_shard.is_test_file(collection_path.name, patterns)
+        or not collection_path.is_relative_to(root)
+    ):
+        return None  # pytest decides
+    relative = collection_path.relative_to(root).as_posix()
+    if relative in unit_test_shard.files_of_shard(root, patterns, *shard):
+        # None, not False: a first result would override --ignore.
+        return None
+    return True

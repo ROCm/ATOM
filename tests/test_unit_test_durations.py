@@ -77,7 +77,7 @@ def test_main_writes_the_table_and_prints_and_appends_the_summary(tmp_path, caps
     out = tmp_path / "durations.txt"
     summary = tmp_path / "summary.md"
     summary.write_text("earlier step\n")
-    missing = tmp_path / "mla-k-copy-report.xml"
+    missing = tmp_path / "unit-report-shard-2.xml"
 
     code = durations.main(
         [
@@ -130,34 +130,3 @@ def test_the_file_durations_table_is_what_the_shards_read(tmp_path):
         "tests/sub/test_skipped.py": 0.0,
         "tests/test_a.py": 4.5,
     }
-
-
-def test_the_file_durations_table_reads_only_the_reports_named_for_it(tmp_path):
-    root = _repo(tmp_path)
-    other = tmp_path / "unit-report-mla-k-copy.xml"
-    other.write_text(
-        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite time="9.0">'
-        '<testcase classname="tests.sub.test_skipped" name="test_k" time="9.0" />'
-        "</testsuite></testsuites>"
-    )
-    out = tmp_path / "durations.txt"
-    table = tmp_path / "unit_test_file_durations.json"
-
-    durations.main(
-        [
-            str(root / "unit-report.xml"),
-            str(other),
-            "--out",
-            str(out),
-            "--file-durations-json",
-            str(table),
-            "--file-durations-reports",
-            str(root / "unit-report.xml"),
-            "--root",
-            str(root),
-        ]
-    )
-
-    # the full table covers both reports; the shards' table only the one named
-    assert "tests/sub/test_skipped.py::test_k" in out.read_text()
-    assert json.loads(table.read_text())["tests/sub/test_skipped.py"] == 0.0
