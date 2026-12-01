@@ -226,12 +226,12 @@ def _ema(avg: float, sample: float) -> float:
 # a burst or one long prompt), the rule switches to the throughput optimum:
 # FIRE once sum over held ticks of W_t*T_d >= C*B (a hold costs each waiting
 # request a whole decode step; a pass stalls each decoding request for C).
-# Floor: no FIRE before the _FLOOR_TICKS-th decision of a cycle (40, a lower
-# bound picked from end-to-end measurements; not the interval policy's or any
-# other policy's cadence). Under a sustained backlog at the loads measured
-# the throughput optimum falls below the floor, so such a backlog runs at the
-# floor's cadence and the product rule only stretches the cycle where that
-# buys interactivity.
+# Floor: outside a sustained backlog, no FIRE before the _FLOOR_TICKS-th
+# decision of a cycle (40, a lower bound picked from end-to-end measurements;
+# not the interval policy's or any other policy's cadence), so the product
+# rule only stretches the cycle where that buys interactivity. A sustained
+# backlog is not held to it: there admission capacity binds, and a pass held
+# past the throughput optimum only lengthens the queue.
 #
 # Lockstep: every term of the rule is a reduced (group) value, so every rank
 # decides alike; no rank-local estimate enters the decision (one that did
@@ -304,8 +304,9 @@ PREFILL_ADMIT_POLICIES = ("interval", "adaptive")
 # T_d (us); then dp_size one-hot slots of each rank's prefill tokens executed
 # on the previous tick
 _ADAPT_FIXED = 6
-# The fewest decisions per cycle: no adaptive FIRE before the 40th decision
-# after the previous FIRE (the must-fire bounds still release earlier). 40 is
+# The fewest decisions per cycle outside a sustained backlog: no product-rule
+# FIRE before the 40th decision after the previous FIRE (the must-fire bounds
+# and the backlog rule still release earlier). 40 is
 # a lower bound picked from end-to-end DEP8 A/B runs (DeepSeek-V4.1-Flash,
 # c128-c512); it is not the cadence of the interval policy, whose
 # ATOM_PREFILL_DECODE_INTERVAL is set per deployment.
@@ -1389,12 +1390,13 @@ class PrefillDelayer:
         self, reduced: list[int], g_running_dec: int, g_pending: int
     ) -> bool:
         """Rent-or-buy (all reduced values; hold while T0 and C are not measured
-        on any rank yet), never before the _FLOOR_TICKS-th decision:
+        on any rank yet):
         - sustained backlog (this pass and the one before left waiting
           requests behind): admission capacity binds, so FIRE once
           sum_t W_t*T_d >= C*B -- every held decision costs each waiting
           request a whole decode step (the throughput rule);
-        - otherwise FIRE once sum_t W_t*T0 >= C*(B + W) (the product rule)."""
+        - otherwise FIRE once sum_t W_t*T0 >= C*(B + W) (the product rule),
+          never before the _FLOOR_TICKS-th decision."""
         at = self._adapt_at
         w_eff, t0_sum, c_sum, fitted, backlog_n, td_sum = reduced[
             at : at + _ADAPT_FIXED
@@ -1411,15 +1413,15 @@ class PrefillDelayer:
         c = c_sum / fitted
         self._adapt_regret += w_eff * t0
         self._adapt_regret_td += w_eff * td_sum / fitted
-        if self._hold_ticks + 1 < _FLOOR_TICKS:
-            self._adapt_thr_last = (t0, c, 0.0, g_running_dec)
-            return self._adapt_hold(g_pending)
         if backlog_n > 0 and self._adapt_backlog_prev:
             thr = c * g_running_dec
             self._adapt_thr_last = (t0, c, thr, g_running_dec)
             if self._adapt_regret_td >= thr:
                 self._stat_adapt_cycles += 1
                 return self._fire("backlog", g_pending)
+            return self._adapt_hold(g_pending)
+        if self._hold_ticks + 1 < _FLOOR_TICKS:
+            self._adapt_thr_last = (t0, c, 0.0, g_running_dec)
             return self._adapt_hold(g_pending)
         # the pass cost over the requests the group holds (decoding + waiting)
         thr = c * (g_running_dec + w_eff)
