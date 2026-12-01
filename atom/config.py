@@ -2357,6 +2357,10 @@ class Config:
     # with the rent-or-buy rule in prefill_delayer.py.
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # What a preempted request does (`--preemption-mode`): "recompute" prefills
+    # its context again; "repull" (P/D decode) asks its producer for a fresh
+    # hand-off (kv_transfer/disaggregation/preempt_repull.py).
+    preemption_mode: str = "recompute"
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1

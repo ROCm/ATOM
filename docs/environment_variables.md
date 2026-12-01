@@ -757,3 +757,15 @@ layout selects bytes.
 `moriio_backend` `fabric` in `--kv-transfer-config` moves the KV over the GPU scale-up fabric (UALoE) with MoRI's FABRIC backend instead of RDMA: both ends allocate the paged KV pool in fabric-exportable memory and register it as one buffer, every PAGE region (K, V, their scales, the indexer cache, the EAGLE3 draft's) is addressed inside it, and a request moves as one batch. No RDMA backend is created next to it, so a peer outside the vPOD fails the transfer instead of falling back to the NIC. `fabric_num_streams` / `fabric_num_events` (64 / 64) size the backend's stream and event pools.
 
 A failed receive, in either mode, holds its blocks `ATOM_PD_FAILED_WRITE_HOLD_S` before the failure is reported: MoRI marks a batch failed on its first failed work request while the rest of it may still be in flight.
+
+## P/D decode preemption re-pull
+
+`--preemption-mode repull` on a P/D decode (MoRIIO `kv_consumer`): a request preempted for KV space asks the producer that served it for a fresh hand-off of its prompt plus the tokens generated so far (`/v1/completions`, `max_tokens` 1, `do_remote_decode`), instead of prefilling them again on the decode. The producer computes only what its prefix cache lacks; the decode receives the KV and state like any hand-off and streams the producer's sampled token as the next one. A re-pull that fails, times out or whose receive fails is recomputed as before. See `atom/kv_transfer/disaggregation/preempt_repull.py`.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_PD_REPULL_PREFILL_URL** | str | "" | The producer's API, `http://host:port`, for a deployment with one producer (for a multi-node PP producer, its head node, where its API server runs). Required unless `ATOM_PD_REPULL_PREFILL_PORT` is set; the decode refuses to start without either. |
+| **ATOM_PD_REPULL_PREFILL_PORT** | int | 0 | Instead of one URL: the API port of each hand-off's own producer, reached at its stage-0 host (`remote_pp_hosts[0]` for a multi-node PP producer, else `remote_host`). |
+| **ATOM_PD_REPULL_TIMEOUT_S** | float | 30 | A re-pull without an answer this long after the preemption (queueing included) is recomputed instead. |
+| **ATOM_PD_REPULL_MAX_INFLIGHT** | int | 16 | Re-pulls one decode rank has in flight at once; the rest queue for a free one. |
+| **ATOM_PD_REPULL_MAX_PER_SEQ** | int | 4 | Re-pulls of one request; preempted again after that, it is recomputed. |

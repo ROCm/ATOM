@@ -37,6 +37,7 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.preempt_repull import PreemptRepull
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -920,6 +921,9 @@ class Scheduler:
             first_decode_tokens=1 + self.mtp_k + decode_reach,
             decode_reach_tokens=decode_reach,
         )
+        # `--preemption-mode repull`: a preempted P/D request is received
+        # again from its producer instead of recomputed here.
+        self.preempt_repull = PreemptRepull.from_config(config, self.kv_connector)
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
@@ -1767,6 +1771,8 @@ class Scheduler:
         """Close the scheduler-side KV connector, if it holds threads or
         sockets (the Mooncake Store's lookup executor). Called by EngineCore on
         engine shutdown."""
+        if getattr(self, "preempt_repull", None) is not None:
+            self.preempt_repull.close()
         if self.kv_connector is None:
             return
         try:
@@ -1786,7 +1792,19 @@ class Scheduler:
             and not self.running
             and not self._rejected
             and not self.deferred_free_blocks
+            and not self._repulls_busy()
         )
+
+    def _num_repulls(self) -> int:
+        """Preempted requests waiting for their producer's answer: not in
+        `waiting`, and unfinished. getattr: test doubles skip `__init__`."""
+        repull = getattr(self, "preempt_repull", None)
+        return len(repull) if repull is not None else 0
+
+    def _repulls_busy(self) -> bool:
+        """Re-pull work left, an answer or a hand-off release (`_settle_repulls`)."""
+        repull = getattr(self, "preempt_repull", None)
+        return repull is not None and repull.busy()
 
     def add(self, seq: Sequence):
         tracing.enqueue(seq)
@@ -2285,6 +2303,7 @@ class Scheduler:
         num_scheduled_tokens: list[int] = []
         scheduled_spec_decode_tokens: dict[int, np.ndarray] = {}
 
+        self._settle_repulls()
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -3325,6 +3344,10 @@ class Scheduler:
 
         A preempted request may already have run before this rejection.
         """
+        repull = getattr(self, "preempt_repull", None)
+        if repull is not None:
+            # A re-armed hand-off nobody asked for yet: the producer holds it.
+            repull.drop_unreceived(seq)
         self._early_load.note_gone(seq.id, aborted=True)
         if self.pd_admission is not None:
             self.pd_admission.cancel(seq)
@@ -3382,6 +3405,13 @@ class Scheduler:
             if seq.id == req_id:
                 seq.status = SequenceStatus.ABORTED
                 return True
+        if self._num_repulls():
+            # Preempted and holding no blocks: finished like a waiting abort.
+            seq = self.preempt_repull.abort(req_id)
+            if seq is not None:
+                seq.status = SequenceStatus.ABORTED
+                self._finish_rejected_waiting(seq)
+                return True
         return False
 
     def _abort_failed_remote_receive(self, req_id) -> None:
@@ -3410,12 +3440,45 @@ class Scheduler:
                 req_id,
             )
             return
+        repull = getattr(self, "preempt_repull", None)
+        if repull is not None and repull.receiving(seq):
+            # A re-pulled request recomputes, as its preemption would have.
+            self._recompute_failed_repull(seq)
+            return
         logger.error("KV receive failed for request %s; aborting it", req_id)
         self.waiting.remove(seq)
         seq.status = SequenceStatus.ABORTED
         self._finish_rejected_waiting(seq)
         # This failure is the terminal report the abort waits for.
         self._finish_aborted_load_cleanup(seq.id)
+
+    def _recompute_failed_repull(self, seq: Sequence) -> None:
+        """Requeue a request whose re-pulled receive failed, to recompute.
+
+        Reported only once every writer settled and the failed-write hold
+        elapsed, like any failed receive, so its blocks can go now.
+        """
+        self.waiting.remove(seq)
+        self._uncount_inflight_load(seq)
+        self.preempt_repull.note_failed_receive(seq)
+        forget = getattr(self.kv_connector, "forget_transfer", None)
+        if callable(forget):
+            forget(seq)
+        seq.status = SequenceStatus.WAITING
+        seq.kv_transfer_params["do_remote_prefill"] = False
+        self.block_manager.deallocate(seq)
+        self.waiting.insert(self._behind_settled_resumes(), seq)
+
+    def _settle_repulls(self) -> None:
+        """Requeue the preempted requests whose producer answered, at the head
+        of `waiting` where `preempt` puts a recomputing one: re-armed as a
+        remote-prefill receive, or (the re-pull failed) to recompute."""
+        if not self._repulls_busy():
+            return
+        pos = self._behind_settled_resumes()
+        for seq, _rearmed in self.preempt_repull.settle():
+            self.waiting.insert(pos, seq)
+            pos += 1
 
     def _cleanup_aborted_load(self, seq: Sequence) -> None:
         if hasattr(seq, "_awaiting_aborted_load_cleanup"):
@@ -3628,6 +3691,11 @@ class Scheduler:
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""
+        repull = getattr(self, "preempt_repull", None)
+        if repull is not None:
+            repull.note_received(
+                seq, seq.num_cached_tokens, self.block_manager.hash_block_size
+            )
         # num_cached_tokens still describes this consumer's pre-existing prefix.
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.
@@ -4692,13 +4760,13 @@ class Scheduler:
     def _is_preemptable(self, seq: Sequence) -> bool:
         return not self._connector_should_defer_free(seq)
 
-    def _preempt_one_running(self) -> bool:
+    def _preempt_one_running(self, *, repull: bool = True) -> bool:
         for index in range(len(self.running) - 1, -1, -1):
             candidate = self.running[index]
             if not self._is_preemptable(candidate):
                 continue
             del self.running[index]
-            if self.preempt(candidate):
+            if self.preempt(candidate, repull=repull):
                 return True
             self.running.insert(index, candidate)
         return False
@@ -4729,14 +4797,18 @@ class Scheduler:
             )
         preempted = 0
         while self.running:
-            if not self._preempt_one_running():
+            # Recomputed here, never re-pulled: the KV is about to change.
+            if not self._preempt_one_running(repull=False):
                 raise RuntimeError(
                     f"{len(self.running)} running sequence(s) could not be preempted"
                 )
             preempted += 1
         return preempted
 
-    def preempt(self, seq: Sequence) -> bool:
+    def preempt(self, seq: Sequence, *, repull: bool = True) -> bool:
+        """Free ``seq``'s KV and requeue it to recompute, or, under
+        `--preemption-mode repull` (and ``repull``), park it until its producer
+        answers with a fresh hand-off (`_settle_repulls`)."""
         if not self._is_preemptable(seq):
             return False
         self.total_preemptions += 1
@@ -4796,12 +4868,15 @@ class Scheduler:
         # surrendered blocks (the mutator half of `should_defer_free`'s escape).
         self._connector_release_stalled_save(seq)
         self.block_manager.deallocate(seq)
-        pos = self._behind_settled_resumes()
-        self.waiting.insert(pos, seq)
         if self.pd_admission is not None:
             # A ready request preempted before its first batch has discarded
             # its received KV; its subsequent replay is no longer a PD load.
             self.pd_admission.release(seq)
+        repuller = getattr(self, "preempt_repull", None)
+        if repull and repuller is not None and repuller.start(seq):
+            return True
+        pos = self._behind_settled_resumes()
+        self.waiting.insert(pos, seq)
         return True
 
     def _advance_prefill_on_schedule(
@@ -6039,10 +6114,10 @@ class Scheduler:
 
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
-        return len(self.running), len(self.waiting)
+        return len(self.running), len(self.waiting) + self._num_repulls()
 
     def get_num_unfinished_requests(self) -> int:
-        return len(self.waiting) + len(self.running)
+        return len(self.waiting) + len(self.running) + self._num_repulls()
 
     def has_unfinished_requests(self) -> bool:
         """Returns True if there are unfinished requests in the scheduler's

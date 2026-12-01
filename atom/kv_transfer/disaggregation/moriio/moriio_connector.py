@@ -70,6 +70,7 @@ from atom.utils import (
     envs,
     get_open_port,
     make_zmq_path,
+    make_zmq_socket,
     zmq_socket_ctx,
 )
 from atom.utils.network import get_ip
@@ -3649,6 +3650,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     4. Managing transfer_id <-> request_id mappings.
     """
 
+    # A consumer's preempted request can be received again from its producer
+    # (`--preemption-mode repull`, preempt_repull.py).
+    supports_preempt_repull = True
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -3838,9 +3843,65 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         # Clean up transfer ID mapping on the consumer side
         if not self.is_producer:
-            transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
-            if transfer_id is not None:
-                self.transfer_id_to_request_id.pop(transfer_id, None)
+            self.forget_transfer(seq)
+
+    def forget_transfer(self, seq: Sequence) -> None:
+        """Consumer: drop ``seq``'s transfer id mapping, when it finishes or
+        before a re-pull receives it again under a new transfer id."""
+        transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
+        if transfer_id is not None:
+            self.transfer_id_to_request_id.pop(transfer_id, None)
+
+    def release_handoff(self, params: dict[str, Any]) -> None:
+        """Consumer: have the producer drop a hand-off this instance will not
+        receive (a re-pull whose request went away), which it holds until told.
+
+        The release `MoRIIOConnector._notify_producer` sends once a receive is
+        over, sent here for every rank of this instance: a POP_DONE_RECV to the
+        producer rank each one reads from, or for a PP producer one RELEASE per
+        consumer rank to stage 0, which counts them.
+        """
+        transfer_id = int(params["transfer_id"])
+        remote_tp = int(params.get("remote_tp_size") or params.get("tp_size") or 0)
+        remote_tp = remote_tp or self.tp_size
+        if remote_tp > self.tp_size or self.tp_size % remote_tp:
+            raise ValueError(
+                f"a producer at TP {remote_tp} cannot feed a consumer at TP "
+                f"{self.tp_size}"
+            )
+        stages = max(1, int(params.get("remote_pp_size", 1) or 1))
+        hosts = list(params.get("remote_pp_hosts") or ())
+        host = hosts[0] if stages > 1 and hosts else params["remote_host"]
+        consumers = self.tp_size // remote_tp
+        # The router renames the producer's `dp_rank`; a raw answer has only that.
+        dp_rank = int(params.get("remote_dp_rank", params.get("dp_rank")) or 0)
+        sockets = self.__dict__.setdefault("_release_sockets", {})
+        for rank in range(self.tp_size):
+            port = int(params["remote_handshake_port"]) + side_channel_port_offset(
+                dp_rank,
+                rank // consumers,
+                remote_tp,
+                0,
+                stages,
+            )
+            if stages == 1:
+                frames = [MoRIIOConstants.POP_DONE_RECV, str(transfer_id).encode()]
+            else:
+                release = {
+                    "transfer_id": transfer_id,
+                    "consumers": consumers,
+                    "decode_tp_rank": rank,
+                }
+                frames = [MoRIIOConstants.RELEASE, msgpack.dumps(release)]
+            path = make_zmq_path("tcp", host, port)
+            if path not in sockets:
+                sockets[path] = make_zmq_socket(
+                    ctx=zmq.Context.instance(),
+                    path=path,
+                    socket_type=zmq.DEALER,
+                    bind=False,
+                )
+            sockets[path].send_multipart(frames)
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send

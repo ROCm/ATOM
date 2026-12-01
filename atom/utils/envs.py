@@ -218,6 +218,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
+    # P/D decode with --preemption-mode repull: the producer API a preempted
+    # request is re-pulled from (http://host:port), or the API port of each
+    # hand-off's producer at its stage-0 host. One of the two is required.
+    "ATOM_PD_REPULL_PREFILL_URL": lambda: os.getenv("ATOM_PD_REPULL_PREFILL_URL", ""),
+    "ATOM_PD_REPULL_PREFILL_PORT": lambda: int(
+        os.getenv("ATOM_PD_REPULL_PREFILL_PORT", "0")
+    ),
+    # How long a re-pull may take before the request is recomputed instead.
+    "ATOM_PD_REPULL_TIMEOUT_S": lambda: _positive_float_env(
+        "ATOM_PD_REPULL_TIMEOUT_S", "30"
+    ),
+    # Re-pulls one decode rank has in flight at once; the rest queue.
+    "ATOM_PD_REPULL_MAX_INFLIGHT": lambda: int(
+        os.getenv("ATOM_PD_REPULL_MAX_INFLIGHT", "16")
+    ),
+    # Re-pulls of one request; it is recomputed when preempted again after that.
+    "ATOM_PD_REPULL_MAX_PER_SEQ": lambda: int(
+        os.getenv("ATOM_PD_REPULL_MAX_PER_SEQ", "4")
+    ),
     # MoRIIO P/D write mode, prefill side: serve and report pushes on a
     # dedicated thread as soon as they are asked for and land, instead of from
     # the engine step's get_finished, which adds up to a few steps. Off by

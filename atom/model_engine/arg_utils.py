@@ -166,6 +166,7 @@ class EngineArgs:
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    preemption_mode: str = "recompute"
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
     level: int = 3
@@ -797,6 +798,17 @@ class EngineArgs:
             type=int,
             default=512,
             help="Maximum number of sequences to batch together",
+        )
+        parser.add_argument(
+            "--preemption-mode",
+            choices=("recompute", "repull"),
+            default="recompute",
+            help="What a request preempted for KV space does. 'recompute' "
+            "(default) prefills its context again. 'repull' (P/D decode, moriio "
+            "kv_consumer) asks the producer that served it for a fresh hand-off "
+            "of its prompt plus the tokens generated so far, and recomputes only "
+            "when that fails; needs ATOM_PD_REPULL_PREFILL_URL or "
+            "ATOM_PD_REPULL_PREFILL_PORT.",
         )
         parser.add_argument(
             "--gpu-memory-utilization",
