@@ -140,7 +140,14 @@ CKPT=/path/to/step_020000.pt bash run_navtest_eval.sh
 
 The script applies `patches/eval_navsim_lumen.patch` to the SimWAM checkout once. That patch drops `model.checkpoint_path`, because the merged weights come from `ckpt=`, and applies `LUMEN_ENABLE` inside SimWAM's eval.
 
-Inference is action-only on the current frame, 384×672, 10 steps. Score the saved `pred_actions/*.npy` with `pdm_score` at the reported weights (progress 5, TTC 5, comfort 2), not the training reward weights (10, 5, 2).
+Inference is action-only on the current frame, 384×672, 10 steps. `NAVSIM_SCENE_FILTER=<filter.yaml>` restricts it to a subset of navtest. The navtest metric cache (`NAVSIM_METRIC_CACHE_PATH`) is needed only for scoring:
+
+```bash
+python3 tools/score_pdms.py --pred-dir $OUT/pred_actions --out $OUT/pdms.json \
+  --metric-cache /path/to/metric_cache_navtest [--scene-filter <filter.yaml> ...]
+```
+
+It scores each `pred_actions/<token>.npy` with NAVSIM v1's `pdm_score` at the reported weights (progress 5, TTC 5, comfort 2), not the training reward weights (10, 5, 2). It prints the PDMS and the sub-metric means, and writes the per-token results for paired comparisons.
 
 ## Differences from Lumen-RL
 
@@ -165,5 +172,6 @@ Inference is action-only on the current frame, 384×672, 10 steps. Score the sav
 | `plugin.py` | `enable_lumen` and the training-loop patches. |
 | `manual_dp.py`, `train_graphs.py` | Manual data parallel; training CUDA graphs. |
 | `run_navtest_eval.sh`, `patches/eval_navsim_lumen.patch` | navtest inference. |
+| `tools/score_pdms.py` | NAVSIM v1 PDMS of the saved trajectories. |
 | `bench_kernels.py` | Kernel check on the real modules without data. |
 | `examples.yaml` | `run.sh` entry `simwam-navsim-grpo`. |
