@@ -546,3 +546,40 @@ def test_a_draft_ignores_the_targets_quantization():
         draft_quant_config(fp8, draft="test")
     accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
     assert accepted.quant_method == "fp8"
+
+
+@pytest.mark.parametrize("rows_past_cap", [False, True])
+@pytest.mark.parametrize("mxfp8", [False, True])
+def test_m3_draft_all_reduce_runs_in_the_next_norm(monkeypatch, rows_past_cap, mxfp8):
+    """MiniMax-M3.1's draft layers all-reduce in the norm after them (with the
+    next linear's MXFP8 quant where it reads MXFP8); past the row cap, the
+    plain all-reduce, then the norm."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+        calls = []
+
+        def record(name, *out):
+            return lambda h, r, *_: (calls.append(name), (h, *out, r))[1]
+
+        monkeypatch.setattr(
+            m3, "tensor_model_parallel_all_reduce", lambda h: calls.append("ar") or h
+        )
+        monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm", record("ar+norm"))
+        monkeypatch.setattr(
+            m3,
+            "fused_allreduce_gemma_rms_norm_mxfp8_quant",
+            record("ar+norm+mxfp8", "scale"),
+        )
+        hidden = torch.empty(m3._FUSED_AR_MAX_ROWS + rows_past_cap, 8)
+
+        _, scale, _ = m3._ar_norm(hidden, hidden, record("norm"), mxfp8)
+
+    if rows_past_cap:
+        assert (calls, scale) == (["ar", "norm"], None)
+    elif mxfp8:
+        assert (calls, scale) == (["ar+norm+mxfp8"], "scale")
+    else:
+        assert (calls, scale) == (["ar+norm"], None)
