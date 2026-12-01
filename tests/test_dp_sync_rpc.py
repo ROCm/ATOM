@@ -28,7 +28,12 @@ NEUTRAL = (1, 0, -(1 << 62), 0)  # the vote of a rank that has no command
 
 
 def _args(seq, deadline=1e18):
-    return {"dp_sync": True, "dp_seq": seq, "request_id": f"r{seq}", "deadline": deadline}
+    return {
+        "dp_sync": True,
+        "dp_seq": seq,
+        "request_id": f"r{seq}",
+        "deadline": deadline,
+    }
 
 
 class _Rank:
@@ -105,14 +110,18 @@ def test_a_deferred_command_runs_through_the_whole_command_path_not_deferred_aga
     rank = _Rank()
     handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
     seen = []
-    handler._execute_utility_command = lambda cmd, args: seen.append((cmd, args["dp_sync"]))
+    handler._execute_utility_command = lambda cmd, args: seen.append(
+        (cmd, args["dp_sync"])
+    )
     rank.engine._has_pending_utility = False
     rank.engine.defer_to_dp_round = lambda cmd, args: seen.append("deferred again")
 
     handler.run_deferred(rank.engine, "get_weight_sync_status", _args(1))
 
     assert seen == [("get_weight_sync_status", False)]
-    assert rank.engine._has_pending_utility is False, "the flag of the real queue is kept"
+    assert (
+        rank.engine._has_pending_utility is False
+    ), "the flag of the real queue is kept"
 
 
 def test_the_oldest_number_is_first_whatever_order_they_arrive_in():
@@ -178,7 +187,9 @@ def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
     assert rank.replies()
 
 
-def test_a_command_that_is_not_the_head_can_expire_without_stopping_the_head(monkeypatch):
+def test_a_command_that_is_not_the_head_can_expire_without_stopping_the_head(
+    monkeypatch,
+):
     rank = _Rank()
     rank.engine.defer_to_dp_round("resume_memory", _args(1))
     rank.engine.defer_to_dp_round("resume_memory", _args(2, deadline=5.0))
@@ -238,7 +249,9 @@ def test_every_rank_runs_the_same_commands_in_the_same_rounds(monkeypatch):
     def drive(i):
         rank = ranks[i]
         rank.engine.utility_handler = SimpleNamespace(
-            run_deferred=lambda eng, cmd, args: log[i].append((current[i], args["dp_seq"]))
+            run_deferred=lambda eng, cmd, args: log[i].append(
+                (current[i], args["dp_seq"])
+            )
         )
         for tick in range(rounds):
             current[i] = tick

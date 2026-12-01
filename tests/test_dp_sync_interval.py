@@ -79,9 +79,7 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
-def _run(
-    intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None
-):
+def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None):
     """A command enters on its specified round and is consumed on a sync round."""
     group = _Group(len(intervals))
     engines, failures = [], []
@@ -338,11 +336,19 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
 
 
 def _dp_call(seq, deadline=1100.0):
-    return ("dp_call", {"dp_seq": seq, "dp_sync": True, "request_id": f"r{seq}", "deadline": deadline})
+    return (
+        "dp_call",
+        {"dp_seq": seq, "dp_sync": True, "request_id": f"r{seq}", "deadline": deadline},
+    )
 
 
 def _dp_runs(engine):
-    return [(tick, seq) for kind, tick, *rest in engine.events if kind == "dp_call" for seq in rest]
+    return [
+        (tick, seq)
+        for kind, tick, *rest in engine.events
+        if kind == "dp_call"
+        for seq in rest
+    ]
 
 
 @pytest.mark.parametrize("interval", [1, 2, 8])
@@ -359,7 +365,7 @@ def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
     assert not failures
     runs = [_dp_runs(e) for e in engines]
     assert all(r == runs[0] for r in runs) and len(runs[0]) == 1, runs
-    (tick, seq) = runs[0][0]
+    tick, seq = runs[0][0]
     assert seq == 1 and tick >= max(arrival.values())
     for e in engines:
         assert ("state", tick) in e.events, "a round that votes"
@@ -399,13 +405,12 @@ def test_a_dp_sync_command_runs_in_a_round_the_group_holds():
     assert not failures
     runs = [_dp_runs(e) for e in engines]
     assert all(r == runs[0] and len(r) == 1 for r in runs)
-    (tick, _) = runs[0][0]
+    tick, _ = runs[0][0]
     for e in engines:
         held_from = next(t for kind, t, *_ in e.events if kind == "utility")
         assert tick >= held_from, "it ran in a held round"
         assert not any(
-            kind in ("forward", "dummy") and t >= held_from
-            for kind, t, *_ in e.events
+            kind in ("forward", "dummy") and t >= held_from for kind, t, *_ in e.events
         ), "nothing forwards while held"
 
 
