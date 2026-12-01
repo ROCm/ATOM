@@ -409,7 +409,7 @@ LKW = 33               # LL words a (row, column): 32 code words of 8 B, then th
 LW = 64                # int64 words a slot in englook (runner._englook fills them once)
 LW_MULT, LW_SIZE, LW_OFF, LW_PAD, LW_ROW0, LW_WP, LW_SP, LW_SNAP = 0, 4, 28, 52, 53, 54, 55, 56
 LOOK_OFF = D.RECV_SLOTS * D.TP_TG * 16 + 4 * D.TP * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
-LOOK_END = D.RECV_SLOTS * D.TP_TG * 16 + (2 << 20)                            # the half's end (step.RECV_HALF)
+LOOK_END = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL                            # the half's end (step.RECV_HALF)
 
 
 def look_words(TR):

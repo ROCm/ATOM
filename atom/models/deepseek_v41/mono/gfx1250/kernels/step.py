@@ -63,7 +63,7 @@ LKEYS = ("wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hb
          "afnh afnl ahsc ahbs anw mw13 ms13 mw2 ms2 rcos rsin shplane ksel knsel kring lflags iqw iqws iww cwkv cnw cape cwk cknw cplan wplan ccap wcap cmain crpp cprow cplane ckv cscore cstate btab bstride slots ibat ibound iplane irpp ilog ilw isel irow imain ibmax icand engw engws enggw engemb iscale kwd kws kmd kms gatef").split()   # ksel/knsel: the layer's topk owner's selection; kring: ring start row   # rcos/rsin: this layer's RoPE row table (window or global, by the layer's ratio)   # a*: the attention front at the END of layer Ly = layer Ly+1's weights (host fills)
 BLOCK = 2 * THREADS   # (16-wave CTA) the step body's launch: waves 0..7 the step, 8..15 the helpers (target_layer)
 WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_eu): caps its VGPRs at 256
-RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + (2 << 20)   # bytes a parity half of a receive buffer (TP regions + tail)
+RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of a receive buffer (TP regions + tail)
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts

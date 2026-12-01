@@ -42,6 +42,7 @@ T_MAX = MAX_REQ * ROWS_PER_REQ  # 48 target rows (buffer / layout capacity)
 TP_REGIONS = 4  # TP exchange regions of a receive half (each TP words slot: one per source rank)
 TP_TG = 40960  # 16-byte words a (region, source) slot
 RECV_SLOTS = TP_REGIONS * TP  # (region, source) slots of a receive half's TP area (TP4: 16)
+RECV_TAIL = (2 << 20) * max(1, TP // 4)  # bytes of a receive half past the TP area: the sampling / Markov / look words (the sampling slots grow with TP)
 
 # --- the launch -----------------------------------------------------------------------------------------------------
 CTAS, THREADS, WAVES = 256, 256, 8
