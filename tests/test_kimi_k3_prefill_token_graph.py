@@ -17,54 +17,18 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import torch._dynamo  # before Triton may be faked below
-from aiter_stub import atom_without_aiter, stubbed_aiter
+from aiter_stub import atom_without_aiter
 from conftest import gpu_stack_import
 from torch import nn
 
-# Without AITER (the CPU runner) attention_mla's AITER imports, and Triton where
-# it is missing, are faked; the kernels these tests reach are references here.
-_FAKE_AITER = (
-    "aiter.jit",
-    "aiter.jit.utils",
-    "aiter.jit.utils.torch_guard",
-    "aiter.mla",
-    "aiter.ops",
-    "aiter.ops.gated_rmsnorm_fp8_group_quant",
-    "aiter.ops.quant",
-    "aiter.ops.shuffle",
-    "aiter.ops.triton",
-    "aiter.ops.triton.attention",
-    "aiter.ops.triton.attention.mla",
-    "aiter.ops.triton.batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant",
-    "aiter.ops.triton.fused_add_rmsnorm_pad",
-    "aiter.ops.triton.fusions",
-    "aiter.ops.triton.fusions.fused_kv_cache",
-    "aiter.ops.triton.gemm",
-    "aiter.ops.triton.gemm.batched",
-    "aiter.ops.triton.gemm.batched.batched_gemm_bf16",
-    "aiter.ops.triton.gather_kv_b_proj",
-    "aiter.ops.triton.gluon",
-    "aiter.ops.triton.gluon.pa_decode_gluon",
-    "aiter.ops.triton.kv_cache",
-    "aiter.ops.triton.quant",
-    "aiter.ops.triton.quant.fused_mxfp8_quant",
-    "aiter.tuned_gemm",
-    "aiter.utility",
-    "aiter.utility.fp4_utils",
-)
-
-
-def _imports():
-    if importlib.util.find_spec("aiter") is not None:
-        return contextlib.nullcontext()
-    no_triton = importlib.util.find_spec("triton") is None
-    return stubbed_aiter(*_FAKE_AITER, *(("triton", "triton.language") * no_triton))
-
-
-with _imports():
-    from atom.model_ops import attention_mla as mla
-    from atom.model_ops import base_attention as base
-    from atom.utils import forward_context
+# AITER can be installed while no GPU is exposed (the CPU validation image).
+# Its presence alone does not make its arch probes or kernel API usable. Keep
+# the real modules on a GPU host; on CPU replace only external kernel imports.
+# These tests substitute reference kernels and exercise the actual split code.
+with atom_without_aiter() as load:
+    mla = load("atom.model_ops.attention_mla")
+    base = load("atom.model_ops.base_attention")
+    forward_context = load("atom.utils.forward_context")
 
 HEADS, NOPE, ROPE, V_DIM, LORA = 2, 8, 4, 8, 6
 
