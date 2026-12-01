@@ -34,6 +34,14 @@ _DEFAULT_BACKEND = "moriio"
 PD_TRANSFER_BACKENDS = frozenset({"moriio", "mooncake"})
 
 
+def moriio_backend_is_fabric(kv_transfer_config: dict) -> bool:
+    """Whether a MoRIIO connector config selects ``moriio_backend`` ``fabric``:
+    the one spelling rule every caller shares (case and surrounding whitespace
+    ignored)."""
+    backend = str(kv_transfer_config.get("moriio_backend", "rdma"))
+    return backend.strip().lower() == "fabric"
+
+
 def resolve_pd_backend(kv_transfer_config: dict | None) -> str | None:
     """Name of the backend that will do P/D transfer, or ``None`` if none will.
 

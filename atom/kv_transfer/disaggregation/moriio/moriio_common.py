@@ -76,6 +76,21 @@ class MoRIIOAgentMetadata(
     # order, ``[offset in that buffer, bytes per block, semantic role]``.
     page_desc: bytes | None = None
     page_regions: list[list[Any]] | None = None
+    # PAGE + full SLOT layout (``fabric``, DeepSeek-V4): its regions live in
+    # more than one fabric allocation, each registered once. The packed
+    # descriptor of every such buffer; per PAGE region, the buffer it lives in
+    # (``page_regions`` offsets are then relative to that buffer); and per full
+    # SLOT region ``[buffer, offset, unit bytes, total bytes, reverse indexed,
+    # semantic role]``. All None for a layout without SLOT regions (Kimi-K3),
+    # so its handshake is unchanged.
+    page_buffer_descs: list[bytes] | None = None
+    page_region_buffers: list[int] | None = None
+    # Each SLOT row also carries, as a 7th element, the model's versioned
+    # PAGE/SLOT layout id (DeepSeek-V4 `state_transfer().layout_id`: block,
+    # ring incl. speculative slots, dims, state shapes, main KV dtype, index
+    # layout, ratios): equal unit bytes and roles do not prove equal byte
+    # layouts (FP4 natural vs preshuffled index).
+    slot_layout: list[list[Any]] | None = None
 
 
 # ---------------------------------------------------------------------------
