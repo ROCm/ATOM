@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from atom.model_engine.capabilities import pcp_group_size_of
+from atom.model_ops.attentions.pool_layout.sub_pool_spec import PAGED_CLASS
 
 logger = logging.getLogger("atom")
 
@@ -57,7 +58,15 @@ class PdAdmissionController:
     """Credits never free KV or decide whether a remote writer is safe."""
 
     @classmethod
-    def from_config(cls, config, connector, block_manager, *, first_decode_tokens):
+    def from_config(
+        cls,
+        config,
+        connector,
+        block_manager,
+        *,
+        first_decode_tokens,
+        decode_reach_tokens=0,
+    ):
         options = (config.kv_transfer_config or {}).get("pd_admission", {})
         if not isinstance(options, dict):
             raise TypeError("pd_admission must be an object")
@@ -69,7 +78,7 @@ class PdAdmissionController:
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
-            raise ValueError("pd_admission requires a Mooncake consumer")
+            raise ValueError("pd_admission requires a Mooncake or MoRIIO consumer")
         if (
             config.pipeline_parallel_size != 1
             or config.decode_context_parallel_size != 1
@@ -77,11 +86,21 @@ class PdAdmissionController:
             or pcp_group_size_of(config) != 1
         ):
             raise ValueError("pd_admission requires D PP=1, DCP=1, PCP=1 and SP=1")
-        # Credits are counted in pages, so the paged KV must be the only pool.
-        entry_bytes = list(config.pool_entry_bytes.values())
-        if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
-            raise ValueError("pd_admission requires a single paged KV pool layout")
-        block_bytes = entry_bytes[0]
+        # Credits are counted in pages. Every other entry class (per-request
+        # state slots, checkpoint images) is a fixed carve-out no receive
+        # writes a page of: `can_allocate` refuses a request with no free state
+        # slot before admission is asked, so it holds nothing on D.
+        entry_bytes = dict(config.pool_entry_bytes)
+        block_bytes = entry_bytes.pop(PAGED_CLASS, 0)
+        if block_bytes <= 0:
+            raise ValueError("pd_admission requires a paged KV pool")
+        # The receive range is pages past the local hit only when the
+        # connector moves the state whole into the request's slot.
+        if entry_bytes and not getattr(connector, "receives_suffix_and_state", False):
+            raise ValueError(
+                "pd_admission with per-request state requires a consumer that "
+                "receives the state whole (MoRIIO)"
+            )
         limits = [name for name in _LIMITS if name in options]
         for name in limits:
             if options[name] is None:
@@ -114,6 +133,7 @@ class PdAdmissionController:
             block_manager,
             reserve_tokens=reserve_tokens,
             first_decode_tokens=first_decode_tokens,
+            decode_reach_tokens=decode_reach_tokens,
         )
 
     def __init__(
@@ -125,6 +145,7 @@ class PdAdmissionController:
         *,
         reserve_tokens=None,
         first_decode_tokens=0,
+        decode_reach_tokens=0,
     ):
         self.max_bytes = max_bytes
         self.block_bytes = block_bytes
@@ -136,6 +157,10 @@ class PdAdmissionController:
         # the fewest any request is given: what a first decode takes.
         self.reserve_tokens = reserve_tokens
         self.first_decode_tokens = first_decode_tokens
+        # How far one decode step writes past a request's length: its verify
+        # window, or the draft's lookahead if that is longer (k + 1 for DSpark
+        # k). A request's last step still writes it past its last token.
+        self.decode_reach_tokens = decode_reach_tokens
         self.pending: dict[str, PendingReceive] = {}
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
@@ -144,10 +169,11 @@ class PdAdmissionController:
         self._deferred_by: dict[str, set[str]] = {}
         logger.info(
             "PD admission enabled: pending_kv_bytes=%s per D rank, "
-            "reserved_decode_tokens=%s per request, block_bytes=%d; credits held "
-            "until first forward",
+            "reserved_decode_tokens=%s per request, decode_reach_tokens=%d, "
+            "block_bytes=%d; credits held until first forward",
             max_bytes,
             reserve_tokens,
+            decode_reach_tokens,
             block_bytes,
         )
 
@@ -243,10 +269,15 @@ class PdAdmissionController:
     def _growth_blocks(self, seq, held: int) -> int:
         # Past the blocks `seq` holds, which can lead its length by a draft
         # lookahead already allocated or trail it by the block this step's
-        # decode has yet to take. No more than it may still generate, but no
-        # less than a first decode takes whatever is left.
+        # decode has yet to take. The reserve is a rolling window that already
+        # covers each step's reach (it is at least a first decode). No more
+        # than it may still generate plus the reach its last step writes past
+        # that, but no less than a first decode takes whatever is left.
         left = max(0, seq.max_tokens - seq.num_completion_tokens)
-        tokens = max(min(self.reserve_tokens, left), self.first_decode_tokens)
+        tokens = max(
+            min(self.reserve_tokens, left + self.decode_reach_tokens),
+            self.first_decode_tokens,
+        )
         return max(0, self._block_manager.num_pool_blocks(len(seq) + tokens) - held)
 
     def _charged_hits(self, probe, offset: int) -> int:
@@ -262,17 +293,21 @@ class PdAdmissionController:
         )
 
     def commit(self, seq, plan: ReceivePlan) -> None:
-        """Charge the range `check` approved, before the receive is published.
+        """Charge the receive range, before the receive is published.
 
-        That range is exact only while `allocate` keeps the probe's hit and
-        block count. It does for the layouts `from_config` accepts; supporting
-        per-request state (a joint boundary, a disowned prefix) has to
-        re-measure the receive from `seq.block_table` here.
+        After `allocate`, which may keep less of the probe's hit than `check`
+        saw (a disowned prefix), so the range is re-measured from the hit the
+        request kept: the one the connector publishes.
         """
         key = str(seq.id)
         if key in self.pending:
             raise RuntimeError(f"Duplicate PD admission for sequence {key}")
         self._deferred_by.pop(key, None)
+        if self._connector is not None:
+            kept = seq.num_cached_tokens // self._block_manager.hash_block_size
+            offset = self._connector.pd_receive_block_offset(seq, plan.num_blocks, kept)
+            if offset is not None:
+                plan = ReceivePlan(offset, plan.num_blocks)
         blocks = frozenset(seq.block_table[plan.offset : plan.num_blocks])
         self.pending[key] = PendingReceive(seq, blocks)
         for block in blocks:
