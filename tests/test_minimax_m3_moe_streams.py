@@ -15,6 +15,18 @@ pytest.importorskip("aiter")
 from atom.models.minimax_m3 import model as m3_model
 
 
+class _Moe(SimpleNamespace):
+    """MoE double: attributes set on it win; any other `MiniMaxM3MoE` method runs bound to it."""
+
+    _owner_layer = None
+
+    def __getattr__(self, name):
+        fn = getattr(m3_model.MiniMaxM3MoE, name, None)
+        if fn is None or not callable(fn) or name.startswith("__"):
+            raise AttributeError(name)
+        return fn.__get__(self)
+
+
 class _Stream:
     def __init__(self, name: str, log: list[str]) -> None:
         self.name = name
@@ -53,7 +65,7 @@ def test_dual_stream_overlaps_shared_and_joins_before_add(
     routed.__add__.return_value = summed
     summed.view.return_value = result
 
-    moe = SimpleNamespace(alt_stream=alt)
+    moe = _Moe(alt_stream=alt)
     moe.shared_experts = MagicMock(
         side_effect=lambda _: (log.append("shared"), shared)[1]
     )
@@ -87,7 +99,7 @@ class _Epilogue:
     @contextmanager
     def __call__(self, addend, scale, before=None):
         self.args = (addend, scale)
-        handle = SimpleNamespace(consumed=False)
+        handle = SimpleNamespace(consumed=False, addend=addend)
         self.log.append("epilogue open")
         yield handle
         if self.take:
@@ -98,7 +110,7 @@ class _Epilogue:
 
 
 def _glue_moe(log, epilogue, routed, scale=2.0):
-    moe = SimpleNamespace(
+    moe = _Moe(
         _glue_epilogue=epilogue,
         fuse_shared_experts=False,
         routed_scaling_factor=scale,
@@ -109,12 +121,12 @@ def _glue_moe(log, epilogue, routed, scale=2.0):
         m3_model.MiniMaxM3MoE._routed_plus_shared(moe, h, s, before_add)
     )
     moe._front_fusion = False
-    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(
-        moe, h
-    )
+    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(moe, h)
     moe.gate = MagicMock(side_effect=lambda _: (log.append("gate"), "logits")[1])
-    moe.experts = MagicMock(
-        side_effect=lambda **_: (log.append("experts"), routed)[1]
+    moe.experts = MagicMock(side_effect=lambda **_: (log.append("experts"), routed)[1])
+    moe._tap_to_next_ar = lambda out: out
+    moe._single_stream_moe_forward = lambda h, shared_in=None: (
+        m3_model.MiniMaxM3MoE._single_stream_moe_forward(moe, h, shared_in)
     )
     return moe
 
@@ -216,7 +228,7 @@ def test_serial_forward_preserves_routed_then_shared_order() -> None:
 
     # The stack's serial path can also take the shared input from the routed
     # quant (ATOM_MINIMAX_M3_MOE_QUANT_SHARED); off here.
-    moe = SimpleNamespace(shared_input_from_moe_quant=False)
+    moe = _Moe(shared_input_from_moe_quant=False)
     moe.routed_expert_forward = MagicMock(
         side_effect=lambda _: (log.append("routed"), routed)[1]
     )
@@ -239,7 +251,7 @@ def test_serial_forward_feeds_the_shared_mlp_its_given_mxfp8_rows() -> None:
     hidden.view.return_value = flat
     routed = MagicMock()
     shared_x, shared_x_scale = object(), object()
-    moe = SimpleNamespace(shared_input_from_moe_quant=False)
+    moe = _Moe(shared_input_from_moe_quant=False)
     moe.routed_expert_forward = MagicMock(return_value=routed)
     moe.shared_experts = MagicMock()
 
@@ -269,7 +281,7 @@ def test_dual_stream_feeds_the_shared_mlp_its_given_mxfp8_rows(
     hidden.view.return_value = MagicMock()
     routed = MagicMock()
     shared_x, shared_x_scale = object(), object()
-    moe = SimpleNamespace(alt_stream=alt)
+    moe = _Moe(alt_stream=alt)
     moe.shared_experts = MagicMock()
     moe.routed_expert_forward = MagicMock(return_value=routed)
 
@@ -371,9 +383,7 @@ def test_model_creates_one_shared_stream_for_all_layers(
     monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
     monkeypatch.setattr(m3_model, "_validate_sparse_flydsl_config", lambda *_: None)
     # main-only helper; this stack reads get_pp_group() directly.
-    monkeypatch.setattr(
-        m3_model, "pp_holds_embedding", lambda _: True, raising=False
-    )
+    monkeypatch.setattr(m3_model, "pp_holds_embedding", lambda _: True, raising=False)
     monkeypatch.setattr(
         m3_model,
         "get_pp_group",
@@ -430,13 +440,15 @@ class _Fold:
 def _fold_moe(log: list[str], fold: _Fold, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(m3_model, "_moe_shared_expert_fold", fold)
     routed, shared = MagicMock(name="routed"), MagicMock(name="shared")
-    moe = SimpleNamespace(
+    moe = _Moe(
         alt_stream=None,
         _shared_fold_weights={"w13": "W"},
         _shared_fold_declined=set(),
         gate=lambda h: (log.append("gate"), "logits")[1],
         experts=MagicMock(side_effect=lambda **kw: (log.append("routed"), routed)[1]),
-        shared_experts=MagicMock(side_effect=lambda h: (log.append("shared"), shared)[1]),
+        shared_experts=MagicMock(
+            side_effect=lambda h: (log.append("shared"), shared)[1]
+        ),
         _routed_scale=lambda: 2.0,
         _scale_routed=lambda out: out,
         single_stream_moe_forward=MagicMock(name="single"),
@@ -445,9 +457,7 @@ def _fold_moe(log: list[str], fold: _Fold, monkeypatch: pytest.MonkeyPatch):
         moe, h
     )
     moe._front_fusion = False
-    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(
-        moe, h
-    )
+    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(moe, h)
     hidden = MagicMock()
     hidden.shape = (8, 64)
     hidden.view.return_value = hidden
@@ -493,21 +503,17 @@ def test_front_fusion_routes_through_the_fused_router(fused: bool) -> None:
     weight to the experts' fused router instead of running the gate GEMM."""
     log: list[str] = []
     routed = MagicMock()
-    moe = SimpleNamespace(
+    moe = _Moe(
         _front_fusion=fused,
         fuse_shared_experts=False,
         routed_scaling_factor=1.0,
     )
     moe._routed_scale = lambda: m3_model.MiniMaxM3MoE._routed_scale(moe)
     moe._scale_routed = lambda r: m3_model.MiniMaxM3MoE._scale_routed(moe, r)
-    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(
-        moe, h
-    )
+    moe._route_and_experts = lambda h: m3_model.MiniMaxM3MoE._route_and_experts(moe, h)
     moe.gate = MagicMock(side_effect=lambda _: (log.append("gate"), "logits")[1])
     moe.gate.weight = "gate_weight"
-    moe.experts = MagicMock(
-        side_effect=lambda **_: (log.append("experts"), routed)[1]
-    )
+    moe.experts = MagicMock(side_effect=lambda **_: (log.append("experts"), routed)[1])
     moe.experts.forward_fused_router = MagicMock(
         side_effect=lambda h, w: (log.append(f"fused {w}"), routed)[1]
     )
@@ -614,10 +620,14 @@ def test_routed_first_launches_shared_after_the_router(
             "shared records main",
         ]
     else:
-        # No router hook ran: the shared MLP after the routed one, its add
-        # separate (the epilogue had no addend when the routed MoE ran).
-        assert log[:4] == ["fork recorded on main", "epilogue open", "gate", "experts"]
-        assert log[4:8] == launch
+        # The gate GEMM (EP MegaMoE, no fused router) runs the hook: the shared
+        # MLP forks right after it, before the routed experts.
+        assert log == ["fork recorded on main", "epilogue open", "gate"] + launch + [
+            "experts",
+            "main waits alt",
+            "epilogue close",
+            "shared records main",
+        ]
 
 
 def test_tail_in_ar_defers_only_without_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,12 +646,21 @@ def test_tail_in_ar_defers_only_without_hooks(monkeypatch: pytest.MonkeyPatch) -
     epilogue = _Epilogue(log, take=True)
     moe = _glue_moe(log, epilogue, routed)
     moe._tail_in_ar = True
-    owner = SimpleNamespace(_forward_hooks={}, _forward_pre_hooks={})
+    owner = SimpleNamespace(
+        _forward_hooks={}, _forward_pre_hooks={}, tap_via_next_ar=lambda rows: False
+    )
     moe._owner_layer = lambda: owner
     moe._defer_tail_now = lambda h: m3_model.MiniMaxM3MoE._defer_tail_now(moe, h)
 
     assert m3_model.MiniMaxM3MoE._routed_plus_shared(moe, hidden, shared) is routed
-    assert log == ["epilogue open", "defer open", "gate", "experts", "defer close", "epilogue close"]
+    assert log == [
+        "epilogue open",
+        "defer open",
+        "gate",
+        "experts",
+        "defer close",
+        "epilogue close",
+    ]
 
     log.clear()
     owner._forward_hooks = {0: "dspark tap"}
@@ -675,9 +694,18 @@ def test_tail_in_ar_wraps_the_folded_call(monkeypatch: pytest.MonkeyPatch) -> No
     fold = _Fold(log, take=True)
     moe, hidden, routed, _ = _fold_moe(log, fold, monkeypatch)
     moe._tail_in_ar = True
-    owner = SimpleNamespace(_forward_hooks={}, _forward_pre_hooks={})
+    owner = SimpleNamespace(
+        _forward_hooks={}, _forward_pre_hooks={}, tap_via_next_ar=lambda rows: False
+    )
     moe._owner_layer = lambda: owner
     moe._defer_tail_now = lambda h: m3_model.MiniMaxM3MoE._defer_tail_now(moe, h)
 
     assert m3_model.MiniMaxM3MoE._shared_fold_forward(moe, hidden) is routed
-    assert log == ["fold enter", "defer open", "gate", "routed", "defer close", "fold exit"]
+    assert log == [
+        "fold enter",
+        "defer open",
+        "gate",
+        "routed",
+        "defer close",
+        "fold exit",
+    ]
