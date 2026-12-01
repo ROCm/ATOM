@@ -225,8 +225,15 @@ def _block_meta_kernel(
         tl.store(anchor_ptr + i, anchor)
     else:
         anchor = tl.load(anchor_ptr + i)
+    # `real` selects but does not suppress the load, so a padded program
+    # (i >= scheduled_bs) must not read past a device `allocated_pages` that
+    # only holds the scheduled rows: mask the load and fall back to 1 page,
+    # like the staged loads above.
     alloc_tok = (
-        tl.where(real, tl.maximum(tl.load(alloc_ptr + i), 1), 1).to(tl.int64) * ENTRY
+        tl.where(real, tl.maximum(tl.load(alloc_ptr + i, mask=real, other=1), 1), 1).to(
+            tl.int64
+        )
+        * ENTRY
     )
     j = tl.arange(0, TP)
     jm = j < T
