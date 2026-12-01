@@ -16,9 +16,10 @@ expert, SwiGLU-OAI limit 7):
   + the shared expert, all-reduced), at decode and prefill row counts of the
   small-M and LB tiers;
 * identical outputs on every rank, no watchdog bit;
-* CUDA-graph replay on new inputs equal to the eager run, with the graphs of
-  every captured row count and eager steps of other row counts interleaved
-  (they all route into one scratch).
+* CUDA-graph replay on new inputs against the eager run (within rounding: the
+  kernel is not bitwise reproducible, eager reruns included), with the graphs
+  of every captured row count and eager steps of other row counts
+  interleaved (they all route into one scratch).
 
 Needs >= 4 gfx950 GPUs.
 """
@@ -33,6 +34,8 @@ import pytest
 ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096)
 GRAPH_ROWS = (3, 16, 256, 512)
 HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
+# Replay vs eager, relative L2: rounding only (see the graph check).
+GRAPH_REPLAY_BOUND = 1e-3
 
 
 def _skip_reason():
@@ -378,7 +381,18 @@ def _worker():
         with torch.cuda.graph(graph):
             captured = backend.forward(layer, *static, shared)
         graphs[rows] = (graph, static, captured, cases, eager)
-    mismatched = set()
+    # Neither path is bitwise reproducible from 16 rows (an eager rerun
+    # differs from the first eager run by a bf16 ulp in places), so replay is
+    # held to eager within rounding: the error of an eager rerun, measured
+    # here, sets the scale; a replay on the wrong routing rows would be O(1).
+    rerun_err = 0.0
+    for rows in GRAPH_ROWS:
+        graph, static, captured, cases, eager = graphs[rows]
+        for dst, src in zip(static, cases[0]):
+            dst.copy_(src)
+        rerun = backend.forward(layer, *static, shared)
+        rerun_err = max(rerun_err, rel_l2(rerun, eager[0]))
+    replay_err = {}
     gen = torch.Generator(device=device).manual_seed(11)
     for k in (0, 1, 2, 1, 0, 2):
         for rows in GRAPH_ROWS[::-1] if k % 2 else GRAPH_ROWS:
@@ -386,8 +400,8 @@ def _worker():
             for dst, src in zip(static, cases[k]):
                 dst.copy_(src)
             graph.replay()
-            if not torch.equal(captured, eager[k]):
-                mismatched.add(rows)
+            err = rel_l2(captured, eager[k])
+            replay_err[rows] = max(replay_err.get(rows, 0.0), err)
             # An eager step of another row count writes the same scratch.
             other = 3 * rows + 1
             x = torch.randn(
@@ -396,18 +410,19 @@ def _worker():
             dist.broadcast(x, src=0)
             backend.forward(layer, x, logits_for(other, gen), shared)
     torch.cuda.synchronize()
-    flags = torch.tensor(
-        [backend.runtime.poll_errors(), len(mismatched)], device=device
-    )
+    bound = GRAPH_REPLAY_BOUND
+    flags = torch.tensor([backend.runtime.poll_errors()], device=device)
     dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+    graphs_ok = not int(flags[0]) and max(replay_err.values()) <= bound
     if rank == 0:
+        worst = ", ".join(f"{r}: {e:.2e}" for r, e in sorted(replay_err.items()))
         print(
-            f"graphs {GRAPH_ROWS}: replay==eager, interleaved "
-            f"{not int(flags[1])} (mismatched on rank 0: {sorted(mismatched)}) "
-            f"watchdog={int(flags[0])}",
+            f"graphs interleaved with eager steps: replay-vs-eager {worst} "
+            f"(eager rerun {rerun_err:.2e}, bound {bound:.0e}) "
+            f"watchdog={int(flags[0])} {'ok' if graphs_ok else 'FAIL'}",
             flush=True,
         )
-    if int(flags[0]) or int(flags[1]):
+    if not graphs_ok:
         failures.append("graphs")
 
     fail = torch.tensor([len(failures)], device=device)
