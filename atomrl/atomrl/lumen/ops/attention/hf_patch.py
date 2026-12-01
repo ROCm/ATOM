@@ -35,8 +35,48 @@ def _claim_mode(mode: str) -> bool:
     return True
 
 
+def keep_mask_to_bias(
+    query: torch.Tensor, key: torch.Tensor, attn_mask: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Turn an SDPA mask into the additive ``(B, H, Sq, Sk)`` bias Lumen takes.
+
+    A bool mask means True = attend. Broadcast axes are expanded rather than
+    unsqueezed: the attention kernel indexes heads with the bias stride, and a
+    size-1 axis from ``unsqueeze`` keeps a non-zero stride, which reads past
+    the allocation; ``expand`` gives those axes stride 0.
+    """
+    if attn_mask is None:
+        return None
+    b, h, sq, _ = query.shape
+    target = (b, h, sq, key.shape[-2])
+    if attn_mask.dtype == torch.bool:
+        bias = torch.zeros(attn_mask.shape, dtype=query.dtype, device=attn_mask.device)
+        bias = bias.masked_fill(~attn_mask, torch.finfo(query.dtype).min)
+    else:
+        bias = attn_mask
+    if tuple(bias.shape) == target:
+        return bias
+    view = bias
+    while view.dim() < 4:
+        view = view.unsqueeze(0)
+    if view.dim() != 4 or any(
+        size not in (1, want) for size, want in zip(view.shape, target)
+    ):
+        raise ValueError(
+            f"attn_mask shape {tuple(attn_mask.shape)} is not broadcastable to {target}"
+        )
+    return view.expand(target)
+
+
 def patch_sdpa() -> None:
-    """Route every PyTorch SDPA call through Lumen attention."""
+    """Route PyTorch SDPA calls through Lumen attention.
+
+    Masked calls that need a gradient stay on PyTorch: the Lumen/AITER
+    backward does not apply an additive bias (the Triton backward kernels have
+    no bias argument, and CK's bias backward is wrong for short query
+    lengths), so a mask that blocks keys gives wrong gradients that can
+    overflow in bf16. Forward-only and unmasked calls take Lumen.
+    """
     if not _claim_mode("lumen"):
         return
     from atomrl.lumen.ops.attention import attention as lumen_attention
@@ -49,17 +89,59 @@ def patch_sdpa() -> None:
         dropout_p: float = 0.0,
         is_causal: bool = False,
         scale: float | None = None,
-        **_kwargs,
+        **kwargs,
     ) -> torch.Tensor:
-        output = lumen_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            dropout_p=dropout_p,
-            softmax_scale=scale,
-            causal=is_causal,
-            bias=attn_mask,
-        )
+        if kwargs or (
+            attn_mask is not None
+            and torch.is_grad_enabled()
+            and (query.requires_grad or key.requires_grad or value.requires_grad)
+        ):
+            _stats["stock"] += 1
+            return _original_sdpa(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
+                **kwargs,
+            )
+        # The kernels assert a contiguous last dimension in (B, T, H, D).
+        q = query.transpose(1, 2).contiguous()
+        k = key.transpose(1, 2).contiguous()
+        v = value.transpose(1, 2).contiguous()
+        bias = keep_mask_to_bias(query, key, attn_mask)
+        _stats["routed"] += 1
+        # The Triton forward adds the head stride to the bias pointer and
+        # ignores the batch stride, so a per-batch bias is launched one batch
+        # at a time.
+        if bias is not None and q.shape[0] > 1 and bias.stride(0) != 0:
+            output = torch.cat(
+                [
+                    lumen_attention(
+                        q[i : i + 1],
+                        k[i : i + 1],
+                        v[i : i + 1],
+                        dropout_p=dropout_p,
+                        softmax_scale=scale,
+                        causal=is_causal,
+                        bias=bias[i : i + 1],
+                    )
+                    for i in range(q.shape[0])
+                ],
+                dim=0,
+            )
+        else:
+            output = lumen_attention(
+                q,
+                k,
+                v,
+                dropout_p=dropout_p,
+                softmax_scale=scale,
+                causal=is_causal,
+                bias=bias,
+            )
         return output.transpose(1, 2)
 
     F.scaled_dot_product_attention = _lumen_sdpa
@@ -204,7 +286,7 @@ def uninstall_triton_forward() -> None:
 
 
 def stats() -> dict[str, int]:
-    """Return DiT calls routed to AITER and left on stock SDPA."""
+    """Return SDPA calls routed to Lumen/AITER and left on stock SDPA."""
     return dict(_stats)
 
 
@@ -212,6 +294,7 @@ __all__ = [
     "TritonFwdEfficientBwd",
     "dit_scaled_dot_product_attention",
     "install_triton_forward",
+    "keep_mask_to_bias",
     "patch_hf_sdpa",
     "patch_sdpa",
     "prefer_efficient_backend",
