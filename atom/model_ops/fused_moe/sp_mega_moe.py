@@ -324,8 +324,15 @@ class TPMegaMoE(SPMegaMoE):
         self.coverage: dict[str, list[int]] = {}
         self._steps = 0
         # The routing with the shared expert appended (last expert, weight 1),
-        # per row count: written in place so graph replays keep their inputs.
+        # keyed by row count M; written in place so graph replays keep their
+        # inputs. Decode / graph-captured steps (small-M, a set bounded by the
+        # cudagraph capture sizes) keep a persistent pair per M, so a captured
+        # graph replays against a stable address. Big-M prefill steps are eager
+        # only (`runs` gates them on `not is_current_stream_capturing`) and
+        # unbounded in distinct M, so they slice one persistent max-size scratch
+        # `[:rows]` instead of retaining a pair per M -> HBM stays bounded.
         self._shared_routes: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._big_route_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def _big(self, rows):
         return bool(self.bigm_rows) and self.bigm_rows <= rows <= self.max_rows
@@ -374,26 +381,21 @@ class TPMegaMoE(SPMegaMoE):
         scaled by the routed scaling factor (the standard MoE scales their sum
         instead), then the shared expert, AITER's last expert, at weight 1.
         One routing launch, as the standard MoE's: `topk_gating` writes the
-        routed columns of a buffer kept per row count, whose shared column is
-        filled once (a graph replay reads the same buffer)."""
+        routed columns of a buffer keyed by row count M, whose shared column
+        (index `top_k`) is filled once -- the only column `topk_gating` leaves
+        untouched -- so a graph replay reads the same addresses and nothing
+        recomputes the shared column.
+
+        A big-M step (eager only, never graph-captured) slices one persistent
+        max-size scratch at `[:rows]`, so varied prefill batches cannot grow
+        HBM; a small-M / graph-captured step (a bounded set) keeps a persistent
+        pair per M, for a stable replay address."""
         from aiter import topk_gating
 
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         rows, top_k = router_logits.shape[0], layer.top_k
-        buffers = self._shared_routes.get(rows)
-        if buffers is None:
-            device = router_logits.device
-            buffers = self._shared_routes[rows] = (
-                torch.ones((rows, top_k + 1), dtype=torch.float32, device=device),
-                torch.full(
-                    (rows, top_k + 1),
-                    layer.local_num_experts,
-                    dtype=torch.int32,
-                    device=device,
-                ),
-            )
-        weights, ids = buffers
+        weights, ids = self._route_pair(layer, rows, top_k, router_logits.device)
         # (as FusedMoE.select_experts: rows past the step's real count -> -1)
         topk_gating(
             weights[:, :top_k],
@@ -406,6 +408,42 @@ class TPMegaMoE(SPMegaMoE):
             num_valid_rows=pass_scheduled_tokens_gpu(rows),
         )
         return weights, ids
+
+    def _route_pair(self, layer, rows, top_k, device):
+        """The `(weights, ids)` pair `_routes` fills for `rows` rows. A big-M
+        eager step slices one persistent max-size scratch (allocated once; a
+        slice `[:rows]` keeps the same base address and its shared column at
+        index `top_k`); a small-M / graph-captured step keeps a persistent pair
+        per M."""
+        if self._big(rows):
+            if self._big_route_scratch is None:
+                self._big_route_scratch = self._new_route_pair(
+                    layer, self.max_rows, top_k, device
+                )
+            weights, ids = self._big_route_scratch
+            return weights[:rows], ids[:rows]
+        pair = self._shared_routes.get(rows)
+        if pair is None:
+            pair = self._shared_routes[rows] = self._new_route_pair(
+                layer, rows, top_k, device
+            )
+        return pair
+
+    @staticmethod
+    def _new_route_pair(layer, rows, top_k, device):
+        """A `(weights, ids)` pair of `rows` rows whose shared column -- index
+        `top_k`, the one column `topk_gating` does not overwrite -- is id
+        `local_num_experts` at weight 1.0 (every column starts there; the routed
+        columns are overwritten each step)."""
+        return (
+            torch.ones((rows, top_k + 1), dtype=torch.float32, device=device),
+            torch.full(
+                (rows, top_k + 1),
+                layer.local_num_experts,
+                dtype=torch.int32,
+                device=device,
+            ),
+        )
 
     def forward(self, layer, hidden_states, router_logits):
         """The MoE block's all-reduced output (routed + shared expert)."""

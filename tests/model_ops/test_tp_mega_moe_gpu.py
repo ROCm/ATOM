@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """TP MegaMoE on gfx950 (4 GPUs), against the standard MoE path.
 
 The test relaunches itself under ``torchrun --nproc_per_node=4`` and checks, on

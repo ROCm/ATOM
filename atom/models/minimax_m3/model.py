@@ -454,12 +454,21 @@ class MiniMaxM3MoE(nn.Module):
         from atom.model_ops.fused_moe.sp_mega_moe import tp_shared_expert_weights
 
         gate_up, down = self.shared_experts.gate_up_proj, self.shared_experts.down_proj
-        self.experts.tp_mega_shared = tp_shared_expert_weights(
+        shared = tp_shared_expert_weights(
             gate_up.weight.data,
             gate_up.weight_scale.data,
             down.weight.data,
             down.weight_scale.data,
         )
+        # Register the shuffled shared-expert weights as (non-persistent)
+        # buffers -- as the model does its other derived tensors -- not a plain
+        # dict, so the weight-memory machinery sees them: the weight manifest,
+        # IPC weight transfer (`atom/model_engine/ipc_utils.py` walks
+        # `named_buffers()`) and offload. `tp_mega_shared` keeps the same tensor
+        # objects, keyed by AITER kwarg, for `_weights` (load/forward unchanged).
+        for kwarg, tensor in shared.items():
+            self.experts.register_buffer(f"tp_mega_{kwarg}", tensor, persistent=False)
+        self.experts.tp_mega_shared = shared
 
     def tp_mega_serves(self, rows: int) -> bool:
         """Whether TP MegaMoE takes a `rows`-row step (its output is then
