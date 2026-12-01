@@ -268,6 +268,8 @@ def test_a_dp_sync_command_cannot_go_to_some_engines_only():
 
     with pytest.raises(ValueError, match="every engine"):
         mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=[0])
+    # naming every engine is the same as naming none (what the sync round trip does)
+    mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=range(2))
 
 
 def test_collective_rpc_carries_dp_sync_to_the_engines():
