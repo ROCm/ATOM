@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# SimWAM NAVSIM FlowGRPO (README.md). Needs SimWAM's weights, the NAVSIM navtrain
+# data and its metric cache under $WORK/src/SimWAM, prepared as SimWAM documents.
+
+defaults:
+  image: release
+  tier: long
+  status: unvalidated
+  gpus_per_node: 4
+  log_mode: stdout
+  notes: >-
+    Judged by exit code only. The step time and the loss, KL and grad norm per step
+    are in the log; README.md lists the reference numbers.
+  env:
+    WORK: "{data_root}/simwam"
+  smoke:
+    steps: 60
+    timeout_min: 120
+    stall_min: 30
+    checks: {metrics: [], last_step: false, forbid: [], weight_sync_buckets: false}
+  full:
+    steps: 20000
+    timeout_min: 1440
+    stall_min: 60
+    checks: {metrics: [], last_step: false, forbid: [], weight_sync_buckets: false}
+
+examples:
+  - id: simwam-navsim-grpo
+    title: "SimWAM NAVSIM FlowGRPO, 4 GPUs, manual data parallel and CUDA graphs"
+    command: >-
+      bash {ex_dir}/setup_env.sh &&
+      python3 {ex_dir}/tools/make_scene_filter.py --out $WORK/navtrain_pdm_score_below0p9_complete.yaml &&
+      RUN_ID={id} bash {ex_dir}/run_grpo.sh max_steps={steps}
+      data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml

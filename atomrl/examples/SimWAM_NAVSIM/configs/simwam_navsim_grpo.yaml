@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# FlowGRPO for SimWAM's action expert on NAVSIM (4x MI350X).
+# Top-level scalars are forwarded by run_grpo.sh as Hydra overrides.
+
+task: navsim_grpo_action_pdm_384x672_flowgrpo_lora
+# DiffSynth-Studio/Wan-Series-Converted-Safetensors is gated. Use the
+# Wan-AI/Wan2.2-TI2V-5B VAE and T5 checkpoints directly.
+model.redirect_common_files: false
+num_workers: 4
+max_steps: 20000
+save_every: 1000
+grpo.eval.num_batches: 8
