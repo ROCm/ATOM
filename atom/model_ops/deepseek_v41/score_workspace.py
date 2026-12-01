@@ -18,6 +18,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
+from atom.model_ops.indexer.workspace import ROW_ALIGN, aligned_spans, band_offsets
 from atom.model_ops.sparse_indexer_chunk import (
     LogitsWorkspace,
     logits_rows,
@@ -25,10 +26,10 @@ from atom.model_ops.sparse_indexer_chunk import (
 )
 from atom.model_ops.sparse_indexer_chunk import flat_view as _view
 
-# A packed row starts on a 256-byte boundary, which the row-group scorer's
-# stores need to run at speed, and on a whole candidate block, so its block
-# maxima start at its logits' start over the block.
-ROW_ALIGN = 64
+# Rows a band may have for a candidate-source layer's top-k over its picked
+# blocks (`indexer.top_k_within_candidates`): the workspace holds a compacted
+# plane this many rows tall, and a taller band keeps the whole-row top-k.
+CANDIDATE_TOPK_MAX_ROWS = 1024
 
 
 def packed_capacity(geometry, pages, max_tokens, plane_elements):
@@ -46,34 +47,6 @@ def packed_capacity(geometry, pages, max_tokens, plane_elements):
     rows_per_token = 1 + geometry.speculative_tokens
     live = pages * widest * rows_per_token + max_tokens * ROW_ALIGN
     return min(live, plane_elements)
-
-
-def aligned_spans(visible):
-    """Each row's packed length: its visibility rounded up to `ROW_ALIGN`."""
-    return (visible + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
-
-
-def band_offsets(visible, capacity, out):
-    """Pack rows `visible` [rows] into bands of at most `capacity` elements.
-
-    Writes each row's start, counted from its band's, into `out` and returns
-    the bands as `(first, end)` row ranges in order. A row longer than the
-    capacity is refused: no band could hold it.
-    """
-    spans = aligned_spans(visible.astype(np.int64))
-    if spans.size and int(spans.max()) > capacity:
-        raise ValueError(
-            f"a {int(spans.max())}-element row exceeds the {capacity}-element "
-            "packed logits buffer"
-        )
-    ends = np.cumsum(spans)
-    bands, first, base = [], 0, 0
-    while first < len(spans):
-        end = int(np.searchsorted(ends, base + capacity, side="right"))
-        out[first:end] = ends[first:end] - spans[first:end] - base
-        bands.append((first, end))
-        base, first = int(ends[end - 1]), end
-    return tuple(bands)
 
 
 class PackedRows(NamedTuple):
@@ -97,6 +70,8 @@ class ScoreWorkspace(LogitsWorkspace):
     `max_tokens` bounds a forward's query rows and `columns` a block table's
     width: the two dimensions every later request is checked against.
     `pages` bounds the PAGE pool the FP4 plane's packed rows can see.
+    With `candidate_blocks`, the FP4 plane also holds the compacted plane a
+    candidate-source layer takes its top-k on (`candidate_scratch`).
     """
 
     def __init__(
@@ -155,6 +130,22 @@ class ScoreWorkspace(LogitsWorkspace):
         self._row_starts = torch.arange(
             max_tokens + 1, dtype=torch.int32, device=device
         )
+        # `min(max_tokens, CANDIDATE_TOPK_MAX_ROWS)` rows of `candidate_blocks`
+        # whole blocks each, and their lengths: sized here so the memory
+        # profile counts them, rather than drawn per band from headroom.
+        self.candidate_rows = (
+            min(max_tokens, CANDIDATE_TOPK_MAX_ROWS)
+            if self.packed and candidate_blocks
+            else 0
+        )
+        self._candidate_plane = torch.empty(
+            self.candidate_rows * candidate_blocks * self.block_rows,
+            dtype=torch.float32,
+            device=device,
+        )
+        self._candidate_lengths = torch.empty(
+            self.candidate_rows, dtype=torch.int32, device=device
+        )
 
     def unit_table(self, ratio, tokens, width):
         """`[tokens, width]` int32 for `unit_table`'s output at this ratio."""
@@ -212,6 +203,17 @@ class ScoreWorkspace(LogitsWorkspace):
         if not self.packed:
             raise ValueError("only the FP4 plane packs its logits")
         return self._maxima
+
+    def candidate_scratch(self, rows, width):
+        """`([rows, width] fp32, [rows] int32)` views for a band's compacted
+        candidate plane and its row lengths, or None when the band does not
+        fit the reserved plane."""
+        if rows > self.candidate_rows or rows * width > self._candidate_plane.numel():
+            return None
+        return (
+            self._candidate_plane[: rows * width].view(rows, width),
+            self._candidate_lengths[:rows],
+        )
 
     def row_starts(self, rows):
         """`[rows + 1]` int32 0 .. rows: each of `rows` rows its own sequence."""

@@ -12,18 +12,24 @@
 # import here is a declared dependency, so a plain CPU runner has them.
 
 import dataclasses
+import os
 import sys
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
 ATOM_ROOT = str(Path(__file__).resolve().parent.parent)
 if ATOM_ROOT not in sys.path:
     sys.path.insert(0, ATOM_ROOT)
+
+# Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
+# the default whatever the shell sets; a test of a mode sets it itself.
+os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
@@ -89,6 +95,7 @@ class MockConfig:
             "throughput_log_interval_steps": 0,
             "cache_hit_rate_window": 1000,
             "enable_chunked_prefill": True,
+            "enable_mixed_prefill_decode": False,
             "enable_dynamic_chunking": False,
             "dynamic_chunking_smooth_factor": 0.75,
             "dynamic_chunking_min_chunk_size": 4096,
@@ -96,6 +103,9 @@ class MockConfig:
             "max_num_batched_tokens": 64,
             "long_prefill_token_threshold": 0,
             "decode_context_parallel_size": 1,
+            "pipeline_parallel_size": 1,
+            "kv_transfer_config": {},
+            "state_transfer_slots": 0,
             "max_model_len": 64,
             "bos_token_id": 1,
             "eos_token_id": 2,
@@ -103,6 +113,10 @@ class MockConfig:
             "scheduler_delay_factor": 0.0,
             "prefill_admit_policy": "interval",
             "speculative_config": None,
+            # What `Config` resolves: the env override, else the global default.
+            "offload_min_load_tokens": int(
+                os.environ.get("OFFLOAD_MIN_LOAD_TOKENS", "8192")
+            ),
             # Scheduler.__init__ reads config.hf_config.architectures for V4
             # SWA-warmup detection; a non-V4 stub keeps that path inert.
             "hf_config": _MockHFConfig(),
@@ -110,6 +124,15 @@ class MockConfig:
         defaults.update(overrides)
         for k, v in defaults.items():
             setattr(self, k, v)
+
+
+def with_min_load(config):
+    """Settle on a stand-in config what `Config` settles at construction: the
+    minimum tier load, from the env override or the tier's own default."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    config.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(config)
+    return config
 
 
 def atom_config_double(**overrides):
@@ -288,10 +311,12 @@ def seq_factory():
 
 class ReqGraphRecordings:
     """What a warmup's capture leaves in request graphs, held on the CPU: a
-    bucket of ``running_bs`` requests replays to ``out``."""
+    bucket of ``running_bs`` requests replays to ``out``, every tensor of it
+    the pool's but those in ``owned`` (buffers the forward owns)."""
 
     def __init__(self):
         self.by_requests = {}
+        self.owned = []
 
     def add(self, running_bs, out, on_replay=None):
         def replay():
@@ -315,9 +340,22 @@ def req_graph_recordings(monkeypatch):
         held.clear()
         return dropped
 
+    def allocated(self, key, value, phase=None):
+        # a recording's outputs are the pool's unless the test owns them
+        # (``recordings.owned``)
+        def mark(v):
+            if isinstance(v, torch.Tensor):
+                return not any(v.data_ptr() == o.data_ptr() for o in recordings.owned)
+            if isinstance(v, tuple):
+                return tuple(mark(x) for x in v)
+            return False
+
+        return mark(value)
+
     monkeypatch.setattr(ReqGraph, "has", lambda self, key, phase=None: key in held)
     monkeypatch.setattr(ReqGraph, "replay", lambda self, key=None, **_: held[key]())
     monkeypatch.setattr(ReqGraph, "release_graphs", release_graphs)
+    monkeypatch.setattr(ReqGraph, "allocated", allocated)
     return recordings
 
 

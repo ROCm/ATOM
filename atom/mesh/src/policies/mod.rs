@@ -38,6 +38,11 @@ pub struct RouteDecision {
     pub branch: &'static str,
     /// Prefix match ratio of the best candidate, for policies that estimate one.
     pub match_ratio: Option<f64>,
+    /// Expected prefix cache hit ratio on the selected worker, reconciled with the
+    /// cached tokens its response reports. `cache_aware`'s tree branches set it only
+    /// when the selected worker is the best candidate, its KV event branch unless the
+    /// store the worker loads from does not answer; other policies leave it None.
+    pub estimated_hit_ratio: Option<f64>,
 }
 
 impl RouteDecision {
@@ -45,6 +50,7 @@ impl RouteDecision {
         Self {
             branch,
             match_ratio: None,
+            estimated_hit_ratio: None,
         }
     }
 }
@@ -100,6 +106,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that do not track sessions
     }
 
+    /// Called when a request sent to `worker` fails with a server error or
+    /// never gets a response. Client errors are not failures. The HTTP and PD
+    /// routers and the ext_proc ingress report it; the gRPC routers do not.
+    /// `worker` is the worker the request was sent to, after DP rank mapping.
+    /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
+    /// the decode policy for the decode worker, although the decode was never
+    /// sent.
+    ///
+    /// A response body that breaks after a successful status is not reported by
+    /// the HTTP and PD routers. The worker still records that failure for its
+    /// circuit breaker, and a worker that died fails the session's next
+    /// request, which is reported. The ext_proc ingress also reports an
+    /// upstream reset or timeout after the response started.
+    fn on_dispatch_failed(&self, _headers: Option<&http::HeaderMap>, _worker: &Arc<dyn Worker>) {
+        // Default: no-op for policies that do not track sessions
+    }
+
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 
@@ -109,6 +132,12 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     }
 
     fn needs_tokens(&self) -> bool {
+        false
+    }
+
+    /// The policy routes better with the request's tokens but routes without them too, so
+    /// the router tokenizes the request only when it can.
+    fn wants_tokens(&self) -> bool {
         false
     }
 
@@ -188,6 +217,8 @@ pub struct SelectWorkerInfo<'a> {
     /// Pre-computed hash ring for O(log n) consistent hashing
     /// Built and cached by WorkerRegistry, passed through to avoid per-request rebuilds
     pub hash_ring: Option<Arc<HashRing>>,
+    /// The request has media, so its tokens cannot match the KV event index.
+    pub carries_media: bool,
 }
 
 #[cfg(test)]

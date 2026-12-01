@@ -9,13 +9,21 @@ import queue
 import time
 from collections import deque
 
-from atom.distributed.pp_transport import PPStageTransport
+from atom.distributed.pp_transport import (
+    PPStageTransport,
+    stages_push_load_terminals,
+)
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
-from atom.model_engine.engine_core import HELD_POLL_S, EngineCore
+from atom.model_engine.engine_core import (
+    HELD_POLL_S,
+    EngineCore,
+    publish_idle_state_work,
+    yield_gil,
+)
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
 from atom.utils import envs
@@ -27,6 +35,10 @@ logger = logging.getLogger("atom")
 _PP_IDLE_POLL_MS = 1
 
 
+def pp_max_inflight(pp_size: int) -> int:
+    return envs.ATOM_PP_MAX_INFLIGHT or pp_size
+
+
 class PPEngineCoreProc(EngineCore):
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -34,6 +46,7 @@ class PPEngineCoreProc(EngineCore):
         self.pp_size = config.pipeline_parallel_size
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
+        self.pp_max_inflight = pp_max_inflight(self.pp_size)
         super().__init__(config, input_address, output_address)
         self.pp_transport = PPStageTransport(
             self.pp_rank,
@@ -43,6 +56,8 @@ class PPEngineCoreProc(EngineCore):
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
         )
         self._in_flight: deque = deque()
+        # Stage load terminals land any time: the head also polls between launches.
+        self._stages_push_load_terminals = stages_push_load_terminals(config)
         self._pending_prefix_hash: deque = deque()
         bm = self.scheduler.block_manager
         # Deferring used to be off under SWA: the sliding window published its
@@ -59,7 +74,8 @@ class PPEngineCoreProc(EngineCore):
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
-            f"(head={self.is_head}, last={self.is_last}) ready"
+            f"(head={self.is_head}, last={self.is_last}, "
+            f"max_inflight={self.pp_max_inflight}) ready"
         )
 
     def busy_loop(self):
@@ -91,9 +107,13 @@ class PPEngineCoreProc(EngineCore):
                     time.sleep(HELD_POLL_S)
                     continue
                 if self._in_flight or not self.scheduler.is_finished():
-                    self._pp_head_step()
-                elif self.has_pending_kv_work():
-                    self._advance_idle_kv_transfer()
+                    self._run_then_publish_kv_events(self._pp_head_step)
+                else:
+                    if self.has_pending_kv_work():
+                        self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
+                    else:
+                        self._wait_for_input()
+                    yield_gil()
         finally:
             self._drain_kv_work_at_exit()
             try:
@@ -105,6 +125,7 @@ class PPEngineCoreProc(EngineCore):
             except Exception:
                 logger.exception("KV event publish during shutdown failed")
             self.scheduler.shutdown_kv_events()
+            self.scheduler.close_kv_connector()
 
     def pause_generation(self, deadline: float) -> None:
         """On the head, schedule nothing more and retire what is in flight.
@@ -159,7 +180,7 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
-        while len(self._in_flight) < self.pp_size:
+        while len(self._in_flight) < self.pp_max_inflight:
             result = self.scheduler.schedule()
 
             rejected = self.scheduler.take_rejected()
@@ -202,6 +223,12 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1
+            if self._stages_push_load_terminals and (
+                len(self._in_flight) < self.pp_max_inflight
+            ):
+                # Before the next schedule(): take the reports that landed during
+                # the forward RPC, so a request loaded meanwhile can join.
+                self._poll_kv_transfer_progress()
 
         # Flush deferred send when idle — otherwise it dangles until next forward.
         if launched == 0:
@@ -318,23 +345,20 @@ class PPEngineCoreProc(EngineCore):
         ship it downstream too — otherwise the stages never save their layers
         and ``PPKVAggregator`` cannot reach a quorum.
 
-        ``dispatch_new`` exists only to match the base signature the shutdown
-        drain calls through: this override never publishes new state loads/
-        stores (the state tier refuses ``pp_size > 1`` outright, so there are
-        none), so it has nothing to gate and the flag is inert here.
+        ``dispatch_new`` gates publishing new state loads/stores exactly as in
+        the base: a request parked only on its state load would otherwise wait
+        for some unrelated batch to be scheduled, and the shutdown drain must
+        not hand out work that keeps it from converging.
         """
-        del dispatch_new
         if not self.kv_transfer_enabled:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
         if connector is None or not (
-            getattr(connector, "is_offload", False)
-            or (
-                getattr(connector, "is_producer", False)
-                and getattr(connector, "enable_chunked_transfer", False)
-            )
+            connector.is_offload or getattr(connector, "is_producer", False)
         ):
             return
+        if dispatch_new:
+            publish_idle_state_work(self.scheduler)
         self._dispatch_connector_only_batch(
             ScheduledBatch(
                 seqs={},
@@ -360,8 +384,9 @@ class PPEngineCoreProc(EngineCore):
         self.pp_transport.send_metadata(batch)
 
     def _poll_kv_transfer_progress(self):
-        """Aggregate KV transfer status from local TP workers AND downstream
-        PP stages, then feed the result to the scheduler.
+        """Aggregate KV transfer status from local TP workers AND the kv_status
+        socket (downstream stages' polls; where stages push, every stage's load
+        terminals), then feed the result to the scheduler.
 
         For non-offload fields (finished_sending, finished_recving, etc.) the
         head's own TP-aggregated output goes directly to the scheduler — those
@@ -369,7 +394,7 @@ class PPEngineCoreProc(EngineCore):
 
         For offload fields (finished_loading, failed_loading, finished_saving)
         the head's output is fed into :class:`PPKVAggregator` together with
-        downstream stages' reports, and only globally-complete items reach the
+        the kv_status reports, and only globally-complete items reach the
         scheduler.
         """
         if not self.kv_transfer_enabled:
@@ -437,9 +462,10 @@ class PPEngineCoreProc(EngineCore):
         if not offload_local.is_empty():
             self._ingest_and_release(offload_local, 0)
 
-        # Ingest downstream PP stages' offload output.
-        for pp_rank, downstream_output in pp_messages:
-            self._ingest_and_release(downstream_output, pp_rank)
+        # Ingest the kv_status reports: downstream stages' polls, and pushed
+        # load terminals, stage 0's included.
+        for pp_rank, stage_output in pp_messages:
+            self._ingest_and_release(stage_output, pp_rank)
 
     def _ingest_and_release(self, output: KVConnectorOutput, pp_rank: int):
         result = self._pp_kv_aggregator.ingest(pp_rank, output)
@@ -525,11 +551,9 @@ class PPEngineCoreProc(EngineCore):
                 self.runner_mgr.call_func("flush_pp_send", wait_out=True)
             except Exception:
                 logger.exception("flush_pp_send during shutdown failed")
-            try:
-                self.scheduler.publish_kv_events()
-            except Exception:
-                logger.exception("KV event publish during shutdown failed")
-            self.scheduler.shutdown_kv_events()
+            # Only the head publishes KV events; a later stage's scheduler has
+            # the null publisher.
+            self.scheduler.close_kv_connector()
 
     def _poll_and_send_kv_status(self):
         """Downstream: collect TP-aggregated KV status and send to head."""
