@@ -46,8 +46,13 @@ def reductions(monkeypatch, m3):
             log.append("all_reduce")
         return hidden + residual, hidden + residual
 
+    def fused_quant(hidden, residual, norm, reduced=False):
+        out, residual_out = fused(hidden, residual, norm, reduced)
+        return out, None, residual_out
+
     monkeypatch.setattr(m3, "tensor_model_parallel_all_reduce", all_reduce)
     monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm", fused)
+    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm_quant", fused_quant)
     monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
     return log
 
@@ -91,14 +96,18 @@ def test_before_the_backend_exists_the_block_still_reduces(m3, reductions):
     assert reductions == ["all_reduce"]
 
 
-def _decoder(m3, monkeypatch, input_reduced, tp_mega):
+def _decoder(m3, monkeypatch, input_reduced, tp_mega, fp8_qkv=False):
+    """A MoE decoder layer; ``fp8_qkv``: its qkv_proj takes per-token FP8, so
+    the input norm is the fused all-reduce + norm + quant."""
     layer = object.__new__(m3.MiniMaxM3DecoderLayer)
     nn.Module.__init__(layer)
-    monkeypatch.setattr(m3, "_linear_consumes_per_token_fp8", lambda linear: False)
+    monkeypatch.setattr(
+        m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
+    )
     layer.self_attn = lambda positions, hidden_states, hidden_states_scale: (
         hidden_states
     )
-    layer.self_attn.qkv_proj = None  # (read by the stubbed check only)
+    layer.self_attn.qkv_proj = "qkv"  # (read by the stubbed check only)
     layer.is_moe_layer = True
     layer.block_sparse_moe = lambda hidden: hidden
     layer.block_sparse_moe.tp_mega = tp_mega
@@ -108,11 +117,12 @@ def _decoder(m3, monkeypatch, input_reduced, tp_mega):
     return layer
 
 
+@pytest.mark.parametrize("fp8_qkv", [True, False])
 @pytest.mark.parametrize("input_reduced", [True, False])
 def test_the_input_norm_after_a_tp_mega_layer_skips_its_all_reduce(
-    m3, monkeypatch, reductions, input_reduced
+    m3, monkeypatch, reductions, input_reduced, fp8_qkv
 ):
-    layer = _decoder(m3, monkeypatch, input_reduced, tp_mega=False)
+    layer = _decoder(m3, monkeypatch, input_reduced, False, fp8_qkv)
     x = torch.ones(SERVED_MAX + 1, 4)
     layer.forward(None, x, torch.zeros_like(x))
     norms = [entry for entry in reductions if isinstance(entry, tuple)]
