@@ -138,12 +138,6 @@ def layer_case(modules, monkeypatch, verify=False, glm=False, hd=128):
     monkeypatch.setattr(modules.linear.tgemm, "mm", mm, raising=False)
     monkeypatch.setattr(replay, "_replayssm_kda_fused_kernel", Kernel())
     monkeypatch.setattr(
-        replay.triton,
-        "next_power_of_2",
-        lambda n: 1 << (n - 1).bit_length(),
-        raising=False,
-    )
-    monkeypatch.setattr(
         replay, "seed_forked_slots", lambda s, f: calls.forks.append((s, f))
     )
     monkeypatch.setattr(kimi, "causal_conv1d_update", conv_update)
@@ -334,23 +328,29 @@ def test_wave_fallback_logs_geometry_once(modules, monkeypatch, caplog, rank):
     c = layer_case(modules, monkeypatch, verify=True)
     c.attn.tp_size, c.attn.tp_rank = 2, rank
     monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
-    c.attn._init_fused_kda_decode()
-    report = modules.kimi._log_kda_wave_fallback
+    report = modules.kimi._log_kda_wave_bound
     report.cache_clear()
     try:
         with caplog.at_level("INFO", logger="atom"):
+            c.attn._init_fused_kda_decode()
+            # A second layer with the same geometry does not log again.
+            c.attn._init_fused_kda_decode()
+            init_records = len(caplog.records)
             for _ in range(2):
                 out = c.attn._forward_impl(c.hidden)
+        # 3 padded requests x 2 local heads exceed 5 CUs: split path, no step log.
+        assert c.attn._fused_kda_max_seqs == 2
         assert not c.calls.fused and len(c.calls.split) == 2
         torch.testing.assert_close(out, torch.full_like(out, 3))
         messages = [
             r.getMessage() for r in caplog.records if "one-wave guard" in r.getMessage()
         ]
+        assert len(caplog.records) == init_records
         if rank == 0:
             assert messages == [
                 (
-                    "Fused KDA uses split fallback: one-wave guard "
-                    "(tp=2, padded_requests=3, local_heads=2, programs=6, CUs=5)."
+                    "Fused KDA one-wave guard: at most 2 padded requests per step "
+                    "(tp=2, local_heads=2, CUs=5); larger batches use the split fallback."
                 )
             ]
         else:
@@ -404,7 +404,7 @@ def test_cached_weights_do_not_require_repeating_post_load(modules, monkeypatch)
     c = layer_case(modules, monkeypatch, verify=True)
     # A cached model already has fused weights, while new runtime caches start empty.
     assert c.attn._in_proj_fused
-    assert c.attn._fused_kda_max_programs is None
+    assert c.attn._fused_kda_max_seqs is None
     c.attn.process_weights_after_loading()
     out = c.attn._forward_impl(c.hidden)
     assert len(c.calls.fused) == 1 and not c.calls.split

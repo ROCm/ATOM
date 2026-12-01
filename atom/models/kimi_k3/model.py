@@ -89,15 +89,14 @@ from atom.utils.region_graph import (
 
 
 @lru_cache(maxsize=32)
-def _log_kda_wave_fallback(tp_size, num_seqs, num_heads, num_cus):
-    # Deduplicate the same geometry across layers and repeated steps.
+def _log_kda_wave_bound(tp_size, max_seqs, num_heads, num_cus):
+    # Deduplicate the same geometry across layers.
     logging.getLogger("atom").info(
-        "Fused KDA uses split fallback: one-wave guard "
-        "(tp=%d, padded_requests=%d, local_heads=%d, programs=%d, CUs=%d).",
+        "Fused KDA one-wave guard: at most %d padded requests per step "
+        "(tp=%d, local_heads=%d, CUs=%d); larger batches use the split fallback.",
+        max_seqs,
         tp_size,
-        num_seqs,
         num_heads,
-        num_seqs * num_heads,
         num_cus,
     )
 
@@ -1249,7 +1248,7 @@ class KimiKDAAttention(nn.Module):
         self.fuse_f_a_quant = (
             f_b_type == QuantType.per_Token and f_b_dtype == dtypes.fp8
         )
-        self._fused_kda_max_programs = None
+        self._fused_kda_max_seqs = None
         self._fused_kda_pool = None
 
     def get_streaming_deferred_modules(self) -> tuple[nn.Module, ...]:
@@ -1324,7 +1323,13 @@ class KimiKDAAttention(nn.Module):
             and self.conv_kernel_size == 4
             and self.activation == "silu"
         )
-        self._fused_kda_max_programs = get_cu_num() if supported else 0
+        # One program per sequence/head; admit only batches that fit one wave.
+        num_cus = get_cu_num() if supported else 0
+        self._fused_kda_max_seqs = num_cus // self.num_local_heads
+        if supported and self.tp_rank == 0:
+            _log_kda_wave_bound(
+                self.tp_size, self._fused_kda_max_seqs, self.num_local_heads, num_cus
+            )
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1499,15 +1504,11 @@ class KimiKDAAttention(nn.Module):
         # request bucket so replay never changes the selected path.
         num_seqs = 0
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
-            if self._fused_kda_max_programs is None:
+            if self._fused_kda_max_seqs is None:
                 self._init_fused_kda_decode()
-            num_cus = self._fused_kda_max_programs
-            if num_cus > 0:
-                num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
-                if num_seqs * nlh > num_cus:
-                    if self.tp_rank == 0:
-                        _log_kda_wave_fallback(self.tp_size, num_seqs, nlh, num_cus)
-                    num_seqs = 0
+            num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
+            if num_seqs > self._fused_kda_max_seqs:
+                num_seqs = 0
         fused = (
             num_seqs > 0
             and fused_in.dtype == torch.bfloat16
