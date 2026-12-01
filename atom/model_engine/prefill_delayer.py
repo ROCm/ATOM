@@ -12,7 +12,7 @@ forward carrying 500 of a 16384-token budget wastes ~97% of that forward.
 The delayer has two related jobs: **hold back prefill admission until the
 accumulated prefill is worth a forward, then release** — Nagle's algorithm for
 prefill — and optionally protect a fixed number of decode passes after every
-prefill. While it holds, decode keeps running. Coalescing hold episodes are
+prefill-only forward. While it holds, decode keeps running. Coalescing hold episodes are
 bounded; the decode interval, backlog, and execution add to observed TTFT.
 
 Single-rank / TP-only mode
@@ -24,7 +24,8 @@ remains (fill / stall / ttft / kv bounds decide FIRE/HOLD from this rank's own
 counts); the ``n_prefillable < dp_size`` alignment gate is vacuous.
 EngineCore opts TP/DCP into this mode when DP=1, PP=1, the master switch is
 on, and ``ATOM_PREFILL_DECODE_INTERVAL > 0``. During local decode protection,
-``protects_decode`` lets the scheduler skip cache probes and queue-age scans.
+``protects_decode`` lets the scheduler skip the prefillable probe and queue-age
+scans (an active initial ramp still probes its own fill).
 The interval precedes all coalescing bounds, including ``max_queue_ms``; those
 bounds do not impose a hard end-to-end TTFT limit.
 
@@ -61,8 +62,17 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   any_kv_low      = any prefillable rank below the low KV watermark
   any_partial     = any rank mid-chunked-prefill
   any_prefill_ran = any rank completed a prefill forward on the previous tick
+  any_prefill_only_ran = any such forward carried no decode rows
+  n_full          = #prefillable ranks reporting a full chunk (initial ramp only):
+                    admission's probe counts a fresh request into a free seq
+                    slot and fills target_fill of a prefill chunk, or stops
+                    because the batch budget cannot take the next request
 
-  if any_prefill_ran:                              arm decode interval
+  if any_prefill_only_ran:                         arm decode interval
+  # -- initial ramp (armed only), ahead of every admit policy (see below) --
+  if G_running_dec == 0:                          re-arm the initial ramp
+  elif n_full < dp_size or any_kv_high:           end the initial ramp
+  if the initial ramp is on and n_full == dp_size: FIRE  # every rank full
   if post-prefill decode interval is active and decode exists:
       stall = 0 if the group's work changed;      HOLD
   if n_prefillable == 0:                          FIRE   # nothing to do (vacuous)
@@ -71,6 +81,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if any_kv_high or any_kv_low:                   FIRE   # KV pressure / starvation
   if any_queue_hot:                             FIRE   # queue age bound
   if hold_ticks >= ttft_max_ticks:                FIRE   # TTFT bound
+  # -- prefill_admit_policy adaptive (see below) --
+  if adaptive:                                    rent-or-buy FIRE / HOLD
   if any_partial and hold_ticks >= partial_max_ticks: FIRE  # partial holds KV — tight bound
   # -- adaptive give-up: the group's work stopped changing --
   if G_pending > prev_G_pending or n_prefillable != prev_n_prefillable
@@ -88,10 +100,26 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
           hold_cost += G_waiting * t_decode
       HOLD
   # -- goal: fire once the aggregate fills a worthwhile forward --
-  fill = G_pending / (n_prefillable * budget)
+  G_prefill_budget = sum(prefill budgets on prefillable ranks)
+  fill = G_pending / G_prefill_budget if G_prefill_budget > 0 else 1.0
   if fill >= target_fill:                         FIRE
   if stall >= stall_ticks:                        FIRE
   HOLD
+
+Initial ramp
+------------
+With ``prefill_ramp`` (``ATOM_PREFILL_INITIAL_RAMP``) and a positive decode
+interval or the adaptive policy, the only rules that hold prefill back, the ramp
+starts armed and fires on every decision while every rank reports
+a full chunk and KV is below the high watermark: the same as a decode interval
+of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
+is admission's own probe counting at least one fresh request into a free seq
+slot and filling ``target_fill`` of a prefill chunk, or stopping because the
+batch budget cannot take the next request. One rank that cannot, e.g. a drained
+rank, a saturated one with no free seq slot, or one whose only work is a long
+prompt's partial, ends the ramp for the whole group once the group has decode.
+It stays off until the group has no decode
+(``G_running_dec == 0``), which re-arms it.
 
 Why SUM (not MAX)
 -----------------
@@ -103,7 +131,7 @@ fires smaller — that is a request-routing problem, out of scope here.
 
 Cross-DP comms
 --------------
-Single ``all_reduce(SUM)`` over an 11-int64 cpu buffer (gloo-safe). Booleans are
+Single ``all_reduce(SUM)`` over a 14-int64 cpu buffer (gloo-safe). Booleans are
 encoded as 0/1 and read back as ``sum > 0`` (logical OR). All timing is
 tick-based (``hold_ticks``), which is deterministic across ranks — no per-rank
 wall-clock, so ranks never diverge on a timeout boundary. The cost gate's step
@@ -119,6 +147,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -130,7 +159,7 @@ _DEBUG = os.environ.get("ATOM_PREFILL_DELAYER_DEBUG", "0").lower() in ("1", "tru
 _STEP_EMA_WEIGHT = 0.2
 # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
 # gate's `_Gate` (`PrefillDelayer.__init__`).
-_FIXED_SLOTS = 11
+_FIXED_SLOTS = 14
 
 
 class _Gate(NamedTuple):
@@ -250,6 +279,18 @@ class PrefillDecision(NamedTuple):
     prefillable_ranks: int
 
 
+class PrefillProbe(NamedTuple):
+    """What the scheduler's admission probe counts this tick: whether this
+    rank has prefill to admit, the tokens of its next chunk, the fresh requests
+    it counted into free seq slots, and whether it stopped because the batch
+    budget could not take the next request."""
+
+    prefillable: bool
+    tokens: int
+    fresh: int
+    budget_stopped: bool
+
+
 class PrefillDelayer:
     __slots__ = (
         "_adapt_at",
@@ -273,11 +314,13 @@ class PrefillDelayer:
         "_last_arrival_s",
         "_last_call_s",
         "_prefill_executed_since_last_decision",
+        "_prefill_only_since_last_decision",
         "_prefill_ps_per_cost",
         "_prev_pending",
         "_prev_prefillable",
         "_prev_running_dec",
         # buffer / episode state
+        "_ramp_done",
         "_rank",
         "_reduce_buf",
         "_reduce_np",
@@ -293,6 +336,7 @@ class PrefillDelayer:
         "_stat_fire_nodecode",
         "_stat_fire_partial",
         "_stat_fire_queue_ms",
+        "_stat_fire_ramp",
         "_stat_fire_stall",
         "_stat_fire_ttft",
         "_stat_fire_vacuous",
@@ -303,10 +347,10 @@ class PrefillDelayer:
         "cpu_group",
         "dp_size",
         "kv_high_watermark",
-        "max_num_batched_tokens",
         "max_queue_ms",
         "partial_max_ticks",
         "prefill_decode_interval",
+        "prefill_ramp",
         "rank_prefill_costs",
         "stall_ticks",
         "target_fill",
@@ -327,6 +371,7 @@ class PrefillDelayer:
         token_usage_low_watermark: float | None = None,
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
+        prefill_ramp: bool = False,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
         clock=time.perf_counter,
@@ -336,7 +381,6 @@ class PrefillDelayer:
             raise ValueError("Cross-DP prefill coalescing requires a CPU group")
         self.dp_size = dp_size
         self.cpu_group = cpu_group
-        self.max_num_batched_tokens = max_num_batched_tokens
 
         # target_fill is the fraction of a full prefill batch that must be
         # accumulated (across prefillable ranks) before we release. Must be in
@@ -389,6 +433,14 @@ class PrefillDelayer:
             )
             prefill_decode_interval = 0
         self.prefill_decode_interval = prefill_decode_interval
+        # Initial ramp: while admission's own probe on every rank counts a fresh
+        # request into a free seq slot and fills target_fill of a prefill chunk
+        # (or the batch budget cannot take the next request; partials alone never
+        # count), release at once ahead of the decode interval and adaptive rule.
+        # Only those two ever hold prefill back, so only they arm it.
+        self.prefill_ramp = bool(prefill_ramp) and (
+            prefill_decode_interval > 0 or admit_policy == "adaptive"
+        )
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
         #   slot 0 = prefillable        (SUM → n_prefillable)
@@ -407,6 +459,16 @@ class PrefillDelayer:
         #                                head cannot be admitted)
         #   slot 10 = unreachable flag  (SUM → n_unreachable; no prefill and no
         #                                decode completion within the hold)
+        #   slot 11 = prefill_only flag (SUM>0 → that forward decoded nothing:
+        #                                the step the decode-protection
+        #                                interval answers; a mixed step decoded
+        #                                beside its prefill and arms none)
+        #   slot 12 = prefill_budget    (SUM over prefillable ranks → what one
+        #                                step can admit; the fill target's
+        #                                denominator. Below max_num_batched_tokens
+        #                                when mixed batching reserves decode rows)
+        #   slot 13 = full-chunk flag   (SUM → n_full; written only with
+        #                                prefill_ramp: `_ramp_full_chunk`)
         # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
         #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
         #                → every rank's cost), read back as rank_prefill_costs
@@ -473,7 +535,9 @@ class PrefillDelayer:
         # (mirrors SGL PR #19836's skip_first).
         self._first = True
         self._decode_interval_remaining = 0
+        self._ramp_done = False
         self._prefill_executed_since_last_decision = False
+        self._prefill_only_since_last_decision = False
 
         # Per-exit fire counters + hold counter for periodic logging. Each exit
         # is counted separately so the log shows WHICH reason released prefill —
@@ -488,6 +552,7 @@ class PrefillDelayer:
         self._stat_fire_nodecode = 0
         self._stat_fire_queue_ms = 0
         self._stat_fire_vacuous = 0
+        self._stat_fire_ramp = 0
         self._stat_hold = 0
         self._stat_hold_decode_interval = 0
         self._stat_log_every = int(
@@ -523,8 +588,46 @@ class PrefillDelayer:
     def is_local(self) -> bool:
         return self.dp_size == 1 and self.cpu_group is None
 
+    @property
+    def ramp_active(self) -> bool:
+        """The initial ramp is on: prefill is released at once, whatever the
+        admit policy, while admission's probe on every rank counts a fresh
+        request into a free seq slot and fills target_fill of a prefill chunk
+        (or stops because the batch budget cannot take the next request)."""
+        return self.prefill_ramp and not self._ramp_done
+
+    def _ramp_full_chunk(
+        self,
+        prefillable: bool,
+        running_decode_batch: int,
+        free_slots: int,
+        probe: Callable[[], PrefillProbe],
+        prefill_budget: int,
+    ) -> bool:
+        """The initial ramp's signal for this rank: admission's own probe
+        counts at least one fresh request into a free seq slot, and fills
+        target_fill of this step's prefill budget (after mixed decode
+        reservations) or stops because what is left of it cannot take the next
+        request (without chunked prefill whole prompts rarely pack to
+        target_fill). Resumable partials that fill the chunk with no fresh
+        request counted do not: that is one long prompt, not empty slots.
+        With no free slot, an ended ramp, or a local delayer with no decode (it
+        fires anyway), the probe is skipped."""
+        if (
+            not prefillable
+            or not self.ramp_active
+            or free_slots == 0
+            or (self.is_local and not running_decode_batch)
+        ):
+            return False
+        found = probe()
+        return found.fresh > 0 and (
+            found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
+        )
+
     def protects_decode(self, running_decode_batch: int) -> bool:
-        """Whether the local decision can skip cache probes during protection."""
+        """Whether the local decision can skip the prefillable probe during
+        protection (an active initial ramp still probes its own fill)."""
         return (
             self.is_local
             and not self._first
@@ -532,7 +635,7 @@ class PrefillDelayer:
             and (
                 self._decode_interval_remaining > 0
                 or (
-                    self._prefill_executed_since_last_decision
+                    self._prefill_only_since_last_decision
                     and self.prefill_decode_interval > 0
                 )
             )
@@ -551,6 +654,11 @@ class PrefillDelayer:
         arrived_requests: int = 0,
         next_completion_steps: int | None = None,
         admittable_requests: int | None = None,
+        free_slots: int = 0,
+        probe: Callable[[], PrefillProbe] | None = None,
+        read_kv_usage: Callable[[], float] | None = None,
+        *,
+        prefill_budget: int,
     ) -> PrefillDecision:
         """Whether this rank may admit new prefills this tick (FIRE), and how
         many ranks have prefill to admit.
@@ -566,7 +674,7 @@ class PrefillDelayer:
                 fit cannot change the hard interval decision.
             pending_tokens: this rank's accumulated prefill tokens — fresh
                 waiting new-tokens PLUS the remaining tokens of resumable
-                partials — already capped at max_num_batched_tokens by the
+                partials — already capped at ``prefill_budget`` by the
                 caller. The local scheduler bounds its scan and uses chunk
                 limits, so this signal can omit work beyond that scan.
             running_decode_batch: decode seqs running on this rank (NOT counting
@@ -598,7 +706,23 @@ class PrefillDelayer:
                 FIRE could put into this rank's decode batch now: resumable
                 partials plus waiting heads that fit the free seq slots.
                 None falls back to `waiting_requests`.
+            free_slots: free seq slots on this rank (read by the prefill ramp).
+            probe: runs admission's probe of this rank's prefill work; called
+                only while the prefill ramp is active (`_ramp_full_chunk`).
+            read_kv_usage: reads the KV usage where the caller passed 0.0 for
+                its decode-protection window; the active ramp still ends on
+                high KV there.
+            prefill_budget: the prefill tokens one step can admit on this rank
+                after reserving decode work. Mixed scheduling leaves a 1/8 token
+                floor when decode pages fit, or zero under page pressure.
+                Required even when this rank has no prefillable work.
         """
+        if (
+            self.prefill_ramp
+            and self.ramp_active
+            and self.protects_decode(running_decode_batch)
+        ):
+            kv_usage = read_kv_usage()
         # KV + queue-age bounds are gated on this rank actually having prefill to
         # push (firing when this rank can't admit anything would be a no-op).
         low = self.token_usage_low_watermark
@@ -640,6 +764,13 @@ class PrefillDelayer:
         self._reduce_np[8] = int(arrived_requests)
         self._reduce_np[9] = 1 if blocked else 0
         self._reduce_np[10] = 1 if unreachable else 0
+        self._reduce_np[11] = 1 if self._prefill_only_since_last_decision else 0
+        self._reduce_np[12] = int(prefill_budget) if prefillable else 0
+        if self.prefill_ramp:
+            full = self._ramp_full_chunk(
+                prefillable, running_decode_batch, free_slots, probe, prefill_budget
+            )
+            self._reduce_np[13] = 1 if full else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
             self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
@@ -722,6 +853,9 @@ class PrefillDelayer:
             g_arrived,
             n_blocked,
             n_unreachable,
+            prefill_only_n,
+            g_prefill_budget,
+            n_full,
         ) = reduced[:_FIXED_SLOTS]
         if self._cost_gate:
             self._time_step(step_s, prefill_ran_n > 0)
@@ -731,6 +865,7 @@ class PrefillDelayer:
         # This local execution report has now participated in the global
         # decision. A later successful prefill forward sets it again.
         self._prefill_executed_since_last_decision = False
+        self._prefill_only_since_last_decision = False
         any_kv_high = kv_high_n > 0
         any_kv_low = kv_low_n > 0
         any_partial = partial_n > 0
@@ -740,7 +875,9 @@ class PrefillDelayer:
         # countdown on every rank. Delayer FIRE is only permission to try:
         # allocation, remote-KV handling, or queue changes may still produce a
         # decode/empty batch, which must not start a decode-protection window.
-        if prefill_ran_n > 0:
+        # Nor does a mixed step: it decoded beside its prefill. The cost gate
+        # above still times it as the prefill step it is.
+        if prefill_only_n > 0:
             self._decode_interval_remaining = self.prefill_decode_interval
 
         # First call fires unconditionally (one-time warmup seed).
@@ -748,6 +885,20 @@ class PrefillDelayer:
             self._first = False
             self._reset()
             return True
+
+        if self.prefill_ramp:
+            # The initial ramp ends once a rank reports no full chunk, or KV
+            # runs high; it re-arms once the group has no decode.
+            if g_running_dec == 0:
+                self._ramp_done = False
+            elif not self._ramp_done and (n_full < self.dp_size or any_kv_high):
+                self._ramp_done = True
+            # Ahead of every admit policy: every rank fills a chunk into free
+            # seq slots, so any wait (decode interval, rent-or-buy) would only
+            # leave those slots empty. The decode interval armed by these
+            # prefills applies from the first decision after the ramp.
+            if not self._ramp_done and n_full == self.dp_size:
+                return self._fire("ramp", g_pending)
 
         # Hard post-prefill decode protection. The countdown is identical on
         # all ranks because it is armed from the globally reduced execution
@@ -822,7 +973,10 @@ class PrefillDelayer:
             return self._hold(g_pending)
 
         # ---- goal: fire once the aggregate fills a worthwhile forward ----
-        budget = n_prefillable * self.max_num_batched_tokens
+        # What the prefillable ranks can admit this step, not the batch budget:
+        # under mixed batching a rank holds decode rows back, and pending past
+        # its prefill budget is work it cannot take in one step anyway.
+        budget = g_prefill_budget
         fill = g_pending / budget if budget > 0 else 1.0
         if fill >= self.target_fill:
             return self._fire("fill", g_pending)
@@ -903,7 +1057,8 @@ class PrefillDelayer:
             self._decode_tick_us = _ema(self._decode_tick_us, step_s * 1e6)
 
     def _fire(self, reason: str, g_pending: int) -> bool:
-        # reason ∈ {fill, stall, cost, ttft, kv, partial, nodecode, queue_ms};
+        # reason ∈ {fill, stall, cost, ttft, kv, partial, nodecode, queue_ms,
+        # adaptive, adaptcap, ramp};
         # each maps to a dedicated _stat_fire_<reason> slot so the log shows
         # what released.
         attr = f"_stat_fire_{reason}"
@@ -995,15 +1150,21 @@ class PrefillDelayer:
         self._stat_adapt_hold_ticks += 1
         return self._hold(g_pending)
 
-    def notify_prefill_executed(self, tokens: int = 0) -> None:
+    def notify_prefill_executed(
+        self, tokens: int = 0, *, decoded: bool = False
+    ) -> None:
         """Report a completed local prefill forward.
 
-        The next lockstep decision folds this flag into the existing SUM
+        The next lockstep decision folds both flags into the existing SUM
         reduction, so every DP rank arms the interval together without adding
-        a second collective to the scheduler hot path.
+        a second collective to the scheduler hot path. Every prefill forward is
+        timed as one (the cost gate); only one that decoded nothing arms the
+        decode-protection interval.
         """
         self._prefill_executed_since_last_decision = True
         self._adapt_last_tokens += int(tokens)
+        if not decoded:
+            self._prefill_only_since_last_decision = True
 
     def notify_idle(self) -> None:
         """Report a tick the DP group spent with no work, which schedules
@@ -1045,6 +1206,7 @@ class PrefillDelayer:
             + self._stat_fire_nodecode
             + self._stat_fire_queue_ms
             + self._stat_fire_vacuous
+            + self._stat_fire_ramp
             + self._stat_fire_adaptive
             + self._stat_fire_adaptcap
             + self._stat_hold
@@ -1064,6 +1226,7 @@ class PrefillDelayer:
                 f"fire_queue_ms={self._stat_fire_queue_ms} "
                 f"fire_vacuous={self._stat_fire_vacuous} "
                 f"hold_decode_interval={self._stat_hold_decode_interval} "
+                f"fire_ramp={self._stat_fire_ramp} "
                 f"hold={self._stat_hold} "
                 f"(hold_rate={self._stat_hold / total:.2%})"
             )

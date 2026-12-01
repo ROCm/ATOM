@@ -309,10 +309,15 @@ class CoreManager:
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
     _backlog = None
+    # No session moves unless a pool-sharing connector sets a margin.
+    _session_migrate_margin = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
     _dispatch_send_lock = Lock()
+    # `add_request` records the dispatched DP rank on each request
+    # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
+    reports_dp_rank = True
 
     def _init_shared_state(
         self,
@@ -438,6 +443,10 @@ class CoreManager:
         # reported prefill backlog, tracked by the ledger). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        sharing = KVConnectorFactory.pool_sharing(config)
+        self._session_migrate_margin = (
+            sharing.get("session_migrate_margin") if sharing else None
+        )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (
@@ -1077,7 +1086,7 @@ class CoreManager:
                     with self.ctx.socket(zmq.PAIR) as shutdown_sender:
                         shutdown_sender.connect(shutdown_path)
                         shutdown_sender.send(b"")
-                except Exception as e:
+                except (OSError, zmq.ZMQError) as e:
                     logger.debug(f"{self.label}: Error sending shutdown signal: {e}")
 
         for thread in self.output_threads:
@@ -1199,10 +1208,16 @@ class CoreManager:
             # drives the pipeline downstream.
             logger.debug(f"{self.label}: Add {len(seqs)} requests to PP head 0")
             self._send_request(0, _add_frame(seqs))
+            # The pipeline is one DP rank; D reaches every stage through
+            # `remote_pp_size` (ATOM_PD_EARLY_HANDOFF).
+            for seq in seqs:
+                seq.pd_routed_dp_rank = 0
         elif self._routable_engine_count == 1:
             # Single routable engine, send all requests
             logger.debug(f"{self.label}: Add {len(seqs)} requests to DP rank 0")
             self._send_request(0, _add_frame(seqs))
+            for seq in seqs:
+                seq.pd_routed_dp_rank = 0
         else:
             self._dispatch_to_dp_ranks(seqs)
 
@@ -1238,6 +1253,17 @@ class CoreManager:
                 "and ATOM_FRONTEND_PREFIX_HASH=1 (the frontend prompt hash chain)"
             )
         tier = KVConnectorFactory.offload_tier(config)
+        if not tier.loads:
+            # No offload tier, but a pool the ranks share: a request placed
+            # away from its prefix copies it from another rank's pool instead
+            # of recomputing it.
+            sharing = KVConnectorFactory.pool_sharing(config)
+            if sharing and sharing.get("loads"):
+                from atom.kv_transfer.offload.tier import OffloadTierProfile
+
+                tier = OffloadTierProfile(
+                    loads=True, min_load_tokens=0, load_chunk_tokens=1
+                )
         if strategy == "prefix_spread":
             return PrefixSpreadRouter(
                 envs.ATOM_DP_PREFIX_IDLE_TOKENS, tier, config.max_num_seqs
@@ -1373,6 +1399,10 @@ class CoreManager:
                         with self._lb_lock:
                             self._backlog.note_sent(dp_rank, rank_seqs, self._seq_load)
                         self._flush_credit_updates()
+                # After the frame is pickled: the rank's own copy never sees it.
+                # ATOM_PD_EARLY_HANDOFF answers the router with this rank.
+                for seq in rank_seqs:
+                    seq.pd_routed_dp_rank = dp_rank
                 batch_prefill_tokens = sum(
                     int(getattr(seq, "num_prompt_tokens", 0) or 0) for seq in rank_seqs
                 )
@@ -1736,6 +1766,10 @@ class CoreManager:
                 )
         elif self._dp_session_affinity_enabled:
             if not isinstance(policy, SessionPolicy):
+                # Moving a session is worth it only where its history moves
+                # along: the ranks share their pools, and a margin was set.
+                margin = self._session_migrate_margin
+                migrate = margin is not None
                 policy = SessionPolicy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1743,6 +1777,8 @@ class CoreManager:
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
                     self._record_ignored_parent,
+                    rank_reqs=(lambda: self._rank_reqs) if migrate else None,
+                    margin=margin if migrate else 0.1,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -2237,11 +2273,21 @@ class CoreManager:
             if not outer:
                 ctx.sync_id = uuid.uuid4().hex
                 ctx.failure = None
+                ctx.abort_sent = False
             ctx.active = True
             try:
                 yield
             finally:
                 ctx.active = outer
+
+    def claim_weight_sync_abort(self) -> bool:
+        """Return true once for the outer weight-sync session's abort."""
+        with self._weight_sync_lock:
+            ctx = self._weight_sync_context
+            if not getattr(ctx, "active", False) or getattr(ctx, "abort_sent", False):
+                return False
+            ctx.abort_sent = True
+            return True
 
     def _discard_failed_weight_sync(self, failed_cmd: str) -> None:
         """Fence every engine this reaches and drop the failed sync's scratch.
@@ -2611,6 +2657,9 @@ class DisaggCoreManager(CoreManager):
     addresses are established here before spawning and passed through config.
     """
 
+    # Its `add_request` fans out to both halves and records no DP rank.
+    reports_dp_rank = False
+
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""
 
@@ -2836,5 +2885,5 @@ class DisaggCoreManager(CoreManager):
             try:
                 self._cu_shm.close()
                 self._cu_shm.unlink()
-            except Exception:
-                pass
+            except (BufferError, FileNotFoundError, OSError) as error:
+                logger.debug("Could not release CU shared memory: %s", error)
