@@ -99,6 +99,12 @@ def _route_kernel(
 def _route_launch(logits, top_k, renormalize, x=None):
     logits = logits.contiguous()
     m, e = logits.shape
+    # tl.arange over E and K: both must be powers of two.
+    if e & (e - 1) or top_k & (top_k - 1) or not 0 < top_k <= e:
+        raise ValueError(
+            f"fused_route needs a power-of-two expert count and top_k <= experts, "
+            f"got {e} experts and top_k={top_k}"
+        )
     w = torch.empty(m, top_k, dtype=logits.dtype, device=logits.device)
     ids = torch.empty(m, top_k, dtype=torch.int32, device=logits.device)
     ones = torch.empty(m * top_k, 1, dtype=torch.float32, device=logits.device)
@@ -157,7 +163,8 @@ class _FusedRoute(torch.autograd.Function):
 
 def fused_route(router_logits, top_k, renormalize=True):
     """Top-k routing on gate logits (M, E): (weights (M, k) in the logits dtype,
-    int32 ids (M, k), fp32 ones (M*k, 1)). E must be a power of two."""
+    int32 ids (M, k), fp32 ones (M*k, 1)). E and k must be powers of two
+    (ValueError otherwise)."""
     if torch.is_grad_enabled() and router_logits.requires_grad:
         return _FusedRoute.apply(router_logits, top_k, renormalize)
     w, ids, ones, _ = _route_launch(router_logits, top_k, renormalize)

@@ -10,6 +10,7 @@ Run inside the ATOM image: pytest tests/atomrl/test_train_infer_consistency.py
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 import types
 
@@ -208,6 +209,79 @@ def test_stable_mm_keeps_an_opus_split_k_row(monkeypatch):
 
     qwen3_atom.stable_mm(raw_mm, None, torch.randn(3, 16), torch.randn(4, 16))
     assert calls == [3]
+
+
+def test_stable_mm_warns_and_runs_unpadded_without_a_usable_row(monkeypatch, caplog):
+    monkeypatch.delenv("ATOMRL_ALIGN_GEMM", raising=False)
+    monkeypatch.setattr(
+        qwen3_atom, "get_GEMM_A16W16_config", lambda *args: {"splitK": 4}
+    )
+    monkeypatch.setattr(qwen3_atom, "_stable_m_cache", {})
+    calls: list[int] = []
+
+    def raw_mm(gemm, x, weight, bias, otype):
+        calls.append(x.shape[0])
+        return x @ weight.t()
+
+    with caplog.at_level(logging.WARNING, logger=qwen3_atom.logger.name):
+        out = qwen3_atom.stable_mm(raw_mm, None, torch.randn(3, 16), torch.randn(4, 16))
+    assert calls == [3] and out.shape == (3, 4)
+    assert "no OPUS or splitK<=1 tuned row" in caplog.text
+
+
+def test_fused_route_rejects_non_power_of_two_shapes():
+    experts = pytest.importorskip("atomrl.moe.batch_invariant_experts")
+    with pytest.raises(ValueError, match="power-of-two"):
+        experts.fused_route(torch.randn(2, 60), 8)
+    with pytest.raises(ValueError, match="power-of-two"):
+        experts.fused_route(torch.randn(2, 64), 6)
+
+
+def test_fp8_moe_pin_hides_the_1stage_table_from_other_threads(monkeypatch):
+    import dataclasses
+    import functools
+    import threading
+    import time
+    import types
+
+    fp8 = pytest.importorskip("atomrl.moe.batch_invariant_fp8_experts")
+    per_1x128, per_token = "per_1x128", "per_token"
+
+    @dataclasses.dataclass
+    class Meta:
+        run_1stage: bool
+        stage1: object
+        ksplit: int
+
+    seen: list[int] = []
+    inside = threading.Event()
+
+    def get_2stage_cfgs(token, model_dim, inter_dim, expert, topk, *rest):
+        if topk == 1:
+            inside.set()
+            time.sleep(0.2)
+        else:
+            seen.append(len(fm.fused_moe_1stage_dict["gfx"]))
+        return Meta(False, functools.partial(print, splitk=4), 4)
+
+    fm = types.ModuleType("aiter.fused_moe")
+    fm.fused_moe_1stage_dict = {"gfx": {(0, per_1x128): "1stage"}}
+    fm.get_2stage_cfgs = get_2stage_cfgs
+    aiter = types.ModuleType("aiter")
+    aiter.fused_moe = fm
+    aiter.QuantType = types.SimpleNamespace(per_1x128=per_1x128)
+    monkeypatch.setitem(sys.modules, "aiter", aiter)
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe", fm)
+    fp8.pin_fp8_moe_dispatch()
+
+    pinned = threading.Thread(
+        target=fm.get_2stage_cfgs, args=(1, 8, 8, 4, 1, 0, 0, 0, per_1x128)
+    )
+    pinned.start()
+    assert inside.wait(5)
+    fm.get_2stage_cfgs(1, 8, 8, 4, 8, 0, 0, 0, per_token)
+    pinned.join()
+    assert seen == [1]
 
 
 def test_aligned_rope_cache_leaves_the_triton_branch(monkeypatch):

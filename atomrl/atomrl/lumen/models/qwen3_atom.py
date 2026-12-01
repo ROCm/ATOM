@@ -39,7 +39,8 @@ from atomrl.lumen.ops.gemm.fp8_dense import fp8_dense
 
 logger = logging.getLogger(__name__)
 
-# (M, N, K, bias, dtype) -> smallest M' >= M whose tuned row is OPUS or splitK <= 1.
+# (M, N, K, bias, dtype) -> smallest M' >= M whose tuned row is OPUS or splitK <= 1,
+# or M itself (with a warning) when none of the next 512 rows is.
 _stable_m_cache: dict[tuple, int] = {}
 
 
@@ -73,13 +74,25 @@ def stable_mm(raw_mm, gemm, x, weight, bias=None, otype=None, out=None):
     stable = _stable_m_cache.get(key)
     if stable is None:
         dtype = str(x.dtype)
-        stable = m
-        for _ in range(512):
+        for stable in range(m, m + 512):
             cfg = get_GEMM_A16W16_config(stable, n, k, bias is not None, dtype, dtype)
             split = cfg.get("splitK") if cfg else None
             if split is None or int(split) <= 1 or cfg.get("libtype") == "opus":
                 break
-            stable += 1
+        else:
+            # Rows of this call may depend on M; ATOMRL_ALIGN_GEMM=rowinv avoids it.
+            logger.warning(
+                "stable_mm: no OPUS or splitK<=1 tuned row in M=[%d, %d) for "
+                "N=%d K=%d %s; running M=%d unpadded, so its rows may not match "
+                "the other side bit for bit",
+                m,
+                m + 512,
+                n,
+                k,
+                dtype,
+                m,
+            )
+            stable = m
         _stable_m_cache[key] = stable
     if stable == m:
         return raw_mm(gemm, x_2d, weight, bias, otype=otype).reshape(
