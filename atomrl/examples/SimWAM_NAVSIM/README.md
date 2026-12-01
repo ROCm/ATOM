@@ -30,6 +30,8 @@ SIMWAM_ROOT=$WORK/src/SimWAM NAVSIM_LOG_PATH=... NAVSIM_SENSOR_BLOBS_PATH=... NA
   python3 tools/make_scene_filter.py --out $WORK/navtrain_pdm_score_below0p9_complete.yaml
 ```
 
+Data and weights may live outside `$WORK`; a symlink from `$WORK` to them does not resolve inside the container, so list their host directories in `EXTRA_MOUNTS` (space-separated) and `launch_container.sh` mounts each read-only at the same path.
+
 `setup_env.sh` installs SimWAM and the trainer packages without touching the image's torch, triton or aiter. It pins DeepSpeed to the 0.19.8 the reference runs used; DeepSpeed is only needed with `SIMWAM_GRPO_MANUAL_DP=0`.
 
 About the scene filter:
@@ -46,6 +48,7 @@ NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_pdm_score_below0
 - `configs/simwam_navsim_grpo.yaml` is passed as Hydra overrides: `task`, `max_steps=20000`, `save_every=1000`, `num_workers=4`, `grpo.eval.num_batches=8`. Extra overrides go after the script.
 - Defaults: bf16, LoRA r=16 on the action expert's q/k/v/o, group size 8, 10 denoising steps of which 3 are stochastic.
 - The task is `navsim_grpo_action_pdm_384x672_flowgrpo_lora`: front camera at 384×672.
+- The first run in a fresh container JIT-compiles AITER's attention forward (`mha_fwd`, about 5 minutes on MI350X); later runs in the same container reuse it.
 - Checkpoints land in `$SIMWAM_ROOT/runs/grpo/.../<RUN_ID>/checkpoints/weights/`, LoRA-merged. Each 1000 steps add about 12 GB of weights plus optimizer state, so put `runs/` on a data disk.
 
 ## Lumen kernels: `LUMEN_ENABLE`
