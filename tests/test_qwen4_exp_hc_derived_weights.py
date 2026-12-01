@@ -7,7 +7,7 @@ import types
 
 import pytest
 import torch
-from conftest import gpu_stack_import
+from aiter_stub import atom_without_aiter
 
 HIDDEN, HC, LOWRANK = 8, 4, 4
 
@@ -17,12 +17,20 @@ def _interleave(w_up, hc):
     return w_up.view(hc, -1, w_up.shape[1]).transpose(0, 1).reshape(w_up.shape)
 
 
+@pytest.fixture(scope="module")
+def impl():
+    with atom_without_aiter() as load:
+        yield types.SimpleNamespace(
+            linear=load("atom.model_ops.linear"),
+            hyperconnection=load("atom.model_ops.qwen4_exp.hyperconnection"),
+        )
+
+
 @pytest.fixture
-def hyperconnection(monkeypatch):
-    linear = gpu_stack_import("atom.model_ops.linear")
-    module = gpu_stack_import("atom.model_ops.qwen4_exp.hyperconnection")
+def hyperconnection(monkeypatch, impl):
+    module = impl.hyperconnection
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
-    monkeypatch.setattr(linear, "get_tp_group", lambda: group)
+    monkeypatch.setattr(impl.linear, "get_tp_group", lambda: group)
     monkeypatch.setattr(module, "get_gfx_runtime", lambda: "gfx1250")
     monkeypatch.setattr(module, "hc_silu_up_mix", lambda *a: None)
     monkeypatch.setattr(module, "hc_interleave_up_weight", _interleave)
