@@ -17,8 +17,9 @@ The GEMM kernel is chosen per output width, so the fp32 accumulation order of
 the concatenated GEMM can differ from a layer's own: bf16 cancellation can drive
 an element to ~1e-5 in a row whose absmax is ~300, so the bound on the same
 input is one bf16 ulp of the ROW absmax, not of each element. Against the
-unfused path the input itself differs where the norm's fp32 reduction order
-moves an E4M3 code one step (`test_gemma_rmsnorm_mxfp8.py`)."""
+unfused path the input itself can differ where the norm's fp32 reduction order
+moves an E4M3 code one step (`test_gemma_rmsnorm_mxfp8.py`); measured on gfx950
+it stays within the same bound (worst 0.25 of a row-absmax ulp)."""
 
 from types import SimpleNamespace
 
@@ -163,7 +164,7 @@ def test_one_gemm_context_kv_writes_each_layers_kv(projs, rows):
         assert i == j
         ulps = _row_ulps(torch.cat([k, v], 1), torch.cat([rk, rv], 1))
         worst = max(worst, float(ulps.max()))
-    assert worst <= 8.0, worst
+    assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
 
 
 class _Proj(nn.Module):
@@ -210,4 +211,4 @@ def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
     # the residual is the norm's bf16 sum, written by both alike
     assert float(_row_ulps(res, ref_res).max()) <= 1.0
     worst = float(_row_ulps(out, ref).max())
-    assert worst <= 8.0, worst
+    assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
