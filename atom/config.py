@@ -2464,6 +2464,12 @@ class Config:
     # (`get_worker_capabilities`), as RLHFModelRunner does: EngineCore asks
     # them once, at startup. Set by AsyncLLMEngine.
     weight_sync_runner: bool = False
+    # Sleep / wake (`AsyncLLMEngine.sleep` / `wake_up`): the serving runner plus
+    # `MemoryManagerMixin` (`SleepModelRunner`), selected below unless
+    # runner_qualname was set. Not the RL runner: no weight sync, and V4.1 mono
+    # decode stays on (`mono/runtime/deployment.py` refuses runners that take
+    # weight updates).
+    enable_sleep_mode: bool = False
     # EPLB master switch + sub-config
     eplb_enable: bool = False
     eplb_config: EPLBConfig = field(default_factory=EPLBConfig)
@@ -2594,6 +2600,22 @@ class Config:
                 "set to the address of the node that runs TP rank 0, and the "
                 "same nonzero --data-parallel-base-port on every node"
             )
+
+    def _select_sleep_runner(self) -> None:
+        """``enable_sleep_mode``: the serving runner with the memory manager. Like
+        RapidServe's, it replaces the default runner only, never one that was
+        asked for."""
+        if not self.enable_sleep_mode:
+            return
+        if self.weight_sync_runner:
+            raise ValueError(
+                "enable_sleep_mode is the serving runner with sleep / wake; weight "
+                "sync needs the RL runner (weight_sync_runner), which has both"
+            )
+        if self.enable_rapidserve:
+            raise ValueError("enable_sleep_mode is not supported with RapidServe")
+        if self.runner_qualname == "atom.model_engine.model_runner.ModelRunner":
+            self.runner_qualname = "atom.rollout.model_runner_ext.SleepModelRunner"
 
     @property
     def capture_sizes(self) -> list[int]:
@@ -2907,6 +2929,8 @@ class Config:
             self.runner_qualname = (
                 "atom.model_engine.model_runner.RapidServeModelRunner"
             )
+
+        self._select_sleep_runner()
 
         assert 1 <= self.tensor_parallel_size <= 8
         self._check_multinode_tp()

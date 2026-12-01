@@ -23,6 +23,22 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 
+class SleepModelRunner(ModelRunner, MemoryManagerMixin):
+    """The serving ModelRunner that can release and resume its memory.
+
+    What `Config.enable_sleep_mode` selects: `AsyncLLMEngine.sleep` / `wake_up` run
+    `release_memory` / `resume_memory` / `clear_kv_cache` on every runner, and those
+    are `MemoryManagerMixin`'s. It is not `RLHFModelRunner`: no weight updater (the
+    mono decode path refuses a runner that has one), no DP isolation (a wake across
+    DP engines needs the real EP / DP groups), no vocabulary mask. A step costs what
+    the base runner's does; the mixin adds methods, not per-step work.
+    """
+
+    def __init__(self, rank: int, config):
+        self._init_memory_manager()
+        super().__init__(rank, config)
+
+
 class RLHFModelRunner(
     ModelRunner,
     WeightUpdaterMixin,

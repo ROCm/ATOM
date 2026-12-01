@@ -299,6 +299,14 @@ fence and the prefix cache as they were when the sync began. Weights a sleep
 discards are not whole either: the engine stays fenced until a sync that
 rewrites every parameter.
 
+Sleep and wake (`release_memory` / `resume_memory` / `clear_kv_cache`) are
+`MemoryManagerMixin`'s, on the runner. `AsyncLLMEngine` injects `RLHFModelRunner`,
+which has them with the weight updater; the default runner has none, so a
+deployment that only wants to sleep and wake sets `enable_sleep_mode`:
+`Config` then selects `SleepModelRunner` (the base `ModelRunner` plus the mixin),
+and `AsyncLLMEngine` injects nothing. That runner has no `update_weights`, so
+V4.1's mono decode (which refuses runners that take weight updates) stays on.
+
 An RDMA stream is decided by the runners. Each waits for every broadcast for
 at most its weight group's ``timeout_s``, and the group is built to abort its
 communicator on a timeout rather than end the process. So a trainer that dies

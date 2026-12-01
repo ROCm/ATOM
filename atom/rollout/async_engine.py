@@ -37,12 +37,15 @@ class AsyncLLMEngine(LLMEngine):
 
     def __init__(self, model, **kwargs):
         # Inject RLHFModelRunner so that EngineCore creates runners with
-        # weight sync + memory lifecycle extensions.
-        kwargs.setdefault(
-            "runner_qualname",
-            "atom.rollout.model_runner_ext.RLHFModelRunner",
-        )
-        kwargs.setdefault("weight_sync_runner", True)
+        # weight sync + memory lifecycle extensions. enable_sleep_mode asks for the
+        # memory lifecycle alone (Config selects `SleepModelRunner`): no weight
+        # sync, and the serving path's mono decode stays on.
+        if not kwargs.get("enable_sleep_mode"):
+            kwargs.setdefault(
+                "runner_qualname",
+                "atom.rollout.model_runner_ext.RLHFModelRunner",
+            )
+            kwargs.setdefault("weight_sync_runner", True)
         super().__init__(model, **kwargs)
 
     def collective_rpc(
