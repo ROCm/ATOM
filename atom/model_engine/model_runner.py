@@ -640,9 +640,11 @@ class tokenIDProcessor:
 
         ``defer_spec_status``: the attention builder advances this step from
         the previous verdict on the device
-        (`AttentionMetadataBuilder.consumes_device_verdict`), so the step is
-        built as if no draft had been rejected (zero counts) and the wait is
-        owed until after the target's launch (`take_deferred_spec_status`).
+        (`AttentionMetadataBuilder.consumes_device_verdict`), or the step is a
+        prefill, which carries no request over and so reads no status before
+        `postprocess`. The step is built as if no draft had been rejected
+        (zero counts) and the wait is owed until after the target's launch
+        (`take_deferred_spec_status`).
         """
         bs = batch.total_seqs_num
         self.batch_info.np[:] = (
@@ -3178,12 +3180,16 @@ class ModelRunner:
         # after the target's launch (`forward`): a pure prefill, or a decode
         # whose builder advances from the previous verdict on the device.
         # Mixed decode rows need the host counts before attention stages their
-        # rolled-back context lengths, even though the mode is prefill.
-        self.spec_status_deferred = (
-            forward_mode.is_prefill and not batch.is_mixed
-        ) or self.attn_metadata_builder.consumes_device_verdict(
+        # rolled-back context lengths, even though the mode is prefill. The
+        # builder is asked every step, a prefill's included: its answer also
+        # records the step, so a later decode knows what forward ran before it
+        # (`DeviceRound.consumes`).
+        consumes_verdict = self.attn_metadata_builder.consumes_device_verdict(
             batch, forward_mode.max_seqlen_q
         )
+        self.spec_status_deferred = (
+            forward_mode.is_prefill and not batch.is_mixed
+        ) or consumes_verdict
         # No GPU consumer runs between these host producers and this
         # upload. Token assembly publishes before launching its kernel.
         input_ids = self.tokenID_processor.prepare_input_ids(
@@ -3776,8 +3782,9 @@ class ModelRunner:
         if spec_decode_metadata is None:
             # The LM head emitted one row per row the step FORWARDED, which a
             # decode keeps at `running_bs` for the draft pass that follows it
-            # (a prefill emits the scheduled requests' last tokens only). Cut to
-            # the scheduled batch here and nowhere else:
+            # (a prefill emits the scheduled requests' last tokens, or one
+            # padding row for a rank with none). Cut to the scheduled batch
+            # here and nowhere else:
             # this is the boundary where a padded forward becomes a
             # per-request result, and everything below counts requests -- the
             # sampler's per-row parameters and the logprob gather both. Cut
@@ -3823,8 +3830,8 @@ class ModelRunner:
             bonus_logits_indices = spec_decode_metadata.bonus_logits_indices
             target_logits_indices = spec_decode_metadata.target_logits_indices
 
+            bonus_logits = None
             if constraints is None:
-                bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
                 target_logits = torch.index_select(logits, 0, target_logits_indices)
             else:
                 bonus_logits, target_logits = constraints.logits, constraints.target
@@ -3833,28 +3840,45 @@ class ModelRunner:
             lossless = _draft_lossless(self)
             if lossless is not None and not all_greedy:
                 ratio = lossless.verify_inputs(bs, temperatures, top_ks, top_ps)
-            target_token_ids = None
+            target_token_ids = bonus_token_ids = None
             # Only exact match on a sampled batch reads the target's own draw.
             if not all_greedy and ratio is None:
-                target_token_ids = self.sampler.sample_verification_tokens(
-                    target_logits,
-                    spec_decode_metadata.cu_num_draft_tokens,
-                    temperatures,
-                    top_ks,
-                    top_ps,
-                    any_greedy=any_greedy,
-                )
+                if (
+                    constraints is None
+                    and target_logits_indices.numel()
+                    and self.sampler.fuses_verify_picks(top_ks, top_ps)
+                ):
+                    # Both picks in one aiter call, on the two calls' own draws.
+                    target_token_ids, bonus_token_ids = self.sampler.verify_picks(
+                        logits,
+                        target_logits_indices,
+                        bonus_logits_indices,
+                        spec_decode_metadata.cu_num_draft_tokens,
+                        temperatures,
+                    )
+                else:
+                    target_token_ids = self.sampler.sample_verification_tokens(
+                        target_logits,
+                        spec_decode_metadata.cu_num_draft_tokens,
+                        temperatures,
+                        top_ks,
+                        top_ps,
+                        any_greedy=any_greedy,
+                    )
                 if target_token_ids.numel() and get_tp_group().world_size > 1:
                     target_token_ids = get_tp_group().broadcast(target_token_ids, src=0)
-            bonus_token_ids = self.sampler(
-                logits=bonus_logits,
-                temperatures=temperatures,
-                top_ks=top_ks,
-                top_ps=top_ps,
-                all_greedy=all_greedy,
-                needs_independent_noise=needs_independent_noise or not all_greedy,
-                any_greedy=any_greedy,
-            )
+            if bonus_token_ids is None:
+                if bonus_logits is None:
+                    bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
+                bonus_token_ids = self.sampler(
+                    logits=bonus_logits,
+                    temperatures=temperatures,
+                    top_ks=top_ks,
+                    top_ps=top_ps,
+                    all_greedy=all_greedy,
+                    needs_independent_noise=needs_independent_noise or not all_greedy,
+                    any_greedy=any_greedy,
+                )
             sampled_tokens, spec_status = self.rejection_sampler.forward(
                 spec_decode_metadata,
                 target_logits,

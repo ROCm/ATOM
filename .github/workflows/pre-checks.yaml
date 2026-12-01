@@ -97,7 +97,10 @@ jobs:
           pip3 install torch --index-url https://download.pytorch.org/whl/cpu
           # Isolate CPU test installation from unrelated repository tags (e.g.
           # lmcache-*). Release and GPU benchmark versions are resolved separately.
-          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+cpu.ci pip3 install -e '.[tracing]'
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+cpu.ci pip3 install -e '.[tracing,grpc]'
+          # The protoc that wrote the committed *_pb2 modules: test_grpc_proto.py
+          # regenerates them and fails on any difference from the protos.
+          pip3 install grpcio-tools==1.78.0
           # requests is imported by tests/ only. datasets>=5.1 stopped pulling it
           # in, and one failed import at collection aborts the whole run.
           pip3 install pytest msgpack quart requests einops
@@ -115,6 +118,13 @@ jobs:
           # A broken install fails here instead of skipping the module.
           python3 -c "import triton"
           python3 -m pytest tests/test_mla_prefill_k_cat.py -q --junitxml=mla-k-copy-report.xml
+      - name: Report unit test durations
+        if: ${{ !cancelled() }}
+        run: |
+          python3 .github/scripts/unit_test_durations.py \
+            unit-report.xml mla-k-copy-report.xml \
+            --out unit-test-durations.txt \
+            --summary "${GITHUB_STEP_SUMMARY}"
       - name: Upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -123,3 +133,4 @@ jobs:
           path: |
             unit-report.xml
             mla-k-copy-report.xml
+            unit-test-durations.txt
