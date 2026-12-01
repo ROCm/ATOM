@@ -26,6 +26,12 @@ to and from it through HIP IPC before it answers each call. What is UMBP's own:
 * No groups: each rank's object of a chunk is put, and evicted, on its own.
 * UMBP has no remove by key: the startup probe's object stays on the server
   until it is evicted.
+
+Kimi-K3 adds its KDA state tier (`K3StateTierWorkerMixin`): one image object
+per boundary and PP stage, moved through image-sized lanes carved from the
+same registered pool (`umbp_store.state_staging_mib`; :mod:`.state`), so the
+worker still registers one region. Each stage puts and gets its images to the
+server its own process connects to.
 """
 
 from __future__ import annotations
@@ -38,6 +44,8 @@ from typing import Any
 import torch
 
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_face import K3StateTierWorkerMixin
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.kv_store import pool as _store_pool
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import probe_key
@@ -57,6 +65,11 @@ from atom.kv_transfer.offload.umbp_store.config import (
     store_namespace,
 )
 from atom.kv_transfer.offload.umbp_store.scheduler import require_monotonic_clock_id
+from atom.kv_transfer.offload.umbp_store.state import (
+    StateStagingPool,
+    UMBPStateCodec,
+    state_namespace,
+)
 
 logger = logging.getLogger("atom")
 
@@ -75,21 +88,31 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
     SETTING_PREFIX = "umbp_store."
 
 
-class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
-    """Dense or M3 PAGE offload worker backed by a UMBP standalone server."""
+class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector):
+    """Dense, M3 PAGE or Kimi-K3 offload worker backed by a UMBP standalone
+    server; for Kimi-K3 it also hosts the KDA state tier (inert otherwise)."""
 
     LABEL = "UMBP offload"
     POOL_CLASS = TransferSlotPool
+    _state_tier_log = "UMBP K3 offload"
     # Copies stage on the forward's stream, the shared layer's default
     # (`STAGES_ON_FORWARD_STREAM`). Not overridden: a model UMBP accepts may
     # run kernels that need every CU co-resident (M3's mono decode does), and
     # a side stream's device-side wait on the producer event can hold a CU
-    # such a kernel waits for.
+    # such a kernel waits for. The state images' copies follow the same rule.
 
     # -- the backend ------------------------------------------------------
     @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         return parse_umbp_store_config(kv_transfer_config)
+
+    @classmethod
+    def _transfer_extra_bytes(cls, config: Any) -> int:
+        """Kimi-K3's state staging lanes, carved from the transfer pool."""
+        if offcfg.select_offload_layout(config) != "kimi_k3":
+            return 0
+        kvc = getattr(config, "kv_transfer_config", {}) or {}
+        return cls._parse_store_config(kvc).state_staging_bytes
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -121,6 +144,73 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
 
     def _store_namespace(self) -> str:
         return store_namespace(self._config, self.chunk_size)
+
+    # -- Kimi-K3's state tier ---------------------------------------------
+    def register_kv_caches(
+        self, kv_caches: dict, transfer_tensors=None, num_blocks: int | None = None
+    ) -> None:
+        super().register_kv_caches(kv_caches, transfer_tensors, num_blocks)
+        if not self._permit_per_request_state:
+            return
+        try:
+            self._build_state_tier(transfer_tensors)
+            if self._state_tier is None:
+                raise RuntimeError(
+                    "the UMBP offload stores Kimi-K3's MLA rows only beside its "
+                    "KDA state tier, and this stage built none (see the warning "
+                    "above)"
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def _state_tier_rank_world(self) -> tuple[int, int]:
+        # The KV leg's worker id: images and chunks of one stage share it.
+        return self._rank, self._world
+
+    def _state_abandon_window_s(self) -> float:
+        return self._store_cfg.save_abandon_timeout_s
+
+    def _make_state_tier(self, codec) -> StateOffloadTier:
+        return StateOffloadTier(codec, thread_name_prefix="umbp-state")
+
+    def _make_state_codec(self, backend, spec, entry_bytes: int, rank: int, world: int):
+        """Lanes carved from the registered pool, the codec over them, and one
+        image's round trip through the server before the tier goes up."""
+        staging = StateStagingPool(
+            self._pool.extra_view(),
+            entry_bytes,
+            setting=f"{KEY_PREFIX}state_staging_mib",
+        )
+        self._pool.add_extra_user(staging)
+        codec = UMBPStateCodec(
+            backend,
+            staging,
+            self,
+            namespace=state_namespace(self._namespace, spec.layout_id),
+            rank=rank,
+            world=world,
+            image_bytes=entry_bytes,
+            stream_provider=lambda: self._forward_stream,
+            read_window_s=self._source_read_window_s,
+        )
+        codec.probe(
+            self._store_cfg.startup_timeout_ms / 1000.0, _PROBE_RETRY_INTERVAL_S
+        )
+        return codec
+
+    def _log_state_tier_up(self, codec, entry_bytes: int, rank: int, layout_id: str):
+        logger.info(
+            "%s: state tier up, image=%.2f MiB rank=%d world=%d lanes=%d "
+            "state_namespace=%s layout=%s",
+            self._state_tier_log,
+            entry_bytes / (1 << 20),
+            rank,
+            self._world,
+            codec._staging.capacity,
+            codec.namespace,
+            layout_id,
+        )
 
     def _select_endpoint(self, device: torch.device) -> str:
         """The server's address: one per node, whatever the GPU."""

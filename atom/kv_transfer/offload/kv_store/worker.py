@@ -371,19 +371,29 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     # -- sizing and lifecycle --------------------------------------------
     @classmethod
+    def _transfer_extra_bytes(cls, config: Any) -> int:
+        """Bytes the transfer pool carves past its slots for the backend's own
+        transfers (`TransferSlotPool.extra_view`), registered with them."""
+        return 0
+
+    @classmethod
     def kv_budget_reserve_bytes(cls, config: Any) -> int:
         """HBM this worker allocates once the KV cache is sized.
 
-        The transfer slot pool, which `register_kv_caches` allocates, and a
-        staging buffer per save and load thread (the widths
-        `_init_worker_common` gives the executors), each at most
+        The transfer slot pool, which `register_kv_caches` allocates (its
+        extra region included), and a staging buffer per save and load thread
+        (the widths `_init_worker_common` gives the executors), each at most
         `_staging_buffer_bound`.
         """
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
         threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
         return (
-            pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
+            pool_allocation_bytes(
+                cfg.save_pool_bytes,
+                cfg.load_pool_bytes,
+                cls._transfer_extra_bytes(config),
+            )
             + threads * _staging_buffer_bound()
         )
 
@@ -486,6 +496,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 save_bytes=cfg.save_pool_bytes,
                 load_bytes=cfg.load_pool_bytes,
                 client=client,
+                extra_bytes=self._transfer_extra_bytes(self._config),
             )
             self._probe_store(client, pool, namespace, rank)
             marked = self._store_marked(client, endpoint)

@@ -96,6 +96,16 @@ class UMBPStoreOffloadConfig:
     # long a confirmed image is trusted without a touch
     # (`state_tier_verified_for_s`).
     state_budget_gib: float = 128.0
+    # Kimi-K3 only: MiB of the transfer pool's registered memory carved into
+    # image-sized staging lanes (`StateStagingPool`), which every state image
+    # passes through on its way to and from the server. At least two lanes
+    # (one store, one load) must fit the stage's image: 80 MiB holds two of
+    # the largest K3 PP8 image (36.6 MB).
+    state_staging_mib: int = 80
+
+    @property
+    def state_staging_bytes(self) -> int:
+        return self.state_staging_mib * _MIB
 
     @property
     def load_pool_bytes(self) -> int:
@@ -206,6 +216,11 @@ def parse_umbp_store_config(
             minimum=0,
         ),
         state_budget_gib=state_budget_gib(kv_transfer_config),
+        state_staging_mib=offcfg._strict_integer(
+            f"{KEY_PREFIX}state_staging_mib",
+            values.get("state_staging_mib", 80),
+            minimum=1,
+        ),
     )
 
 

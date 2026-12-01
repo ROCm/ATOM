@@ -73,14 +73,17 @@ def _round_up(value: int, multiple: int) -> int:
     return -(-int(value) // multiple) * multiple
 
 
-def pool_allocation_bytes(save_bytes: int, load_bytes: int) -> int:
+def pool_allocation_bytes(
+    save_bytes: int, load_bytes: int, extra_bytes: int = 0
+) -> int:
     """The GPU bytes a pool of these regions allocates, whatever its chunk size.
 
-    Both regions whole, and room to put the base on a huge page. The worker
-    reserves exactly this from the KV budget before the KV cache is sized,
-    when no chunk size is known yet (``kv_budget_reserve_bytes``).
+    Both regions whole, the extra region (`TransferSlotPool.extra_view`) and
+    room to put the base on a huge page. The worker reserves exactly this from
+    the KV budget before the KV cache is sized, when no chunk size is known yet
+    (``kv_budget_reserve_bytes``).
     """
-    return int(save_bytes) + int(load_bytes) + _BASE_ALIGN
+    return int(save_bytes) + int(load_bytes) + int(extra_bytes) + _BASE_ALIGN
 
 
 class TransferSlotPool:
@@ -105,6 +108,7 @@ class TransferSlotPool:
         save_bytes: int,
         load_bytes: int,
         client: Any,
+        extra_bytes: int = 0,
     ) -> None:
         self.device = torch.device(device)
         self.chunk_bytes = int(chunk_bytes)
@@ -125,17 +129,27 @@ class TransferSlotPool:
                     f"(slot stride {self.slot_stride})"
                 )
         self._capacity = capacity
-        self.nbytes = (capacity["save"] + capacity["load"]) * self.slot_stride
-        # The slots use `nbytes` of it; the rest of a region short of a whole
-        # slot stays unused.
+        slot_bytes = (capacity["save"] + capacity["load"]) * self.slot_stride
+        # Past the slots, page-aligned: memory a backend carves for transfers
+        # of its own (UMBP's state images), registered with the slots in one
+        # call -- a client that deregisters every region at once is then
+        # never left with one region it must keep and one it may drop.
+        self.extra_bytes = (int(extra_bytes) // _SLOT_ALIGN) * _SLOT_ALIGN
+        self.nbytes = slot_bytes + self.extra_bytes
+        # The slots and the extra region use `nbytes` of it; the rest of a
+        # region short of a whole slot stays unused.
         backing = torch.empty(
-            (pool_allocation_bytes(save_bytes, load_bytes),),
+            (pool_allocation_bytes(save_bytes, load_bytes, self.extra_bytes),),
             dtype=torch.uint8,
             device=self.device,
         )
         offset = (-int(backing.data_ptr())) % _BASE_ALIGN
         self._backing = backing
         self._buffer = backing[offset : offset + self.nbytes]
+        self._extra = self._buffer[slot_bytes:] if self.extra_bytes else None
+        # Users of the extra region asked at `close` whether a transfer may
+        # still reach it (`unsettled()`), as a leased slot is.
+        self._extra_users: list[Any] = []
         self.base_ptr = int(self._buffer.data_ptr())
         # Register before any slot is handed out: a put from an unregistered
         # address fails every time.
@@ -161,6 +175,22 @@ class TransferSlotPool:
     def holding(self) -> threading.Condition:
         """The pool's lock, re-entrant: no slot is acquired while it is held."""
         return self._cond
+
+    def extra_view(self) -> torch.Tensor:
+        """The extra region: ``extra_bytes``, page-aligned, registered with
+        the slots. Whoever carves it reports in through `add_extra_user`.
+
+        Raises:
+            ValueError: The pool was built without an extra region.
+        """
+        if self._extra is None:
+            raise ValueError(f"{self.LABEL}: the transfer pool has no extra region")
+        return self._extra
+
+    def add_extra_user(self, user: Any) -> None:
+        """`close` asks ``user.unsettled()`` whether a transfer may still
+        reach the extra region, and keeps the memory if one may."""
+        self._extra_users.append(user)
 
     # -- geometry ----------------------------------------------------------
     def capacity(self, region: str) -> int:
@@ -341,16 +371,19 @@ class TransferSlotPool:
             )
             quarantined = sum(self._quarantined.values())
             self._cond.notify_all()
+        extra_unsettled = sum(1 for user in self._extra_users if user.unsettled())
         try:
-            if leased or quarantined:
+            if leased or quarantined or extra_unsettled:
                 _UNSETTLED_ALLOCATIONS.append(self._backing)
                 logger.warning(
                     "%s: closing the transfer pool with %d "
-                    "quarantined and %d leased slot(s); its %d bytes stay "
-                    "registered and allocated for the life of the process",
+                    "quarantined and %d leased slot(s) and %d unsettled user(s) "
+                    "of its extra region; its %d bytes stay registered and "
+                    "allocated for the life of the process",
                     self.LABEL,
                     quarantined,
                     leased,
+                    extra_unsettled,
                     self.nbytes,
                 )
             else:
@@ -359,6 +392,8 @@ class TransferSlotPool:
             self._slots = {region: [] for region in REGIONS}
             self._free = {region: deque() for region in REGIONS}
             self._buffer = None
+            self._extra = None
+            self._extra_users = []
             self._backing = None
 
     def _region(self, region: str) -> str:
