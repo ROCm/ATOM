@@ -2680,7 +2680,7 @@ def test_rows_past_scheduled_bs_are_described_as_pad(monkeypatch):
     monkeypatch.setattr(
         type(p),
         "_build_paged_block_metadata",
-        lambda self, fc, md, pos, *, scheduled_bs, max_seqlen_k: seen.update(
+        lambda self, fc, md, pos, *, scheduled_bs, max_seqlen_k, stage=None: seen.update(
             described_bs=scheduled_bs, rows=pos.shape[0]
         ),
         raising=False,
