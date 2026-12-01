@@ -124,8 +124,8 @@ ingress in front of the router). PR states are as of 2026-11-30.
 | PR | What it does | State | Side | As measured (tree `de7d8ec1c`) | How to configure now | Points that used it | Notes |
 |---|---|---|---|---|---|---|---|
 | [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
-| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Negotiated early handoff: D allocates and pulls KV while P computes; the router keeps P charged until prefill ends | merged 2026-11-30 | P, router | `ATOM_PD_EARLY_HANDOFF=1` was explicit in the frozen measured tree; the c1280 points used `0`. | Main includes #3773, with default `0` and the historical dispatch-time answer. #3976 changes the answer to source allocation at scheduling time and defaults to `1`; `ATOM_PD_EARLY_HANDOFF=0` on P disables it. On atomesh, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` disables negotiation; otherwise the router asks per request. | all (c1-c768); c1280 used `0` | The measured revision had a retired-source leak and released P's router load charge too early. Merged #3773 aborts retired sources and releases worker resources, and keeps the prefill load guard until line 2. Unsupported pairs retain the legacy relay. These lifecycle fixes do not retroactively change the historical measurements. |
-| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P commits the first prefill batch after source allocation | open, based on main after #3773 | P | Not included in the frozen ladder measurements. | Defaults `ATOM_PD_EARLY_HANDOFF` to `1`; `0` disables it. An unallocated, not-yet-answered request that queues or is refused admission is not answered or registered, reserves nothing on D and starts neither deadline. An already answered allocation that is rolled back remains registered and timed while it queues again, because D may already have reserved it; it is not answered again. The diagnostic SPECULATIVE switch has been removed. | No new ladder performance point claimed. | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup). Final-code C1024 cold-start, timed-window and drain validation is reported separately; old warmup-only records are not a steady-state performance result. |
+| [#3773](https://github.com/ROCm/ATOM/pull/3773) | Negotiated early handoff: D allocates and pulls KV while P computes; the router keeps P charged until prefill ends | merged 2026-11-30 | P, router | `ATOM_PD_EARLY_HANDOFF=1` was explicit in the frozen measured tree; the c1280 points used `0`. | Main includes #3773, with default `0` and the historical dispatch-time answer. #3976 changes the answer to the first positive prefill commit after source allocation and defaults to `1`; `ATOM_PD_EARLY_HANDOFF=0` on P disables it. On atomesh, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` disables negotiation; otherwise the router asks per request. | all (c1-c768); c1280 used `0` | The measured revision had a retired-source leak and released P's router load charge too early. Merged #3773 aborts retired sources and releases worker resources, and keeps the prefill load guard until line 2. Unsupported pairs retain the legacy relay. These lifecycle fixes do not retroactively change the historical measurements. |
+| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P commits the first prefill batch after source allocation | open, based on main after #3773 | P | Not included in the frozen ladder measurements. | Defaults `ATOM_PD_EARLY_HANDOFF` to `1`; `0` disables it. An unallocated, not-yet-answered request that queues or is refused admission is not answered or registered, reserves nothing on D and starts neither deadline. A committed answer is immediately dispatched; only a still-unanswered allocation may be taken back, with no external notice or deadline. Legacy router-chunked requests retain their D-first registration. The diagnostic SPECULATIVE switch has been removed. | No new ladder performance point claimed. | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup). Final-code C1024 cold-start, timed-window and drain validation is reported separately; old warmup-only records are not a steady-state performance result. |
 | [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all (c1-c768) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
 | [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all (c1-c768) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
 | [#3873](https://github.com/ROCm/ATOM/pull/3873) | Late KV params on D: D accepts the chat request first and P's `kv_transfer_params` afterwards, on `/v1/pd/late_kv/chat/completions` | merged 2026-11-26 | D | Not in the tree and not used. | `ATOM_PD_LATE_KV=1` on D. The default is `0`, under which the route answers 404. | none | Use together with #3874. |
@@ -184,10 +184,10 @@ they were not part of the measured points.
   allocation, with default `1`. Unallocated, not-yet-answered requests
   that queue or are refused stay unanswered and untimed. Store-only allocations
   may register their owned source internally with P's worker, but notify D
-  only when the first positive prefill batch is committed. If an answered
-  allocation is rolled back before dispatch, the request can queue again;
-  it remains registered with its admission deadline running because D may
-  already have reserved it, and it is not answered a second time.
+  only when the first positive prefill batch is committed. A committed answer
+  is immediately dispatched. A still-unanswered allocation may be taken back
+  without a notice or deadline; legacy router-chunked requests retain their
+  D-first registration.
   `ATOM_PD_EARLY_HANDOFF=0` remains the opt-out;
   the diagnostic `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` switch is removed.
   Existing ladder commands retain their measured settings. Final-code C1024
@@ -2643,7 +2643,7 @@ The two-node 1P1D AgentX ladder (c1-c768, P DEP4 + D TP8 Mono or D DEP8,
 | 5 | Store | Mooncake Store on the same host as P/D (optional) | About -2%, within noise. A remote Store works the same way. |
 | 6 | D | `--moe-backend mega` (E19 = E14a + items 6 and 7) | ITL fell from 6.37 to 5.88 ms on Host A, and throughput rose to 7,572 tok/s. |
 | 7 | P | `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20` (needs ATOM #3772) | The first forward waits up to 20 ms for a Store load already in flight, instead of recomputing the prefix. |
-| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | The measured revision answered at dispatch; merged #3773 preserves P's load guard until prefill ends, and #3976 moves the answer to source allocation at scheduling. D then allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On main the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
+| 8 | P | `ATOM_PD_EARLY_HANDOFF=1` (needs ATOM #3773) | The measured revision answered at dispatch; merged #3773 preserves P's load guard until prefill ends, and #3976 moves the answer to the first positive prefill commit after source allocation. D then allocates and pulls KV while P computes. Time from P finish to first token fell from 0.309 to 0.136 s. Measured with a single P instance. On main the router keeps P charged until P's prefill ends, so several P instances are balanced by their in-flight prefills (covered by router tests, not measured here; see [Caveats](#caveats)). |
 | 9 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1` (ATOM #3777, merged; on by default on a P/D prefill on main) | A DP rank whose only work is waiting on a Store lookup or load, or on a KV send, no longer forces the group into dummy forwards. Outside the arrival burst, P queueing fell from about 0.22 s to 0.083 s. Ignored while the prefill delayer is on. |
 | 10 | D | `--cudagraph-capture-sizes '[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64,96,128]'` | D runs batch 15-20 per rank at C256. The old 16→24 step padded those batches. In a same-host A/B, a step at batch 17 was 2.67 ms faster and at batch 19 2.49 ms faster. Batches 16 and 24 changed by ±0.15 ms. Startup time and cudagraph memory (1.53 GB) were unchanged. |
 
@@ -2707,8 +2707,8 @@ for their current defaults):
 4. **ATOM [#3773](https://github.com/ROCm/ATOM/pull/3773)** (merged):
    `ATOM_PD_EARLY_HANDOFF`, default `0` on main with #3773. The main-based
    follow-up [#3976](https://github.com/ROCm/ATOM/pull/3976) defaults it to `1`
-   and answers only when P allocates the source for its first scheduled
-   prefill. Set `ATOM_PD_EARLY_HANDOFF=0` to opt out. It is negotiated per (P, D) pair: P offers it only
+   and answers only when P commits the first positive prefill work after
+   source allocation. Set `ATOM_PD_EARLY_HANDOFF=0` to opt out. It is negotiated per (P, D) pair: P offers it only
    with single-node DP and without router-chunked mode, the router asks for
    it only when D can take the chunked receive, and every other pair keeps
    the legacy relay.
@@ -2932,8 +2932,8 @@ included, until P reports the prefill's end (line 2 of its answer), so the
 choice between several P instances sees the prefills still running. Router
 tests cover this; no multi-P run with early handoff on has been made with
 this recipe. On main with #3773 it is off by default; #3976 is based on
-main and defaults it on, answering only when P allocates the first scheduled
-prefill's source. The frozen measurements retain their original settings. `ATOM_PD_EARLY_HANDOFF=0`
+main and defaults it on, answering only at the first positive prefill commit
+after source allocation. The frozen measurements retain their original settings. `ATOM_PD_EARLY_HANDOFF=0`
 on P turns it off.
 
 ### 4. Router and encoding ingress
@@ -3168,10 +3168,4 @@ validation. The historical measurements above remain unchanged.
   error-free dispatch.
 - Tracked production sources were verified unchanged before/after the run;
   the deployment mount was writable, not an immutable/read-only mount. Models
-  and Store were stopped, then exact lease `Lee0590` (g10 GPUs 0-5) was released.
-
-Source, records, owner samples, logs and release receipt are retained at
-`/share_nfs/models/lirzhang-codex-pr3976-fix-20261201/run-g10-ba3c7f0b-r5`.
-Independent audits include `R5-CLIENT-RECORDS-AUDIT.json`,
-`R5-FINAL-CLIENT-DRAIN-AUDIT.json`, `R5-SAMPLE-AUDIT.json`,
-`R5-ROUTER-ERROR-AUDIT.json` and `R5-SOURCE-FREEZE-AUDIT.json`.
+  and Store were stopped after validation.
