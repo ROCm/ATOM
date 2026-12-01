@@ -127,7 +127,9 @@ def markov_chain_bs1(base, ids, w1, w2) -> "torch.Tensor | None":
         return None
     st = _DeviceState(
         op.markov_argmax_chain_workspace(MAX_STEPS, dev),
-        torch.zeros(1, dtype=torch.int32, pin_memory=True),
+        # device="cpu": warmup can run under a GPU default device, where an
+        # unqualified pin_memory=True allocates on the GPU and fails.
+        torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
         torch.cuda.Event(),
     )
     try:

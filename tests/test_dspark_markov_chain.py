@@ -18,8 +18,27 @@ from atom.model_ops import dspark_markov_chain as chain
 V, K = 64, 7
 
 
-def _args(bs=1, k=K, dtype=torch.bfloat16, rank=chain.RANK):
-    base = torch.zeros(bs, k, V, dtype=dtype)
+class _GpuBlock:
+    """A [bs, K, V] logits block that says it is on a GPU: enough for the
+    guards on a host without one."""
+
+    device = torch.device("cuda", 0)
+
+    def __init__(self, bs=1, k=K, dtype=torch.bfloat16):
+        self.shape, self.dtype = (bs, k, V), dtype
+
+    def dim(self):
+        return 3
+
+    def stride(self, dim):
+        return 1
+
+    def __getitem__(self, row):
+        return self
+
+
+def _args(bs=1, k=K, dtype=torch.bfloat16, rank=chain.RANK, gpu=True):
+    base = _GpuBlock(bs, k, dtype) if gpu else torch.zeros(bs, k, V, dtype=dtype)
     ids = torch.zeros(bs, k + 1, dtype=torch.int32)
     w = torch.zeros(V, rank, dtype=torch.bfloat16)
     return base, ids, w, w.clone()
@@ -28,7 +47,8 @@ def _args(bs=1, k=K, dtype=torch.bfloat16, rank=chain.RANK):
 @pytest.mark.parametrize(
     "args",
     [
-        _args(),  # CPU tensors: not a gfx1250 device
+        _args(gpu=False),  # CPU tensors: not a gfx1250 device
+        # The rest say they are on a GPU, so each is declined by its own check.
         _args(bs=2),  # two requests
         _args(k=chain.MAX_STEPS + 1),  # more steps than the launch holds
         _args(dtype=torch.float32),  # fp32 logits
@@ -49,22 +69,6 @@ def test_an_aiter_without_the_op_keeps_the_two_stage_path(monkeypatch):
     monkeypatch.setitem(sys.modules, "aiter.ops.markov_argmax_chain", None)
     monkeypatch.setattr(chain, "_op", chain._UNSET)
     assert chain._aiter_op() is None
-
-
-class _GpuBlock:
-    """A [1, K, V] bf16 block that says it is on a GPU: enough for the guard
-    on a host without one."""
-
-    dtype, shape, device = torch.bfloat16, (1, K, V), torch.device("cuda", 0)
-
-    def dim(self):
-        return 3
-
-    def stride(self, dim):
-        return 1
-
-    def __getitem__(self, row):
-        return self
 
 
 @pytest.mark.parametrize("switch, served", [(None, True), ("1", True), ("0", False)])
