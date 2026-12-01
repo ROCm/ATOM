@@ -40,6 +40,7 @@ Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Ben
 | c1024 | R6 | P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92, D 96 seqs | 1,312 s | 1,080 | 611 | 21.3 | 22.3 | 3.89 / 8.80 s | 30.7 / 44.9 ms | true |
 | c1024 | R4 | the script before this update | 1,354 s | 1,008 | 534 | 19.4 | 31.4 | 11.14 / 14.66 s | 24.1 / 31.8 ms | true |
 | c192 | R5b | DSpark k=6, P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92 | 2,030 s | 424 | 230 | 48.2 | 38.7 | 1.14 / 1.82 s | 16.9 / 25.9 ms | false |
+| c192 | R9c | R5b + DSpark k=7 + D lossless sampling + block verify (short run, 1×613) | 593 s | 438 | 218 | 64.7 | 61.8 | 1.14 / 1.80 s | 11.8 / 16.2 ms | false |
 
 - All runs passed GSM8K (0.961-0.969), the multi-turn check and the 64-way acceptance probe, with 0 failed turns. R4 / R6 inline accuracy: 66.1% / 65.2%.
 - **R4 → R6 (c1024).** R4 was bound by P's admission, not P's compute:
@@ -61,6 +62,13 @@ Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Ben
 - **c192.** Steady state is ~490 tok/s/GPU at ITL 15-21 ms (it rises with the context), and P is mostly idle.
   - The false-mode tail weighs on the window number: the last window turn finished 255 s after the stop.
   - DSpark k=6 gives 2.9-3.0 tokens per forward (acceptance 0.31-0.33).
+- **R5b → R9c (c192): lossless speculative sampling.**
+  - R9c adds DSpark k=7, D `ATOM_SPEC_LOSSLESS_SAMPLING=1`, and block verify for the K3 draft (Sun et al. 2024;
+    `KimiK3DSpark.lossless_block_verify`, set on this branch; it applies only once lossless sampling arms).
+  - At the same load and the same minutes of the run: tokens per forward 2.94 → 3.52 (+20%), D step +4%, ITL 14.2 →
+    12.3 ms (−13%), D tok/s/GPU +10.5%. P(accepted ≥ 1) went from 0.683 to 0.777.
+  - ~85% of the gain is the lossless rule at positions 1-6; the 7th position adds the rest.
+  - R9c's window (593 s) is too short to compare with R5b's window numbers. A full-length c192 run is still to do.
 
 Older numbers, **old debug method** (the whole window of a 1226 / 613-trajectory run, 270 s at c1024, 194 s at c512;
 not comparable with the table above):
@@ -178,6 +186,8 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_GMU   D's --gpu-memory-utilization (default 0.93)
 #   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
 #   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 128, #632; 0 = off)
+#   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
+#              draft with exact-match acceptance (default 1 at c192, else 0; P, a producer, ignores it)
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
@@ -220,7 +230,7 @@ export ATOM_MONO_ENABLE=0 ATOM_PROFILER_TIMEOUT=3600 ROCPROFILER_REGISTER_FORCE_
 export TIKTOKEN_CACHE_DIR=
 # --- both ends: DSpark k=4 with ReplaySSM (one KDA state slot per request), KDA state in fp16
 export ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp16
-DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 6 || echo 4)}   # c192 (12-01): k=6 439 tok/s/GPU vs k=4 383
+DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 7 || echo 4)}   # c192: k=7 is the draft's trained block size
 SPEC=(--method dspark --draft-model /models/Kimi-K3-DSpark --num-speculative-tokens "$DSPARK_K")
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
@@ -284,6 +294,9 @@ D)
   # The default-on PrefillDelayer deadlocks DP8 EP8 on main-based ATOM (#722): ranks block in different collectives
   export ATOM_ENABLE_PREFILL_DELAYER=0
   export ATOM_DP_SESSION_AFFINITY=1 ATOM_LOADER_NUM_THREADS=2
+  # At temperature 1.0 a greedy draft is accepted only when the target samples its argmax; lossless sampling draws the
+  # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
+  [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
@@ -473,7 +486,8 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D `--gpu-memory-utilization` | 0.93 | 0.93 | 0.93 |
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
 | P KDA transfer slots (`state_transfer_slots`) | 128 | 128 | 128 |
-| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 6 |
+| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
+| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (to test) | off (to test) | on |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
 | P checkpoint store | 1600 images per stage | same | same |
 | P kernel switches (`AITER_SITUV2_A4W4`, `AITER_FLYDSL_STAGE2_FP8`) | on | on | on |
@@ -560,6 +574,13 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
     full (no KDA checkpoint on D), and EP stalls the other ranks: step 90 → 160-210 ms, throughput halved.
   - Keep `--max-num-seqs` below the KV wall (80 with gpu-mem 0.93 at c1024). The real fix, KV-aware admission and
     re-pulling from P instead of re-prefilling, is #864.
+- **Lossless speculative sampling is off by default** (`ATOM_SPEC_LOSSLESS_SAMPLING`).
+  - Without it, DSpark at temperature 1.0 drafts the argmax and accepts only when the target samples the same token, so
+    a position is accepted with probability p(argmax).
+  - With it, the draft samples from q and the verify accepts by min(1, p/q), resampling from max(0, p − q). The output is
+    the same distribution and the acceptance is 1 − TV(p, q). The Inferact draft is distribution-distilled, so q ≈ p.
+  - The K3 draft verifies its sampled drafts as one block (`lossless_block_verify`), as the DeepSeek-V4.1 draft does.
+  - On at c192 here. At c1024 it is untested: check D's KV and step time at 80 seqs.
 - **D's single API process saturates at c1024.** It reads, templates, tokenizes and streams every request: `/health`
   took 3.8 s, and every hand-off waited for it, which held P's KDA slots. `--api-server-count 4` cut `/health` to 1-2 ms.
 - **P's KV pool (~40M tokens) is enough for ~20-30-min windows** (P's prefix hit stayed 96-97% to the end), but not
