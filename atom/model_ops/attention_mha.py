@@ -2012,12 +2012,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
         """Whether this decode step lets the NVFP4 attention select the top-16 itself:
-        an NVFP4 KV cache with a one-GPU NVFP4 index, at a row count aiter's
-        ``decode_select_supported`` admits (it also enforces topk == 16). Anything
-        else keeps scorer + selector.
+        an NVFP4 KV cache with a one-GPU NVFP4 index and a non-empty context, at a row
+        count aiter's ``decode_select_supported`` admits (it also enforces topk == 16).
+        Anything else keeps scorer + selector, which also serves an all-empty step
+        (an idle DP rank's eager decode has ``max_seq_len == 0``; the fused route needs
+        a positive ``index_max_seq_len``).
         """
         if (
             self.kv_cache_dtype != "nvfp4"
+            or sparse_metadata.max_seq_len <= 0
             or self.indexer_cp_group is not None
             or self.index_cache_dtype not in FP4_CACHE_DTYPES
             or sparse_metadata.index_scorer is None

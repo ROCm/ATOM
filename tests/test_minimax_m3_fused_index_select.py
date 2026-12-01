@@ -37,9 +37,10 @@ def _impl(**kw):
     return SimpleNamespace(**base)
 
 
-def _md(nvfp4=True, scorer=True):
+def _md(nvfp4=True, scorer=True, max_seq_len=1000):
     return SimpleNamespace(
-        index_scorer=SimpleNamespace(nvfp4=nvfp4) if scorer else None
+        index_scorer=SimpleNamespace(nvfp4=nvfp4) if scorer else None,
+        max_seq_len=max_seq_len,
     )
 
 
@@ -67,6 +68,7 @@ def test_taken(aiter_with_select, m):
         ({"topk": 8}, {}, 64),
         ({}, {"nvfp4": False}, 64),
         ({}, {"scorer": False}, 64),
+        ({}, {"max_seq_len": 0}, 64),  # an idle DP rank's eager decode
         ({}, {}, 512),
     ],
 )
