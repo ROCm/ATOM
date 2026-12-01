@@ -37,6 +37,7 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store import pool as _store_pool
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import probe_key
@@ -98,11 +99,18 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
     def _require_monotonic_clock_id() -> str:
         return require_monotonic_clock_id()
 
+    @property
+    def _permit_per_request_state(self) -> bool:
+        """Kimi-K3's KDA state is skipped by its row codec: the state tier
+        moves it. Every other layout refuses per-request state."""
+        return offcfg.select_offload_layout(self._config) == "kimi_k3"
+
     def _build_codec(
         self, kv_caches: Any, transfer_tensors: Any, num_blocks: int | None
     ) -> Any:
-        # The dense codec reads kv_caches; the M3 codec the PAGE region map,
-        # which is where the NSA index cache is published.
+        # The dense codec reads kv_caches (Kimi-K3's MLA rows too); the M3
+        # codec the PAGE region map, which is where the NSA index cache is
+        # published.
         return UMBP_LAYOUTS.build_codec(
             self._config,
             kv_caches,

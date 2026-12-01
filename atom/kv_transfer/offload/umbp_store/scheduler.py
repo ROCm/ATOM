@@ -26,6 +26,9 @@ from typing import Any
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import validated_kv_role
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_face import (
+    K3StateTierSchedulerMixin,
+)
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.scheduler import (
@@ -704,15 +707,65 @@ class UMBPLazyStoreScheduler(LazySaveSchedulerMixin, UMBPStoreOffloadScheduler):
         )
 
 
+class _UMBPKimiK3(K3StateTierSchedulerMixin):
+    """What Kimi-K3 adds to either UMBP scheduler: the KDA state tier's face.
+
+    K3's MLA rows resume a prefix only beside the KDA state at its boundary,
+    so a K3 request loads KV only at a boundary `BlockManager` picked for both
+    legs (`_decide_load_after_alloc` clamps the KV leg to it and refuses any
+    other), and its images move through the state face's queues and channels.
+    """
+
+    def __init__(self, config: Any) -> None:
+        super().__init__(config)
+        self._init_state_tier_scheduler()
+
+
+class UMBPK3StoreScheduler(_UMBPKimiK3, UMBPStoreOffloadScheduler):
+    """Kimi-K3 on UMBP, ``save_policy: eager``: every computed prompt chunk's
+    MLA rows are put after its prefill."""
+
+
+class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
+    """Kimi-K3 on UMBP, ``save_policy: lazy``: MLA rows are put when HBM is
+    about to evict their blocks."""
+
+    def _tier_lookup_start(self, seq: Any) -> int:
+        """Past the KV-resident prefix, not past the last resumable rung.
+
+        The tier holds what HBM evicted. For a K3 request the HBM hit the probe
+        reports is the gated one -- the last block boundary whose KDA state
+        some tier can produce -- which may sit well below the blocks whose KV
+        HBM still holds (the compressed hit `_evaluate` recorded on the same
+        probe). A lookup from the gated hit would start inside HBM, find
+        nothing there in the tier and end, and no joint boundary past the HBM
+        prefix could ever be found. A rung between the two is no loss: the
+        gated hit is already the rightmost one either tier can produce.
+        """
+        start = int(super()._tier_lookup_start(seq))
+        if getattr(seq, "has_per_req_cache", False):
+            compressed = int(getattr(seq, "num_compressed_hit_blocks", 0) or 0)
+            block_tokens = int(
+                getattr(self._block_manager, "hash_block_size", 0)
+                or self.virtual_block_size
+            )
+            start = max(start, compressed * block_tokens)
+        return start
+
+
 def make_umbp_store_scheduler(config: Any) -> UMBPStoreOffloadScheduler:
-    """The scheduler half of ``umbp_store`` for its ``save_policy``."""
+    """The scheduler half of ``umbp_store`` for its ``save_policy``, and for
+    Kimi-K3 the one that hosts its KDA state tier."""
     cfg = parse_umbp_store_config(config.kv_transfer_config or {})
+    k3 = offcfg.select_offload_layout(config) == "kimi_k3"
     if cfg.save_policy == "lazy":
-        return UMBPLazyStoreScheduler(config)
-    return UMBPStoreOffloadScheduler(config)
+        return (UMBPK3LazyStoreScheduler if k3 else UMBPLazyStoreScheduler)(config)
+    return (UMBPK3StoreScheduler if k3 else UMBPStoreOffloadScheduler)(config)
 
 
 __all__ = [
+    "UMBPK3LazyStoreScheduler",
+    "UMBPK3StoreScheduler",
     "UMBPLazyStoreScheduler",
     "UMBPStoreOffloadScheduler",
     "make_umbp_store_scheduler",

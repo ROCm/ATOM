@@ -10,10 +10,11 @@ top-level transfer config when it has none -- under keys prefixed
 sides agree on the chunk size and on the server they address. No environment
 variable is read.
 
-Also what the server holds: the layouts this connector moves (dense and M3
-complete PAGEs; ``UMBP_LAYOUTS``) and the key namespace, the store-agnostic one
-of :mod:`atom.kv_transfer.offload.kv_store.keys` under UMBP's own prefix, so
-no key of this connector is ever a Mooncake Store key.
+Also what the server holds: the layouts this connector moves (dense, M3
+complete PAGEs, and Kimi-K3's MLA rows beside its KDA state tier;
+``UMBP_LAYOUTS``) and the key namespace, the store-agnostic one of
+:mod:`atom.kv_transfer.offload.kv_store.keys` under UMBP's own prefix, so no
+key of this connector is ever a Mooncake Store key.
 """
 
 from __future__ import annotations
@@ -37,8 +38,11 @@ _MIB = 1 << 20
 NAMESPACE_PREFIX = "atomumbp1-"
 
 UMBP_LAYOUTS = StoreLayouts(
-    ("dense", "m3"),
-    refusal="the UMBP offload moves only the dense KV layout or M3 PAGE layout",
+    ("dense", "m3", "kimi_k3"),
+    refusal=(
+        "the UMBP offload moves the dense KV layout, M3 PAGEs, or Kimi-K3's "
+        "MLA rows with its KDA state tier"
+    ),
 )
 
 
@@ -219,21 +223,24 @@ def _save_policy(value: Any) -> str:
 
 
 def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None:
-    """Accept dense and M3 PAGE bytes; refuse stateful layouts, DCP and a TP
-    group over several nodes.
+    """Accept dense and M3 PAGE bytes, and Kimi-K3's MLA rows beside its KDA
+    state tier; refuse other stateful layouts, DCP and a TP group over several
+    nodes.
 
-    M3 uses complete PAGE regions, including its NSA index cache. Stateful
-    layouts require a separate state tier, while a DCP rank's pages cover a
-    virtual block that the chunk keys do not name. One server serves one
-    node: with TP over several nodes each node's ranks would put to their own
-    server while the scheduler asks only its own for every rank's keys, so
-    every lookup would miss.
+    M3 uses complete PAGE regions, including its NSA index cache. Other
+    stateful layouts would need a state tier this connector does not host,
+    while a DCP rank's pages cover a virtual block that the chunk keys do not
+    name. One server serves one node: with TP over several nodes each node's
+    ranks would put to their own server while the scheduler asks only its own
+    for every rank's keys, so every lookup would miss.
 
     Raises:
-        ValueError: The model uses neither dense nor M3 PAGE layout, DCP > 1,
-            TP spans nodes, or the chunk is not a whole number of KV blocks.
+        ValueError: The model uses none of those layouts, DCP > 1, TP spans
+            nodes, the chunk is not a whole number of KV blocks, or Kimi-K3
+            runs without what its state tier needs (`_check_kimi_k3`).
     """
-    UMBP_LAYOUTS.require(offcfg.select_offload_layout(config))
+    layout = offcfg.select_offload_layout(config)
+    UMBP_LAYOUTS.require(layout)
     if config.is_multinode_tp:
         raise ValueError(
             "the UMBP offload serves one node: a tensor-parallel group over "
@@ -254,6 +261,47 @@ def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None
                 f"{KEY_PREFIX}chunk_tokens ({cfg.chunk_tokens}) must equal the "
                 f"block size ({block})"
             )
+    if layout == "kimi_k3":
+        _check_kimi_k3(cfg, config)
+
+
+def _check_kimi_k3(cfg: UMBPStoreOffloadConfig, config: Any) -> None:
+    """Refuse Kimi-K3 where its MLA rows could never be resumed.
+
+    A K3 prefix resumes only where the KDA state at its boundary exists too,
+    and the HBM copy of that state dies with its KV. So the rows go to the
+    server only beside the state tier, which must both store and load (an
+    ``offload`` role); state checkpoints must be on, with the prefix cache
+    they are filed in; and a chunk is one KV block, so a joint boundary needs
+    no rounding onto the chunk grid and the KV leg moves no chunk past it.
+    """
+    from atom.model_engine.state_offload import state_tier_capability
+
+    capability = state_tier_capability(config)
+    if not (capability.can_store_state and capability.can_load_state):
+        raise ValueError(
+            "the UMBP offload stores Kimi-K3's MLA rows only beside its KDA "
+            "state tier, which this configuration does not host for both "
+            f"store and load ({capability.reason or 'the role saves or loads only'})"
+        )
+    if not getattr(config, "enable_prefix_caching", True):
+        raise ValueError(
+            "the UMBP offload of Kimi-K3 needs the prefix cache: its state "
+            "checkpoints and the rows' boundaries are filed in it"
+        )
+    if int(getattr(config, "state_checkpoint_interval_tokens", 8192) or 0) == 0:
+        raise ValueError(
+            "the UMBP offload of Kimi-K3 needs state checkpoints "
+            "(--state-checkpoint-interval-tokens 0 turns them off); without "
+            "them no stored row is ever resumable"
+        )
+    block = int(getattr(config, "kv_cache_block_size", 0) or 0)
+    if block and cfg.chunk_tokens != block:
+        raise ValueError(
+            f"the UMBP offload of Kimi-K3 stores one chunk per KV block: "
+            f"{KEY_PREFIX}chunk_tokens ({cfg.chunk_tokens}) must equal the "
+            f"block size ({block})"
+        )
 
 
 __all__ = [

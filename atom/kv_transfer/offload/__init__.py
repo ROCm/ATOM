@@ -27,10 +27,11 @@ Defines four backends registered by the shared KV connector factory:
   ``{"kv_connector":"umbp_store","kv_role":"offload",
   "kv_connector_extra_config":{"umbp_store.address":"unix:///..."}}``. Built,
   like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense
-  and MiniMax-M3/M3.1 PAGE layouts, stateful layouts (``kimi_k3`` included)
-  and DCP greater than 1 refused; an aggregated instance, or a P/D prefill
-  instance beside its P/D producer (``multi``), and shared-prefix DP routing
-  on one node only.
+  and MiniMax-M3/M3.1 PAGE layouts, and Kimi-K3's MLA rows beside a KDA
+  state tier of its own (one image object per boundary and PP stage); other
+  stateful layouts and DCP greater than 1 refused; an aggregated instance, or
+  a P/D prefill instance beside its P/D producer (``multi``), and
+  shared-prefix DP routing on one node only.
 """
 
 

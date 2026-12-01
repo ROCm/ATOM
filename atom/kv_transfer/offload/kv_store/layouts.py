@@ -27,6 +27,11 @@ DENSE_CODEC_ID = "dense-opaque-block-v1"
 # V4.1 stores PAGE regions only; request state is rebuilt by replay, so its
 # objects must not share a namespace with dense or M3 bytes.
 REPLAY_PAGE_CODEC_ID = "v41-replay-page-v1"
+# Kimi-K3's MLA rows (the DSpark draft's on the stage that holds it), the
+# dense codec's bytes with the KDA state skipped: usable only beside the state
+# tier's images, so named apart from plain dense objects. Bumped when the
+# skip rule or the row order changes.
+K3_KV_CODEC_ID = "k3-mla-rows-v1"
 
 CodecBuilder = Callable[[Any, Any, int | None, bool], Any]
 
@@ -49,6 +54,10 @@ def _m3_codec_id() -> str:
 
 def _replay_codec_id() -> str:
     return REPLAY_PAGE_CODEC_ID
+
+
+def _k3_codec_id() -> str:
+    return K3_KV_CODEC_ID
 
 
 def _build_dense(
@@ -88,10 +97,35 @@ def _build_replay_pages(
     return pure_page_codec(transfer_tensors.without_slots(), num_blocks)
 
 
+def _build_k3_rows(
+    kv_caches: Any,
+    _transfer_tensors: Any,
+    num_blocks: int | None,
+    permit_per_request_state: bool,
+) -> DenseKVByteCodec:
+    """Kimi-K3's MLA rows: the dense codec over `kv_caches`, KDA state skipped.
+
+    The rows alone resume nothing -- a prefix needs the KDA state at its
+    boundary too -- so only a worker that hosts the state tier beside them
+    may build this (it passes `permit_per_request_state`). The dense codec
+    over K3's caches reads no PAGE region map, so a P/D leg's SLOT regions
+    in the transfer tensors cannot reach it.
+    """
+    if not permit_per_request_state:
+        raise ValueError(
+            "Kimi-K3's MLA rows are stored only beside its KDA state tier: "
+            "without the state at a boundary they resume no prefix"
+        )
+    return DenseKVByteCodec(
+        kv_caches, num_blocks=num_blocks, permit_per_request_state=True
+    )
+
+
 STORE_LAYOUTS: dict[str, StoreLayout] = {
     "dense": StoreLayout(_dense_codec_id, _build_dense),
     "m3": StoreLayout(_m3_codec_id, _build_m3),
     "dsv41": StoreLayout(_replay_codec_id, _build_replay_pages),
+    "kimi_k3": StoreLayout(_k3_codec_id, _build_k3_rows),
 }
 
 
@@ -166,6 +200,7 @@ def check_store_engine(
 
 __all__ = [
     "DENSE_CODEC_ID",
+    "K3_KV_CODEC_ID",
     "REPLAY_PAGE_CODEC_ID",
     "STORE_LAYOUTS",
     "StoreLayout",
