@@ -14,7 +14,8 @@ expert, SwiGLU-OAI limit 7):
   the pad rows of a step that is not a multiple of tp) against an fp32 torch
   reference and against the standard path (``aiter.fused_moe`` * routed scale
   + the shared expert, all-reduced), at decode and prefill row counts of the
-  small-M and LB tiers;
+  small-M and LB tiers (7168 rows: the LB tier past 6144) and of the big-M
+  path (8192 rows: bf16 `ar` comm with the MXFP8 shared expert);
 * identical outputs on every rank, no watchdog bit;
 * no memory kept per row count across eager steps of 32 new row counts;
 * CUDA-graph replay on new inputs against the eager run (within rounding: the
@@ -32,7 +33,7 @@ from types import SimpleNamespace
 
 import pytest
 
-ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096)
+ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096, 7168, 8192)
 GRAPH_ROWS = (3, 16, 256, 512)
 HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
 # Replay vs eager, relative L2: rounding only (see the graph check).
@@ -238,7 +239,8 @@ def _worker():
         w2_weight_scale=fp4_utils.e8m0_shuffle(w.w2s),
     )
     shared = tp_shared_expert_weights(w.sh1, w.sh1s, w.sh2, w.sh2s)
-    # As initialize_sp_mega_moe builds it, without the big-M path (<= 4096 rows).
+    # As initialize_sp_mega_moe builds it: 8192 rows a step (2048 local), the
+    # big-M path from AITER's tuned threshold.
     runtime = MegaMoeTP(
         MegaMoeTPConfig(
             rank=rank,
@@ -257,9 +259,12 @@ def _worker():
         group=cpu_group,
         device=device,
     )
-    runtime.prepare(range(1, runtime.max_local_tokens + 1))
+    small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
+    runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
     backend = TPMegaMoE(runtime, layer, 1, cpu_group)
-    assert backend.runs(max(ROWS)) and not backend.bigm_rows
+    # 7168 rows on the small-batch engine (LB), 8192 on big-M.
+    tiers = [backend.tier(rows) for rows in (7168, 8192)]
+    assert tiers == ["small-batch engine", "big-M"], (tiers, backend.bigm_rows)
     failures = []
 
     def logits_for(rows, gen):
