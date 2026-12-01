@@ -138,7 +138,7 @@ def test_prefill_head_projects_the_scheduled_requests_last_tokens(
     monkeypatch.setattr(embed_head, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(embed_head, "get_forward_context", lambda: fc)
     monkeypatch.setattr(head, "_can_use_dp_sharded_head", lambda _ctx: False)
-    monkeypatch.setattr(embed_head.tgemm, "mm", lambda x, *_args, **_kwargs: x)
+    monkeypatch.setattr(head, "local_logits", lambda x: x)
     hidden = torch.arange(running_tokens, dtype=torch.float32).unsqueeze(-1)
 
     rows = head(hidden)

@@ -3777,8 +3777,8 @@ class ModelRunner:
             # The LM head emitted one row per row the step FORWARDED, which a
             # decode keeps at `running_bs` for the draft pass that follows it
             # (a prefill emits the scheduled requests' last tokens, or one
-            # padding row for a rank with none). Cut to
-            # the scheduled batch here and nowhere else:
+            # padding row for a rank with none). Cut to the scheduled batch
+            # here and nowhere else:
             # this is the boundary where a padded forward becomes a
             # per-request result, and everything below counts requests -- the
             # sampler's per-row parameters and the logprob gather both. Cut
