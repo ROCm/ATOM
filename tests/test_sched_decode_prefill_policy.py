@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 # Prefill policy while decodes run: ATOM_SCHED_DECODE_PREFILL_CAP and
 # ATOM_SCHED_PREFILL_DUTY (atom/model_engine/scheduler.py, prefill_duty.py).
