@@ -11,7 +11,7 @@ Architecture points that matter for serving:
 
 ## Preparing environment
 
-Muse Spark support is in ATOM main from #2641 on, and not in a release image yet. Use a nightly dev image built after that change:
+Run ATOM from a checkout containing the Muse Spark implementation in a ROCm development container.
 ```bash
 docker pull rocm/atom-dev:latest
 ```
@@ -44,7 +44,7 @@ python -m atom.entrypoints.openai_server \
 Tips on server configuration:
 - Pass `--max-model-len`: the config advertises a 1M-token context.
 - Only the bf16 KV cache is validated so far.
-- There is no speculative decoding yet: the checkpoint has no MTP layers, and the DFlash2 draft (`RadixArk/Muse-Spark-Open-DFlash2`) is not supported in ATOM.
+- For speculative decoding on four gfx1250 GPUs, use the standalone `RadixArk/Muse-Spark-Open-DFlash2` checkpoint. The draft uses BF16 KV and proposes seven tokens per forward. [TEP4 launch recipe](DSpark.md#muse-spark-open-with-dflash2-on-gfx1250)
 - There is no Muse reasoning parser, so chat completions return the reasoning text in `content`.
 - The tokenizer does not add `<|begin_of_text|>` to raw completion prompts (the same as other serving stacks with this tokenizer).
 
