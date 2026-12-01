@@ -511,7 +511,7 @@ class TestPerForwardHoist:
 
 
 @gpu
-def test_the_two_selectors_agree_where_the_dispatch_switches():
+def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     """Above the width threshold both paths must return the same selection.
 
     The dispatch claims only that aiter computes the same answer more cheaply,
@@ -542,8 +542,24 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
             n_valid_column_per_row=bounds,
         )  # fmt: skip
 
+    # Spied so a declined aiter call (False -> Triton fallback) cannot make the
+    # comparison pass with Triton on both sides.
+    served = []
+    original_select = m2._select_with_aiter
+
+    def tracked_select(*a, **k):
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
+
+    monkeypatch.setattr(m2, "_select_with_aiter", tracked_select)
+
     ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled decode call was not served by aiter"
+    served.clear()
     tri_idx, tri_bt, tri_ctx = run(None)
+    assert not served, "the reference run must stay on Triton"
     rows = heads * batch
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,

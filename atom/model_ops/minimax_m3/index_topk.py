@@ -839,6 +839,10 @@ def _alloc_emit(
 #   emit=OFF  4K    5.5/12.4   6.2/22.2   6.2/21.7   6.2/21.9   7.6/42.7    11.2/43.2
 #             8K    7.2/21.2   7.5/37.0   8.0/37.0   8.8/37.5   11.6/76.1   20.4/76.0
 #             16K   11.4/35.7  13.4/67.6  13.5/68.3  14.1/70.7  19.4/136.1  34.8/134.2
+#   short prefill R=16..2048 (W512/768/1024/2048):
+#   emit=ON   128   5.7/6.2               6.2/11.0   6.1/11.1               7.3/20.6
+#             2048  7.0/8.4               7.5/14.3   7.6/14.4               11.0/25.9
+#   emit=OFF  128   2.9/5.6               3.3/10.6   3.3/10.5               4.4/20.7
 #   DECODE    R=32 and R=128 alike:
 #   emit=ON         6.6/4.6    ~6.9/6.6 over W640-W1024     8.2/8.8     7.8/10.8
 #   emit=OFF        aiter faster everywhere: 1.1x at W<=512, 1.5x at W640-W1024,
@@ -847,12 +851,17 @@ def _alloc_emit(
 # Device crossover: prefill with emission at W~192 (8K/16K rows) / ~320 (4K
 # rows); prefill without emission and decode without emission, none (aiter is
 # faster at every width measured, from W128); decode with emission between W1024
-# and W1536. Every gate below sits at or above its crossover, so every width a
-# gate sends to aiter is one aiter is faster on. The gates stay conservative
-# rather than chasing the crossover down: moving one needs a new end-to-end run.
-# Host time is not in the table: aiter with emission costs ~31us of Python launch
-# per call against Triton's ~22us, which a captured decode replay does not pay
-# and which prefill's per-layer GPU work hides.
+# and W1536. Every gate below sits at or above its device crossover, so every
+# width a gate sends to aiter is one aiter is faster on in device time. The
+# prefill gates 512 / 768 are not fitted to this table: they are the crossovers
+# of the earlier selector-only bench (no emit launch), kept because the
+# complete-path sweep above confirmed aiter wins at both rather than re-derived
+# from it; moving them needs a new end-to-end run.
+# Host time is not in the table, and it is the open cost: one back-to-back call
+# takes ~30us of wall with aiter + emit (two launches and their Python) against
+# ~21us for the one fused Triton launch at every row count measured (16..16K),
+# and ~11us for aiter without emission. A captured decode replay does not pay it;
+# an eager prefill step pays it only where the host, not the GPU, is the bound.
 #
 # The prefill gates are gfx950 measurements and `_aiter_selector_wins` applies
 # them on gfx950 only; any other arch but gfx1250 serves prefill with the decode
