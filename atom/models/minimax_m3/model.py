@@ -60,7 +60,12 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
     reads_page_table as nvfp4_reads_page_table,
 )
-from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, moe_after_router_hook
+from atom.model_ops.moe import (
+    FusedMoE,
+    Mxfp4MoEMethod,
+    _run_after_router_hook,
+    moe_after_router_hook,
+)
 
 try:  # aiter with the grouped MoE output epilogue (routed scale + shared add)
     from aiter.ops.flydsl.grouped_moe_gfx1250 import (
@@ -833,11 +838,10 @@ class MiniMaxM3MoE(nn.Module):
         # norm can take this layer's EP combine tail (`_defer_ep_tail_now`)
         self._ep_tail_next = False
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
-        # MLP's kernels (dual stream + glue epilogue + fused router only).
+        # MLP's kernels (dual stream + glue epilogue; the fused router or the
+        # gate GEMM, see `_route_and_experts`).
         self._routed_first = bool(
-            envs.ATOM_MINIMAX_M3_MOE_ROUTED_FIRST
-            and self._glue_epilogue is not None
-            and self._front_fusion
+            envs.ATOM_MINIMAX_M3_MOE_ROUTED_FIRST and self._glue_epilogue is not None
         )
         if self.shared_experts is not None and (
             self.alt_stream is not None or self._shared_fold
@@ -913,6 +917,9 @@ class MiniMaxM3MoE(nn.Module):
         if self._front_fusion:
             return self.experts.forward_fused_router(hidden_states, self.gate.weight)
         router_logits = self.gate(hidden_states)
+        # ROUTED_FIRST without the fused router (EP MegaMoE): the shared MLP forks after the gate
+        # GEMM, so a captured graph keeps the routed chain and the combine on the parent's stream
+        _run_after_router_hook()
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
 
     def _defer_tail_now(self, hidden_states: torch.Tensor) -> bool:
