@@ -36,8 +36,8 @@ BUILDS = {
         k1.build_attn_pre, k1.ABI, k1.AttnPreBuild(tokens=12),
         {"tokens": 24, "fold": False, "feeds_index": True, "index_fp4": True,
          "aux": True, "tp": 2, "timeline": True, "diag_off": DIAG,
-         "tok_par": True, "kv_fp8": True, "numa": NUMA % "lin",
-         "shard": True, "embed_in": True, "tap_plane": 1},
+         "tok_par": True, "normed_out": True, "kv_fp8": True,
+         "numa": NUMA % "lin", "shard": True, "embed_in": True, "tap_plane": 1},
     ),
     "k2a": (
         k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
@@ -182,6 +182,9 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if (build, name) == ("cg", "taps"):
         # the taps landed alone (``ColGatherBuild.taps``)
         base = dataclasses.replace(base, state=cg.State.NONE, taps=3)
+    if (build, name) == ("k1", "normed_out"):
+        # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
+        base = dataclasses.replace(base, feeds_index=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)

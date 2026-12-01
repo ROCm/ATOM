@@ -27,8 +27,9 @@ reduce-scattered): slice .. qkv run on this rank's tokens (``own_view``), qkv
 pushes each token's q latent to every rank's QG / QGS (wq_b reads every
 token's from there) and its window row to every other rank's KG, which the
 launch's last stage writes into the ring; an indexer layer's iw runs on this
-rank's tokens too (head weights to every rank's IWG) and its normed rows reach
-every rank's ``normed`` through NBG, for the compressor.
+rank's tokens too (head weights to every rank's IWG), and a compressing
+layer's normed rows reach every rank's ``normed`` through NBG, for its
+compressor (``normed_out``).
 
 Every elementwise step follows the original seam's rounding (aiter's
 ``mhc_fused_post_pre_delayed_rmsnorm``, then ATOM's ``quantize_fp8``); the mix
@@ -202,7 +203,8 @@ SLICE_X8_GB0 = 16
 SLICE_X8_MAX_TOKENS = 12
 QKV0 = (WQKV0 + WQKV_TASKS) % BLOCKS
 # kv_norm's tokens on CTAs of their own, apart from q_norm's: in the
-# layer kernel between the scores' CTAs and wq_b's (``WQB_LAYER0``)
+# layer kernel before wq_b's (from ``WQB_LAYER0``, or past the units:
+# ``mla_rowgroup_stage.wqb_place``)
 KVN0 = QKV0 + 32
 
 
@@ -212,9 +214,9 @@ def kv_norm0(own_n: int, fused: bool) -> int:
     CTA of both ran them in series, the last into wq_b. The layer kernel
     keeps ``KVN0`` while wqkv_a's units fit apart; past that its tokens end
     right before q_norm's first CTA (wrapping onto the last CTAs), off wq_b's
-    two-task CTAs from ``WQB_LAYER0``: a token past ``WQB_LAYER0`` - ``KVN0``
-    had its CTA run kv_norm and then both wq_b tasks, the last into the
-    attention."""
+    two-task CTAs (its first ones, from ``WQB_LAYER0`` or past the units,
+    ``mla_rowgroup_stage.wqb_place``): a token there had its CTA run kv_norm
+    and then both wq_b tasks, the last into the attention."""
     if not fused:
         return QKV0 + max(KVN0 - QKV0, own_n)
     return KVN0 if wqkv_fits_apart(own_n) else (QKV0 - own_n) % BLOCKS
@@ -279,8 +281,9 @@ APART_KV0 = APART_Q0 + Q_TASKS
 APART_QN0 = APART_PROJ0 + 35
 APART_KVN0 = APART_QN0 + 24
 # the layer kernel's wq_b CTAs where it is not the ring (``wqb_ring``), from
-# this one: the ones before hold the attention's scores
-# (``AttnPostBuild.score0`` on), free to land their keys before q
+# this one, or from past the rowgroup units where that keeps wq_b's tasks a
+# CTA (``mla_rowgroup_stage.wqb_place``): the ones before hold the
+# attention's scores or units, free to land their keys before q
 WQB_LAYER0 = 84
 # K steps of weights a late ring's wave holds in flight ahead of its MFMA
 # (``wqb_ring_geometry``: several row groups, no wait to hide)
@@ -350,6 +353,11 @@ class AttnPreBuild:
     # tokens' rows), slice .. qkv run on this rank's tokens, and their q latent
     # (QG) and window rows (KG) are gathered from every rank
     tok_par: bool = False
+    # the norm stores its bf16 rows into ``normed``: a compressing layer's (its
+    # compressor reads them) and check mode's; token parallel, the norm also
+    # pushes this rank's rows to every rank's NBG and K1's last stage gathers
+    # the others' (the compressor reads every row)
+    normed_out: bool = False
     # the pool's rows are MXFP8 (FP8 values then E8M0 scales, ``row_bytes``):
     # the window row is stored so, not as its BF16 QAT
     kv_fp8: bool = False
@@ -392,6 +400,7 @@ class AttnPreBuild:
 
     def __post_init__(self):
         assert not (self.shard and self.tok_par), "a seam is sharded by columns or rows"
+        assert not self.normed_out or self.feeds_index, "an indexer layer's normed rows"
         assert not (self.embed_in and self.fold), "the embedding owes no post"
         assert self.tap_plane < 0 or (
             self.aux and self.shard and self.tap_plane < TAP_PLANES
@@ -1249,7 +1258,7 @@ def stage_norm(c, t):
             amax = fx.max(amax, abs(y))
         code, inv = quantize_fp8_code(lane_amax(amax, 4))
         if mine & (cols[ch] < HIDDEN):
-            if const_expr(c["index"] or c["ffn"]):
+            if const_expr(c["normed_out"] or c["ffn"]):
                 # the thread's 8 bf16 as one 16-byte store (col is 8-aligned)
                 normed_words = [
                     bf16_pair(ys[2 * q], ys[2 * q + 1]).bitcast(fx.Int32)
@@ -1276,7 +1285,7 @@ def stage_norm(c, t):
         publish(c["put"], c["x8f"], t, 1, tid == 0)
     else:
         gpu.barrier()
-    if const_expr(c["index"] and c["tok_par"]):
+    if const_expr(c["normed_gather"]):
         # token parallel: the row for every other rank's compressor, pushed
         # past the flag (its drain would wait for these remote stores' acks:
         # vmcnt counts them with the local ones); their reader polls the pairs
@@ -2403,7 +2412,7 @@ def wqb_ring(key) -> bool:
     """Whether K1 runs wq_b as one ``ring_gemv`` a CTA (``run_wqb_ring``),
     alone or in the layer kernel, at ``key``'s TP, token parallel and dual
     copies (K1's build, or K2's: where the layer kernel's units go,
-    ``mla_rowgroup_stage.wqb_shift``): a task a wave (TP 1's WAVES a CTA),
+    ``mla_rowgroup_stage.wqb_place``): a task a wave (TP 1's WAVES a CTA),
     not token parallel, its q latent's regions single (in the launch, its
     ``wqb_ring``: the q latent to wq_b as plain words and packed codes,
     ``put_x8``, a flag a token, ``qx8_flags``). Where (``wqb_late``): K1
@@ -2767,7 +2776,8 @@ def _index_quant(c, key, bid, tasks):
 
 @traced
 def run_attn_pre(
-    c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False
+    c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False,
+    wqb0=WQB_LAYER0,
 ):  # fmt: skip
     """K1's stages, in order, on context ``c`` (``co``: the own-rows view of a
     token-parallel build, else ``c``); ``timeline`` stamps from point ``tl0`` +
@@ -2775,7 +2785,9 @@ def run_attn_pre(
     seam A's gates after wqkv_a (else the caller runs ``run_seam_a_gates``
     later). ``after_norm``: the layer kernel's work on the normed rows (its
     compressor's projection), after the norm's stages, before wqkv_a.
-    ``q_apart``: the q path apart from that projection (``APART_*``)."""
+    ``q_apart``: the q path apart from that projection (``APART_*``).
+    ``wqb0``: the layer kernel's wq_b first CTA (its plain layer's,
+    ``mla_rowgroup_stage.wqb_place``)."""
     s, tid, bid = key.tokens, c["tid"], c["bid"]
     a, dims, timeline = c["args"], c["d"], key.timeline
     own_n = s // key.tp if key.tok_par else s
@@ -2948,15 +2960,15 @@ def run_attn_pre(
         run_iq(c, key)
     elif const_expr(c["wqb_ring"]):
         # every CTA's waves a task (in the layer kernel the attention's units
-        # start past it: ``mla_rowgroup_stage.wqb_shift``)
+        # start past it: ``mla_rowgroup_stage.wqb_place``)
         run_wqb_ring(c, first_task(bid, WQB0), token_tiles(s), index_w)
     elif const_expr(fused):
-        # the layer kernel: wq_b on the CTAs from WQB_LAYER0, every other
-        # CTA free once its earlier K1 stages end (the attention's scores land
+        # the layer kernel: wq_b on the CTAs from wqb0, every other CTA free
+        # once its earlier K1 stages end (the attention's scores or units land
         # their keys there before q's wait)
-        wqb_ctas = BLOCKS - WQB_LAYER0
-        if bid >= WQB_LAYER0:
-            run_wqb(c, key, bid - WQB_LAYER0, wqb_ctas, -(-dims.wqb_tasks // wqb_ctas))
+        wqb_ctas = BLOCKS - wqb0
+        if bid >= wqb0:
+            run_wqb(c, key, bid - wqb0, wqb_ctas, -(-dims.wqb_tasks // wqb_ctas))
         else:
             # an indexer layer's wq task of the CTAs wq_b skips
             run_iq(c, key)
@@ -2973,13 +2985,14 @@ def run_attn_pre(
     stamp(timeline, tls, tid, tl0 + len(TL_STAGES))
     if const_expr(key.tok_par):
         # the other ranks' tokens: their window rows (and in the layer kernel
-        # their KRDY) and normed rows from the peer buffer
+        # their KRDY) and, where the layer stores them (``normed_out``), their
+        # normed rows from the peer buffer
         enter_stage("k1.gather")
         pl = peer_layout(key.peer)
         kg = preg(c["sym"], pl, "kg")
         for t in range(first_task(bid, QKV0), s, BLOCKS):
             ring_row_from(c, kg, t, own_n)
-        if const_expr(key.feeds_index):
+        if const_expr(key.normed_out):
             # the compressor reads every token's normed row
             nbg = preg(c["sym"], pl, "nbg")
             for t in range(first_task(bid, NORM0), s, BLOCKS):
@@ -3096,6 +3109,8 @@ def attn_pre_context(
         "fan": {}, "shard_f": False, "dst": None,  # outputs put locally (``put_out``)
         "args": args,
         "fold": key.fold, "index": key.feeds_index, "aux": key.aux, "ffn": False,
+        "normed_out": key.normed_out,
+        "normed_gather": key.normed_out and key.tok_par,
         "tap_plane": key.tap_plane, "embed_in": key.embed_in,
         "d": dims, "tok_par": False, "kv_fp8": key.kv_fp8,
         # the layer kernel (``layer``): its attention follows in this launch
@@ -3181,8 +3196,11 @@ def build_attn_pre(key: AttnPreBuild):
     class Stamps:
         tls: fx.Array[fx.Int64, TL_POINTS if key.timeline else 1, 16]
 
-    # a tap layer's TAPG plane is code: its builds named apart
+    # the fields named only where set (the other builds' names unchanged): a
+    # tap layer's TAPG plane, which is code, and the normed rows' store
     marks = {"tg": key.tap_plane} if key.tap_plane >= 0 else {}
+    if key.normed_out:
+        marks["no"] = 1
     name = kernel_symbol(
         "v41_attn_pre",
         s=s,

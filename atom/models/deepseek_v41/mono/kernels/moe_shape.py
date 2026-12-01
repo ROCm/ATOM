@@ -153,6 +153,13 @@ class RouteShape:
         return self.tokens // self.dims.ranks if self.routes_pushed else self.tokens
 
     @property
+    def xq_rows(self) -> int:
+        """The xq tasks, a token each from CTA 0 (``moe.moe_front``): a rank's
+        own rows under DP attention (dispatched to every rank), else every
+        row (a token-parallel launch gathers the others' first)."""
+        return self.router_rows if self.dpa else self.tokens
+
+    @property
     def router_groups(self) -> tuple[int, int]:
         """``stage_router``'s token groups and their tokens: a group a token
         tile, as many as one round of CTAs holds (a CTA running two serialized
@@ -206,7 +213,7 @@ class RouteShape:
         slice task."""
         if self.router_reads_seam:
             return NORM0 + self.tokens
-        return max(ROUTER0, self.tokens)
+        return max(ROUTER0, self.xq_rows)
 
     @property
     def route0(self) -> int:

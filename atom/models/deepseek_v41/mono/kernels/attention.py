@@ -61,6 +61,7 @@ from atom.mono.device.mx import (
     quantize_fp8_code,
 )
 from atom.mono.device.ops import (
+    ballot,
     bf16_round,
     butterflies,
     butterfly,
@@ -231,14 +232,16 @@ def _new_rows(c, t):
     block = c["block_rows"]
     if const_expr(block):
         return fx.Int32(block), t - t % block + (block - 1)
-    kmeta = c["args"]["kmeta"]
+    # a lane a step row (S <= a wave's lanes): the rows before t of another
+    # request, one load a lane; t's run its rows past the last of them (none:
+    # ctlz of 0 is the width, the last row -1)
+    assert c["S"] <= 64
+    kmeta, lane = c["args"]["kmeta"], c["lane"]
     base = ld_i32(kmeta, t * KMETA + 3)
-    run, own = fx.Int32(1), fx.Int32(1)
-    for k in range(1, c["S"]):
-        same = (t - k >= 0) & (ld_i32(kmeta, fx.max(t - k, 0) * KMETA + 3) == base)
-        own = same.select(own, fx.Int32(0))
-        run = run + own
-    return run, t
+    other = ld_i32(kmeta, fx.min(lane, c["S"] - 1) * KMETA + 3)
+    differ = ballot((lane < t) & (other != base))
+    last = fx.Int32(63) - fx.Int32(fx.ctlz(differ))
+    return t - last, t
 
 
 def _slot_valid(meta, slot):

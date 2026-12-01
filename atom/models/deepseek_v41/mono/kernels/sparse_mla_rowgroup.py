@@ -413,6 +413,13 @@ def unit_emitter(heads: int):
                 a = rows[jj] + row_piece[jj]
                 dma(g_ptr(a), lds_ptr(uni(sb + (row0 + DMA_ROWS * jj) * D)), 16)
 
+        def first_tiles():
+            """Tiles 0 .. NS - 2 into their slots, a DMA group each (slot NS -
+            1 is free for q's staging)."""
+            for c0 in range_constexpr(NS - 1):
+                dma_tile(fx.Int32(c0), fx.Int32(c0))
+                close_dma_group()
+
         def wait_dma(later):
             """Until at most ``later`` tiles of this wave's DMAs are in flight."""
             waitcnt_vm(DMA_DATA * later)
@@ -510,8 +517,13 @@ def unit_emitter(heads: int):
         q_head = head_base + qh % LIVE
         if const_expr(q_late):
             # q awaited (another stage of the launch writes it): the keys'
-            # chain first, off its wait
+            # chain first, off its wait, then (their row addresses in LDS) the
+            # DMA waves' first tiles into slots 0 .. NS - 2 -- q's staging is
+            # slot NS - 1 -- in flight through q's wait
             stage_keys([key_word(tile_ * BN + lane) for tile_ in staged])
+            barrier()  # 0: the staged tiles' row addresses
+            if (dw >= 0) & (nt > 0):
+                first_tiles()
             stage_q(q_words(rowc, q_head, 16 * hd))
         else:
             raw_q = q_words(rowc, q_head, 16 * hd)
@@ -965,18 +977,20 @@ def unit_emitter(heads: int):
                     frags = qk_frags()
                 # the epilogue's sink and RoPE table (a half without keys
                 # finalizes the other's groups too), in during the key loop: a
-                # DMA wave's before its tile DMAs (their wait then waits for
-                # no DMA), the others' past barrier 2 -- a QK wave's under
-                # the tile count's branches, a PV wave's after them (its loop
-                # then waits for neither)
+                # DMA wave's before its tile DMAs here (their wait then waits
+                # for no DMA; an awaited q's tile DMAs were issued before q's
+                # wait, so with one this wait drains them too), the others'
+                # past barrier 2 -- a QK wave's under the tile count's
+                # branches, a PV wave's after them (its loop then waits for
+                # neither)
                 if const_expr(n > 0 and role == "dma"):
                     sink2 = load_sink()
                     rope_cs = load_rope()
                 if nt > 0:
                     if const_expr(role == "dma"):
-                        for c0 in range_constexpr(NS - 1):
-                            dma_tile(fx.Int32(c0), fx.Int32(c0))
-                            close_dma_group()
+                        # (an awaited q's source: issued before q's wait)
+                        if const_expr(not q_late):
+                            first_tiles()
                         wait_dma(NS - 2)
                     else:
                         waitcnt_vm(0)  # its tiles' codes

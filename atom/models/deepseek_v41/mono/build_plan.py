@@ -67,6 +67,10 @@ LAYER_TOK_PAR_FROM = {4: 12, 8: 40}
 # and at TP2 below it, it is faster than K1 then K2 at every width; a TP size
 # not here runs those layers as K1 then K2
 INDEX_LAYER_BELOW = {1: MAX_ROWS + 1, 2: 26, 4: 24, 8: 25}
+# ... and below which a token-parallel step's (``tok_par``) non-compressing
+# index layer: TP4 at every width (its layer kernel is spill-free there and
+# faster than K1 then K2); a TP size not here takes ``INDEX_LAYER_BELOW``
+INDEX_LAYER_TOK_PAR_BELOW = {4: MAX_ROWS + 1}
 # the TP sizes whose DSpark draft keeps its residual column-sharded (its head
 # gathering the columns, ``DraftHeadBuild.gather_cols``): at TP2 a rank's half
 # of the columns saves less seam work than the reduce-scatter and the head's
@@ -308,6 +312,8 @@ class StepPlan:
                 timeline=self.timeline,
                 diag_off=self.diag_off,
                 tok_par=self.tok_par(s),
+                normed_out=shape.mode in FEEDS_INDEX
+                and (shape.compresses or self.check),
                 kv_fp8=self.kv_fp8,
                 numa=self.numa(s) if numa else "",
                 shard=self.shard(s),
@@ -434,18 +440,23 @@ class StepPlan:
         compressor the launch carries (``compress_ratio``: a step it is not
         built for runs them apart, the runner's ``_layer``). A layer with an
         indexer runs its scorer in the launch (a candidate producer's table
-        follows it); ``feeds_index`` without an indexer is a compressor's
-        alone."""
+        follows it), below its step's ``INDEX_LAYER_BELOW`` (token parallel:
+        ``INDEX_LAYER_TOK_PAR_BELOW``); ``feeds_index`` without an indexer is
+        a compressor's alone."""
         carried = (
             shape.compress_ratio > 0
-            # the compressor reads every row's normed
+            # token parallel, the compressor reads every row's normed: in the
+            # launch their exchange holds up its projection and K1 behind it
             and not self.tok_par(s)
         )
+        index_below = INDEX_LAYER_BELOW.get(self.tp, 0)
+        if self.tok_par(s):
+            index_below = INDEX_LAYER_TOK_PAR_BELOW.get(self.tp, index_below)
         return (
             self.layer_serves(s)
             and (not shape.compresses or carried)
             and key.feeds_index == shape.indexes
-            and (not shape.indexes or s < INDEX_LAYER_BELOW.get(self.tp, 0))
+            and (not shape.indexes or s < index_below)
         )
 
     def post_key(self, s: int, numa: bool = True) -> k2.LayerPostBuild:

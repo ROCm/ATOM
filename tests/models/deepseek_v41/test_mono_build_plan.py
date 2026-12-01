@@ -201,6 +201,19 @@ def test_the_target_shards_below_its_tp_threshold(flash_config, tp):
         assert plan.post_key(s).shard == want
 
 
+@pytest.mark.parametrize("deploy", TARGET_DEPLOYS)
+def test_normed_rows_out_where_read(flash_config, deploy):
+    """``AttnPreBuild.normed_out``: an indexer layer's K1 stores its normed
+    rows where its compressor reads them, and in check mode (the reference
+    indexer's projections read them) on every indexer layer; never a layer
+    without an indexer."""
+    plan = bp.of_target_config(flash_config, deploy)
+    for s in (1, 6, plan.max_rows):
+        for shape, key in zip(plan.layers, plan.layer_keys(s)):
+            want = key.feeds_index and (shape.compresses or deploy.check)
+            assert key.normed_out == want, (s, shape.layer_id)
+
+
 @pytest.mark.parametrize("deploy", TARGET_DEPLOYS[:2])
 def test_placed_plan_keys_every_width(flash_config, deploy):
     plan = bp.of_target_config(flash_config, deploy).with_scratch_placed()

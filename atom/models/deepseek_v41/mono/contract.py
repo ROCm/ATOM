@@ -107,10 +107,9 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
     if key.feeds_index:
         regions += [RegionDecl("nb", S, "k1.norm"), RegionDecl("iq", S, "k1.wq_b")]
         if key.tok_par:
-            regions += [
-                RegionDecl("nbg", P, "k1.norm"),
-                RegionDecl("iwg", P, "k1.index_w"),
-            ]
+            regions += [RegionDecl("iwg", P, "k1.index_w")]
+            if key.normed_out:
+                regions += [RegionDecl("nbg", P, "k1.norm")]
         else:
             regions += [RegionDecl("iw", S, "k1.index_w")]
     return regions
@@ -485,10 +484,10 @@ def variant_jobs(s: int) -> list[tuple]:
         tokens=s, index_bound_max=65536, index_fp4=True, kv_fp8=True
     )))  # fmt: skip
     if s % 4 == 0 and s >= 12:
-        for feeds_index in (False, True):
+        for feeds_index, normed in ((False, False), (True, False), (True, True)):
             jobs.append((check_k1, k1.AttnPreBuild(
                 tokens=s, feeds_index=feeds_index, index_fp4=feeds_index,
-                tok_par=True,
+                tok_par=True, normed_out=normed,
             )))  # fmt: skip
         jobs.append((check_k1, k1.AttnPreBuild(tokens=s, tok_par=True, kv_fp8=True)))
         jobs.append((check_k2, k2.LayerPostBuild(

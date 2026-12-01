@@ -19,7 +19,9 @@ written into the rank's own peer data, its mailboxes carry it in their tags
 (``device.sync.Mailbox``), and only the words no tag guards (task counters)
 are zeroed every step. The fence stays:
 a rank pushes a step's first pair only once every rank finished the step
-before, so none overwrites a pair a slower rank still reads.
+before, so none overwrites a pair a slower rank still reads. Such a step
+zeroes no peer data, so it announces its epoch without waiting for its CTAs;
+every step keeps its epoch for the next only once every CTA read it.
 """
 
 import functools
@@ -122,6 +124,15 @@ def _wait_arrived(state, e):
 
 
 @traced
+def _keep_epoch(state, e):
+    """Epoch ``e`` kept for the next step; the caller waited for every other
+    CTA's flag first (each flags after reading the kept one: none reads ``e``
+    in its place)."""
+    if fx.thread_idx.x == 0:
+        bo.buffer_store(_words(e), rsrc(state), EPOCH * 2)
+
+
+@traced
 def _fence(peers, fence_off, rank, state, e, tp, debug):
     """Epoch ``e`` into this rank's slot at every rank, then this rank's slots
     polled (lane p: source rank p's) until every one reaches it. A debug build
@@ -129,7 +140,6 @@ def _fence(peers, fence_off, rank, state, e, tp, debug):
     seen + 1 in its MISSING word."""
     tid = fx.thread_idx.x
     if tid == 0:
-        bo.buffer_store(_words(e), rsrc(state), EPOCH * 2)
         for p in range_constexpr(tp):
             tail = load_ptr64(peers, p) + fence_off
             bo.buffer_store(_words(e), rsrc(tail), rank * 2, cache_modifier=CM_SYS)
@@ -153,6 +163,26 @@ def _fence(peers, fence_off, rank, state, e, tp, debug):
             late = (memrealtime() - t0 > DIAG_TICKS).select(fx.Int32(1), fx.Int32(0))
         if (tid < tp) & (seen < e):
             bo.buffer_store(_words(seen + 1), rsrc(state), (MISSING + tid) * 2)
+
+
+@traced
+def fence_step(peers, fence_off, rank, state, e, tp, debug, zeroed, announce=None):
+    """CTA 0's wave 0 opening step ``e`` with every rank. Where the step zeroed
+    peer data (``zeroed``) every CTA's flag comes first, so the epoch goes out
+    (``announce``, then the fence) only past their zeroing; else the fence
+    goes at once and the CTAs meet past it -- one meet either way. The epoch
+    is kept for the next step only past it (each CTA flags after reading the
+    kept one: none reads ``e`` in its place). ``zeroed`` a Python bool where
+    the build knows it (only that meet is emitted), else the step's flag."""
+    late = (not zeroed) if isinstance(zeroed, bool) else ~zeroed
+    if zeroed:
+        _wait_arrived(state, e)
+    if announce is not None:
+        announce()
+    _fence(peers, fence_off, rank, state, e, tp, debug)
+    if late:
+        _wait_arrived(state, e)
+    _keep_epoch(state, e)
 
 
 @dataclass(frozen=True)
@@ -202,16 +232,18 @@ def _build(key: StepBeginBuild):
         # CTA 0's wave 0 fences (every lane polling: wave-uniform loops) while
         # the others zero the scratch, this rank's alone
         if (bid == 0) & (tid < 64):
-            _wait_arrived(state, e)
-            # the epoch word, after every CTA zeroed the peer data: the step's
-            # kernels read it at their start
-            if (tid == 0) & (epoch_off >= 0):
-                bo.buffer_store(
-                    fx.Int32(e & 0xFFFFFFFF),
-                    rsrc(load_ptr64(peers, rank) + epoch_off), 0,
-                    cache_modifier=CM_DEV,
-                )  # fmt: skip
-            _fence(peers, fence_off, rank, state, e, tp, debug)
+
+            def epoch_word():
+                # the step's kernels read it at their start: past every CTA's
+                # zeroing where the step zeroes the peer data, else at once
+                if (tid == 0) & (epoch_off >= 0):
+                    bo.buffer_store(
+                        fx.Int32(e & 0xFFFFFFFF),
+                        rsrc(load_ptr64(peers, rank) + epoch_off), 0,
+                        cache_modifier=CM_DEV,
+                    )  # fmt: skip
+
+            fence_step(peers, fence_off, rank, state, e, tp, debug, whole, epoch_word)
         _zero(s0, zero_n(n0), lane0, stride)
         _zero(s1, zero_n(n1), lane0, stride)
         _zero(s2, zero_n(n2), lane0, stride)

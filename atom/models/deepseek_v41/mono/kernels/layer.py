@@ -462,10 +462,10 @@ def build_layer(key: LayerBuild):
         own_n = s // pre.tp if pre.tok_par else s
         # with the rowgroup units, past them where they fit, run before the
         # units (``run_attn_post``'s ``before_units``)
-        units_end = (
-            mla_rowgroup_stage.units_end(key_a, ca["d"], True)
+        units_end, wqb0 = (
+            mla_rowgroup_stage.units_place(key_a, ca["d"], True)
             if key_a.attn_mla_rowgroup
-            else 0
+            else (0, k1.WQB_LAYER0)
         )
         gates_first = k2a.gates_past_units(units_end, own_n)
         gates_at = k2a.seam_a_gates0(
@@ -495,7 +495,7 @@ def build_layer(key: LayerBuild):
         run_attn_pre(
             c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
             after_norm=None if comp is None else lambda: compress_stage(cp.project, cc),
-            q_apart=key.q_apart,
+            q_apart=key.q_apart, wqb0=wqb0,
         )  # fmt: skip
         if const_expr(comp is not None):
             compress_stage(cp.plan_rows, cc)

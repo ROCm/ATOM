@@ -1264,6 +1264,7 @@ def attn_post_context(
         "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
         "poll": mb.poll, "epoch": mb.epoch, "bases": bases, "rank": rank,
         "sym": sym, "peer": peer, "fold": True, "index": False, "aux": False, "tap_plane": -1, "ffn": True,
+        "normed_out": False, "normed_gather": False,
         "index_fp4": key.index_fp4, "index_mfma": key.index_mfma,
         "index_split": key.index_split, "staged_answer": key.staged_answer,
         "index_prefilter": key.index_prefilter,

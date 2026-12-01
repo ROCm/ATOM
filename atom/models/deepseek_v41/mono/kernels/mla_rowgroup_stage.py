@@ -37,6 +37,7 @@ from atom.models.deepseek_v41.mono.step_meta import KMETA
 from atom.mono.device.ops import CM_DEV, ld_dev, ld_i32, traced
 from atom.mono.device.sync import publish
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, XCDS
+from atom.mono.plan.shard import cdiv
 
 assert THREADS == 64 * rgk.PAIRED_WAVES
 POS_BYTES = 8  # the launch's positions are int64
@@ -230,28 +231,34 @@ def unit_source(c, key):
     )
 
 
-def wqb_shift(s: int, d, fused: bool, index: bool, ring: bool) -> int:
-    """The layer kernel's plain layer with K1's wq_b on the CTAs from
-    ``WQB_LAYER0`` (two tasks a CTA on the first of them): the units past
-    ``WQB_LAYER0`` move this many CTAs on, a multiple of 8 (an item's XCD
-    kept), onto wq_b's CTAs of a single task past wo_a's units (from the
-    units' end, ``attn_post.attn_woa0``: their weights' loads not held behind
-    a unit) -- on a two-task CTA a unit started only past both, its keys'
-    loads with it; 0: none move (no CTA past wo_a's left for them, or
-    ``ring``: wq_b a ring on every CTA, ``attn_pre.wqb_ring``, each unit past
-    its CTA's task alike)."""
+def wqb_place(s: int, d, fused: bool, index: bool, ring: bool) -> tuple[int, int]:
+    """The layer kernel's plain layer, K1's wq_b beside the units: (wq_b's
+    first CTA, ``attn_pre.run_attn_pre``'s ``wqb0``; the CTAs the units past
+    ``WQB_LAYER0`` move on). Only where units sit on the CTAs from
+    ``WQB_LAYER0`` (not ``ring``: wq_b a ring on every CTA,
+    ``attn_pre.wqb_ring``, each unit past its CTA's task alike), else
+    (``WQB_LAYER0``, 0). Past the units' CTAs where wq_b's tasks a CTA stay
+    those it takes from ``WQB_LAYER0``: every unit on a CTA free of wq_b, its
+    keys landed before q's wait. Else the units past ``WQB_LAYER0`` move on, a
+    multiple of 8 (an item's XCD kept), onto wq_b's CTAs of a single task past
+    wo_a's units (from the units' end, ``attn_post.attn_woa0``: their weights'
+    loads not held behind a unit) -- on a two-task CTA a unit started only
+    past both, its keys' loads with it; 0 where no CTA past wo_a's is left."""
     n = cta_count(s, d.heads)
     if not fused or index or ring or n <= WQB_LAYER0:
-        return 0
+        return WQB_LAYER0, 0
+    per = cdiv(d.wqb_tasks, BLOCKS - WQB_LAYER0)
+    if n < BLOCKS and cdiv(d.wqb_tasks, BLOCKS - n) <= per:
+        return n, 0
     # wq_b's CTA j holds tasks j, j + its CTAs: two below the overflow
     two_task = max(d.wqb_tasks - (BLOCKS - WQB_LAYER0), 0)
     first = max(WQB_LAYER0 + two_task, n + d.woa_tasks * len(token_tiles(s)))
     shift = -(-(first - WQB_LAYER0) // XCDS) * XCDS
-    return shift if n + shift <= BLOCKS else 0
+    return WQB_LAYER0, shift if n + shift <= BLOCKS else 0
 
 
 def unit_cta(bid, n, shift):
-    """CTA ``bid``'s item index for the emitter (``wqb_shift``): the units
+    """CTA ``bid``'s item index for the emitter (``wqb_place``): the units
     from ``WQB_LAYER0`` on the CTAs ``shift`` on, the CTAs they leave
     without one (an index past every XCD's items: a dead unit)."""
     if shift == 0:
@@ -261,20 +268,21 @@ def unit_cta(bid, n, shift):
     return left.select(bid + BLOCKS, moved.select(bid - shift, bid))
 
 
-def units_end(key, d, fused) -> int:
-    """The CTA past the last that holds a unit (``wqb_shift`` moves them on
-    in the layer kernel)."""
-    s, ring = key.tokens, wqb_ring(key)
-    return cta_count(s, d.heads) + wqb_shift(s, d, fused, key.index_bound_max > 0, ring)
+def units_place(key, d, fused) -> tuple[int, int]:
+    """(the CTA past the last that holds a unit, K1's wq_b first CTA): the
+    units and wq_b as ``wqb_place`` sets them in the layer kernel."""
+    s = key.tokens
+    wqb0, shift = wqb_place(s, d, fused, key.index_bound_max > 0, wqb_ring(key))
+    return cta_count(s, d.heads) + shift, wqb0
 
 
 def run_units(c, key, bid, lds):
     """CTA ``bid``'s item, if the step has one (``fits``: one round), placed
-    off wq_b's two-task CTAs in the layer kernel (``wqb_shift``)."""
+    off wq_b's two-task CTAs in the layer kernel (``wqb_place``)."""
     s, heads = key.tokens, c["d"].heads
     assert fits(s, heads), f"attn_mla_rowgroup: {items(s, heads)} items past one round"
     ring = wqb_ring(key)
-    shift = wqb_shift(s, c["d"], c["fused"], key.index_bound_max > 0, ring)
+    _, shift = wqb_place(s, c["d"], c["fused"], key.index_bound_max > 0, ring)
     emit = rgk.unit_emitter(heads)
     emit(lds, unit_cta(bid, cta_count(s, heads), shift), c["tid"], unit_source(c, key))
 
