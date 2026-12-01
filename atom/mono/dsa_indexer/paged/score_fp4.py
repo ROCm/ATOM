@@ -525,56 +525,71 @@ def _epi32(rows, r, acc, part, q0, q1):
     return part
 
 
+def _mf32(rows, it, kt, kv, kvs, acc):
+    """Item ``it`` = (row, n-tile) row-major's MFMA of k-tile kt."""
+    r, j = it // 2, it % 2
+    _, q, qs, _w = rows[r]
+    return mfma_scaled32(q[kt], kv[j * 2 + kt], acc, qs, kvs, FP4, FP4, kt, kt * 2 + j)
+
+
+def _first32(rows, kv, kvs):
+    zero = fx.Vector.filled(16, 0.0, fx.Float32)
+    return _mf32(rows, 0, 1, kv, kvs, _mf32(rows, 0, 0, kv, kvs, zero))
+
+
 @traced
-def _step32(c, lead, rows, outs, kv, kvs, st, after_mfmas):
-    """``_step`` on 32x32x64 MFMAs: items (row, n-tile) row-major, item k's two
-    MFMAs around item k - 1's epilogue; a row done, its n-tiles' sums meet in
-    one permlane32 swap (key L in lane L) and are stored."""
+def _step32(c, lead, rows, outs, kv, kvs, st, after_mfmas, acc0, nxt):
+    """``_step`` on 32x32x64 MFMAs: items (row, n-tile) row-major, item 0's
+    accumulator ``acc0`` done before; item k's two MFMAs around item k - 1's
+    epilogue, the last item's around the next step's item 0 (``nxt()``: its
+    keys and scales, the refill's; None past the walk's last step), whose
+    accumulator is returned. A row done, its n-tiles' sums meet in one
+    permlane32 swap (key L in lane L) and are stored."""
     a, lane = _stage_args(c), c["lane"]
     zero = fx.Vector.filled(16, 0.0, fx.Float32)
     R = len(rows)
-    items = [(r, j) for r in range(R) for j in range(2)]
-
-    def mf(it, kt, acc):
-        r, j = items[it]
-        _, q, qs, _w = rows[r]
-        return mfma_scaled32(q[kt], kv[j * 2 + kt], acc, qs, kvs, FP4, FP4, kt, kt * 2 + j)
-
+    n_items = 2 * R
     key = st * ip.STEP + lane
     totals = [None] * R
     parts = [[None, None] for _ in range(R)]
-    prev = None
-    for it in range_constexpr(len(items) + 1):
+    prev = acc0
+    out = None
+    for it in range_constexpr(1, n_items + 1):
         cur = None
+        last = it == n_items
+        if const_expr(last):
+            nk = nxt()
         rocdl.sched_barrier(0)
-        if const_expr(it < len(items)):
-            first = mf(it, 0, zero)
-        if const_expr(it == 0):
+        if const_expr(not last):
+            first = _mf32(rows, it, 0, kv, kvs, zero)
+        elif const_expr(nk is not None):
+            first = _mf32(rows, 0, 0, nk[0], nk[1], zero)
+        if const_expr(it == 1):
             rocdl.sched_barrier(0)
             after_mfmas()
         rocdl.sched_barrier(0)
-        p = None
-        if const_expr(it > 0):
-            pr, _pj = items[it - 1]
-            p = _epi32(rows, pr, prev, None, 0, M32_SPLIT)
+        pr, pj = (it - 1) // 2, (it - 1) % 2
+        p = _epi32(rows, pr, prev, None, 0, M32_SPLIT)
         rocdl.sched_barrier(0)
-        if const_expr(it < len(items)):
-            cur = mf(it, 1, first)
+        if const_expr(not last):
+            cur = _mf32(rows, it, 1, kv, kvs, first)
+        elif const_expr(nk is not None):
+            out = _mf32(rows, 0, 1, nk[0], nk[1], first)
         rocdl.sched_barrier(0)
-        if const_expr(it > 0):
-            pr, pj = items[it - 1]
-            parts[pr][pj] = _epi32(rows, pr, prev, p, M32_SPLIT, 16)
-            if const_expr(pj == 1):
-                totals[pr] = _swap_add(32, parts[pr][0], parts[pr][1])
-                bo.buffer_store(totals[pr], outs[pr], key, cache_modifier=CM_DEV)
+        parts[pr][pj] = _epi32(rows, pr, prev, p, M32_SPLIT, 16)
+        if const_expr(pj == 1):
+            totals[pr] = _swap_add(32, parts[pr][0], parts[pr][1])
+            bo.buffer_store(totals[pr], outs[pr], key, cache_modifier=CM_DEV)
         prev = cur
     if a["iprod"] != 0:
         _block_maxima(c, lead, rows, totals, key, st)
+    return out
 
 
 @traced
 def _walk_lean1_lazy32(c, lead, trow, count, step_of, init, rows, outs, rows_n):
-    for j, state in range(0, fx.Int64(count - 1), 1, init=init):
+    acc0 = _first32(rows, init[:4], _kvs_kc3(init[4:6], init[6]))
+    for j, state in range(0, fx.Int64(count - 1), 1, init=init + [acc0]):
         k = fx.Int32(j)
         raw_in = state[KC3_N]
         bufs, raws = [], []
@@ -584,13 +599,23 @@ def _walk_lean1_lazy32(c, lead, trow, count, step_of, init, rows, outs, rows_n):
             bufs.append(_keys_kc3(c, page, rows_n > 1))
             raws.append(_lz_raw(c, trow, step_of(k + 2)))
 
+        def nxt(bufs=bufs):
+            nb = bufs[0]
+            return nb[:4], _kvs_kc3(nb[4:6], nb[6])
+
         mine = [state[e] for e in range(KC3_N)]
         kvs = _kvs_kc3(mine[4:6], mine[6])
-        _step32(c, lead, rows, outs, mine[:4], kvs, step_of(k), refill)
-        carried = yield bufs[0] + raws
+        acc_next = _step32(
+            c, lead, rows, outs, mine[:4], kvs, step_of(k), refill,
+            state[KC3_N + 1], nxt,
+        )  # fmt: skip
+        carried = yield bufs[0] + raws + [acc_next]
     mine = [carried[e] for e in range(KC3_N)]
     kvs = _kvs_kc3(mine[4:6], mine[6])
-    _step32(c, lead, rows, outs, mine[:4], kvs, step_of(count - 1), lambda: None)
+    _step32(
+        c, lead, rows, outs, mine[:4], kvs, step_of(count - 1), lambda: None,
+        carried[KC3_N + 1], lambda: None,
+    )  # fmt: skip
 
 
 @traced
