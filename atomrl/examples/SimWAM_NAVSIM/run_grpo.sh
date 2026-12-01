@@ -17,6 +17,7 @@ ATOMRL_ROOT="$(cd "$HERE/../.." && pwd)"
 SIMWAM="${SIMWAM_ROOT:-${WORK:?set WORK or SIMWAM_ROOT}/src/SimWAM}"
 NPROC="${NPROC:-4}"
 CONFIG="${CONFIG:-$HERE/configs/simwam_navsim_grpo.yaml}"
+TRAIN_PY="${TRAIN_PY:-$HERE/train_grpo.py}"
 MASTER_PORT="${MASTER_PORT:-29531}"
 
 if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
@@ -83,7 +84,7 @@ exec torchrun \
   --nnodes 1 \
   --nproc_per_node "$NPROC" \
   --master_port "$MASTER_PORT" \
-  "$HERE/train_grpo.py" \
+  "$TRAIN_PY" \
   "output_dir=./runs/grpo/${TASK_BASENAME}/${RUN_ID}" \
   "wandb.name=${TASK_BASENAME}" \
   "${CFG_OVERRIDES[@]}" \
