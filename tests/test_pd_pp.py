@@ -2256,6 +2256,8 @@ class _PtrNic(_ByteNic):
 
 def _arm_state_staging(mc, nic, connector, *, slot_bytes=64):
     """One KDA state staging slot over ``nic`` and views of the slot regions."""
+    from atom.kv_transfer.disaggregation.mooncake.landing import LandingCredits
+
     connector._state_staging = nic.tensor(
         _STATE_STAGING, _STATE_STAGING + slot_bytes
     ).view(1, slot_bytes)
@@ -2264,6 +2266,7 @@ def _arm_state_staging(mc, nic, connector, *, slot_bytes=64):
         nic.tensor(base, base + _SRC_SLOTS * bps).view(_SRC_SLOTS, bps)
         for base, bps in connector._slot_regions
     ]
+    connector._state_landing_credits = LandingCredits()
     connector._send_worker_stream = MagicMock()
 
 
@@ -2346,6 +2349,7 @@ _K_KV_STAGING = 32768
 def _kimi_stage(mc, nic, *, slot_bytes=None):
     """A Kimi-K3.1 PP stage on ``nic``. ``slot_bytes`` arms MLA staging with
     two slots of that size; without it the rows go per token."""
+    from atom.kv_transfer.disaggregation.mooncake.landing import LandingCredits
     from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
 
     connector = _pp_stage_connector(mc, nic)
@@ -2359,6 +2363,7 @@ def _kimi_stage(mc, nic, *, slot_bytes=None):
     connector._block_head_major_runs = [None] * 3
     connector._block_region_consumer_indices = [1, 2, 4]
     connector._send_worker_stream = MagicMock()
+    connector._landing_credits = LandingCredits()
     # The backend packs a rank's index rows into preshuffled 16-row tiles; this
     # stand-in packs them row by row, enough to see them reach the peer.
     connector._index_staging_chunk_pages = 256
@@ -2391,6 +2396,10 @@ def _kimi_request(dcp_rank):
 
     request = _dcp_tp_request()
     request.update(
+        request_id="req-1",
+        write_nonce=5,
+        notify_host="decode",
+        notify_port=9,
         consumer_block_base_addrs=_K_DST_MLA + _K_DST_IDX,
         consumer_block_bpb=[_K_MLA_PAGE] * 3 + [_K_IDX_PAGE] * 2,
         consumer_region_roles=[MLA_KV_ROLE] * 3 + [INDEX_CACHE_ROLE] * 2,
@@ -2503,6 +2512,411 @@ def test_only_kimi_slot_backends_build_mla_staging():
         if kimi:
             # The index layer keeps its own staging pool.
             assert list(conn._kv_source_views) == [0, 1]
+
+
+# ---------------------------------------------------------------------------
+# Landing: a DCP decode lends the stage a slot of its MLA row pool and of its
+# KDA state pool; the stage writes each packed image in one RDMA and the decode
+# scatters it. A request that lands both completes once, after both.
+# ---------------------------------------------------------------------------
+
+
+def _kimi_receiver(nic, *, state):
+    """A CPU decode-side receiver, MLA rows or KDA state, whose scatter is a
+    memmove into ``nic``."""
+    import ctypes
+
+    from atom.kv_transfer.disaggregation.landing_scatter import (
+        segment_table_capacity,
+    )
+    from atom.kv_transfer.disaggregation.mooncake.landing import LandingReceiver
+
+    if state:
+        bases = _K_DST_SLOT
+        widths = [_CONV_BPS // 2] * 3 + [_SSM_BPS // 2] * 3 + [_CURSOR_BPS]
+        regions, slot_bytes = list(range(7)), 64
+    else:
+        bases = _K_DST_MLA + _K_DST_IDX
+        widths = [_K_MLA_PAGE] * 3 + [_K_IDX_PAGE] * 2
+        regions, slot_bytes = [0, 1, 2], 2 * _K_MLA_PAGE
+    sent, finished = [], []
+    recv = LandingReceiver(
+        device=None,
+        pool_slots=8,
+        slot_bytes=slot_bytes,
+        units_per_page=1 if state else _K_BLOCK,
+        consumer_key="consumer:1234",
+        region_bases=bases,
+        region_block_bytes=widths,
+        region_indices=regions,
+        send=lambda addr, parts: sent.append((addr, parts)),
+        finish=lambda req, failed: finished.append((req, failed)),
+        table_segments=segment_table_capacity(1024),
+        credit_pool="state" if state else "",
+    )
+
+    def copy(src, dst, nbytes, _events):
+        for s, d, n in zip(src, dst, nbytes):
+            ctypes.memmove(
+                nic.ptr(recv._dst_origin + int(d)),
+                recv.pool.data_ptr() + int(s),
+                int(n),
+            )
+
+    recv._copy_segments = copy
+    recv.sent = sent
+    return recv
+
+
+def _run_listener(monkeypatch, mc, listener, messages):
+    """Run a connector's listener loop over ``(type, payload)`` messages."""
+    from contextlib import nullcontext
+
+    class _Stop(Exception):
+        pass
+
+    class _Socket:
+        def poll(self, timeout):
+            if not messages:
+                raise _Stop
+            return mc.zmq.POLLIN
+
+        def getsockopt(self, _option):
+            return b"tcp://0.0.0.0:1"
+
+        def recv_multipart(self):
+            if not messages:
+                raise _Stop
+            return [b"peer", *messages.pop(0)]
+
+    conn = listener.__self__
+    conn._completed_prefills_lock = threading.Lock()
+    conn._pending_chunked_requests = []
+    conn._chunked_admissions = {}
+    conn._chunked_local_ids = {}
+    conn._listener_bound = threading.Event()
+    conn._listener_error = None
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *_a, **_k: nullcontext(_Socket()))
+    with pytest.raises(_Stop):
+        listener()
+
+
+@pytest.mark.parametrize("offered", ["both", "mla", "state"])
+@pytest.mark.parametrize("dcp_rank", [0, 1])
+def test_kimi_mla_rows_land_beside_the_kda_state(
+    _no_cuda_stream, monkeypatch, dcp_rank, offered
+):
+    """The decode scatters both landings into the per-token path's bytes, the
+    request completes once after both, and each credit goes back to its pool.
+
+    With one landing offered, the other half goes out staged and the request
+    completes on the one receiver that tracks it.
+    """
+    msgpack = pytest.importorskip("msgpack")
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.state_gather import KDA_SLOT_LAYOUT
+
+    oracle = _kimi_oracle(mc, dcp_rank)
+    nic = _PtrNic()
+    # Two 256-byte slots: 40 rows x 2 rows x 8 B pack into three, so they land.
+    connector = _kimi_stage(mc, nic, slot_bytes=2 * _K_MLA_PAGE)
+    _arm_state_staging(mc, nic, connector)
+    sent = []
+    connector._send_on_socket = lambda _addr, parts, repeat=1: sent.extend(
+        [parts] * repeat
+    )
+
+    mla = _kimi_receiver(nic, state=False)
+    state = _kimi_receiver(nic, state=True)
+    consumer = object.__new__(mc.MooncakeConnector)
+    consumer._landing, consumer._state_landing = mla, state
+    consumer._completion_lock = threading.Lock()
+    consumer._pending_handoffs = {}
+    consumer._landing_gates = {}
+    done = []
+    consumer._complete_recv = lambda req, failed: done.append((req, failed))
+    for recv in (mla, state):
+        recv._finish = consumer._landing_finished
+
+    request = _kimi_request(dcp_rank)
+    began = 0
+    if offered in ("both", "mla"):
+        request["mla_landing"] = mla.advertise("stage1", 2)
+        connector._landing_credits.sync("consumer:1234", request["mla_landing"])
+        mla.begin("req-1", 5, list(_K_DST_BLOCKS), {1: "stage1"})
+        began += 1
+    if offered in ("both", "state"):
+        request["state_landing"] = {
+            **state.advertise("stage1", 2),
+            "layout": KDA_SLOT_LAYOUT,
+        }
+        connector._state_landing_credits.sync("consumer:1234", request["state_landing"])
+        state.begin("req-1", 5, [3], {1: "stage1"})
+        began += 1
+    if began > 1:  # as start_load_kv arms it
+        consumer._landing_gates["req-1"] = {"left": began, "failed": False}
+
+    assert _kimi_transfer(mc, connector, request)
+    mc.MooncakeConnector._notify_transfer_result(connector, request, success=True)
+    kinds = [parts[0] for parts in sent]
+    assert kinds.count(mc.MSG_LANDING_READY) == (3 if offered != "state" else 0)
+    assert kinds.count(mc.MSG_STATE_LANDING_READY) == (1 if offered != "mla" else 0)
+    assert kinds.count(mc.MSG_WRITE_DONE) == 3  # sent three times, counted once
+    # One descriptor per landed slot; staged, the three slots take five.
+    if offered == "state":
+        assert nic.descriptors["staged-kv"] == 5 and "landed-kv" not in nic.descriptors
+    else:
+        assert nic.descriptors["landed-kv"] == 3 and "staged-kv" not in nic.descriptors
+    if offered == "mla":
+        assert nic.descriptors["staged-state"] == 3
+    else:
+        assert nic.descriptors["landed-state"] == 1
+
+    _run_listener(monkeypatch, mc, consumer._notification_listener, sent)
+    assert done == []  # nothing scattered yet
+    for recv in (mla, state):
+        recv._process(recv._drain(block=False))
+    assert done == [("req-1", False)]
+    assert consumer._landing_gates == {}
+    assert (nic.compared() == oracle.compared()).all()
+
+    # The returned credits reach the pool that lent them; each pool's epoch
+    # is its own, so a credit read against the other pool is dropped.
+    credits = [parts for _addr, parts in mla.sent + state.sent]
+    assert {msgpack.loads(p).get("pool") for _kind, p in credits} == {
+        "both": {None, "state"},
+        "mla": {None},
+        "state": {"state"},
+    }[offered]
+    connector._side_channel_port = 1
+    _run_listener(monkeypatch, mc, connector._write_listener, credits)
+    for credits_of, landing in (
+        (connector._landing_credits, request.get("mla_landing")),
+        (connector._state_landing_credits, request.get("state_landing")),
+    ):
+        if landing is None:
+            continue
+        held = credits_of._targets["consumer:1234"]
+        assert held.in_flight == set()
+        assert sorted(held.free) == sorted(landing["slots"])
+
+
+@pytest.mark.parametrize("pool", ["mla", "state"])
+def test_a_failed_landed_write_quarantines_only_its_credit(_no_cuda_stream, pool):
+    """No READY for a slot that may hold a partial write, and the slot stays
+    out of the free list; the other pool's credits are not touched."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.state_gather import KDA_SLOT_LAYOUT
+
+    nic = _PtrNic()
+    connector = _kimi_stage(mc, nic, slot_bytes=2 * _K_MLA_PAGE)
+    _arm_state_staging(mc, nic, connector)
+    sent = []
+    connector._send_on_socket = lambda _addr, parts, repeat=1: sent.append(parts)
+    label = {"mla": "landed-kv", "state": "landed-state"}[pool]
+    connector._rdma_write = lambda *args, **kwargs: (
+        args[5] != label and nic.write(*args, **kwargs)
+    )
+    request = _kimi_request(0)
+    request["mla_landing"] = {
+        "epoch": 3,
+        "base": 53248,
+        "slot_bytes": 2 * _K_MLA_PAGE,
+        "slots": [0, 1, 2, 3],
+    }
+    request["state_landing"] = {
+        "layout": KDA_SLOT_LAYOUT,
+        "epoch": 4,
+        "base": 57344,
+        "slot_bytes": 64,
+        "slots": [0],
+    }
+    connector._landing_credits.sync("consumer:1234", request["mla_landing"])
+    connector._state_landing_credits.sync("consumer:1234", request["state_landing"])
+
+    assert not _kimi_transfer(mc, connector, request)
+
+    mla = connector._landing_credits._targets["consumer:1234"]
+    state = connector._state_landing_credits._targets["consumer:1234"]
+    failed, other = (mla, state) if pool == "mla" else (state, mla)
+    assert len(failed.quarantined) == 1 and not failed.in_flight
+    assert not other.quarantined
+    ready = {"mla": mc.MSG_LANDING_READY, "state": mc.MSG_STATE_LANDING_READY}
+    assert ready[pool] not in [parts[0] for parts in sent]
+    assert sorted(connector._kv_staging_slots.free) == [0, 1]
+    assert connector._state_staging_slots.free == [0]
+
+
+@pytest.mark.parametrize("spent", [None, "mla", "state"])
+def test_kimi_decode_offers_its_landings_and_completes_after_both(monkeypatch, spent):
+    """`start_load_kv` gives each prefill stage a partition of every pool with
+    slots left and tracks the request in each pool it offered. A request in
+    both completes once, after the second receiver settles."""
+    msgpack = pytest.importorskip("msgpack")
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.staging_config import landing_spec
+    from atom.kv_transfer.disaggregation.state_gather import KDA_SLOT_LAYOUT
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
+    nic = _PtrNic()
+    pools = {
+        "mla": _kimi_receiver(nic, state=False),
+        "state": _kimi_receiver(nic, state=True),
+    }
+    if spent is not None:
+        # An earlier prefill instance took every slot of that pool.
+        pools[spent]._unassigned.clear()
+
+    consumer = object.__new__(mc.MooncakeConnector)
+    consumer.is_producer = False
+    consumer.tp_size, consumer.tp_rank, consumer.dp_rank = 1, 0, 0
+    consumer.dcp_size, consumer.dcp_rank, consumer.dcp_interleave_size = 2, 1, 1
+    consumer.local_ip, consumer.rpc_port, consumer.ib_device = "decode", 1, None
+    consumer._notification_port = 9
+    consumer._num_local_layers = 3
+    consumer._block_regions = list(
+        zip(_K_DST_MLA + _K_DST_IDX, [_K_MLA_PAGE] * 3 + [_K_IDX_PAGE] * 2)
+    )
+    consumer._block_region_roles = [MLA_KV_ROLE] * 3 + [INDEX_CACHE_ROLE] * 2
+    consumer._unit_layout = None
+    consumer._has_slot_regions = True
+    consumer._slot_regions = [(base, 64) for base in _K_DST_SLOT]
+    consumer._swa_block_regions = []
+    consumer._staging_pool_size = consumer._staging_slot_bytes = 0
+    consumer._fp4_index_layout = False
+    consumer._landing_spec = landing_spec(
+        SimpleNamespace(
+            kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+            decode_context_parallel_size=2,
+            kv_cache_block_size=_K_BLOCK,
+            hf_config=SimpleNamespace(model_type="kimi_linear", kv_lora_rank=512),
+        )
+    )
+    assert consumer._landing_spec is not None
+    consumer._landing, consumer._state_landing = pools["mla"], pools["state"]
+    consumer._completion_lock = threading.Lock()
+    consumer._landing_gates = {}
+    consumer._pending_handoffs = {}
+    consumer._pending_recv_expected = {}
+    consumer._pending_recv_nonce = {}
+    consumer._pending_recv_stall_watch = {}
+    consumer._pending_recv = set()
+    consumer._pending_recv_blocks = {}
+    consumer._pending_recv_slots = {}
+    consumer._release_targets = {}
+    queued = []
+    consumer._enqueue_write_requests = queued.extend
+    done = []
+    consumer._complete_recv = lambda req, failed: done.append((req, failed))
+    for recv in pools.values():
+        recv._finish = consumer._landing_finished
+
+    meta = ConnectorMetadata()
+    meta.add_new_req_to_recv(
+        "req-1",
+        list(_K_DST_BLOCKS),
+        {
+            "remote_block_ids": list(_K_SRC_BLOCKS),
+            "remote_host": "prefill",
+            "remote_handshake_port": 6301,
+            "remote_pp_size": 2,
+            "tp_size": 1,
+            "transfer_id": 7,
+            "local_slot_index": 3,
+            "remote_slot_index": 5,
+            "src_block_skip_factor": 2,
+        },
+    )
+    mc.MooncakeConnector.start_load_kv(consumer, meta)
+
+    assert [parts[0] for _addr, parts in queued] == [mc.MSG_WRITE_REQUEST] * 2
+    requests = [msgpack.loads(parts[1]) for _addr, parts in queued]
+    for stage, request in enumerate(requests):
+        assert request["has_slot_regions"] and request["dst_slot_index"] == 3
+        for name, key in (("mla", "mla_landing"), ("state", "state_landing")):
+            if name == spent:
+                assert key not in request
+                continue
+            # Eight slots per pool over two stages.
+            assert request[key]["slots"] == list(range(4 * stage, 4 * stage + 4))
+            assert request[key]["epoch"] == pools[name].epoch
+        assert "layout" not in request.get("mla_landing", {})
+        if spent != "state":
+            assert request["state_landing"]["layout"] == KDA_SLOT_LAYOUT
+    gate = {"left": 2, "failed": False}
+    assert consumer._landing_gates == ({"req-1": gate} if spent is None else {})
+
+    # Neither stage landed a slot: each write-done ends its stage in every
+    # receiver that tracks the request, and the last one completes it.
+    nonce = requests[0]["write_nonce"]
+    for stage in range(2):
+        assert done == []
+        mc.MooncakeConnector._record_write_done(
+            consumer, "req-1", stage, 0, nonce, landed_slots=[], state_landed_slots=[]
+        )
+    assert done == [("req-1", False)]
+    assert consumer._landing_gates == {}
+
+
+def test_state_landing_is_swept_and_acked_with_the_mla_one():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = object.__new__(mc.MooncakeConnector)
+    receiver = MagicMock()
+    connector._state_landing = receiver
+    connector._write_request_error = None
+    connector.is_producer = False
+    # get_finished sweeps both receivers before anything else it does.
+    connector._expire_pending_recvs = MagicMock(side_effect=StopIteration)
+    with pytest.raises(StopIteration):
+        mc.MooncakeConnector.get_finished(connector)
+    receiver.sweep.assert_called_once()
+    mc.MooncakeConnector._record_write_ack(
+        connector, {"request_id": "r", "write_nonce": 1, "write_window_s": 5}
+    )
+    receiver.stage_acked.assert_called_once()
+
+
+def test_only_kimi_slot_backends_build_mla_landing(monkeypatch):
+    """A Kimi DCP decode lands its MLA rows only; other slot backends none."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.staging_config import landing_spec
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
+    decode = SimpleNamespace(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+        decode_context_parallel_size=8,
+        kv_cache_block_size=16,
+        hf_config=SimpleNamespace(model_type="kimi_linear", kv_lora_rank=512),
+    )
+    for kimi in (True, False):
+        conn = object.__new__(mc.MooncakeConnector)
+        conn._has_slot_regions = True
+        conn._slot_mla_rows = kimi
+        conn._landing_spec = landing_spec(decode)
+        conn._block_region_roles = [MLA_KV_ROLE, MLA_KV_ROLE, INDEX_CACHE_ROLE]
+        conn.kv_caches_base_addr = [0, 4096, 8192]
+        conn._per_block_bytes_list = [9216] * 3
+        conn._cuda_device = None
+        conn.local_ip, conn.rpc_port = "d", 1
+        conn._send_on_socket = lambda *_a: None
+        landing = conn._build_landing()
+        assert (landing is not None) is kimi
+        if kimi:
+            assert landing._region_enabled.tolist() == [True, True, False]
 
 
 @pytest.mark.parametrize(

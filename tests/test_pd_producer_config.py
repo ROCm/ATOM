@@ -16,9 +16,12 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.staging_config import (
     kimi_mla_admitted,
+    kimi_mla_landing_configured,
     kimi_mla_staging_reserve_bytes,
+    kimi_state_landing_reserve_bytes,
     kimi_state_staging_reserve_bytes,
     kv_staging_reserve_bytes,
+    mla_landing_configured,
     mla_staging_reserve_bytes,
     staging_reserve_bytes,
 )
@@ -228,6 +231,7 @@ def test_kimi_mla_rows_are_admitted_only_with_a_per_token_indexer(
     monkeypatch, hf, kpool_env, admitted
 ):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
     if kpool_env is None:
         monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
     else:
@@ -235,8 +239,11 @@ def test_kimi_mla_rows_are_admitted_only_with_a_per_token_indexer(
     producer = _kimi_config(16, **hf)
     assert kimi_mla_admitted(producer) is admitted
     assert kimi_mla_staging_reserve_bytes(producer) == (128 << 20 if admitted else 0)
-    # Whatever Kimi admits, the plain MLA gate never takes a hybrid.
+    decode = _kimi_config(1, role="kv_consumer", dcp=8, **hf)
+    assert kimi_mla_landing_configured(decode) is admitted
+    # Whatever Kimi admits, the plain MLA gates never take a hybrid.
     assert mla_staging_reserve_bytes(producer) == 0
+    assert not mla_landing_configured(decode)
 
 
 def test_kimi_staging_pools_need_a_non_dcp_producer_and_their_switch(monkeypatch):
@@ -247,6 +254,20 @@ def test_kimi_staging_pools_need_a_non_dcp_producer_and_their_switch(monkeypatch
     assert staging_reserve_bytes(_kimi_config(16, role="kv_consumer")) == 0
     monkeypatch.setenv("ATOM_PD_MLA_STAGING", "0")
     assert staging_reserve_bytes(_kimi_config(16)) == 0
+
+
+def test_kimi_landing_pools_need_a_dcp_decode_and_their_switch(monkeypatch):
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    monkeypatch.delenv("ATOM_GLM5_KPOOL", raising=False)
+    decode = _kimi_config(1, role="kv_consumer", dcp=8)
+    assert kimi_mla_landing_configured(decode)
+    assert kimi_state_landing_reserve_bytes(decode) > 256 << 20
+    for other in (_kimi_config(1, role="kv_consumer"), _kimi_config(1, dcp=8)):
+        assert not kimi_mla_landing_configured(other)
+        assert kimi_state_landing_reserve_bytes(other) == 0
+    monkeypatch.setenv("ATOM_PD_MLA_LANDING", "0")
+    assert not kimi_mla_landing_configured(decode)
+    assert kimi_state_landing_reserve_bytes(decode) == 0
 
 
 def test_kv_staging_reserve_covers_the_connector_pool(monkeypatch):
