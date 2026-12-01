@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Train/infer consistency (ATOMRL_CONSISTENT=1) helpers.
+
+Run inside the ATOM image: pytest tests/atomrl/test_train_infer_consistency.py
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import types
+
+import pytest
+import torch
+
+decode_align = pytest.importorskip("atomrl.engine.alignment.decode_align")
+qwen3_atom = pytest.importorskip("atomrl.lumen.models.qwen3_atom")
+
+
+@pytest.fixture
+def clean_finders():
+    """Drop any after-import finder a test installed."""
+    before = list(sys.meta_path)
+    yield
+    sys.meta_path[:] = before
+
+
+def test_after_import_runs_callback_once(tmp_path, monkeypatch, clean_finders):
+    (tmp_path / "atomrl_hook_probe_mod.py").write_text("VALUE = 3\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    name = "atomrl_hook_probe_mod"
+    seen: list[types.ModuleType] = []
+    decode_align.after_import(name, seen.append)
+    try:
+        mod = importlib.import_module(name)
+        importlib.import_module(name)
+    finally:
+        sys.modules.pop(name, None)
+    assert len(seen) == 1
+    assert seen[0] is mod
+    assert mod.VALUE == 3
+
+
+def test_after_import_runs_now_when_already_loaded(monkeypatch, clean_finders):
+    name = "atomrl_hook_loaded_mod"
+    mod = types.ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, mod)
+    seen: list[types.ModuleType] = []
+    decode_align.after_import(name, seen.append)
+    assert seen == [mod]
+
+
+def test_stable_mm_pads_onto_split_k_one_row(monkeypatch):
+    split = {5: 4, 6: 2, 7: 1}
+    monkeypatch.setattr(
+        qwen3_atom,
+        "get_GEMM_A16W16_config",
+        lambda m, n, k, bias, dtype, otype: {"splitK": split.get(m, 1)},
+    )
+    monkeypatch.setattr(qwen3_atom, "_stable_m_cache", {})
+    calls: list[int] = []
+
+    def raw_mm(gemm, x, weight, bias, otype):
+        calls.append(x.shape[0])
+        return x @ weight.t()
+
+    torch.manual_seed(0)
+    x = torch.randn(1, 5, 16)
+    w = torch.randn(4, 16)
+    out = qwen3_atom.stable_mm(raw_mm, None, x, w, None, torch.float32)
+    assert calls == [7]
+    assert out.shape == (1, 5, 4)
+    assert torch.equal(out, (x.reshape(5, 16) @ w.t()).reshape(1, 5, 4))
+
+    calls.clear()
+    qwen3_atom.stable_mm(raw_mm, None, torch.randn(7, 16), w, None, torch.float32)
+    assert calls == [7]
+
+
+def test_stable_mm_keeps_an_opus_split_k_row(monkeypatch):
+    monkeypatch.setattr(
+        qwen3_atom,
+        "get_GEMM_A16W16_config",
+        lambda m, n, k, bias, dtype, otype: {"libtype": "opus", "splitK": 8},
+    )
+    monkeypatch.setattr(qwen3_atom, "_stable_m_cache", {})
+    calls: list[int] = []
+
+    def raw_mm(gemm, x, weight, bias, otype):
+        calls.append(x.shape[0])
+        return x @ weight.t()
+
+    qwen3_atom.stable_mm(raw_mm, None, torch.randn(3, 16), torch.randn(4, 16))
+    assert calls == [3]
+
+
+def test_aligned_rope_cache_leaves_the_triton_branch(monkeypatch):
+    """Prefill RoPE must run ATOM's aiter ``rotary_emb`` branch, not Triton.
+
+    ATOM fixes ``use_triton_attn`` in ``__init__``; its Triton
+    ``fused_qk_rope_reshape_and_cache`` rotates q and k with different
+    arithmetic from the trainer's aiter RoPE.
+    """
+    seen: dict[str, object] = {}
+
+    class _Impl:
+        use_triton_attn = True
+
+        def rope_cache(self, q, k, v, qkv, position, fwd_ctx):
+            seen["triton"] = self.use_triton_attn
+            return q, k, v
+
+    monkeypatch.setattr(decode_align, "_plan", None)
+    decode_align.patch_attention(types.SimpleNamespace(PagedAttentionImpl=_Impl))
+
+    ctx = types.SimpleNamespace(context=types.SimpleNamespace(is_prefill=True))
+    assert _Impl().rope_cache("q", "k", "v", None, None, ctx) == ("q", "k", "v")
+    assert seen == {"triton": False}
+
+
+def test_aligned_score_rows_matches_training_log_softmax():
+    """Rollout logprobs use the trainer's float32 ``log_softmax`` gather bit for bit."""
+    token_logprobs = pytest.importorskip("atom.model_engine.token_logprobs")
+    module = types.SimpleNamespace(_score_rows=token_logprobs._score_rows)
+    decode_align._patch_score_rows(module)
+    decode_align._patch_score_rows(module)
+    assert module._score_rows._atomrl_log_softmax
+
+    torch.manual_seed(0)
+    logits = (torch.randn(6, 997) * 8).to(torch.bfloat16)
+    logits[:, 990:] = float("-inf")
+    rows = torch.tensor([0, 2, 3, 5])
+    ids = torch.tensor([4, 0, 989, 17])
+
+    values, candidates, ranks = module._score_rows(logits, rows, ids, 3)
+    expected = torch.log_softmax(logits[rows].float(), dim=-1)
+    assert torch.equal(values[:, 0], expected.gather(-1, ids[:, None]).squeeze(-1))
+    assert torch.equal(values[:, 1:], expected.gather(-1, candidates.long()))
+
+    ref_values, ref_candidates, ref_ranks = token_logprobs._score_rows(
+        logits, rows, ids, 3
+    )
+    assert torch.equal(candidates, ref_candidates)
+    assert torch.equal(ranks, ref_ranks)
+    assert torch.allclose(values, ref_values, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton quant needs a GPU")
+@pytest.mark.parametrize("shape", [(256, 256), (384, 128)])
+def test_fp8_dense_weight_quant_matches_atom_bit_for_bit(shape):
+    utils = pytest.importorskip("atom.quantization.quark.utils")
+    from aiter.ops.shuffle import shuffle_weight
+    from atomrl.lumen.ops.gemm import fp8_dense
+
+    torch.manual_seed(1)
+    w = torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+    q_ref, s_ref = utils.quantize_weight_to_fp8_128x128_blockscale(w, fp8_dense._fp8())
+    q, s, t, t_s = fp8_dense._quant_weights([w])
+    q_ref_t = q_ref.t().contiguous()
+    assert torch.equal(
+        q.view(torch.uint8), shuffle_weight(q_ref, layout=(16, 16)).view(torch.uint8)
+    )
+    assert torch.equal(
+        t.view(torch.uint8), shuffle_weight(q_ref_t, layout=(16, 16)).view(torch.uint8)
+    )
+    assert torch.equal(s, s_ref)
+    assert torch.equal(t_s, s_ref.t().contiguous())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton GEMM needs a GPU")
+@pytest.mark.parametrize("n,k", [(6144, 4096), (4096, 12288), (1000, 4096)])
+def test_rowinv_mm_rows_do_not_depend_on_m(monkeypatch, n, k):
+    """Decode (M <= 32) and packed training (M ~ 4096) rows match bit for bit."""
+    from atomrl.lumen.ops import aligned_bf16
+
+    monkeypatch.setenv("ATOMRL_ALIGN_GEMM", "rowinv")
+    torch.manual_seed(0)
+    w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+    x = torch.randn(4096, k, dtype=torch.bfloat16, device="cuda")
+    full = aligned_bf16.rowinv_mm(x, w)
+    ref = x[:32].float() @ w.float().t()
+    assert (full[:32].float() - ref).abs().max() < 0.05
+    for m in (1, 5, 16, 32, 33, 100, 777, 2048):
+        assert torch.equal(aligned_bf16.rowinv_mm(x[:m], w), full[:m])
+    out = torch.empty(16, n, dtype=torch.bfloat16, device="cuda")
+    via_stable = qwen3_atom.stable_mm(
+        None, None, x[:16], w, None, torch.bfloat16, out=out
+    )
+    assert via_stable is out and torch.equal(out, full[:16])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton norm needs a GPU")
+def test_qk_rmsnorm_matches_training_autograd():
+    """Rollout's q/k norm on qkv views equals the trainer's ``_QKNormFn`` forward."""
+    from atomrl.lumen.ops import aligned_bf16
+
+    nq, nk, d = 4, 2, 128
+    torch.manual_seed(0)
+    qkv = torch.randn(300, (nq + 2 * nk) * d, dtype=torch.bfloat16, device="cuda") * 3
+    wq = (torch.rand(d, device="cuda") + 0.5).to(torch.bfloat16)
+    wk = (torch.rand(d, device="cuda") + 0.5).to(torch.bfloat16)
+    q, k, _ = qkv.split([nq * d, nk * d, nk * d], dim=-1)
+    qo, ko = aligned_bf16.qk_rmsnorm(q, k, wq, wk, 1e-6, d)
+    for t in (1, 7, 32):
+        q_t, k_t = aligned_bf16.qk_rmsnorm(q[:t], k[:t], wq, wk, 1e-6, d)
+        assert torch.equal(q_t, qo[:t]) and torch.equal(k_t, ko[:t])
+
+    xs = q.reshape(-1, d).float()
+    ref = wq * (xs * torch.rsqrt(xs.pow(2).mean(-1, keepdim=True) + 1e-6)).to(
+        torch.bfloat16
+    )
+    assert (qo.reshape(-1, d).float() - ref.float()).abs().max() < 0.05
+
+    wq_p, wk_p = wq.clone().requires_grad_(True), wk.clone().requires_grad_(True)
+    q_in = q.detach().clone().requires_grad_(True)
+    k_in = k.detach().clone().requires_grad_(True)
+    q_tr, k_tr = qwen3_atom._QKNormFn.apply(q_in, k_in, wq_p, wk_p, 1e-6, d)
+    assert torch.equal(q_tr, qo) and torch.equal(k_tr, ko)
+    (q_tr.float().sum() + k_tr.float().pow(2).sum()).backward()
+    assert q_in.grad.shape == q.shape and torch.isfinite(q_in.grad).all()
+    assert wk_p.grad.shape == wk.shape and torch.isfinite(wk_p.grad).all()
