@@ -151,10 +151,9 @@ def _is_moe_layer(config: PretrainedConfig, layer_id: int) -> bool:
 
 def _tp_mega_layer(config: PretrainedConfig, layer_id: int) -> bool:
     """Whether layer ``layer_id``'s MoE runs TP MegaMoE (``--moe-backend mega``
-    on pure TP). Its output is then all-reduced on every step (the kernel's
-    steps in the kernel, the others by the block), so whatever reads it next
-    -- the next input norm, the final norm, the DSpark tap -- skips its
-    all-reduce."""
+    on pure TP). Its output is then all-reduced in the kernel on every step,
+    so whatever reads it next -- the next input norm, the final norm, the
+    DSpark tap -- skips its all-reduce."""
     return (
         tp_mega_moe_selected(get_current_atom_config())
         and layer_id >= 0
@@ -364,8 +363,7 @@ class MiniMaxM3MoE(nn.Module):
         )
         # TP MegaMoE: one AITER launch runs the routed experts, the MXFP8
         # shared expert (kept MXFP8, AITER's `w1_shared`) and the all-reduce,
-        # on the steps it takes; the other steps run this block's standard
-        # path and all-reduce here, so the output is all-reduced either way.
+        # on every step, so the output is all-reduced.
         self.tp_mega = _tp_mega_layer(config, layer_id)
         # The MXFP8 shared expert in AITER's layout, owned here and handed to
         # the backend explicitly (`process_weights_after_loading`).
@@ -397,8 +395,8 @@ class MiniMaxM3MoE(nn.Module):
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE: the shared expert in the layout of AITER's kernel. The
         loader processes a parent before its children, so the MLP's weights
-        are still the row-major MXFP8 checkpoint bytes here (its GEMMs then
-        shuffle them their own way, for the steps the kernel does not take).
+        are still the row-major MXFP8 checkpoint bytes here (the MLP then
+        shuffles its own copy, which TP MegaMoE does not read).
         Derived once: `Config._init_moe_backend` refuses this backend under a
         runner that sleeps or syncs weights."""
         if not self.tp_mega:
@@ -420,17 +418,14 @@ class MiniMaxM3MoE(nn.Module):
         self.tp_mega_shared = shared
 
     def tp_mega_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The block's all-reduced output: from the kernel on the steps it
-        takes, else the standard path's sum, all-reduced here. Behind the
-        custom op `tp_mega_moe_forward`, which runs it eagerly (or while
-        recording a graph bucket) with the real row count."""
-        backend = self.experts.sp_mega_moe
-        if backend is not None and backend.runs(hidden_states.shape[0]):
-            router_logits = self.gate(hidden_states)
-            return backend.forward(
-                self.experts, hidden_states, router_logits, self.tp_mega_shared
-            )
-        return tensor_model_parallel_all_reduce(self._forward(hidden_states))
+        """The block's all-reduced output, from the TP MegaMoE kernel on every
+        step (routed + shared expert + all-reduce). Behind the custom op
+        `tp_mega_moe_forward`, which runs it eagerly (or while recording a
+        graph bucket) with the real row count."""
+        router_logits = self.gate(hidden_states)
+        return self.experts.sp_mega_moe.forward(
+            self.experts, hidden_states, router_logits, self.tp_mega_shared
+        )
 
     def _forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         router_logits = self.gate(hidden_states)

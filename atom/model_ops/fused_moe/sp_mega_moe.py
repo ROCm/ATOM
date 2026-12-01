@@ -26,16 +26,6 @@ logger = logging.getLogger("atom")
 MAX_LOCAL_TOKENS = 8192
 # AITER compares int32 launch epochs wrap-safe; reset well before they wrap.
 RESET_LAUNCHES = 1 << 30
-# Pure TP: the steps (rows) the small-batch engine serves, measured per layer
-# against the standard MoE on MiniMax-M3.1 TP4 (routed + shared expert +
-# all-reduce + the next norm, real layer-3 weights, inputs and routing; the
-# table is in ROCm/ATOM#3512): its small-M tier (a16w4, < 256 rows) and LB
-# tier are faster up to 6144 rows (6144: parity), except at 897..1024 rows,
-# where AITER's tuned `ar_sh8` 1024-row config is ~8% slower (the 1024-row
-# graph bucket). From 6145 rows up to AITER's big-M threshold (8192 on
-# M3.1 TP4) the LB tier is slower (7168: +5%), so the standard MoE keeps those.
-TP_SMALL_MAX_ROWS = 6144
-TP_STANDARD_ROWS = (897, 1024)
 SP_CONFIG = {"comm_mode": "ag_rs", "comm_dtype": "fp8"}
 # bf16 collectives (lossless, as the standard MoE's all-reduce), a16w4 below
 # 256 rows; the big-M path from AITER's smallest tuned big-M batch.
@@ -295,19 +285,17 @@ class SPMegaMoE:
 
 
 class TPMegaMoE(SPMegaMoE):
-    """Pure TP: every rank holds the same rows. On the steps it takes, one
-    launch a layer runs the routed experts, the MXFP8 shared expert and the
-    all-reduce (the kernel's `ar` mode); the model's MoE block runs its
-    standard path and all-reduces on every other step, so its output is
-    all-reduced on every step.
+    """Pure TP: every rank holds the same rows. Every step, one launch a layer
+    runs the routed experts, the MXFP8 shared expert and the all-reduce (the
+    kernel's `ar` mode), so the MoE block's output is all-reduced. AITER picks
+    the schedule (small-M, LB, big-M) and its launch config per step from its
+    own tuned tables.
     """
 
     name = "TP MegaMoE"
     # The model's MoE block calls `forward` (it covers the shared expert), not
     # FusedMoE.forward_impl.
     serves_block = True
-    # Rows per tier for the coverage log: small-M (a16w4), LB, big-M.
-    _TIERS = ((256, "small-M"), (TP_SMALL_MAX_ROWS, "LB"))
 
     def __init__(self, runtime, layer, num_layers, group):
         super().__init__(runtime, layer, num_layers, group)
@@ -317,8 +305,7 @@ class TPMegaMoE(SPMegaMoE):
         # when the step budget stays below it).
         bigm_rows = runtime.bigm_m * tp if runtime.bigm_m else 0
         self.bigm_rows = bigm_rows if bigm_rows <= self.max_rows else 0
-        # Coverage: steps / rows per tier, and the steps that keep the
-        # standard MoE.
+        # Coverage: steps / rows per AITER path.
         self.coverage: dict[str, list[int]] = {}
         self._steps = 0
         # The routing with the shared expert appended (last expert, weight 1),
@@ -334,26 +321,16 @@ class TPMegaMoE(SPMegaMoE):
         )
 
     def _big(self, rows):
-        return bool(self.bigm_rows) and self.bigm_rows <= rows <= self.max_rows
+        return bool(self.bigm_rows) and self.bigm_rows <= rows
 
     def runs(self, rows):
-        """Whether the kernel takes a `rows`-row step: the small-batch engine
-        up to TP_SMALL_MAX_ROWS (but TP_STANDARD_ROWS), the big-M path from
-        AITER's threshold. Big-M launches are not graph-capturable, so a step
-        recorded into a CUDA graph keeps the standard MoE there (consistently
-        for the whole step: the decision is made per row count while
-        recording)."""
-        low, high = TP_STANDARD_ROWS
-        if 0 < rows <= min(TP_SMALL_MAX_ROWS, self.max_rows):
-            return not low <= rows <= high
-        return self._big(rows) and not torch.cuda.is_current_stream_capturing()
+        """Every step: the backend has no fallback. (A step above `max_rows`
+        cannot occur: `initialize_sp_mega_moe` refuses a step budget past it.)"""
+        return True
 
     def tier(self, rows):
-        if not self.runs(rows):
-            return "standard"
-        if self._big(rows):
-            return "big-M"
-        return next(name for top, name in self._TIERS if rows <= top)
+        """AITER's path for a `rows`-row step, for the coverage log."""
+        return "big-M" if self._big(rows) else "small-batch engine"
 
     def before_step(self, rows):
         if rows > 0:
@@ -363,8 +340,8 @@ class TPMegaMoE(SPMegaMoE):
             self._steps += 1
             if self._steps % 5000 == 0 and self.runtime.cfg.rank == 0:
                 logger.info("%s coverage: %s", self.name, self.coverage_summary())
-        # One launch a layer, none on a step that keeps the standard MoE.
-        super().before_step(1 if self.runs(rows) else 0)
+        # One launch a layer.
+        super().before_step(1 if rows > 0 else 0)
 
     def coverage_summary(self):
         """Per tier: steps / rows (the host counts every step, replays
@@ -431,7 +408,19 @@ class TPMegaMoE(SPMegaMoE):
 
     def forward(self, layer, hidden_states, router_logits, shared):
         """The MoE block's all-reduced output (routed + the MXFP8 shared
-        expert ``shared``, which the block owns)."""
+        expert ``shared``, which the block owns). Raises while a CUDA graph
+        records a step on AITER's big-M path, which cannot be captured: the
+        capture sizes must stay below `bigm_rows` (graphs are recorded at
+        startup, so this refuses the deployment there)."""
+        rows = hidden_states.shape[0]
+        if self._big(rows) and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"--moe-backend mega on pure TP: a {rows}-row CUDA graph reaches "
+                f"AITER's big-M path (from {self.bigm_rows} rows), which cannot "
+                f"be captured; keep every capture size (--cuda-graph-sizes, "
+                f"ATOM_TOKEN_GRAPH_SIZES, x the speculative tokens per request) "
+                f"below {self.bigm_rows} rows"
+            )
         weights, ids = self._routes(layer, router_logits)
         self.runtime.set_weights(**_weights(layer, shared))
         # `ar` pads a row count that is not a multiple of tp itself.
@@ -582,8 +571,8 @@ def initialize_sp_mega_moe(model, config):
         # Every local row count of the small-batch engine, so no graph bucket
         # compiles during capture; it also sets up and warms the big-M path.
         if tp:
-            small = min(TP_SMALL_MAX_ROWS, max_local_rows * group.world_size)
-            runtime.prepare(range(1, math.ceil(small / group.world_size) + 1))
+            small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
+            runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
         else:
             runtime.prepare_all()
     except MegaMoeSetupError as exc:
@@ -599,6 +588,15 @@ def initialize_sp_mega_moe(model, config):
     backend = (TPMegaMoE if tp else SPMegaMoE)(
         runtime, layers[0], len(layers), group.cpu_group
     )
+    # TP serves every step: the largest one must fit what the runtime holds.
+    if tp and config.max_num_batched_tokens > backend.max_rows:
+        runtime.close()
+        raise _refuse(
+            f"a {config.max_num_batched_tokens}-row step exceeds the "
+            f"{backend.max_rows} rows MegaMoeTP serves; lower "
+            f"--max-num-batched-tokens",
+            mode,
+        )
     for layer in layers:
         layer.sp_mega_moe = backend
     logger.info(

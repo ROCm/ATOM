@@ -503,44 +503,77 @@ def test_tp_forward_is_one_launch_with_the_shared_route_appended(monkeypatch, ro
     assert (ids[:, :4] == torch.arange(4)).all() and (ids[:, 4] == 128).all()
 
 
-def test_tp_serves_the_small_engine_and_big_m_but_not_between(monkeypatch):
+def test_tp_serves_every_row_count(monkeypatch):
+    """No fallback: every step runs MegaMoE; AITER picks its path (the
+    coverage log names it)."""
     # 32768 rows a step (8192 local), big-M from 8192 rows (2048 local).
     backend = _tp_backend(_tp_runtime(max_local=8192, bigm_m=2048))
     capturing = [False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
-    top, (low, high) = fusion.TP_SMALL_MAX_ROWS, fusion.TP_STANDARD_ROWS
-    served = [0, 1, 256, 257, low - 1, low, high, high + 1, top, top + 1, 8191]
-    served += [8192, 32768, 32769]
-    expected = [False, True, True, True, True, False, False, True, True, False]
-    expected += [False, True, True, False]
-    assert [backend.runs(rows) for rows in served] == expected
-    assert [backend.tier(r) for r in (16, 257, high, top + 1, 8192)] == [
-        "small-M",
-        "LB",
-        "standard",
-        "standard",
-        "big-M",
-    ]
-    # Big-M is not graph-capturable: a recorded step keeps the standard MoE.
+    assert all(backend.runs(rows) for rows in range(1, 32769))
     capturing[0] = True
-    assert backend.runs(256) and not backend.runs(8192)
-    # No big-M path (AITER without it, or a small step budget).
+    assert all(backend.runs(rows) for rows in (1, 897, 1024, 6145, 8191, 8192))
+    assert [backend.tier(r) for r in (1, 1024, 7168, 8191, 8192, 32768)] == [
+        "small-batch engine"
+    ] * 4 + ["big-M"] * 2
+    # No big-M path (AITER without it for the shape, or a small step budget).
     small = _tp_backend(_tp_runtime(max_local=64))
-    assert [small.runs(rows) for rows in (1, 256, 257)] == [True, True, False]
+    assert small.bigm_rows == 0 and small.tier(256) == "small-batch engine"
+
+
+def _tp_forward_backend(monkeypatch, capturing):
+    import aiter
+
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(aiter, "topk_gating", Mock(), raising=False)
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda r: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    runtime = _tp_runtime(
+        max_local=2048, bigm_m=2048, set_weights=Mock(), forward=Mock()
+    )
+    layer = _tp_layer(
+        w13_weight_scale=2, w2_weight=3, w2_weight_scale=4,
+        e_score_correction_bias=None, renormalize=True,
+        routed_scaling_factor=1.0, scoring_func="sigmoid",
+    )  # fmt: skip
+    return _tp_backend(runtime), layer, runtime
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_a_captured_big_m_step_is_refused(monkeypatch, capturing):
+    """Big-M launches cannot be captured: a graph that would record one fails
+    (graphs are recorded at startup), instead of falling back. Eager big-M
+    steps and captured steps below the threshold run the kernel."""
+    backend, layer, runtime = _tp_forward_backend(monkeypatch, capturing)
+    for rows in (1, 8191):
+        backend.forward(layer, torch.zeros(rows, 8), torch.zeros(rows, 128), {})
+    assert runtime.forward.call_count == 2
+    big = partial(
+        backend.forward, layer, torch.zeros(8192, 8), torch.zeros(8192, 128), {}
+    )
+    if not capturing:
+        big()
+        assert runtime.forward.call_count == 3
+        return
+    with pytest.raises(RuntimeError, match="8192-row CUDA graph reaches AITER's big-M"):
+        big()
+    assert runtime.forward.call_count == 2
 
 
 def test_tp_steps_count_one_launch_a_layer_and_their_coverage(monkeypatch, host_copies):
     monkeypatch.setattr(fusion, "RESET_LAUNCHES", 8)
     runtime = _tp_runtime(
+        max_local=4096, bigm_m=2048,
         reset=Mock(), error_flag=lambda: torch.zeros(1, dtype=torch.int32),
         poll_errors=lambda: 0,
     )  # fmt: skip
     backend = _tp_backend(runtime, layers=3)
-    for rows in (1, 64, 65, 0):
+    for rows in (1, 8192, 0):
         backend.before_step(rows)
     assert backend.launches == 6
-    assert backend.coverage == {"small-M": [2, 65], "standard": [1, 65]}
-    backend.before_step(8)
+    assert backend.coverage == {"small-batch engine": [1, 1], "big-M": [1, 8192]}
+    backend.before_step(65)
     runtime.reset.assert_called_once_with()
     assert backend.launches == 0
 
@@ -569,9 +602,8 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
     assert (cfg["experts"], cfg["topk"]) == (5, 5)
     assert "bigm_min_tokens" not in cfg and cfg["max_local_tokens"] == 8192
     assert factory.call_args.kwargs["w1_shared"] == 5
-    # The small-batch engine's row counts (6144 rows, 1536 local).
-    local = fusion.TP_SMALL_MAX_ROWS // 4
-    assert list(runtime.prepare.call_args.args[0]) == list(range(1, local + 1))
+    # Every local row count of the small-batch engine (below big-M's 2048).
+    assert list(runtime.prepare.call_args.args[0]) == list(range(1, 2048))
     assert isinstance(backend, TPMegaMoE) and layer.sp_mega_moe is backend
     assert backend.bigm_rows == 8192 and backend.max_rows == 32768
     # One route scratch for the largest step, allocated at setup.
@@ -613,8 +645,8 @@ def test_tp_routing_memory_is_one_scratch_for_every_step(monkeypatch):
     assert scratch_ids.shape == (8192, 5)
     allocations = Mock(wraps=torch.ones)
     monkeypatch.setattr(torch, "ones", allocations)
-    # Decode / captured sizes, eager prefill no graph serves (3073..6144),
-    # the standard band and big-M.
+    # Decode / captured sizes, eager prefill no graph serves (3073..6144)
+    # and big-M.
     for capture, start in [(True, 1), (True, 512), (False, 1), (False, 3073)]:
         capturing[0] = capture
         for rows in (start, start + 1, 6144, 8192):
@@ -641,3 +673,23 @@ def test_tp_refuses_a_gpu_aiter_has_no_kernel_for(monkeypatch, sp_modules):
     ):
         initialize()
     factory.assert_not_called()
+
+
+def test_tp_refuses_a_step_budget_past_the_runtime(monkeypatch, sp_modules):
+    """Every step runs MegaMoE, so the largest one must fit: 32768 rows a step
+    against a runtime holding 1024 local rows (4096 at TP4), no big-M."""
+    runtime = Mock(
+        max_local_tokens=1024,
+        bigm_m=0,
+        cfg=SimpleNamespace(world_size=4, rank=0),
+        **{"poll_errors.return_value": 0},
+    )
+    layer, initialize = _initialize(
+        monkeypatch, sp_modules, Mock(return_value=runtime), 32768, tp=True,
+        shared={"w1_shared": 5},
+    )  # fmt: skip
+    vars(layer).update(vars(_tp_servable_layer(sp_modules.moe)))
+    with pytest.raises(RuntimeError, match="32768-row step exceeds the 4096 rows"):
+        initialize()
+    runtime.close.assert_called_once_with()
+    assert layer.sp_mega_moe is None

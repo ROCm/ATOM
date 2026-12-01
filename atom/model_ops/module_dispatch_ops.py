@@ -235,12 +235,10 @@ direct_register_custom_op(
 # TP MegaMoE (`--moe-backend mega` on pure TP)
 # ---------------------------------------------------------------------------
 #
-# On the steps the kernel takes, one launch runs the routed experts, the
-# shared expert and the all-reduce; the other steps run the standard MoE and
-# all-reduce after it, so the output is all-reduced either way. Which path a
-# step takes depends on its row count, symbolic in a compiled forward, so the
-# MoE block decides inside this op, at run time (or per bucket while a graph
-# records).
+# Every step, one launch runs the routed experts, the shared expert and the
+# all-reduce. The op keeps AITER's runtime (and its per-step host checks) out
+# of the compiled graph: the MoE block runs inside it, eagerly (or while a
+# graph bucket records), with the real row count.
 #
 # Caller contract (the module looked up by `layer_name`):
 #   `tp_mega_forward(hidden_states) -> Tensor` (all-reduced)

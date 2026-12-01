@@ -2,12 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3 under TP MegaMoE: a MoE layer's output is all-reduced exactly
-once a step, whichever path the step takes.
+once a step.
 
-The MoE op owns the decision: the kernel all-reduces the steps it takes, the
-block all-reduces the others itself. So whatever reads the output next -- the
-next layer's input norm, the final norm, the DSpark tap -- skips its own
-all-reduce statically, for every row count.
+Every step runs the kernel, which all-reduces in the same launch, so
+whatever reads the output next -- the next layer's input norm, the final
+norm, the DSpark tap -- skips its own all-reduce statically, for every row
+count.
 """
 
 from __future__ import annotations
@@ -62,7 +62,6 @@ def _moe(m3, backend):
     nn.Module.__init__(moe)
     moe.tp_mega = True
     moe.tp_mega_shared = {"w1_shared": torch.ones(1)}
-    moe._forward = lambda hidden: hidden * 2
     moe.gate = lambda hidden: hidden[:, :2]
     moe.experts = SimpleNamespace(sp_mega_moe=backend)
     return moe
@@ -70,30 +69,26 @@ def _moe(m3, backend):
 
 def _backend(reductions, calls):
     def forward(experts, hidden, logits, shared):
-        calls.append(shared)
+        calls.append((hidden.shape[0], shared))
         reductions.append("all_reduce")  # inside the kernel's launch
         return hidden * 3
 
-    return SimpleNamespace(runs=lambda rows: 0 < rows <= SERVED_MAX, forward=forward)
+    return SimpleNamespace(forward=forward)
 
 
-@pytest.mark.parametrize("rows", [1, SERVED_MAX, SERVED_MAX + 1, 4096])
-def test_the_moe_op_returns_an_all_reduced_output_on_every_step(m3, reductions, rows):
+@pytest.mark.parametrize("rows", [1, 897, 1024, 6145, 8192, 32768])
+def test_every_step_runs_the_kernel_and_is_reduced_once(m3, reductions, rows):
+    """No fallback to the standard MoE: whatever the row count, the block's
+    output comes from the kernel, all-reduced there and nowhere else."""
     calls = []
     moe = _moe(m3, _backend(reductions, calls))
+    moe._forward = None  # the standard path must not run (None: TypeError)
     hidden = torch.ones(rows, 4)
     out = moe.tp_mega_forward(hidden)
-    served = rows <= SERVED_MAX
-    torch.testing.assert_close(out, hidden * (3 if served else 2))
+    torch.testing.assert_close(out, hidden * 3)
     assert reductions == ["all_reduce"]
     # The block hands the backend its own shared expert, explicitly.
-    assert calls == ([moe.tp_mega_shared] if served else [])
-
-
-def test_before_the_backend_exists_the_block_still_reduces(m3, reductions):
-    moe = _moe(m3, None)
-    moe.tp_mega_forward(torch.ones(8, 4))
-    assert reductions == ["all_reduce"]
+    assert calls == [(rows, moe.tp_mega_shared)]
 
 
 def _decoder(m3, monkeypatch, input_reduced, tp_mega, fp8_qkv=False):
