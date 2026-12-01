@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from contextlib import ExitStack
+from functools import partial
 
 import torch
 import zmq
@@ -269,6 +270,12 @@ class EngineCore:
                     "prefill_token_graphs", wait_out=True
                 ),
             )
+            if self.scheduler.swap_space is not None:
+                # Blocking: every worker's copies are done when it returns
+                # (`ModelRunner.execute_kv_swap`; ordering in `kv_swap`).
+                self.scheduler.swap_executor = partial(
+                    self.runner_mgr.call_func, "execute_kv_swap", wait_out=True
+                )
             if (
                 config.parallel_config.data_parallel_size == 1
                 and config.pipeline_parallel_size == 1

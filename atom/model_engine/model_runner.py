@@ -851,6 +851,8 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # `--preemption-mode swap`'s copies (`kv_swap.KVSwapEngine`), else None.
+    kv_swap = None
     # ATOM_MORIIO_DIAG_POST_READY and ATOM_DRAFT_SLOT_CHECK, set in __init__.
     _diag_post_ready: ClassVar[bool] = False
     _draft_slot_check: Any = None
@@ -2569,6 +2571,13 @@ class ModelRunner:
             transfer_tensors,
             num_blocks=num_kvcache_blocks,
         )
+        # `--preemption-mode swap`: the same PAGE regions a P/D transfer moves,
+        # plus the backend's state slots (`kv_swap.KVSwapEngine.from_runner`).
+        self.kv_swap = None
+        if getattr(config, "preemption_mode", "recompute") == "swap":
+            from atom.model_engine.kv_swap import KVSwapEngine
+
+            self.kv_swap = KVSwapEngine.from_runner(self, transfer_tensors)
 
         # Cross-validate: compare estimated vs actual KV cache allocation.
         # `actual_kv_bytes` includes BOTH the unified pool tensors (counted by
@@ -2611,6 +2620,24 @@ class ModelRunner:
         ):
             torch.distributed.barrier()
         return True
+
+    def execute_kv_swap(self, ops) -> dict:
+        """Run a scheduling pass's swap copies (`kv_swap.SwapOp`) and return
+        once they are complete on every TP rank.
+
+        Called between forwards, never inside a graph capture or replay; the
+        copies go on the current stream behind the forward still in flight,
+        whose writes the swap-out must see. The scheduler hands the freed
+        blocks to other writers only after this returns, which is why rank 0's
+        reply has to mean every rank: the TP barrier after each rank's own sync.
+        """
+        if self.kv_swap is None:
+            raise RuntimeError("execute_kv_swap without --preemption-mode swap")
+        stats = self.kv_swap.execute(ops)
+        tp = get_tp_group()
+        if tp.world_size > 1:
+            torch.distributed.barrier(group=tp.cpu_group)
+        return stats
 
     def _local_tbo_eligibility(
         self, batch: ScheduledBatch

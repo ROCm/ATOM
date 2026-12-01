@@ -1321,6 +1321,17 @@ class GDNStateMixin(PoolRowsMixin):
 
         return regions, num_slots
 
+    def swap_slot_planes(self) -> list[tuple[torch.Tensor, int]]:
+        """Every slot-indexed tensor one request's state lives in, with its
+        slot axis: what `relocate_state_slots` moves, for a swap to host
+        (`kv_swap`). The layer-major caches index the slot on dim 1,
+        ReplaySSM's cursor on dim 0."""
+        runner = self.model_runner
+        planes = [(c, 1) for c in slot_indexed_caches(runner, self.replayssm)]
+        if self.replayssm:
+            planes.append((runner.replayssm_write_pos, 0))
+        return planes
+
     def relocate_state_slots(self, pairs: Sequence[tuple[int, int]]) -> None:
         """Relocate a live GDN state slot between Active Slot positions.
 

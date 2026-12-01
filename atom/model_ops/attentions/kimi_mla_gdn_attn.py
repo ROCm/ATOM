@@ -560,6 +560,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         )
         return out
 
+    def swap_slot_planes(self):
+        """The KDA planes plus the kpool tail, which shares their slot index."""
+        planes = super().swap_slot_planes()
+        tail = getattr(self.model_runner, "kpool_tail_cache", None)
+        if tail is not None:
+            planes.append((tail, 1))
+        return planes
+
     def relocate_state_slots(self, pairs) -> None:
         """Move the tail with the KDA state it shares a slot group with.
 

@@ -3965,6 +3965,52 @@ class BlockManager:
             # correct hash here.  Just allocate the block without hashing.
             block_table.append(self._fresh_block())
 
+    # ---------------- preemption by swap (`kv_swap`) ---------------- #
+
+    def can_swap_in(
+        self,
+        seq: Sequence,
+        num_blocks: int,
+        num_slots: int,
+        *,
+        num_new_tokens: int,
+        lookahead: int,
+        reserve_blocks: int = 0,
+    ) -> bool:
+        """Whether `seq` can come back into `num_blocks` fresh blocks and
+        `num_slots` state slots with room left for its next step
+        (`can_append`'s reach) and `reserve_blocks` for everyone else's."""
+        ebs = self._effective_block_size()
+        reach = len(seq) + max(num_new_tokens, lookahead)
+        grow = max(0, (reach + ebs - 1) // ebs - num_blocks)
+        if not self._has_page_units(num_blocks + grow + reserve_blocks):
+            return False
+        return not num_slots or self.state.has_free(num_slots)
+
+    def allocate_swapped_in(self, seq: Sequence, num_blocks: int, num_slots: int):
+        """Fresh blocks and slots for a seq whose bytes come back from host.
+
+        Nothing is claimed from the prefix cache: the copy-in restores every
+        block, a shared one included, so the seq resumes on exactly the bytes
+        it left with. The slots are the same width it held; the copy restores
+        each positionally (committed state first, then any rollback slots).
+        """
+        assert not seq.block_table, f"seq {seq.id} swaps in over live blocks"
+        for _ in range(num_blocks):
+            seq.block_table.append(self._fresh_block())
+        if num_slots:
+            seq.state_slots = self.state.pop_many(num_slots)
+            seq.state_fork_src = -1
+
+    def republish_swapped_in(self, seq: Sequence, hashed) -> None:
+        """Index the leading blocks that were published when `seq` left under
+        the same `(hash, token_ids)`, so decode's hash chain goes on from them
+        (`hash_decode_blocks` reads the parent's hash off the block table)."""
+        if not self.enable_prefix_caching:
+            return
+        for block_id, (h, token_ids) in zip(seq.block_table, hashed):
+            self.kv.publish(block_id, h, token_ids)
+
     def draft_writes_allocated(self, seq: Sequence) -> bool:
         """Whether `seq`'s blocks reach the end of this forward's draft round.
 

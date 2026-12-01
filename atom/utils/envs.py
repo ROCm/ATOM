@@ -258,6 +258,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lies outside the blocks of the forward's own requests. Checked on the
     # GPU and read back asynchronously, so it adds no synchronization.
     "ATOM_DRAFT_SLOT_CHECK": lambda: _flag_env("ATOM_DRAFT_SLOT_CHECK", "0"),
+    # --preemption-mode swap (debugging): digest every swapped request's blocks
+    # and state slots as it leaves and again where it lands, and count the
+    # round trips that are not bitwise exact. Two extra synchronous reads per
+    # swap; the counts ride the scheduler's `[swap]` log line.
+    "ATOM_SWAP_VERIFY": lambda: _flag_env("ATOM_SWAP_VERIFY", "0"),
     # P/D producer: 0 surfaces each prefill's sampled token from its own
     # forward, as for a producer with recurrent state, instead of deferring it
     # to one more decode step of that request.

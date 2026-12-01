@@ -164,6 +164,9 @@ class SequenceStatus(Enum):
     ABORTED = auto()
     FINISHED = auto()
     EXIT_ENGINE = auto()
+    # Preempted by swap (`--preemption-mode swap`): its blocks and state slots
+    # are in host memory and it waits in `Scheduler.swapped` to resume exactly.
+    SWAPPED = auto()
 
 
 class SequenceType(Enum):
