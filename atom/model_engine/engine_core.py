@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import heapq
 import logging
 import pickle
 import queue
 import threading
 import time
-from collections import deque
 from contextlib import ExitStack
 
 import torch
@@ -1185,10 +1185,11 @@ class DPEngineCoreProc(EngineCore):
         self._dp_group_hidden_work = False
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
-        # `dp_sync` utility commands waiting for every rank to have one
-        # (`defer_to_dp_round`), and whether `_sync_dp_state` found that round.
-        self._dp_round_commands: deque[tuple[str, dict]] = deque()
-        self._dp_round_ready = False
+        # `dp_sync` utility commands waiting for the round every rank has them
+        # for (`defer_to_dp_round`), by the sequence number `CoreManager` stamped,
+        # and the numbers the group failed (a late copy is failed on arrival).
+        self._dp_round_heap: list[tuple[int, str, dict]] = []
+        self._dp_round_expired: set[int] = set()
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1298,15 +1299,20 @@ class DPEngineCoreProc(EngineCore):
                         local_hidden = (
                             not local_unfinished and not self.scheduler.is_finished()
                         )
-                    global_has_unfinished, global_shutdown, global_held = (
-                        self._sync_dp_state(
-                            local_unfinished, shutdown, local_held, local_hidden
-                        )
+                    (
+                        global_has_unfinished,
+                        global_shutdown,
+                        global_held,
+                        dp_round,
+                    ) = self._sync_dp_state(
+                        local_unfinished, shutdown, local_held, local_hidden
                     )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
-                    # Every rank has a dp_sync command: all run it now, paired.
-                    self._run_dp_round_command()
+                    if dp_round is not None:
+                        # Every rank has this dp_sync command first: all run it
+                        # now, paired, held or not.
+                        self._run_dp_round(dp_round)
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1386,42 +1392,78 @@ class DPEngineCoreProc(EngineCore):
                 tracing.shutdown()
 
     def defer_to_dp_round(self, cmd: str, args: dict) -> bool:
-        """A ``dp_sync`` collective_rpc waits here, in arrival order, until every DP
-        rank of the group has one (`_sync_dp_state`), and then all run it in the same
-        round (`_run_dp_round_command`): its collectives pair up as the engine's own
-        do. Commands reach every engine in one order (`CoreManager`), so the heads
-        are the same call."""
-        self._dp_round_commands.append((cmd, args))
+        """A ``dp_sync`` utility command waits here until every DP rank of the group
+        has it (the vote in `_sync_dp_state`), and then all run it in the same round
+        (`_run_dp_round`), so the collectives it runs pair up as the engines' own do.
+
+        Ordered by the sequence number `CoreManager` stamped on it, not by arrival: two
+        callers' commands can reach two engines in opposite orders, and every rank must
+        name the same command first. A command the group already failed is failed here
+        on arrival."""
+        seq = args["dp_seq"]
+        if seq in self._dp_round_expired:
+            self._fail_dp_round_command(cmd, args)
+        else:
+            heapq.heappush(self._dp_round_heap, (seq, cmd, args))
         return True
 
-    def _expire_dp_round_commands(self) -> None:
-        """Fail the waiting commands whose deadline passed, before the vote that would
-        count them: every rank holds the same deadline, so none of them runs it."""
-        while self._dp_round_commands:
-            cmd, args = self._dp_round_commands[0]
-            deadline = args.get("deadline")
-            if deadline is None or time.time() < deadline:
-                return
-            self._dp_round_commands.popleft()
-            self.output_queue.put_nowait(
-                (
-                    "UTILITY_RESPONSE",
-                    {
-                        "cmd": cmd,
-                        "request_id": args.get("request_id"),
-                        "method": args.get("method"),
-                        "error": "not every DP engine had the dp_sync call by its "
-                        "deadline; no engine ran it",
-                    },
-                )
+    def _fail_dp_round_command(self, cmd: str, args: dict) -> None:
+        self.output_queue.put_nowait(
+            (
+                "UTILITY_RESPONSE",
+                {
+                    "cmd": cmd,
+                    "request_id": args.get("request_id"),
+                    "method": args.get("method"),
+                    "error": "the DP engines did not all have the dp_sync call by its "
+                    "deadline; none of them ran it",
+                },
             )
+        )
 
-    def _run_dp_round_command(self) -> None:
-        """Run the head ``dp_sync`` command when `_sync_dp_state` found every rank has
-        one: the same call, in the same round, on every rank."""
-        if self._dp_round_ready:
-            cmd, args = self._dp_round_commands.popleft()
-            self.utility_handler.run_deferred(self, cmd, args)
+    def _dp_round_head_vote(self) -> tuple[int, int, int, int]:
+        """This rank's part of the DP round vote: ``(none, head, -head, expired)``.
+
+        ``none``: no command waits. ``head``, ``-head``: the oldest waiting command's
+        sequence number, so that a MAX over the group gives the largest as ``head`` and
+        (negated) the smallest as ``-(-head)``; a rank with none puts in neutral values.
+        ``expired``: the head's number if its deadline passed on this rank's clock. All
+        four are MAX-reduced and then read alike on every rank: the clocks are not."""
+        if not self._dp_round_heap:
+            return 1, 0, -(1 << 62), 0
+        seq, _, args = self._dp_round_heap[0]
+        deadline = args.get("deadline")
+        expired = seq if deadline is not None and time.time() >= deadline else 0
+        return 0, seq, -seq, expired
+
+    def _settle_dp_round(self, none, head, neg_head, expired) -> int | None:
+        """What the reduced vote says: fail the command the group found expired, and
+        return the number to run now, or None.
+
+        Every rank holds the oldest command it has; they are the same command when the
+        largest head (``head``) is the smallest (``-neg_head``) and none lacks one. A
+        command a rank found expired is failed on every rank, none having run it."""
+        if expired:
+            # A rank that has not got it yet fails it on arrival.
+            self._dp_round_expired.add(expired)
+            kept = []
+            for entry in self._dp_round_heap:
+                if entry[0] == expired:
+                    self._fail_dp_round_command(entry[1], entry[2])
+                else:
+                    kept.append(entry)
+            heapq.heapify(kept)
+            self._dp_round_heap = kept
+        if none or head != -neg_head or head == expired:
+            return None
+        return head
+
+    def _run_dp_round(self, seq: int) -> None:
+        """Run the oldest waiting dp_sync command, which the vote named: the same one
+        on every rank, in the same round."""
+        head_seq, cmd, args = heapq.heappop(self._dp_round_heap)
+        assert head_seq == seq, (head_seq, seq)
+        self.utility_handler.run_deferred(self, cmd, args)
 
     def _validate_dp_sync_interval(self, interval: int | None) -> int:
         """Reject different sync cadences before any rank enters the busy loop.
@@ -1472,7 +1514,7 @@ class DPEngineCoreProc(EngineCore):
         local_shutdown: bool = False,
         local_held: bool = False,
         local_hidden: bool = False,
-    ) -> tuple[bool, bool, bool]:
+    ) -> tuple[bool, bool, bool, int | None]:
         """MAX-reduce this rank's flags over the DP group. `local_hidden`
         (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
         reduced too, into `_dp_group_hidden_work`; every rank sends it, so the
@@ -1480,14 +1522,16 @@ class DPEngineCoreProc(EngineCore):
         this rank has a running decode (`Scheduler.has_running_decode`), into
         `dp_group_decoding`: some rank of the group decodes, so anything that
         delays this rank's next forward delays those decodes at the collective
-        too (a step hook reads it). Kept until the next sync."""
+        too (a step hook reads it). Kept until the next sync.
+
+        The fourth result is the dp_sync command to run in this round, if every
+        rank has the same one first (`defer_to_dp_round`): its sequence number,
+        else None. The vote carries it in the same all-reduce (`_dp_round_head_vote`)."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
-        self._dp_round_ready = False
         if self._shutting_down:
-            return local_has_unfinished, True, local_held
-        self._expire_dp_round_commands()
+            return local_has_unfinished, True, local_held, None
 
         try:
             state_tensor = torch.tensor(
@@ -1497,8 +1541,7 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
-                    # MAX of "has none": zero when every rank has a dp_sync command.
-                    int(not self._dp_round_commands),
+                    *self._dp_round_head_vote(),
                 ],
                 dtype=torch.int64,
                 device="cpu",
@@ -1506,18 +1549,26 @@ class DPEngineCoreProc(EngineCore):
             torch.distributed.all_reduce(
                 state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
             )
-            # One decode for the six flags.
-            unfinished, shutdown, held, hidden, decoding, none_waiting = (
-                state_tensor.tolist()
-            )
+            # One decode for the flags and the dp_sync head.
+            (
+                unfinished,
+                shutdown,
+                held,
+                hidden,
+                decoding,
+                none_waiting,
+                head,
+                neg_head,
+                expired,
+            ) = state_tensor.tolist()
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
-            self._dp_round_ready = none_waiting == 0
-            return unfinished == 1, shutdown == 1, held == 1
+            dp_round = self._settle_dp_round(none_waiting, head, neg_head, expired)
+            return unfinished == 1, shutdown == 1, held == 1, dp_round
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
             self._shutting_down = True
-            return local_has_unfinished, True, local_held
+            return local_has_unfinished, True, local_held, None
 
 
 # ---------------------------------------------------------------------------

@@ -14,7 +14,6 @@ dummy forward and KV drain are recorded instead of run.
 
 import itertools
 import time
-from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -328,8 +327,6 @@ class Loop:
         p._generation_paused = False
         p._idle_when_blocked = enabled
         p._dp_group_hidden_work = False
-        p._dp_round_commands = deque()
-        p._dp_round_ready = False
         p.dp_group = None  # a single rank: the interval agreement is local
         self.events = []
         self.votes = []
@@ -359,7 +356,7 @@ class Loop:
             # The real one reduces `local_hidden` into `_dp_group_hidden_work`.
             self.votes.append(local)
             p._dp_group_hidden_work = local_hidden or self.state.peer_hidden
-            return (local or bool(self.state.peers)), shutdown, held
+            return (local or bool(self.state.peers)), shutdown, held, None
 
         def blocked(seq):
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
@@ -652,7 +649,7 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
     p.label = "dp0"
     p._shutting_down = False
     p.dp_group = object()  # a real group: the flags go through all_reduce
-    p._dp_round_commands = deque()
+    p._dp_round_heap = []
     p.scheduler = SimpleNamespace(has_running_decode=lambda: False)
     sent = []
 
@@ -661,15 +658,16 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
         tensor[3] = 1  # a peer's hidden work
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    assert p._sync_dp_state(False, True, False) == (False, True, False)
-    assert sent == [[0, 1, 0, 0, 0, 1]]
+    assert p._sync_dp_state(False, True, False) == (False, True, False, None)
+    assert sent == [[0, 1, 0, 0, 0, 1, 0, -(1 << 62), 0]]
     assert p._dp_group_hidden_work is True
     assert p._sync_dp_state(True, False, False, local_hidden=True) == (
         True,
         False,
         False,
+        None,
     )
-    assert sent[-1] == [1, 0, 0, 1, 0, 1]
+    assert sent[-1] == [1, 0, 0, 1, 0, 1, 0, -(1 << 62), 0]
 
 
 # ------------------------------- switch ------------------------------------ #

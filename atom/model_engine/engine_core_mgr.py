@@ -4,6 +4,7 @@
 import asyncio
 import copy
 import hashlib
+import itertools
 import logging
 import multiprocessing
 import multiprocessing.shared_memory
@@ -14,7 +15,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event, Lock, RLock, Thread, local
 from typing import Any
@@ -76,9 +77,6 @@ from atom.utils import (
 )
 
 logger = logging.getLogger("atom")
-
-# Held while a dp_sync call is sent to the engines (`CoreManager.collective_rpc`).
-_DP_SYNC_SEND_ORDER = Lock()
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
@@ -366,6 +364,9 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
+        # Numbers the dp_sync commands: the engines of a DP group run them together,
+        # oldest number first, whatever order they arrived in.
+        self._dp_seq = itertools.count(1)
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -2141,9 +2142,9 @@ class CoreManager:
         collective across the DP engines (a graph recording over a DP-attention
         or expert-parallel model, a group the engines join together). Without it each
         engine runs the call when its own loop gets to it, and such a collective
-        deadlocks against the engines' own. Calls with ``dp_sync`` run in the order
-        they were made; a DP engine that does not have the command by the deadline
-        fails it on every engine, none having run it.
+        deadlocks against the engines' own. Calls with ``dp_sync`` are numbered here
+        and run oldest first; a call that the group finds past its deadline before
+        every engine had it fails on every engine, none having run it.
 
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
@@ -2170,20 +2171,17 @@ class CoreManager:
         worker_deadline = time.time() + engine_budget(timeout)
 
         with self._rpc_router.register(request_id) as replies:
-            # The engines run dp_sync calls together, so each must hold the same one
-            # first: one call at a time reaches all of them.
-            with _DP_SYNC_SEND_ORDER if dp_sync else nullcontext():
-                self.broadcast_utility_command(
-                    COLLECTIVE_RPC_CMD,
-                    request_id=request_id,
-                    method=method,
-                    args=tuple(args),
-                    kwargs=dict(kwargs or {}),
-                    barrier=bool(barrier),
-                    dp_sync=bool(dp_sync),
-                    timeout=engine_budget(timeout),
-                    deadline=worker_deadline,
-                )
+            self.broadcast_utility_command(
+                COLLECTIVE_RPC_CMD,
+                request_id=request_id,
+                method=method,
+                args=tuple(args),
+                kwargs=dict(kwargs or {}),
+                barrier=bool(barrier),
+                dp_sync=bool(dp_sync),
+                timeout=engine_budget(timeout),
+                deadline=worker_deadline,
+            )
             by_dp_rank: dict[int, dict] = {}
             while len(by_dp_rank) < engine_count:
                 remaining = deadline - time.monotonic()
@@ -2265,6 +2263,13 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if kwargs.get("dp_sync"):
+            if _ranks is not None:
+                raise ValueError(
+                    f"{cmd!r} with dp_sync goes to every engine: the DP group runs it "
+                    "together, and one that is missing would hold the others forever"
+                )
+            kwargs["dp_seq"] = next(self._dp_seq)
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))

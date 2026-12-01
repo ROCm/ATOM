@@ -161,7 +161,14 @@ class AsyncLLMEngine(LLMEngine):
             tags = ["weights", "kv_cache"]
 
         logger.info(f"AsyncLLMEngine wake_up: tags={tags}")
-        self.core_mgr.broadcast_utility_command_sync("resume_memory", tags=tags)
+        # Every DP engine resumes in the same round of its loop: the resume
+        # re-allocates the KV pool (ending in a barrier over the whole world) and
+        # records the graphs again, which runs the model's collectives across the DP
+        # engines. Left to each engine's own loop, one of them is in the DP vote
+        # waiting for peers that are already inside those collectives.
+        self.core_mgr.broadcast_utility_command_sync(
+            "resume_memory", tags=tags, dp_sync=True
+        )
         logger.info("AsyncLLMEngine wake_up: completed")
 
     def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:

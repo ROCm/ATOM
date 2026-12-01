@@ -7,8 +7,8 @@ agreement without importing the GPU engine or replacing the loop with a model.
 """
 
 import ast
+import heapq
 import threading
-from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,8 +62,11 @@ def _loop_methods(scope):
         "busy_loop",
         "_validate_dp_sync_interval",
         "_sync_dp_state",
-        "_expire_dp_round_commands",
-        "_run_dp_round_command",
+        "defer_to_dp_round",
+        "_fail_dp_round_command",
+        "_dp_round_head_vote",
+        "_settle_dp_round",
+        "_run_dp_round",
     }
     methods = [
         node
@@ -76,11 +79,14 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
-def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
+def _run(
+    intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None
+):
     """A command enters on its specified round and is consumed on a sync round."""
     group = _Group(len(intervals))
     engines, failures = [], []
     commands = commands or {}
+    skew = skew or {}  # seconds a rank's clock is ahead
     for rank, interval in enumerate(intervals):
         engine = SimpleNamespace(
             rank=rank,
@@ -90,8 +96,10 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _report_backlog=False,
             _idle_when_blocked=False,
             _dp_group_hidden_work=False,
-            _dp_round_commands=deque(),
-            _dp_round_ready=False,
+            _dp_round_heap=[],
+            _dp_round_expired=set(),
+            replies=[],
+            skew=skew.get(rank, 0.0),
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
@@ -130,7 +138,12 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                     all_reduce=all_reduce, ReduceOp=SimpleNamespace(MAX=None)
                 ),
             ),
-            "time": SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None),
+            "time": SimpleNamespace(
+                monotonic=lambda: 0,
+                sleep=lambda _: None,
+                time=lambda e=engine: 1000.0 + e.skew,
+            ),
+            "heapq": heapq,
             "logger": SimpleNamespace(
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
@@ -146,6 +159,10 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
 
         def process_queue(_queue, _engine, e=engine):
             for attr, value in e.pending:
+                if attr == "dp_call":
+                    e.defer_to_dp_round("resume_memory", value)
+                    e.events.append(("dp_call_queued", e.tick + 1, value["dp_seq"]))
+                    continue
                 setattr(e, attr, value)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
@@ -169,8 +186,15 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             return True
 
         engine.pull_and_process_input_queue = pull
+        engine.output_queue = SimpleNamespace(
+            put_nowait=lambda item, e=engine: e.replies.append(item)
+        )
         engine.utility_handler = SimpleNamespace(
-            process_queue=process_queue, push_metrics=lambda: None
+            process_queue=process_queue,
+            push_metrics=lambda: None,
+            run_deferred=lambda eng, cmd, args, e=engine: e.events.append(
+                ("dp_call", e.tick, args["dp_seq"])
+            ),
         )
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
@@ -308,3 +332,103 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+# -- dp_sync commands through the real loop -------------------------------------
+
+
+def _dp_call(seq, deadline=1100.0):
+    return ("dp_call", {"dp_seq": seq, "dp_sync": True, "request_id": f"r{seq}", "deadline": deadline})
+
+
+def _dp_runs(engine):
+    return [(tick, seq) for kind, tick, *rest in engine.events if kind == "dp_call" for seq in rest]
+
+
+@pytest.mark.parametrize("interval", [1, 2, 8])
+def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
+    # The command reaches the ranks at different ticks; it runs once, where the last
+    # one has it, and on a round that votes (every 8th with interval 8).
+    arrival = {0: 1, 1: 5, 2: 3, 3: 2}
+    engines, failures = _run(
+        [interval] * 4,
+        lambda r, t: t < 30,
+        {(rank, tick): _dp_call(1) for rank, tick in arrival.items()},
+    )
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] for r in runs) and len(runs[0]) == 1, runs
+    (tick, seq) = runs[0][0]
+    assert seq == 1 and tick >= max(arrival.values())
+    for e in engines:
+        assert ("state", tick) in e.events, "a round that votes"
+        # before this round's step, not after it
+        order = [kind for kind, t, *_ in e.events if t == tick]
+        assert order.index("dp_call") < min(
+            order.index(k) for k in ("forward", "dummy") if k in order
+        )
+
+
+def test_the_oldest_number_runs_first_whatever_order_the_commands_arrived_in():
+    # rank 0 gets 2 before 1; the others get 1 first: all name 1 first, then 2.
+    commands = {
+        (0, 1): _dp_call(2),
+        (0, 6): _dp_call(1),
+        (1, 1): _dp_call(1),
+        (1, 2): _dp_call(2),
+        (2, 3): _dp_call(1),
+        (2, 3 + 1): _dp_call(2),
+    }
+    engines, failures = _run([1] * 3, lambda r, t: t < 30, commands)
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] for r in runs)
+    assert [seq for _, seq in runs[0]] == [1, 2]
+    assert runs[0][0][0] >= 6, "after the late copy of 1 reached rank 0"
+
+
+def test_a_dp_sync_command_runs_in_a_round_the_group_holds():
+    # Every rank is paused from tick 1; the call arrives at tick 3 and still runs, and
+    # no forward or dummy runs in the rounds that hold.
+    commands = {(r, 1): ("_generation_paused", True) for r in range(3)}
+    commands.update({(r, 3): _dp_call(1) for r in range(3)})
+    engines, failures = _run([1] * 3, lambda r, t: t < 12, commands, shutdown_at=14)
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] and len(r) == 1 for r in runs)
+    (tick, _) = runs[0][0]
+    for e in engines:
+        held_from = next(t for kind, t, *_ in e.events if kind == "utility")
+        assert tick >= held_from, "it ran in a held round"
+        assert not any(
+            kind in ("forward", "dummy") and t >= held_from
+            for kind, t, *_ in e.events
+        ), "nothing forwards while held"
+
+
+def test_a_command_the_group_finds_expired_runs_nowhere_and_fails_everywhere():
+    # Rank 0's clock is 5 s ahead, so only it sees the deadline (1002) pass: the group
+    # decides, the others do not run it either; a copy that arrives later is failed.
+    commands = {(r, 1): _dp_call(1, deadline=1002.0) for r in (0, 1, 3)}
+    commands[(2, 14)] = _dp_call(1, deadline=1002.0)
+    engines, failures = _run(
+        [1] * 4, lambda r, t: t < 30, commands, shutdown_at=24, skew={0: 5.0}
+    )
+
+    assert not failures
+    for e in engines:
+        assert _dp_runs(e) == [], f"rank {e.rank} ran it"
+        ((kind, reply),) = e.replies
+        assert reply["request_id"] == "r1" and "none of them ran it" in reply["error"]
+
+
+def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
+    commands = {(r, 1): _dp_call(1) for r in range(3)}  # rank 3 never gets it
+    engines, failures = _run([1] * 4, lambda r, t: t < 20, commands, shutdown_at=20)
+
+    assert not failures
+    assert all(_dp_runs(e) == [] and e.replies == [] for e in engines)
+    assert all(len(e._dp_round_heap) == (1 if e.rank < 3 else 0) for e in engines)

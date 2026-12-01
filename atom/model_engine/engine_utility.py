@@ -283,8 +283,7 @@ class EngineUtilityHandler:
             try:
                 cmd, args = utility_queue.get_nowait()
                 if (
-                    cmd == COLLECTIVE_RPC_CMD
-                    and isinstance(args, dict)
+                    isinstance(args, dict)
                     and args.get("dp_sync")
                     and engine.defer_to_dp_round(cmd, args)
                 ):
@@ -530,9 +529,16 @@ class EngineUtilityHandler:
 
     def run_deferred(self, engine, cmd: str, args: dict) -> None:
         """Run a command `EngineCore.defer_to_dp_round` held back, in the round the
-        DP group agreed on."""
-        self.engine = engine
-        self._execute_utility_command(cmd, args)
+        DP group agreed on: through the same path as any command (its refusals,
+        what it does to the engine's state), not deferred again."""
+        pending = engine._has_pending_utility
+        engine._has_pending_utility = True
+        once = queue.Queue()
+        once.put_nowait((cmd, {**args, "dp_sync": False}))
+        self.process_queue(once, engine)
+        # process_queue cleared the flag for its own queue: a command the input
+        # thread queued meanwhile set it again, one queued before still waits.
+        engine._has_pending_utility = pending or engine._has_pending_utility
 
     def _execute_utility_command(self, cmd: str, args: dict) -> dict | None:
         """Run *cmd*'s handler and return what it returned: the weight
@@ -591,7 +597,6 @@ class EngineUtilityHandler:
         """
         method = args.get("method")
         request_id = args.get("request_id")
-        # (dp_sync: `EngineCore.defer_to_dp_round` ran this in the group's round.)
         # Checked here, before the broadcast: every TP worker resolves the name
         # with getattr, which raises TypeError on anything but a string, and the
         # manager's output thread routes replies with the id as a dict key.

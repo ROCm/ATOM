@@ -78,9 +78,6 @@ class _Engine:
     _idle_when_blocked = False
     _dp_group_hidden_work = False
 
-    def _run_dp_round_command(self):
-        pass
-
     def __init__(self, schedule, interval_steps=INTERVAL_STEPS):
         self._schedule = list(schedule)
         self._pass = -1
@@ -144,6 +141,7 @@ class _Engine:
             self._state in (WORK, STALLED),
             False,
             self._state is OFFLOAD,
+            None,
         )
 
     def _validate_dp_sync_interval(self, interval):

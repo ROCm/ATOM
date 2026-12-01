@@ -3,6 +3,7 @@
 
 """The DP half: request-id routing for collective and ordinary utility calls."""
 
+import itertools
 import pickle
 import threading
 import time
@@ -242,25 +243,45 @@ def test_the_broadcast_carries_the_full_request():
     assert kw["request_id"]
 
 
-def test_dp_sync_is_sent_to_the_engines_one_call_at_a_time():
-    from atom.model_engine import engine_core_mgr
+def test_dp_sync_commands_are_numbered_and_plain_ones_are_not():
+    mgr = _mgr(2)
+    mgr._dp_seq = itertools.count(1)
+    payloads = []
+    mgr._send_control = lambda dp_rank, payload, copy=False: payloads.append(
+        (dp_rank, pickle.loads(payload)[1])
+    )
+    del mgr.broadcast_utility_command  # drop _mgr's recording stub
 
+    mgr.broadcast_utility_command("resume_memory", dp_sync=True, tags=["kv_cache"])
+    mgr.broadcast_utility_command("clear_kv_cache")
+    mgr.broadcast_utility_command("resume_memory", dp_sync=True, tags=["kv_cache"])
+
+    by_rank = {r: [p for rank, p in payloads if rank == r] for r in (0, 1)}
+    assert [p.get("dp_seq") for p in by_rank[0]] == [1, None, 2]
+    assert by_rank[0] == by_rank[1], "every engine is sent the same numbers"
+
+
+def test_a_dp_sync_command_cannot_go_to_some_engines_only():
+    mgr = _mgr(2)
+    mgr._dp_seq = itertools.count(1)
+    del mgr.broadcast_utility_command
+
+    with pytest.raises(ValueError, match="every engine"):
+        mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=[0])
+
+
+def test_collective_rpc_carries_dp_sync_to_the_engines():
     mgr = _mgr(1)
-    held_while_sending = []
 
     def broadcast_and_answer(cmd, **kw):
-        held_while_sending.append(
-            (kw["dp_sync"], engine_core_mgr._DP_SYNC_SEND_ORDER.locked())
-        )
+        mgr.sent.append((cmd, kw))
         _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, 1)]))
 
     mgr.broadcast_utility_command = broadcast_and_answer
     mgr.collective_rpc("m", timeout=5, dp_sync=True)
     mgr.collective_rpc("m", timeout=5)
 
-    # The engines run the calls together, so each must hold the same one first.
-    assert held_while_sending == [(True, True), (False, False)]
-    assert not engine_core_mgr._DP_SYNC_SEND_ORDER.locked()
+    assert [kw["dp_sync"] for _, kw in mgr.sent] == [True, False]
 
 
 def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():
