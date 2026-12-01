@@ -564,6 +564,29 @@ class TestSelectorDispatch:
             m._AITER_MIN_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
         )
 
+    def test_prefill_gate_is_gfx950_only(self):
+        # The prefill crossover (512/768) is measured on gfx950; a non-gfx950,
+        # non-gfx1250 arch keeps the wider decode gate for prefill, so a width in
+        # the prefill band stays on Triton there.
+        for emit in (False, True):
+            assert not m._aiter_selector_wins(
+                m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT,
+                emit,
+                arch="gfx942",
+                selector_rows=1,
+                compute_units=256,
+                decode_max_q=0,
+            )
+        # It still crosses at gfx942's (wider) decode gate.
+        assert m._aiter_selector_wins(
+            m._AITER_MIN_WIDTH,
+            False,
+            arch="gfx942",
+            selector_rows=1,
+            compute_units=256,
+            decode_max_q=0,
+        )
+
     @pytest.mark.parametrize(
         "width,selector_rows,want",
         [
@@ -614,7 +637,9 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
 
     The dispatch claims only that aiter computes the same answer more cheaply,
     so agreement is the property. 262144 tokens is 2048 columns, the first
-    width `_aiter_selector_wins` takes with emission on.
+    width `_aiter_selector_wins` takes with emission on in decode
+    (`_AITER_MIN_WIDTH_WITH_EMIT`; prefill's with-emit gate is the lower
+    `_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`, exercised separately below).
     """
     from atom.model_ops.minimax_m3 import index_topk as m2
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_decode_metadata
@@ -641,6 +666,68 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
     ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
     tri_idx, tri_bt, tri_ctx = run(None)
     rows = heads * batch
+    assert torch.equal(
+        torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
+        torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,
+    )
+    assert torch.equal(ait_ctx, tri_ctx)
+    assert torch.equal(ait_bt, tri_bt)
+
+
+@gpu
+@pytest.mark.parametrize(
+    "width",
+    [
+        m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT,
+        m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT + 252,
+    ],
+)
+def test_the_prefill_selectors_agree_where_the_dispatch_switches(width):
+    """Prefill counterpart of the decode agreement test (valarLip review, #3788).
+
+    At/above the prefill with-emit crossover, the aiter selector must return the
+    same emitted selection as the Triton fallback -- the dispatch's only claim is
+    that the cheaper one computes the same answer. Ragged prefixes, the page-16
+    SHUFFLE emitted table (``pages_per_block=8``, ``block_page_stride=8`` -- the
+    ``minimax_m3_index_topk`` defaults). Emission is on, so the gate that matters
+    is ``_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`` (768); below it both runs stay on
+    Triton and the comparison is vacuous, which is why the pure
+    ``_AITER_MIN_PREFILL_WIDTH`` (512) is not a switch point when emitting.
+
+    Scores can tie at a block boundary, so the primary assertion is the selected
+    block-id SET per row (sorted), which a tie-break cannot change; the emitted
+    table and the sparse context must match exactly.
+    """
+    from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk
+    from atom.model_ops.minimax_m3.sparse_attn import make_sparse_prefill_metadata
+
+    bs = SPARSE_BLOCK_SIZE
+    # Ragged q-lens and prefixes, every row exactly `width` valid blocks so the
+    # prefill dispatch routes to aiter at this width.
+    qlens = [8, 5, 11, 3]
+    prefixes = [width * bs - q for q in qlens]
+    kw = _inputs(qlens, prefixes, 1, "cuda")
+    md = make_sparse_prefill_metadata(
+        cu_seqlens_q=kw["cu_seqlens_q"],
+        seq_lens=kw["seq_lens"],
+        block_table=kw["block_table"],
+        slot_mapping=torch.zeros(sum(qlens), dtype=torch.int64, device="cuda"),
+        max_query_len=kw["max_query_len"],
+        max_seq_len=kw["max_seq_len"],
+        num_prefills=len(qlens),
+        num_prefill_tokens=sum(qlens),
+        num_idx_heads=1,
+    )
+
+    def run(bounds):
+        # aiter with published bounds, Triton with None -- as the decode test.
+        return minimax_m3_index_topk(
+            **kw, emit_sparse_block_table=True, n_valid_column_per_row=bounds
+        )
+
+    ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
+    tri_idx, tri_bt, tri_ctx = run(None)
+    rows = ait_idx.reshape(-1, TOPK).shape[0]
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
         torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,

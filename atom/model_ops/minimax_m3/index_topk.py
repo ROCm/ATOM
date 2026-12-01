@@ -366,8 +366,9 @@ def _emit_sparse_block_table_kernel(
     Same compaction -- it calls the same helper -- so the two paths cannot
     drift. Its cost splits: 2.5-4.7us of device time, and ~14us of python
     launch that a captured replay does not pay at all. Only the first half is
-    why `_AITER_MIN_WIDTH_WITH_EMIT` asks for a wider row than the bare
-    selection does.
+    why the with-emit gates (`_AITER_MIN_WIDTH_WITH_EMIT` for decode,
+    `_AITER_MIN_PREFILL_WIDTH_WITH_EMIT` for prefill) ask for a wider row than
+    the bare selection does.
     """
     pid_q = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -850,6 +851,16 @@ _AITER_MIN_WIDTH_WITH_EMIT = 2048
 # e.g. the p90 107K context (W=836) is 1.7-1.8x faster through aiter. Decode's
 # 512-tile/8-warp kernel stays cheaper out to ~p90, so decode keeps the wider
 # _AITER_MIN_WIDTH / _AITER_MIN_WIDTH_WITH_EMIT gate.
+#
+# NOTE (arch): these prefill gates are measured on gfx950 only. `_aiter_selector_wins`
+# applies them on gfx950 alone; other non-gfx1250 archs (e.g. gfx942) keep the
+# wider decode gate for prefill until they are benched, rather than inheriting a
+# gfx950 crossover unmeasured there.
+#
+# TODO(gpu-bench, #3788): the numbers above are the earlier partial bench; the
+# gate values and the per-phase crossover table (below) are being set from the
+# complete-path sweep (selector + _emit_sparse_block_table_kernel) at
+# W 512/640/768/1024/1536/2048, emit on/off, 4K-16K-token prefill chunks.
 _AITER_MIN_PREFILL_WIDTH = 512
 _AITER_MIN_PREFILL_WIDTH_WITH_EMIT = 768
 _GFX1250_AITER_MIN_WIDTH = 512
@@ -874,8 +885,10 @@ def _aiter_selector_wins(
             width >= _GFX1250_AITER_MIN_WIDTH
             and selector_rows * width >= compute_units * _GFX1250_AITER_MIN_CELLS_PER_CU
         )
-    if decode_max_q == 0:
-        # Prefill: the measured M3.1 crossover (512 pure / 768 emit), lower than decode's.
+    if decode_max_q == 0 and arch == "gfx950":
+        # Prefill: the measured M3.1 crossover (512 pure / 768 emit), lower than
+        # decode's. Measured on gfx950 only, so other (non-gfx1250) archs keep
+        # the wider, conservative decode gate below until they are benched.
         return width >= (
             _AITER_MIN_PREFILL_WIDTH_WITH_EMIT if emit else _AITER_MIN_PREFILL_WIDTH
         )
