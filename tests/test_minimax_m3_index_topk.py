@@ -682,7 +682,7 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
         m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT + 252,
     ],
 )
-def test_the_prefill_selectors_agree_where_the_dispatch_switches(width):
+def test_the_prefill_selectors_agree_where_the_dispatch_switches(monkeypatch, width):
     """Prefill counterpart of the decode agreement test (valarLip review, #3788).
 
     At/above the prefill with-emit crossover, the aiter selector must return the
@@ -694,10 +694,16 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(width):
     Triton and the comparison is vacuous, which is why the pure
     ``_AITER_MIN_PREFILL_WIDTH`` (512) is not a switch point when emitting.
 
-    Scores can tie at a block boundary, so the primary assertion is the selected
-    block-id SET per row (sorted), which a tie-break cannot change; the emitted
-    table and the sparse context must match exactly.
+    Restricted to gfx950, where the prefill gate lives (on gfx942/gfx1250 these
+    shapes stay on Triton, so the comparison would be vacuous). The bounds-enabled
+    run is spied to assert aiter actually served it, so a silent fall back to
+    Triton cannot make the test pass for free. Scores can tie at a block boundary,
+    so the primary assertion is the selected block-id SET per row (sorted), which
+    a tie-break cannot change; the emitted table and sparse context match exactly.
     """
+    if m.get_gfx_runtime() != "gfx950":
+        pytest.skip("the prefill aiter crossover is gfx950-only")
+
     from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_prefill_metadata
 
@@ -719,14 +725,27 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(width):
         num_idx_heads=1,
     )
 
-    def run(bounds):
-        # aiter with published bounds, Triton with None -- as the decode test.
-        return minimax_m3_index_topk(
-            **kw, emit_sparse_block_table=True, n_valid_column_per_row=bounds
-        )
+    served = []
+    original_select = m._select_with_aiter
 
-    ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
-    tri_idx, tri_bt, tri_ctx = run(None)
+    def tracked_select(*a, **k):
+        served.append(1)
+        return original_select(*a, **k)
+
+    monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
+
+    ait_idx, ait_bt, ait_ctx = minimax_m3_index_topk(
+        **kw,
+        emit_sparse_block_table=True,
+        n_valid_column_per_row=md.n_valid_column_per_row,
+    )
+    assert served, "the bounds-enabled prefill call was not served by aiter"
+    served.clear()
+    tri_idx, tri_bt, tri_ctx = minimax_m3_index_topk(
+        **kw, emit_sparse_block_table=True, n_valid_column_per_row=None
+    )
+    assert not served, "the reference run must stay on Triton"
+
     rows = ait_idx.reshape(-1, TOPK).shape[0]
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
