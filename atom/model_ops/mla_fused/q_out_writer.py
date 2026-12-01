@@ -219,8 +219,10 @@ def select_decode_q_writer(layer):
             reasons.append("ATOM_MLA_KV_SHUFFLED=0")
         if not envs.ATOM_MLA_ABSORB_BF16_FUSE_QOUT:
             reasons.append("ATOM_MLA_ABSORB_BF16_FUSE_QOUT=0")
-        if not prestored:
-            reasons.append("no prestored q_out writer (FP4 BMM or aiter query)")
+        if envs.ATOM_USE_TRITON_MXFP4_BMM:
+            reasons.append("ATOM_USE_TRITON_MXFP4_BMM=1")
+        if not prestored and not reasons:
+            reasons.append("aiter q_nope_prestored_supported() is False")
         _log_kup_qpe(
             "; ".join(reasons) if reasons else "waiting for pure decode with M>=64"
         )

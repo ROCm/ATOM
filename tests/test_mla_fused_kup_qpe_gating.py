@@ -495,7 +495,7 @@ def test_diagnostics_log_each_reason_once(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "cause", ["absorb", "shuffled", "qout", "tdm", "aiter", "waiting", "off"]
+    "cause", ["absorb", "shuffled", "qout", "fp4", "tdm", "aiter", "waiting", "off"]
 )
 def test_selection_names_prerequisites(monkeypatch, cause):
     for name in (
@@ -510,7 +510,10 @@ def test_selection_names_prerequisites(monkeypatch, cause):
         monkeypatch.setenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0")
     if cause == "off":
         monkeypatch.delenv("ATOM_MLA_FUSED_KUP_QPE")
-    monkeypatch.delenv("ATOM_USE_TRITON_MXFP4_BMM", raising=False)
+    if cause == "fp4":
+        monkeypatch.setenv("ATOM_USE_TRITON_MXFP4_BMM", "1")
+    else:
+        monkeypatch.delenv("ATOM_USE_TRITON_MXFP4_BMM", raising=False)
     reasons = []
     monkeypatch.setattr(W, "_log_kup_qpe", lambda reason, *a: reasons.append(reason))
 
@@ -537,10 +540,12 @@ def test_selection_names_prerequisites(monkeypatch, cause):
             "shuffled": "ATOM_MLA_KV_SHUFFLED=0",
             "qout": "ATOM_MLA_ABSORB_BF16_FUSE_QOUT=0",
             "tdm": "no TDM on gfx950",
-            "aiter": "aiter query",
+            "fp4": "ATOM_USE_TRITON_MXFP4_BMM=1",
+            "aiter": "aiter q_nope_prestored_supported() is False",
             "waiting": "M>=64",
         }
         assert expected[cause] in reasons[0]
+        assert ("aiter" in reasons[0]) == (cause == "aiter")
 
 
 def test_layout_builder_caches_each_shape():
