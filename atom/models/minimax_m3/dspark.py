@@ -174,6 +174,13 @@ def _window_rows(
     torch.index_select(bt16_flat.unfold(0, P, 1), 0, start16, out=out_tables)
 
 
+# The sharded greedy Markov block below (`_markov_step_atomic` / `_markov_last_atomic` /
+# `_markov_atomic`, with `packed_argmax.py`) does the same job as `dspark_markov_argmax_tp`
+# in `atom/model_ops/dspark_markov_argmax.py`, as an int64 packed-(value, id) fold. It lives
+# here, model-local, on purpose for now: unifying it with the shared op (and switching V4.1's
+# `DeepseekV41DSpark` onto it, or making it the implementation behind `dspark_markov_argmax_tp`)
+# is a cross-model change that needs V4.1 re-validation on GPU, which is deferred. See #3721
+# review (valarLip item 1): fold into the shared model_ops op once V4.1 can be re-validated.
 @triton.jit
 def _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W: tl.constexpr):
     """The id of the largest packed value over the W ranks' rows ``[W, B]``."""
@@ -670,7 +677,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     def _sharded_markov_sample(self) -> bool:
         """Whether the block is sampled off this rank's vocab shard: the ranks
         exchange each position's ``(max, id)`` instead of all-gathering the
-        ``[B * T, V]`` logits, and each reads a quarter of ``W2`` per position
+        ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
         (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
         confidence head on, which reads each position's ``W1[prev]`` row: that
         block keeps the all-gathered path."""
@@ -681,11 +688,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             and head.tp_size > 1
             and head.bias is None
             # `_head_and_sample_sharded` multiplies the raw shard, so the head
-            # must be the plain TP-sharded one: an even, unpadded split of the
-            # vocab and no sequence-parallel logits path.
+            # must be the plain TP-sharded one, with no sequence-parallel logits
+            # path. (`VocabParallelEmbedding` always splits the vocab evenly and
+            # unpadded -- `num_embeddings % tp_size == 0`, `num_embeddings //
+            # tp_size` rows -- so no even/unpadded guard is needed here.)
             and not sp_is_enabled()
-            and head.num_embeddings % head.tp_size == 0
-            and head.weight.shape[0] == head.num_embeddings // head.tp_size
             and markov.fused_sample
             and markov_weights_unsupported(
                 markov.markov_w1.weight, markov.markov_w2.weight
