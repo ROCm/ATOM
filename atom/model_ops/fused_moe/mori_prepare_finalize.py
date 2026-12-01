@@ -10,6 +10,7 @@ from aiter.jit.utils.chip_info import get_cu_num
 
 import atom.model_ops.fused_moe.modular_kernel as mk
 from atom.model_ops.fused_moe.config import FusedMoEQuantConfig
+from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.model_ops.fused_moe.routed_rows import RoutedRowsWire
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
@@ -48,6 +49,25 @@ def accepts_local_replica_shared_expert() -> bool:
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize
 
     return mori_v2_prepare_finalize.accepts_local_replica_shared_expert()
+
+
+def refuse_unsupported_local_replica(expert_layout) -> None:
+    """Refuse a layer whose fused shared expert is a ``LOCAL_REPLICA`` when the
+    dispatch gives wrong output for those rows (MegaMoE's, ROCm/aiter#8734).
+
+    The fusion gate keeps such rows off that dispatch, but it reads the global
+    EPLB flag: a layer built without EPLB under a global EPLB still gets a
+    ``LOCAL_REPLICA``. This checks the layout the layer actually gets.
+    """
+    if (
+        expert_layout.mode is SharedExpertMode.LOCAL_REPLICA
+        and not accepts_local_replica_shared_expert()
+    ):
+        raise NotImplementedError(
+            "This MoE layer fuses its shared expert as a LOCAL_REPLICA, which "
+            "MegaMoE's MoRI dispatch gives wrong output for (ROCm/aiter#8734). "
+            "Set ATOM_FUSE_SHARED_EXPERT=0, or use MegaMoE's compact dispatch."
+        )
 
 
 class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):

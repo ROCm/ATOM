@@ -1252,10 +1252,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
     ),
-    # Fuse into a per-rank replica without EPLB. EPLB always fuses it as routed.
-    # Ignored on MegaMoE's MoRI dispatch (MoRI v2 DP+EP, stage 1 not fused)
-    # without EPLB, where the shared MLP stays separate: that dispatch gives
-    # wrong output for LOCAL_REPLICA rows (ROCm/aiter#8734).
+    # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
+    # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
+    # (MoRI v2 DP+EP, stage 1 not fused) without EPLB, where the shared MLP stays
+    # separate: that dispatch gives wrong output for LOCAL_REPLICA rows
+    # (ROCm/aiter#8734); a layer EPLB does not place under a global EPLB is
+    # refused there.
     "ATOM_FUSE_SHARED_EXPERT": lambda: (
         os.getenv("ATOM_FUSE_SHARED_EXPERT", "1").lower() == "1"
     ),

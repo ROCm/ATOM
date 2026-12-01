@@ -52,7 +52,7 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         and mori_selected
         and config.enable_dp_attention
         and config.enable_expert_parallel
-        and not getattr(config, "eplb_enable", False)
+        and not config.eplb_enable
         and not (
             envs.ATOM_FUSE_SHARED_EXPERT
             and _dispatch_accepts_local_replica_shared_expert()

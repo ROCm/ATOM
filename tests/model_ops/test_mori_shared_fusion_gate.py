@@ -18,6 +18,8 @@ def impl():
         yield SimpleNamespace(
             topk=load("atom.model_ops.topK"),
             mori_v2=load("atom.model_ops.fused_moe.mori_v2_prepare_finalize"),
+            mori=load("atom.model_ops.fused_moe.mori_prepare_finalize"),
+            layout=load("atom.model_ops.fused_moe.expert_layout"),
         )
 
 
@@ -79,3 +81,37 @@ def test_gate_is_only_for_mori_ep(monkeypatch, impl, backend, ep):
         ep=ep,
     )
     assert fused is True
+
+
+@pytest.mark.parametrize(
+    "layer_eplb, transport, refused",
+    [
+        # EPLB is on, but this layer is built without it: a LOCAL_REPLICA, which
+        # MegaMoE's MoRI dispatch gets wrong (ROCm/aiter#8734).
+        (False, "v2 mori", True),
+        (False, "v2 compact", False),
+        (False, "v1", False),
+        # A layer EPLB places routes its shared expert like a routed one.
+        (True, "v2 mori", False),
+    ],
+)
+def test_a_layer_eplb_does_not_place_is_refused_on_megamoe_mori(
+    monkeypatch, impl, layer_eplb, transport, refused
+):
+    """The gate reads the global EPLB flag; FusedMoE checks the layout each
+    layer actually gets."""
+    monkeypatch.setattr(impl.topk.envs, "ATOM_MORI_V2", transport != "v1")
+    monkeypatch.setattr(impl.mori_v2, "_MEGA_STAGE1_FUSED", transport == "v2 compact")
+    layout = impl.layout.MoEExpertLayout.make(
+        num_routed=128,
+        num_fused_shared_experts=1,
+        num_configured_redundant=0,
+        ep_size=8,
+        use_all2all=True,
+        eplb_enabled=layer_eplb,
+    )
+    if refused:
+        with pytest.raises(NotImplementedError, match="aiter#8734"):
+            impl.mori.refuse_unsupported_local_replica(layout)
+    else:
+        impl.mori.refuse_unsupported_local_replica(layout)
