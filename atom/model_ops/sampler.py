@@ -392,6 +392,12 @@ class Sampler(nn.Module):
             )
         elif has_topk:
             # Top-k only: renormalize and multinomial
+            # AITER represents disabled top-k with the vocabulary size. Passing
+            # our sentinel through produces an all-zero row that cannot be sampled.
+            if k_tensor is not None:
+                k_tensor = torch.where(k_tensor > 0, k_tensor, probs.shape[-1])
+            elif k_scalar <= 0:
+                k_scalar = probs.shape[-1]
             renorm_probs = aiter_ops.top_k_renorm_probs(probs, k_tensor, k_scalar)
             next_tokens = torch.multinomial(renorm_probs, num_samples=1)
         else:
