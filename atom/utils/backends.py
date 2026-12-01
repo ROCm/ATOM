@@ -470,10 +470,10 @@ def _hash_traced_files(files) -> str:
     return hashlib.md5("\n".join(content).encode(), usedforsecurity=False).hexdigest()
 
 
-def _hash_traced_graph(graph: fx.GraphModule) -> str:
-    """md5 over the graph Dynamo traced: its code and the dtype, shape and
-    strides of its inputs and attributes; the graph factor of its
-    compile-cache key.
+def _hash_traced_graph(graph: fx.GraphModule, example_inputs) -> str:
+    """md5 over the graph Dynamo traced: its code, the dtype, shape, strides
+    and device of its example inputs and of its `get_attr` tensors; the graph
+    factor of its compile-cache key.
 
     The traced graph is the result of everything that shaped it, so this
     covers what no list of factors does: an environment flag read while the
@@ -482,18 +482,19 @@ def _hash_traced_graph(graph: fx.GraphModule) -> str:
     another. Dynamic dims hash as their symbols, not the traced sizes.
     """
     import hashlib
+    import operator
+
+    def describe(value):
+        if isinstance(value, torch.Tensor):
+            return (value.dtype, tuple(value.shape), value.stride(), value.device.type)
+        return value
 
     content = [graph.code]
+    content += [f"input {i}: {describe(v)}" for i, v in enumerate(example_inputs)]
     for node in graph.graph.nodes:
-        if node.op == "placeholder":
-            value = node.meta.get("example_value", node.meta.get("val"))
-        elif node.op == "get_attr":
-            value = getattr(graph, node.target, None)
-        else:
-            continue
-        if isinstance(value, torch.Tensor):
-            value = (value.dtype, tuple(value.shape), value.stride(), value.device.type)
-        content.append(f"{node.name}: {value}")
+        if node.op == "get_attr":
+            value = operator.attrgetter(node.target)(graph)
+            content.append(f"{node.target}: {describe(value)}")
     return hashlib.md5("\n".join(content).encode(), usedforsecurity=False).hexdigest()
 
 
@@ -649,7 +650,7 @@ class VllmBackend:
         # factors above key the directory, but a flag that changes the graph
         # without changing them (one the model reads from the environment)
         # would otherwise load the artifact compiled for the other graph.
-        graph_tag = f"{graph_tag}-{_hash_traced_graph(graph)[:10]}"
+        graph_tag = f"{graph_tag}-{_hash_traced_graph(graph, example_inputs)[:10]}"
 
         cache_dir = self.compilation_config.cache_dir
         os.makedirs(cache_dir, exist_ok=True)
