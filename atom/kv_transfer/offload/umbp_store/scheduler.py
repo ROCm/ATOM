@@ -388,7 +388,9 @@ class _ServerLookup(StoreLookupBase):
         client = self._client_to_ask()
         if client is None:
             return None
-        keys = self._rank_keys(hashes, first, last)
+        # Tail first: the server refreshes what a lookup finds in the order
+        # it is named (`_tail_first_keys`).
+        keys = self._tail_first_keys(hashes, first, last)
         asked_at = time.monotonic()
         try:
             present = client.exists(keys)
@@ -415,6 +417,7 @@ class _ServerLookup(StoreLookupBase):
                 pause_lookups(self, LOOKUP_BACKOFF_S, asked_at),
             )
             return None
+        present = self._rank_major(present, count)
         # Per rank, the run from `first`; the objects past the shortest run are
         # stranded (another rank lacks the chunk).
         held, _ = self._rank_prefixes(present, count)

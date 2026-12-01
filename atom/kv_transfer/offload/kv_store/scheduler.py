@@ -186,6 +186,38 @@ class StoreLookupBase(LookupClient):
             keys += [prefix + digest for digest in digests]
         return keys
 
+    def _tail_first_keys(self, hashes: bytes, first: int, last: int) -> list[str]:
+        """Every rank's keys of chunks ``[first, last)``: the highest chunk
+        first, and one chunk's ranks side by side.
+
+        For a store that refreshes its LRU in the order a lookup names the keys
+        it finds (UMBP's ``BatchContains``). Asked rank by rank from chunk 0,
+        a lookup leaves chunk 0 the coldest object of its prompt and rank 0
+        colder than the rest, so the store evicts a prefix from its head --
+        after which no lookup reaches the rest of it -- and its ranks unevenly.
+        Asked this way, chunk 0 is refreshed last and the ranks of a chunk
+        age together. `_rank_major` puts the answers back in `_rank_keys`
+        order.
+        """
+        digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
+        prefixes = [
+            rank_key_prefix(self._namespace, rank, self._world)
+            for rank in range(self._world)
+        ]
+        return [prefix + digest for digest in reversed(digests) for prefix in prefixes]
+
+    def _rank_major(self, answers: list[Any], chunks: int) -> list[Any]:
+        """Answers to `_tail_first_keys` over ``chunks`` chunks, in
+        `_rank_keys` order (rank by rank, chunk ascending)."""
+        world = self._world
+        ordered: list[Any] = [None] * (world * chunks)
+        position = 0
+        for index in reversed(range(chunks)):
+            for rank in range(world):
+                ordered[rank * chunks + index] = answers[position]
+                position += 1
+        return ordered
+
     def _rank_prefixes(
         self, answers: list[Any], chunks: int
     ) -> tuple[list[int], list[int]]:
