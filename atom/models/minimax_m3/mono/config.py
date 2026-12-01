@@ -10,6 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from atom.model_ops.minimax_m3.kv_mxfp4 import (
+    DATA_PAGE_BYTES,
+    PAGE_BYTES,
+    PAGE_TOKENS,
+)
 from atom.mono.plan.shard import Shard, ShardError
 
 # the execution model (one CTA per CU, all co-resident) is the framework's
@@ -86,11 +91,12 @@ MAX_SPARSE_KEYS = SPARSE_BLOCK * TOPK_BLOCKS
 MAX_CONTEXT = 1 << 20
 MAX_INDEX_BLOCKS = MAX_CONTEXT // SPARSE_BLOCK
 PAGE16 = 16
-# an MXFP4 page of one head (``atom.model_ops.minimax_m3.kv_mxfp4``): a block's
+# an MXFP4 page of one head, the pool's own geometry (``kv_mxfp4``): a block's
 # 128 token rows of 64 B e2m1, then their 4 B e8m0 scales
-FP4_PAGE_TOKENS = SPARSE_BLOCK
-FP4_SCALE_OFFSET = SPARSE_BLOCK * HEAD_DIM // 2
-FP4_PAGE_BYTES = FP4_SCALE_OFFSET + SPARSE_BLOCK * HEAD_DIM // 32
+FP4_PAGE_TOKENS = PAGE_TOKENS
+FP4_SCALE_OFFSET = DATA_PAGE_BYTES
+FP4_PAGE_BYTES = PAGE_BYTES
+assert FP4_PAGE_TOKENS == SPARSE_BLOCK, "an MXFP4 page is one sparse block"
 
 MAX_TOKENS = 16  # tokens one mono step serves (the MFMA B operand holds 16)
 # indexer context parallelism: a rank computes every index q head

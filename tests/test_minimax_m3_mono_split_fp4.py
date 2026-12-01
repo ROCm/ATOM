@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Mono's split stage over MXFP4 K / V pages (gfx950), alone: the stage the layer
 kernel runs per (token, 256-key partition) -- its ``sp_o`` / ``sp_m`` / ``sp_l`` --
 against a torch softmax over the dequantized pages, in the same harness for the
@@ -12,14 +13,13 @@ import math
 import pytest
 import torch
 
-aiter = pytest.importorskip("aiter")
-flyc = pytest.importorskip("flydsl.compiler")
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
-    reason="needs gfx950",
-)
+if not torch.cuda.is_available() or (
+    "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
+):
+    # FlyDSL kernels compiled and run at import / call: nothing here runs without one
+    pytest.skip("a GPU kernel test: needs a gfx950 GPU", allow_module_level=True)
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu
