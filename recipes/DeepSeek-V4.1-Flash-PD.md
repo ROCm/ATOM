@@ -125,7 +125,7 @@ ingress in front of the router). PR states are as of 2026-11-30.
 |---|---|---|---|---|---|---|---|
 | [#3772](https://github.com/ROCm/ATOM/pull/3772) | Store load wait: the first forward waits for a Mooncake Store load that is already in flight, instead of recomputing the prefix | merged 2026-11-30 | P | Old fixed-wait version: `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS=20`. Its default was 0 (off), so the variable was set explicitly. | Set nothing. On main, `ATOM_OFFLOAD_LOAD_EVENT_WAIT` is on by default (`0` turns it off) and reads a landed load before `schedule()`; the wait for one in flight is `ATOM_OFFLOAD_LOAD_WAIT_HOLD`, also on by default (`0` turns it off). Main no longer has `ATOM_OFFLOAD_PRESTART_LOAD_WAIT_MS`, so drop that variable. | all (c1-c768) | The wait is now event-driven: the load-completion doorbell wakes it, and the measured forward time bounds it. There is no fixed timeout. It does nothing without a Store tier. Measured at 1P1D c256: TTFT mean -20.2%, throughput +0.55%. |
 | [#3773](https://github.com/ROCm/ATOM/pull/3773) | Negotiated early handoff: D allocates and pulls KV while P computes; the router keeps P charged until prefill ends | merged 2026-11-30 | P, router | `ATOM_PD_EARLY_HANDOFF=1` was explicit in the frozen measured tree; the c1280 points used `0`. | Main includes #3773, with default `0` and the historical dispatch-time answer. #3976 changes the answer to the first positive prefill commit after source allocation and defaults to `1`; `ATOM_PD_EARLY_HANDOFF=0` on P disables it. On atomesh, `ATOMESH_ATOM_PD_EARLY_HANDOFF=0` disables negotiation; otherwise the router asks per request. | all (c1-c768); c1280 used `0` | The measured revision had a retired-source leak and released P's router load charge too early. Merged #3773 aborts retired sources and releases worker resources, and keeps the prefill load guard until line 2. Unsupported pairs retain the legacy relay. These lifecycle fixes do not retroactively change the historical measurements. |
-| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P commits the first prefill batch after source allocation | open, based on main after #3773 | P | Not included in the frozen ladder measurements. | Defaults `ATOM_PD_EARLY_HANDOFF` to `1`; `0` disables it. An unallocated, not-yet-answered request that queues or is refused admission is not answered or registered, reserves nothing on D and starts neither deadline. A committed answer is immediately dispatched; only a still-unanswered allocation may be taken back, with no external notice or deadline. Legacy router-chunked requests retain their D-first registration. The diagnostic SPECULATIVE switch has been removed. | No new ladder performance point claimed. | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup). Final-code C1024 cold-start, timed-window and drain validation is reported separately; old warmup-only records are not a steady-state performance result. |
+| [#3976](https://github.com/ROCm/ATOM/pull/3976) | Answer early handoff when P commits the first prefill batch after source allocation | open, based on main after #3773; merge after [#4044](https://github.com/ROCm/ATOM/pull/4044) | P | Not included in the frozen ladder measurements. | Defaults `ATOM_PD_EARLY_HANDOFF` to `1`; `0` disables it. An unallocated, not-yet-answered request that queues or is refused admission is not answered or registered, reserves nothing on D and starts neither deadline. A committed answer is immediately dispatched; only a still-unanswered allocation may be taken back, with no external notice or deadline. Legacy router-chunked requests retain their D-first registration. The diagnostic SPECULATIVE switch has been removed. | No new ladder performance point claimed. | Fixes the dispatch-time long-queue failure (3,196 empty responses in an earlier 11,339-request c1024 warmup). C1024 cold-start, timed-window and drain validation is reported separately; old warmup-only records are not a steady-state performance result. Depends on #4044: without it, a cold-started deployment returns empty responses while rails register. |
 | [#3777](https://github.com/ROCm/ATOM/pull/3777) | Idle when blocked: a DP rank whose only work is blocked (Store lookup or load, KV send) idles instead of forcing dummy forwards | merged 2026-11-27 | P | `ATOM_DP_IDLE_WHEN_BLOCKED=1`. The pre-merge default was 0, so the variable was set explicitly. | Set nothing. On main, leaving it unset turns it on for a P/D prefill (`kv_producer`) and off elsewhere. An explicit `0` or `1` applies to any role. | all (c1-c768) | Needs `ATOM_ENABLE_PREFILL_DELAYER=0`, because the prefill delayer turns this setting off. |
 | [#3854](https://github.com/ROCm/ATOM/pull/3854) | Base64 prompt ids: the prompt token ids are sent as base64-packed uint32, which cuts D's ingest cost | merged 2026-11-26 | P, D, ingress | `ATOM_PROMPT_IDS_B64=1` on P and D (pre-merge default 0; merged into the tree by hand with two conflicts). Ingress: `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | P and D: set nothing, since `ATOM_PROMPT_IDS_B64` is on (`1`) by default on main. Ingress: keep `ATOM_FRONT_IDS_B64=1 ATOM_FRONT_SPLICE_BODY=1`. | all (c1-c768) | The two `ATOM_FRONT_*` variables belong to the external ingress, not to ATOM. Without them the ingress sends JSON ids, which still work. |
 | [#3873](https://github.com/ROCm/ATOM/pull/3873) | Late KV params on D: D accepts the chat request first and P's `kv_transfer_params` afterwards, on `/v1/pd/late_kv/chat/completions` | merged 2026-11-26 | D | Not in the tree and not used. | `ATOM_PD_LATE_KV=1` on D. The default is `0`, under which the route answers 404. | none | Use together with #3874. |
@@ -190,9 +190,12 @@ they were not part of the measured points.
   D-first registration.
   `ATOM_PD_EARLY_HANDOFF=0` remains the opt-out;
   the diagnostic `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` switch is removed.
-  Existing ladder commands retain their measured settings. Final-code C1024
-  lifecycle validation is reported separately, without claiming a new
-  steady-state performance point from the earlier warmup-only run.
+  Existing ladder commands retain their measured settings. C1024 lifecycle
+  validation is reported separately, without claiming a new steady-state
+  performance point from the earlier warmup-only run. Merge after #4044: on
+  `main`, lazy rail initialization can stall a cold-started deployment's chunked
+  sources past the 60 s lookup timeout, which with this default returns empty
+  responses until every rail is registered.
 
 ### Software stack (identical on P and D, every point)
 
@@ -3128,7 +3131,7 @@ What the tables show:
   routing nor P-instance affinity. A 6:2 GPU split, 2P1D (P DEP4 + P DEP2 +
   D DEP2, 8 GPUs), was measured and lost: ITL rose to 12 ms and TTFT to 2.9 s.
 
-### Earlier ba3 C1024 functional lifecycle validation (2026-12-01)
+### Early handoff C1024 functional lifecycle validation (2026-12-01)
 
 **PASS_WITH_NOTES**, independently audited. Tested production code:
 `ba3c7f0bda5987e6a9705b9a67d22f32e8699aa6`. This is a functional load/lifecycle
@@ -3162,10 +3165,20 @@ validation. The historical measurements above remain unchanged.
   alive after drain. **Router logs contained 103 P HTTP send ERRORs**, one for
   each of 103 different measured requests; every one ultimately completed
   HTTP 200 with text and its completion marker through internal recovery.
-  The router has a RetryExecutor path, but these transient sends' root cause is
-  unlocated. With no A/B, they cannot be attributed to or ruled out as caused by
-  this repair. This is successful functional completion with recovery, not
-  error-free dispatch.
+  They are not caused by early handoff: the same workload on the same commit
+  with `ATOM_PD_EARLY_HANDOFF=0` had 53 errors from the same call site, also all
+  recovered. The cause is a keep-alive mismatch. The API server's uvicorn closes
+  idle connections after 5 s (its default `--timeout-keep-alive`), while the
+  router's connection pool keeps them 50 s (`pool_idle_timeout` in
+  `atom/mesh/src/app_context.rs`). A request sent on a connection the server has
+  just closed fails on its first write, and the router's RetryExecutor resends
+  it on a fresh connection.
+- Rerun on `ea33b12de5` with the flag at `1` and `--timeout-keep-alive 75` on P
+  and D (longer than the router's 50 s), same topology and workload: **0 router
+  P send errors** and 0 failed, empty or unexpected-cancel responses over 72,108
+  measured requests; 32/32 deliberate cancels behaved as expected and the
+  server drained. All rails were initialized before measurement; see the
+  #4044 dependency above for the cold-rail case.
 - Tracked production sources were verified unchanged before/after the run;
   the deployment mount was writable, not an immutable/read-only mount. Models
   and Store were stopped after validation.
