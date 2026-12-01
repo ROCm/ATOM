@@ -7,6 +7,10 @@ from typing import ClassVar, NamedTuple
 import aiter
 import numpy as np
 import torch
+
+# ATOM_SKIP_VERIFY_KV_INDICES=1 (default off; with ATOM_HOSTNEXT_FUSED_PROLOGUE): the verify's kv_indices are
+# not generated where no decode kernel reads them (as ATOM_MTP_SKIP_DRAFT_KV_INDICES does for the drafts)
+_SKIP_VERIFY_KV_INDICES = __import__("os").environ.get("ATOM_SKIP_VERIFY_KV_INDICES", "0") == "1"
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
@@ -24,7 +28,12 @@ from atom.utils.forward_context import AttentionMetaData, Context, get_forward_c
 from atom.utils.tbo import TokenSplitPrefillState, decode_ubatch_request_ranges
 
 from .backends import AttentionBackend, CommonAttentionBuilder
-from .mha_kv_pool import KV_CACHE_DTYPE_K4V8, MhaKvPool, mha_kv_dtypes
+from .mha_kv_pool import (
+    KV_CACHE_DTYPE_K4V4PT,
+    KV_CACHE_DTYPE_K4V8,
+    MhaKvPool,
+    mha_kv_dtypes,
+)
 from .pool_layout.entry_arena import EntryField, carve
 from .pool_layout.pool_rows import KvGeometry
 from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool
@@ -268,7 +277,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # The two coincide there, and only one scheduler block reads well:
             # fp8 packs x=16 -> 128, bf16 x=8 -> 64, both a 128 B physical page.
             expected = 128 if model_runner.kv_cache_dtype in ("fp8",) else 64
-            if model_runner.kv_cache_dtype == KV_CACHE_DTYPE_K4V8:
+            if model_runner.kv_cache_dtype == KV_CACHE_DTYPE_K4V4PT:
+                expected = 128
+            elif model_runner.kv_cache_dtype == KV_CACHE_DTYPE_K4V8:
                 # A8K4V8's tuned configs run 64- and 128-token pages
                 expected = (
                     model_runner.block_size
@@ -870,7 +881,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             )
         except ImportError:
             return None
-        constants = gfx12_token_split_constants()
+        # the minimum tiles a segment follow the V format (fp4pt V: aiter's _FP4PT minimum)
+        v_dtype = mha_kv_dtypes(self.model_runner.kv_cache_dtype)[0]
+        constants = gfx12_token_split_constants(v_dtype)
         if constants is None:
             return None
         return (triton.next_power_of_2(self.block_size), num_kv_heads, *constants)
@@ -1376,13 +1389,75 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         ctx["kv_indices"] = var["kv_indices"].gpu
         max_seqlen_k = int(context_lens.max())
-        kv_indices_generate_triton(
-            ctx["block_tables"],
-            ctx["kv_indices"],
-            ctx["kv_indptr"],
-            self.block_ratio,
-            max_seqlen_k,
-        )
+        # ATOM_HOSTNEXT_EARLY_META: the lengths above leave the carried-over
+        # rows' rejections out (the status is not on the host yet); subtract
+        # them on the device before anything reads the metadata. max_seqlen_k
+        # stays the upper bound: it only sizes grids.
+        early = getattr(self.model_runner.tokenID_processor, "early_fix", None)
+        early_mrope = None
+        if early is not None and not batch.is_dummy_run and max_seqlen_q > 1:
+            from atom.model_ops.attentions.early_meta import early_meta_fix
+
+            if (
+                self.block_size in (256, 1024)
+                or self._has_sparse_attention
+                or (self.model_runner.config.enable_tbo_decode and running_bs >= 2)
+                or early.bs != scheduled_bs
+            ):
+                raise RuntimeError("ATOM_HOSTNEXT_EARLY_META: unsupported decode")
+            use_mrope = self.model_runner.use_mrope
+            if use_mrope:
+                # Built (and published) before the fix, which shifts it.
+                early_mrope = self._build_mrope_decode_positions(
+                    batch, context_lens, max_seqlen_q, running_tokens=running_tokens
+                )
+            fix_args = dict(
+                context_lens=var["context_lens"].gpu,
+                positions=None if use_mrope else var["positions"].gpu,
+                slot_mapping=var["slot_mapping"].gpu,
+                block_tables=var["block_tables"].gpu,
+                kv_indptr=var["kv_indptr"].gpu,
+                tiles=(
+                    var["decode_token_split_tiles"].gpu
+                    if token_split is not None
+                    else None
+                ),
+                split_constants=token_split,
+                mrope=var["mrope_positions"].gpu if use_mrope else None,
+                mrope_width=running_tokens,
+                running_bs=running_bs,
+                max_seqlen_q=max_seqlen_q,
+                block_size=self.model_runner.block_size,
+                indptr_block=self.block_size,
+            )
+            if early.fused:
+                # ATOM_HOSTNEXT_FUSED_PROLOGUE: launched with the GDN part at
+                # the end of the build, kv_indices right after it.
+                early.attn = fix_args
+                early.kv = (
+                    ctx["block_tables"],
+                    ctx["kv_indices"],
+                    ctx["kv_indptr"],
+                    self.block_ratio,
+                    max_seqlen_k,
+                )
+                if _SKIP_VERIFY_KV_INDICES:
+                    # ATOM_SKIP_VERIFY_KV_INDICES: only the persistent ASM decode (attention pages of
+                    # 256 / 1024) reads kv_indices; the paged / gluon / unified decodes read block_tables
+                    from atom.spec_decode.eagle_fused_glue import draft_reads_kv_indices
+
+                    if not draft_reads_kv_indices(self):
+                        early.kv = None
+            else:
+                early_meta_fix(early, **fix_args)
+        if early is None or not early.fused:
+            kv_indices_generate_triton(
+                ctx["block_tables"],
+                ctx["kv_indices"],
+                ctx["kv_indptr"],
+                self.block_ratio,
+                max_seqlen_k,
+            )
         attn_metadata = AttentionMetaData(
             dropout_p=dropout_p,
             max_seqlen_q=max_seqlen_q,
@@ -1427,9 +1502,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
             )
-        mrope_positions = self._build_mrope_decode_positions(
-            batch, context_lens, max_seqlen_q, running_tokens=running_tokens
-        )
+        if early_mrope is not None:
+            mrope_positions = early_mrope
+        else:
+            mrope_positions = self._build_mrope_decode_positions(
+                batch, context_lens, max_seqlen_q, running_tokens=running_tokens
+            )
         if mrope_positions is not None:
             positions = mrope_positions
         else:

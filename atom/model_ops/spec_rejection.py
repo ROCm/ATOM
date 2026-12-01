@@ -38,6 +38,7 @@ least recently scheduled recycled first, as the presence-penalty slots are. TP1
 LM heads only: the draft draws are per rank.
 """
 
+import os
 from collections import OrderedDict
 
 import numpy as np
@@ -49,11 +50,44 @@ _EPS = (
     1e-10  # the sampler's greedy floor (SAMPLER_EPS): temperatures arrive clamped to it
 )
 _PINNED_RING = 8  # host staging buffers for the per-step slot ids (async H2D)
+# ATOM_MTP_DRAFT_FUSED_SELECT=1 (with ATOM_MTP_DRAFT_DEVICE_RNG and aiter's Gluon
+# select): the draft draw's uniform (`_draft_uniform_kernel`'s Philox draw, the
+# counter advanced by the stats kernel), the copy of the tokens to the pass's
+# ids and the draft presence record (`DraftPresencePenalty.record`) made in the
+# sampler's kernels: three launches fewer a pass, the same bits.
+_FUSED_SELECT = os.environ.get("ATOM_MTP_DRAFT_FUSED_SELECT", "0") == "1"
+# ATOM_MTP_DRAFT_LMHEAD_STATS=1 (with ATOM_MTP_DRAFT_FUSED_SELECT and
+# ATOM_MTP_DRAFT_LM_HEAD_FP8): the draft LM head's GEMM writes the sampler's
+# group keys (bit-identical) and per-256-column softmax partials in its
+# epilogue (aiter gemm_a8w8_lmhead_stats) and advances the draw counter: no
+# stats kernel. Z and p differ in their last bits (summation order).
+_LMHEAD_STATS = os.environ.get("ATOM_MTP_DRAFT_LMHEAD_STATS", "0") == "1"
+# ATOM_HOSTNEXT_POST_GRAPH: stage_step skips the slot lookup and upload when the
+# step's requests are the last step's (only stage_step hands out slots).
+_REUSE_SLOTS = os.environ.get("ATOM_HOSTNEXT_POST_GRAPH", "0") == "1"
+# ATOM_SPEC_RS_STAGE_CACHE=1 (default off): stage_step skips its two small uploads when
+# they would rewrite the same bytes -- the slot upload when the step's requests are the
+# last step's (as above), the temperature copy when the step's host temperatures and
+# batch size are the last step's (only stage_step writes row_temp / step_slots). Two
+# ~2.5 us copies a steady decode step; the same values in the buffers.
+_STAGE_CACHE = os.environ.get("ATOM_SPEC_RS_STAGE_CACHE", "0") == "1"
 
 
 def _kb(k: int) -> int:
     """The sampler's column block for top-k ``k`` (its debug row is 3 * KB + 2)."""
     return max(16, triton.next_power_of_2(int(k)))
+
+
+@triton.jit(do_not_specialize=["seed", "rows"])
+def _draft_uniform_kernel(u_ptr, state_ptr, seed, rows, BLOCK: tl.constexpr):
+    """``u[:rows]`` uniform in [0, 1) by Philox at counter ``state[0]``, then
+    ``state[0] += rows``: a recorded draw that advances on every replay without
+    torch's generator (whose graph replay launches two fills)."""
+    off = tl.load(state_ptr)
+    r = tl.arange(0, BLOCK)
+    tl.store(u_ptr + r, tl.rand(seed, off + r.to(tl.int64)), mask=r < rows)
+    tl.debug_barrier()
+    tl.store(state_ptr, off + rows)
 
 
 @triton.jit
@@ -164,7 +198,12 @@ class SpecRejectionSampling:
         self.record_tok = torch.full((self.num_slots, self.mtp_k), -1, **i32)
         self.dbg_scratch = torch.zeros(self.max_rows, self.DW, **i32)
         self.tok_scratch = torch.zeros(self.max_rows, **i32)
+        # ATOM_MTP_DRAFT_VOCAB: the draws as draft-logit columns (`sample_draft`).
+        self.col_scratch = torch.zeros(self.max_rows, **i32)
         self.u_draft = torch.zeros(self.max_rows, **f32)
+        # ATOM_MTP_DRAFT_DEVICE_RNG: the draws' Philox counter (int64) and seed.
+        self._rng_state = torch.zeros(1, dtype=torch.int64, device=device)
+        self._rng_seed = int(torch.initial_seed() ^ 0x5DEECE66D) & ((1 << 63) - 1)
         self.row_temp = torch.ones(self.max_rows, **f32)
         self.row_topp = torch.ones(self.max_rows, **f32)
         self._topp_scalar = 1.0
@@ -174,10 +213,13 @@ class SpecRejectionSampling:
             for _ in range(_PINNED_RING)
         ]
         self._pin_next = 0
+        self._last_slots = None
         self._slot_of: OrderedDict = OrderedDict()
         self._free = list(range(self.num_slots - 1, -1, -1))
         self._presence = None
         self.active_bs = 0
+        # set by sample_draft: the draft presence record was made in its kernel
+        self.recorded_presence = False
 
     # ---- per step (eager) -------------------------------------------------
     def _slots_for(self, req_ids) -> np.ndarray:
@@ -198,7 +240,7 @@ class SpecRejectionSampling:
             slots[i] = slot
         return slots
 
-    def stage_step(self, req_ids, temperatures, top_ps) -> None:
+    def stage_step(self, req_ids, temperatures, top_ps, temps_host=None) -> None:
         """This step's requests (batch order): their record slots, for the
         verify below and the draft passes after it, and the draft passes'
         sampling parameters (each draft row is the step's request of that
@@ -207,11 +249,22 @@ class SpecRejectionSampling:
         self.active_bs = bs
         if bs == 0:
             return
-        host = self._pinned[self._pin_next]
-        self._pin_next = (self._pin_next + 1) % _PINNED_RING
-        host[:bs].copy_(torch.from_numpy(self._slots_for(list(req_ids[:bs]))))
-        self.step_slots[:bs].copy_(host[:bs], non_blocking=True)
-        self.row_temp[:bs].copy_(temperatures[:bs])
+        if _REUSE_SLOTS or _STAGE_CACHE:
+            # ATOM_HOSTNEXT_POST_GRAPH: the same requests as the last step and no
+            # slot handed out since: step_slots already holds them, in order.
+            key = tuple(req_ids[:bs])
+            if key != getattr(self, "_last_slots", None):
+                self._last_slots = key
+                self._stage_slots(key, bs)
+        else:
+            self._stage_slots(req_ids, bs)
+        tkey = None
+        if _STAGE_CACHE and temps_host is not None:
+            # the bytes the copy below would write come from these host values
+            tkey = (bs, np.ascontiguousarray(temps_host[:bs]).tobytes())
+        if tkey is None or tkey != getattr(self, "_last_temps", None):
+            self.row_temp[:bs].copy_(temperatures[:bs])
+            self._last_temps = tkey
         if isinstance(top_ps, torch.Tensor) and top_ps.numel() > 1:
             self.row_topp[:bs].copy_(top_ps[:bs])
             self._topp_scalar = None
@@ -220,6 +273,31 @@ class SpecRejectionSampling:
             if tp != self._topp_scalar:
                 self.row_topp.fill_(tp)
                 self._topp_scalar = tp
+
+    def _stage_slots(self, req_ids, bs: int) -> None:
+        host = self._pinned[self._pin_next]
+        self._pin_next = (self._pin_next + 1) % _PINNED_RING
+        host[:bs].copy_(torch.from_numpy(self._slots_for(list(req_ids[:bs]))))
+        self.step_slots[:bs].copy_(host[:bs], non_blocking=True)
+
+    def record_args(self, i: int, scheduled_bs: int, context=None):
+        """`store_step`'s copies as arguments for a fused launch
+        (`eagle_fused_glue`): (records, record_tok, dbg_scratch, tok_scratch,
+        step_slots, column, rows), or None where `store_step` stores nothing."""
+        if context is not None and getattr(context, "is_dummy_run", False):
+            return None
+        bs = min(int(scheduled_bs), self.active_bs)
+        if bs <= 0 or i >= self.mtp_k:
+            return None
+        return (
+            self.records,
+            self.record_tok,
+            self.dbg_scratch,
+            self.tok_scratch,
+            self.step_slots,
+            int(i),
+            bs,
+        )
 
     def store_step(self, i: int, scheduled_bs: int, context=None) -> None:
         """Draft pass ``i``'s records (the scratch the pass wrote) into each
@@ -237,37 +315,143 @@ class SpecRejectionSampling:
     def _presence_args(self, draft_presence):
         """aiter's in-kernel presence penalty over the draft passes' buffers
         (`DraftPresencePenalty`): the request's marked tokens and this step's
-        earlier drafts, as `DraftPresencePenalty.apply` penalizes them."""
+        earlier drafts, as `DraftPresencePenalty.apply` penalizes them (over a
+        draft vocabulary's columns once `DraftPresencePenalty.set_vocab` ran)."""
         if draft_presence is None:
             return None
-        if self._presence is None or self._presence[0] is not draft_presence:
-            dp = draft_presence
+        dp = draft_presence
+        if (
+            self._presence is None
+            or self._presence[0] is not dp
+            or self._presence[1] is not dp.draft_mask
+        ):
             self._presence = (
                 dp,
+                dp.draft_mask,
                 {
                     "input_ids": dp.ctx,
                     "row_seq": dp.row_seq,
                     "row_pos": dp.pos,
                     "seq_start": dp.seq_start,
-                    "slots": dp.slots,
+                    "slots": dp.draft_slots,
                     "penalties": dp.penalties,
-                    "mask": dp.state.mask,
+                    "mask": dp.draft_mask,
                     "max_extra": dp.state.max_extra,
                 },
             )
-        return self._presence[1]
+        return self._presence[2]
+
+    def lmhead_stats_args(self, rows: int, vocab: int, out: torch.Tensor, draft_presence=None):
+        """ATOM_MTP_DRAFT_LMHEAD_STATS: (temperatures, presence, rng_state) for
+        the draft LM head's stats epilogue when sample_draft's fused path will
+        take its records (``stats=``), else None."""
+        if not _LMHEAD_STATS or not _FUSED_SELECT:
+            return None
+        from atom.utils import envs
+        from aiter.ops.triton.fusions import topk_topp_sample as tts
+
+        if not (
+            envs.ATOM_MTP_DRAFT_DEVICE_RNG
+            and hasattr(tts, "topk_topp_sample_gluon_select_supported")
+            and rows <= self.max_rows
+            and out.is_contiguous()
+            and out.numel() == rows
+            and vocab % 256 == 0
+            and vocab <= 8192 * 32
+            and 0 < self.draft_k <= tts.MAX_K
+            and self.draft_k * 32 <= vocab
+        ):
+            return None
+        return (
+            self.row_temp,
+            self._presence_args(draft_presence),
+            self._rng_state,
+        )
 
     def sample_draft(
-        self, logits: torch.Tensor, out: torch.Tensor, draft_presence=None
+        self,
+        logits: torch.Tensor,
+        out: torch.Tensor,
+        draft_presence=None,
+        stats: torch.Tensor | None = None,
+        advance=None,
+        vocab=None,
     ) -> torch.Tensor:
         """Each draft row's token, drawn from its q by the verify's sampler, into
-        ``out``; the sampler's records into the scratch."""
+        ``out``; the sampler's records into the scratch. ``stats``: the LM
+        head's records (lmhead_stats_args), in place of the stats kernel (full
+        vocabulary only). ``advance`` (ATOM_MTP_ADVANCE_IN_SELECT): an
+        `eagle_fused_glue.SelectAdvance` (with ``src_hidden``) the fused select
+        also runs; marked ``consumed`` when it did (never with a draft
+        vocabulary: the caller then runs the advance itself). With a draft
+        vocabulary (``draft_vocab.DraftVocab``; ``logits`` over its columns) the
+        draws land as columns in ``col_scratch`` (`draft_columns`, what the draft
+        presence state records), and the token and the record's k columns are
+        mapped to vocabulary ids (two gathers), so the verify, the record store
+        and the next pass read vocabulary ids either way."""
         from aiter.ops.triton.fusions import topk_topp_sample as tts
 
         rows = logits.shape[0]
         assert rows <= self.max_rows, f"{rows} draft rows > {self.max_rows}"
+        tok = self.tok_scratch[:rows]
+        drawn = tok if vocab is None else self.col_scratch[:rows]
         u = self.u_draft[:rows]
-        u.uniform_()  # in the recorded pass: a fresh draw every replay
+        from atom.utils import envs
+
+        gluon_ok = tts.topk_topp_sample_gluon_select_supported(logits, self.draft_k)
+        self.recorded_presence = False
+        if (
+            _FUSED_SELECT
+            and vocab is None  # its early return writes ids, not a draft vocabulary's columns
+            and envs.ATOM_MTP_DRAFT_DEVICE_RNG
+            and gluon_ok
+            and out.is_contiguous()
+            and out.numel() == rows
+        ):
+            rec = None
+            if draft_presence is not None:
+                rec = (draft_presence.ctx, draft_presence.pos, draft_presence.ctx_width)
+            adv = None
+            if advance is not None:
+                from atom.spec_decode.eagle_fused_glue import select_advance_kwargs
+
+                kw = select_advance_kwargs(
+                    advance, advance.src_hidden, rows, max(16, triton.next_power_of_2(self.draft_k))
+                )
+                if kw is not None:
+                    adv = {"advance": {"kw": kw, "mid": advance.mid}}
+            tts.topk_topp_sample(
+                logits,
+                self.row_temp,
+                self.draft_k,
+                self.row_topp,
+                eps=_EPS,
+                out=self.tok_scratch[:rows],
+                debug=self.dbg_scratch[:rows],
+                presence=self._presence_args(draft_presence),
+                gluon_select=True,
+                rng_state=(self._rng_state, self._rng_seed),
+                out2=out.view(-1),
+                record=rec,
+                **({"stats": stats} if stats is not None else {}),
+                **(adv or {}),
+            )
+            self.recorded_presence = rec is not None
+            if adv is not None:
+                advance.consumed = True
+            return out
+        assert stats is None, "the LM head's records need the fused select path"
+        if envs.ATOM_MTP_DRAFT_DEVICE_RNG:
+            _draft_uniform_kernel[(1,)](
+                u,
+                self._rng_state,
+                self._rng_seed,
+                rows,
+                BLOCK=max(16, triton.next_power_of_2(self.max_rows)),
+                num_warps=1,
+            )
+        else:
+            u.uniform_()  # in the recorded pass: a fresh draw every replay
         tts.topk_topp_sample(
             logits,
             self.row_temp,
@@ -275,15 +459,23 @@ class SpecRejectionSampling:
             self.row_topp,
             uniform=u,
             eps=_EPS,
-            out=self.tok_scratch[:rows],
+            out=drawn,
             debug=self.dbg_scratch[:rows],
             presence=self._presence_args(draft_presence),
             gluon_select=tts.topk_topp_sample_gluon_select_supported(
                 logits, self.draft_k
             ),
         )
-        out.view(-1).copy_(self.tok_scratch[:rows])
+        if vocab is not None:
+            vocab.to_vocab(drawn, out=tok)
+            vocab.map_cols_(self.dbg_scratch[:rows, : self.draft_k])
+        out.view(-1).copy_(tok)
         return out
+
+    def draft_columns(self, rows: int) -> torch.Tensor:
+        """The last `sample_draft` over a draft vocabulary: its ``[rows]`` draws as
+        draft-logit columns."""
+        return self.col_scratch[:rows]
 
     # ---- verify (eager) -----------------------------------------------------
     def applies(self, logits, top_ks, top_ps) -> bool:
@@ -305,12 +497,15 @@ class SpecRejectionSampling:
         temperatures: torch.Tensor,
         top_k: int,
         top_ps,
+        presence_step=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``(target tokens of the verify rows [R], bonus tokens [bs])``: the
         official sampler's draw of every row (its records kept), the verify
         rows' rejection decisions written over its draws, the bonus draws as
-        drawn."""
-        from atom.model_ops.sampler import fused_topk_topp_sample
+        drawn. ``presence_step`` (ATOM_PRESENCE_IN_SAMPLER): the step's presence
+        penalty, not yet applied to ``logits``: made in the sampler's kernels
+        where they take it, else applied here first."""
+        from atom.model_ops.sampler import fused_topk_topp_sample, gluon_select_eager
 
         cu = metadata.cu_num_draft_tokens
         tli = metadata.target_logits_indices
@@ -321,6 +516,17 @@ class SpecRejectionSampling:
         dev = logits.device
         kb_p = _kb(top_k)
         dbg = torch.empty(n_v + bs, 3 * kb_p + 2, dtype=torch.int32, device=dev)
+        pres = {}
+        if presence_step is not None:
+            p = (
+                presence_step.sampler_presence(logits)
+                if gluon_select_eager(logits, int(top_k))
+                else None
+            )
+            if p is None:
+                presence_step.apply(logits)
+            else:
+                pres = {"presence": p}
         tokens = fused_topk_topp_sample(
             logits,
             temperatures,
@@ -330,6 +536,7 @@ class SpecRejectionSampling:
             bonus_rows=metadata.bonus_logits_indices,
             cu_num_draft_tokens=cu,
             debug=dbg,
+            **pres,
         )
         lp = max(kb_p, self.KB_Q)
         # fp32 explicitly: the runner's default dtype is the model's (bf16).
@@ -358,10 +565,17 @@ class SpecRejectionSampling:
         )
         return out_v, tokens[n_v:]
 
-    def warm(self, vocab: int, top_k: int | None = None, draft_presence=None) -> None:
-        """Compile the draft draw and the verify (the verify at ``top_k``, the
-        draft top-k by default, with a scalar and a per-request top-p) before
-        serving and before the draft passes are recorded."""
+    def warm(
+        self,
+        vocab: int,
+        top_k: int | None = None,
+        draft_presence=None,
+        draft_vocab=None,
+    ) -> None:
+        """Compile the draft draw (over ``draft_vocab``'s columns when given) and
+        the verify (the verify at ``top_k``, the draft top-k by default, with a
+        scalar and a per-request top-p) before serving and before the draft passes
+        are recorded."""
         from types import SimpleNamespace
 
         dev = self.device
@@ -369,7 +583,13 @@ class SpecRejectionSampling:
         logits = torch.zeros(S + 1, vocab, dtype=torch.bfloat16, device=dev)
         out = torch.zeros(1, dtype=torch.int32, device=dev)
         self.active_bs = 1
-        self.sample_draft(logits[:1], out, draft_presence)
+        if draft_vocab is None:
+            self.sample_draft(logits[:1], out, draft_presence)
+        else:
+            draft_logits = torch.zeros(
+                1, draft_vocab.size, dtype=torch.bfloat16, device=dev
+            )
+            self.sample_draft(draft_logits, out, draft_presence, vocab=draft_vocab)
         meta = SimpleNamespace(
             cu_num_draft_tokens=torch.full((1,), S, dtype=torch.int32, device=dev),
             target_logits_indices=torch.arange(S, dtype=torch.int64, device=dev),

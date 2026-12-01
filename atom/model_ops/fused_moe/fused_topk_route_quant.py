@@ -27,10 +27,51 @@ from atom.utils import envs
 # (prefill) take aiter's prefill kernel where it has one.
 _MAX_ROWS = 512
 
+# ATOM_FOLD_TOPK_ROUTER: the routing the router kernel computed for the next MoE
+# call, keyed by its router logits: (logits, geometry, routed, num_valid_rows).
+_PREPARED: list = []
+
+
+def set_prepared_routing(
+    logits, geometry, routed, num_valid_rows, required=False
+) -> None:
+    """Hand the next `try_defer_topk_route_quant` on `logits` the top-k, routing
+    and activation quant the folded router kernel already computed. `required`
+    (ATOM_FOLD_POSTNORM: the MoE input rows are not the experts' input): raise
+    where that call would not consume it."""
+    _PREPARED.clear()
+    _PREPARED.append((logits, geometry, routed, num_valid_rows))
+    _REQUIRED[0] = routed if required else None
+
+
+_REQUIRED: list = [None]
+
+
+def _take_prepared(logits):
+    if not _PREPARED:
+        return None
+    p = _PREPARED.pop()
+    if p[0].data_ptr() != logits.data_ptr() or p[0].shape[0] != logits.shape[0]:
+        return None
+    return p
+
 
 def try_defer_topk_route_quant(method, layer, x, logits):
     """`(topk_weights, topk_ids)` left for aiter's grouped MoE to fill, or None
     to route as usual."""
+    required, _REQUIRED[0] = _REQUIRED[0], None
+    out = _try_defer_topk_route_quant(method, layer, x, logits)
+    if required is not None and (out is None or out[0] is not required[0]):
+        raise RuntimeError(
+            "ATOM_FOLD_POSTNORM: the folded router's prepared routing was not consumed"
+        )
+    return out
+
+
+def _try_defer_topk_route_quant(method, layer, x, logits):
+    # ATOM_FOLD_TOPK_ROUTER: a routing prepared for these logits is consumed here
+    # either way, so it never outlives this call.
+    prepared = _take_prepared(logits)
     if not envs.ATOM_MOE_FUSED_TOPK_ROUTE_QUANT:
         return None
     try:
@@ -99,9 +140,22 @@ def try_defer_topk_route_quant(method, layer, x, logits):
     ):
         return None
     n = logits.shape[0]
+    nvr = pass_scheduled_tokens_gpu(n)
+    if (
+        prepared is not None
+        and layer.top_k == 8
+        and (prepared[3] is None) == (nvr is None)
+        and (nvr is None or prepared[3].data_ptr() == nvr.data_ptr())
+    ):
+        _, geometry, routed, pnvr = prepared
+        weights, ids = routed[0], routed[1]
+        defer_topk_softmax(
+            weights, ids, logits, True, nvr, prepared=(geometry, routed, pnvr)
+        )
+        return weights, ids
     weights = torch.empty((n, layer.top_k), dtype=torch.float32, device=x.device)
     ids = torch.empty((n, layer.top_k), dtype=torch.int32, device=x.device)
-    defer_topk_softmax(weights, ids, logits, True, pass_scheduled_tokens_gpu(n))
+    defer_topk_softmax(weights, ids, logits, True, nvr)
     return weights, ids
 
 
@@ -116,6 +170,8 @@ def _dummy_ok(layer) -> bool:
 def _fusable_rows(logits, x, top_k, decode_supported, prefill_supported) -> bool:
     """Whether one of aiter's fused kernels takes this many rows."""
     rows = logits.shape[0]
-    if 0 < rows <= _MAX_ROWS:
-        return decode_supported(logits, x, top_k, True)
+    # aiter may hand part of the decode range to its prefill kernel
+    # (AITER_TOPK_ROUTE_QUANT_DECODE_MAX_ROWS), so either kernel qualifies.
+    if 0 < rows <= _MAX_ROWS and decode_supported(logits, x, top_k, True):
+        return True
     return prefill_supported is not None and prefill_supported(logits, x, top_k, True)

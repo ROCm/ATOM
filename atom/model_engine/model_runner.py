@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import ctypes
+import functools
 import gc
 import inspect
 import logging
@@ -15,6 +16,7 @@ from typing import Any, ClassVar, NamedTuple
 import numpy as np
 import torch
 import torch.profiler as torch_profiler
+
 import tqdm
 from aiter import destroy_dist_env, init_dist_env
 from aiter.dist.parallel_state import (
@@ -129,6 +131,29 @@ from atom.utils.tbo import (
 )
 
 logger = logging.getLogger("atom")
+
+# ATOM_HOSTNEXT_EARLY_META=1: build a carried-over speculative decode's
+# attention metadata before the previous verify status reaches the host, with
+# the rejections applied on the device (`attentions.early_meta`); the status is
+# then taken after the verify launch.
+_EARLY_META = os.environ.get("ATOM_HOSTNEXT_EARLY_META", "0") == "1"
+# ATOM_HOSTNEXT_FUSED_PROLOGUE=1 (with EARLY_META): the early fix and the GDN
+# pre-verify kernels as one launch at the end of the build (`early_meta`).
+_FUSED_PROLOGUE = _EARLY_META and os.environ.get("ATOM_HOSTNEXT_FUSED_PROLOGUE", "0") == "1"
+# ATOM_HOSTNEXT_POST_GRAPH=1: a graphed speculative verify's presence penalty,
+# rejection-sampling verify and fused epilogue replayed as one recorded graph
+# per step shape (`model_ops.post_verify_graph`); the same bits as the eager
+# chain, which runs wherever the recording does not apply.
+_POST_GRAPH = os.environ.get("ATOM_HOSTNEXT_POST_GRAPH", "0") == "1"
+# ATOM_PRESENCE_IN_SAMPLER=1 (default off): a verify step's presence penalty is not
+# applied to the verify logits in place (`PresencePenaltyStep.apply`, one launch) but
+# made in the rejection sampler's stats / select kernels (aiter topk_topp_sample
+# ``presence`` with ``anchor``: the same bf16(x - p) values, the anchors' marks set in
+# the select). Any other consumer of the logits gets them applied as before.
+_PRESENCE_IN_SAMPLER = os.environ.get("ATOM_PRESENCE_IN_SAMPLER", "0") == "1"
+# ATOM_PROLOGUE_FILL_FUSED=1 (default off; with ATOM_PROLOGUE_EARLY_PACK): the step's
+# fill_deferred_decode_ids in the fused prologue's launch (early_meta._early_prologue_kernel)
+_FILL_FUSED = os.environ.get("ATOM_PROLOGUE_FILL_FUSED", "0") == "1"
 
 support_model_arch_dict = {
     "Qwen3ForCausalLM": "atom.models.qwen3.Qwen3ForCausalLM",
@@ -446,6 +471,11 @@ class tokenIDProcessor:
         )
         self.num_rejected: np.ndarray | None = None
         self.num_bonus: np.ndarray | None = None
+        # ATOM_HOSTNEXT_EARLY_META: the last postprocess's verdict rows on the
+        # device (bonus, rejected, rows) and this step's pending fix.
+        self._prev_status_gpu = None
+        self.early_fix = None
+        self._early_ok = False
 
     @staticmethod
     def _batch_process_token_ids(token_ids: list) -> list[tuple[int, ...]]:
@@ -621,6 +651,55 @@ class tokenIDProcessor:
         # it is a middle chunk), and the status it popped belongs to the batch
         # whose deferred tokens the NEXT output-producing step will surface.
         # Draining it here would hand that step `num_rejected=None`.
+        early = None
+        if (
+            _EARLY_META
+            and locs is not None
+            and batch.produces_output()
+            and max_seqlen_q > 1
+            and not batch.is_dummy_run
+            and self._early_ok
+            and self._prev_status_gpu is not None
+            and self.prev_batch is not None
+            and self._prev_status_gpu[2] == len(self.prev_batch.req_ids)
+        ):
+            from atom.model_ops.attentions.early_meta import EarlyFix
+
+            bonus_gpu, rejected_gpu, _ = self._prev_status_gpu
+            early = EarlyFix(
+                src=self.decode_src.gpu[: batch.total_seqs_num],
+                prev_bonus=bonus_gpu,
+                prev_rejected=rejected_gpu,
+                bs=batch.total_seqs_num,
+                fused=_FUSED_PROLOGUE,
+            )
+        self.early_fix = early
+        if early is not None and early.fused and _FILL_FUSED:
+            # ATOM_PROLOGUE_FILL_FUSED: the deferred fill rides the prologue launch
+            fill = self.__dict__.get("_pending_fill")
+            if fill is not None:
+                from atom.model_ops.attentions.early_meta import fill_fusable
+
+                fa = fill.args + (fill.keywords["max_tokens_per_seq"], fill.keywords["width"])
+                if fill_fusable(fa, early.bs):
+                    early.fill = fa
+                    del self._pending_fill
+        if early is None or not early.fused:
+            from atom.utils import late_pack
+
+            if late_pack.opened_early():
+                late_pack.flush()  # ATOM_PROLOGUE_EARLY_PACK: no fused prologue here
+        if early is not None:
+            # The host builds the metadata with nothing rejected on the
+            # carried-over rows; `early_meta_fix` subtracts the real counts on
+            # the device. The status itself is taken after the verify launch.
+            self._spec_status_deferred = True
+            self.num_rejected = batch.num_rejected
+            self.num_bonus = batch.num_bonus
+            if len(locs.deferred_curr) > 0:
+                self.num_rejected[locs.deferred_curr] = 0
+                self.num_bonus[locs.deferred_curr] = 0
+            return input_ids
         if batch.produces_output():
             if locs is None and envs.ATOM_EARLY_PREFILL_SCHEDULE:
                 # ATOM_EARLY_PREFILL_SCHEDULE: a pure prefill reads no carried
@@ -776,7 +855,8 @@ class tokenIDProcessor:
             )
             if gbs is not None:
                 fill_to = max(fill_to, int(gbs) * tokens_per_seq)
-        fill_deferred_decode_ids(
+        fill = functools.partial(
+            fill_deferred_decode_ids,
             self.input_ids.gpu,
             self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
             self.decode_src.gpu[:bs],
@@ -785,12 +865,26 @@ class tokenIDProcessor:
             max_tokens_per_seq=int(lens.max()) if bs else 1,
             width=fill_to,
         )
+        from atom.utils import late_pack
+
+        if late_pack.opened_early():
+            # ATOM_PROLOGUE_EARLY_PACK: its inputs are in the window: after the flush
+            # (ATOM_PROLOGUE_FILL_FUSED: in the prologue launch, see prepare_input_ids)
+            self._pending_fill = fill
+            late_pack.after_flush(self._run_pending_fill)
+        else:
+            fill()
 
         # Slice by the width this path actually staged. Prefill returned above,
         # so the decode total is the whole batch; a worker-side speculative q
         # shrink rewrites it, and reading any other total here would leave the
         # attention metadata wider than input_ids.
         return self.input_ids.gpu[:total_tokens_decode], locs
+
+    def _run_pending_fill(self) -> None:
+        fill = self.__dict__.pop("_pending_fill", None)
+        if fill is not None:
+            fill()
 
     def prepare_draft_ids(
         self, batch: ScheduledBatch, draft_token_ids: torch.Tensor
@@ -846,6 +940,10 @@ class ModelRunner:
 
         set_graph_marker_enabled(self.mark_trace)
         set_current_atom_config(config)
+        # Before any kernel compiles: ATOM_INST_PREFETCH_KERNELS' instruction prefetch prologue.
+        from atom.utils.gfx1250_inst_prefetch import install_from_env
+
+        install_from_env()
         hf_config = config.hf_config
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
@@ -895,6 +993,12 @@ class ModelRunner:
 
         self.attn_backend = get_attn_backend(self.attn_family)
         self._setup_device_and_distributed(rank, config)
+        if os.environ.get("ATOM_HOSTFAST_TRITON", "0") == "1":
+            # Cached launchers for the decode step's hot Triton kernels
+            # (after the device is set: the wrapped modules are imported here).
+            from atom.utils import triton_fast_launch
+
+            triton_fast_launch.install_from_env()
 
         self.capture_sizes = [0]  # for eager fallback
         # The same ladder as an ASCENDING int32 array, which is what
@@ -990,8 +1094,15 @@ class ModelRunner:
             self.drafter.load_model(self.model)
             if envs.ATOM_MTP_DRAFT_PRESENCE_PENALTY:
                 self._install_draft_presence_penalty()
-            if envs.ATOM_MTP_DRAFT_LM_HEAD_FP8:
+            # ATOM_MTP_DRAFT_VOCAB: the subset head (FP8 with
+            # ATOM_MTP_DRAFT_LM_HEAD_FP8) instead of the full FP8 copy.
+            if (
+                not (envs.ATOM_MTP_DRAFT_VOCAB and self._install_draft_vocab())
+                and envs.ATOM_MTP_DRAFT_LM_HEAD_FP8
+            ):
                 self._install_draft_lm_head_fp8()
+            if os.environ.get("ATOM_VERIFY_LM_HEAD_FP8", "0") == "1":
+                self._install_verify_lm_head_fp8()
             if envs.ATOM_MTP_REJECTION_SAMPLING:
                 self._install_spec_rejection_sampling()
             # A block drafter's width reads the loaded draft model's window.
@@ -2864,7 +2975,13 @@ class ModelRunner:
         total_tokens_num = batch.total_tokens_num
         assert total_tokens_num > 0
 
+        # ATOM_HOSTNEXT_EARLY_META: only a replayed decode graph (an eager step
+        # may read host-side lengths) builds before the status arrives.
+        self.tokenID_processor._early_ok = bool(forward_mode.use_cudagraph)
         token_group = self.h2d_groups.get("token_inputs")
+        self._open_early_pack(batch, forward_mode, token_group)
+        # Before the step's GPU wait (in prepare_input_ids): needs no status.
+        self._presence_step = self._begin_presence_step(batch, None)
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
             self.prepare_sample(batch, publication_group=token_group)
@@ -2912,7 +3029,8 @@ class ModelRunner:
                 forward_context.context.draft_anchor_overrides = (
                     self.drafter.anchors_to_gpu(batch.next_token_ids)
                 )
-        self._presence_step = self._begin_presence_step(batch, input_ids)
+        if self._presence_step is not None:
+            self._presence_step.input_ids = input_ids
         return (
             input_ids,
             temperatures,
@@ -2921,6 +3039,33 @@ class ModelRunner:
             all_greedy,
             needs_independent_noise,
         )
+
+    def _open_early_pack(self, batch, forward_mode, token_group) -> None:
+        """ATOM_PROLOGUE_EARLY_PACK: open the build's packed-upload window (late_pack)
+        now, on a decode step that can take the fused prologue; the token inputs and
+        the presence rows then join its single upload. prepare_input_ids closes it at
+        once when the step does not take the fused prologue."""
+        from atom.utils import late_pack
+
+        if not late_pack.early_enabled() or late_pack.active():
+            return
+        proc = self.tokenID_processor
+        b = self.attn_metadata_builder
+        if not (
+            _FUSED_PROLOGUE
+            and token_group is not None
+            and forward_mode.use_cudagraph
+            and forward_mode.max_seqlen_q > 1
+            and not batch.is_dummy_run
+            and batch.total_seqs_num_prefill == 0
+            and proc.is_deferred_out
+            and proc.prev_batch is not None
+            and getattr(b, "use_spec_decode", False)
+            and hasattr(b, "_fused_prologue")
+            and envs.ATOM_GDN_FUSED_DECODE_PAD
+        ):
+            return
+        late_pack.begin(self.device, early=True)
 
     @staticmethod
     def _detailed_label_suffix(batch: ScheduledBatch | None) -> str:
@@ -3158,6 +3303,13 @@ class ModelRunner:
         greedy_ids: bool = False,
         topk_cands: int = 0,
     ) -> tuple[torch.Tensor | GreedyTokenIds | TopKCandidates, torch.Tensor]:
+        from atom.utils import late_pack as _lp
+
+        if _lp.opened_early():
+            # ATOM_PROLOGUE_EARLY_PACK: never reached on the fused-prologue path
+            # (the build flushes); a step that skipped it uploads before its forward
+            logger.warning("ATOM_PROLOGUE_EARLY_PACK: window still open at run_model; flushing")
+            _lp.flush()
         forward_context = get_forward_context()
         context = forward_context.context
         bs = context.scheduled_bs
@@ -3393,7 +3545,21 @@ class ModelRunner:
                 if logits is not None:
                     logits = logits[:scheduled_tokens]
                     if self._presence_step is not None:
-                        self._presence_step.apply(logits)
+                        if (
+                            _POST_GRAPH
+                            and forward_context.spec_decode_metadata is not None
+                        ):
+                            # postprocess applies it, recorded or not
+                            self._pg_pending_apply = logits
+                        elif (
+                            _PRESENCE_IN_SAMPLER
+                            and forward_context.spec_decode_metadata is not None
+                        ):
+                            # ATOM_PRESENCE_IN_SAMPLER: postprocess's sampler makes
+                            # it (or applies it)
+                            self._ps_pending_apply = logits
+                        else:
+                            self._presence_step.apply(logits)
                 else:
                     logits = self._compute_logits(hidden_states, greedy_ids, topk_cands)
 
@@ -3445,6 +3611,36 @@ class ModelRunner:
             getattr(head, "num_embeddings", 0) if head is not None else 0,
         )
 
+    def _install_verify_lm_head_fp8(self) -> None:
+        """ATOM_VERIFY_LM_HEAD_FP8=1 (numerical change, default off): the target's
+        (verify) logits from the same e4m3 / 128 x 128 e8m0-block copy of the LM
+        head the draft passes use (`DraftLMHeadFP8`; shared with the draft head's
+        when ATOM_MTP_DRAFT_LM_HEAD_FP8 built one from an identical weight, else
+        made here): half the bytes of the bf16 head a verify. TP1, unbiased heads."""
+        from atom.model_ops.draft_lm_head_fp8 import DraftLMHeadFP8
+
+        head = self._greedy_lm_head()
+        if head is None or getattr(head, "tp_size", 1) != 1 or head.bias is not None:
+            logger.warning("ATOM_VERIFY_LM_HEAD_FP8: no TP1 unbiased target LM head; not applied")
+            return
+        drafter = getattr(self, "drafter", None)
+        dhead = getattr(getattr(drafter, "model", None), "lm_head", None)
+        shared = getattr(dhead, "draft_fp8", None)
+        if shared is not None and not (
+            dhead.weight.shape == head.weight.shape
+            and (
+                dhead.weight.data_ptr() == head.weight.data_ptr()
+                or torch.equal(dhead.weight, head.weight)
+            )
+        ):
+            shared = None
+        head.verify_fp8 = shared if shared is not None else DraftLMHeadFP8(head.weight.data)
+        logger.info(
+            "ATOM_VERIFY_LM_HEAD_FP8: verify logits from a %s FP8 copy (%s)",
+            tuple(head.verify_fp8.weight.shape),
+            "shared with the draft head" if shared is not None else "own copy",
+        )
+
     def _install_draft_lm_head_fp8(self) -> None:
         """ATOM_MTP_DRAFT_LM_HEAD_FP8: the draft passes' logits from an FP8 copy of
         the draft LM head (`draft_lm_head_fp8.DraftLMHeadFP8`); TP1 heads only."""
@@ -3469,6 +3665,48 @@ class ModelRunner:
             tuple(head.draft_fp8.weight.shape),
             tuple(head.draft_fp8.weight_scale.shape),
         )
+
+    def _install_draft_vocab(self) -> bool:
+        """ATOM_MTP_DRAFT_VOCAB: the draft passes' logits over a subset of the
+        vocabulary (`draft_vocab.DraftVocab`), FP8 with ATOM_MTP_DRAFT_LM_HEAD_FP8;
+        TP1 unbiased heads only. After the draft presence penalty (whose mask it
+        maps) and before rejection sampling (whose warm-up draws over it). Whether
+        it was installed."""
+        from atom.model_ops.draft_vocab import DraftVocab, parse_vocab_ranges
+
+        drafter = getattr(self, "drafter", None)
+        head = getattr(getattr(drafter, "model", None), "lm_head", None)
+        if head is None or not hasattr(head, "compute_argmax_token"):
+            logger.warning("ATOM_MTP_DRAFT_VOCAB: no MTP draft LM head; not applied")
+            return False
+        if getattr(head, "tp_size", 1) != 1 or head.bias is not None:
+            logger.warning(
+                "ATOM_MTP_DRAFT_VOCAB: TP %d / biased draft LM head; not applied",
+                getattr(head, "tp_size", 1),
+            )
+            return False
+        weight = head.weight.data
+        ranges = parse_vocab_ranges(envs.ATOM_MTP_DRAFT_VOCAB, weight.shape[0])
+        head.draft_vocab = DraftVocab(
+            weight, ranges, fp8=envs.ATOM_MTP_DRAFT_LM_HEAD_FP8
+        )
+        presence = getattr(head, "draft_presence", None)
+        if presence is not None:
+            presence.set_vocab(head.draft_vocab)
+        logger.info(
+            "ATOM_MTP_DRAFT_VOCAB: draft logits over %d of %d ids (%s), %s head, "
+            "draft presence mask %s",
+            head.draft_vocab.size,
+            weight.shape[0],
+            envs.ATOM_MTP_DRAFT_VOCAB,
+            "FP8" if head.draft_vocab.fp8 is not None else "bf16",
+            (
+                "-"
+                if presence is None
+                else "staged a step" if presence.mask_vocab is not None else "a view"
+            ),
+        )
+        return True
 
     def _install_draft_presence_penalty(self) -> None:
         """ATOM_MTP_DRAFT_PRESENCE_PENALTY: the draft LM head penalizes its argmax
@@ -3529,7 +3767,11 @@ class ModelRunner:
             draft_k=envs.ATOM_MTP_RS_DRAFT_TOPK,
             max_k=envs.ATOM_MTP_RS_MAX_TOPK,
         )
-        rs.warm(vocab, draft_presence=getattr(head, "draft_presence", None))
+        rs.warm(
+            vocab,
+            draft_presence=getattr(head, "draft_presence", None),
+            draft_vocab=getattr(head, "draft_vocab", None),
+        )
         head.spec_rs = rs
         drafter.spec_rs = rs
         self._spec_rs = rs
@@ -3674,6 +3916,7 @@ class ModelRunner:
                 temperatures,
                 top_ks,
                 top_ps,
+                presence_step=self.__dict__.pop("_ps_for_sampler", None),
             )
         if isinstance(logits, torch.Tensor) and fused_topk_topp_applicable(
             logits, top_ks, top_ps
@@ -3854,6 +4097,281 @@ class ModelRunner:
             )
         return out, verdict, nxt, host
 
+    def _post_graph_verify(
+        self,
+        batch: ScheduledBatch,
+        metadata,
+        logits,
+        temperatures: torch.Tensor,
+        top_ks,
+        top_ps,
+        all_greedy: bool,
+        hidden_states: torch.Tensor,
+    ):
+        """ATOM_HOSTNEXT_POST_GRAPH: ``(sampled tokens, verdict, next anchor ids,
+        host slots)`` of a graphed verify from one replayed recording of the
+        presence penalty (left by `run_model`), `_sample_verify_and_bonus`'s
+        rejection-sampling verify and `_fused_verify_epilogue` with the host
+        hand-off; None where the eager chain runs (the penalty still pending)."""
+        mods = self.__dict__.get("_pg_static")
+        if mods is None:
+            mods = self._pg_static = self._post_graph_static()
+        if not mods:
+            return None
+        pvg, tts, sampler_mod, VerifyHandoff, verify_epilogue, max_bs = mods
+        rs = self._spec_rs
+        drafter = self.drafter
+        proc = self.tokenID_processor
+        step = self._presence_step
+        if (
+            not isinstance(logits, torch.Tensor)
+            or all_greedy
+            or batch.is_dummy_run
+            or batch.next_token_ids is not None
+            or proc._handoff_rings is None
+            or not metadata.target_logits_indices.numel()
+            or any(batch.return_logprobs)
+            or self.rejection_sampler.synthetic_acceptance_rates is not None
+            or (step is not None and not self._pg_fixed_rows)
+            or not rs.applies(logits, top_ks, top_ps)
+        ):
+            return None
+        context = get_forward_context().context
+        if not context.forward_mode.use_cudagraph:
+            return None
+        bs = batch.total_seqs_num
+        S = metadata.num_spec_steps
+        if not 1 <= bs <= max_bs or metadata.cu_num_draft_tokens.numel() != bs:
+            return None
+
+        ids = proc.input_ids.gpu[1 : batch.total_tokens_num + 1]
+        stage, draft_presence = drafter.verify_epilogue_targets(
+            ids, context.positions, hidden_states
+        )
+        if stage is not None and stage["running_bs"] > max_bs:
+            stage = None
+        top_k = int(top_ks)
+        # the eager sampler's choice (`fused_topk_topp_sample`, not capturing)
+        gkey = (top_k, logits.shape[1], logits.dtype)
+        gluon = self._pg_gluon.get(gkey)
+        if gluon is None:
+            gluon = self._pg_gluon[gkey] = bool(
+                envs.ATOM_SAMPLER_GLUON_SELECT
+                and tts.topk_topp_sample_gluon_select_supported(logits, top_k)
+            )
+        seed = torch.cuda.initial_seed() & 0xFFFFFFFFFFFFFFFF if gluon else None
+        num_draft = metadata.num_draft_tokens_np
+        uniform = bool(
+            len(num_draft) == bs
+            and (num_draft == S).all()
+            and batch.total_tokens_num == bs * (S + 1)
+        )
+        per_req_topp = isinstance(top_ps, torch.Tensor)
+        key = (
+            bs,
+            metadata.target_logits_indices.numel(),
+            S,
+            top_k,
+            ("tensor", top_ps.numel()) if per_req_topp else top_ps,
+            uniform,
+            None if stage is None else stage["running_bs"],
+            step is not None,
+            draft_presence is not None,
+            context.scheduled_bs,
+            seed,
+        )
+        rings = proc._handoff_rings
+        # Where the recording reads and writes, besides buffers made once with
+        # their owners (the sampler's records, the draft penalty's, the presence
+        # mask) and shapes the key fixes.
+        sig = (
+            rings,
+            logits.data_ptr(),
+            temperatures.data_ptr(),
+            top_ps.data_ptr() if per_req_topp else 0,
+            metadata.cu_num_draft_tokens.data_ptr(),
+            metadata.target_logits_indices.data_ptr(),
+            metadata.bonus_logits_indices.data_ptr(),
+            metadata.input_ids.data_ptr(),
+            0 if step is None else step.slots.data_ptr(),
+            0 if step is None else step.row_pos.data_ptr(),
+            0 if step is None else step.input_ids.data_ptr(),
+            0 if stage is None else stage["positions"].data_ptr(),
+            0 if stage is None else stage["hidden_states"].data_ptr(),
+            0 if stage is None else stage["staged"]["input_ids"].data_ptr(),
+        )
+        pg = self._post_graphs
+        ent, record_now = pg.lookup(key, sig)
+        if ent is None and not record_now:
+            return None
+        host = (
+            rings[0].claim_cached((bs, S + 1)),
+            rings[1].claim_cached((2, bs)),
+        )
+        tok_slot, status_slot = host
+        philox = 0
+        if seed is not None:
+            sampler_mod._PHILOX_CALLS[0] += 1
+            philox = sampler_mod._PHILOX_CALLS[0]
+        pg.upload(
+            (
+                philox,
+                tok_slot.index * tok_slot.ring.capacity,
+                tok_slot.index * tok_slot.ring.flags.shape[1],
+                tok_slot.seq,
+                status_slot.index * status_slot.ring.capacity,
+                status_slot.index * status_slot.ring.flags.shape[1],
+                status_slot.seq,
+            )
+        )
+        if pvg.POST_GRAPH_CHECK:
+            snap = self._post_graph_snapshot(logits, step, stage, draft_presence, ids)
+
+        def body():
+            if step is not None:
+                step.apply(logits)
+            target, bonus = pvg.rs_verify_recordable(
+                rs, logits, metadata, temperatures, top_k, top_ps, seed, pg.scal
+            )
+            return verify_epilogue(
+                target,
+                bonus.reshape(-1),
+                metadata,
+                max_bs=max_bs,
+                presence_step=step,
+                draft_presence=draft_presence,
+                draft_presence_bs=context.scheduled_bs,
+                stage=stage,
+                host_dev=(tok_slot.ring, status_slot.ring, pg.scal),
+                uniform=uniform,
+            )
+
+        if ent is None:
+            ent = pg.record(key, sig, body)
+        ent["graph"].replay()
+        pg.stats["replay"] += 1
+        out, verdict, nxt = ent["outs"]
+        if pvg.POST_GRAPH_CHECK:
+            self._post_graph_check(
+                pg, snap, (out, verdict, nxt), logits, step, stage, draft_presence,
+                ids, rs, metadata, temperatures, top_k, top_ps, seed, max_bs,
+                context.scheduled_bs, uniform,
+            )
+        if step is not None:
+            step._anchors_marked = True
+        if stage is not None or draft_presence is not None:
+            drafter.verify_handoff = VerifyHandoff(
+                stage["staged"] if stage is not None else None,
+                draft_presence is not None,
+            )
+        return out, verdict, nxt, host
+
+    def _post_graph_static(self):
+        """The deployment half of `_post_graph_verify`'s conditions, decided once:
+        its modules and the epilogue's batch bound, or () where it never applies."""
+        from aiter.ops.triton.fusions import topk_topp_sample as tts
+
+        from atom.model_ops import post_verify_graph as pvg
+        from atom.model_ops import presence_penalty as pp
+        from atom.model_ops import sampler as sampler_mod
+        from atom.model_ops.verify_epilogue import VerifyHandoff, verify_epilogue
+
+        if (
+            getattr(self, "_spec_rs", None) is None
+            or getattr(self, "drafter", None) is None
+            or pvg._philox_uniform is None
+            or not envs.ATOM_SPEC_FUSED_VERIFY_SAMPLE
+            or not envs.ATOM_MTP_FUSED_VERIFY_EPILOGUE
+            or not envs.ATOM_MTP_VERIFY_HOST_HANDOFF
+            or not self.tokenID_processor.is_deferred_out
+            or get_pcp_world_size() > 1
+            or get_tp_group().world_size > 1
+        ):
+            logger.info("ATOM_HOSTNEXT_POST_GRAPH: not applicable to this deployment")
+            return ()
+        self._pg_gluon = {}
+        # without the fixed presence rows, only steps without a penalty
+        self._pg_fixed_rows = pp._FIXED_ROWS
+        self._post_graphs = pvg.PostVerifyGraphs(self.device)
+        return (
+            pvg,
+            tts,
+            sampler_mod,
+            VerifyHandoff,
+            verify_epilogue,
+            self._verify_epilogue_max_bs(),
+        )
+
+    def _post_graph_snapshot(self, logits, step, stage, draft_presence, ids):
+        """ATOM_HOSTNEXT_POST_GRAPH_CHECK: what the chain reads and writes."""
+        state = {"logits": logits, "ids": self.tokenID_processor.input_ids.gpu}
+        if step is not None:
+            state["mask"] = step.state.mask
+        if stage is not None:
+            for k, v in stage["staged"].items():
+                state["staged_" + k] = v
+        if draft_presence is not None:
+            dp = draft_presence
+            for k in ("slots", "penalties", "pos", "ctx"):
+                state["dp_" + k] = getattr(dp, k)
+        torch.cuda.synchronize()
+        return (
+            {k: (v, v.clone()) for k, v in state.items()},
+            torch.cuda.get_rng_state(),
+        )
+
+    def _post_graph_check(
+        self, pg, snap, outs, logits, step, stage, draft_presence, ids, rs, metadata,
+        temperatures, top_k, top_ps, seed, max_bs, scheduled_bs, uniform,
+    ):
+        """Run the eager chain from the snapshot and compare with the replay's
+        results; the eager chain's state is left (equal when the check passes)."""
+        from atom.model_ops import sampler as sampler_mod
+        from atom.model_ops.verify_epilogue import verify_epilogue
+
+        torch.cuda.synchronize()
+        bufs, rng = snap
+        got = {k: v.clone() for k, (v, _) in bufs.items()}
+        got_outs = [t.clone() for t in outs]
+        rng_after = torch.cuda.get_rng_state()
+        for v, saved in bufs.values():
+            v.copy_(saved)
+        torch.cuda.set_rng_state(rng)
+        if seed is not None:
+            sampler_mod._PHILOX_CALLS[0] -= 1
+        if step is not None:
+            step._anchors_marked = False
+            step.apply(logits)
+        target, bonus = rs.verify(logits, metadata, temperatures, top_k, top_ps)
+        ref_outs = verify_epilogue(
+            target,
+            bonus.reshape(-1),
+            metadata,
+            max_bs=max_bs,
+            presence_step=step,
+            draft_presence=draft_presence,
+            draft_presence_bs=scheduled_bs,
+            stage=stage,
+            host=None,
+            uniform=uniform,
+        )
+        torch.cuda.synchronize()
+        bad = [k for k, (v, _) in bufs.items() if not torch.equal(v, got[k])]
+        bad += [
+            n for n, a, b in zip(("out", "verdict", "next"), got_outs, ref_outs)
+            if not torch.equal(a, b)
+        ]
+        if not torch.equal(rng_after, torch.cuda.get_rng_state()):
+            bad.append("rng")
+        if bad:
+            pg.stats["check_bad"] += 1
+            if pg.stats["check_bad"] <= 5:
+                logger.error("ATOM_HOSTNEXT_POST_GRAPH_CHECK: mismatch in %s", bad)
+        else:
+            pg.stats["check_ok"] += 1
+        for o, r in zip(outs, ref_outs):
+            o.copy_(r)
+
     _glue_sampler = None
 
     def _glue_step_sample(self, cands, metadata, temperatures, top_k, top_ps):
@@ -3925,11 +4443,23 @@ class ModelRunner:
     ) -> ScheduledBatchOutput:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
+        # ATOM_HOSTNEXT_POST_GRAPH: run_model left the presence penalty to here
+        pending_apply = (
+            self.__dict__.pop("_pg_pending_apply", None) if _POST_GRAPH else None
+        )
+        if pending_apply is not None and spec_decode_metadata is None:
+            self._presence_step.apply(pending_apply)
+            pending_apply = None
         spec_rs = getattr(self, "_spec_rs", None)
         if spec_rs is not None:
             # This step's requests: their draft records for the verify below and
             # the draft passes after it, and the passes' sampling parameters.
-            spec_rs.stage_step(batch.req_ids[:bs], temperatures, top_ps)
+            spec_rs.stage_step(
+                batch.req_ids[:bs],
+                temperatures,
+                top_ps,
+                temps_host=getattr(batch, "temperatures", None),
+            )
         # Set when the sampled tokens are already identical on every TP rank.
         tokens_tp_synced = False
         # ATOM_GLUE_STEP_SAMPLE's kernel or the fused verify epilogue
@@ -3973,8 +4503,44 @@ class ModelRunner:
             assert logits is not None
             bonus_logits_indices = spec_decode_metadata.bonus_logits_indices
             target_logits_indices = spec_decode_metadata.target_logits_indices
+            # ATOM_PRESENCE_IN_SAMPLER: the penalty run_model left, for the rejection
+            # sampler's kernels when it is the logits' only reader, else applied now
+            ps_pending = self.__dict__.pop("_ps_pending_apply", None)
+            if ps_pending is not None:
+                rs_ = getattr(self, "_spec_rs", None)
+                if not (
+                    ps_pending is logits
+                    and isinstance(logits, torch.Tensor)
+                    and envs.ATOM_SPEC_FUSED_VERIFY_SAMPLE
+                    and not all_greedy
+                    and target_logits_indices.numel()
+                    and not any(batch.return_logprobs)
+                    and rs_ is not None
+                    and rs_.applies(logits, top_ks, top_ps)
+                ):
+                    self._presence_step.apply(ps_pending)
+                else:
+                    self._ps_for_sampler = self._presence_step
 
-            if isinstance(logits, GatheredCandidates):
+            if _POST_GRAPH:
+                post = self._post_graph_verify(
+                    batch,
+                    spec_decode_metadata,
+                    logits,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    all_greedy,
+                    hidden_states,
+                )
+                if post is not None:
+                    sampled_tokens, verdict, glue_next, handoff_slots = post
+                    glue = post[:3]
+                elif pending_apply is not None:
+                    self._presence_step.apply(pending_apply)
+            if glue is not None:
+                pass
+            elif isinstance(logits, GatheredCandidates):
                 if isinstance(top_ks, int) and top_ks <= logits.k:
                     # Sampler, rejection, presence marks and next anchors in one
                     # kernel, identical on every TP rank (ATOM_GLUE_STEP_SAMPLE).
@@ -4124,6 +4690,12 @@ class ModelRunner:
                     self.tokenID_processor.spec_status_queue.send(
                         spec_counts, ready=self.forward_done_event
                     )
+                if _EARLY_META:
+                    self.tokenID_processor._prev_status_gpu = (
+                        spec_counts[0],
+                        spec_counts[1],
+                        bs,
+                    )
                 if glue_next is not None:
                     next_token_ids = glue_next
                 else:
@@ -4240,6 +4812,16 @@ class ModelRunner:
             all_greedy,
             needs_independent_noise,
         ) = self.prepare_model(batch)
+        if _EARLY_META:
+            fix = self.tokenID_processor.early_fix
+            if fix is not None:
+                self.tokenID_processor.early_fix = None
+                if not (fix.applied_attn and fix.applied_gdn):
+                    raise RuntimeError(
+                        "ATOM_HOSTNEXT_EARLY_META: the metadata builder did not "
+                        f"apply the early fix (attn={fix.applied_attn}, "
+                        f"gdn={fix.applied_gdn})"
+                    )
         self._mark_staging_h2d_enqueued()
         if step_key is not None:
             timeline.mark(step_key, "prepared")
@@ -4280,6 +4862,10 @@ class ModelRunner:
             if step_key is not None:
                 timeline.mark(step_key, "draft_kv_launched")
         if pp_non_last or self._is_pure_middle_chunk(batch):
+            if _POST_GRAPH:
+                pending_apply = self.__dict__.pop("_pg_pending_apply", None)
+                if pending_apply is not None:
+                    self._presence_step.apply(pending_apply)
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
             if will_align_draft:
@@ -4889,9 +5475,12 @@ class ModelRunner:
                         if self.use_mrope
                         else positions[:running_tokens]
                     )
-                    model_output = self.model(
-                        input_ids[:running_tokens], model_positions
-                    )
+                    from atom.model_ops import model_out_buffer
+
+                    with model_out_buffer.target(outputs[:running_tokens]):
+                        model_output = self.model(
+                            input_ids[:running_tokens], model_positions
+                        )
                     outputs[:running_tokens] = model_output
                     if logits_in_graph:
                         self.model.compute_logits(outputs[:running_tokens])
@@ -4922,7 +5511,10 @@ class ModelRunner:
                         # The drafter's aux capture hook runs inside the
                         # forward and writes its own buffers (in-graph).
                         def full_forward(n=running_tokens, pos=model_positions):
-                            outputs[:n] = self.model(input_ids[:n], pos)
+                            # ATOM_FINAL_NORM_INTO_OUTPUT: the final norm may write
+                            # outputs[:n] itself (then this assignment copies nothing)
+                            with model_out_buffer.target(outputs[:n]):
+                                outputs[:n] = self.model(input_ids[:n], pos)
                             if logits_in_graph:
                                 return self.model.compute_logits(outputs[:n])
                             return None

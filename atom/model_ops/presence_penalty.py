@@ -16,12 +16,28 @@ least recently scheduled first out, twice `max_num_seqs` of them, so a running
 request, scheduled every step, is never the one recycled.
 """
 
+import os
 from collections import OrderedDict
 
 import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+# ATOM_HOSTFAST_PRESENCE: stage a step's penalty rows in a reused pinned ring
+# instead of pinning a fresh concatenation every step, and gather the anchors
+# with the int32 row starts as they are (no int64 copy). Same bytes uploaded,
+# same tokens gathered.
+_HOSTFAST_PRESENCE = os.environ.get("ATOM_HOSTFAST_PRESENCE", "0") == "1"
+# As `spec_rejection._PINNED_RING`: every decode step waits on the previous
+# verify's host hand-off, so the GPU is never 8 penalized steps behind the host
+# and a slot's previous upload has long completed when it comes round again.
+_PINNED_RING = 8
+# ATOM_HOSTNEXT_POST_GRAPH (with ATOM_HOSTFAST_PRESENCE): a decode step's rows
+# go to one fixed device buffer instead of a fresh allocation, so the recorded
+# post-verify graph (`post_verify_graph`) reads them at the addresses it was
+# recorded with. The same bytes uploaded on the same stream.
+_FIXED_ROWS = _HOSTFAST_PRESENCE and os.environ.get("ATOM_HOSTNEXT_POST_GRAPH", "0") == "1"
 
 
 @triton.jit
@@ -61,6 +77,66 @@ def _apply_presence_penalty_kernel(
     x = tl.load(ptrs, mask=inb).to(tl.float32)
     x = x - tl.where(present, p, 0.0)
     tl.store(ptrs, x.to(logits_ptr.dtype.element_ty), mask=inb)
+
+
+# ATOM_PRESENCE_FUSED_ANCHORS=1 (default off): the anchors' marks (index_select of the
+# anchors + _mark_tokens_kernel, two launches) folded into the penalty launch. A row's
+# `present` also takes its request's anchor (input id `start`), which the unfused chain
+# marked into the mask before this kernel read it; and the programs of rows r < num_seqs
+# set request r's anchor byte in its slot's mask (their column block's share), as the mark
+# kernel did. Same logits, same mask afterwards.
+_FUSED_ANCHORS = os.environ.get("ATOM_PRESENCE_FUSED_ANCHORS", "0") == "1"
+
+
+@triton.jit
+def _apply_presence_penalty_anchors_kernel(
+    logits_ptr,
+    logits_stride,
+    input_ids_ptr,
+    row_seq_ptr,
+    row_pos_ptr,
+    seq_start_ptr,
+    slot_ptr,
+    penalty_ptr,
+    mask_ptr,
+    mask_stride,
+    vocab_start,
+    vocab_local,
+    num_seqs,
+    vocab,
+    MAX_EXTRA: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    inb = cols < vocab_local
+    s = tl.load(row_seq_ptr + row)
+    p = tl.load(penalty_ptr + s)
+    slot = tl.load(slot_ptr + s).to(tl.int64)
+    pos = tl.load(row_pos_ptr + row)
+    start = tl.load(seq_start_ptr + s)
+    present = (
+        tl.load(mask_ptr + slot * mask_stride + vocab_start + cols, mask=inb, other=0)
+        != 0
+    )
+    # the request's anchor (marked before the penalty in the unfused chain)
+    anchor = tl.load(input_ids_ptr + start)
+    present = present | (((cols + vocab_start) == anchor) & (anchor >= 0) & (anchor < vocab))
+    # the drafts this row's context already holds: input ids start + 1 .. start + pos
+    for k in tl.static_range(1, MAX_EXTRA + 1):
+        tok = tl.load(input_ids_ptr + start + k, mask=k <= pos, other=-1)
+        present = present | ((cols + vocab_start) == tok)
+    ptrs = logits_ptr + row.to(tl.int64) * logits_stride + cols
+    x = tl.load(ptrs, mask=inb).to(tl.float32)
+    x = x - tl.where(present, p, 0.0)
+    tl.store(ptrs, x.to(logits_ptr.dtype.element_ty), mask=inb)
+    # request `row`'s anchor byte, by the program whose global column block holds it
+    if row < num_seqs:
+        a = tl.load(input_ids_ptr + tl.load(seq_start_ptr + row))
+        a_slot = tl.load(slot_ptr + row).to(tl.int64)
+        lo = vocab_start + tl.program_id(1) * BLOCK
+        mine = (a >= lo) & (a < lo + BLOCK) & (a >= 0) & (a < vocab)
+        tl.store(mask_ptr + a_slot * mask_stride + a, tl.full([], 1, tl.uint8), mask=mine)
 
 
 @triton.jit
@@ -128,6 +204,52 @@ class DraftPresencePenalty:
         self.pos = torch.zeros(self.max_rows, dtype=torch.int32, device=device)
         self.row_seq = torch.arange(self.max_rows, dtype=torch.int32, device=device)
         self.seq_start = self.row_seq * self.ctx_width
+        # ATOM_MTP_DRAFT_VOCAB: the draft logits' columns are a subset of the
+        # vocabulary (`set_vocab`); None: the whole vocabulary.
+        self.vocab = None
+        self._draft_mask = self._draft_slots = self.mask_vocab = None
+
+    def set_vocab(self, vocab) -> None:
+        """Penalize draft logits over `vocab`'s columns (`draft_vocab.DraftVocab`),
+        recorded drafts kept as column ids. The mask is read through
+        `vocab.presence_view` when it serves (no per-step work), else each step's
+        rows are gathered onto the columns (`stage_vocab`)."""
+        self.vocab = vocab
+        view = vocab.presence_view(self.state.mask)
+        if view is not None:
+            self._draft_mask, self._draft_slots = view, self.slots
+            return
+        dev = self.slots.device
+        self.mask_vocab = torch.zeros(
+            self.max_rows, vocab.size, dtype=torch.uint8, device=dev
+        )
+        # the gathered mask is indexed by row, so a row's slot is itself
+        self._draft_mask = self.mask_vocab
+        self._draft_slots = torch.arange(self.max_rows, dtype=torch.int32, device=dev)
+
+    def stage_vocab(self, scheduled_bs: int) -> None:
+        """With a draft vocabulary the presence view does not serve: after a step's
+        slots are staged and its tokens marked (by `begin` or the fused verify
+        epilogue) and before its draft passes, the step's rows' masks gathered onto
+        the draft vocabulary's columns. A no-op otherwise."""
+        if self.mask_vocab is None:
+            return
+        n = min(int(scheduled_bs), self.max_rows)
+        if n > 0:
+            self.vocab.gather_columns(
+                self.state.mask, self.slots[:n], self.mask_vocab[:n]
+            )
+
+    @property
+    def draft_mask(self) -> torch.Tensor:
+        """The mask the draft logits' columns index (with a draft vocabulary: the
+        presence view, or the step's gathered rows)."""
+        return self.state.mask if self.vocab is None else self._draft_mask
+
+    @property
+    def draft_slots(self) -> torch.Tensor:
+        """Each draft row's row of `draft_mask`."""
+        return self.slots if self.vocab is None else self._draft_slots
 
     def begin(self, step: "PresencePenaltyStep | None", scheduled_bs: int):
         """A step's requests (`step`'s slots and penalties, rows in batch order)
@@ -142,9 +264,11 @@ class DraftPresencePenalty:
         self.penalties[:n].copy_(step.penalties[:n])
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        """Subtract the penalties in place from a draft pass's `[rows, V]` logits."""
+        """Subtract the penalties in place from a draft pass's `[rows, V]` logits
+        (`[rows, size]` over a draft vocabulary's columns)."""
         rows = logits.shape[0]
         assert rows <= self.max_rows and logits.stride(1) == 1
+        mask = self.draft_mask
         block = 4096
         _apply_presence_penalty_kernel[(rows, triton.cdiv(logits.shape[1], block))](
             logits,
@@ -153,10 +277,10 @@ class DraftPresencePenalty:
             self.row_seq,
             self.pos,
             self.seq_start,
-            self.slots,
+            self.draft_slots,
             self.penalties,
-            self.state.mask,
-            self.state.mask.stride(0),
+            mask,
+            mask.stride(0),
             0,
             logits.shape[1],
             MAX_EXTRA=self.state.max_extra,
@@ -165,7 +289,8 @@ class DraftPresencePenalty:
         return logits
 
     def record(self, ids: torch.Tensor):
-        """A draft pass's `[rows]` ids: they count for the passes after it."""
+        """A draft pass's `[rows]` ids: they count for the passes after it. With a
+        draft vocabulary, its column ids (the draft logits' columns)."""
         rows = ids.numel()
         _record_draft_kernel[(1,)](
             ids.view(-1),
@@ -198,14 +323,52 @@ class PresencePenaltyStep:
         if self._anchors_marked:
             return
         self._anchors_marked = True
-        anchors = torch.index_select(self.input_ids, 0, self.seq_start.long())
+        if _HOSTFAST_PRESENCE:
+            # index_select takes int32 indices; `seq_start` is int32.
+            anchors = torch.index_select(self.input_ids, 0, self.seq_start)
+        else:
+            anchors = torch.index_select(self.input_ids, 0, self.seq_start.long())
         self._mark(anchors.view(-1, 1))
 
     def apply(self, logits: torch.Tensor, vocab_start: int = 0) -> torch.Tensor:
         """Subtract the penalties in place from `logits` `[rows, V_local]`, the
         vocab slice starting at `vocab_start` (a TP shard's or the whole vocab)."""
-        self._mark_anchors()
         rows = min(self.num_rows, logits.shape[0])
+        nseq = self.seq_start.numel()
+        if (
+            _FUSED_ANCHORS
+            and not self._anchors_marked
+            and rows >= nseq
+            and rows > 0
+            and vocab_start == 0
+            and logits.shape[1] == self.state.mask.shape[1]
+        ):
+            # the anchors' marks in the penalty launch (rows r < nseq mark request r's)
+            self._anchors_marked = True
+            assert logits.stride(1) == 1
+            block = 4096
+            _apply_presence_penalty_anchors_kernel[
+                (rows, triton.cdiv(logits.shape[1], block))
+            ](
+                logits,
+                logits.stride(0),
+                self.input_ids,
+                self.row_seq,
+                self.row_pos,
+                self.seq_start,
+                self.slots,
+                self.penalties,
+                self.state.mask,
+                self.state.mask.stride(0),
+                vocab_start,
+                logits.shape[1],
+                nseq,
+                self.state.mask.shape[1],
+                MAX_EXTRA=self.state.max_extra,
+                BLOCK=block,
+            )
+            return logits
+        self._mark_anchors()
         if rows == 0:
             return logits
         assert logits.stride(1) == 1
@@ -227,6 +390,35 @@ class PresencePenaltyStep:
             BLOCK=block,
         )
         return logits
+
+    def sampler_presence(self, logits: torch.Tensor):
+        """ATOM_PRESENCE_IN_SAMPLER: aiter topk_topp_sample's ``presence`` (with
+        ``anchor``) standing in for `apply` on these verify logits -- the same
+        penalized values, made in the sampler's kernels, and the anchors' marks set
+        by its select -- or None where `apply`'s fused-anchors launch would not be
+        the one taken (then call `apply`)."""
+        rows = min(self.num_rows, logits.shape[0])
+        nseq = self.seq_start.numel()
+        if (
+            self._anchors_marked
+            or rows < nseq
+            or rows == 0
+            or logits.shape[1] != self.state.mask.shape[1]
+            or logits.stride(1) != 1
+        ):
+            return None
+        self._anchors_marked = True
+        return {
+            "input_ids": self.input_ids,
+            "row_seq": self.row_seq,
+            "row_pos": self.row_pos,
+            "seq_start": self.seq_start,
+            "slots": self.slots,
+            "penalties": self.penalties,
+            "mask": self.state.mask,
+            "max_extra": self.state.max_extra,
+            "anchor": True,
+        }
 
     def mark(self, tokens: torch.Tensor):
         """Record emitted tokens: `tokens` `[seqs, T]`, -1 where nothing was emitted."""
@@ -260,11 +452,36 @@ class PresencePenaltyState:
         self.device = device
         self._slot_of: OrderedDict = OrderedDict()
         self._free = list(range(self.num_slots - 1, -1, -1))
+        self._pin_ring: list | None = None
+        self._pin_next = 0
+        self._fixed_rows: torch.Tensor | None = None
+        # _FIXED_ROWS: the last decode step's rows, reused while the batch and
+        # the slots are unchanged (`begin_step`)
+        self._slot_calls = 0
+        self._last_rows = None
+
+    def _pinned_staging(self, n: int):
+        """The next pinned int32 host buffer of the ring (and its numpy view),
+        at least ``n`` long."""
+        ring = self._pin_ring
+        if ring is None or ring[0][1].shape[0] < n:
+            # Rows a step: 3 per request + 2 per query token (<= max_extra + 1).
+            cap = max(n, 3 * self.num_slots + 2 * self.num_slots * (self.max_extra + 1))
+            ring = []
+            for _ in range(_PINNED_RING):
+                t = torch.empty(cap, dtype=torch.int32, pin_memory=True)
+                ring.append((t, t.numpy()))
+            self._pin_ring = ring
+            self._pin_next = 0
+        slot = ring[self._pin_next]
+        self._pin_next = (self._pin_next + 1) % _PINNED_RING
+        return slot
 
     def _slots_for(self, req_ids) -> np.ndarray:
         """Each request's slot, allocating (and clearing) those not yet seen;
         recycles the least recently scheduled request outside this batch."""
         in_batch = set(req_ids)
+        self._slot_calls += 1
         slots = np.empty(len(req_ids), dtype=np.int32)
         fresh = []
         for i, rid in enumerate(req_ids):
@@ -295,6 +512,23 @@ class PresencePenaltyState:
         pens = getattr(batch, "presence_penalties", None)
         if pens is None or batch.is_dummy_run or not np.any(pens != 0):
             return None
+        if _FIXED_ROWS and batch.total_tokens_num_prefill == 0:
+            # The same requests, query lengths and penalties as the last decode
+            # step, and no slot handed out since: the same rows, already in the
+            # fixed buffer, and the slots' order already this batch's.
+            last = self._last_rows
+            key = (
+                tuple(batch.req_ids),
+                np.asarray(batch.num_scheduled_tokens).tobytes(),
+                np.asarray(pens, dtype=np.float32).tobytes(),
+            )
+            if (
+                last is not None
+                and last[0] == key
+                and last[1] == self._slot_calls
+                and last[2] is self._fixed_rows
+            ):
+                return PresencePenaltyStep(self, *last[3], input_ids)
         slots = self._slots_for(batch.req_ids)
         if batch.total_tokens_num_prefill > 0:
             return None
@@ -308,25 +542,58 @@ class PresencePenaltyState:
         np.cumsum(q[:-1], out=seq_start[1:])
         row_seq = np.repeat(np.arange(len(q), dtype=np.int32), q)
         row_pos = np.arange(int(q.sum()), dtype=np.int32) - np.repeat(seq_start, q)
-        host = torch.from_numpy(
-            np.concatenate(
-                [
-                    slots,
-                    np.asarray(pens, dtype=np.float32).view(np.int32),
-                    seq_start,
-                    row_seq,
-                    row_pos,
-                ]
+        if _HOSTFAST_PRESENCE:
+            parts = (
+                slots,
+                np.asarray(pens, dtype=np.float32).view(np.int32),
+                seq_start,
+                row_seq,
+                row_pos,
             )
-        ).pin_memory()
-        dev = host.to(self.device, non_blocking=True)
+            total = sum(len(p) for p in parts)
+            host, host_np = self._pinned_staging(total)
+            o = 0
+            for p in parts:
+                host_np[o : o + len(p)] = p
+                o += len(p)
+            if _FIXED_ROWS:
+                fixed = self._fixed_rows
+                if fixed is None or fixed.numel() < host.numel():
+                    fixed = self._fixed_rows = torch.empty(
+                        host.numel(), dtype=torch.int32, device=self.device
+                    )
+                dev = fixed[:total]
+                dev.copy_(host[:total], non_blocking=True)
+            else:
+                from atom.utils import late_pack
+
+                if late_pack.opened_early():
+                    # ATOM_PROLOGUE_EARLY_PACK: in the step's single upload
+                    dev = torch.empty(total, dtype=torch.int32, device=self.device)
+                    late_pack.add(dev, host[:total])
+                else:
+                    dev = host[:total].to(self.device, non_blocking=True)
+        else:
+            host = torch.from_numpy(
+                np.concatenate(
+                    [
+                        slots,
+                        np.asarray(pens, dtype=np.float32).view(np.int32),
+                        seq_start,
+                        row_seq,
+                        row_pos,
+                    ]
+                )
+            ).pin_memory()
+            dev = host.to(self.device, non_blocking=True)
         bs, n = len(q), len(row_seq)
-        return PresencePenaltyStep(
-            self,
+        views = (
             dev[:bs],
             dev[bs : 2 * bs].view(torch.float32),
             dev[2 * bs : 3 * bs],
             dev[3 * bs : 3 * bs + n],
             dev[3 * bs + n :],
-            input_ids,
         )
+        if _FIXED_ROWS and _HOSTFAST_PRESENCE:
+            self._last_rows = (key, self._slot_calls, self._fixed_rows, views)
+        return PresencePenaltyStep(self, *views, input_ids)

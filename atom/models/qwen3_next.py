@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from typing import ClassVar
 
@@ -11,6 +12,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
 from einops import rearrange
 from torch import nn
@@ -20,7 +22,10 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.model_config.qwen3_next import Qwen3NextConfig
 
 # registers torch.ops.aiter.maybe_dual_stream_forward
-from atom.model_ops import module_dispatch_ops  # noqa: F401
+from atom.model_ops import (
+    module_dispatch_ops,  # noqa: F401
+    mxfp8_1x32,
+)
 from atom.model_ops.activation import SiluAndMul
 from atom.model_ops.attn_output_epilogue import AttentionOutputEpilogue
 from atom.model_ops.base_attention import LinearAttention
@@ -49,25 +54,34 @@ from atom.model_ops.moe_tail_norm import (
     GatheredRouted,
     MoEGatedSum,
     MoENormed,
+    can_fuse_gather_tail_mx32,
+    can_fuse_moe_tail_mx32,
     combine_tail_request,
     fused_router_shared_available,
     fused_router_shared_prefill_available,
     gated_gemm_available,
     interleave_gate_up,
+    moe_gather_tail_rmsnorm_mx32,
+    moe_tail_rmsnorm_mx32,
     pad_router_weight,
+    router_logits_gemm,
     router_shared_expert,
+    shared_expert_gemms,
     silu_gate_up_gemm,
 )
 from atom.model_ops.qwen_mono_moe.integration import mono_moe_forward
 from atom.model_ops.sigmoid_gate import (
-    can_fuse_output_gate_mxfp8,
+    can_fuse_output_gate_mx32,
     output_gate_mul,
-    output_gate_mul_mxfp8,
+    output_gate_mul_mx32,
     output_gate_rows,
     shared_expert_gate_add,
 )
 from atom.model_ops.topK import (
+    init_aiter_topK_meta_data,
     is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+    rocm_aiter_topk_softmax,
+    topk_meta_rows,
 )
 from atom.model_ops.triton_mrope import (
     gfx1250_fused_qk_norm_mrope_cache_applies,
@@ -86,6 +100,7 @@ from atom.models.utils import (
 from atom.plugin.prepare import is_plugin_mode, is_vllm
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
+from atom.utils.forward_context import pass_scheduled_tokens_gpu
 from atom.utils.region_graph import token_graph
 
 ENABLE_ALLREDUCE_RMSNORM_FUSION = envs.ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION
@@ -219,6 +234,72 @@ class Qwen3NextMLP(nn.Module):
 
 
 _SHARED_EXPERT_STREAM: torch.cuda.Stream | None = None
+# ATOM_QWEN_FHMOE: one zero [tokens, hidden] buffer every block's MoEGatedSum
+# hands the next norm as its (already summed) shared part, and whether the
+# top-k buffer with the prefilled shared column is set up.
+_FHMOE_ZEROS: torch.Tensor | None = None
+_FHMOE_TOPK_READY = False
+
+
+def _fhmoe_setup(block) -> None:
+    """The shared-column top-k buffer (topk_softmax writes the routed columns
+    and scores the shared one) and the zero shared rows, sized to the MoE's
+    token capacity. Once for every block."""
+    global _FHMOE_ZEROS, _FHMOE_TOPK_READY
+    from atom.model_ops.moe import moe_kernel_token_capacity
+
+    cfg = block.experts.moe_parallel_config
+    capacity = moe_kernel_token_capacity(
+        get_current_atom_config(),
+        dp_size=cfg.dp_size,
+        use_all2all=cfg.use_all2all_kernels,
+        dp_logical_ratio=cfg.dp_logical_ratio,
+    )
+    if not _FHMOE_TOPK_READY:
+        init_aiter_topK_meta_data(
+            n_routed_experts=block.n_routed_experts,
+            n_shared_experts=1,
+            top_k=block.experts.top_k,
+            tp_rank=0,
+            tp_size=1,
+            max_num_tokens=capacity,
+        )
+        _FHMOE_TOPK_READY = True
+    hidden = block.experts.hidden_size
+    if _FHMOE_ZEROS is None or _FHMOE_ZEROS.shape[1] != hidden:
+        _FHMOE_ZEROS = torch.zeros(
+            (capacity, hidden), dtype=torch.bfloat16, device="cuda"
+        )
+
+
+_FHMOE_DEFER: bool | None = None
+
+
+def _fhmoe_defer_topk() -> bool:
+    """Whether FHMoE leaves its top-k to aiter's fused top-k + route + quant
+    (ATOM_MOE_FUSED_TOPK_ROUTE_QUANT and an aiter whose deferral takes the
+    shared column); never under micro-batching (one deferral at a time)."""
+    global _FHMOE_DEFER
+    if _FHMOE_DEFER is None:
+        ok = False
+        if envs.ATOM_MOE_FUSED_TOPK_ROUTE_QUANT:
+            try:
+                import inspect
+
+                from aiter.ops.flydsl.grouped_moe_gfx1250 import defer_topk_softmax
+
+                ok = (
+                    "num_fused_shared_experts"
+                    in inspect.signature(defer_topk_softmax).parameters
+                )
+            except ImportError:
+                ok = False
+        _FHMOE_DEFER = ok
+    if not _FHMOE_DEFER:
+        return False
+    from atom.utils.tbo.ubatching import tbo_active
+
+    return not tbo_active()
 
 
 def _shared_expert_stream() -> torch.cuda.Stream:
@@ -254,6 +335,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
     # ATOM_FUSED_ROUTER_SHARED_EXPERT: the router weight padded to whole 16-row
     # groups (gate.weight is a view of its first rows), set at load.
     router_padded = None
+    # ATOM_QWEN_FHMOE: set in __init__ (a block built without it runs the base
+    # path).
+    fhmoe = False
 
     def __init__(
         self, config, quant_config, prefix: str = "", reduce_results: bool = True
@@ -360,6 +444,8 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             prefix=f"{prefix}.experts",
             config=config,
             shared_expert_prefix=f"{prefix}.shared_expert",
+            # ATOM_QWEN_MOE_A8W4: MXFP8 activations into the MXFP4 experts.
+            mxfp4_fp8_activations=envs.ATOM_QWEN_MOE_A8W4,
             # The MXFP4 default pads each rank's experts to 256 columns: at TP4
             # (512 / 4 = 128) half of every expert the grouped GEMMs stream is zeros.
             pad_align=(
@@ -369,6 +455,28 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 else None
             ),
         )
+        if envs.ATOM_QWEN_MOE_A8W4:
+            m = self.experts.quant_method
+            logger.info(
+                "ATOM_QWEN_MOE_A8W4: %s experts %s fp8_activations=%s",
+                prefix,
+                type(m).__name__,
+                getattr(m, "fp8_activations", None),
+            )
+        # ATOM_QWEN_FHMOE (gfx1250, TP1): decode-size steps run the shared expert
+        # inside the routed grouped MoE (see `fhmoe_forward`); the experts' quant
+        # method builds its operands at load from the shared expert handed here.
+        self.fhmoe = bool(
+            envs.ATOM_QWEN_FHMOE
+            and self.shared_expert is not None
+            and self.tp_size == 1
+            and not self.is_rocm_aiter_fusion_shared_expert_enabled
+            and get_gfx() == "gfx1250"
+        )
+        if self.fhmoe:
+            # Not a submodule: the shared expert stays this block's.
+            object.__setattr__(self.experts, "fhmoe_shared_mlp", self.shared_expert)
+            _fhmoe_setup(self)
         # The same padding for experts quantized online at load: the MTP layer's
         # experts are unquantized in the checkpoint and become MXFP4 there.
         # ATOM_QWEN_MONO_MOE's kernel needs 128 (TP4) either way.
@@ -390,6 +498,31 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             w.data = padded[: w.shape[0]]
             self.router_padded = padded
 
+    def _router_shared_operands_ok(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the router GEMM and the shared expert can run as the aiter
+        a16w16 kernels: TP1, a gated (interleaved) bf16 shared expert without
+        its own gate, bf16 rows and router weight, eager / graph capture."""
+        mlp = self.shared_expert
+        return not (
+            mlp is None
+            or self.tp_size != 1
+            or not mlp.gated_gate_up
+            or mlp.expert_gate is not None
+            or hidden_states.shape[0] <= 0
+            or torch.compiler.is_compiling()
+            or hidden_states.dtype != torch.bfloat16
+            or self.gate.bias is not None
+            or self.gate.weight.dtype != torch.bfloat16
+            or not fused_router_shared_available()
+        )
+
+    def _router_weight_padded(self) -> torch.Tensor:
+        w_router = self.gate.weight
+        padded = self.router_padded
+        if padded is None or padded.data_ptr() != w_router.data_ptr():
+            padded = w_router  # correct, only slower
+        return padded
+
     def fused_router_shared(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -401,11 +534,6 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         m = hidden_states.shape[0]
         if (
             not envs.ATOM_FUSED_ROUTER_SHARED_EXPERT
-            or mlp is None
-            or self.tp_size != 1
-            or not mlp.gated_gate_up
-            or mlp.expert_gate is not None
-            or m <= 0
             or (
                 m > envs.ATOM_FUSED_ROUTER_SHARED_EXPERT_MAX_TOKENS
                 and not (
@@ -414,17 +542,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                     and fused_router_shared_prefill_available()
                 )
             )
-            or torch.compiler.is_compiling()
-            or hidden_states.dtype != torch.bfloat16
-            or self.gate.bias is not None
-            or self.gate.weight.dtype != torch.bfloat16
-            or not fused_router_shared_available()
+            or not self._router_shared_operands_ok(hidden_states)
         ):
             return None
         w_router = self.gate.weight
-        padded = self.router_padded
-        if padded is None or padded.data_ptr() != w_router.data_ptr():
-            padded = w_router  # correct, only slower
+        padded = self._router_weight_padded()
+        if envs.ATOM_FOLD_TOPK_ROUTER:
+            folded = self._fold_topk_router(hidden_states, padded, w_router.shape[0])
+            if folded is not None:
+                return folded
         return router_shared_expert(
             hidden_states,
             padded,
@@ -433,6 +559,207 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             mlp.down_proj.weight,
             prefill=m > envs.ATOM_FUSED_ROUTER_SHARED_EXPERT_MAX_TOKENS,
         )
+
+    def fhmoe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor | MoEGatedSum:
+        """ATOM_QWEN_FHMOE: the router GEMM, the top-k that also scores the
+        shared column (route id E, weight sigmoid of its logit; deferred to the
+        MoE's fused top-k + route + quant where it can) and one aiter FHMoE
+        grouped MoE over the routed experts and the shared expert. The next
+        norm still takes the sum (MoEGatedSum, its shared part zero)."""
+        ex = self.experts
+        logits = self.gate(hidden_states)
+        nvt = pass_scheduled_tokens_gpu(hidden_states.shape[0])
+        if _fhmoe_defer_topk():
+            # ATOM_MOE_FUSED_TOPK_ROUTE_QUANT: the top-k (shared column too) is
+            # left to aiter's grouped MoE, which computes it with the routing
+            # and the routed activation quant in one fused kernel (two above
+            # 512 rows). The buffers are the prefilled shared-column rows.
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import defer_topk_softmax
+
+            weights, ids = topk_meta_rows(hidden_states.shape[0])
+            defer_topk_softmax(
+                weights, ids, logits, ex.renormalize, nvt, num_fused_shared_experts=1
+            )
+        else:
+            weights, ids = rocm_aiter_topk_softmax(
+                logits,
+                ex.top_k,
+                ex.renormalize,
+                num_fused_shared_experts=1,
+                num_routing_experts=self.n_routed_experts,
+                fused_shared_experts_scoring_func="sigmoid",
+                num_valid_rows=nvt,
+            )
+        apply = ex.quant_method.apply_fhmoe
+        if self.defer_gather and not torch.compiler.is_compiling():
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import defer_gather_reduce
+
+            with defer_gather_reduce() as req:
+                out = apply(ex, hidden_states, weights, ids, nvt)
+            if req.taken:
+                out = GatheredRouted(
+                    req.grouped, req.route_rows, req.weights, req.num_valid_tokens
+                )
+        else:
+            out = apply(ex, hidden_states, weights, ids, nvt)
+        if self.defer_gated_sum:
+            zeros = _FHMOE_ZEROS[: hidden_states.shape[0]]
+            return MoEGatedSum(out, zeros, None)
+        if isinstance(out, GatheredRouted):
+            out = out.materialize()
+        return out
+
+    def _fold_topk_router(
+        self,
+        hidden_states: torch.Tensor,
+        w_router_padded: torch.Tensor,
+        n_router: int,
+        prenorm=None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """ATOM_FOLD_TOPK_ROUTER: (router logits, shared expert output) from the
+        router + shared expert kernel that also computes this block's MoE top-k,
+        routing and activation quant (MXFP4, or MXFP8 for A8W4 experts: the v2
+        kernel only), handed to the experts' deferred top-k
+        (the grouped MoE then skips moe_topk_route_quant). None where it does not
+        apply: then the plain kernel runs, and the routing as usual. The geometry
+        of the routing is aiter's, learned from an unfused call at this row count
+        (the first layer of the first step at it, e.g. the warmup)."""
+        try:
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+                topk_route_quant_decode_geometry,
+            )
+            from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_router_shared_expert_topk import (
+                fused_gemm_a16w16_router_shared_expert_topk,
+                fused_gemm_a16w16_router_shared_expert_topk_supported,
+            )
+        except ImportError:
+            return None
+        from atom.model_ops.fused_moe.fused_topk_route_quant import (
+            set_prepared_routing,
+        )
+        from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
+        m, k = hidden_states.shape
+        if (
+            not envs.ATOM_MOE_FUSED_TOPK_ROUTE_QUANT
+            or self.is_rocm_aiter_fusion_shared_expert_enabled
+            or self.n_routed_experts != 256
+        ):
+            return None
+        # the experts' activation format on this step (MXFP8 under ATOM_QWEN_MOE_A8W4)
+        quant_mode = getattr(
+            self.experts.quant_method, "routed_quant_mode", lambda: "fp4"
+        )()
+        geometry = topk_route_quant_decode_geometry(m, k, 8, quant_mode)
+        mlp = self.shared_expert
+        if envs.ATOM_ROUTER_SHARED_V2 and geometry is not None:
+            # the decode rewrite of the same kernel (bitwise the same outputs), where it applies
+            try:
+                from aiter.ops.triton.gemm.fused.fused_gemm_a16w16_router_shared_expert_topk_v2 import (
+                    fused_gemm_a16w16_router_shared_expert_topk_v2,
+                    fused_gemm_a16w16_router_shared_expert_topk_v2_supported,
+                )
+            except ImportError:
+                fused_gemm_a16w16_router_shared_expert_topk_v2_supported = None
+            if (
+                fused_gemm_a16w16_router_shared_expert_topk_v2_supported is not None
+                and fused_gemm_a16w16_router_shared_expert_topk_v2_supported(
+                    hidden_states,
+                    w_router_padded,
+                    mlp.gate_up_proj.weight,
+                    mlp.down_proj.weight,
+                    n_router,
+                    geometry[0],
+                )
+            ):
+                fused_gemm_a16w16_router_shared_expert_topk = (
+                    fused_gemm_a16w16_router_shared_expert_topk_v2
+                )
+                fused_gemm_a16w16_router_shared_expert_topk_supported = (
+                    fused_gemm_a16w16_router_shared_expert_topk_v2_supported
+                )
+        is_v2 = (
+            fused_gemm_a16w16_router_shared_expert_topk.__name__
+            == "fused_gemm_a16w16_router_shared_expert_topk_v2"
+        )
+        kernel_kw = {}
+        if quant_mode != "fp4":
+            # only the v2 kernel writes MXFP8 rows
+            if not is_v2:
+                return None
+            kernel_kw["quant_mode"] = quant_mode
+        w_gate_up = mlp.gate_up_proj.weight
+        if prenorm is not None:
+            # ATOM_FOLD_POSTNORM: only the v2 kernel's narrow variant takes the norm
+            from atom.model_ops import fold_postnorm
+
+            if not is_v2 or m > 16:
+                return None
+            pw = fold_postnorm.prescaled(self, prenorm.norm)
+            if pw is None:
+                return None
+            w_router_padded, w_gate_up = pw
+            kernel_kw["prenorm"] = (
+                prenorm.ssq,
+                prenorm.norm.weight,
+                prenorm.norm.variance_epsilon,
+            )
+        if geometry is None or not fused_gemm_a16w16_router_shared_expert_topk_supported(
+            hidden_states,
+            w_router_padded,
+            mlp.gate_up_proj.weight,
+            mlp.down_proj.weight,
+            n_router,
+            geometry[0],
+        ):
+            return None
+        nvr = pass_scheduled_tokens_gpu(m)
+        logits, shared, routed = fused_gemm_a16w16_router_shared_expert_topk(
+            hidden_states,
+            w_router_padded,
+            w_gate_up,
+            mlp.down_proj.weight,
+            n_router,
+            align_m=geometry[0],
+            contiguous_m=geometry[1],
+            wmma_rep=geometry[2],
+            num_valid_rows=nvr,
+            **kernel_kw,
+        )
+        set_prepared_routing(logits, geometry, routed, nvr, required=prenorm is not None)
+        return logits, shared
+
+    def _prenorm_forward(self, pn) -> MoEGatedSum | None:
+        """ATOM_FOLD_POSTNORM: `single_stream_moe_forward` on the un-normalized residual sum `pn.x`, the norm
+        applied inside the fold D v2 router kernel; None where that kernel cannot take it (the caller then
+        materializes the norm)."""
+        x = pn.x
+        if (
+            getattr(self, "fhmoe", False)
+            or self._shared_side_stream_mode(x) is not None
+            or self.is_rocm_aiter_fusion_shared_expert_enabled
+            or not self.defer_gated_sum
+            or not envs.ATOM_FUSED_ROUTER_SHARED_EXPERT
+            or not self._router_shared_operands_ok(x)
+        ):
+            return None
+        fused = self._fold_topk_router(
+            x, self._router_weight_padded(), self.gate.weight.shape[0], prenorm=pn
+        )
+        if fused is None:
+            return None
+        from atom.model_ops import fold_postnorm
+
+        fold_postnorm._stats["folded"] += 1
+        logits, shared_output = fused
+        router_logits = logits[:, : self.n_routed_experts]
+        # x is not the experts' input: the routing prepared above (quantized rows of the normalized x) must be the
+        # one consumed (try_defer_topk_route_quant raises otherwise)
+        if self.defer_gather and not torch.compiler.is_compiling():
+            routed_output = self._experts_deferred_gather(x, router_logits)
+        else:
+            routed_output = self.experts(hidden_states=x, router_logits=router_logits)
+        return MoEGatedSum(routed_output, shared_output, logits[:, self.n_routed_experts :])
 
     def combine_tail_forward(
         self, hidden_states: torch.Tensor, residual: torch.Tensor
@@ -517,7 +844,91 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             and not getattr(cfg, "pcp_merge", False)
         )
 
+    def _shared_side_stream_mode(self, hidden_states: torch.Tensor) -> str | None:
+        """ATOM_QWEN_SHARED_EXPERT_SIDE_STREAM: "early" (fork the shared expert
+        right after the router GEMM), "late" (fork it after the routing /
+        quant launch, beside the expert GEMMs only) or None."""
+        m = hidden_states.shape[0]
+        if not (
+            envs.ATOM_QWEN_SHARED_EXPERT_SIDE_STREAM
+            and envs.ATOM_QWEN_SHARED_EXPERT_SIDE_STREAM_MIN_TOKENS
+            <= m
+            <= envs.ATOM_QWEN_SHARED_EXPERT_SIDE_STREAM_MAX_TOKENS
+            and not self.is_rocm_aiter_fusion_shared_expert_enabled
+            and self._router_shared_operands_ok(hidden_states)
+        ):
+            return None
+        if m >= envs.ATOM_QWEN_SHARED_EXPERT_SIDE_STREAM_LATE_MIN_TOKENS:
+            try:
+                from aiter.ops.flydsl.grouped_moe_gfx1250 import (  # noqa: F401
+                    after_routing_launched,
+                )
+
+                return "late"
+            except ImportError:  # an aiter without the routing hook
+                pass
+        return "early"
+
+    def side_stream_moe_forward(
+        self, hidden_states: torch.Tensor, late: bool
+    ) -> torch.Tensor | MoEGatedSum:
+        """`single_stream_moe_forward` with the router GEMM alone on the main
+        stream and the shared expert on a side stream beside the routed
+        experts (memory-bound at prefill sizes, so the shared expert's bf16
+        GEMMs run in their shadow); joined before the sum."""
+        mlp = self.shared_expert
+        logits = router_logits_gemm(
+            hidden_states, self._router_weight_padded(), self.gate.weight.shape[0]
+        )
+        router_logits = logits[:, : self.n_routed_experts]
+        current_stream = torch.cuda.current_stream()
+        side = _shared_expert_stream()
+        shared = []
+
+        def fork():
+            side.wait_stream(current_stream)
+            with torch.cuda.stream(side):
+                shared.append(
+                    shared_expert_gemms(
+                        hidden_states, mlp.gate_up_proj.weight, mlp.down_proj.weight
+                    )
+                )
+
+        hook = contextlib.nullcontext()
+        if late:
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import after_routing_launched
+
+            hook = after_routing_launched(fork)
+        else:
+            fork()
+        with hook:
+            if self.defer_gather and not torch.compiler.is_compiling():
+                routed_output = self._experts_deferred_gather(
+                    hidden_states, router_logits
+                )
+            else:
+                routed_output = self.experts(
+                    hidden_states=hidden_states, router_logits=router_logits
+                )
+        if shared:
+            current_stream.wait_stream(side)
+        else:  # the routed path never reached its expert GEMMs (no fork)
+            shared.append(
+                shared_expert_gemms(
+                    hidden_states, mlp.gate_up_proj.weight, mlp.down_proj.weight
+                )
+            )
+        shared_gate_logits = logits[:, self.n_routed_experts :]
+        if self.defer_gated_sum:
+            return MoEGatedSum(routed_output, shared[0], shared_gate_logits)
+        return shared_expert_gate_add(
+            shared[0], shared_gate_logits, routed_output, ATOM_FUSED_SIGMOID_GATE
+        )
+
     def single_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        side_mode = self._shared_side_stream_mode(hidden_states)
+        if side_mode is not None:
+            return self.side_stream_moe_forward(hidden_states, side_mode == "late")
         # router_logits: (num_tokens, n_experts + 1)
         fused = self.fused_router_shared(hidden_states)
         shared_output = None
@@ -581,11 +992,26 @@ class Qwen3NextSparseMoeBlock(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor:
+        from atom.model_ops import fold_postnorm
+
+        if isinstance(hidden_states, fold_postnorm.PreNormed):
+            out = self._prenorm_forward(hidden_states)
+            if out is not None:
+                return out
+            hidden_states = hidden_states.materialize()
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         _num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
+        if (
+            self.fhmoe
+            and residual is None
+            and hidden_states.shape[0] <= envs.ATOM_QWEN_FHMOE_MAX_TOKENS
+            and not torch.compiler.is_compiling()
+        ):
+            out = self.fhmoe_forward(hidden_states)
+            return out if isinstance(out, MoEGatedSum) else out.view(orig_shape)
         if (
             residual is not None
             and self.combine_tail_norm is not None
@@ -695,6 +1121,10 @@ class Qwen3NextAttention(nn.Module):
     gate_in_attention = False
     # ATOM_UA_FUSED_OUTPUT_GATE, set in __init__ (off for a layer built without it).
     fused_output_gate = False
+    # ATOM_MXFP8_1X32's gate + quant into o_proj, set in __init__ (likewise).
+    mx32_output_gate = False
+    # ATOM_UA_REDUCE_GATE_MX32: that gate + quant in the attention's split reduce.
+    reduce_gate_mx32 = False
 
     def __init__(
         self,
@@ -835,6 +1265,15 @@ class Qwen3NextAttention(nn.Module):
             and self.attn_output_gate
             and self.o_proj.quant_type == QuantType.per_1x128
         )
+        # ATOM_MXFP8_1X32 with its fused act quant: the output gate kernel writes the 1x32
+        # o_proj's MXFP8 input (gate + quant in one launch), so the attention returns the
+        # ungated output instead of gating in its epilogue.
+        self.mx32_output_gate = (
+            self.attn_output_gate
+            and not self.use_fused_sigmoid_mul_quant
+            and mxfp8_1x32.fused_act_quant()
+            and mxfp8_1x32.takes_mx32(self.o_proj)
+        )
         # ATOM_UA_FUSED_OUTPUT_GATE: the attention returns o * sigmoid(gate), the
         # gate in the unified attention's epilogue (attention_mha: the paths that
         # end on another kernel gate after it). ATOM native attention only. Not
@@ -843,14 +1282,31 @@ class Qwen3NextAttention(nn.Module):
             envs.ATOM_UA_FUSED_OUTPUT_GATE
             and self.attn_output_gate
             and not self.use_fused_sigmoid_mul_quant
+            and not self.mx32_output_gate
             and not is_plugin_mode()
             and getattr(getattr(self.attn, "impl", None), "accepts_output_gate", False)
         )
+        # ATOM_UA_REDUCE_GATE_MX32: the mx32 gate + quant done by the unified
+        # attention's split-KV reduce (it writes o_proj's 1x32 MXFP8 input), on the
+        # paths that end on it (decode / verify); `_gated_mx32_kernel` elsewhere.
+        self.reduce_gate_mx32 = (
+            envs.ATOM_UA_REDUCE_GATE_MX32
+            and self.mx32_output_gate
+            and not is_plugin_mode()
+        )
 
-    def _attend(self, gate, select_rows, *args, **kwargs) -> tuple[torch.Tensor, bool]:
+    def _attend(
+        self, gate, select_rows, *args, mx32: bool = False, **kwargs
+    ) -> tuple[torch.Tensor, bool]:
         """`self.attn(*args, **kwargs)`, handing it the output gate and the row
         selection (ATOM_MTP_ATTN_GATE_IN_REDUCE) where they go. Returns the
-        output and whether the attention applied both."""
+        output and whether the attention applied both. With `mx32`
+        (ATOM_UA_REDUCE_GATE_MX32) the request is the gate and o_proj's 1x32
+        MXFP8 input instead: the output is then `(x_fp8, x_scale)` when applied."""
+        if mx32:
+            with AttentionOutputEpilogue(gate, None, mx32=True) as req:
+                out = self.attn(*args, **kwargs)
+            return (req.mx32_out, True) if req.applied else (out, False)
         if not self.gate_in_attention or gate is None:
             return self.attn(*args, **kwargs), False
         with AttentionOutputEpilogue(gate, select_rows) as req:
@@ -867,7 +1323,36 @@ class Qwen3NextAttention(nn.Module):
         """`select_rows` (the MTP drafter, ATOM_MTP_SELECT_ROWS_BEFORE_O_PROJ):
         every row attends (and writes its KV), and only these rows go on to the
         output gate and o_proj: the output has `len(select_rows)` rows."""
-        qkv = self.qkv_proj(hidden_states, x_scale=x_scale)
+        # ATOM_FOLD_QKV_BF16_INPUT_NORM: the layer left its input norm to the bf16 fold below
+        input_norm = self.__dict__.pop("_pending_input_norm", None)
+        qkv = None
+        if input_norm is not None:
+            from atom.model_ops import fold_qkv_qknorm_bf16
+
+            qkv = fold_qkv_qknorm_bf16.try_fold_qkv_bf16(
+                self, positions, hidden_states, norm=input_norm
+            )
+            if qkv is None:
+                hidden_states = input_norm(hidden_states)
+        # ATOM_FOLD_QKNORM_QKV: the Q/K norm, MRoPE and KV write in the qkv GEMM's epilogue (decode)
+        from atom.model_ops.fold_qkv_qknorm import fold_enabled, try_fold_qkv
+
+        if qkv is None:
+            qkv = (
+                try_fold_qkv(self, positions, hidden_states, x_scale)
+                if fold_enabled()
+                else None
+            )
+        if qkv is None and x_scale is None:
+            # ATOM_FOLD_QKNORM_QKV_BF16: the same fold for a bf16 qkv_proj (the MTP drafter's)
+            from atom.model_ops import fold_qkv_qknorm_bf16
+
+            if fold_qkv_qknorm_bf16.ENABLED:
+                qkv = fold_qkv_qknorm_bf16.try_fold_qkv_bf16(
+                    self, positions, hidden_states
+                )
+        if qkv is None:
+            qkv = self.qkv_proj(hidden_states, x_scale=x_scale)
         gate = None
 
         if self.attn_output_gate:
@@ -881,19 +1366,35 @@ class Qwen3NextAttention(nn.Module):
             q, k, v = torch.split(
                 qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1
             )
-        # The MXFP8 o_proj path keeps its own gate + quant kernel.
-        mxfp8_out = (
-            self.attn_output_gate
-            and envs.ATOM_MXFP8_FUSED_ACT_QUANT
-            and not self.skip_out_proj
-            and self.o_proj.takes_mxfp8_input()
-        )
         # The drafter's epilogue request (gate_in_attention) takes the gate when it
-        # is on, so the gate is applied once.
-        fused_output_gate = (
-            self.fused_output_gate and not mxfp8_out and not self.gate_in_attention
-        )
+        # is on, so the gate is applied once. The 1x32 MXFP8 o_proj path keeps its own
+        # gate + quant kernel (mx32_output_gate, excluded from fused_output_gate).
+        fused_output_gate = self.fused_output_gate and not self.gate_in_attention
         attn_gate = {"output_gate": gate} if fused_output_gate else {}
+        # ATOM_UA_REDUCE_GATE_MX32: every row to o_proj (no selection), eager / graphs.
+        mx32_reduce = (
+            self.reduce_gate_mx32
+            and gate is not None
+            and select_rows is None
+            and not self.skip_out_proj
+            and not self.gate_in_attention
+            and gate.dtype == torch.bfloat16
+            and gate.stride(-1) == 1
+            and not torch.compiler.is_compiling()
+        )
+        if mx32_reduce:
+            attn_gate["mx32"] = True
+        # ATOM_FOLD_ATTN_GATE: the output gate and o_proj's 1x32 MXFP8 quant in the epilogue of the
+        # attention's split-KV reduce (no separate gate + quant launch)
+        from atom.model_ops import fold_attn_gate as _fag
+
+        fold_req = (
+            _fag.open_request(gate)
+            if not mx32_reduce and self.mx32_output_gate and _fag.can_fold(self, gate, select_rows)
+            else None
+        )
+        if fold_req is not None:
+            attn_gate = {"output_gate": gate}
         if self.fuse_qk_norm_rope_cache:
             # Pass the packed [q, k, v] tensor (gate excluded) for smuggling
             # through vLLM's typed custom op which requires Tensor args.
@@ -939,6 +1440,13 @@ class Qwen3NextAttention(nn.Module):
                 gate, select_rows, q, k, v, **attn_gate
             )
 
+        if epilogue_done and mx32_reduce:
+            # The reduce wrote the gated output as o_proj's 1x32 MXFP8 input.
+            x_fp8, x_scale = attn_output
+            return self.o_proj(x_fp8, x_scale=x_scale)
+        if fold_req is not None:
+            x_fp8, x_scale = _fag.finish(fold_req, attn_output)
+            return self.o_proj(x_fp8, x_scale=x_scale)
         if epilogue_done:
             # The attention gated (and selected) its output itself.
             return attn_output if self.skip_out_proj else self.o_proj(attn_output)
@@ -962,9 +1470,13 @@ class Qwen3NextAttention(nn.Module):
 
             attn_output, attn_scale = sigmoid_mul_fp8_group_quant(attn_output, gate)
             output = self.o_proj(attn_output, x_scale=attn_scale)
-        elif mxfp8_out and can_fuse_output_gate_mxfp8(attn_output, gate):
-            # the gate writes o_proj's MXFP8 input itself (fp8 + e8m0 scales)
-            x_fp8, x_scale = output_gate_mul_mxfp8(attn_output, gate)
+        elif (
+            self.mx32_output_gate
+            and not self.skip_out_proj
+            and can_fuse_output_gate_mx32(attn_output, gate)
+        ):
+            # the gate writes o_proj's 1x32 MXFP8 input itself (fp8 + e8m0 scales)
+            x_fp8, x_scale = output_gate_mul_mx32(attn_output, gate)
             output = self.o_proj(x_fp8, x_scale=x_scale)
         elif self.attn_output_gate:
             if not fused_output_gate:
@@ -1330,19 +1842,106 @@ class Qwen3NextDecoderLayer(nn.Module):
                 )
             )
 
-    def _first_proj_takes_mxfp8(self) -> bool:
-        """Whether this layer's first projection (the fused GDN in_proj, or qkv_proj) is an e8m0 per_1x128 Linear
-        that takes the input norm's MXFP8 rows (ATOM_MXFP8_FUSED_ACT_QUANT)."""
-        norm = self.input_layernorm
-        if norm.use_fused_quant or getattr(norm, "fused_allreduce", False):
-            return False
+    def _fold_postnorm_proj(self, hidden_states, residual, select_rows):
+        """ATOM_FOLD_POSTNORM: the projection (GDN out_proj / attention o_proj) to ask for the residual + ssq
+        epilogue on this call, or None."""
+        from atom.model_ops import fold_postnorm
+
+        if (
+            not fold_postnorm.ENABLED
+            or self.fuse_gemm_ar
+            or self.layer_scale
+            or not isinstance(self.mlp, Qwen3NextSparseMoeBlock)
+            or getattr(self.mlp, "shared_expert", None) is None
+            or "mtp" in getattr(self.mlp, "prefix", "")  # the verifier only (not the MTP drafter's layer)
+            or not isinstance(self.post_attention_layernorm, GemmaRMSNorm)
+            or getattr(self.mlp, "combine_tail_norm", None) is not None
+            or getattr(self.mlp, "mono_norm", None) is not None
+            or not envs.ATOM_FOLD_TOPK_ROUTER
+            or not envs.ATOM_ROUTER_SHARED_V2
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        # the pre-scaled router / gate_up weights must exist before a graph captures the fold: built on the
+        # first eager call of any size (the startup dummy / warmup runs), never inside a capture
+        if fold_postnorm.prescaled(self.mlp, self.post_attention_layernorm) is None:
+            return None
+        if (
+            residual is None
+            or select_rows is not None
+            or residual.dim() != 2
+            or residual.shape[0] > fold_postnorm.MAX_ROWS
+        ):
+            return None
         if self.layer_type == "linear_attention":
+            proj = getattr(self.linear_attn, "out_proj", None)
+        elif self.layer_type == "full_attention":
+            if getattr(self.self_attn, "skip_out_proj", False):
+                return None
+            proj = getattr(self.self_attn, "o_proj", None)
+        else:
+            return None
+        if proj is None or not mxfp8_1x32.takes_mx32(proj):
+            return None
+        return proj
+
+    def _input_norm_mx32(self, hidden_states, residual):
+        """ATOM_MXFP8_1X32 with its fused act quant: the MoE-tail RMSNorm writing this layer's
+        first projection's (qkv_proj / fused GDN in_proj) 1x32 MXFP8 input --
+        `(x_fp8, x_scale, residual)` -- or None where it does not apply (then the norm runs in
+        bf16 and the Linear quantizes: the same bytes). A deferred gather (`GatheredRouted`,
+        ATOM_MOE_GATHER_TAIL_NORM) goes to the gather + tail kernel's 1x32 epilogue."""
+        from atom.model_ops.embed_norm_mx32 import EmbedNormMx32
+
+        if isinstance(hidden_states, EmbedNormMx32):
+            # ATOM_EMBED_NORM0_MX32: layer 0's embedding + norm + quant ran as one launch
+            return tuple(hidden_states)
+        if residual is None or not isinstance(hidden_states, MoEGatedSum):
+            return None
+        if not mxfp8_1x32.fused_act_quant():
+            return None
+        norm = self.input_layernorm
+        if not isinstance(norm, GemmaRMSNorm) or not norm.takes_moe_gated_sum:
+            return None
+        if self.layer_type == "linear_attention":
+            # only a GDN whose forward feeds x_fp8 / x_scale to its fused in_proj (Qwen3.5)
+            if not getattr(self.linear_attn, "takes_mx32_input", False):
+                return None
             proj = getattr(self.linear_attn, "in_proj_qkvzba", None)
         elif self.layer_type == "full_attention":
             proj = getattr(self.self_attn, "qkv_proj", None)
         else:
-            return False
-        return proj is not None and hasattr(proj, "takes_mxfp8_input") and proj.takes_mxfp8_input()
+            return None
+        if not mxfp8_1x32.takes_mx32(proj):
+            return None
+        if isinstance(hidden_states.routed, GatheredRouted):
+            if not can_fuse_gather_tail_mx32(hidden_states, residual, norm.weight):
+                return None
+            return moe_gather_tail_rmsnorm_mx32(
+                hidden_states, residual, norm.weight, norm.variance_epsilon
+            )
+        if not can_fuse_moe_tail_mx32(hidden_states, residual, norm.weight):
+            return None
+        routed, shared, gate = hidden_states
+        return moe_tail_rmsnorm_mx32(
+            routed, shared, gate, residual, norm.weight, norm.variance_epsilon
+        )
+
+    def _input_norm_to_qkv_fold(self, hidden_states, select_rows) -> bool:
+        """ATOM_FOLD_QKV_BF16_INPUT_NORM: this full-attention layer's input GemmaRMSNorm (no residual: the
+        MTP drafter's) can go to the bf16 qkv fold's prologue: the post-norm fold does not need the normed rows,
+        and the attention forward normalizes them itself where the fold declines."""
+        from atom.model_ops import fold_qkv_qknorm_bf16
+
+        return (
+            fold_qkv_qknorm_bf16.INPUT_NORM
+            and self.layer_type == "full_attention"
+            and isinstance(self.input_layernorm, GemmaRMSNorm)
+            and hidden_states.dim() == 2
+            and hidden_states.shape[-1] == 2048
+            and not getattr(self, "fold_postnorm", False)
+            and self._fold_postnorm_proj(hidden_states, None, select_rows) is None
+        )
 
     def forward(
         self,
@@ -1363,26 +1962,38 @@ class Qwen3NextDecoderLayer(nn.Module):
             else None
         )
         # Self Attention
-        mxfp8_in = envs.ATOM_MXFP8_FUSED_ACT_QUANT and self._first_proj_takes_mxfp8()
-        if self.input_layernorm.use_fused_quant or mxfp8_in:
-            norm_kw = {"mxfp8": True} if mxfp8_in else {}
+        mx32_in = self._input_norm_mx32(hidden_states, residual)
+        if mx32_in is not None:
+            hidden_states, x_scale, residual = mx32_in
+            hidden_bf16 = None
+        elif self.input_layernorm.use_fused_quant:
             if residual is None:
                 residual = hidden_states
                 hidden_states, x_scale, hidden_bf16 = self.input_layernorm(
-                    hidden_states, **norm_kw
+                    hidden_states
                 )
             else:
                 hidden_states, x_scale, hidden_bf16, residual = self.input_layernorm(
-                    hidden_states, residual, **norm_kw
+                    hidden_states, residual
                 )
         else:
             x_scale = hidden_bf16 = None
             if residual is None:
                 residual = hidden_states
-                hidden_states = self.input_layernorm(hidden_states)
+                if self._input_norm_to_qkv_fold(hidden_states, select_rows):
+                    # ATOM_FOLD_QKV_BF16_INPUT_NORM: normed in the qkv fold's prologue
+                    # (in __dict__: nn.Module.__setattr__ would register the norm as a submodule)
+                    self.self_attn.__dict__["_pending_input_norm"] = self.input_layernorm
+                else:
+                    hidden_states = self.input_layernorm(hidden_states)
             else:
                 hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
+        pn_proj = self._fold_postnorm_proj(hidden_states, residual, select_rows)
+        if pn_proj is not None:
+            from atom.model_ops import fold_postnorm
+
+            fold_postnorm.request(pn_proj, residual)
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(
                 hidden_states=(
@@ -1415,8 +2026,19 @@ class Qwen3NextDecoderLayer(nn.Module):
                     self.attn_layer_scale.to(hidden_states.dtype) + 1
                 )
 
+        pn_ssq = None
+        if pn_proj is not None:
+            from atom.model_ops import fold_postnorm
+
+            pn_ssq = fold_postnorm.take(pn_proj)
         # Fully Connected
-        if self.fuse_gemm_ar:
+        if pn_ssq is not None:
+            # ATOM_FOLD_POSTNORM: the projection added the residual; the norm goes to the MoE block's router
+            residual = hidden_states
+            hidden_states = fold_postnorm.PreNormed(
+                hidden_states, pn_ssq, self.post_attention_layernorm
+            )
+        elif self.fuse_gemm_ar:
             hidden_states, residual = gluon_gemm_allreduce_gemma_rmsnorm(
                 hidden_states.contiguous(),
                 self.gemm_ar_proj.weight,
@@ -1429,9 +2051,25 @@ class Qwen3NextDecoderLayer(nn.Module):
         else:
             if rows_before_o_proj is not None:
                 residual = torch.index_select(residual, 0, rows_before_o_proj)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
+            # ATOM_MTP_ROWS_IN_POST_ATTN_NORM: the step-0 row selection in the norm's launch
+            rows_norm = None
+            if select_rows is not None and rows_before_o_proj is None:
+                from atom.model_ops import draft_rows_norm
+
+                if draft_rows_norm.ENABLED:
+                    rows_norm = draft_rows_norm.try_post_attn_norm_rows(
+                        self.post_attention_layernorm,
+                        hidden_states,
+                        residual,
+                        select_rows,
+                    )
+            if rows_norm is not None:
+                hidden_states, residual = rows_norm
+                select_rows = None  # already selected
+            else:
+                hidden_states, residual = self.post_attention_layernorm(
+                    hidden_states, residual
+                )
 
         if select_rows is not None and rows_before_o_proj is None:
             hidden_states = torch.index_select(hidden_states, 0, select_rows)
@@ -1507,6 +2145,53 @@ class Qwen3NextModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _embed_first(self, input_ids: torch.Tensor):
+        """Layer 0's input: the embedding rows, or (ATOM_EMBED_NORM0_MX32=1, default off) the
+        embedding + layer 0's input norm + its 1x32 MXFP8 quant from one launch
+        (embed_norm_mx32.EmbedNormMx32, taken by layer 0's `_input_norm_mx32`). Same bytes."""
+        from atom.model_ops import embed_norm_mx32
+
+        if embed_norm_mx32.enabled():
+            fused = self._embed_norm0_mx32(input_ids)
+            if fused is not None:
+                return fused
+        return self.get_input_embeddings(input_ids)
+
+    def _embed_norm0_mx32(self, input_ids: torch.Tensor):
+        from atom.model_ops import embed_norm_mx32
+        from atom.model_ops.layernorm import gluon_gemma_rmsnorm
+
+        embed = self.embed_tokens
+        if (
+            self.start_layer != 0
+            or not isinstance(embed, VocabParallelEmbedding)
+            or embed.tp_size != 1
+            or not mxfp8_1x32.fused_act_quant()
+            or gluon_gemma_rmsnorm() is None
+        ):
+            return None
+        layer = self.layers[0]
+        norm = layer.input_layernorm
+        if (
+            not isinstance(norm, GemmaRMSNorm)
+            or norm.use_fused_quant
+            or norm.fused_allreduce
+        ):
+            return None
+        if layer.layer_type == "linear_attention":
+            if not getattr(layer.linear_attn, "takes_mx32_input", False):
+                return None
+            proj = getattr(layer.linear_attn, "in_proj_qkvzba", None)
+        elif layer.layer_type == "full_attention":
+            proj = getattr(layer.self_attn, "qkv_proj", None)
+        else:
+            return None
+        if not mxfp8_1x32.takes_mx32(proj):
+            return None
+        return embed_norm_mx32.embed_norm_mx32(
+            input_ids, embed.weight, norm.weight.data, norm.variance_epsilon
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1518,7 +2203,7 @@ class Qwen3NextModel(nn.Module):
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
-                hidden_states = self.get_input_embeddings(input_ids)
+                hidden_states = self._embed_first(input_ids)
             residual = None
         else:
             assert intermediate_tensors is not None
@@ -1537,8 +2222,18 @@ class Qwen3NextModel(nn.Module):
         if isinstance(hidden_states, MoEGatedSum):
             # The last MoE block's gated add folded into the final norm, which
             # skips the residual store nobody reads.
+            from atom.model_ops import model_out_buffer
+
             return self.norm.forward_moe_tail(
-                hidden_states, residual, write_residual=False
+                hidden_states,
+                residual,
+                write_residual=False,
+                out=model_out_buffer.take(
+                    residual.shape[0],
+                    residual.shape[1],
+                    residual.dtype,
+                    residual.device,
+                ),
             )
         hidden_states, _ = self.norm(hidden_states, residual)
 

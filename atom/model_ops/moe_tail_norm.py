@@ -32,6 +32,7 @@ before its LM head disappears.
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import torch
@@ -40,8 +41,13 @@ import triton.language as tl
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from torch import Tensor
 
-from atom.model_ops.mxfp8_act_quant import GROUP as _MX_GROUP
-from atom.model_ops.mxfp8_act_quant import e8m0_quant_group, scale_view
+from atom.model_ops.mxfp8_1x32 import alloc as mx32_alloc
+from atom.model_ops.mxfp8_1x32 import (
+    mx32_quant_groups,
+    mx32_quant_groups_bits,
+    mx32_scale_offset,
+)
+from atom.model_ops.mxfp8_1x32 import note as mx32_note
 from atom.utils import envs
 
 
@@ -59,8 +65,7 @@ class MoEGatedSum(NamedTuple):
 
 
 @triton.jit
-def _moe_tail_row(
-    row,
+def _moe_tail_rmsnorm_kernel(
     shared_ptr,
     gate_ptr,
     routed_ptr,
@@ -81,10 +86,8 @@ def _moe_tail_row(
     HAS_GATE: tl.constexpr,
     GATHER: tl.constexpr,
     WRITE_RESIDUAL: tl.constexpr,
-    WRITE_OUT: tl.constexpr,
 ):
-    """One output row: stores the new residual / bf16 normed row as asked and
-    returns the normed row (activation dtype)."""
+    row = tl.program_id(0).to(tl.int64)
     if GATHER:
         src = tl.load(rows_ptr + row).to(tl.int64)
     else:
@@ -116,82 +119,11 @@ def _moe_tail_row(
         )
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
     weight = tl.load(weight_ptr + cols, mask, other=0.0).to(tl.float32) + 1.0
-    normed = ((x * rstd) * weight).to(out_ptr.dtype.element_ty)
-    if WRITE_OUT:
-        tl.store(out_ptr + row * stride_out + cols, normed, mask)
-    return normed
-
-
-@triton.jit
-def _moe_tail_rmsnorm_kernel(
-    shared_ptr,
-    gate_ptr,
-    routed_ptr,
-    residual_ptr,
-    weight_ptr,
-    rows_ptr,
-    out_ptr,
-    res_out_ptr,
-    stride_shared,
-    stride_gate,
-    stride_routed,
-    stride_residual,
-    stride_out,
-    stride_res_out,
-    eps,
-    q_ptr,
-    s_ptr,
-    M,
-    N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    HAS_GATE: tl.constexpr,
-    GATHER: tl.constexpr,
-    WRITE_RESIDUAL: tl.constexpr,
-    WRITE_OUT: tl.constexpr = True,
-    QUANT_OUT: tl.constexpr = False,
-    QUANT_ROWS: tl.constexpr = 1,
-):
-    """Default: one program per output row. QUANT_OUT: also the normed rows as
-    MXFP8 (mxfp8_act_quant) for the next per_1x128 e8m0 projection -- fp8
-    [M, N] dense, e8m0 byte of (row m, group g) at g * M + m; QUANT_ROWS rows a
-    program, so each group's scales go out as QUANT_ROWS contiguous bytes
-    instead of one byte M apart (a single-byte transposed store per row cost
-    more than the rest of the quant). Every row is still the default kernel's
-    1-D row computation, so the normed values (and with them the quant) are
-    bitwise the default kernel's."""
-    if not QUANT_OUT:
-        row = tl.program_id(0).to(tl.int64)
-        _moe_tail_row(
-            row, shared_ptr, gate_ptr, routed_ptr, residual_ptr, weight_ptr, rows_ptr,
-            out_ptr, res_out_ptr, stride_shared, stride_gate, stride_routed,
-            stride_residual, stride_out, stride_res_out, eps,
-            N, BLOCK, HAS_GATE, GATHER, WRITE_RESIDUAL, WRITE_OUT,
-        )
-    else:
-        NG: tl.constexpr = N // 128
-        cols = tl.arange(0, BLOCK)
-        # Offsets provably contiguous only in runs of 8: a 16-wide fp8 store
-        # would pull the row into a 16-per-thread layout and change the order
-        # of the sum of squares (the default kernel reduces 8 per thread).
-        qcols = (cols // 8) * 8 + cols % 8
-        rid = tl.arange(0, QUANT_ROWS)
-        row0 = tl.program_id(0).to(tl.int64) * QUANT_ROWS
-        scales = tl.zeros((NG, QUANT_ROWS), dtype=tl.uint8)
-        for r in tl.static_range(QUANT_ROWS):
-            row = row0 + r
-            if row < M:
-                normed = _moe_tail_row(
-                    row, shared_ptr, gate_ptr, routed_ptr, residual_ptr, weight_ptr,
-                    rows_ptr, out_ptr, res_out_ptr, stride_shared, stride_gate,
-                    stride_routed, stride_residual, stride_out, stride_res_out, eps,
-                    N, BLOCK, HAS_GATE, GATHER, WRITE_RESIDUAL, WRITE_OUT,
-                )
-                q, e = e8m0_quant_group(tl.reshape(normed.to(tl.float32), (NG, 128)))
-                tl.store(q_ptr + row * N + qcols, tl.reshape(q, (BLOCK,)))
-                scales = tl.where(rid[None, :] == r, e[:, None], scales)
-        g = tl.arange(0, NG)
-        rows_v = row0 + rid
-        tl.store(s_ptr + g[:, None] * M + rows_v[None, :], scales, rows_v[None, :] < M)
+    tl.store(
+        out_ptr + row * stride_out + cols,
+        ((x * rstd) * weight).to(out_ptr.dtype.element_ty),
+        mask,
+    )
 
 
 def can_fuse_moe_tail(
@@ -233,25 +165,13 @@ def _launch(
     weight: Tensor,
     eps: float,
     rows: Tensor | None,
-    out: Tensor | None,
+    out: Tensor,
     res_out: Tensor | None,
-    q_out: Tensor | None = None,
-    s_out: Tensor | None = None,
 ) -> None:
-    """`out` None: no bf16 normed store (then `q_out` / `s_out` must be given).
-    `q_out` [n_out, hidden] fp8 e4m3 and `s_out` (n_out * hidden / 128 bytes):
-    also write the normed rows as MXFP8 (see `moe_tail_rmsnorm_mxfp8`)."""
-    quant = q_out is not None
-    assert out is not None or quant
-    n_out = rows.shape[0] if rows is not None else routed.shape[0]
-    hidden = routed.shape[1]
+    n_out, hidden = out.shape
     if n_out == 0:
         return
     block = triton.next_power_of_2(hidden)
-    if quant:
-        assert hidden == block and hidden % _MX_GROUP == 0, hidden
-        assert q_out.shape == (n_out, hidden) and q_out.is_contiguous(), q_out.shape
-        assert s_out.numel() == n_out * (hidden // _MX_GROUP) and s_out.is_contiguous()
     ptrs = (
         shared,
         gate if gate is not None else shared,
@@ -259,36 +179,17 @@ def _launch(
         residual,
         weight,
         rows if rows is not None else routed,
-        # without a bf16 output the pointer only carries the activation dtype
-        out if out is not None else routed,
-        res_out if res_out is not None else (out if out is not None else routed),
+        out,
+        res_out if res_out is not None else out,
     )
     strides = (
         shared.stride(0),
         gate.stride(0) if gate is not None else 0,
         routed.stride(0),
         residual.stride(0),
-        out.stride(0) if out is not None else 0,
+        out.stride(0),
         res_out.stride(0) if res_out is not None else 0,
     )
-    # Rows a program in the MXFP8 mode. A program's rows run one after another,
-    # so more rows cost latency, but each group's scale bytes then go out
-    # together instead of one byte M apart (gfx1250, 2048 hidden, measured:
-    # one row is best up to 1k rows, 2 / 4 / 8 at 2k / 4k-8k / 16k).
-    if not quant:
-        qrows = 1
-    elif n_out <= 1024:
-        qrows = 1
-    elif n_out <= 2048:
-        qrows = 2
-    elif n_out <= 8192:
-        qrows = 4
-    else:
-        qrows = 8
-    grid = triton.cdiv(n_out, qrows)
-    # q, s and the row count are runtime args only in the MXFP8 mode (None, a
-    # constexpr, otherwise -- the default kernel keeps its signature).
-    qargs = (q_out, s_out, n_out) if quant else ()
     # Eager prefill is host-bound, and Triton's own dispatch (argument binding,
     # specialization, cache lookup) is most of this launch's host time. So the
     # compiled kernel is kept and launched directly, under a key at least as
@@ -296,7 +197,7 @@ def _launch(
     # only cached when every pointer is 16-byte aligned and reaches no further
     # than 2 GiB from itself (the AMD buffer-op attribute) -- pointer alignment
     # and reach. Anything else, and a new key, takes Triton's own path.
-    reach = (max(n_out, routed.shape[0]) * max(strides) + hidden) * routed.element_size()
+    reach = (max(n_out, routed.shape[0]) * max(strides) + hidden) * out.element_size()
     cacheable = reach <= _INT32_MAX and not any(t.data_ptr() % 16 for t in ptrs)
     key = (
         hidden,
@@ -306,37 +207,20 @@ def _launch(
         None if rows is None else rows.dtype,
         res_out is not None,
         tuple((v == 1, v % 16 == 0) for v in strides),
-        out is not None,
-        quant,
-        qrows,
-        # Triton specializes the row count (== 1: a constexpr, not a runtime
-        # arg; % 16: an alignment hint), so the key carries both
-        quant and n_out == 1,
-        quant and n_out % 16 == 0,
     )
-    if quant:
-        cacheable = cacheable and not any(t.data_ptr() % 16 for t in (q_out, s_out))
-        if n_out == 1:
-            qargs = (q_out, s_out)
     kernel = _COMPILED.get(key) if cacheable else None
     if kernel is not None:
-        kernel[(grid, 1, 1)](*ptrs, *strides, eps, *qargs)
+        kernel[(n_out, 1, 1)](*ptrs, *strides, eps)
         return
-    kernel = _moe_tail_rmsnorm_kernel[(grid,)](
+    kernel = _moe_tail_rmsnorm_kernel[(n_out,)](
         *ptrs,
         *strides,
         eps,
-        q_out,
-        s_out,
-        n_out if quant else None,
         N=hidden,
         BLOCK=block,
         HAS_GATE=gate is not None,
         GATHER=rows is not None,
         WRITE_RESIDUAL=res_out is not None,
-        WRITE_OUT=out is not None,
-        QUANT_OUT=quant,
-        QUANT_ROWS=qrows,
         num_warps=4 if block <= 2048 else 8,
         # The products and sums round where the unfused kernels round; no FMA
         # contraction across them.
@@ -466,88 +350,175 @@ def moe_tail_rmsnorm_rows(
     )
 
 
-def _moe_tail_rmsnorm_mxfp8_impl(
-    routed: Tensor,
-    shared: Tensor,
-    gate_logits: Tensor | None,
-    residual: Tensor,
-    weight: Tensor,
-    eps: float,
-    write_normed: bool,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    m, hidden = routed.shape
-    dev = routed.device
-    q = torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=dev)
-    s = torch.empty((hidden // _MX_GROUP) * m, dtype=torch.uint8, device=dev)
-    res_out = torch.empty(routed.shape, dtype=routed.dtype, device=dev)
-    out = torch.empty(routed.shape, dtype=routed.dtype, device=dev) if write_normed else None
-    _launch(routed, shared, gate_logits, residual, weight, eps, None, out, res_out, q, s)
-    if out is None:
-        out = routed.new_empty((0, hidden))
-    return q, scale_view(s, m, hidden), res_out, out
-
-
-def _moe_tail_rmsnorm_mxfp8_fake(
-    routed: Tensor,
-    shared: Tensor,
-    gate_logits: Tensor | None,
-    residual: Tensor,
-    weight: Tensor,
-    eps: float,
-    write_normed: bool,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    m, hidden = routed.shape
-    return (
-        routed.new_empty((m, hidden), dtype=torch.float8_e4m3fn),
-        routed.new_empty((m, hidden // _MX_GROUP), dtype=torch.float8_e8m0fnu),
-        torch.empty_like(routed),
-        routed.new_empty((m if write_normed else 0, hidden)),
-    )
-
-
-@torch_compile_guard(gen_fake=_moe_tail_rmsnorm_mxfp8_fake, mutates_args=[])
-def moe_tail_rmsnorm_mxfp8_op(
-    routed: Tensor,
-    shared: Tensor,
-    gate_logits: Tensor | None,
-    residual: Tensor,
-    weight: Tensor,
-    eps: float,
-    write_normed: bool,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    return _moe_tail_rmsnorm_mxfp8_impl(
-        routed, shared, gate_logits, residual, weight, eps, write_normed
-    )
-
-
-def moe_tail_rmsnorm_mxfp8(
-    routed: Tensor,
-    shared: Tensor,
-    gate_logits: Tensor | None,
-    residual: Tensor,
-    weight: Tensor,
-    eps: float,
-    write_normed: bool = False,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """`moe_tail_rmsnorm` with the normed rows also written as MXFP8 for the next
-    layer's per_1x128 e8m0 projection: returns `(x_fp8, x_scale, residual, normed)`.
-
-    `x_fp8` [M, hidden] fp8 e4m3 and `x_scale` [M, hidden / 128] e8m0 (the
-    transposed layout: storage byte of row m, group g at g * M + m, viewed as
-    (M, hidden / 128)) are bitwise `per_group_quant_hip(normed, group_size=128,
-    transpose_scale=True, scale_type=fp8_e8m0)` of the bf16 normed rows, so
-    `linear(x_fp8, x_scale=x_scale)` matches the unfused Linear. `residual` is
-    the new residual, bitwise `moe_tail_rmsnorm`'s. `normed` (the bf16 rows,
-    bitwise `moe_tail_rmsnorm`'s) is only written when `write_normed`; otherwise
-    an empty [0, hidden] tensor. hidden: a power of two, a multiple of 128.
-    Only for a norm whose sole consumer is such a projection -- not the final
-    norm / MTP drafter norm (`moe_tail_rmsnorm_rows`)."""
-    if torch.compiler.is_compiling():
-        return moe_tail_rmsnorm_mxfp8_op(
-            routed, shared, gate_logits, residual, weight, eps, write_normed
+# ---------------------------------------------------------------------------
+# ATOM_MXFP8_1X32: the normed rows written as 1x32 MXFP8 for the next projection
+# ---------------------------------------------------------------------------
+@triton.jit
+def _moe_tail_rmsnorm_mx32_kernel(
+    shared_ptr,
+    gate_ptr,
+    routed_ptr,
+    residual_ptr,
+    weight_ptr,
+    res_out_ptr,
+    q_ptr,
+    s_ptr,
+    stride_shared,
+    stride_gate,
+    stride_routed,
+    stride_residual,
+    stride_res_out,
+    eps,
+    M,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    N32K4: tl.constexpr,
+):
+    """`_moe_tail_rmsnorm_kernel` (no gather, residual written) whose normed row goes out as fp8
+    e4m3 [M, N] plus one e8m0 scale per 32 columns in the 1x32 GEMM's x-scale layout
+    (mxfp8_1x32: n32k4 for M >= 32, row-major below) instead of bf16. The row math is the
+    default kernel's line for line, so the quantized values are those of its bf16 output.
+    Programs past M (the n32k4 pad rows, up to a multiple of 32) write scale byte 0x7F.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    KG: tl.constexpr = N // 32
+    g = tl.arange(0, KG)
+    if row < M:
+        cols = tl.arange(0, BLOCK)
+        mask = cols < N
+        shared = tl.load(shared_ptr + row * stride_shared + cols, mask, other=0.0).to(
+            tl.float32
         )
-    return _moe_tail_rmsnorm_mxfp8_impl(
-        routed, shared, gate_logits, residual, weight, eps, write_normed
+        if HAS_GATE:
+            gate = tl.load(gate_ptr + row * stride_gate)
+            gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
+            shared = (shared * gate).to(shared_ptr.dtype.element_ty).to(tl.float32)
+        routed = tl.load(routed_ptr + row * stride_routed + cols, mask, other=0.0).to(
+            tl.float32
+        )
+        moe = (shared + routed).to(routed_ptr.dtype.element_ty).to(tl.float32)
+        x = moe + tl.load(
+            residual_ptr + row * stride_residual + cols, mask, other=0.0
+        ).to(tl.float32)
+        tl.store(
+            res_out_ptr + row * stride_res_out + cols,
+            x.to(res_out_ptr.dtype.element_ty),
+            mask,
+        )
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
+        weight = tl.load(weight_ptr + cols, mask, other=0.0).to(tl.float32) + 1.0
+        normed = ((x * rstd) * weight).to(routed_ptr.dtype.element_ty)
+        q, e = mx32_quant_groups(tl.reshape(normed.to(tl.float32), (KG, 32)))
+        qcols = g[:, None] * 32 + tl.arange(0, 32)[None, :]
+        tl.store(q_ptr + row * N + qcols, q)
+        tl.store(s_ptr + mx32_scale_offset(row, g, KG, N32K4), e)
+    else:
+        tl.store(
+            s_ptr + mx32_scale_offset(row, g, KG, N32K4),
+            tl.full([KG], 0x7F, dtype=tl.uint8),
+        )
+
+
+def can_fuse_moe_tail_mx32(moe: MoEGatedSum, residual: Tensor, weight: Tensor) -> bool:
+    """`can_fuse_moe_tail` plus what the 1x32 epilogue needs: a power-of-2 hidden, K % 128.
+    A deferred gather (ATOM_MOE_GATHER_TAIL_NORM's GatheredRouted) is not this kernel's: it
+    takes the gather + tail kernel's epilogue (`can_fuse_gather_tail_mx32`), and where that
+    does not apply runs in bf16 and the Linear quantizes (the same bytes)."""
+    if isinstance(moe.routed, GatheredRouted):
+        return False
+    if not can_fuse_moe_tail(moe, residual, weight, None):
+        return False
+    hidden = moe.routed.shape[1]
+    return hidden == triton.next_power_of_2(hidden) and hidden % 128 == 0
+
+
+def _moe_tail_rmsnorm_mx32_impl(
+    routed: Tensor,
+    shared: Tensor,
+    gate_logits: Tensor | None,
+    residual: Tensor,
+    weight: Tensor,
+    eps: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    m, hidden = routed.shape
+    mx32_note("fused: moe_tail_rmsnorm (qkv_proj / GDN in_proj input)")
+    q, s = mx32_alloc(m, hidden, routed.device)
+    res_out = torch.empty(routed.shape, dtype=routed.dtype, device=routed.device)
+    if m:
+        grid = (m + 31) // 32 * 32 if m >= 32 else m
+        _moe_tail_rmsnorm_mx32_kernel[(grid,)](
+            shared,
+            gate_logits if gate_logits is not None else shared,
+            routed,
+            residual,
+            weight,
+            res_out,
+            q,
+            s,
+            shared.stride(0),
+            gate_logits.stride(0) if gate_logits is not None else 0,
+            routed.stride(0),
+            residual.stride(0),
+            res_out.stride(0),
+            eps,
+            m,
+            N=hidden,
+            BLOCK=triton.next_power_of_2(hidden),
+            HAS_GATE=gate_logits is not None,
+            N32K4=m >= 32,
+            num_warps=4 if hidden <= 2048 else 8,
+            enable_fp_fusion=False,
+        )
+    return q, s, res_out
+
+
+def _moe_tail_rmsnorm_mx32_fake(
+    routed: Tensor,
+    shared: Tensor,
+    gate_logits: Tensor | None,
+    residual: Tensor,
+    weight: Tensor,
+    eps: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    m, hidden = routed.shape
+    q, s = mx32_alloc(m, hidden, routed.device)
+    return q, s, torch.empty_like(routed)
+
+
+@torch_compile_guard(gen_fake=_moe_tail_rmsnorm_mx32_fake, mutates_args=[])
+def moe_tail_rmsnorm_mx32_op(
+    routed: Tensor,
+    shared: Tensor,
+    gate_logits: Tensor | None,
+    residual: Tensor,
+    weight: Tensor,
+    eps: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _moe_tail_rmsnorm_mx32_impl(
+        routed, shared, gate_logits, residual, weight, eps
+    )
+
+
+def moe_tail_rmsnorm_mx32(
+    routed: Tensor,
+    shared: Tensor,
+    gate_logits: Tensor | None,
+    residual: Tensor,
+    weight: Tensor,
+    eps: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """`moe_tail_rmsnorm` with the normed rows as 1x32 MXFP8 for the next projection:
+    `(x_fp8 [M, hidden], x_scale (flat uint8, mxfp8_1x32 layout), new_residual)`. Bitwise
+    `moe_tail_rmsnorm`'s normed rows followed by mxfp8_1x32.quant_standalone (scale pad rows 0x7F);
+    the residual is bitwise `moe_tail_rmsnorm`'s. Callers check `can_fuse_moe_tail_mx32`.
+    """
+    if torch.compiler.is_compiling():
+        return moe_tail_rmsnorm_mx32_op(
+            routed, shared, gate_logits, residual, weight, eps
+        )
+    return _moe_tail_rmsnorm_mx32_impl(
+        routed, shared, gate_logits, residual, weight, eps
     )
 
 
@@ -601,7 +572,9 @@ def resolve_gathered(moe: MoEGatedSum) -> MoEGatedSum:
 
 
 @triton.jit
-def _moe_gather_tail_rmsnorm_kernel(
+def _gather_tail_row(
+    row,
+    src,
     grouped_ptr,
     route_rows_ptr,
     route_w_ptr,
@@ -610,32 +583,26 @@ def _moe_gather_tail_rmsnorm_kernel(
     gate_ptr,
     residual_ptr,
     weight_ptr,
-    rows_ptr,
-    out_ptr,
     res_out_ptr,
     stride_grouped,
     stride_shared,
     stride_gate,
     stride_residual,
-    stride_out,
     stride_res_out,
     eps,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
     TOPK: tl.constexpr,
     HAS_GATE: tl.constexpr,
-    GATHER: tl.constexpr,
     WRITE_RESIDUAL: tl.constexpr,
     HAS_NVT: tl.constexpr,
 ):
-    """One program an output row: moe_gather_reduce's sum of the token's TOPK
-    MoE2 rows, then `_moe_tail_row` (bitwise both: the row layout, and with it
-    the norm's reduction order, is the tail kernel's)."""
-    row = tl.program_id(0).to(tl.int64)
-    if GATHER:
-        src = tl.load(rows_ptr + row).to(tl.int64)
-    else:
-        src = row
+    """Output row `row` (source row `src`): moe_gather_reduce's sum of the
+    token's TOPK MoE2 rows, then `_moe_tail_row`'s steps; stores the new
+    residual (WRITE_RESIDUAL) and returns the normed row in the activation
+    dtype, [BLOCK] (bitwise both: the row layout, and with it the norm's
+    reduction order, is the tail kernel's)."""
+    act = shared_ptr.dtype.element_ty
     cols = tl.arange(0, BLOCK)
     mask = cols < N
     if HAS_NVT:
@@ -664,11 +631,11 @@ def _moe_gather_tail_rmsnorm_kernel(
         # moe_gather_reduce's step: a product, then a sum, each rounded (an
         # FMA here differs from it in the last bit).
         acc = acc + w * x
-    routed = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+    routed = acc.to(act).to(tl.float32)
     if HAS_GATE:
         gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
-        shared = (shared * gate).to(shared_ptr.dtype.element_ty).to(tl.float32)
-    moe = (shared + routed).to(out_ptr.dtype.element_ty).to(tl.float32)
+        shared = (shared * gate).to(act).to(tl.float32)
+    moe = (shared + routed).to(act).to(tl.float32)
     x = moe + resid.to(tl.float32)
     if WRITE_RESIDUAL:
         tl.store(
@@ -678,8 +645,165 @@ def _moe_gather_tail_rmsnorm_kernel(
         )
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / N + eps)
     weight = tl.load(weight_ptr + cols, mask, other=0.0).to(tl.float32) + 1.0
-    normed = ((x * rstd) * weight).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + row * stride_out + cols, normed, mask)
+    return ((x * rstd) * weight).to(act)
+
+
+@triton.jit
+def _moe_gather_tail_rmsnorm_kernel(
+    grouped_ptr,
+    route_rows_ptr,
+    route_w_ptr,
+    nvt_ptr,
+    shared_ptr,
+    gate_ptr,
+    residual_ptr,
+    weight_ptr,
+    rows_ptr,
+    out_ptr,
+    res_out_ptr,
+    stride_grouped,
+    stride_shared,
+    stride_gate,
+    stride_residual,
+    stride_out,
+    stride_res_out,
+    eps,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOPK: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    GATHER: tl.constexpr,
+    WRITE_RESIDUAL: tl.constexpr,
+    HAS_NVT: tl.constexpr,
+):
+    """One program an output row: `_gather_tail_row`, the normed row stored
+    in the activation dtype."""
+    row = tl.program_id(0).to(tl.int64)
+    if GATHER:
+        src = tl.load(rows_ptr + row).to(tl.int64)
+    else:
+        src = row
+    normed = _gather_tail_row(
+        row,
+        src,
+        grouped_ptr,
+        route_rows_ptr,
+        route_w_ptr,
+        nvt_ptr,
+        shared_ptr,
+        gate_ptr,
+        residual_ptr,
+        weight_ptr,
+        res_out_ptr,
+        stride_grouped,
+        stride_shared,
+        stride_gate,
+        stride_residual,
+        stride_res_out,
+        eps,
+        N,
+        BLOCK,
+        TOPK,
+        HAS_GATE,
+        WRITE_RESIDUAL,
+        HAS_NVT,
+    )
+    cols = tl.arange(0, BLOCK)
+    tl.store(out_ptr + row * stride_out + cols, normed, cols < N)
+
+
+@triton.jit
+def _moe_gather_tail_rmsnorm_mx32_kernel(
+    grouped_ptr,
+    route_rows_ptr,
+    route_w_ptr,
+    nvt_ptr,
+    shared_ptr,
+    gate_ptr,
+    residual_ptr,
+    weight_ptr,
+    res_out_ptr,
+    q_ptr,
+    s_ptr,
+    stride_grouped,
+    stride_shared,
+    stride_gate,
+    stride_residual,
+    stride_res_out,
+    eps,
+    M,
+    N: tl.constexpr,
+    TOPK: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    HAS_NVT: tl.constexpr,
+    N32K4: tl.constexpr,
+    NUM_XCD: tl.constexpr,
+):
+    """`_moe_gather_tail_rmsnorm_kernel` (no row subset, residual written)
+    whose normed row goes out as 1x32 MXFP8 (`_moe_tail_rmsnorm_mx32_kernel`'s
+    epilogue): fp8 e4m3 [M, N] plus one e8m0 byte per 32 columns in the GEMM's
+    x-scale layout. One program a row; program r < pad32(M) - M also writes
+    n32k4 pad row M + r (byte 0x7F).
+
+    n32k4 puts a row's 64 bytes in 16 pieces of 4, 128 bytes apart: a 128-byte
+    line holds 32 rows' pieces. Programs go to the XCDs round robin, so row
+    after row would land on another XCD's L2 and no line would be assembled in
+    one (measured: +30% kernel time at 8k rows). Rows are therefore remapped so
+    that each XCD runs a contiguous range of them."""
+    pid = tl.program_id(0)
+    if N32K4 and NUM_XCD > 1:
+        per = (M + NUM_XCD - 1) // NUM_XCD  # rows of the first `tall` XCDs
+        tall = M - (per - 1) * NUM_XCD
+        xcd = pid % NUM_XCD
+        loc = pid // NUM_XCD
+        pid = tl.where(
+            xcd < tall,
+            xcd * per + loc,
+            tall * per + (xcd - tall) * (per - 1) + loc,
+        )
+    row = pid.to(tl.int64)
+    KG: tl.constexpr = N // 32
+    g = tl.arange(0, KG)
+    normed = _gather_tail_row(
+        row,
+        row,
+        grouped_ptr,
+        route_rows_ptr,
+        route_w_ptr,
+        nvt_ptr,
+        shared_ptr,
+        gate_ptr,
+        residual_ptr,
+        weight_ptr,
+        res_out_ptr,
+        stride_grouped,
+        stride_shared,
+        stride_gate,
+        stride_residual,
+        stride_res_out,
+        eps,
+        N,
+        N,
+        TOPK,
+        HAS_GATE,
+        True,
+        HAS_NVT,
+    )
+    # The fp8 codes as bytes (q_ptr is uint8): no fp8 conversion, so the route
+    # map / weight / gate loads stay scalar loads (see mx32_e4m3_bits).
+    q, e = mx32_quant_groups_bits(tl.reshape(normed.to(tl.float32), (KG, 32)))
+    # 8 contiguous codes a thread, the reshape's own layout: a wider store
+    # would go through an LDS layout conversion.
+    qcols = tl.max_contiguous(g[:, None] * 32 + tl.arange(0, 32)[None, :], [1, 8])
+    tl.store(q_ptr + row * N + qcols, q)
+    tl.store(s_ptr + mx32_scale_offset(row, g, KG, N32K4), e)
+    if N32K4:
+        pad_row = M + row
+        tl.store(
+            s_ptr + mx32_scale_offset(pad_row, g, KG, N32K4),
+            tl.full([KG], 0x7F, dtype=tl.uint8),
+            (g < KG) & (pad_row < (M + 31) // 32 * 32),
+        )
 
 
 def can_fuse_gather_tail(
@@ -731,6 +855,7 @@ def moe_gather_tail_rmsnorm(
     eps: float,
     rows: Tensor | None = None,
     write_residual: bool = True,
+    out: Tensor | None = None,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """`moe_tail_rmsnorm` (write_residual) / `moe_tail_rmsnorm_rows` (not) of
     `MoEGatedSum(gather_reduce(moe.routed), shared, gate)` in one launch,
@@ -741,7 +866,9 @@ def moe_gather_tail_rmsnorm(
     tokens, hidden = shared.shape
     n_out = tokens if rows is None else rows.shape[0]
     assert rows is None or not write_residual, "a row subset has no new residual"
-    out = torch.empty((n_out, hidden), dtype=shared.dtype, device=shared.device)
+    if out is None or tuple(out.shape) != (n_out, hidden) or out.dtype != shared.dtype:
+        # (`out`: ATOM_FINAL_NORM_INTO_OUTPUT's caller-owned rows, model_out_buffer)
+        out = torch.empty((n_out, hidden), dtype=shared.dtype, device=shared.device)
     res_out = torch.empty_like(out) if write_residual else None
     if n_out == 0:
         return (out, res_out) if write_residual else out
@@ -821,6 +948,128 @@ def moe_gather_tail_rmsnorm(
     if cacheable:
         _GATHER_COMPILED[key] = kernel
     return (out, res_out) if write_residual else out
+
+
+def can_fuse_gather_tail_mx32(
+    moe: MoEGatedSum, residual: Tensor, weight: Tensor
+) -> bool:
+    """`can_fuse_gather_tail` (no row subset) plus what the 1x32 epilogue
+    needs: a power-of-2 hidden, K % 128 (`can_fuse_moe_tail_mx32`'s)."""
+    if not can_fuse_gather_tail(moe, residual, weight, None):
+        return False
+    hidden = moe.shared.shape[1]
+    return hidden == triton.next_power_of_2(hidden) and hidden % 128 == 0
+
+
+@functools.cache
+def num_xcds() -> int:
+    """XCDs of the device (aiter's table; 8 where it has no entry)."""
+    try:
+        from aiter.ops.triton.utils.device_info import get_num_xcds
+    except ImportError:
+        return 8
+    return get_num_xcds()
+
+
+# Compiled 1x32 fused kernels by launch key (see `moe_gather_tail_rmsnorm_mx32`).
+_GATHER_MX32_COMPILED: dict[tuple, object] = {}
+
+
+def moe_gather_tail_rmsnorm_mx32(
+    moe: MoEGatedSum, residual: Tensor, weight: Tensor, eps: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """`moe_gather_tail_rmsnorm` (residual written) with the normed rows as
+    1x32 MXFP8 for the next projection: `(x_fp8 [M, hidden], x_scale (flat
+    uint8, mxfp8_1x32 layout), new_residual)`, as `moe_tail_rmsnorm_mx32`
+    returns. Bitwise `moe_gather_tail_rmsnorm`'s normed rows followed by
+    mxfp8_1x32.quant_standalone (scale pad rows 0x7F); the residual is bitwise
+    its residual. Callers check `can_fuse_gather_tail_mx32`. Eager / CUDA-graph
+    only, like the deferred gather itself."""
+    g, shared, gate = moe
+    m, hidden = shared.shape
+    mx32_note("fused: moe_gather_tail_rmsnorm (qkv_proj / GDN in_proj input)")
+    q, s = mx32_alloc(m, hidden, shared.device)
+    res_out = torch.empty_like(shared)
+    if m == 0:
+        return q, s, res_out
+    if envs.ATOM_MOE_GATHER_TAIL_NORM_PIPE and m >= 32:  # its epilogue is n32k4
+        from atom.model_ops import moe_gather_tail_gluon as tdm
+
+        if tdm.gather_tail_tdm_takes(g, shared, residual, m):
+            tdm.launch_gather_tail_tdm(
+                g,
+                shared,
+                gate,
+                residual,
+                weight,
+                eps,
+                None,
+                res_out,
+                res_out,
+                mx32=(q, s),
+            )
+            return q, s, res_out
+    nvt = g.num_valid_tokens
+    ptrs = (
+        g.grouped,
+        g.route_rows,
+        g.weights,
+        nvt if nvt is not None else g.route_rows,
+        shared,
+        gate if gate is not None else shared,
+        residual,
+        weight,
+        res_out,
+        q.view(torch.uint8),
+        s,
+    )
+    strides = (
+        g.grouped.stride(0),
+        shared.stride(0),
+        gate.stride(0) if gate is not None else 0,
+        residual.stride(0),
+        res_out.stride(0),
+    )
+    grid = m
+    topk = g.route_rows.shape[1]
+    # Launched directly where cacheable, as `moe_gather_tail_rmsnorm` does; M
+    # is an int argument too (== 1 / % 16 in the key).
+    reach = (
+        max(g.grouped.shape[0] * strides[0], m * max(strides[1:])) + hidden
+    ) * shared.element_size()
+    cacheable = reach <= _INT32_MAX and not any(t.data_ptr() % 16 for t in ptrs)
+    key = (
+        hidden,
+        topk,
+        shared.dtype,
+        g.weights.dtype,
+        None if gate is None else gate.dtype,
+        nvt is not None,
+        m >= 32,
+        tuple((v == 1, v % 16 == 0) for v in (*strides, m)),
+    )
+    kernel = _GATHER_MX32_COMPILED.get(key) if cacheable else None
+    if kernel is not None:
+        kernel[(grid, 1, 1)](*ptrs, *strides, eps, m)
+        return q, s, res_out
+    kernel = _moe_gather_tail_rmsnorm_mx32_kernel[(grid,)](
+        *ptrs,
+        *strides,
+        eps,
+        m,
+        N=hidden,
+        TOPK=topk,
+        HAS_GATE=gate is not None,
+        HAS_NVT=nvt is not None,
+        N32K4=m >= 32,
+        NUM_XCD=num_xcds(),
+        # The tail kernel's layout (and so its sum-of-squares order).
+        num_warps=4 if hidden <= 2048 else 8,
+        enable_fp_fusion=False,
+    )
+    if cacheable:
+        _GATHER_MX32_COMPILED[key] = kernel
+    return q, s, res_out
 
 
 def gated_sum(moe: MoEGatedSum) -> Tensor:
@@ -982,6 +1231,23 @@ def pad_router_weight(weight: Tensor) -> Tensor:
     padded = weight.new_zeros((rows, k))
     padded[:n].copy_(weight)
     return padded
+
+
+def router_logits_gemm(x: Tensor, w_router_padded: Tensor, n_router: int) -> Tensor:
+    """x @ w_router.T [M, n_router] by the a16w16 GEMM: bitwise the logits of
+    `router_shared_expert` (both kernels run the a16w16 K chain)."""
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+    return gemm_a16w16(x, w_router_padded[:n_router], None, x.dtype)
+
+
+def shared_expert_gemms(x: Tensor, w_gate_up: Tensor, w_down: Tensor) -> Tensor:
+    """The bf16 shared expert by two GEMMs (gated gate_up, down): bitwise the
+    shared output of `router_shared_expert`. `w_gate_up` is interleaved."""
+    from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
+
+    h = _silu_gate_up_gemm_impl(x, w_gate_up)
+    return gemm_a16w16(h, w_down, None, x.dtype)
 
 
 def router_shared_expert(

@@ -334,6 +334,114 @@ def test_pipelined_kernel_is_the_one_token_kernel(tokens, monkeypatch):
     assert len(calls) == n
 
 
+def _mx32_reference(moe, t):
+    """Today's route: the bf16 gather + tail norm, then the Linear's standalone
+    1x32 quant (mxfp8_1x32.reference: scale pad rows 0x7F)."""
+    from atom.model_ops import mxfp8_1x32
+
+    out, res = mt.moe_gather_tail_rmsnorm(moe, t.residual, t.weight, EPS)
+    q, s = mxfp8_1x32.reference(out)
+    return q, s, res
+
+
+def _assert_mx32_bitwise(got, ref, m):
+    from atom.model_ops import mxfp8_1x32
+
+    (q, s, res), (rq, rs, rres) = got, ref
+    nb = mxfp8_1x32.valid_scale_bytes(m, HIDDEN)
+    assert s.numel() == rs.numel() == mxfp8_1x32.scale_bytes(m, HIDDEN)
+    assert torch.equal(q.view(torch.uint8), rq.view(torch.uint8))
+    assert torch.equal(s[:nb], rs[:nb])  # m >= 32: every byte, pad rows too
+    assert torch.equal(res, rres)
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [16, 85, 256])
+def test_mx32_epilogue_is_the_bf16_kernel_then_the_quant(tokens, monkeypatch):
+    """ATOM_MXFP8_1X32 fused act quant on a deferred gather: fp8 codes, e8m0
+    bytes (n32k4 pad rows included) and the new residual bitwise today's
+    bf16 gather + tail norm followed by mxfp8_1x32's standalone quant
+    (padding tokens and dropped routes included, gate or none)."""
+    monkeypatch.setenv("ATOM_MOE_GATHER_TAIL_NORM_PIPE", "1")
+    nvt = tokens - 3
+    t = _inputs(tokens, seed=tokens, device="cuda", nvt=nvt, drop=0.02)
+    for gate in (t.gate, None):
+        moe = mt.MoEGatedSum(t.g, t.shared, gate)
+        assert mt.can_fuse_gather_tail_mx32(moe, t.residual, t.weight)
+        got = mt.moe_gather_tail_rmsnorm_mx32(moe, t.residual, t.weight, EPS)
+        _assert_mx32_bitwise(got, _mx32_reference(moe, t), tokens)
+    # A CUDA graph replays the eager bytes.
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        captured = mt.moe_gather_tail_rmsnorm_mx32(moe, t.residual, t.weight, EPS)
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_mx32_bitwise(captured, got, tokens)
+    # The deferred gather is still refused by the plain tail's epilogue.
+    assert not mt.can_fuse_moe_tail_mx32(moe, t.residual, t.weight)
+
+
+@pytest.mark.skipif(not _gfx1250(), reason="the TDM kernel is gfx1250 only")
+@pytest.mark.parametrize("tokens", [8192, 16390])
+def test_mx32_epilogue_of_the_pipelined_kernel(tokens, monkeypatch):
+    """The TDM kernel's 1x32 epilogue (ATOM_MOE_GATHER_TAIL_NORM_PIPE at
+    prefill sizes), bitwise the same reference."""
+    from atom.model_ops import moe_gather_tail_gluon as tdm
+
+    calls = []
+    launch = tdm.launch_gather_tail_tdm
+    monkeypatch.setattr(
+        tdm,
+        "launch_gather_tail_tdm",
+        lambda *a, **k: calls.append(k.get("mx32") is not None) or launch(*a, **k),
+    )
+    nvt = tokens - 37
+    t = _inputs(tokens, seed=tokens, device="cuda", nvt=nvt, drop=0.02)
+    for gate in (t.gate, None):
+        moe = mt.MoEGatedSum(t.g, t.shared, gate)
+        monkeypatch.setenv("ATOM_MOE_GATHER_TAIL_NORM_PIPE", "1")
+        got = mt.moe_gather_tail_rmsnorm_mx32(moe, t.residual, t.weight, EPS)
+        assert calls[-1] is True
+        monkeypatch.setenv("ATOM_MOE_GATHER_TAIL_NORM_PIPE", "0")
+        _assert_mx32_bitwise(got, _mx32_reference(moe, t), tokens)
+
+
+def test_input_norm_routes_a_deferred_gather_to_the_mx32_epilogue(monkeypatch):
+    """Qwen3NextDecoderLayer._input_norm_mx32: a GatheredRouted goes to the
+    gather + tail 1x32 epilogue where `can_fuse_gather_tail_mx32` holds, and
+    to the bf16 norm + the Linear's quant (None) where it does not."""
+    qn = _qwen3_next()
+    from atom.model_ops import mxfp8_1x32
+
+    t = _inputs(6)
+    layer = object.__new__(qn.Qwen3NextDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.input_layernorm = _norm(t.weight)
+    layer.layer_type = "full_attention"
+    layer.self_attn = SimpleNamespace(qkv_proj=object())
+    monkeypatch.setattr(mxfp8_1x32, "fused_act_quant", lambda: True)
+    monkeypatch.setattr(mxfp8_1x32, "takes_mx32", lambda proj: True)
+    calls = []
+    monkeypatch.setattr(
+        qn,
+        "moe_gather_tail_rmsnorm_mx32",
+        lambda moe, res, w, eps: calls.append("gather") or "gather",
+    )
+    monkeypatch.setattr(
+        qn,
+        "moe_tail_rmsnorm_mx32",
+        lambda *a: calls.append("tail") or "tail",
+    )
+    moe = mt.MoEGatedSum(t.g, t.shared, t.gate)
+    assert layer._input_norm_mx32(moe, t.residual) == "gather"
+    g64 = t.g._replace(route_rows=t.g.route_rows.long())
+    assert layer._input_norm_mx32(moe._replace(routed=g64), t.residual) is None
+    layer.input_layernorm.fused_allreduce = True
+    assert layer._input_norm_mx32(moe, t.residual) is None
+    assert calls == ["gather"]
+
+
 @pytest.mark.skipif(not _gfx1250(), reason="aiter's grouped MoE is gfx1250 only")
 @pytest.mark.parametrize("tokens", [85, 340])
 @pytest.mark.parametrize("deferred_topk", [False, True])
@@ -575,11 +683,70 @@ def context_benchmark(sizes):
         one(m)
 
 
+def mx32_benchmark(sizes):
+    """ATOM_MXFP8_1X32 qkv_proj / GDN in_proj input: the bf16 gather + tail
+    kernel then the Linear's standalone 1x32 quant (today's route for a
+    deferred gather) against the gather + tail kernel's 1x32 epilogue, per
+    layer in CUDA-graph replay. `path`: the kernel the dispatch picks
+    (ATOM_MOE_GATHER_TAIL_NORM_PIPE=1), and the other one forced."""
+    import os
+
+    from atom.model_ops import moe_gather_tail_gluon as tdm
+    from atom.model_ops import mxfp8_1x32
+
+    os.environ["ATOM_MOE_GATHER_TAIL_NORM_PIPE"] = "1"
+    min_rows = tdm.PIPE_MIN_ROWS
+    print(
+        "| M | kernel | bf16 + quant hot | fused hot | bf16 + quant cold | fused cold |"
+    )
+    print("|---|---|---|---|---|---|")
+    for m in sizes:
+        per = (m * TOPK + EXPERTS * 16) * HIDDEN * 2 + 3 * m * HIDDEN * 2
+        sets = [
+            _inputs(m, seed=i, device="cuda", nvt=m)
+            for i in range(max(2, min(64, int(1e9 // per))))
+        ]
+
+        def unfused(t):
+            moe = mt.MoEGatedSum(t.g, t.shared, t.gate)
+
+            def f():
+                out, _ = mt.moe_gather_tail_rmsnorm(moe, t.residual, t.weight, EPS)
+                mxfp8_1x32.quant_standalone(out)
+
+            return f
+
+        def fused(t):
+            moe = mt.MoEGatedSum(t.g, t.shared, t.gate)
+            return lambda: mt.moe_gather_tail_rmsnorm_mx32(
+                moe, t.residual, t.weight, EPS
+            )
+
+        n = max(20, len(sets))
+        cold = [sets[i % len(sets)] for i in range(n)]
+        picked = "tdm" if m >= min_rows else "triton"
+        kernels = (picked, "triton") if picked == "tdm" else (picked, "tdm")
+        for kernel in kernels[: 2 if m >= 32 else 1]:  # TDM: n32k4 rows only
+            tdm.PIPE_MIN_ROWS = 0 if kernel == "tdm" else 1 << 40
+            row = [
+                _graph_us([unfused(sets[0])] * 20),
+                _graph_us([fused(sets[0])] * 20),
+                _graph_us([unfused(t) for t in cold]),
+                _graph_us([fused(t) for t in cold]),
+            ]
+            tag = kernel if kernel == picked else f"{kernel} (forced)"
+            print(f"| {m} | {tag} | " + " | ".join(f"{v:.2f}" for v in row) + " |")
+        tdm.PIPE_MIN_ROWS = min_rows
+
+
 if __name__ == "__main__":
     import sys
 
     args = sys.argv[1:]
-    context = "--context" in args
-    sizes = [int(a) for a in args if a != "--context"]
-    sizes = sizes or [85, 160, 340, 384, 480, 8192]
-    (context_benchmark if context else benchmark)(sizes)
+    flags = {a for a in args if a.startswith("--")}
+    sizes = [int(a) for a in args if not a.startswith("--")]
+    if "--mx32" in flags:
+        mx32_benchmark(sizes or [16, 64, 256, 512, 2048, 8192, 16384])
+    else:
+        sizes = sizes or [85, 160, 340, 384, 480, 8192]
+        (context_benchmark if "--context" in flags else benchmark)(sizes)

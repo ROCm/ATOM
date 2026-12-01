@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import os
 from functools import cache
 
 import aiter
@@ -16,6 +17,7 @@ from atom.config import get_current_atom_config
 from atom.model_ops.attn_output_epilogue import (
     current_attention_output_epilogue,
     unified_attention_takes_output_epilogue,
+    unified_attention_takes_output_mx32,
     unified_attention_takes_split_reduce,
     unified_attention_takes_split_reduce_oneshot,
 )
@@ -110,7 +112,11 @@ class PagedAttentionImpl(nn.Module):
         self.layer_num = layer_num
         # A8K4V8 (--kv_cache_dtype fp8_k4v8): NVFP4 K + fp8 V, read only by
         # unified_attention with fp8 Q; V keeps the fp8 cache's per-tensor scale
-        self.k4v8 = self.kv_cache_dtype == "fp8_k4v8"
+        # A8K4V4PT (--kv_cache_dtype fp8_k4v4pt): A8K4V8's NVFP4 K, Q and attention path, with an fp4pt V
+        # (e2m1 + one fp32 scale per token and head): k4v8 stays true, k4v4pt says how V is written
+        self.k4v4pt = self.kv_cache_dtype == "fp8_k4v4pt"
+        self.k4v8 = self.kv_cache_dtype in ("fp8_k4v8", "fp8_k4v4pt")
+        self._k4v4pt_logged = False
         if self.k4v8 and not envs.ATOM_USE_UNIFIED_ATTN:
             raise ValueError(
                 "--kv_cache_dtype fp8_k4v8 is read only by aiter's unified "
@@ -118,7 +124,7 @@ class PagedAttentionImpl(nn.Module):
             )
         self.kv_scale_float = (
             torch.finfo(torch.float8_e4m3fn).max / torch.finfo(aiter.dtypes.fp8).max
-            if self.kv_cache_dtype in ("fp8", "fp8_k4v8")
+            if self.kv_cache_dtype in ("fp8", "fp8_k4v8", "fp8_k4v4pt")
             else 1.0
         )
         self.kv_scale = torch.tensor(
@@ -674,6 +680,27 @@ class PagedAttentionImpl(nn.Module):
 
         from atom.model_ops.layernorm import GemmaRMSNorm
 
+        # ATOM_FOLD_QKNORM_QKV: the qkv GEMM's epilogue already wrote the cache and Q (fp8) / K
+        # (A8K4V8, or A8K4V4PT with ATOM_FOLD_QKNORM_QKV_FP4PT: the fp4pt V too)
+        pending = getattr(self, "_fold_pending", None)
+        if pending is None and self.k4v4pt:
+            return self._k4v4pt_rope_cache(
+                q, k, v, qkv, position, k_cache, v_cache, fwd_ctx
+            )
+        if pending is not None:
+            self._fold_pending = None
+            self.per_token_quant = False
+            self._cache_format = "SHUFFLE"
+            return (
+                pending[0].view(-1, self.num_heads, self.head_dim),
+                pending[1].view(-1, self.num_kv_heads, self.head_dim),
+                v.reshape(-1, self.num_kv_heads, self.head_dim),
+                k_cache,
+                v_cache,
+                None,
+                None,
+            )
+
         if (
             self.rotary_emb is not None
             and self.q_norm is not None
@@ -692,6 +719,9 @@ class PagedAttentionImpl(nn.Module):
             # one aiter Gluon kernel: norm, MRoPE, NVFP4 K + fp8 V into the cache, Q out in fp8
             from atom.model_ops.triton_mrope import try_fused_qk_norm_mrope_cache
 
+            # A prefill padded to the token-graph bucket (attention runs eagerly): the
+            # kernel computes only the scheduled rows, as the attention reads them.
+            n_tok = fwd_ctx.context.scheduled_tokens
             fused = try_fused_qk_norm_mrope_cache(
                 self.q_norm,
                 self.k_norm,
@@ -707,6 +737,14 @@ class PagedAttentionImpl(nn.Module):
                 v_cache,
                 fwd_ctx.attn_metadata.slot_mapping,
                 kv_scale=self.kv_scale_float,
+                num_tokens=(
+                    n_tok
+                    if envs.ATOM_QK_NORM_ROPE_SCHEDULED_ROWS
+                    and fwd_ctx.context.is_prefill
+                    and 0 < n_tok < q_raw.shape[0]
+                    and not torch.cuda.is_current_stream_capturing()
+                    else None
+                ),
             )
             if fused is not None:
                 self.per_token_quant = False
@@ -751,6 +789,72 @@ class PagedAttentionImpl(nn.Module):
         self._cache_format = "SHUFFLE"
         return q, k, v, k_cache, v_cache, None, None
 
+    def _k4v4pt_rope_cache(self, q, k, v, qkv, position, k_cache, v_cache, fwd_ctx):
+        """`rope_cache` for an A8K4V4PT cache: aiter's fused gfx1250 Q/K norm + MRoPE + cache kernel writes Q out
+        in fp8, the NVFP4 K (byte-identical to fp8_k4v8's) and the fp4pt V. There is no unfused A8K4V4PT writer: a
+        model or platform the fused kernel does not cover is rejected."""
+        from atom.model_ops.layernorm import GemmaRMSNorm
+        from atom.model_ops.triton_mrope import try_fused_qk_norm_mrope_cache_k4v4pt
+
+        slot_mapping = fwd_ctx.attn_metadata.slot_mapping
+        if not self._k4v4pt_logged:
+            self._k4v4pt_logged = True
+            if os.environ.get("ATOM_K4V4PT_LOG", "0") == "1":
+                print(
+                    f"[ATOM k4v4pt] layer {self.layer_num}: k_cache {tuple(k_cache.shape)} {k_cache.dtype}, "
+                    f"v_cache {tuple(v_cache.shape)} {v_cache.dtype}, PV mode "
+                    f"{os.environ.get('AITER_UA_FP4PT_PV_MODE', 'fp8 (default)')}",
+                    flush=True,
+                )
+        assert v_cache.dtype == torch.float4_e2m1fn_x2 and v_cache.dim() == 4, (
+            f"fp8_k4v4pt V cache must be float4_e2m1fn_x2 [blocks, heads, block, D // 2 + 4], "
+            f"got {v_cache.dtype} {tuple(v_cache.shape)}"
+        )
+        if not (
+            self.rotary_emb is not None
+            and isinstance(self.q_norm, GemmaRMSNorm)
+            and self.k_norm is not None
+        ):
+            raise NotImplementedError(
+                "--kv_cache_dtype fp8_k4v4pt needs the fused Gemma Q/K norm + MRoPE + cache write (Qwen3.5), "
+                f"got rotary_emb={type(self.rotary_emb).__name__} q_norm={type(self.q_norm).__name__}"
+            )
+        q_size = self.num_heads * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+        q_raw, k_raw, v_raw = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
+        fused = try_fused_qk_norm_mrope_cache_k4v4pt(
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            position,
+            q_raw,
+            k_raw,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            k_cache,
+            slot_mapping,
+            kv_scale=self.kv_scale_float,
+            v=v_raw,
+            v_cache=v_cache,
+        )
+        if fused is None:
+            raise NotImplementedError(
+                "--kv_cache_dtype fp8_k4v4pt: aiter's gfx1250 fused Q/K norm + MRoPE + cache kernel does not apply "
+                f"here (heads {self.num_heads}/{self.num_kv_heads}, head_dim {self.head_dim}, "
+                f"k_cache {tuple(k_cache.shape)})"
+            )
+        self.per_token_quant = False
+        self._cache_format = "SHUFFLE"
+        return (
+            fused[0].view(-1, self.num_heads, self.head_dim),
+            fused[1].view(-1, self.num_kv_heads, self.head_dim),
+            v_raw.view(-1, self.num_kv_heads, self.head_dim),
+            k_cache,
+            v_cache,
+            None,
+            None,
+        )
     def _gemma_norm_rope_then_cache(
         self, q, k, v, position, k_cache, v_cache, k_scale, v_scale, attn_metadata
     ):
@@ -913,6 +1017,28 @@ class PagedAttentionImpl(nn.Module):
         req = current_attention_output_epilogue()
         if (
             req is not None
+            and req.mx32
+            and o.dtype == torch.bfloat16
+            and (
+                req.gate is None
+                or (req.gate.dtype == o.dtype and req.gate.shape[0] == o.shape[0])
+            )
+            and (o.shape[-2] * o.shape[-1]) % 128 == 0
+            and unified_attention_takes_output_mx32()
+        ):
+            # ATOM_UA_REDUCE_GATE_MX32: the gate and o_proj's 1x32 MXFP8 input in
+            # the reduce; `o` is then only the bf16 scratch the call is given.
+            from atom.model_ops import mxfp8_1x32
+
+            req.mx32_out = mxfp8_1x32.alloc(
+                o.shape[0], o.shape[-2] * o.shape[-1], o.device
+            )
+            mxfp8_1x32.note("fused: attention reduce + output gate (o_proj input)")
+            epilogue = {"output_gate": req.gate, "output_mx32": req.mx32_out}
+            req.applied = True
+        elif (
+            req is not None
+            and not req.mx32
             and o.dtype == torch.bfloat16
             and (req.gate is None or req.gate.dtype == o.dtype)
             and unified_attention_takes_output_epilogue()

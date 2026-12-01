@@ -51,12 +51,60 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from atom.model_ops.moe_tail_norm import num_xcds
+
 
 @gluon.jit
 def _smem_scalar(smem, j, L1: gl.constexpr):
     """Element (j, 0) of a [R, 1] LDS table as a scalar (a one-element reduce
     returns the element itself)."""
     return gl.sum(smem.index(j).load(L1), axis=0)
+
+
+@gluon.jit
+def _mx32_scale_offset(m, g, KG: gl.constexpr):
+    """mxfp8_1x32.mx32_scale_offset, n32k4 (the TDM kernel's rows are >= 32)."""
+    return (m // 32) * (KG * 32) + (g // 4) * 128 + (m % 32) * 4 + (g % 4)
+
+
+@gluon.jit
+def _mx32_store_row(
+    normed,
+    row,
+    q_ptr,
+    s_ptr,
+    N: gl.constexpr,
+    KG: gl.constexpr,
+    GRP_L: gl.constexpr,
+    KG_L: gl.constexpr,
+):
+    """Normed row [1, N] (activation dtype) -> fp8 e4m3 codes at q_ptr[row]
+    and its e8m0 bytes in the n32k4 x-scale layout: mxfp8_1x32.mx32_quant_groups
+    step for step."""
+    y = gl.convert_layout(gl.reshape(normed.to(gl.float32), [KG, 32]), GRP_L)
+    amax = gl.max(gl.abs(y), axis=1)
+    amax = gl.minimum(gl.maximum(amax, 1e-10), 448.0 * 6.646139978924579e35)  # 2^119
+    u = (amax * (1.0 / 448.0)).to(gl.uint32, bitcast=True)
+    e = ((u >> 23) & 0xFF).to(gl.int32)
+    e = e + (((u & 0x7FFFFF) != 0) & (e < 0xFF)).to(gl.int32)
+    inv = ((254 - gl.minimum(e, 253)).to(gl.uint32) << 23).to(gl.float32, bitcast=True)
+    v = gl.minimum(gl.maximum(y * gl.expand_dims(inv, 1), -448.0), 448.0)
+    gq = gl.arange(0, KG, layout=KG_L)
+    cq = gl.arange(0, 32, layout=gl.SliceLayout(0, GRP_L))
+    gl.store(q_ptr + row * N + gq[:, None] * 32 + cq[None, :], v.to(gl.float8e4nv))
+    gl.store(s_ptr + _mx32_scale_offset(row, gq, KG), e.to(gl.uint8))
+
+
+@gluon.jit
+def _mx32_pad_rows(last, n_out, s_ptr, KG: gl.constexpr, KG_L: gl.constexpr):
+    """The last program: the n32k4 pad rows [n_out, pad32(n_out)), e8m0 1.0."""
+    if last:
+        gq = gl.arange(0, KG, layout=KG_L)
+        for p in range(n_out, (n_out + 31) // 32 * 32):
+            gl.store(
+                s_ptr + _mx32_scale_offset(p.to(gl.int64), gq, KG),
+                gl.full([KG], 0x7F, gl.uint8, KG_L),
+            )
 
 
 @gluon.jit
@@ -108,6 +156,8 @@ def moe_gather_tail_rmsnorm_tdm_kernel(
     rows_ptr,
     out_ptr,
     res_out_ptr,
+    q_ptr,
+    s_ptr,
     n_grouped,
     n_tokens,
     n_out,
@@ -127,6 +177,8 @@ def moe_gather_tail_rmsnorm_tdm_kernel(
     GATHER: gl.constexpr,
     WRITE_RESIDUAL: gl.constexpr,
     HAS_NVT: gl.constexpr,
+    MX32: gl.constexpr,
+    NUM_XCD: gl.constexpr,
 ):
     gl.static_assert(TOPK == 8, "one int32 TDM gather carries 8 rows")
     gl.static_assert(BLOCK == N, "rows are whole powers of two")
@@ -142,9 +194,26 @@ def moe_gather_tail_rmsnorm_tdm_kernel(
     L1: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
     SH: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
     SH1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    # MX32: the normed row as [N // 32, 32] quant groups, 8 contiguous
+    # elements a thread and a group on 4 lanes -- ROW_L's element order, so
+    # the conversion moves nothing.
+    KG: gl.constexpr = N // 32
+    GRP_L: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [NW, 1], [1, 0])
+    KG_L: gl.constexpr = gl.SliceLayout(1, GRP_L)
 
     pid = gl.program_id(0)
     nprog = gl.num_programs(0)
+    if MX32 and NUM_XCD > 1:
+        # Runs of rows contiguous within an XCD: n32k4 lines hold 32 rows'
+        # scale bytes, and are only assembled in one L2 (moe_tail_norm's
+        # `_moe_gather_tail_rmsnorm_mx32_kernel`).
+        per = (nprog + NUM_XCD - 1) // NUM_XCD
+        tall = nprog - (per - 1) * NUM_XCD
+        xcd = pid % NUM_XCD
+        loc = pid // NUM_XCD
+        pid = gl.where(
+            xcd < tall, xcd * per + loc, tall * per + (xcd - tall) * (per - 1) + loc
+        )
     start = (pid * n_out) // nprog
     n = ((pid + 1) * n_out) // nprog - start
 
@@ -277,7 +346,13 @@ def moe_gather_tail_rmsnorm_tdm_kernel(
             )
         rstd = gl.rsqrt(gl.sum(x * x, axis=1) / N + eps)
         normed = ((x * gl.expand_dims(rstd, 1)) * weight).to(out_ptr.dtype.element_ty)
-        gl.store(out_ptr + row * stride_out + cols[None, :], normed, colmask)
+        if MX32:
+            _mx32_store_row(normed, row, q_ptr, s_ptr, N, KG, GRP_L, KG_L)
+        else:
+            gl.store(out_ptr + row * stride_out + cols[None, :], normed, colmask)
+
+    if MX32:
+        _mx32_pad_rows(pid == nprog - 1, n_out, s_ptr, KG, KG_L)
 
 
 # Below this many output rows the one-token kernel wins: up to ~2k rows its
@@ -327,11 +402,26 @@ _COMPILED: dict[tuple, object] = {}
 
 
 def launch_gather_tail_tdm(
-    g, shared, gate, residual, weight, eps, rows, out, res_out, grid=None, nstage=None
+    g,
+    shared,
+    gate,
+    residual,
+    weight,
+    eps,
+    rows,
+    out,
+    res_out,
+    grid=None,
+    nstage=None,
+    mx32=None,
 ):
     """`out` (and `res_out` when given) for `GatheredRouted` g: the TDM
-    kernel over `grid` programs (default two a CU)."""
+    kernel over `grid` programs (default two a CU). `mx32=(q, s_flat)`
+    (mxfp8_1x32.alloc's, rows >= 32, no `rows`): the normed rows go there as
+    1x32 MXFP8 instead (scale pad rows 0x7F) and `out` is only read for its
+    shape (pass `res_out`)."""
     n_out, hidden = out.shape
+    assert mx32 is None or (rows is None and res_out is not None and n_out >= 32)
     if grid is None:
         grid = _PROGRAMS_PER_CU * _num_cus(out.device.index or 0)
     grid = max(1, min(grid, n_out))
@@ -350,6 +440,8 @@ def launch_gather_tail_tdm(
         rows if rows is not None else g.route_rows,
         out,
         res_out if res_out is not None else out,
+        mx32[0] if mx32 is not None else out,
+        mx32[1] if mx32 is not None else out,
     )
     ints = (
         g.grouped.shape[0],
@@ -380,6 +472,7 @@ def launch_gather_tail_tdm(
         res_out is not None,
         rmax,
         nstage,
+        mx32 is not None,
         tuple(v % 16 == 0 for v in ints),
     )
     kernel = _COMPILED.get(key) if cacheable else None
@@ -399,6 +492,8 @@ def launch_gather_tail_tdm(
         GATHER=rows is not None,
         WRITE_RESIDUAL=res_out is not None,
         HAS_NVT=nvt is not None,
+        MX32=mx32 is not None,
+        NUM_XCD=num_xcds() if mx32 is not None else 1,
         num_warps=4,
         # Products and sums round where the unfused kernels round.
         enable_fp_fusion=False,

@@ -2,12 +2,14 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
+import os
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
+from atom.utils import late_pack
 import torch
 import triton
 import triton.language as tl
@@ -93,6 +95,96 @@ class GDNAttentionBackend(AiterBackend):
     @staticmethod
     def get_impl_cls() -> type["GatedDeltaNet"]:
         return GatedDeltaNet
+
+
+_HOSTNEXT_PINNED_NAT = os.environ.get("ATOM_HOSTNEXT_PINNED_NAT", "0") == "1"
+
+@triton.jit(do_not_specialize=["num_decodes"])
+def _gdn_spec_decode_pad_kernel(
+    ns_idx_ptr,
+    ns_len,
+    sp_idx_ptr,
+    sp_rows,
+    sp_stride,
+    mask_ptr,
+    mask_len,
+    qsl_dst_ptr,
+    qsl_src_ptr,
+    qsl_len,
+    acc_ptr,
+    acc_len,
+    num_decodes,
+    PAD: tl.constexpr,
+    SP_COLS: tl.constexpr,
+    HAS_NS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """`_attach_gdn_decode_metadata`'s speculative-decode padding:
+    ns_idx[nd:] = PAD (HAS_NS), sp_idx[nd:, :] = PAD, mask[nd:] = False,
+    qsl_dst[j] = qsl_src[min(j, nd)], acc[nd:] = 1."""
+    nd = num_decodes
+    tail = qsl_src_ptr + nd
+    last = tl.load(tail)
+    for start in range(0, qsl_len, BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        v = tl.load(qsl_src_ptr + j, mask=j <= nd, other=0)
+        tl.store(qsl_dst_ptr + j, tl.where(j <= nd, v, last), mask=j < qsl_len)
+    for start in range(nd, acc_len, BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        tl.store(
+            acc_ptr + j, tl.full([BLOCK], 1, acc_ptr.dtype.element_ty), mask=j < acc_len
+        )
+    for start in range(nd, mask_len, BLOCK):
+        j = start + tl.arange(0, BLOCK)
+        tl.store(
+            mask_ptr + j,
+            tl.zeros([BLOCK], mask_ptr.dtype.element_ty),
+            mask=j < mask_len,
+        )
+    if HAS_NS:
+        for start in range(nd, ns_len, BLOCK):
+            j = start + tl.arange(0, BLOCK)
+            tl.store(
+                ns_idx_ptr + j,
+                tl.full([BLOCK], PAD, ns_idx_ptr.dtype.element_ty),
+                mask=j < ns_len,
+            )
+    c = tl.arange(0, SP_COLS)
+    for r in range(nd, sp_rows):
+        tl.store(
+            sp_idx_ptr + r.to(tl.int64) * sp_stride + c,
+            tl.full([SP_COLS], PAD, sp_idx_ptr.dtype.element_ty),
+        )
+
+
+def _gdn_spec_decode_pad(ns_idx, sp_idx, masks, qsl_dst, qsl_src, acc, num_decodes):
+    """ATOM_GDN_FUSED_DECODE_PAD: the speculative decode padding of
+    `_attach_gdn_decode_metadata` (four fills, a copy and a broadcast copy) in
+    one launch. The same values."""
+    assert sp_idx.dim() == 2 and sp_idx.stride(1) == 1
+    assert qsl_src.numel() >= num_decodes + 1 and qsl_src.is_contiguous()
+    cols = sp_idx.shape[1]
+    assert cols == triton.next_power_of_2(cols), cols
+    _gdn_spec_decode_pad_kernel[(1,)](
+        ns_idx if ns_idx is not None else acc,
+        ns_idx.shape[0] if ns_idx is not None else 0,
+        sp_idx,
+        sp_idx.shape[0],
+        sp_idx.stride(0),
+        masks,
+        masks.shape[0],
+        qsl_dst,
+        qsl_src,
+        qsl_dst.shape[0],
+        acc,
+        acc.shape[0],
+        num_decodes,
+        PAD=PAD_SLOT_ID,
+        SP_COLS=cols,
+        HAS_NS=ns_idx is not None,
+        BLOCK=256,
+        num_warps=4,
+    )
 
 
 @dataclass
@@ -1225,17 +1317,86 @@ class GDNStateMixin(PoolRowsMixin):
     def _checkpoint_tensors(self, batch: ScheduledBatch, found) -> dict:
         """Exact-size device tensors of the targets, for a step whose GDN
         layers run the eager (unplanned) path."""
-        cols, chunk_slots = self._checkpoint_columns(found, batch.total_seqs_num_prefill)
+        cols, chunk_slots = self._checkpoint_columns(
+            found, batch.total_seqs_num_prefill
+        )
+        names = ("rows", "slots", "offs", "is_end", "runtime")
+        if envs.ATOM_PREFILL_EARLY_PREP:
+            out = self._checkpoint_tensors_pinned(cols, chunk_slots, names)
+            if out is not None:
+                return out
 
         def mk(col):
             return torch.as_tensor(np.ascontiguousarray(col), device=self.device)
 
-        names = ("rows", "slots", "offs", "is_end", "runtime")
         out = {name: mk(cols[:, i]) for i, name in enumerate(names)}
         out["chunk_slots"] = mk(chunk_slots)
         return out
 
-    def _staged_checkpoint_targets(self, found, num_prefills: int, nt64_cap: int) -> dict | None:
+    # Pinned sources for `_checkpoint_tensors_pinned`, one per in-flight use.
+    _CKPT_PINNED_SLOTS = 4
+
+    def _checkpoint_tensors_pinned(self, cols, chunk_slots, names) -> dict | None:
+        """ATOM_PREFILL_EARLY_PREP: `_checkpoint_tensors` without its six
+        pageable `torch.as_tensor(..., device=)` uploads. Each of those is a
+        blocking `hipMemcpyWithStream`, which first waits out every forward
+        still queued on the stream -- on a prefill step with the previous
+        decode in flight, a full drain of the GPU queue before the rest of the
+        step's metadata is even built.
+
+        Same tensors: each one a fresh exact-size device allocation (no
+        aliasing across steps or micro-batches), same int32 values and shape,
+        filled by a non-blocking H2D from a pinned source. The pinned source is
+        a ring slot that is rewritten only after the copy that last read it has
+        run (its event), as `_stage_upload` does. None when the targets do not
+        fit the slot (the caller keeps the pageable path)."""
+        k = int(cols.shape[0])
+        m = int(chunk_slots.shape[0])
+        need = 5 * k + m
+        ring = self.__dict__.get("_ckpt_pinned_ring")
+        if ring is None:
+            runner = self.model_runner
+            cap = 5 * (3 * (runner.max_bs + 1)) + (
+                runner.max_num_batched_tokens // 64 + runner.max_bs + 1
+            )
+            ring = {
+                "cpu": [
+                    torch.empty(cap, dtype=torch.int32, pin_memory=True)
+                    for _ in range(self._CKPT_PINNED_SLOTS)
+                ],
+                "ev": [None] * self._CKPT_PINNED_SLOTS,
+                "next": 0,
+            }
+            self._ckpt_pinned_ring = ring
+        i = ring["next"]
+        host = ring["cpu"][i]
+        if need > host.shape[0]:
+            return None
+        ring["next"] = (i + 1) % self._CKPT_PINNED_SLOTS
+        ev = ring["ev"][i]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        h = host.numpy()
+        # Column-major: column j of the targets at [j*k, (j+1)*k), then the
+        # per-chunk slot table.
+        h[: 5 * k] = cols.T.reshape(-1)
+        h[5 * k : need] = chunk_slots
+        out = {}
+        for j, name in enumerate(names):
+            dst = torch.empty(k, dtype=torch.int32, device=self.device)
+            dst.copy_(host[j * k : (j + 1) * k], non_blocking=True)
+            out[name] = dst
+        dst = torch.empty(m, dtype=torch.int32, device=self.device)
+        dst.copy_(host[5 * k : need], non_blocking=True)
+        out["chunk_slots"] = dst
+        ev = torch.cuda.Event()
+        ev.record()
+        ring["ev"][i] = ev
+        return out
+
+    def _staged_checkpoint_targets(
+        self, found, num_prefills: int, nt64_cap: int
+    ) -> dict | None:
         """The targets in fixed-address tables of `_checkpoint_capacity` rows,
         padded with slot -1, and the per-chunk slot table at its fixed address:
         what a recorded prefill graph reads, so the same recording serves a step
@@ -1264,7 +1425,9 @@ class GDNStateMixin(PoolRowsMixin):
             out[name] = self._stage_upload(
                 f"ckpt_{name}", np.ascontiguousarray(padded[:, i]), cap, torch.int32
             )
-        out["chunk_slots"] = self._stage_upload("ckpt_chunk_slots", slots_all, nt64_cap, torch.int32)
+        out["chunk_slots"] = self._stage_upload(
+            "ckpt_chunk_slots", slots_all, nt64_cap, torch.int32
+        )
         if any(v is None for v in out.values()):
             return None
         self._ckpt_tables_clear = None if found else out
@@ -1351,9 +1514,44 @@ class GDNStateMixin(PoolRowsMixin):
             self.num_accepted_tokens.fill_(1)
             return
         num_bonus = np.asarray(num_bonus, dtype=np.int32)
-        host = np.ones(self.num_accepted_tokens.shape, dtype=np.int32)
-        host[: num_bonus.shape[0]] = num_bonus + 1
-        self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
+        if _HOSTNEXT_PINNED_NAT:
+            # ATOM_HOSTNEXT_PINNED_NAT: the same row through a ring of pinned
+            # buffers (a pageable source costs ~40 us of host staging a step).
+            # The ring is deeper than the host's lead over the GPU (one step,
+            # `_gate_staging_reuse`), so a slot is never rewritten in flight.
+            ring = getattr(self, "_nat_ring", None)
+            if ring is None:
+                ring = self._nat_ring = [
+                    torch.ones(self.num_accepted_tokens.shape, dtype=torch.int32).pin_memory()
+                    for _ in range(4)
+                ]
+                self._nat_ring_np = [t.numpy() for t in ring]
+                self._nat_next = 0
+            i = self._nat_next
+            self._nat_next = (i + 1) % len(ring)
+            host = self._nat_ring_np[i]
+            n = num_bonus.shape[0]
+            np.add(num_bonus, 1, out=host[:n])
+            host[n:] = 1
+            if late_pack.active() and self.num_accepted_tokens.is_contiguous():
+                late_pack.add(self.num_accepted_tokens, ring[i])
+            else:
+                self.num_accepted_tokens.copy_(ring[i], non_blocking=True)
+        else:
+            host = np.ones(self.num_accepted_tokens.shape, dtype=np.int32)
+            host[: num_bonus.shape[0]] = num_bonus + 1
+            if late_pack.active() and self.num_accepted_tokens.is_contiguous():
+                late_pack.add(self.num_accepted_tokens, torch.from_numpy(host))
+            else:
+                self.num_accepted_tokens.copy_(torch.from_numpy(host), non_blocking=True)
+        early = getattr(self.model_runner.tokenID_processor, "early_fix", None)
+        if early is not None:
+            # ATOM_HOSTNEXT_EARLY_META: the carried-over rows' bonus counts
+            # come from the previous verify on the device.
+            from atom.model_ops.attentions.early_meta import early_gdn_accepted
+
+            if not early.fused:
+                early_gdn_accepted(early, self.num_accepted_tokens)
 
     def prepare_gdn_metadata(
         self,
@@ -1413,7 +1611,8 @@ class GDNStateMixin(PoolRowsMixin):
             spec_token_indx = self.spec_token_indx[:spec_token_size]
             non_spec_token_indx = self.non_spec_token_indx[:0]
             spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
-            spec_sequence_masks.fill_(True)
+            if not self._fused_prologue():
+                spec_sequence_masks.fill_(True)
             spec_state_indices_tensor = self.spec_state_indices_tensor.copy_to_gpu(
                 num_reqs
             )
@@ -1451,7 +1650,13 @@ class GDNStateMixin(PoolRowsMixin):
                 else torch.zeros(num_prefills, dtype=torch.bool, device=self.device)
             )
             nums_dict, batch_ptr, token_chunk_offset_ptr = self._conv1d_metadata(
-                non_spec_query_start_loc, num_prefills
+                non_spec_query_start_loc,
+                num_prefills,
+                has_init_host=(
+                    np.asarray(batch.num_cached_tokens[:num_prefills]) > 0
+                    if cached is not None
+                    else np.zeros(num_prefills, dtype=np.bool_)
+                ),
             )
             self._prime_chunk_indices(non_spec_query_start_loc, num_prefills)
         else:
@@ -1541,6 +1746,16 @@ class GDNStateMixin(PoolRowsMixin):
         # Decode: apply the PREVIOUS step's accepted counts.  For non-spec
         # decode `num_accepted_tokens` stays at its initialised value of 1,
         # which is exactly one committed token per step.
+        if self._fused_prologue():
+            early = self.model_runner.tokenID_processor.early_fix
+            early.gdn = dict(
+                write_pos=write_pos,
+                slot_idx=slot_idx,
+                commit_n=slot_idx.numel(),
+                t_max=self.replayssm_max_query_len,
+                cap=self.replayssm_cache_len,
+            )
+            return
         replayssm_commit(
             write_pos,
             slot_idx,
@@ -1564,6 +1779,39 @@ class GDNStateMixin(PoolRowsMixin):
         )
 
         # transfer data to ps buffer
+        if self.use_spec_decode and envs.ATOM_GDN_FUSED_DECODE_PAD:
+            # The pad fills and query prefix below in one launch.
+            if self._fused_prologue():
+                early = self.model_runner.tokenID_processor.early_fix
+                g = early.gdn if early.gdn is not None else dict(commit_n=0, write_pos=None, slot_idx=None, t_max=0, cap=0)
+                g.update(
+                    nat=self.num_accepted_tokens,
+                    masks=self.spec_sequence_masks,
+                    ns_idx=self.non_spec_state_indices_tensor.gpu if self.replayssm else None,
+                    sp_idx=self.spec_state_indices_tensor.gpu,
+                    qsl_dst=self.spec_query_start_loc,
+                    qsl_src=gdn_metadata.spec_query_start_loc,
+                    pad=PAD_SLOT_ID,
+                )
+                if num_decodes != early.bs:
+                    raise RuntimeError("ATOM_HOSTNEXT_FUSED_PROLOGUE: decode rows != batch")
+                early.gdn = g
+            else:
+                _gdn_spec_decode_pad(
+                    self.non_spec_state_indices_tensor.gpu if self.replayssm else None,
+                    self.spec_state_indices_tensor.gpu,
+                    self.spec_sequence_masks,
+                    self.spec_query_start_loc,
+                    gdn_metadata.spec_query_start_loc,
+                    self.num_accepted_tokens,
+                    num_decodes,
+                )
+            gdn_metadata.spec_query_start_loc = self.spec_query_start_loc[
+                : num_decodes + 1
+            ]
+            gdn_metadata.num_accepted_tokens = self.num_accepted_tokens[:num_decodes]
+            attn_metadata.gdn_metadata = gdn_metadata
+            return
         if self.replayssm:
             # Idle graph-padding entries must resolve to PAD so the kernel
             # skips them instead of touching slot 0's checkpoint.
@@ -1789,6 +2037,7 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
     # below, in one launch plus the `kv_indices` generation. Declared here and
     # nowhere else: that function reproduces this builder's rebuild only.
     supports_fused_mtp_glue = True
+
     # A prefill step pads to a token-graph bucket (`ForwardMode._pad_to_token_graph`,
     # `ModelRunner._record_tr_graphs`): `prepare_prefill` lays the step out at
     # `running_tokens`, the rows past the scheduled ones with slot -1 (written
@@ -1827,6 +2076,7 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         from aiter.dist.parallel_state import get_dp_group
 
         return get_dp_group().world_size > 1
+
     # The bucket a padded prefill is being laid out at, while `prepare_prefill`
     # runs; None otherwise.
     _token_graph_tokens: int | None = None
@@ -2222,7 +2472,10 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         if name not in st:
             st[name] = {
                 "gpu": torch.zeros(cap, dtype=dtype, device=self.device),
-                "cpu": [torch.empty(cap, dtype=dtype, pin_memory=True) for _ in range(self._STAGING_SLOTS)],
+                "cpu": [
+                    torch.empty(cap, dtype=dtype, pin_memory=True)
+                    for _ in range(self._STAGING_SLOTS)
+                ],
                 "ev": [None] * self._STAGING_SLOTS,
                 "next": 0,
             }
@@ -2257,8 +2510,20 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             return torch.as_tensor(values, dtype=torch.int64, device=self.device)
         return out
 
-    def _conv1d_metadata(self, query_start_loc, num_prefills: int):
-        """Return separate row and persistent program tables from host lengths."""
+    def _conv1d_metadata(
+        self,
+        query_start_loc,
+        num_prefills: int,
+        has_init_host: np.ndarray | None = None,
+    ):
+        """Return separate row and persistent program tables from host lengths.
+
+        Under ATOM_GDN_CONV_ROWS_V2 and ATOM_GDN_CONV_PACKED_META (with
+        `has_init_host`, the sequences' initial-state flags) the rows kernel's
+        table also goes up packed:
+        [programs, 8] int32 (sequence, chunk, first token, end token, read
+        slot, write slot, has-initial-state, 0), so a program reads every
+        scalar it needs in one round trip."""
         cu = self.model_runner.forward_vars["cu_seqlens_q"].np[: num_prefills + 1]
         lens = np.diff(cu).astype(np.int64)
         nums_dict = {}
@@ -2307,6 +2572,20 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
                 "batch_ptr": batch_ptr,
                 "token_chunk_offset_ptr": offset_ptr,
             }
+            if (
+                BLOCK_M == 8
+                and has_init_host is not None
+                and envs.ATOM_GDN_CONV_ROWS_V2
+                and envs.ATOM_GDN_CONV_PACKED_META
+            ):
+                packed = self._conv1d_packed_meta(
+                    cu, mlist, offsets, tot, has_init_host
+                )
+                prog_meta = self._stage_upload(
+                    "conv1d_meta_8", packed.reshape(-1), cap * 8, torch.int32
+                )
+                if prog_meta is not None:
+                    nums_dict[BLOCK_M]["prog_meta"] = prog_meta.view(-1, 8)
             if programs_max is not None:
                 nums_dict[BLOCK_M]["programs_max"] = programs_max
         return (
@@ -2314,6 +2593,25 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             nums_dict[8]["batch_ptr"],
             nums_dict[8]["token_chunk_offset_ptr"],
         )
+
+    def _conv1d_packed_meta(self, cu, mlist, offsets, tot, has_init_host):
+        """The rows kernel's [programs, 8] int32 table (pad programs: sequence
+        PAD_SLOT_ID, the rest 0)."""
+        n = len(cu) - 1
+        rows = len(mlist)
+        packed = np.zeros((rows, 8), dtype=np.int32)
+        packed[:, 0] = PAD_SLOT_ID
+        seq = mlist[:tot].astype(np.int64)
+        slot_out = self.non_spec_state_indices_tensor.np[:n]
+        slot_in = self.non_spec_state_indices_in_tensor.np[:n]
+        packed[:tot, 0] = seq
+        packed[:tot, 1] = offsets[:tot]
+        packed[:tot, 2] = cu[seq]
+        packed[:tot, 3] = cu[seq + 1]
+        packed[:tot, 4] = slot_in[seq]
+        packed[:tot, 5] = slot_out[seq]
+        packed[:tot, 6] = has_init_host[:n][seq]
+        return packed
 
     # Chunk index tables for the GDN prefill kernels (`prepare_chunk_indices`:
     # [(sequence, chunk-in-sequence)] per chunk, for the 16- and 64-token
@@ -2334,14 +2632,18 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         for chunk_size in self._CHUNK_INDEX_SIZES:
             counts = -(-lens // chunk_size)
             if len(counts):
-                prepare_max_chunks.prime(
-                    int(counts.max()), query_start_loc, chunk_size
-                )
+                prepare_max_chunks.prime(int(counts.max()), query_start_loc, chunk_size)
             total = int(counts.sum())
             flat = np.empty(2 * total, dtype=np.int64)
             flat[0::2] = np.repeat(np.arange(len(lens)), counts)
-            flat[1::2] = np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
-            cap = 2 * (self.model_runner.max_num_batched_tokens // chunk_size + self.model_runner.max_bs + 1)
+            flat[1::2] = np.arange(total) - np.repeat(
+                np.cumsum(counts) - counts, counts
+            )
+            cap = 2 * (
+                self.model_runner.max_num_batched_tokens // chunk_size
+                + self.model_runner.max_bs
+                + 1
+            )
             gpu = self._stage_upload(f"chunk_idx_{chunk_size}", flat, cap, torch.int64)
             if gpu is None:
                 return  # the kernels compute their own (with the sync)
@@ -2389,7 +2691,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         batch._gdn_checkpoint_found = found
         return bool(found) and len(found) > self._checkpoint_capacity()
 
-    def _attach_gdn_plan(self, batch, attn_metadata, gdn_metadata, running_tokens) -> None:
+    def _attach_gdn_plan(
+        self, batch, attn_metadata, gdn_metadata, running_tokens
+    ) -> None:
         """The `VarlenPlan` for this prefill's GDN kernels when the step runs
         under the token graph; None keeps the eager path."""
         gdn_metadata.varlen_plan = None
@@ -2431,7 +2735,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         offs_t = self._stage_upload("gdn_chunk_offsets", offs, n_max + 1, torch.int32)
         counts_t = self._stage_upload("gdn_counts", counts, 3, torch.int32)
         flags_t = self._stage_upload("gdn_has_h0", has_h0, n_max, torch.int32)
-        flags_b = self._stage_upload("gdn_has_h0_bool", has_h0.astype(np.bool_), n_max, torch.bool)
+        flags_b = self._stage_upload(
+            "gdn_has_h0_bool", has_h0.astype(np.bool_), n_max, torch.bool
+        )
         if offs_t is None or counts_t is None or flags_t is None or flags_b is None:
             return
         gdn_metadata.varlen_plan = VarlenPlan(
@@ -2464,7 +2770,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             geometry = self._psplit_geometry = dict(
                 q_per_kv=max(1, self.num_attention_heads // kv_heads),
                 kv_heads=kv_heads,
-                num_cus=torch.cuda.get_device_properties(self.device).multi_processor_count,
+                num_cus=torch.cuda.get_device_properties(
+                    self.device
+                ).multi_processor_count,
             )
         return geometry
 
@@ -2492,15 +2800,22 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         cap_rows = prefix_split.MAX_PARTIAL_ROWS + runner.max_num_batched_tokens
         staged = {}
         for name, cap in (
-            ("cu_q_a", cap_cu), ("cu_k_a", cap_cu), ("cu_q_b", cap_cu), ("cu_k_b", cap_cu),
-            ("q_rep", cap_rows), ("merge_rows", cap_rows),
+            ("cu_q_a", cap_cu),
+            ("cu_k_a", cap_cu),
+            ("cu_q_b", cap_cu),
+            ("cu_k_b", cap_cu),
+            ("q_rep", cap_rows),
+            ("merge_rows", cap_rows),
         ):
             t = self._stage_upload(f"psplit_{name}", plan[name], cap, torch.int32)
             if t is None:
                 return
             staged[name] = t
         attn_metadata.prefix_split = SimpleNamespace(
-            n_full=plan["n_full"], max_q=plan["max_q"], max_k_a=plan["max_k_a"], **staged
+            n_full=plan["n_full"],
+            max_q=plan["max_q"],
+            max_k_a=plan["max_k_a"],
+            **staged,
         )
 
     def _upload_prefill_mirrors(
@@ -2566,7 +2881,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
                 f"token-graph bucket of {tokens} rows exceeds the "
                 f"{runner.max_num_batched_tokens}-row token buffers"
             )
-        seq = Sequence([0] * tokens, block_size=runner.block_size, has_per_req_cache=True)
+        seq = Sequence(
+            [0] * tokens, block_size=runner.block_size, has_per_req_cache=True
+        )
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         if self._gdn_graph_prefill():
@@ -2609,9 +2926,29 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         running_tokens: int,
         max_seqlen_q: int,
     ) -> GDNAttentionMetadata:
-        attn_metadata, positions = super().prepare_decode(
-            batch, running_bs, running_tokens, max_seqlen_q
+        # ATOM_PROLOGUE_PACKED_H2D: with the fused prologue nothing on the GPU reads this
+        # build's uploads before `early_prologue`: collect them into one upload + scatter
+        early = getattr(self.model_runner.tokenID_processor, "early_fix", None)
+        packing = (
+            late_pack.enabled()
+            and early is not None
+            and early.fused
+            and not batch.is_dummy_run
+            and max_seqlen_q > 1
+            and self.use_spec_decode
+            and envs.ATOM_GDN_FUSED_DECODE_PAD
+            and (not late_pack.active() or late_pack.opened_early())
         )
+        if packing and not late_pack.active():
+            late_pack.begin(self.num_accepted_tokens.device)
+        try:
+            attn_metadata, positions = super().prepare_decode(
+                batch, running_bs, running_tokens, max_seqlen_q
+            )
+        except BaseException:
+            if packing and late_pack.active():
+                late_pack.flush()
+            raise
         # publish_cu_seqlens_q already filled and uploaded the padded prefix
         # before prepare_input_ids. Reuse it without rewriting a borrowed source.
         attn_metadata.cu_seqlens_q = self.model_runner.forward_vars["cu_seqlens_q"].gpu[
@@ -2619,10 +2956,30 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         ]
 
         # The common decode builder already filled the block-table source.
-        self._attach_gdn_decode_metadata(
-            batch, attn_metadata, prepare_block_tables=False
-        )
+        try:
+            self._attach_gdn_decode_metadata(
+                batch, attn_metadata, prepare_block_tables=False
+            )
+        finally:
+            if packing and late_pack.active():
+                late_pack.flush()
+        if self._fused_prologue():
+            from atom.model_ops.attentions.early_meta import early_prologue
+
+            early_prologue(self.model_runner.tokenID_processor.early_fix)
         return attn_metadata, positions
+
+    def _fused_prologue(self) -> bool:
+        """ATOM_HOSTNEXT_FUSED_PROLOGUE applies to this step: an early fix in
+        flight that asked for it, on the fused-pad spec-decode path."""
+        early = getattr(self.model_runner.tokenID_processor, "early_fix", None)
+        return (
+            early is not None
+            and early.fused
+            and early.attn is not None
+            and self.use_spec_decode
+            and envs.ATOM_GDN_FUSED_DECODE_PAD
+        )
 
     def prepare_mtp_decode(
         self,
