@@ -4246,14 +4246,26 @@ class ModelRunner:
         return fwd_output
 
     def _single_group(self) -> bool:
-        """One engine, one stage, no PCP / SP: the only deployment the early
-        output and the device verdict are written for. A DP group mirrors
-        dummy forwards, PP moves the drafter to the last stage, and PCP / SP
-        redo the draft inputs across ranks -- each keeps the original step."""
+        """One engine, one stage, no PCP / SP: the deployment the early output
+        is written for. A DP group mirrors dummy forwards, PP moves the drafter
+        to the last stage, and PCP / SP redo the draft inputs across ranks --
+        each keeps the original step. (The device verdict also runs under DP:
+        `_verdict_group`.)"""
         pc = self.config.parallel_config
+        return pc.data_parallel_size == 1 and self._verdict_group()
+
+    def _verdict_group(self) -> bool:
+        """The deployments the device verdict is written for: one engine, or a
+        DP-attention group. Under DP each rank verifies and shifts its own
+        requests; the group agrees only on widths (`ForwardMode.decide`), and
+        the shift reads the per-request spans, so a rank padded to the group's
+        bucket shifts its own rows and leaves the pad. A rank with nothing
+        scheduled runs a dummy step, which takes the verdict on time; the step
+        after it carries no request over the dummy, so it shifts nothing. Not
+        PP, which does not defer output, nor PCP / SP, whose ranks redo the
+        draft inputs across ranks."""
         return (
-            pc.data_parallel_size == 1
-            and self.config.pipeline_parallel_size == 1
+            self.config.pipeline_parallel_size == 1
             and get_pcp_world_size() == 1
             and not sp_is_enabled()
         )
@@ -4264,8 +4276,8 @@ class ModelRunner:
         this deferred block drafter's runner (DSpark: its proposer reads the
         step's positions on the device only), replayed from a whole-forward
         decode graph (whose grids do not read the host's lengths), no
-        micro-batches, one engine / stage / PCP group. The builder adds what
-        its metadata needs (`consumes_device_verdict`)."""
+        micro-batches, one engine or a DP-attention group (`_verdict_group`).
+        The builder adds what its metadata needs (`consumes_device_verdict`)."""
         tp = self.tokenID_processor
         return bool(
             tp.is_deferred_out
@@ -4279,7 +4291,7 @@ class ModelRunner:
             and not self._tr_hybrid_active()
             and tp.prev_batch is not None
             and tp.prev_spec_counts_gpu is not None
-            and self._single_group()
+            and self._verdict_group()
         )
 
     def _early_output_step(self, batch: ScheduledBatch) -> bool:

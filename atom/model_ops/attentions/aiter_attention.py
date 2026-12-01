@@ -1127,6 +1127,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             bs=scheduled_bs,
             running_bs=running_bs,
             max_q=max_seqlen_q,
+            max_bs=self.max_bs,
             page_size=self.model_runner.block_size,
             kv_block_size=self.block_size,
         )

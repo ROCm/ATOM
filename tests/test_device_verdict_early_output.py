@@ -4,15 +4,15 @@
 """A deferred DSpark decode's device verdict and early output.
 
 * The Aiter builder takes the previous verdict on the device only for its own
-  decode metadata on an eligible verify step; the shift it runs gives the
-  metadata the host builds from the verdict (GPU).
+  decode metadata on an eligible verify step; which steps are eligible (one
+  engine or a DP-attention group). The shift itself:
+  `tests/test_spec_decode_shift.py`.
 * Early output takes the previous step's ids, logprobs and drafts from the same
   FIFO entries, in the same order, as the late path."""
 
 from types import SimpleNamespace
 from unittest import mock
 
-import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -103,53 +103,85 @@ def test_early_output_reports_what_the_late_path_does(processor, early):
     assert ids == {5: (31,), 6: (41,)} and drafts == [[7, 8], [9, 10]]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_the_shift_gives_the_metadata_the_host_builds_from_the_verdict():
-    from atom.model_ops.attentions.token_layout.batch_ids import build_cu_seqlens
-    from atom.model_ops.attentions.token_layout.decode import decode_positions
-    from atom.model_ops.attentions.token_layout.slots import slot_mapping
-    from atom.model_ops.spec_decode_shift import shift_decode_metadata
+# ── which steps take the verdict on the device ──────────────────────────────
 
-    q, page, kv_block, running_bs, W = 8, 16, 16, 5, 128
-    reserved = np.array([300, 17, 1030, 40], dtype=np.int32)  # 4 scheduled rows
-    src = np.array([2, -1, 0, 1], dtype=np.int32)  # previous-batch rows
-    prev_rejected = np.array([3, 7, 5], dtype=np.int32)
-    r = np.where(src >= 0, prev_rejected[np.maximum(src, 0)], 0).astype(np.int32)
-    bs = len(reserved)
-    lengths = np.full(bs, q, dtype=np.int32)
-    cu = np.zeros(running_bs + 1, dtype=np.int32)
-    build_cu_seqlens(lengths, running_bs, out=cu)
-    tables = (
-        np.random.default_rng(0).integers(0, 9000, (running_bs, W)).astype(np.int32)
-    )
 
-    def host(ctx):
-        pos = decode_positions(ctx, lengths, cu)
-        slots = slot_mapping(pos, lengths, tables, page)
-        indptr = np.zeros(running_bs + 1, dtype=np.int32)
-        build_cu_seqlens(-(-ctx // kv_block), running_bs, out=indptr)
-        return ctx, pos, slots, indptr
+def _runner(m, monkeypatch, *, dp=4, pp=1, pcp=1, sp=False):
+    monkeypatch.setattr(m.runner, "get_pcp_world_size", lambda: pcp)
+    monkeypatch.setattr(m.runner, "sp_is_enabled", lambda: sp)
+    monkeypatch.setattr(m.runner, "get_kvconnector", lambda: None)
+    runner = object.__new__(m.runner.ModelRunner)
+    runner.config = SimpleNamespace(
+        pipeline_parallel_size=pp,
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+    )
+    runner.tokenID_processor = SimpleNamespace(
+        is_deferred_out=True, prev_batch=object(), prev_spec_counts_gpu=object()
+    )
+    runner.drafter = SimpleNamespace(is_block_drafter=True)
+    runner._tr_hybrid_active = lambda: False
+    return runner
 
-    want = host(reserved - r)
-    ctx, pos, slots, indptr = (
-        torch.from_numpy(np.array(x)).cuda() for x in host(reserved)
-    )
-    shift_decode_metadata(
-        decode_src=torch.from_numpy(src).cuda(),
-        rejected=torch.from_numpy(prev_rejected).cuda(),
-        cu_seqlens_q=torch.from_numpy(cu).cuda(),
-        block_tables=torch.from_numpy(tables).cuda(),
-        context_lens=ctx,
-        positions=pos,
-        slot_mapping=slots,
-        kv_indptr=indptr,
-        bs=bs,
-        running_bs=running_bs,
-        max_q=q,
-        page_size=page,
-        kv_block_size=kv_block,
-    )
-    for name, a, b in zip(
-        ("ctx", "positions", "slots", "kv_indptr"), want, (ctx, pos, slots, indptr)
-    ):
-        assert np.array_equal(np.asarray(a), b.cpu().numpy()), name
+
+def _decode(**kw):
+    batch = {
+        "is_dummy_run": False,
+        "total_seqs_num_prefill": 0,
+        "total_seqs_num_decode": 13,
+        "structured_requests": None,
+    }
+    batch.update(kw)
+    return SimpleNamespace(**batch)
+
+
+def _mode(**kw):
+    mode = {"use_cudagraph": True, "ubatch_slices": None}
+    mode.update(kw)
+    return SimpleNamespace(**mode)
+
+
+@pytest.mark.parametrize("dp", [1, 4])
+def test_a_dp_attention_decode_takes_the_verdict_on_the_device(m, monkeypatch, dp):
+    """Each DP rank shifts its own requests (`_verdict_group`)."""
+    runner = _runner(m, monkeypatch, dp=dp)
+    assert runner._device_verdict_eligible(_decode(), _mode())
+
+
+@pytest.mark.parametrize("kw", [{"pp": 2}, {"pcp": 2}, {"sp": True}])
+def test_pp_pcp_and_sp_take_it_on_time(m, monkeypatch, kw):
+    runner = _runner(m, monkeypatch, **kw)
+    assert not runner._device_verdict_eligible(_decode(), _mode())
+
+
+@pytest.mark.parametrize(
+    "batch_kw, mode_kw",
+    [
+        # a DP rank with nothing scheduled runs a dummy step
+        ({"is_dummy_run": True}, {}),
+        ({"total_seqs_num_decode": 0}, {}),
+        ({"total_seqs_num_prefill": 1}, {}),
+        ({"structured_requests": [object()]}, {}),
+        # an eager step (a DP peer prefills): host lengths reach a kernel
+        ({}, {"use_cudagraph": False}),
+        # TBO decode lays its metadata out per micro-batch
+        ({}, {"ubatch_slices": (object(), object())}),
+    ],
+)
+def test_other_steps_take_it_on_time(m, monkeypatch, batch_kw, mode_kw):
+    runner = _runner(m, monkeypatch)
+    assert not runner._device_verdict_eligible(_decode(**batch_kw), _mode(**mode_kw))
+
+
+def test_nothing_to_shift_by_takes_it_on_time(m, monkeypatch):
+    runner = _runner(m, monkeypatch)
+    runner.tokenID_processor.prev_batch = None  # a consumer's first decode
+    assert not runner._device_verdict_eligible(_decode(), _mode())
+    runner = _runner(m, monkeypatch)
+    runner.tokenID_processor.prev_spec_counts_gpu = None
+    assert not runner._device_verdict_eligible(_decode(), _mode())
+
+
+@pytest.mark.parametrize("dp, want", [(1, True), (4, False)])
+def test_early_output_stays_one_engine(m, monkeypatch, dp, want):
+    """Unchanged: the early output keeps `_single_group`."""
+    assert _runner(m, monkeypatch, dp=dp)._early_output_step(_decode()) is want
