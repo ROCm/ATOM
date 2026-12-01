@@ -243,6 +243,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # line, so D parses the body while P works. 0 = route answers 404 and the
     # router falls back to its serial relay.
     "ATOM_PD_LATE_KV": lambda: _flag_env("ATOM_PD_LATE_KV", "0"),
+    # Mooncake P/D, prefill (`kv_producer`): offer early handoff in
+    # /kv_transfer_info (`early_handoff`). The router asks for it per request
+    # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
+    # can receive chunked transfer (`chunked_receive`), so no D gets chunked
+    # metadata it cannot serve and no model needs a per-deployment opt-out.
+    # P then answers at DP dispatch with chunked-transfer metadata (line 1 of
+    # an NDJSON body) and ends the body when the prefill ends (line 2), so the
+    # router keeps P's load guard for the whole prefill. Default 0 (never
+    # offer: legacy relay for every pair); the ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE
+    # follow-up turns it on by default with its own GPU A/B.
+    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "0"),
+    # With early handoff: let an early request allocate its source before D's
+    # write request arrives when P's pool provably keeps room for every
+    # registered chunked request (see MooncakeConnectorScheduler.
+    # _may_allocate_before_d). 0 = always wait for D (the D-first gate); kept
+    # for A/B only.
+    "ATOM_PD_EARLY_HANDOFF_SPECULATIVE": lambda: _flag_env(
+        "ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "1"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -1460,6 +1479,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
+    # adaptive admit policy (off by default, "1" enables): while admission's
+    # own probe on every DP rank counts a fresh request into a free seq slot and
+    # fills target_fill of a prefill chunk (or the batch budget cannot take the
+    # next request), prefill is released at once, ahead of the interval and the
+    # adaptive rule. It ends when a rank cannot (or KV runs high) and re-arms
+    # once the group has no decode. A release whose forward also decodes (mixed
+    # batching) arms no interval, as no mixed forward does: intended.
+    "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
