@@ -3961,6 +3961,10 @@ class Config:
         pp_stage = _pp_stage_factor(self)
         if pp_stage is not None:
             factors.append(("pp", *pp_stage))
+            if envs.ATOM_PP_CUDAGRAPH and not self.enforce_eager:
+                # Aux hooks write resident storage in graph mode; never reload
+                # the eager hook's per-forward allocation from the same cache.
+                factors.append("pp_prefill_token_graph")
         # MiniMax-M3 indexer-only CP changes the FUSED QKV OUTPUT WIDTH: index_q
         # is this rank's one head under TP and all `sparse_num_index_heads` of
         # them under CP (minimax_m3/model.py, linear.py), so the traced graph and the
