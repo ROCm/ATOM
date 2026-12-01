@@ -918,6 +918,7 @@ class Scheduler:
             self.kv_connector,
             self.block_manager,
             first_decode_tokens=1 + self.mtp_k + decode_reach,
+            decode_reach_tokens=decode_reach,
         )
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
@@ -6129,7 +6130,7 @@ class PrefillScheduler:
     _METRICS_ROLE = "prefill"
     # Its KV blocks are the decode engine's, assigned per request.
     can_recompute_prompts = False
-    # P/D admission is decode-side Mooncake policy; this prefill side has none.
+    # P/D admission is decode-side consumer policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):

@@ -3694,6 +3694,22 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         the per-request state whole (`num_computed_blocks`)."""
         return not self.is_producer
 
+    @property
+    def supports_pd_admission(self) -> bool:
+        return not self.is_producer
+
+    def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
+        """First destination block a P/D receive writes: the local prefix hit.
+
+        The same blocks `update_state_after_alloc` sends as
+        `num_computed_blocks` and the worker skips (`_kept_prefix_blocks`);
+        the state slot arrives whole and is no page. None for any other load.
+        """
+        params = seq.kv_transfer_params or {}
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return None
+        return min(max(0, num_cached_blocks), num_blocks)
+
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
 

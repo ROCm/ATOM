@@ -113,6 +113,8 @@ class SizedSeq(SimpleNamespace):
     max_tokens = 64
     num_completion_tokens = 0
     num_tokens = None
+    # No local hit: `commit` re-measures the receive from the hit kept.
+    num_cached_tokens = 0
 
     def __len__(self):
         return len(self.block_table) if self.num_tokens is None else self.num_tokens
@@ -124,6 +126,7 @@ def standalone(max_bytes, *, reserve_tokens=None, free_blocks=0):
     block_manager = SimpleNamespace(
         num_pool_blocks=lambda tokens: tokens,
         draft_lookahead_blocks=lambda tokens: 0,
+        hash_block_size=1,
         kv=SimpleNamespace(lookup=lambda h: -1, num_free=free_blocks),
     )
     return PdAdmissionController(
