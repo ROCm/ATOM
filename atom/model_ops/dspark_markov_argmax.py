@@ -686,6 +686,10 @@ def _markov_block_atomic(
             .view(torch.int64)
             .view(-1)
         )
+        # A one-rank group's all_gather hands back its input: the next launch's
+        # tile 0 would then reset the words its other tiles still read.
+        if gathered.data_ptr() == mine.data_ptr():
+            gathered = gathered.clone()
     block_row = min(1024, triton.next_power_of_2(num_rows))
     _markov_last_atomic[(triton.cdiv(num_rows, block_row),)](
         gathered, packed[num_draft - 1, :num_rows], out[:, num_draft - 1],

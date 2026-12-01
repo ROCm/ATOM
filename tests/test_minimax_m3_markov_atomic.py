@@ -163,23 +163,29 @@ def test_signed_zero_ties_pick_the_lowest_id():
     )
 
 
-def test_sharded_head_dispatch_layout(monkeypatch):
-    """`_head_and_sample_sharded` end to end on a one-rank group whose
-    all_gather is a copy: the [bs, 2] float32 view of the packed words
-    and the int64 view back must round-trip to the whole-vocab ids."""
+# aiter's one-rank all_gather returns its input; a copy is the other shape.
+@pytest.mark.parametrize("returns_input", [True, False], ids=["aliased", "copied"])
+def test_sharded_head_dispatch_layout(monkeypatch, returns_input):
+    """`_head_and_sample_sharded` end to end on a one-rank group: the [bs, 2]
+    float32 view of the packed words and the int64 view back must round-trip
+    to the whole-vocab ids, also when the all-gather hands back its input
+    (the next launch resets the words its other tiles read)."""
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
 
     dev = torch.device("cuda")
-    bs, vs = 7, 4096
+    # More V tiles than the GPU runs at once, so some start after tile 0 of
+    # the same launch has reset the previous position's word.
+    bs, vs = 7, W * VS
     w1 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     w2 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     base = (torch.randn(bs, T, vs, device=dev) * 2).to(torch.bfloat16)
     anchors = torch.randint(0, vs, (bs,), device=dev, dtype=torch.int32)
 
     group = SimpleNamespace(
-        world_size=1, all_gather=lambda x, dim, use_custom: x.clone()
+        world_size=1,
+        all_gather=lambda x, dim, use_custom: x if returns_input else x.clone(),
     )
     monkeypatch.setattr(mod, "get_tp_group", lambda: group)
     monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
