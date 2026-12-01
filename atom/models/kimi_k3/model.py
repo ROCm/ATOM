@@ -86,8 +86,10 @@ from atom.utils.tbo.ubatching import tbo_active
 
 # TP8/gfx950 Kimi-K3.1-Pro at C1: 4K was the lowest tested prefill with
 # lower first-choices-chunk TTFT (4K/8K/12K/16K tested). Below 4K is unmeasured;
-# this floor does not locate the exact crossover.
+# this floor does not locate the exact crossover. Other TP widths are
+# unmeasured and stay replicated.
 _MOE_ROW_SHARD_MIN_TOKENS = 4096
+_MOE_ROW_SHARD_TP_SIZE = 8
 
 
 def _text_config(config):
@@ -470,7 +472,7 @@ class KimiSparseMoeBlock(nn.Module):
         self.row_shardable = (
             self.use_latent_moe
             and self.shared_experts is not None
-            and self.tp_size == 8
+            and self.tp_size == _MOE_ROW_SHARD_TP_SIZE
             and not tbo_enabled
         )
         if self._use_dual_stream:
