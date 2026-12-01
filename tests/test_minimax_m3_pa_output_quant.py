@@ -232,7 +232,7 @@ def test_saturated_cached_sparse_prefill_plans_at_the_default_cap(
 
     ba, sparse_attn = m.base_attention, m.sparse_attn
     caps, budget_shapes = [], []
-    monkeypatch.setattr(gluon, "get_recommended_splits", lambda n, h: 8)
+    monkeypatch.setattr(gluon, "get_recommended_splits", lambda n, h, **kw: 8)
     monkeypatch.setattr(sparse_attn, "_sparse_pa_ran_on_asm", lambda *a: False)
     monkeypatch.setattr(sparse_attn, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(
