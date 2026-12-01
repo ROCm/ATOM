@@ -41,6 +41,13 @@ def _swiglu_oai_kernel(
     has_limit: tl.constexpr,
     block_i: tl.constexpr,
 ):
+    # FP32 math, as eager Triton types these Python floats. Inductor types them
+    # FP64 when the kernel runs inside a compiled model, which would promote the
+    # whole activation to FP64 there and round it to BF16 differently.
+    alpha = tl.cast(alpha, tl.float32)
+    beta = tl.cast(beta, tl.float32)
+    limit = tl.cast(limit, tl.float32)
+
     row = tl.program_id(0)
     tile = tl.program_id(1)
     cols = tile * block_i + tl.arange(0, block_i)

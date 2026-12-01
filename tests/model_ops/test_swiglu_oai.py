@@ -90,6 +90,27 @@ def test_dense_swiglu_mxfp8_is_bitwise_split_group32_quant(rows: int) -> None:
     _assert_bitwise_mxfp8(actual, expected)
 
 
+def test_swiglu_split_keeps_fp32_math_under_torch_compile() -> None:
+    """Inductor passes a user Triton kernel's Python float arguments as FP64
+    (eager Triton: FP32). The split kernel still computes in FP32, so inside a
+    compiled model it writes the eager bytes, and the fused kernel's bytes
+    equal its quantization there too. 3M values: FP64 math moved about 60 of
+    them by one BF16 ulp."""
+    from atom.model_ops.blockscale import quantize_fp8
+    from atom.model_ops.swiglu_oai import swiglu_oai_split, swiglu_oai_split_mxfp8
+
+    def split(gate_up: torch.Tensor) -> torch.Tensor:
+        return swiglu_oai_split(gate_up, alpha=1.702, beta=1.0, limit=7.0)
+
+    torch.manual_seed(0)
+    gate_up = (torch.randn(4096, 2 * 768, device="cuda") * 3).to(torch.bfloat16)
+    compiled = torch.compile(split, dynamic=True)(gate_up)
+    assert torch.equal(compiled.view(torch.int16), split(gate_up).view(torch.int16))
+    _assert_bitwise_mxfp8(
+        swiglu_oai_split_mxfp8(gate_up, 1.702, 1.0, 7.0), quantize_fp8(compiled)
+    )
+
+
 def test_swiglu_mxfp8_cuda_graph_replay_is_bitwise() -> None:
     from atom.model_ops.blockscale import quantize_fp8
     from atom.model_ops.swiglu_oai import swiglu_oai_split, swiglu_oai_split_mxfp8
