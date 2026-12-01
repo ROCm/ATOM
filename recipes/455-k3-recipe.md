@@ -2,8 +2,9 @@
 
 > [!NOTE]
 > **12-01: run as a 1P1D on four Helios trays (e15-05 / 06 / 07 / 09).**
-> - Image `rocm/fw-bringup:gfx1250-atom-k3-20261126`. Code: ATOM / aiter `k3-455-dev` plus the open PRs listed under
->   [Software](#software). The runs used the branches `zejun/k3-455-dev` of both repos, which hold the same code.
+> - Image `rocm/fw-bringup:gfx1250-atom-k3-20261126`. Code: ATOM / aiter `k3-455-dev`; the PRs listed under
+>   [Software](#software) have since landed there. The runs used the branches `zejun/k3-455-dev` of both repos, which
+>   held the same code.
 > - **P's FP8 prefill attention is ASM in this version** (`P_PREFILL_ATTN=asm`, the default below). The FlyDSL path is
 >   faster, but on `k3-455-dev` as of 12-01 a prefill that hits a cached prefix comes out wrong (LLM-Booster #273). The
 >   agentic benchmark hits one on almost every turn, so DSpark acceptance fell to 5% and c1024 to 521 tok/s/GPU.
@@ -29,7 +30,16 @@ mode). The router is atomesh in PD mode.
 Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Benchmark](#benchmark-mlperf-endpoints-agentic).
 - Iteration budgets: c1024 6×613, c192 2×613.
 - tok/s/GPU = `system_tps` / 16. kW is the measured GPU package power, not provisioned power.
-- Code: ATOM `6d7b14c2a`, aiter `d03870f19`, ASM prefill, DSpark k=4 at c1024 and k=6 at c192.
+- Code (all four trays alike):
+  - ATOM `6d7b14c2a`, on `k3-455-dev`. R9c also had `lossless_block_verify` on the K3 draft through a local env gate;
+    it is now on `k3-455-dev` as a class flag (#4046).
+  - aiter `17ee18a80`, on `k3-455-dev`, with ROCm/aiter#8778 @ `ea7a5d83` cherry-picked on top: the local commit
+    `d03870f19`, which is not on GitHub. `k3-455-dev` has since gained ROCm/aiter#8978 (a later revision of the same
+    TP1 a8w8 GEMM work, with c997's GEMM and exact-M tuning) and #8993 (FlyDSL FP8 prefill FMHA, not on the ASM path).
+    These numbers were not rerun on it.
+  - ASM prefill.
+- DSpark k=4 at c1024. At c192: k=6 in R5b, then k=7 with lossless sampling on D in R9c. R5b and R9c ran D at gpu-mem
+  0.92, against the script's 0.93.
 - The **false** rows ran `stop_issuing_on_first_user_complete: false` and stopped the client once every turn of the
   performance window had completed. Their performance numbers are those of an official false run, but they have no
   inline-accuracy tail. The **true** rows read a few percent high (see the Benchmark notes).
@@ -97,13 +107,15 @@ GSM8K 5-shot through the router: 0.966–0.968.
 
 - **Image:** `rocm/fw-bringup:gfx1250-atom-k3-20261126` (aiter and ATOM at ROCm `k3-455-dev`: aiter 8dc36011 with the
   MegaMoE S1F fix #8189 + #8483 and the MLA PS1 work #8736; ATOM 9b6bb9d2 with the PD code; mori 695d4c03; FlyDSL 0.5.3).
-- **Code: `k3-455-dev` of ATOM and aiter, plus three open PRs.** `k3-455-dev` has gyu's P prefill stack since 11-30
-  (ATOM#3972 / #3973 / #3974, aiter#8902 / #8903 / #8904). On top:
+- **Code: `k3-455-dev` of ATOM and aiter.** `k3-455-dev` has gyu's P prefill stack since 11-30
+  (ATOM#3972 / #3973 / #3974, aiter#8902 / #8903 / #8904). The e15 runs added three PRs that were open then; all three
+  landed on `k3-455-dev` on 12-01:
   - ROCm/ATOM#3948: the PP mailbox, in the tray over HIP IPC and across the trays over the UALink fabric (`P_MAILBOX`).
     Without it the `ATOM_PP_MAILBOX*` variables are ignored and every PP hop runs on NCCL (#813: P bubble 37.6% ->
     15.3% with it).
   - ROCm/aiter#8978: ROCm/aiter#8778 @ ea7a5d83 on `k3-455-dev` (K3 TP1 a8w8 GEMM: N tail, underfilled tiles, aligned
-    A-scale loads, retuned rows).
+    A-scale loads, retuned rows). It landed as a later revision, with c997's GEMM and exact-M tuning; the E17 runs
+    carried ea7a5d83.
   - ROCm/ATOM#4021: test only (the attn_res compat test's `gluon.jit` stub).
   - The runs used `zejun/k3-455-dev` of both repos (ATOM `f278335e3`, aiter `627e1ebd7`): the image's `k3-455-dev`
     plus the same commits, before they landed upstream.
