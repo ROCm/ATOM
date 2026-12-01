@@ -14,10 +14,15 @@ Each name is one of:
 - ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
   (``write_step_meta`` / ``write_draft_step_meta``), the input ids / anchors, the cache pool;
 - ``STATE``: owned by the runner, kept across steps, never cleared by the host after construction: the draft
-  distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``).
+  distribution the step's prob drafter kept for the next step's verification (``qlog`` / ``qids``);
+- ``VALUE``: (a layer row) a number, not a pointer: flags, ring starts, capacities, strides (``StepTables``).
+
+Every WEIGHT pointer the runner binds lies in a parameter / buffer of the model (read in place), or in a tensor derived
+from them through ``StepTables.reg`` (rebuilt after a weight sync) or registered there as a constant -- checked at bind
+(``StepTables._check_weights``).
 """
 
-SCRATCH, PEER, WEIGHT, STEP, STATE = "scratch", "peer", "weight", "step", "state"
+SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = "scratch", "peer", "weight", "step", "state", "value"
 
 T_MAX = 48  # target rows: 8 requests x (5 drafts + 1)
 TD_MAX = 40  # draft rows: 8 requests x 5
@@ -104,6 +109,9 @@ FPTRS_ROLE = {
     "engs": SCRATCH,
     "engkv": SCRATCH,
     "engpart": SCRATCH,
+    "mroute": SCRATCH,  # a fixed route table (build moe_ids="mroute": the fixture's Zipf routing); unused by the server
+    "mchist": SCRATCH,  # the multi-CTA selection's radix histograms / position counters (step.MC_BYTES, zeroed a step)
+    "englook": SCRATCH,  # (englook) the entry's Engram lookup inputs: engram.LW int64 a slot (runner._englook, once)
 }
 
 # fp table, after FPTRS (ATAB): the attention's
@@ -166,7 +174,14 @@ TPTRS_ROLE = {
     "dlog": SCRATCH,
     "mw1": WEIGHT,
     "mw2": WEIGHT,  # the Markov sampler's
-    "mids": SCRATCH,  # draft tokens out -> ``draft_ids``
+    "mids": SCRATCH,  # draft tokens out (the next step's dids)
+    "mids64": SCRATCH,  # the same as int64 -> ``draft_ids`` (no widening launch after the draft)
+    # the verify's Engram commit and first positions (prep writes it, the target's verify reads it: ``kernels.prep``)
+    "tcom": SCRATCH,
+    # the verify's outputs for the host, a 2-slot pair (sample.OUT_SLOT_BYTES / VER_SLOT_BYTES): ``verify_outputs``
+    "outsl": SCRATCH,
+    # the same pair in pinned host memory (the runner allocates it): the host reads the verify's outputs there, no D2H
+    "outh": SCRATCH,
     "memb": SCRATCH,
     "mbest": SCRATCH,
     # each target row's sampling [T][8] (invT, top_p, seed, greedy | invTd, hasq, qsrc, seed_acc) -> ``runner._sampling``
@@ -202,13 +217,40 @@ CTPTRS_ROLE = {
     "kvw": STEP,  # the context rows' ring rows (the accepted target positions)
     "ring": STEP,  # cache.pool
     "roff": STEP,  # the draft stages' ring starts (geometry.window(layer).ring_start)
+    # (FP4 KV) the draft stages' window ring planes, E4M3 data and E8M0 scales (cache.ring_view): 0 on a BF16 pool
+    "wd0": STEP,
+    "wd1": STEP,
+    "wd2": STEP,
+    "ws0": STEP,
+    "ws1": STEP,
+    "ws2": STEP,
 }
 
 
-# the scorer's row width: the widest index bound a step may have (2 selection levels: <= 8192 x 16 rows; 64K tokens of
-# context at compression 1 -- b09-2 Agentic first turns are ~30K tokens)
-ILW = 65536
-BCOLS = 4096  # block-table columns a request (16-token pages: 64K tokens)
+# a layer row (step.LKEYS)
+LKEYS_ROLE = {
+    **{k: WEIGHT for k in (
+        # attention, FFN front, the next layer's attention front (weights.layer)
+        "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hbs nw gate gatef gbias afnh afnl ahsc ahbs anw "
+        # routed experts (in place) and the shared expert plane (weights.planes)
+        "mw13 ms13 mw2 ms2 shplane "
+        # a selecting layer's indexer query / weights, its compressor; an Engram row's kv projection and gate
+        "iqw iqws iww cwkv cnw cape cwk cknw engw engws enggw"
+    ).split()},
+    **{k: STEP for k in (
+        "rcos rsin ksel knsel cplan wplan slots btab ibat ibound iplane iscale cplane ckv cscore kwd kws kmd kms"
+    ).split()},
+    **{k: SCRATCH for k in "ilog isel irow ibmax icand engemb".split()},
+    **{k: VALUE for k in "kring lflags ccap wcap cmain crpp cprow cstate bstride irpp ilw imain".split()},
+}
+
+# the scorer's row width: the widest index bound a step may have -- 512K tokens at compression 1 (AgentX trajectories
+# run 314K-400K, gfx950 serves them at max-model-len 409600). A runtime stride only (the layer table's ilw / bstride):
+# the kernel's code is the same for any capacity, a step's work follows its own bound. Past 8192 x 16 rows layer 20's
+# top-512 takes a third tree level, past 8 x 8192 x 4 rows its top-2048 blocks too (topk.selection_levels); the tree
+# holds 1M (index_plan.NLMAX).
+ILW = 524288
+BCOLS = ILW // 16  # block-table columns a request (16-token pages)
 
 
 def scratch_bytes(K, nlt: int) -> dict[str, int]:
@@ -220,6 +262,11 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
     T, H = T_MAX, FS.H
     QV = S.smem_layout(T)["QV"]
     G = FS.NG * FS.CL * FS.TG
+    IP = M.TK
+    level_stride = max(
+        -(-ILW // IP.SEG) * IP.KSEL,
+        -(-(ILW // 8) // IP.SEG) * IP.KBLK,
+    )
     return {
         # attention
         "sel": T * 640 * 4,
@@ -285,7 +332,8 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         # the selection tree (M.IDX_LEVELS levels): a level's lists of (value, index) pairs a row, a level-0 list per
         # 8192 index rows of the bound (ILW), k a list -- 2048 for layer 20's candidate blocks (topk "blk": also
         # its dummy-row store, row T, lands there), 512 otherwise
-        "ilvl": M.IDX_LEVELS * (T + 1) * (-(-ILW // 8192) * 2048) * 8 + 64,
+        # (x 2: layer 20's top-512 and top-2048 block trees run side by side, the block lists past topk.NLMAX levels)
+        "ilvl": 2 * max(M.IDX_LEVELS, M.TK.NLMAX) * (T + 1) * level_stride * 8 + 64,
         "aux8": T * 15360,
         "auxs": T * 480,
         "dR": T * 4 * H * 2,
@@ -295,8 +343,11 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dcomb": T * 64,
         "eng8": T * 6144,
         "engs": T * 192,
-        "engkv": T * 25600 * 2,
+        "engkv": 2 * T * 25600 * 2,   # (engentry) a slot an Engram layer
         "engpart": 768 * 16 * 4,
+        "mroute": T * FS.TOPK * 4,
+        "mchist": M.MC_BYTES,
+        "englook": 2 * 64 * 8,
         # step tail
         "xh": T * HF.HID * 2,
         "logits": T * HF.VR * 4,
@@ -312,6 +363,10 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "dh": T * HF.HID * 2,
         "dlog": T * HF.VR * 4,
         "mids": TD_MAX * 4,
+        "mids64": TD_MAX * 8,
+        "tcom": (32 + 256) * 8,
+        "outsl": 2 * 8 * 6 * 4 + 2 * 3 * 8 * 4,
+        "outh": 2 * 8 * 6 * 4 + 2 * 3 * 8 * 4,  # (the runner replaces it with pinned host memory)  # sample.COM_*: the commit words, then the target launch's CTA exit stamps
         "memb": TD_MAX * 256 * 2,
         "mbest": TD_MAX * 8,
         # context KV
@@ -322,7 +377,6 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "kvp": 3 * T * 512 * 2,
         # handoff counters, stamps
         "cnt": (nlt * M.LCB // 4 + 64) * 4 + 1024,
-        "st": 256 * 32 * 8,
     }
 
 
@@ -333,4 +387,5 @@ def check_catalog(K) -> list[str]:
     miss += [f"ATAB {n}" for n in M.ATAB if n not in ATAB_ROLE]
     miss += [f"TPTRS {n}" for n in ST.TPTRS if n not in TPTRS_ROLE]
     miss += [f"CTPTRS {n}" for n in CX.CTPTRS if n not in CTPTRS_ROLE]
+    miss += [f"LKEYS {n}" for n in M.LKEYS if n not in LKEYS_ROLE]
     return miss

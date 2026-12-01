@@ -12,6 +12,9 @@ metadata, input ids, the cache pool, the RoPE rows) get owned, graph-static buff
 fills before each launch; the cache pool itself is bound with ``bind_pool``. The indexer / compressor keys of a layer row
 point at a zero buffer until their binding (lflags 0: those layer bodies off)."""
 
+import logging
+import time
+
 import torch
 
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
@@ -19,6 +22,9 @@ from atom.models.deepseek_v41.mono.gfx1250.weights import draft as draft_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import layer as layer_weights
 from atom.models.deepseek_v41.mono.gfx1250.weights import planes
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.models.deepseek_v41.mono.gfx1250.derived import Derived, StorageIndex
+
+logger = logging.getLogger("atom")
 
 NL, NDR = 40, 3
 CTX_TAP_AT = (
@@ -38,13 +44,15 @@ class StepTables:
         M, ST, CX = K["step"], K["tail"], K["draft_ctx"]
         dev = next(iter(scratch.values())).device
         self.keep = []
+        # every tensor derived from the weights is made through it (rebuilt in place after a weight sync: ``refresh``)
+        self.reg = reg = Derived()
         target = [_find(model, f"layers.{i}") for i in range(NL)]
         stages = [_find(drafter.model, f"mtp.{j}") for j in range(NDR)]
         target_base = _base(model)
         self.target_blocks, self.draft_blocks = target, stages
         self._geom_key = None
         dmodel = drafter.model
-        self.dummy = torch.zeros(1 << 20, dtype=torch.uint8, device=dev)
+        self.dummy = reg.const("dummy", torch.zeros(1 << 20, dtype=torch.uint8, device=dev))
         # STEP buffers (filled a step): sized for the widest step
         z32 = lambda n, fill=0: torch.full((n,), fill, dtype=torch.int32, device=dev)
         self.step = {
@@ -89,7 +97,7 @@ class StepTables:
             "engw",
             "engws",
             "enggw",
-            "engemb",
+            "engemb",  # (the in-layer kv's input: unused, its rows run in the entry -- a dummy pointer)
             "ibat",
             "kring",
             "ccap",
@@ -103,6 +111,11 @@ class StepTables:
             "imain",
             "lflags",
             "cstate",
+            # (FP4 KV) the layer's window ring planes and its kv owner's main pool planes: 0 on a BF16 pool
+            "kwd",
+            "kws",
+            "kmd",
+            "kms",
         }
         if self.idx:
             self.step.update(
@@ -114,6 +127,12 @@ class StepTables:
             self.selecting = [
                 i for i in range(NL) if target[i].attn.indexer is not None
             ]
+            # (select_mf) the FULL layers' anchored-selection slots: Ly // 6, distinct and < topk.MF_SLOTS
+            full = [i for i in self.selecting if target[i].attn.spec.candidate_source is None
+                    and not target[i].attn.spec.produces_candidates]
+            cand = [i for i in self.selecting if target[i].attn.spec.produces_candidates]
+            assert sorted(i // 6 for i in full + cand) == list(range(len(full) + len(cand))), (full, cand)
+            assert len(full) + len(cand) <= M.TK.MF_SLOTS, (full, cand)
             self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
             self.irow = {i: z32((T + 1) * 512) for i in self.selecting}
             self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
@@ -124,17 +143,17 @@ class StepTables:
             self.idx_w = {}
             for i in self.selecting:
                 ix = target[i].attn.indexer
-                w = layer_weights.checkpoint_weight(ix.wq_b)
-                if tuple(w.shape) != (4096, 1280) or tuple(
+                if tuple(ix.wq_b.weight.shape) != (4096, 1280) or tuple(
                     ix.wq_b.weight_scale.shape
                 ) != (128, 40):
                     raise MonoUnsupported(
-                        f"layer {i} indexer wq_b {tuple(w.shape)} / {tuple(ix.wq_b.weight_scale.shape)}"
+                        f"layer {i} indexer wq_b {tuple(ix.wq_b.weight.shape)} / {tuple(ix.wq_b.weight_scale.shape)}"
                     )
+                w = layer_weights.checkpoint_weight(ix.wq_b, reg, f"L{i}.iqw")
                 self.idx_w[i] = {
                     "iqw": w.contiguous(),
                     "iqws": ix.wq_b.weight_scale.data.view(torch.uint8).contiguous(),
-                    "iww": ix.weights_proj.weight.data.to(torch.bfloat16).contiguous(),
+                    "iww": layer_weights.as_dtype(reg, f"L{i}.iww", ix.weights_proj.weight, torch.bfloat16),
                 }
             self.keep.append(self.idx_w)
             # the same layers' compressor -- this step's compressed main KV row, index row and ring entries, which the
@@ -162,63 +181,67 @@ class StepTables:
                         raise MonoUnsupported(
                             f"layer {i} compressor wkv_gate {tuple(cw.shape)} {cw.dtype}"
                         )
-                    ape = torch.zeros(
-                        2, 512, dtype=torch.float32, device=dev
+                    ape = reg.derive(
+                        f"L{i}.cape",
+                        _pad_rows,
+                        cmp_.ape,
+                        out=torch.empty(2, 512, dtype=torch.float32, device=dev),
                     )  # (stage_crow reads 2 x 512: ratio 1 too)
-                    ape[: cmp_.ape.shape[0]].copy_(cmp_.ape)
+                    bf16 = torch.bfloat16
                     self.comp_w[i] = {
                         "cwkv": cw.contiguous(),
-                        "cnw": cmp_.norm.weight.data.to(torch.bfloat16).contiguous(),
+                        "cnw": layer_weights.as_dtype(reg, f"L{i}.cnw", cmp_.norm.weight, bf16),
                         "cape": ape,
-                        "cwk": ix.wk.weight.data.to(torch.bfloat16).contiguous(),
-                        "cknw": ix.k_norm.weight.data.to(torch.bfloat16).contiguous(),
+                        "cwk": layer_weights.as_dtype(reg, f"L{i}.cwk", ix.wk.weight, bf16),
+                        "cknw": layer_weights.as_dtype(reg, f"L{i}.cknw", ix.k_norm.weight, bf16),
                     }
                 self.keep.append(self.comp_w)
         self.specs = [target[i].attn.spec for i in range(NL)]
-        # Engram (layers k with an EngramOp): row k - 1 (lflags bit 7) quantizes this step's embedding rows and projects
-        # them (kv = emb . wkv^T); layer k's attention front gates the value into R'. The runner copies the staged
-        # embedding rows into engemb[k] each step.
+        # Engram (layers k with an EngramOp): row k - 1 (lflags bit 7) carries layer k's wkv / gate weights; the target
+        # entry looks the step's rows up and projects them (kv = rows . wkv^T, step.ENG_ROWS); layer k's attention front
+        # gates the value into R'.
         self.engram = {}
         for k in range(1, NL):
             op = getattr(target[k], "engram", None)
             if op is None:
                 continue
-            w = planes.checkpoint_weight(op.wkv)
             ws = op.wkv.weight_scale.data.view(torch.uint8)
             if (
-                tuple(w.shape) != (ENG_N, ENG_W)
+                tuple(op.wkv.weight.shape) != (ENG_N, ENG_W)
                 or tuple(ws.shape) != (ENG_N // 32, ENG_W // 32)
                 or op.gate_weight is None
                 or tuple(op.gate_weight.shape) != (4, 5120)
             ):
                 raise MonoUnsupported(
-                    f"layer {k} engram wkv {tuple(w.shape)} / {tuple(ws.shape)}"
+                    f"layer {k} engram wkv {tuple(op.wkv.weight.shape)} / {tuple(ws.shape)}"
                 )
             self.engram[k] = {
-                "engw": w.contiguous(),
+                "engw": planes.checkpoint_weight(op.wkv, reg, f"L{k}.engw").contiguous(),
                 "engws": ws.contiguous(),
-                "enggw": op.gate_weight.float().contiguous(),
-                "engemb": torch.zeros(T, ENG_W, dtype=torch.bfloat16, device=dev),
+                "enggw": layer_weights.as_dtype(reg, f"L{k}.enggw", op.gate_weight, torch.float32),
             }
         self.keep.append(self.engram)
+        if self.engram and sorted(self.engram) != [1, 14]:
+            # the kernel's Engram kv runs in the target entry for the rows before layers 1 and 14 (step.ENG_ROWS)
+            raise MonoUnsupported(f"Engram layers {sorted(self.engram)} (the step kernel's: [1, 14])")
         # the layer rows' weights
         rows = []
         for i in range(NL):
             nxt = target[i + 1] if i + 1 < NL else None
             rows.append(
                 layer_weights.layer_row(
-                    target[i], nxt, None if nxt is not None else target_base.norm
+                    target[i], reg, f"L{i}", nxt, None if nxt is not None else target_base.norm
                 )
             )
         for j in range(NDR):
             nxt = stages[j + 1] if j + 1 < NDR else None
             rows.append(
                 layer_weights.layer_row(
-                    stages[j], nxt, None if nxt is not None else dmodel.mtp[-1].norm
+                    stages[j], reg, f"D{j}", nxt, None if nxt is not None else dmodel.mtp[-1].norm
                 )
             )
         entry = layer_weights.attention_front(
-            stages[0]
+            reg, "Dentry", stages[0]
         )  # the draft entry's row: draft stage 0's attention front
         self.keep += rows + [entry]
         # each layer's RoPE cache (ROPE_POS: bf16 [pos][32], row = rpos): the window one for ratio 0, else the global one;
@@ -235,11 +258,11 @@ class StepTables:
         mpl = [planes.routed_experts(target[i].ffn.experts) for i in range(NL)] + [
             planes.routed_experts(stages[j].ffn.experts) for j in range(NDR)
         ]
-        shp = [planes.pack_shared(target[i].ffn.shared_experts) for i in range(NL)] + [
-            planes.pack_shared(stages[j].ffn.shared_experts) for j in range(NDR)
+        shp = [planes.pack_shared(target[i].ffn.shared_experts, reg, f"L{i}.shplane") for i in range(NL)] + [
+            planes.pack_shared(stages[j].ffn.shared_experts, reg, f"D{j}.shplane") for j in range(NDR)
         ]
         self.keep += shp
-        dw = draft_weights.bind(target_base, dmodel, tp_group)
+        dw = draft_weights.bind(target_base, dmodel, tp_group, reg)
         self.keep.append(dw)
         # fp: FPTRS, ATAB
         src = dict(scratch)
@@ -285,6 +308,8 @@ class StepTables:
                 }
             )
         self.ctx_src = ctx
+        # (FP4 KV) the draft stages' window ring planes (data, scale): addresses, 0 on a BF16 pool (set_geometry)
+        self.ctx_ring = {f"{p}{j}": 0 for p in ("wd", "ws") for j in range(NDR)}
         self.ctxtab = torch.zeros(len(CX.CTPTRS), dtype=torch.int64, device=dev)
         src["ctxtab"] = self.ctxtab
         tsrc = dict(scratch)
@@ -302,7 +327,7 @@ class StepTables:
         miss += [
             k for k in M.ATAB if k not in src and not k.startswith("recv") and k != "kv"
         ]
-        miss += [k for k in CX.CTPTRS if k not in ctx and k != "ring"]
+        miss += [k for k in CX.CTPTRS if k not in ctx and k != "ring" and k not in self.ctx_ring]
         if miss:
             raise MonoUnsupported(f"step tables: no buffer for {miss[:6]}")
         self.src, self.tsrc = src, tsrc
@@ -310,7 +335,7 @@ class StepTables:
             self._row(M, rows[Ly], mpl[Ly], shp[Ly], Ly) for Ly in range(NL + NDR)
         ] + [self._row(M, {**rows[NL], **entry}, mpl[NL], shp[NL], NL + NDR)]
         # the target entry's row (NL + NDR + 1): layer 0's attention front (TARGET_ENTRY)
-        tentry = layer_weights.attention_front(target[0])
+        tentry = layer_weights.attention_front(reg, "Tentry", target[0])
         self.keep.append(tentry)
         self.rows.append(
             self._row(M, {**rows[0], **tentry}, mpl[0], shp[0], NL + NDR + 1)
@@ -326,6 +351,97 @@ class StepTables:
             [tsrc[k].data_ptr() for k in ST.TPTRS], dtype=torch.int64, device=dev
         )
         self._fill()
+        # every weight pointer handed to the kernel: read in place, a registered derivation or a constant
+        self._modules = (model, drafter, dmodel)
+        self._weight_slots = self._check_weights()
+
+    def _weight_ptrs(self):
+        """``(where, pointer)`` of every WEIGHT entry (``buffers``) of the four tables; a row's zero-valued keys that are
+        off for that row (``zero_keys``) skipped."""
+        M, ST, CX = self.M, self.ST, self.CX
+        out = []
+        for tab, names, role, src in (
+            ("src", M.FPTRS, buffers.FPTRS_ROLE, self.src),
+            ("src", M.ATAB, buffers.ATAB_ROLE, self.src),
+            ("tsrc", ST.TPTRS, buffers.TPTRS_ROLE, self.tsrc),
+            ("ctx_src", CX.CTPTRS, buffers.CTPTRS_ROLE, self.ctx_src),
+        ):
+            out += [((tab, k), src[k].data_ptr()) for k in names if role[k] == buffers.WEIGHT]
+        for Ly, row in enumerate(self.rows):
+            for ix, k in enumerate(M.LKEYS):
+                if buffers.LKEYS_ROLE[k] == buffers.WEIGHT and not (row[ix] == 0 and k in self.zero_keys):
+                    out.append((("row", Ly, k), int(row[ix])))
+        return out
+
+    def _check_weights(self):
+        """Every WEIGHT pointer of the tables lies in a parameter / buffer of the models (read in place), a ``reg``
+        product or a ``reg`` constant; every product's sources are parameters / buffers -- else the binding is refused
+        (a copy made outside ``reg`` would go stale after a weight sync). Returns the pointers' ``(where, (kind, who,
+        byte offset))``; keeps the storages the in-place pointers and the sources lie in (``refresh``)."""
+        idx = StorageIndex(self._modules, self.reg)
+        slots, bad = [], []
+        for where, p in self._weight_ptrs():
+            c = idx.classify(p)
+            if c is None:
+                bad.append(f"{'.'.join(map(str, where))} = {p:#x}")
+            else:
+                slots.append((where, c))
+        names = {c[1] for _, c in slots if c[0] == "param"}
+        for it in self.reg.items:
+            for t in it["sources"]:
+                c = idx.classify(t.data_ptr())
+                if c is None or c[0] != "param":
+                    bad.append(f"derived {it['name']}: a source not a parameter / buffer")
+                else:
+                    names.add(c[1])
+        if bad:
+            raise MonoUnsupported(
+                f"single-launch step: {len(bad)} weight pointer(s) neither a parameter / buffer nor a registered "
+                f"derivation or constant: {bad[:6]}"
+            )
+        self._wstore = {
+            n: (idx.by_name[n].untyped_storage().data_ptr(), idx.by_name[n].untyped_storage().nbytes()) for n in names
+        }
+        return slots
+
+    @torch.inference_mode()   # (the tables' tensors were made in a forward: inference tensors, see Derived.rebuild)
+    def refresh(self) -> dict:
+        """After a weight sync: every ``reg`` product rebuilt in place from its (updated) sources -- the bytes a cold
+        bind of the new weights gives, the addresses unchanged. Defensive: a parameter / buffer the tables point into
+        that now lives in another storage (a rebound ``.data``, a reassigned buffer) is followed -- the products'
+        sources, the tables' views and the row pointers moved to it, then the tables refilled."""
+        t0 = time.perf_counter()
+        sync = torch.cuda.synchronize if self.dev.type == "cuda" else (lambda d: None)
+        sync(self.dev)
+        now = StorageIndex(self._modules)
+        moved = {}
+        for name, (ptr, nb) in self._wstore.items():
+            t = now.by_name.get(name)
+            if t is None:
+                raise RuntimeError(f"single-launch step: weight {name} is gone after the sync")
+            st = t.untyped_storage()
+            if st.data_ptr() != ptr:
+                if st.nbytes() != nb:
+                    raise RuntimeError(f"single-launch step: weight {name} changed size in the sync ({nb} -> {st.nbytes()} B)")
+                moved[ptr] = st
+        if moved:
+            logger.warning("single-launch step: %d weight storage(s) moved in the sync: following them", len(moved))
+            for it in self.reg.items:
+                it["sources"] = [_rebase(t, moved) for t in it["sources"]]
+            for c in (self.keep, self.src, self.tsrc, self.ctx_src):
+                _rebase_all(c, moved)
+            ix = {k: i for i, k in enumerate(self.M.LKEYS)}
+            for where, (kind, who, off) in self._weight_slots:
+                old = self._wstore[who][0] if kind == "param" else None
+                if where[0] == "row" and old in moved:
+                    self.rows[where[1]][ix[where[2]]] = moved[old].data_ptr() + off
+        nbytes = self.reg.rebuild()
+        if moved:
+            self.tp.copy_(torch.tensor([self.tsrc[k].data_ptr() for k in self.ST.TPTRS], dtype=torch.int64))
+            self._fill()
+            self._weight_slots = self._check_weights()
+        sync(self.dev)
+        return {"bytes": nbytes, "items": len(self.reg.items), "moved": len(moved), "s": time.perf_counter() - t0}
 
     def _row(self, M, w, mpl, shp, Ly):
         """One LKEYS row (pointer values): the layer's weights, planes, RoPE rows, selection metadata; lflags / kring and
@@ -349,6 +465,8 @@ class StepTables:
             )  # (the entry row: 0)
             if Ly < NL and Ly + 1 in self.engram:  # the row before an Engram layer
                 p["lflags"] |= 128
+                # (engentry) the target entry runs this row's sharded kv (step.ENG_ENTRY, rows step.ENG_ROWS)
+                p["lflags"] |= 512
                 p.update({k: v.data_ptr() for k, v in self.engram[Ly + 1].items()})
             if self.idx and Ly < NL:
                 spec = self.specs[Ly]
@@ -418,39 +536,88 @@ class StepTables:
             return
         self._geom_key = key
         ix = self.M.LKEYS.index("kring")
+        g = cache.geometry
+        L = self.M.LKEYS
         for Ly, lid in enumerate(layer_ids):
             self.rows[Ly][ix] = int(
                 cache.geometry.window(lid, cache.num_pages).ring_start
             )
+        planar = g.window_fp8
+        if planar:
+            # FP4 KV: each layer's window ring is its own source ([rows, 512] E4M3 then [rows, 16] E8M0, a row
+            # slot * ring_slots + pos % ring_slots: kring 0), each owner's main pool too ([rows, 256] E2M1 then [rows, 32]
+            # E4M3, a row page * rows_per_page + id % rows_per_page): the layer rows carry the four plane addresses
+            if g.kv_dtype != "fp4":
+                raise MonoUnsupported(f"single-launch step: kv cache {g.kv_dtype}")
+            for Ly, lid in enumerate(layer_ids):
+                wd, ws = cache.ring_view(lid)
+                if (
+                    tuple(wd.shape) != (cache.num_slots * g.ring_slots, 512)
+                    or tuple(ws.shape) != (cache.num_slots * g.ring_slots, 16)
+                    or not (wd.is_contiguous() and ws.is_contiguous())
+                ):
+                    raise MonoUnsupported(
+                        f"layer {lid} window planes {tuple(wd.shape)} {tuple(ws.shape)}"
+                    )
+                self.rows[Ly][L.index("kwd")] = int(wd.data_ptr())
+                self.rows[Ly][L.index("kws")] = int(ws.data_ptr())
+                if Ly < NL and self.specs[Ly].ratio:
+                    spec = self.specs[Ly]
+                    md, ms = cache.main_view(spec.kv_owner)
+                    rows = cache.num_pages * g.rows_per_page(spec.ratio)
+                    if (
+                        tuple(md.shape) != (rows, 256)
+                        or tuple(ms.shape) != (rows, 32)
+                        or not (md.is_contiguous() and ms.is_contiguous())
+                        or self.specs[spec.topk_owner].ratio != spec.ratio
+                    ):
+                        raise MonoUnsupported(
+                            f"layer {lid} main planes {tuple(md.shape)} {tuple(ms.shape)}"
+                        )
+                    self.rows[Ly][L.index("kmd")] = int(md.data_ptr())
+                    self.rows[Ly][L.index("kms")] = int(ms.data_ptr())
+            for j, lid in enumerate(layer_ids[NL : NL + NDR]):
+                wd, ws = cache.ring_view(lid)
+                self.ctx_ring[f"wd{j}"] = int(wd.data_ptr())
+                self.ctx_ring[f"ws{j}"] = int(ws.data_ptr())
         if self.idx:
-            g = cache.geometry
-            L = self.M.LKEYS
             for Ly in self.idx_w:
                 spec = self.specs[Ly]
-                if g.packed:
-                    raise MonoUnsupported(
-                        "single-launch step: a packed pool (byte-addressed rows)"
-                    )
+                units = cache.index_units[spec.kv_owner]
+                if units.fp4:   # natural FP4: values [units, 8, 64], scales [units, 8, 4]
+                    if (
+                        units.layout != "natural"
+                        or units.values.stride() != (512, 64, 1)
+                        or units.scales.stride() != (32, 4, 1)
+                    ):
+                        raise MonoUnsupported(
+                            f"FP4 index plane {units.layout} {units.values.stride()} {units.scales.stride()}"
+                        )
                 vals = {
-                    "iplane": cache.index_units[spec.kv_owner].values.data_ptr(),
+                    "iplane": units.values.data_ptr(),
+                    "iscale": units.scales.data_ptr() if units.fp4 else 0,
                     "irpp": g.rows_per_page(spec.ratio),
-                    "imain": g.main_offset(spec.kv_owner),
-                    "cprow": g.page_bytes // g.row_bytes,
+                    # a selected row: page * cprow + imain + id % irpp -- the pool row (BF16), or (FP4 KV) the row in
+                    # the owner's own main source (imain 0)
+                    "imain": 0 if planar else g.main_offset(spec.kv_owner),
+                    "cprow": g.rows_per_page(spec.ratio) if planar else g.page_bytes // g.row_bytes,
                 }
                 if (
                     self.comp and Ly in self.comp_w
                 ):  # the owner's (the layer's own: FULL) main field, index plane and ring state
                     kv_s, sc_s = cache.compress_state(spec.kv_owner)
+                    # bytes a slot of the state arena (the STATE entry; a planar pool's holds no window)
+                    slot_bytes = cache.state_bytes.stride(0)
                     for t_ in (kv_s, sc_s):
                         if (
                             t_.dtype != torch.float32
-                            or t_.stride(0) * 4 != g.state_bytes
+                            or t_.stride(0) * 4 != slot_bytes
                             or tuple(t_.shape[1:]) != (7, 512)
                             or t_.stride(1) != 512
                             or t_.stride(2) != 1
                         ):
                             raise MonoUnsupported(
-                                f"compress state {tuple(t_.shape)} {t_.stride()} {t_.dtype}, slot {g.state_bytes} B"
+                                f"compress state {tuple(t_.shape)} {t_.stride()} {t_.dtype}, slot {slot_bytes} B"
                             )
                     vals.update(
                         cmain=vals["imain"],
@@ -458,7 +625,7 @@ class StepTables:
                         cplane=vals["iplane"],
                         ckv=kv_s.data_ptr(),
                         cscore=sc_s.data_ptr(),
-                        cstate=g.state_bytes,
+                        cstate=slot_bytes,
                     )
                 for k, v in vals.items():
                     self.rows[Ly][L.index(k)] = int(v)
@@ -487,12 +654,39 @@ class StepTables:
         self.ctxtab.copy_(
             torch.tensor(
                 [
-                    (self.pool if k == "ring" else self.ctx_src[k]).data_ptr()
+                    self.ctx_ring[k]
+                    if k in self.ctx_ring
+                    else (self.pool if k == "ring" else self.ctx_src[k]).data_ptr()
                     for k in CX.CTPTRS
                 ],
                 dtype=torch.int64,
             )
         )
+
+
+def _pad_rows(t, out):
+    """``t`` [r][n] into ``out`` [R][n] (R >= r), the rows past r zero."""
+    out[t.shape[0] :].zero_()
+    out[: t.shape[0]].copy_(t)
+    return out
+
+
+def _rebase(t, moved):
+    """``t`` again, on the storage its own moved to (same dtype, offset, sizes, strides), or ``t``."""
+    st = moved.get(t.untyped_storage().data_ptr())
+    if st is None:
+        return t
+    return torch.empty(0, dtype=t.dtype, device=t.device).set_(st, t.storage_offset(), t.size(), t.stride())
+
+
+def _rebase_all(c, moved):
+    """Every tensor in the dicts / lists ``c`` holds (nested) through ``_rebase``."""
+    items = c.items() if isinstance(c, dict) else enumerate(c) if isinstance(c, list) else ()
+    for k, v in list(items):
+        if isinstance(v, torch.Tensor):
+            c[k] = _rebase(v, moved)
+        elif isinstance(v, (dict, list)):
+            _rebase_all(v, moved)
 
 
 def _sparam_default(rows, dev):

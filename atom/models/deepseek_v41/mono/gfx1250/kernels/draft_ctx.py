@@ -62,22 +62,26 @@ def _row_rms(vals, n):
 
 
 @ASTRewriter.transform
-def stage_hnorm(c, T):
+def stage_hnorm(c, T, tp=False):
     """a CTA a row (CTAs 0..T-1), thread g < 160 a 32-col group: its 32 values (hpref f32, bf16-rounded as the bf16 hpre
     was), the row's sum of squares (wave xor tree, then the 5 waves' partials in LDS), main_norm -> bf16 -> MXFP8 -> h8 /
-    hs. The atomic-sum columns of hpref (tiles 256..319, cols 4096..) are zeroed after the read for the next step."""
+    hs. The atomic-sum columns of hpref (tiles 256..319, cols 4096..) are zeroed after the read for the next step.
+    tp (stage_proj_tp): the 32 values are the owner rank's bf16 hpre words in this rank's receive half (_hpre_units)."""
     b, t, w, l, sm = c["b"], c["t"], c["w"], c["l"], c["sm"]
     if b < T:
         r = b
         g = fx.min(t, I32(H // 32 - 1))
         col = g * 32
         live = t < H // 32
-        hv = [hx.gload(c["hpref"] + (i64(r) * H + i64(col + 4 * k)) * 4, F32, 4) for k in range(8)]
         wv = [hx.gload(c["mnw"] + i64(col + 8 * k) * 2, BF16, 8) for k in range(4)]
-        xs = [bfr(hv[k // 4][k % 4]) for k in range(32)]
-        if live & (col >= CTAS * 16):
-            for k in range_constexpr(8):
-                hx.gstore(c["hpref"] + (i64(r) * H + i64(col + 4 * k)) * 4, fx.Vector.filled(4, 0.0, F32))
+        if fx.const_expr(tp):
+            xs = _hpre_units(c, T, r, col)
+        else:
+            hv = [hx.gload(c["hpref"] + (i64(r) * H + i64(col + 4 * k)) * 4, F32, 4) for k in range(8)]
+            xs = [bfr(hv[k // 4][k % 4]) for k in range(32)]
+            if live & (col >= CTAS * 16):
+                for k in range_constexpr(8):
+                    hx.gstore(c["hpref"] + (i64(r) * H + i64(col + 4 * k)) * 4, fx.Vector.filled(4, 0.0, F32))
         ss = F32(0.0)
         for v in xs:
             ss = ss + v * v
@@ -86,7 +90,7 @@ def stage_hnorm(c, T):
             ss = ss + ss.shuffle_xor(16 >> o, 32)
         if l == 0:
             hx.lstore(sm + w * 4, ss)
-        gpu.barrier()
+        hx.bar()
         tot = F32(0.0)
         for ww in range_constexpr(5):   # (waves 0..4 hold the 160 groups)
             tot = tot + hx.lload(sm + ww * 4, F32)
@@ -104,7 +108,15 @@ def stage_hnorm(c, T):
             hx.gstore(dst, fx.Vector.from_elements(words[:4], I32))
             hx.gstore(dst + i64(16), fx.Vector.from_elements(words[4:], I32))
             hx.gstore(c["hs"] + i64(r) * (H // 32) + i64(col // 32), code.to(fx.Int8))
-        gpu.barrier()
+        hx.bar()
+
+
+def ctx_fp8_lane16(ro, inv):
+    """(FP4 KV) a context row's 16 dims (BF16 values; lanes 2g, 2g + 1 a 32-group, inv = 2^(127 - its code)) -> 4 words
+    of E4M3 bytes: clamp(x * inv, +-448), RNE (quantize_fp8's values, the QAT's e4m3_round)."""
+    cl = [fx.min(fx.max(ro[i] * inv, F32(-448.0)), F32(448.0)) for i in range(16)]
+    return [hx.cvt_pk_fp8_w(hx.cvt_pk_fp8_w(0, cl[4 * h], cl[4 * h + 1], False), cl[4 * h + 2], cl[4 * h + 3], True)
+            for h in range(4)]
 
 
 @ASTRewriter.transform
@@ -139,10 +151,22 @@ def stage_kvrow(c, T):
         qv = [e4m3_round(fx.min(fx.max(ro[i] * inv, F32(-448.0)), F32(448.0))) * sc for i in range(16)]
         kw = hx.gload(c["kvw"] + i64(r) * 4, I32)
         roff = (d == 0).select(c["roff0"], (d == 1).select(c["roff1"], c["roff2"]))
-        if kw >= 0:
-            dst = c["ring"] + ((i64(kw) + i64(roff)) * KVD + i64(c0)) * 2
-            hx.gstore(dst, fx.Vector.from_elements([qv[i].to(BF16) for i in range(8)], BF16))
-            hx.gstore(dst + i64(16), fx.Vector.from_elements([qv[i].to(BF16) for i in range(8, 16)], BF16))
+        if fx.const_expr(c["kvfp4"]):
+            # FP4 KV: the stage's window ring holds the MXFP8 row itself (quantize_fp8(dequantize=False): the same E4M3
+            # values and code): 16 bytes at row kw of its data plane, the code (even lanes) in its scale plane
+            wdp = (d == 0).select(c["wd0"], (d == 1).select(c["wd1"], c["wd2"]))
+            wsp = (d == 0).select(c["ws0"], (d == 1).select(c["ws1"], c["ws2"]))
+            w8 = ctx_fp8_lane16(ro, inv)
+            kr8 = i64(kw) + i64(roff)
+            if kw >= 0:
+                hx.gstore(wdp + kr8 * 512 + i64(c0), fx.Vector.from_elements(w8, I32))
+            if (kw >= 0) & (l % 2 == 0):
+                hx.gstore(wsp + kr8 * 16 + i64(l // 2), e8m0_of(am).to(fx.Int8))
+        else:
+            if kw >= 0:
+                dst = c["ring"] + ((i64(kw) + i64(roff)) * KVD + i64(c0)) * 2
+                hx.gstore(dst, fx.Vector.from_elements([qv[i].to(BF16) for i in range(8)], BF16))
+                hx.gstore(dst + i64(16), fx.Vector.from_elements([qv[i].to(BF16) for i in range(8, 16)], BF16))
 
 
 @ASTRewriter.transform
@@ -237,12 +261,12 @@ def stage_tap1(c, T, j, src):
         hx.gstore(c["auxs"] + i64(r) * (KA // 32) + i64(g), code.to(fx.Int8))
 
 
-def _gemv_part_m(c, a8, as_, K, w8, ws, n0, T, k0, nk, MT):
+def _gemv_part_m(c, a8, as_, K, w8, ws, n0, T, k0, nk, MT, depth=4):
     """_gemv_part for all MT row tiles at once: each weight operand loaded once, MT WMMAs (acc list)."""
     l = c["l"]
     ras = [fx.min(mi * 16 + l % 16, I32(T - 1)) for mi in range(MT)]
     brow = w8 + i64(n0 + l % 16) * K
-    D = min(4, nk)   # K steps in flight
+    D = min(depth, nk)   # K steps in flight (the WMMAs still accumulate in K order)
     accs = [fx.Vector.filled(8, 0.0, F32) for _ in range(MT)]
 
     def fa(i, mi):
@@ -282,7 +306,7 @@ def _ntile_splitk(c, a8, as_, K, w8, ws, n0, T, out, N, orow0):
         o = sm + ((mi * WAVES + w) * 32 + l) * 32
         hx.lstore(o, fx.Vector.from_elements([accs[mi][i] for i in range(4)], F32), align=16)
         hx.lstore(o + 16, fx.Vector.from_elements([accs[mi][i] for i in range(4, 8)], F32), align=16)
-    gpu.barrier()
+    hx.bar()
     if w < MT:
         tot = [F32(0.0)] * 8
         for ww in range_constexpr(WAVES):
@@ -293,7 +317,7 @@ def _ntile_splitk(c, a8, as_, K, w8, ws, n0, T, out, N, orow0):
             r = w * 16 + (l // 16) * 8 + i
             if r < T:
                 hx.gstore(out + ((i64(orow0) + i64(r)) * N + i64(n0 + l % 16)) * 2, tot[i].to(BF16))
-    gpu.barrier()
+    hx.bar()
 
 
 @ASTRewriter.transform
@@ -323,7 +347,7 @@ def _lds_sum_out(c, accs, MT, NW, T, n0, atomic):
         o = sm + ((mi * WAVES + w) * 32 + l) * 32
         hx.lstore(o, fx.Vector.from_elements([accs[mi][i] for i in range(4)], F32), align=16)
         hx.lstore(o + 16, fx.Vector.from_elements([accs[mi][i] for i in range(4, 8)], F32), align=16)
-    gpu.barrier()
+    hx.bar()
     if w < MT:
         tot = [F32(0.0)] * 8
         for ww in range_constexpr(NW):
@@ -338,7 +362,7 @@ def _lds_sum_out(c, accs, MT, NW, T, n0, atomic):
                     hx.atomic_fadd(dst, tot[i])
                 else:
                     hx.gstore(dst, tot[i])
-    gpu.barrier()
+    hx.bar()
 
 
 @ASTRewriter.transform
@@ -355,7 +379,8 @@ def stage_wkv_skb(c, T):
 
 # ---------------------------------------------------------------- the step tail block (after the target layers)
 CTPTRS = ['aux8', 'auxs', 'mpw', 'mps', 'mnw', 'hpre', 'h8', 'hs', 'wkv0', 'wkv1', 'wkv2', 'wks0', 'wks1', 'wks2',
-          'knw0', 'knw1', 'knw2', 'kvp', 'rcos', 'rsin', 'kvw', 'ring', 'roff', 'hpref']   # roff: int32 [3] ring row offsets
+          'knw0', 'knw1', 'knw2', 'kvp', 'rcos', 'rsin', 'kvw', 'ring', 'roff', 'hpref',
+          'wd0', 'wd1', 'wd2', 'ws0', 'ws1', 'ws2']   # roff: int32 [3] ring row offsets; wd* / ws*: FP4 KV's ring planes (else 0)
 
 
 def ctptr(tab, name):
@@ -365,23 +390,170 @@ def ctptr(tab, name):
     return (fx.Int64(rf(v[1])) << 32) | (fx.Int64(rf(v[0])) & fx.Int64(0xFFFFFFFF))
 
 
-def ctx_parts(tab, t, b, T, smoff):
-    """ctx_tail's 4 stages as callables (no handoffs: the caller separates them by grid-wide barriers -- the target
-    sampling's handoffs, which use the same agent-scope fences), LDS at lds_base + smoff."""
+# (ctx TP) main_proj split by output columns over the TP ranks: rank r computes the N tiles [r CX_TILES, (r + 1) CX_TILES)
+# (each output's K sum exactly as before: a tile whole on a CTA, the 8 waves' K slices summed in LDS in wave order) and
+# pushes them, bf16 (the value stage_hnorm rounds them to), to every rank (itself included) as tagged 16-byte units:
+# unit ((tile * T + row) * 3 + j) of source slot r = columns 6 j .. 6 j + 5 of that tile row (3 words of bf16 pairs; j = 2:
+# columns 12..15, the last word padding). The slots live in each rank's receive half at CX_OFF (zeroed with the half a
+# step; tag: the step epoch's), between the sampling slots and the Markov words (tail.SOFF .. SOFF2).
+TPR = 4
+CX_TILES = H // 16 // TPR                     # 80 N tiles a rank
+CX_TMAX = 8                                   # rows a step (c1: 6)
+CX_SRC = CX_TILES * CX_TMAX * 3 * 16          # 30720 bytes a source slot
+CX_OFF = 16 * 40960 * 16 + (512 << 10)        # bytes into a receive half (tail.SOFF + 512 KB)
+CX_DEPTH = 6                                  # K steps in flight a wave (latency-bound: 4 took 5.1-5.6 us a tile)
+CX_STAGE = 8192                               # LDS bytes: a tile's [T][16] bf16, past _lds_sum_out's partials
+
+
+def _cx_unit(base, src, tile, T, r, j):
+    return base + i64(CX_OFF) + i64(src * CX_SRC) + (i64(tile * T + r) * 3 + i64(j)) * 16
+
+
+@ASTRewriter.transform
+def poll_units(addrs, tag):
+    """The 16-byte units at addrs (tag in word 3), polled together: (bounded: POLL_TICKS; a timeout marks STOP, as
+    sample_common.poll_unit) -> their 3 data words each."""
+    n = len(addrs)
+    t0 = hx.clock()
+    bad = I32(0)
+    for i in range_constexpr(n):
+        bad = bad + (hx.gload(addrs[i] + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
+    st_ = I32(0)
+    while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == I32(0)):
+        hx.s_sleep(0)
+        st_ = hx._stop_due(st_, t0)
+        bad = I32(0)
+        for i in range_constexpr(n):
+            bad = bad + (hx.gload(addrs[i] + i64(12), I32, nt=True) != tag).select(I32(1), I32(0))
+    hx._stop_mark((bad != 0) & (st_ == I32(0)))
+    return [hx.gload(addrs[i], I32, 4, nt=True) for i in range(n)]
+
+
+def _hpre_units(c, T, r, col):
+    """Row r's bf16 hpre at columns col .. col + 31 (one owner rank: 1280 columns a rank, 32 | 1280) from the receive half
+    -> 32 f32 (exactly bfr of the owner's f32 sums)."""
+    own = col // (CX_TILES * 16)
+    t0 = (col % (CX_TILES * 16)) // 16
+    addrs = [_cx_unit(c["rmine"], own, t0 + q // 3, T, r, q % 3) for q in range(6)]
+    us = poll_units(addrs, c["cxtag"])
+    xs = []
+    for k in range(32):
+        cc = k % 16
+        wd = us[(k // 16) * 3 + cc // 6][(cc % 6) // 2]
+        xs.append(((wd << 16) if cc % 2 == 0 else (wd & I32(-65536))).bitcast(F32))
+    return xs
+
+
+@ASTRewriter.transform
+def _lds_sum_push(c, accs, MT, T, tile, tl):
+    """_lds_sum_out's wave sum of a 16-col tile (n0 = 16 tile), then its [T][16] bf16 pushed to the 4 ranks' source slot
+    of this rank (local tile tl): thread j3 < 3 T a unit (row j3 // 3, columns 6 (j3 % 3) ..)."""
+    w, l, sm, t = c["w"], c["l"], c["sm"], c["t"]
+    for mi in range_constexpr(MT):
+        o = sm + ((mi * WAVES + w) * 32 + l) * 32
+        hx.lstore(o, fx.Vector.from_elements([accs[mi][i] for i in range(4)], F32), align=16)
+        hx.lstore(o + 16, fx.Vector.from_elements([accs[mi][i] for i in range(4, 8)], F32), align=16)
+    hx.bar()
+    if w < MT:
+        tot = [F32(0.0)] * 8
+        for ww in range_constexpr(WAVES):
+            lo = hx.lload(sm + ((w * WAVES + ww) * 32 + l) * 32, F32, 4, align=16)
+            hi = hx.lload(sm + ((w * WAVES + ww) * 32 + l) * 32 + 16, F32, 4, align=16)
+            tot = [tot[i] + lo[i] for i in range(4)] + [tot[i + 4] + hi[i] for i in range(4)]
+        for i in range_constexpr(8):
+            r = w * 16 + (l // 16) * 8 + i
+            if r < T:
+                hx.lstore(sm + CX_STAGE + (r * 16 + l % 16) * 2, tot[i].to(BF16))
+    hx.bar()
+    if t < 3 * T:
+        rr = t // 3
+        j = t % 3
+        wd = hx.lload(sm + CX_STAGE + rr * 32 + j * 12, I32, 3, align=4)
+        v = fx.Vector.from_elements([wd[0], wd[1], wd[2], c["cxtag"]], I32)
+        for o in range_constexpr(TPR):
+            hx.gstore(_cx_unit(c["recv"][o], c["rank"], tl, T, rr, j), v, nt=True)
+    # (no barrier here: its store drain waited ~3.5 us for the pushes to land before the next tile. The consumer
+    # validates each 16-byte unit by its own tag, the receive half is re-zeroed only after its owner polled every unit,
+    # the partials were read before the barrier above and the staging is read and next written by wave 0 alone; the drain
+    # moves to the next barrier -- the next tile's, or stage_hnorm's -- by then long landed)
+
+
+@ASTRewriter.transform
+def stage_proj_tp(c, T, nc):
+    """main_proj's N tiles of this rank (c["rank"] * CX_TILES + tl, tl < CX_TILES) on nc CTAs, tl = vb + k nc (module
+    comment above _cx_unit): each pushed to every rank (_lds_sum_push), read by stage_hnorm(tp=True) there."""
+    b, w = c["b"], c["w"]
+    MT = (T + 15) // 16
+    KS = KA // 128 // WAVES   # 15
+    for kk in range_constexpr((CX_TILES + nc - 1) // nc):
+        tl = b + kk * nc
+        if tl < CX_TILES:
+            tile = c["rank"] * CX_TILES + tl
+            accs = _gemv_part_m(c, c["aux8"], c["auxs"], KA, c["mpw"], c["mps"], tile * 16, T, w * KS, KS, MT, depth=CX_DEPTH)
+            _lds_sum_push(c, accs, MT, T, tile, tl)
+
+
+@ASTRewriter.transform
+def stage_proj_nc(c, T, nc):
+    """main_proj -> hpref on nc CTAs (virtual ids c["b"] 0..nc-1): the 320 N tiles whole, tile vb + k nc, the 8 waves
+    splitting K (LDS sum, plain f32 stores)."""
+    b, w = c["b"], c["w"]
+    MT = (T + 15) // 16
+    KS = KA // 128 // WAVES   # 15
+    NTL = H // 16
+    for kk in range_constexpr((NTL + nc - 1) // nc):
+        tile = b + kk * nc
+        if tile < NTL:
+            accs = _gemv_part_m(c, c["aux8"], c["auxs"], KA, c["mpw"], c["mps"], tile * 16, T, w * KS, KS, MT, depth=CX_DEPTH)
+            _lds_sum_out(c, accs, MT, WAVES, T, tile * 16, False)
+
+
+@ASTRewriter.transform
+def stage_wkv_nc(c, T, nc):
+    """stage_wkv_skb's tasks strided by nc (virtual ids c["b"])."""
+    b = c["b"]
+    NT = NDL * (KVD // 16)
+    for kk in range_constexpr((NT + nc - 1) // nc):
+        task = b + kk * nc
+        if task < NT:
+            d = task // (KVD // 16)
+            wk = (d == 0).select(c["wkv0"], (d == 1).select(c["wkv1"], c["wkv2"]))
+            wks = (d == 0).select(c["wks0"], (d == 1).select(c["wks1"], c["wks2"]))
+            _ntile_splitk(c, c["h8"], c["hs"], H, wk, wks, (task % (KVD // 16)) * 16, T, c["kvp"], KVD, d * T)
+
+
+def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag=None):
+    """The draft context KV on CTAs e0 .. e0 + nc - 1 alone (while the others sample: tail.target): main_proj -> main_norm
+    -> 3 x wkv -> kv_norm / RoPE / QAT -> ring, the stages separated by nc-CTA handoffs on cnt, cnt + 4, cnt + 8 (zeroed
+    a step). The CTAs' virtual ids b - e0 take ctx_tail's roles (hnorm: a row a CTA; kvrow: a wave a (layer, row)).
+    recv (the 4 ranks' receive halves of this step), rank, tag: main_proj split over the ranks (stage_proj_tp: each rank's
+    columns pushed to every rank, polled by stage_hnorm -- no handoff between the two)."""
     c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
     ro = ctptr(tab, 'roff')
-    c.update(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base() + smoff, roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32))
-    return [lambda: stage_proj_skb(c, T), lambda: stage_hnorm(c, T), lambda: stage_wkv_skb(c, T), lambda: stage_kvrow(c, T)]
+    c.update(t=t, b=b - e0, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
+             roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
+    if recv is not None:
+        assert T <= CX_TMAX
+        c.update(recv=recv, rank=rank, rmine=recv[rank], cxtag=tag)
+        stage_proj_tp(c, T, nc)
+        stage_hnorm(c, T, tp=True)
+    else:
+        stage_proj_nc(c, T, nc)
+        hx.handoff(cnt, t, False, nc)
+        stage_hnorm(c, T)
+    hx.handoff(cnt + i64(4), t, False, nc)
+    stage_wkv_nc(c, T, nc)
+    hx.handoff(cnt + i64(8), t, False, nc)
+    stage_kvrow(c, T)
 
 
-def ctx_tail(tab, t, b, T, cnt, handoff, hdev=False):
+def ctx_tail(tab, t, b, T, cnt, handoff, hdev=False, kv_fp4=False):
     """main_proj -> main_norm -> 3 x wkv -> kv_norm / RoPE / QAT -> ring (aux8 / auxs written by stage_tap1 in the target
     loop). cnt: 3 zeroed handoff counters (16 B apart)."""
     c = {k: ctptr(tab, k) for k in CTPTRS if k != 'roff'}
     ro = ctptr(tab, 'roff')
     c.update(t=t, b=b, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
-             roff2=hx.gload(ro + i64(8), I32))
+             roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
     stage_proj_skb(c, T)   # split-K GEMV tiles, a weight operand shared by all row tiles
     handoff(cnt, t, hdev)
     stage_hnorm(c, T)
