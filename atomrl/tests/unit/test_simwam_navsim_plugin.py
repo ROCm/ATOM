@@ -52,6 +52,10 @@ OLD_DEFAULT = {
         "prefill_graph": True,
         "xattn_kv": True,
         "aiter_rmsnorm": True,
+        "exact_gate": False,
+        "triton_rope": False,
+        "triton_rmsnorm_bwd": False,
+        "fused_ln_modulate": False,
     },
 }
 OLD_BITEXACT_CHANGES = {
@@ -144,6 +148,14 @@ def _merged(base, changes):
 )
 def test_presets_equal_the_old_switch_files(spec, old):
     assert _new_effect(spec) == _old_effect(old)
+
+
+def test_kernel_entries_are_off_in_the_presets():
+    for preset in ("default", "bitexact"):
+        assert not set(options.KERNELS) & set(options.resolve(preset)["patches"])
+    assert options.resolve("default:" + ":".join(options.KERNELS))["patches"][
+        -4:
+    ] == list(options.KERNELS)
 
 
 def test_default_lumen_arguments():
