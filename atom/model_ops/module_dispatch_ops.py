@@ -22,7 +22,7 @@ Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
-  - torch.ops.aiter.tp_mega_moe_forward       — MiniMax-M3 TP MegaMoE
+  - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
 """
 
 import torch
@@ -232,7 +232,7 @@ direct_register_custom_op(
 
 
 # ---------------------------------------------------------------------------
-# TP MegaMoE (MiniMax-M3, `--moe-backend mega` on pure TP)
+# TP MegaMoE (`--moe-backend mega` on pure TP)
 # ---------------------------------------------------------------------------
 #
 # On the steps the kernel takes, one launch runs the routed experts, the

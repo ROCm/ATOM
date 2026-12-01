@@ -233,6 +233,7 @@ def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False, shared=No
     mega.MegaMoeTPConfig = dict
     mega.MegaMoeTP = runtime
     mega.MegaMoeSetupError = MegaMoeSetupError
+    mega.mega_moe_tp_supported = lambda: True
     monkeypatch.setitem(sys.modules, mega.__name__, mega)
     _pcp_group(
         monkeypatch, SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=None)
@@ -626,3 +627,17 @@ def test_tp_routing_memory_is_one_scratch_for_every_step(monkeypatch):
     allocations.assert_not_called()
     with pytest.raises(ValueError, match="8193-row step exceeds the 8192 rows"):
         backend._route_pair(8193)
+
+
+def test_tp_refuses_a_gpu_aiter_has_no_kernel_for(monkeypatch, sp_modules):
+    factory = Mock()
+    layer, initialize = _initialize(
+        monkeypatch, sp_modules, factory, tp=True, shared={"w1_shared": 5}
+    )
+    vars(layer).update(vars(_tp_servable_layer(sp_modules.moe)))
+    sys.modules["aiter.ops.flydsl.mega_moe_tp"].mega_moe_tp_supported = lambda: False
+    with pytest.raises(
+        RuntimeError, match="with TP: AITER's MegaMoeTP kernel does not"
+    ):
+        initialize()
+    factory.assert_not_called()

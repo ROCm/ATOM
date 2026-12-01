@@ -546,8 +546,12 @@ def initialize_sp_mega_moe(model, config):
         MegaMoeSetupError,
         MegaMoeTP,
         MegaMoeTPConfig,
+        mega_moe_tp_supported,
     )
 
+    # AITER says where its kernel runs; TP MegaMoE was measured there only.
+    if tp and not mega_moe_tp_supported():
+        raise _refuse("AITER's MegaMoeTP kernel does not run on this GPU", mode)
     # TP: the separate MXFP8 shared expert is one more expert, and one more
     # route per token, in the kernel.
     if tp:
