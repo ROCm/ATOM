@@ -252,7 +252,10 @@ def _impl(m):
     return impl
 
 
-@pytest.mark.parametrize("park_ub, run_ub, consumed", [(0, 0, True), (1, 0, False)])
+@pytest.mark.parametrize(
+    "park_ub, run_ub, consumed",
+    [(0, 0, True), (1, 1, True), (1, 0, False), (0, 1, False)],
+)
 def test_rope_cache_consumes_only_its_micro_batchs_parked_codes(
     monkeypatch, m, park_ub, run_ub, consumed
 ):
