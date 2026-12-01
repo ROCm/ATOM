@@ -67,7 +67,8 @@ block, slot, staged-index writes, and retries. It never changes a shared
 The primary engine is reused. At startup, after the primary registers its
 memory and before the producer serves, every other matched rail is
 initialized in its own thread, in parallel; startup grows by about the
-slowest rail (about 14-25 s for eight rails on MI355X). With `auto`, this
+slowest rail (about 30 s on MI355X with eight rails, measured with two
+prefill ranks each registering seven rails at once). With `auto`, this
 registers every discovered rail, including rails a given consumer may never
 use. Engines are cached for the connector's lifetime, with at most one engine
 per allowlisted HCA, and no transfer waits on a registration. A request for a
