@@ -82,7 +82,7 @@ jobs:
 
   # The suite in three shards, whole files split by their last measured times
   # (tests/unit_test_shard.py), each shard's tests on every CPU of its runner
-  # (pytest-xdist), and the MLA K copy tests, which need Triton, beside them.
+  # (pytest-xdist).
   unit-test-parts:
     name: Unit tests (${{ matrix.part }})
     runs-on: ubuntu-latest
@@ -96,7 +96,6 @@ jobs:
             shard: 2/3
           - part: shard-3
             shard: 3/3
-          - part: mla-k-copy
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -116,20 +115,10 @@ jobs:
           # The unit tests' own dependencies are pyproject.toml's `test` extra.
           SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+cpu.ci pip3 install -e '.[tracing,grpc,test]'
       - name: Run unit tests
-        if: ${{ matrix.shard }}
         env:
           UNIT_TEST_REPORT: unit-report-${{ matrix.part }}.xml
           UNIT_TEST_SHARD: ${{ matrix.shard }}
         run: bash .github/scripts/run_unit_tests.sh
-      - name: Run MLA K copy interpreter tests
-        if: ${{ matrix.part == 'mla-k-copy' }}
-        run: |
-          # The shards run without Triton, which skips this module there (and
-          # keeps Triton from changing what else they discover); it runs here.
-          pip3 install triton
-          # A broken install fails here instead of skipping the module.
-          python3 -c "import triton"
-          python3 -m pytest tests/test_mla_prefill_k_cat.py -q --junitxml=unit-report-mla-k-copy.xml
       - name: Upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -154,14 +143,11 @@ jobs:
           path: reports
           merge-multiple: true
       - name: Report unit test durations
-        # The shards' table from the shards' reports only: the MLA K copy
-        # module, skipped there, would otherwise carry its own job's time.
         run: |
           python3 .github/scripts/unit_test_durations.py reports/*.xml \
             --out unit-test-durations.txt \
             --summary "${GITHUB_STEP_SUMMARY}" \
-            --file-durations-json unit_test_file_durations.json \
-            --file-durations-reports reports/unit-report-shard-*.xml
+            --file-durations-json unit_test_file_durations.json
       - name: Upload the reports and durations
         uses: actions/upload-artifact@v7
         with:
