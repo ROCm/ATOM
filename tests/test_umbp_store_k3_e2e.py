@@ -350,6 +350,9 @@ def _extra(policy, lookup_threads):
         "umbp_store.save_pool_mib": 4,
         "umbp_store.load_pool_mib": 4,
         "umbp_store.state_staging_mib": 1,
+        # One image store in flight: the checkpoint store here has a few
+        # entries, and the cold-end leases (T2) fire below two batches' worth.
+        "max_pending_saves": 1,
     }
 
 
@@ -371,13 +374,13 @@ def _stage_config(stage, extra):
     return config
 
 
-def _engine(extra, entries):
+def _engine(extra, entries, kv_blocks):
     """The head's `Scheduler`: K3's checkpoint store of `entries` images."""
     hf = _MockHFConfig(architectures=["KimiLinearForCausalLM"])
     hf.model_type = "kimi_linear"
     config = MockConfig(
         enable_prefix_caching=True,
-        num_kvcache_blocks=KV_BLOCKS,
+        num_kvcache_blocks=kv_blocks,
         kv_cache_block_size=BLOCK,
         max_num_batched_tokens=STEP,
         max_model_len=10**6,
@@ -410,14 +413,14 @@ def _engine(extra, entries):
 class _K3Stage:
     """One PP stage: K3's memory of the stage and its umbp_store worker."""
 
-    def __init__(self, stage, extra, entries):
+    def __init__(self, stage, extra, entries, kv_blocks):
         self.index = stage
         self.memory = K3StageMemory(
-            stage, block=BLOCK, kv_blocks=KV_BLOCKS, slots=SLOTS, entries=entries
+            stage, block=BLOCK, kv_blocks=kv_blocks, slots=SLOTS, entries=entries
         )
         self.worker = UMBPStoreOffloadConnector(_stage_config(stage, extra))
         self.worker.register_kv_caches(
-            self.memory.kv_caches, self.memory.transfer_tensors, num_blocks=KV_BLOCKS
+            self.memory.kv_caches, self.memory.transfer_tensors, num_blocks=kv_blocks
         )
         self.copies = _CpuCopies(
             self.memory, self.worker._gpu_connector, self.worker._codec
@@ -456,9 +459,21 @@ def _block_prefix(seq, block: int) -> tuple:
 class _K3Node:
     """The PP8 prefill node: the head's scheduler and poll, and eight stages."""
 
-    def __init__(self, monkeypatch, *, policy, lookup_threads=1, entries=ENTRIES):
+    def __init__(
+        self,
+        monkeypatch,
+        *,
+        policy,
+        lookup_threads=1,
+        entries=ENTRIES,
+        kv_blocks=KV_BLOCKS,
+    ):
         extra = _extra(policy, lookup_threads)
-        self.stages = [_K3Stage(stage, extra, entries) for stage in range(PP)]
+        self.policy = policy
+        self.kv_blocks = kv_blocks
+        self.stages = [
+            _K3Stage(stage, extra, entries, kv_blocks) for stage in range(PP)
+        ]
         self.sched = make_umbp_store_scheduler(_stage_config(0, extra))
         expected = (
             UMBPK3LazyStoreScheduler if policy == "lazy" else UMBPK3StoreScheduler
@@ -466,7 +481,7 @@ class _K3Node:
         assert type(self.sched) is expected
         self.producer = _Producer()
         self.connector = _multi(self.producer, self.sched)
-        self.engine = _engine(extra, entries)
+        self.engine = _engine(extra, entries, kv_blocks)
         self.engine.kv_connector = self.connector
         self.connector.bind_block_manager(self.engine.block_manager)
         self.bm = self.engine.block_manager
@@ -479,6 +494,8 @@ class _K3Node:
         self.resumes: list[tuple[int, int, bool, bool]] = []
         # seq id -> its prompt-end anchor, in tokens.
         self.anchors: dict[int, int] = {}
+        # (seq id, start, end) per prefill forward.
+        self.forwards: list[tuple[int, int, int]] = []
         self._late = KVConnectorOutput()
 
     def close(self):
@@ -551,8 +568,10 @@ class _K3Node:
                 self.anchors[seq.id] = int(seq.checkpoint_end_pos)
             lo = int(seq.num_cached_tokens)
             end = lo + int(n)
-            if lo > 0 and lo < seq.num_prompt_tokens:
-                self._check_resume(seq, lo)
+            if lo < seq.num_prompt_tokens:
+                self.forwards.append((seq.id, lo, end))
+                if lo > 0:
+                    self._check_resume(seq, lo)
             for j in range(lo // BLOCK, end // BLOCK):
                 for stage in self.stages:
                     stage.memory.write_block(
@@ -669,6 +688,28 @@ class _K3Node:
             self.step()
         raise AssertionError("the prompt was never computed")
 
+    def step_until(self, done, steps=60) -> None:
+        for _ in range(steps):
+            if done():
+                return
+            self.step()
+        raise AssertionError("never happened")
+
+    def holds(self, seq) -> bool:
+        """Whether each full prompt block of `seq` holds, on every stage, what
+        the forward of its prefix left there."""
+        return all(
+            torch.equal(
+                stage.memory.read_block(seq.block_table[j]),
+                stage.kv_image(_block_prefix(seq, j)),
+            )
+            for j in range(seq.num_prompt_tokens // BLOCK)
+            for stage in self.stages
+        )
+
+    def stage_of(self, index: int) -> _K3Stage:
+        return self.stages[index]
+
     # -- what the server holds ----------------------------------------------------
     def images_on_server(self, server, prefix_hash: int) -> list[bytes | None]:
         """Each stage's stored image of `prefix_hash`, None where it has none."""
@@ -724,48 +765,290 @@ def _assert_rows(node, server, seq, chunks) -> None:
 
 
 # --------------------------------------------------------------------- tests
-def _sent_out_and_evicted(node, server):
+def _sent_out_and_evicted(node):
     """`first` prefilled, its rows and anchor image stored, then evicted from
-    HBM by a filler. Returns `first`, its anchor tokens and hash."""
+    HBM by a filler. Returns `first`, its anchor tokens and hash.
+
+    Eager stores at READY and frees the blocks, so a prompt-sized filler
+    evicts the prompt's tail and leaves its head in HBM. Lazy demotes only
+    what the next allocations would evict, one block a step in an HBM this
+    small, and hands each demoted block back to the cold end; two small
+    fillers bring the prompt's head into that window, then a filler the size
+    of HBM evicts the whole prompt.
+    """
     first = _seq(PROMPT)
     node.serve(first)
     node.settle()
     anchor_tokens, h = node.anchor(first)
-    filler = _seq(PROMPT, base=100_000)
-    node.serve(filler)
-    node.settle()
+    if node.policy == "eager":
+        fillers = [PROMPT]
+    else:
+        fillers = [3, 3, node.kv_blocks - 1]
+    for i, blocks in enumerate(fillers):
+        node.serve(_seq(blocks, base=100_000 + 10_000 * i))
+        node.settle()
     return first, anchor_tokens, h
 
 
-@pytest.mark.parametrize("policy", ["eager"])
+def _anchor_hash(node, seq, anchor_tokens=(PROMPT - 1) * BLOCK) -> int:
+    """The block hash `seq`'s anchor is filed under, before it is admitted."""
+    return node.bm.prefix_hash_chain(seq, [], anchor_tokens // BLOCK)[-1]
+
+
+@pytest.mark.parametrize("policy", ["eager", "lazy"])
 def test_a_k3_prompt_evicted_from_hbm_comes_back_with_its_state_on_every_stage(
     prefill_node, server, policy
 ):
     node = prefill_node(policy=policy)
     # Each stage's startup probes: one KV chunk and one image of its own size.
     assert len(server.at()) == 2 * PP
-    first, anchor_tokens, h = _sent_out_and_evicted(node, server)
+    first, anchor_tokens, h = _sent_out_and_evicted(node)
     assert anchor_tokens == (PROMPT - 1) * BLOCK  # the last block is recomputed
-    # 2. Every stage's rows and anchor image left HBM for the server.
+    # 2. Every stage's rows and anchor image left HBM for the server: the
+    # image at READY (eager), or beside its block's demotion (lazy, T1).
     _assert_images(node, server, first, anchor_tokens, h)
     _assert_rows(node, server, first, range(anchor_tokens // BLOCK))
     assert h in node.bm.state_offload.hashes
+    if policy == "lazy":
+        assert node.sched.state_leases_with_kv >= 1
     # 3. The filler took the anchor's block, and its HBM image with it.
     assert not node.bm.paged_state_checkpoints.contains(h)
     boundaries = node.bm.state_tier_boundaries
     resumes = len(node.resumes)
+    resident = sum(
+        node.bm.kv.lookup(x) >= 0
+        for x in node.bm.prefix_hash_chain(first, [], PROMPT - 1)
+    )
 
-    # 4. The prompt comes back with a new turn.
+    # 4. The prompt comes back with a new turn: KV leg from the compressed hit
+    # (the KV-resident head) to the anchor, the state leg the anchor's image.
     again = _next_turn(first)
     node.prefill(again)
     assert node.bm.state_tier_boundaries == boundaries + 1
     (load,) = node.loads
     start, end = load.load_spec.hbm_cached_tokens, load.load_spec.lmcache_cached_tokens
-    assert start < end == anchor_tokens
+    assert (start, end) == (resident * BLOCK, anchor_tokens)
     assert [(rid, ph) for rid, ph, _slot in node.state_loads] == [(again.id, h)]
     # The forward resumed at the anchor on exactly its prefix's KV and state.
     assert node.resumes[resumes:][0] == (again.id, anchor_tokens, True, True)
     assert all(kv and state for _id, _lo, kv, state in node.resumes)
+    assert node.holds(again)
     stats = node.bm.state_offload.stats()
     assert (stats["loads_completed"], stats["loads_failed"]) == (1, 0)
     assert node.sched.get_statistics()["load_failures"] == 0
+
+
+def test_an_image_one_stage_cannot_read_is_recomputed_and_forgotten(
+    prefill_node, server
+):
+    node = prefill_node(policy="lazy")
+    first, _anchor_tokens, h = _sent_out_and_evicted(node)
+    server.fail_gets.add(node.stage_of(5).state.key(h))
+    again = _next_turn(first)
+    node.prefill(again)
+    # Both legs went out; stage 5's state leg missed, so the pair failed on
+    # every stage once all reported, the image was forgotten, and the request
+    # computed its prompt from the start.
+    assert len(node.state_loads) == 1 and len(node.loads) == 1
+    stats = node.bm.state_offload.stats()
+    assert (stats["loads_completed"], stats["loads_failed"]) == (0, 1)
+    assert h not in node.bm.state_offload.hashes
+    assert node.sched.get_statistics()["load_failures"] == 1
+    starts = [lo for sid, lo, _end in node.forwards if sid == again.id]
+    assert starts[0] == 0  # computed from the start: nothing half-loaded used
+    assert all(kv and state for _id, _lo, kv, state in node.resumes)
+    assert node.holds(again)
+
+
+def test_a_kv_chunk_one_stage_lost_caps_the_joint(prefill_node, server):
+    node = prefill_node(policy="lazy")
+    first, anchor_tokens, h = _sent_out_and_evicted(node)
+    # Stage 6's rows of the anchor's block are gone (evicted alone): the KV
+    # leg reaches the block before it on every stage, below the only rung.
+    del server.at()[node.kv_key(6, _digests(first)[anchor_tokens // BLOCK - 1])]
+    skips = dict(node.bm.joint_skips)
+    again = _next_turn(first)
+    node.prefill(again)
+    assert node.bm.joint_skips.get("no_rung_above_hbm", 0) == (
+        skips.get("no_rung_above_hbm", 0) + 1
+    )
+    assert node.loads == [] and node.state_loads == []
+    assert node.sched.get_statistics()["umbp_uneven_lookups"] >= 1
+    assert h in node.bm.state_offload.hashes  # the image is fine
+    assert node.holds(again)
+
+
+def test_a_partial_image_store_is_not_indexed_until_a_retry_completes_it(
+    prefill_node, server, monkeypatch
+):
+    from atom.kv_transfer.offload import lazy_save
+
+    monkeypatch.setattr(lazy_save, "_DEMOTION_BACKOFF_S", 0.0)
+    node = prefill_node(policy="lazy")
+    first = _seq(PROMPT)
+    h = _anchor_hash(node, first)
+    stage2 = node.stage_of(2)
+    # Stage 2 refuses the image, and the rows of the anchor's block, so the
+    # demotion fails and is retried while the image is still in HBM.
+    blocked = {
+        stage2.state.key(h),
+        node.kv_key(2, _digests(first)[PROMPT - 2]),
+    }
+    server.fail_puts.update(blocked)
+    node.serve(first)
+    offload = node.bm.state_offload
+    node.step_until(lambda: offload.stores_failed >= 1)
+    # The other seven stages stored theirs; with one stage short the image is
+    # not indexed, and no later request votes for it.
+    stored = node.images_on_server(server, h)
+    assert stored[2] is None and all(
+        data is not None for data in stored[:2] + stored[3:]
+    )
+    assert h not in offload.hashes
+    # Fixed: the retried demotion leases the image again. The seven objects
+    # already on the server keep their bytes (first writer wins), stage 2's is
+    # added, and the image is indexed.
+    server.fail_puts.difference_update(blocked)
+    node.step_until(lambda: h in offload.hashes)
+    node.settle()
+    _assert_images(node, server, first, (PROMPT - 1) * BLOCK, h)
+
+
+def test_a_state_only_load_when_the_kv_stayed_in_hbm(prefill_node, server):
+    # A one-image checkpoint store: the anchor is leased out of it while it is
+    # the store's only, coldest image (T2), then spent by the next prompt's
+    # anchor while its KV stays in HBM.
+    node = prefill_node(policy="lazy", entries=1)
+    first = _seq(PROMPT)
+    node.serve(first)
+    node.settle()
+    anchor_tokens, h = node.anchor(first)
+    assert node.sched.state_leases_cold >= 1
+    assert h in node.bm.state_offload.hashes
+    _assert_images(node, server, first, anchor_tokens, h)
+    node.serve(_seq(2, base=100_000))
+    node.settle()
+    assert not node.bm.paged_state_checkpoints.contains(h)
+    assert node.bm.kv.lookup(node.bm.prefix_hash_chain(first, [], 5)[-1]) >= 0
+    boundaries = node.bm.state_tier_boundaries
+    resumes = len(node.resumes)
+    again = _next_turn(first)
+    node.prefill(again)
+    # No KV leg: HBM holds the prefix; the image comes from the server.
+    assert node.loads == []
+    assert [(rid, ph) for rid, ph, _slot in node.state_loads] == [(again.id, h)]
+    assert node.bm.state_tier_boundaries == boundaries  # not a joint boundary
+    assert node.resumes[resumes:][0] == (again.id, anchor_tokens, True, True)
+    assert node.bm.state_offload.stats()["loads_completed"] == 1
+    assert node.holds(again)
+
+
+def test_a_touch_that_finds_an_image_gone_lowers_the_boundary_before_parking(
+    prefill_node, server, monkeypatch
+):
+    monkeypatch.setenv("OFFLOAD_LOOKUP_DEFER_S", "60")
+    node = prefill_node(policy="lazy")
+    first, _anchor_tokens, h = _sent_out_and_evicted(node)
+    del server.at()[node.stage_of(3).state.key(h)]
+    offload = node.bm.state_offload
+    offload.verified_for_s = 0.0  # its last evidence is too old to trust
+    again = _next_turn(first)
+    node.prefill(again)
+    # The admission waited for its touch; stage 3 found the image gone, the
+    # index forgot it and the request was planned without it -- no park on a
+    # load that would have missed.
+    stats = offload.stats()
+    assert stats["loads_deferred_for_verify"] >= 1
+    assert stats["touch_misses"] == 1
+    assert (stats["loads_attempted"], stats["loads_failed"]) == (0, 0)
+    assert h not in offload.hashes
+    assert node.state_loads == [] and node.loads == []
+    assert {t.prefix_hash for t in node.touches} == {h}
+    assert node.holds(again)
+
+
+@pytest.mark.parametrize("restored", [1, 2], ids=["spent", "shared"])
+def test_a_spent_anchor_is_not_demoted(prefill_node, server, restored):
+    # Room for the turns in HBM before anything is demoted.
+    node = prefill_node(policy="lazy", kv_blocks=16)
+    first = _seq(PROMPT)
+    node.serve(first)
+    node.settle()
+    anchor_tokens, h = node.anchor(first)
+    for turn in range(restored):
+        # A turn that leaves the prompt right after its anchor resumes there,
+        # from the anchor's image, and files an anchor of its own.
+        node.serve(
+            Sequence(
+                list(first.token_ids[:anchor_tokens])
+                + [70_000 + 1_000 * turn + i for i in range(2 * BLOCK)],
+                BLOCK,
+                sampling_params=SamplingParams(max_tokens=1),
+                has_per_req_cache=True,
+            )
+        )
+        node.settle()
+    assert node.bm.paged_state_checkpoints.restores_of(h) == restored
+    anchor_block = node.bm.kv.lookup(h)
+    assert anchor_block >= 0
+    # Fillers until HBM demotes the anchor's block.
+    for i in range(12):
+        if node.sched._block_keys.get(anchor_block, (0, 0, False))[2]:
+            break
+        node.serve(_seq(4, base=200_000 + 10_000 * i))
+        node.settle()
+    assert node.sched._block_keys[anchor_block][2], "the anchor's block was demoted"
+    stored = node.images_on_server(server, h)
+    if restored == 1:
+        # The next turn read it once and filed its successor: left behind.
+        assert stored == [None] * PP
+        assert node.sched.state_spent_anchors_skipped >= 1
+    else:
+        # A prefix shared by two turns is stored beside its rows.
+        _assert_images(node, server, first, anchor_tokens, h)
+
+
+def test_an_abort_during_a_joint_load_settles(prefill_node, server):
+    node = prefill_node(policy="lazy")
+    first, _anchor_tokens, h = _sent_out_and_evicted(node)
+    again = _next_turn(first)
+    node.engine.add(again)
+    node.step_until(lambda: node.state_loads)
+    # Dispatched and run on every stage; the last stage's report is a step
+    # late, so the request is still parked when it is aborted.
+    assert again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert node.engine.abort_request(again.id)
+    node.settle()
+    for _ in range(3):
+        node.step()
+    bm = node.bm
+    assert bm.kv.num_used == 0
+    assert bm.state.num_free() == SLOTS
+    assert not bm._orphan_load_slots and not bm.state_offload.pending_loads
+    assert not node.connector.has_pending_work()
+    for stage in node.stages:
+        assert not stage.worker._joint_park._need
+    # The load landed before the abort's cleanup: the image stays loadable.
+    assert h in bm.state_offload.hashes
+
+
+def test_a_store_past_its_read_window_reads_nothing(prefill_node, server):
+    node = prefill_node(policy="lazy")
+    stage4 = node.stage_of(4)
+    # Stage 4 takes the store past its source read window, as a stage whose
+    # metadata arrived after the engine may have reclaimed the source would.
+    stage4.state._read_window_s = -1.0
+    first = _seq(PROMPT)
+    h = _anchor_hash(node, first)
+    reads = stage4.memory.backend.unit_reads
+    node.serve(first)
+    node.settle()
+    offload = node.bm.state_offload
+    assert offload.stores_failed >= 1 and h not in offload.hashes
+    # Stage 4 read nothing and stored nothing under the key: a later correct
+    # put cannot be swallowed by a stale one (first writer wins).
+    assert stage4.memory.backend.unit_reads == reads
+    assert stage4.state.key(h) not in server.at()
+    assert stage4.state.stats()["stores_past_read_window"] >= 1
+    # Every stage released its source: no pin is left on the image.
+    assert not node.bm.has_pending_state_store_pins()

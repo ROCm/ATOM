@@ -196,3 +196,64 @@ def test_a_demotion_report_still_reaches_the_lazy_policy(sched):
     assert not sched._demotions
     assert all(sched._block_keys[b][2] for b in cold)
     assert out.connector_completions == set()
+
+
+def _k3_block_manager(entries):
+    """A BlockManager with a PP checkpoint store of `entries` images, hosting
+    the state tier for a lazy UMBP K3 engine."""
+    from conftest import MockConfig
+
+    from atom.model_engine.block_manager import BlockManager
+    from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
+    from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+
+    spec = PagedStateCheckpointSpec(32, 32, "store", image_bytes=25)
+    spec = spec.for_pipeline("pp2-joint:store", 1, 40)
+    config = MockConfig(
+        enable_prefix_caching=True,
+        num_kvcache_blocks=64,
+        kv_cache_block_size=BLOCK,
+        hf_config=SimpleNamespace(model_type="kimi_linear", architectures=[]),
+        kv_transfer_config=_config().kv_transfer_config,
+        pool_entries={"state": 4, "state_checkpoint": entries},
+        pool_entries_per_req={"state": 1},
+    )
+    return BlockManager(
+        config,
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
+        ),
+    )
+
+
+def test_cold_images_are_leased_only_while_the_checkpoint_store_is_short(
+    monkeypatch,
+):
+    monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "1")
+    sched = make_umbp_store_scheduler(_config())
+    bm = _k3_block_manager(entries=4)
+    sched.bind_block_manager(bm)
+    store = bm.paged_state_checkpoints.store
+
+    def keep(h):
+        assert store.begin_store(h, src_slot=0) is not None
+        store.complete_inflight()
+
+    try:
+        assert sched.max_pending_saves == 1  # T2 below two free entries
+        keep(11)
+        assert sched.build_connector_meta().state_stores == []
+        keep(12)
+        keep(13)
+        # One free entry: the coldest image the tier lacks is leased.
+        [(op, _units)] = sched.build_connector_meta().state_stores
+        assert op.prefix_hash == 11 and sched.state_leases_cold == 1
+        # At the bound until it reports; then the next coldest, past the
+        # image the tier now holds.
+        assert sched.build_connector_meta().state_stores == []
+        bm.release_state_store_source(op)
+        bm.settle_state_store(op, ok=True)
+        [(op, _units)] = sched.build_connector_meta().state_stores
+        assert op.prefix_hash == 12
+    finally:
+        sched.close()

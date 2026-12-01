@@ -2475,6 +2475,32 @@ class BlockManager:
         self.state_offload.stores_attempted += len(out)
         return out
 
+    def lease_state_store(self, prefix_hash: int, max_inflight: int) -> tuple | None:
+        """`(operation, unit_ids)` for a lazy tier's store of the READY image
+        of `prefix_hash`, pinned like a nominated store; None when there is
+        no such image, a store of it is in flight, `max_inflight` stores
+        are, or nothing here stores state.
+
+        A lazy tier (UMBP `save_policy: lazy`) takes no nomination at READY:
+        it stores an image as its KV leaves HBM, or before the checkpoint
+        store spends it. The pin reclaims after the save abandon window like
+        a nominated store's (`timeout_reclaimable`): the tier's reader stops
+        itself within that window, so a reclaimed lease is a lost report, and
+        `settle_state_store` forfeits its store (`was_reclaimed`). Reported
+        exactly as a nomination is: `release_state_store_source`, then
+        `settle_state_store`.
+        """
+        coordinator = self.paged_state_checkpoints
+        index = self.state_offload
+        if coordinator is None or index is None or not index.can_store:
+            return None
+        leased = coordinator.acquire_checkpoint_source(
+            prefix_hash, max_inflight=max_inflight, timeout_reclaimable=True
+        )
+        if leased is not None:
+            index.stores_attempted += 1
+        return leased
+
     def settle_state_store(self, op, ok: bool, attempted: bool = True) -> None:
         """One store reported. Release the units, and index the hash if it landed.
 

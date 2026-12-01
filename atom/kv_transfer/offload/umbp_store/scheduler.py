@@ -763,7 +763,109 @@ class UMBPK3StoreScheduler(_UMBPKimiK3, UMBPStoreOffloadScheduler):
 
 class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
     """Kimi-K3 on UMBP, ``save_policy: lazy``: MLA rows are put when HBM is
-    about to evict their blocks."""
+    about to evict their blocks, and the KDA images with them.
+
+    An image is no use without its rows, nor rows without an image at their
+    boundary. Stored at READY, an image would reach the server well before the
+    rows it belongs to (they leave only when HBM demotes them), age out of the
+    server's LRU first and leave those rows unloadable; and a session that
+    returns while its KV is still in HBM never reads it. So images follow
+    their KV out of HBM instead (the BlockManager nominates none at READY):
+
+    * T1, with the KV: a demotion that takes a block whose boundary has a
+      READY image leases that image into the same step's stores, so rows and
+      image reach the server together and age together. A spent anchor (read
+      once by the next turn, which filed its successor) is left behind; an
+      image the tier already holds is touched instead of stored again.
+    * T2, before the checkpoint store spends it: while the store has fewer
+      free entries than two batches of stores, its coldest READY images the
+      tier lacks (spent anchors aside) are leased, so a session whose KV
+      outlives its image in HBM can still resume from the tier's copy.
+
+    Leases are bounded by `max_pending_saves` and reported like nominations.
+    """
+
+    def __init__(self, config: Any) -> None:
+        super().__init__(config)
+        # Images leased beside their demoted KV (T1) and out of a tight
+        # checkpoint store (T2); T1 images left behind as spent anchors, or
+        # because the stores in flight were at their bound; images the tier
+        # already held that a demotion touched instead.
+        self.state_leases_with_kv = 0
+        self.state_leases_cold = 0
+        self.state_spent_anchors_skipped = 0
+        self.state_leases_refused = 0
+        self.state_touches_with_kv = 0
+
+    def build_connector_meta(self):
+        # Before the base builds the step: the stores leased here and by this
+        # step's demotions (`_demotion_request`) ride its metadata together.
+        self._lease_cold_images()
+        return super().build_connector_meta()
+
+    def _demotion_request(
+        self, operation: SaveOperationId, block_ids: list[int], hashes: list
+    ) -> LMCacheReqMeta:
+        self._lease_images_with_kv(block_ids)
+        return super()._demotion_request(operation, block_ids, hashes)
+
+    def _state_tier_parts(self):
+        """`(BlockManager, checkpoint coordinator, state index)` when this
+        engine stores images, else None."""
+        bm = self._block_manager
+        coordinator = getattr(bm, "paged_state_checkpoints", None)
+        index = getattr(bm, "state_offload", None)
+        if coordinator is None or index is None or not index.can_store:
+            return None
+        return bm, coordinator, index
+
+    def _lease_images_with_kv(self, block_ids: list[int]) -> None:
+        """T1: lease the READY image at the boundary of each demoted block."""
+        parts = self._state_tier_parts()
+        if parts is None:
+            return
+        bm, coordinator, index = parts
+        blocks = bm.kv.blocks
+        for block_id in block_ids:
+            h = blocks[block_id].hash
+            if index.could_serve(h):
+                # The tier holds it already: keep its recency beside the KV
+                # being stored now rather than copy it out again.
+                index.want_touch(h)
+                self.state_touches_with_kv += 1
+                continue
+            if not coordinator.contains(h):
+                continue
+            if coordinator.restores_of(h) == 1:
+                self.state_spent_anchors_skipped += 1
+                continue
+            leased = bm.lease_state_store(h, self.max_pending_saves)
+            if leased is None:
+                self.state_leases_refused += 1
+                continue
+            self._pending_state_stores.append(leased)
+            self.state_leases_with_kv += 1
+
+    def _lease_cold_images(self) -> None:
+        """T2: lease the coldest READY images the tier lacks while the
+        checkpoint store is short of two batches of stores' worth of entries."""
+        parts = self._state_tier_parts()
+        if parts is None:
+            return
+        bm, coordinator, index = parts
+        cap = self.max_pending_saves
+        store = coordinator.store
+        if store.pool.num_free >= 2 * cap * store.units_per_checkpoint:
+            return
+        for h in list(coordinator.cold_offload_candidates(2 * cap)):
+            if index.could_serve(h):
+                continue
+            # None: the stores in flight are at their bound, or one of this
+            # image is; either way nothing to queue for it this step.
+            leased = bm.lease_state_store(h, cap)
+            if leased is not None:
+                self._pending_state_stores.append(leased)
+                self.state_leases_cold += 1
 
     def _tier_lookup_start(self, seq: Any) -> int:
         """Past the KV-resident prefix, not past the last resumable rung.

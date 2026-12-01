@@ -149,3 +149,23 @@ def test_a_ready_checkpoint_is_nominated_only_to_an_eager_umbp_tier(policy):
         assert stores == [] and not store._offload_sink
     else:
         assert [op.prefix_hash for op, _units in stores] == [11]
+
+
+def test_a_lazy_tier_leases_a_ready_image_and_a_reclaimed_lease_is_forfeited():
+    bm = _bm("lazy")
+    store = bm.paged_state_checkpoints.store
+    assert store.begin_store(11, src_slot=0) is not None
+    store.complete_inflight()
+    op, _units = bm.lease_state_store(11, 4)
+    assert op.prefix_hash == 11 and bm.state_offload.stores_attempted == 1
+    assert bm.lease_state_store(11, 4) is None  # one store of an image at a time
+    bm.release_state_store_source(op)
+    bm.settle_state_store(op, ok=True)
+    assert 11 in bm.state_offload.hashes
+    # Past the abandon window the lease is taken back like a nomination, and
+    # a late success is not trusted.
+    op, _units = bm.lease_state_store(11, 4)
+    assert bm.reclaim_stale_state_store_pins(1e-9) == 1
+    bm.settle_state_store(op, ok=True)
+    assert bm.state_offload.stores_untrusted == 1
+    assert bm.lease_state_store(12, 4) is None  # no such image

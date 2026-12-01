@@ -278,3 +278,52 @@ def test_change_log_names_the_hashes_behind_each_generation():
     assert 202 not in c.store.changed_since(middle)
     c.store.clear()
     assert c.store.changed_since(middle) is None
+
+
+# -- a lazy offload tier's leases (UMBP save_policy lazy) --------------------
+
+
+def test_a_reclaimable_lease_is_reclaimed_like_a_nomination_and_forfeited():
+    c = coordinator(num_units=6)
+    ready(c, 101)
+    ready(c, 202)
+    explicit, _ = c.acquire_checkpoint_source(101)
+    lazy, _ = c.acquire_checkpoint_source(202, timeout_reclaimable=True)
+    # Only the reclaimable lease goes after the window: the explicit one's
+    # reader may still be reading, and only a report can end it.
+    assert c.reclaim_stale_offload_pins(timeout_s=1e-9) == 1
+    assert c.was_reclaimed(lazy) and not c.was_reclaimed(explicit)
+    assert c.store.records[c.store.lookup(202)].pin_count == 0
+    assert c.store.records[c.store.lookup(101)].pin_count == 1
+    c.settle_offload_store(explicit)
+
+
+def test_restores_of_counts_the_reads_of_a_ready_image():
+    c = coordinator(num_units=6)
+    assert c.restores_of(101) is None
+    ready(c, 101)
+    assert c.restores_of(101) == 0
+    assert c.begin_restore(101, dst_slot=1)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert c.restores_of(101) == 1
+
+
+def test_cold_candidates_are_ready_unpinned_and_not_spent_coldest_first():
+    c = coordinator(num_units=9)
+    for h in (101, 202, 303):
+        ready(c, h)
+    assert list(c.cold_offload_candidates(5)) == [101, 202, 303]
+    assert list(c.cold_offload_candidates(2)) == [101, 202]
+    assert list(c.cold_offload_candidates(0)) == []
+    # An image a store is reading is not one; the walk from the cold end is
+    # bounded (here to the coldest image alone, the pinned one).
+    operation, _ = c.acquire_checkpoint_source(101)
+    assert list(c.cold_offload_candidates(5, scan=1)) == []
+    assert list(c.cold_offload_candidates(5)) == [202, 303]
+    c.settle_offload_store(operation)
+    # Nor is a spent anchor (read once by the turn that superseded it).
+    assert c.begin_restore(202, dst_slot=1)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert list(c.cold_offload_candidates(5)) == [101, 303]
