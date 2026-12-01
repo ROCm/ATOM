@@ -672,8 +672,14 @@ process connects to. A prefix is resumed from the tier only where every stage ho
   recipe's `--state-checkpoint-interval-tokens -1` anchor is what the tier stores). `save_policy lazy` stores an
   image beside its KV when HBM demotes it; `eager` stores both after the prefill.
 - `state_staging_mib` is HBM per stage for two image lanes; registration fails and names the size it needs.
-- Cross-tray lookups (stages 4-7 on the second tray's server) and the cross-host save deadline are not handled yet:
-  run one tray (PP4) until they are.
+- **PP8 over two trays**: run one server per tray and give both trays the same config, plus
+  `"umbp_store.lookup_addresses":["unix:///tmp/umbp/server.sock","<tray 2 IP>:50070"]`. Stages 4-7 put and get
+  their rows and images on tray 2's server through the same socket path; only the PP head asks tray 2's lookup
+  listener, which needs a Mori build with `UMBP_STANDALONE_LOOKUP_ADDRESS` (start tray 2's server with
+  `UMBP_STANDALONE_LOOKUP_ADDRESS=<tray 2 IP>:50070`). The engine refuses a pipeline across trays without one address
+  per tray. Watch the `[PP-CLOCK]` bound on tray 2's boot (tray 2's KV saves read nothing until it is there), an
+  `umbp_endpoint_mismatch` of 0, and `xnode_*` in `[OFFLOAD-LOOKUP-STATS]` (`umbp_xnode_*`: the tray whose server
+  evicts first).
 - What to watch: `[OFFLOAD-STATE-STATS]` per stage (stores refused = server full, `stores_past_read_window`,
   `loads_missed`, `touches_gone`, lane waits), the `joint kv:` line (`state_tier` boundaries and `joint_skips`), the
   scheduler's `umbp_state_*` statistics, and the server's `local_evict_total`. A one-shot image read back stays the
