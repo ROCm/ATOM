@@ -24,6 +24,7 @@ import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as LY
 from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF
 from atom.models.deepseek_v41.mono.gfx1250.kernels import sample_common as SF
@@ -39,11 +40,11 @@ TPTRS = ['xh', 'hw', 'logits', 's0', 's1', 's2', 's3', 'sids', 'dids', 'outtok',
 # PROB_DRAFT + BLOCK_VERIFY), greedy rows the argmax match. qlog [8][5][32320] f32: this rank's draft logits of the step
 # (read by the next step's verification), qids [8][5] i32 the drafts it was kept for (both persistent across steps);
 # prow [48][8] f32 scratch.
-SOFF = 16 * 40960 * 16
-SOFF2 = SOFF + 4 * 4 * 48 * SF.UNITS * 16
+SOFF = D.RECV_SLOTS * D.TP_TG * 16
+SOFF2 = SOFF + 4 * D.TP * 48 * SF.UNITS * 16
 # (ctx TP) draft_ctx's main_proj exchange slots: past the sampling slots actually used (4 passes x 4 sources x ROWS rows x
 # UNITS units), before the Markov words
-assert CX.CX_OFF >= SOFF + 4 * 4 * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF + CX.TPR * CX.CX_SRC <= SOFF2
+assert CX.CX_OFF >= SOFF + 4 * D.TP * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF + CX.TPR * CX.CX_SRC <= SOFF2
 CX_TAG_LAYER = hx.LAYER_SLOTS - 1   # (ctx TP) the exchange's tag slot: past every layer's (target + draft + entries)
 HEAD_LDS = max(HF.LDS8, 2 * 2 * 32 * 32 * 4)   # (h8) LDS the MXFP8 head needs (launch smem >= this)
 

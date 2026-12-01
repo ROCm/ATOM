@@ -1380,7 +1380,7 @@ def stage_F_cluster(c):
 def tp_allreduce(c, region, tag):
     """This CTA's 20 cols x TR rows (fp32 in LDS [r][20]) -> bf16 pairs, 2 pairs a thread as one 16-byte LL pair
     {d0, tag, d1, tag} (hx.put2: two 8-byte SCOPE_SYS stores, each half self-tagged -- no reliance on an untorn 16-byte
-    access, which no document guarantees) to every peer's receive region (region * 4 + src); the 3 peers' halves peeked
+    access, which no document guarantees) to every peer's receive region (region * D.TP + src); the TP - 1 peers' halves peeked
     together (8-byte SCOPE_SYS loads, each checked on its own tag) and summed -> tpout and (device scope) row-major bf16
     [row][5120] at ytgt (the next front's input y)."""
     t, b, TR = c["t"], c["b"], c["TR"]
@@ -1396,16 +1396,16 @@ def tp_allreduce(c, region, tag):
             lo.append(hx.lload(c["sm"] + ((wi // 10) * 20 + 2 * (wi % 10)) * 4, F32))
             hi.append(hx.lload(c["sm"] + ((wi // 10) * 20 + 2 * (wi % 10) + 1) * 4, F32))
             wv.append(lo[k].to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (hi[k].to(BF16).bitcast(fx.Int16).to(I32) << 16))
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if o != rank:
-                hx.put2(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
+                hx.put2(c["recv"][o] + (i64((region * D.TP) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
         sl = [lo[k].to(BF16).to(F32) for k in range(2)]
         sh = [hi[k].to(BF16).to(F32) for k in range(2)]
-        gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(4) if o != rank]
+        gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(D.TP) if o != rank]
         t0 = hx.clock()
         pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
         bad_ = I32(0)
-        for k in range_constexpr(6):
+        for k in range_constexpr(2 * (D.TP - 1)):
             bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         st_ = I32(0)
         while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
@@ -1413,10 +1413,10 @@ def tp_allreduce(c, region, tag):
             st_ = hx._stop_due(st_, t0)
             pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
             bad_ = I32(0)
-            for k in range_constexpr(6):
+            for k in range_constexpr(2 * (D.TP - 1)):
                 bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         hx._stop_mark((bad_ != 0) & (st_ == fx.Int32(0)))
-        for o in range_constexpr(3):
+        for o in range_constexpr(D.TP - 1):
             for q in range_constexpr(2):
                 sl[q] = sl[q] + (pg[o * 2 + q][0] << 16).bitcast(F32)
                 sh[q] = sh[q] + (pg[o * 2 + q][0] & I32(-65536)).bitcast(F32)
@@ -1528,9 +1528,9 @@ def tp3_push(c, region, tag):
         hi = f3v(wi // WPR, 2 * (wi % WPR) + 1)
         wv.append(lo.to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (hi.to(BF16).bitcast(fx.Int16).to(I32) << 16))
     if (b < NOWN) & (t < TPG2):
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if o != rank:
-                hx.put2(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
+                hx.put2(c["recv"][o] + (i64((region * D.TP) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
     return wv
 
 
@@ -1546,11 +1546,11 @@ def tp3_sum(c, region, tag, own):
         # (S3 f3q) this rank's own bf16 values: tp3_push's words (bit for bit the former LDS re-read, rounded to bf16)
         sl = [(own[k] << 16).bitcast(F32) for k in range(2)]
         sh = [(own[k] & I32(-65536)).bitcast(F32) for k in range(2)]
-        gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(4) if o != rank]
+        gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(D.TP) if o != rank]
         t0 = hx.clock()
         pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
         bad_ = I32(0)
-        for k in range_constexpr(6):
+        for k in range_constexpr(2 * (D.TP - 1)):
             bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         st_ = I32(0)
         while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
@@ -1558,10 +1558,10 @@ def tp3_sum(c, region, tag, own):
             st_ = hx._stop_due(st_, t0)
             pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
             bad_ = I32(0)
-            for k in range_constexpr(6):
+            for k in range_constexpr(2 * (D.TP - 1)):
                 bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
         hx._stop_mark((bad_ != 0) & (st_ == fx.Int32(0)))
-        for o in range_constexpr(3):
+        for o in range_constexpr(D.TP - 1):
             for q in range_constexpr(2):
                 sl[q] = sl[q] + (pg[o * 2 + q][0] << 16).bitcast(F32)
                 sh[q] = sh[q] + (pg[o * 2 + q][0] & I32(-65536)).bitcast(F32)

@@ -1083,7 +1083,7 @@ def _rv_wmax(v):   # (the router's wave max: front imports moe, so a call-time i
 #   DN   hidden cols [128 s, 128 s + 128): wave k < 6 the row's pick k (8 tiles x 5 K steps, its first two tiles issued
 #        before the wait for the pick's 18 group flags), wave 6 the shared expert (FP8) of row r (its 18 flags); x the
 #        route weight, the 7 partials summed in fixed order in LDS -> 128 bf16
-#   J    the 128-col partial pushed as tagged 16-byte words {w0, tag, w1, tag} to the 4 ranks' receive regions [r][s]
+#   J    the 128-col partial pushed as tagged 16-byte words {w0, tag, w1, tag} to the TP ranks' receive regions [r][s]
 # Shared CTAs 144..159: x8 of all TR rows (x8_self), the FP8 shared UG's 72 16-row tiles evenly (CTA j: tiles
 #   [72 j / 16, 72 (j + 1) / 16), 4 or 5), K over the 8 waves, SwiGLU -> bf16 LL words of the rows' act (c["shact"]);
 #   the down's shared wave quantizes the row (ug_epilogue's MXFP8, bit-identical).
@@ -1293,30 +1293,30 @@ def dn_row(c, s):
 
 @ASTRewriter.transform
 def push_row(c, s, region, tag):
-    """The row's 128-col partial (64 words) as 32 tagged 16-byte words to the 4 ranks' region [r][s] (own rank too)."""
+    """The row's 128-col partial (64 words) as 32 tagged 16-byte words to the TP ranks' region [r][s] (own rank too)."""
     t, sm, r, rank = c["t"], c["sm"], c["row"], c["rank"]
     if t < 32:
         w0 = hx.lload(sm + DRED + 7 * 512 + (2 * t) * 4, I32)
         w1 = hx.lload(sm + DRED + 7 * 512 + (2 * t + 1) * 4, I32)
         v = fx.Vector.from_elements([w0, I32(tag), w1, I32(tag)], I32)
         slot = (r * NRC + s) * 32 + t
-        for o in range_constexpr(4):
-            hx.gstore(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(slot)) * 16, v, nt=True)
+        for o in range_constexpr(D.TP):
+            hx.gstore(c["recv"][o] + (i64((region * D.TP) * TP_TG) + i64(rank * TP_TG) + i64(slot)) * 16, v, nt=True)
 
 
 @ASTRewriter.transform
 def recv_owner(c, region, tag, TR):
-    """Owner b < 160: its 32 cols of every row from the 4 ranks' pushes, summed in rank order -> y2 (bf16)."""
+    """Owner b < 160: its 32 cols of every row from the TP ranks' pushes, summed in rank order -> y2 (bf16)."""
     t, b, rank = c["t"], c["b"], c["rank"]
     if t < TR * 8:
         r = t // 8
         q = t % 8
         slot = (r * NRC + b // 4) * 32 + 8 * (b % 4) + q
-        gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(4)]
+        gps = [c["recv"][rank] + (i64((region * D.TP) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(D.TP)]
         t0 = hx.clock()
         got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
         bad = I32(0)
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
         st = I32(0)
         while (bad != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st == fx.Int32(0)):
@@ -1324,13 +1324,13 @@ def recv_owner(c, region, tag, TR):
             st = hx._stop_due(st, t0)
             got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
             bad = I32(0)
-            for o in range_constexpr(4):
+            for o in range_constexpr(D.TP):
                 bad = bad | ((got[o][1] != tag) | (got[o][3] != tag)).select(I32(1), I32(0))
         hx._stop_mark((bad != 0) & (st == fx.Int32(0)))
         for h in range_constexpr(2):
             sl = F32(0.0)
             sh = F32(0.0)
-            for o in range_constexpr(4):
+            for o in range_constexpr(D.TP):
                 wv = got[o][2 * h]
                 sl = sl + (wv << 16).bitcast(F32)
                 sh = sh + (wv & I32(-65536)).bitcast(F32)
