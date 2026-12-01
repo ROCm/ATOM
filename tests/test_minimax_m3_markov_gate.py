@@ -141,7 +141,14 @@ def test_sharded_markov_sample_truth_table(monkeypatch, m, change, want):
 def _stub_dense_path(model, bs, seen):
     """The all-gathered path: a head returning [bs * T, V] logits, a Markov
     head writing ids and returning its W1 rows, a confidence head."""
-    model.lm_head = lambda hidden: torch.zeros(bs * T, 8)
+
+    class DenseHead:  # TP 1: `_sharded_markov_sample` is False
+        tp_size, bias = 1, None
+
+        def __call__(self, hidden):
+            return torch.zeros(bs * T, 8)
+
+    model.lm_head = DenseHead()
 
     def sample_next(prev, logits, out):
         out.copy_(prev + 1)
