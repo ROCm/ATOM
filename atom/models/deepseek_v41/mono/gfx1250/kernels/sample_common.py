@@ -135,8 +135,18 @@ UNITS = 96          # 16-byte units a (pass, src, row) slot: 86 histogram units 
 HB = 4096           # LDS: per-source records [src][256] f32 (16 KB) / scalars [src] 8 B
 
 
-def roff(p, src, row, u):
-    return (i64(p * 4 + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
+def geom(TR):
+    """(rows, CPR) of a sampling pass for a step of TR target rows: TR rows x CPR CTAs <= 192 (CTAs 192.. run the draft
+    context meanwhile), CPR a power of two <= 32 (the row folds are xor butterflies). TR = 6: (6, 32), as c1."""
+    rows = max(TR, ROWS)
+    cpr = 1
+    while cpr * 2 <= CPR and cpr * 2 * rows <= ROWS * CPR:
+        cpr *= 2
+    return rows, cpr
+
+
+def roff(p, src, row, u, rows=ROWS):
+    return (i64(p * 4 + src) * rows + i64(row)) * (UNITS * 16) + i64(u) * 16
 
 
 def zload(base, c0, CH, V, t, k, invT):

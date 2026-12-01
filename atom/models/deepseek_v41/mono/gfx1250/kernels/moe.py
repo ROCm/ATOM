@@ -1113,6 +1113,22 @@ assert SHA_R + 8 * SHA_NB * SHA_SL <= 160000
 SHAL = 198000                      # LDS (down CTA): the row's shared MID row (fp8 [640], then codes [20] at SHAL + 640)
 
 
+RPG = 240 // NRC                   # rows the 240 routed CTAs cover at once (6): CTA i is (row i // 40, slice i % 40)
+DNP_STRIDE = 4096                  # (c2) LDS bytes between two passes' down partials (DRED: 7 x 512 + 256 B each) / 32 B of tag words
+
+
+def dn_passes(TR):
+    """Rows a routed CTA's down covers: pass p is row rslot_row + RPG * p (< TR); one pass up to RPG = 6 rows (c1)."""
+    return -(-TR // RPG)
+
+
+def dn_pass_c(c, p):
+    """The down / push dict of pass p: its row's partials at DRED + p * DNP_STRIDE and tag words at DFL + 32 p (pass 0: c itself)."""
+    if p == 0:
+        return c
+    return dict(c, dred=DRED + p * DNP_STRIDE, dfl_off=32 * p)
+
+
 def rslot(b):
     """(row, slice) of routed CTA b (b in 144..159: the shared CTAs, row 99)."""
     i = (b < SC0).select(b, b - NSC)
@@ -1188,6 +1204,8 @@ def dn_row(c, s):
     LDS as before and tags it, its helper waits the LDS tag (no second poller on the memory system). Every tile's WMMA
     chain, partial and slot as before (bit for bit)."""
     t, w, l, sm, r = c["t"], c["w"], c["l"], c["sm"], c["row"]
+    DRED_ = c.get("dred", DRED)   # (c2) this pass's partials / packed row (a CTA runs TR / 6 rows in turn: dn_pass)
+    DFL_ = DFL + c.get("dfl_off", 0)   # its LDS tag words
     KT = c.get("ktop", TOPK)   # (draft: top-3; wave KT = the shared expert)
     tl = l % 16
     H16 = "h16" in c
@@ -1228,9 +1246,9 @@ def dn_row(c, s):
             if fx.const_expr(H16):   # (the pick's main wave polls it, its helper waits the row's LDS tag)
                 if ws < 8:
                     mid_ll(c, mid_row(c, ui, pos), l, pal)
-                    lds_tag_put(sm + DFL + wr * 4, c["mtag"], l)
+                    lds_tag_put(sm + DFL_ + wr * 4, c["mtag"], l)
                 else:
-                    lds_tag_wait(sm + DFL + wr * 4, c["mtag"])
+                    lds_tag_wait(sm + DFL_ + wr * 4, c["mtag"])
             else:
                 mid_ll(c, mid_row(c, ui, pos), l, pal)
             B = [(ldb_l(pal, ks, l), hx.lload(pal + 640 + ks * 4, I32)) for ks in range(DNU)]
@@ -1251,15 +1269,15 @@ def dn_row(c, s):
                 ops = ops[:j % DNPD] + [tile_loads(j + DNPD)] + ops[j % DNPD + 1:]
             sched_barrier()
             if tl == 0:   # token 0: cols j * 16 + (l // 16) * 8 + jj, the pick's weighted bf16 partial
-                hx.lstore(sm + DRED + (wr * 128 + (j0 + j) * 16 + (l // 16) * 8) * 4,
+                hx.lstore(sm + DRED_ + (wr * 128 + (j0 + j) * 16 + (l // 16) * 8) * 4,
                           fx.Vector.from_elements([(acc[jj] * wt).to(BF16).to(F32) for jj in range(8)], F32), align=16)
     if wr == KT:   # the shared expert (FP8) of row r: its MXFP8 MID row made here from the shared act (sh_act_q8)
         if fx.const_expr(H16):
             if ws < 8:
                 sh_act_q8(c, r, l, sm)
-                lds_tag_put(sm + DFL + KT * 4, c["mtag"], l)
+                lds_tag_put(sm + DFL_ + KT * 4, c["mtag"], l)
             else:
-                lds_tag_wait(sm + DFL + KT * 4, c["mtag"])
+                lds_tag_wait(sm + DFL_ + KT * 4, c["mtag"])
         else:
             sh_act_q8(c, r, l, sm)
         B = [(ldb_l(sm + SHAL, ks, l), hx.lload(sm + SHAL + 640 + ks * 4, I32)) for ks in range(DNU)]
@@ -1269,21 +1287,21 @@ def dn_row(c, s):
             for ks in range_constexpr(DNU):
                 acc = wmma_fp8(avec8(ra[ks]), ra[ks][4], B[ks][0], B[ks][1], acc)
             if tl == 0:
-                hx.lstore(sm + DRED + (KT * 128 + (j0 + j) * 16 + (l // 16) * 8) * 4,
+                hx.lstore(sm + DRED_ + (KT * 128 + (j0 + j) * 16 + (l // 16) * 8) * 4,
                           fx.Vector.from_elements([acc[jj] for jj in range(8)], F32), align=16)
     if fx.const_expr(H16):
         hx.bar_all()
     else:
         hx.bar()
     if t < 64:   # 2 cols a thread: the 6 picks in order, then the shared row -> bf16 pair
-        lo2 = [hx.lload(sm + DRED + (k * 128 + 2 * t) * 4, F32, 2) for k in range(KT + 1)]
+        lo2 = [hx.lload(sm + DRED_ + (k * 128 + 2 * t) * 4, F32, 2) for k in range(KT + 1)]
         a0 = lo2[0][0]
         a1 = lo2[0][1]
         for k in range_constexpr(1, KT + 1):
             a0 = a0 + lo2[k][0]
             a1 = a1 + lo2[k][1]
         wd = a0.to(BF16).bitcast(fx.Int16).to(I32) & 0xFFFF | (a1.to(BF16).bitcast(fx.Int16).to(I32) << 16)
-        hx.lstore(sm + DRED + 7 * 512 + t * 4, wd)
+        hx.lstore(sm + DRED_ + 7 * 512 + t * 4, wd)
     if fx.const_expr(H16):
         if ws < 8:   # (the helpers are done: back to their park)
             hx.bar()
@@ -1296,8 +1314,8 @@ def push_row(c, s, region, tag):
     """The row's 128-col partial (64 words) as 32 tagged 16-byte words to the 4 ranks' region [r][s] (own rank too)."""
     t, sm, r, rank = c["t"], c["sm"], c["row"], c["rank"]
     if t < 32:
-        w0 = hx.lload(sm + DRED + 7 * 512 + (2 * t) * 4, I32)
-        w1 = hx.lload(sm + DRED + 7 * 512 + (2 * t + 1) * 4, I32)
+        w0 = hx.lload(sm + c.get("dred", DRED) + 7 * 512 + (2 * t) * 4, I32)
+        w1 = hx.lload(sm + c.get("dred", DRED) + 7 * 512 + (2 * t + 1) * 4, I32)
         v = fx.Vector.from_elements([w0, I32(tag), w1, I32(tag)], I32)
         slot = (r * NRC + s) * 32 + t
         for o in range_constexpr(4):
@@ -1553,6 +1571,17 @@ def udir_ok(TR, NP):
     return TR <= MAXTOK and TR < 8 * PASSES(TR) and NP <= UDIR_NP_MAX   # (c2) TR < 8 for one pass (c1), < 16 for two; NP <= 64 -> 96
 
 
+def ug_rounds(NP):
+    """(c2) Rounds of a routed CTA's UG groups: a CTA i takes the groups [U i / 240, U (i + 1) / 240) of U = 18 x (union entries
+    <= NP) -- up to ceil(18 NP / 240) of them, 2 a round (c1, NP 36: 3 groups, 2 rounds)."""
+    return max(2, -(-(-(-NUG * NP // CTAS_R)) // 2))
+
+
+def ug_slot(rd):
+    """The LDS slot of round rd's amax words (O_RED8 + 1024 slot; 2048.. holds the counters / the helpers' tags: skipped)."""
+    return rd if rd < 2 else rd + 1
+
+
 def uni_masks(c):
     """(udir) the routed union as lane masks (wave-uniform): chunk cc = experts 32 cc + l with a pick (O_CNT > 0), every
     chunk's count issued first; their popcounts (the shared pseudo-experts / overflow chunks not in the union)."""
@@ -1672,7 +1701,11 @@ def ug_union(c, i, TR):
         u1 = (U * (i + 1)) // (CTAS_R)
     if fx.const_expr(UD):
         wq = ufl(w // 4)
-    for rd in range_constexpr(1 if U16 else 2):
+    NP_ = c.get("NP", TR * c.get("ktop", TOPK))
+    UGR = ug_rounds(NP_)   # (c2) rounds a CTA's groups need (2 up to 53 union entries)
+    RDL = [0] + list(range(2, UGR)) if U16 else list(range(UGR))   # (udir 16-wave: round 1 is the helpers')
+    for ri_ in range_constexpr(len(RDL)):
+        rd = RDL[ri_]
         G = u0 + rd * 2 + w // 4
         live = G < u1
         Gc = fx.max(fx.min(G, u1 - 1), I32(0))
@@ -1689,7 +1722,7 @@ def ug_union(c, i, TR):
             if hx.unlikely(live):
                 cu = dict(c, l=hx.opaque_v(fx.thread_idx.x) % 32)
                 ms1, pcs1 = uni_masks(cu)
-                e = uni_find(ms1, pcs1, fx.max(fx.min(u0 + 2 + wq, u1 - 1), I32(0)) // NUG, cu["l"])
+                e = uni_find(ms1, pcs1, fx.max(fx.min(u0 + 2 * rd + wq, u1 - 1), I32(0)) // NUG, cu["l"])
                 n, pk = uni_pick(cu, e, uni_picks(cu), TR)
             ex = i64(e)
         else:
@@ -1698,7 +1731,7 @@ def ug_union(c, i, TR):
             pk = hx.lload(sm + O_LST + (e * MAXTOK + (tl < n).select(tl, I32(0))) * 4, I32)
             ex = i64(pslot(e, sm))
         acc1 = fx.Vector.filled(8, 0.0, F32)
-        if (hx.unlikely(live) if rd == 1 else live):   # (c1 code size: a second round is rare, off the hot path)
+        if (hx.unlikely(live) if rd >= 1 else live):   # (c1 code size: a second round is rare, off the hot path)
             if fx.const_expr(U16):   # (ugt) the main waves' A by TDM through their LDS rings
                 acc1 = ug_body1t(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
             else:
@@ -1712,7 +1745,7 @@ def ug_union(c, i, TR):
             xv = silu_clamp(acc1[q], acc1[q].shuffle_xor(16, 32))
             x.append(xv)
             am = fx.max(am, abs(xv))
-        ab = sm + O_RED8 + rd * 1024
+        ab = sm + O_RED8 + ug_slot(rd) * 1024
         hx.lstore(ab + (w * 32 + l) * 4, am)
         if fx.const_expr(rd == 0 and not UD):
             if c["t"] < 4:   # the groups' arrival counters (rounds 0 / 1)
@@ -1720,7 +1753,7 @@ def ug_union(c, i, TR):
         if fx.const_expr(rd == 0):   # (S2 oa2) this wave's shdn copies landed; the barrier: every main wave's
             hx.wait_asynccnt0()
         hx.bar()
-        if (hx.unlikely(live) if rd == 1 else live):
+        if (hx.unlikely(live) if rd >= 1 else live):
             qq = w % 4
             b0 = w - qq
             amx = hx.lload(ab + (b0 * 32 + l) * 4, F32)

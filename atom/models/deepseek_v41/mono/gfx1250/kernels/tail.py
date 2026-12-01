@@ -76,27 +76,28 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         if b % TAIL_L2_ONE_IN == 0:
             hx.code_prefetch_near(t, b, codeend, TAIL_L2_KB, pc=pc0)
     handoff(tc, t, False)   # LY.HEAD (offset 0)
-    HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
+    ROWS_, CPR_ = SF.geom(T)   # (c2) sampling rows / CTAs a row of this step (T = 6: 6 x 32)
+    HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, ROWS_)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     handoff(tc + i64(LY.HEAD_DONE), t, False)
     # sampling + verification (outtok / verdict / anc written by CTA 0 after its last handoff) on the ROWS x CPR sampling
     # CTAs; the draft context KV on the others meanwhile (it sat inside the sampling's exchanges, on its critical path:
     # ctx0 12.1 + wkv 4.6 us, ktrace gapS; on 64 CTAs it takes ~29-36 us, fixture ctx64.py)
     # (brswap) the draft-context CTAs' branch first: the sampling CTAs' code placed after the ctx split's
-    if b >= SF.ROWS * SF.CPR:
+    if b >= ROWS_ * CPR_:
         if fx.const_expr(ctx is not None):
             # (ctx TP, with the step epoch) main_proj split over the ranks, its columns exchanged in the receive halves
-            CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), SF.ROWS * SF.CPR, CX.CTAS - SF.ROWS * SF.CPR, kv_fp4,
+            CX.ctx_split(ctx, t, b, T, tc + i64(LY.CTX_SPLIT), ROWS_ * CPR_, CX.CTAS - ROWS_ * CPR_, kv_fp4,
                          **({} if tep is None else dict(recv=recv, rank=rank, tag=hx.epoch32(tep, fx.Int32(CX_TAG_LAYER), 0))))
         # (dpre3) D's pre-verdict part on the first draft-context CTA after its ctx_split (it finishes ~10 us before the
         # sampling's last handoff): P4's handoff count -> the global buffer (rec2) + a count CTA 0's D waits on
-        if b == SF.ROWS * SF.CPR:
+        if b == ROWS_ * CPR_:
             SPF.dpre_global(tc + i64(LY.SAMPLE), t, tptr(tp, 'sparam'), P['dids'], tptr(tp, 'qids'), tptr(tp, 'prow'),
-                            P['sids'], P['s2'])
+                            P['sids'], P['s2'], TR=T)
     else:
         SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
                           [r + i64(SOFF) for r in recv], rank, (1 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 2), 0)), tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
                           tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
-                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'])
+                          outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'], TR=T)
     # done: the verify's outputs reach the rest of this launch (one launch: the draft entry reads them); a launch that
     # ends here leaves them to stream order (the draft launch, the host's copies after its end event)
     if fx.const_expr(done):
@@ -104,9 +105,9 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
 
 
 @ASTRewriter.transform
-def draft(tp, t, b, sm, tc, recv, rank, head_d=4, tep=None):
+def draft(tp, t, b, sm, tc, recv, rank, head_d=4, tep=None, TRD=5):
     P = {k: tptr(tp, k) for k in ('hw', 'anc', 'dh', 'dlog', 'mw1', 'mw2', 'mids', 'memb', 'mbest')}
-    HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
+    HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.geom(TRD)[0])   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     MPF.head_local(t)   # (no DRAFT_HEAD_DONE all-CTA handoff: Markov CTA b reads only head CTA b's tiles)
     MPF.markov_once(P['dlog'], P['anc'], P['mw1'], P['mw2'], P['mids'], P['memb'], P['mbest'], tc + i64(LY.MARKOV),
                     [r + i64(SOFF2) for r in recv], rank, (101 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 3), 0)), t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),

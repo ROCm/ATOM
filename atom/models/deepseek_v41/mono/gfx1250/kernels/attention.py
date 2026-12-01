@@ -205,7 +205,13 @@ def pf_rows(base, stride, rows, nbytes, t):
         hx.prefetch(base + i64(ic // lines) * stride + i64(ic % lines) * 128)
 
 
-X8L, X8C = 16384, 16384 + 6 * 2560   # (v2) LDS: stage A's x8 K half [TR][2560] and its block codes [TR][80]
+X8L = 16384   # (v2) LDS: stage A's x8 K half [TR][2560], then its block codes [TR][80] at X8C(TR)
+
+
+def X8C(TR):
+    """LDS offset of stage A's block codes: past the TR rows of x8 (c1: 16384 + 6 x 2560; a fixed 6-row offset overlapped the
+    codes with x8 rows 6.. for TR > 6)."""
+    return X8L + max(TR, 6) * 2560
 
 
 # ------------------------------------------------------------------ A: wqkv_a + cluster sum / q quant / kv bf16
@@ -277,7 +283,7 @@ def stage_A(c):
                             wds = q8words(vals, inv_pow2(code))
                             hx.lstore(sm + X8L + rr * 2560 + bc * 32, fx.Vector.from_elements(wds[:4], I32), align=16)
                             hx.lstore(sm + X8L + rr * 2560 + bc * 32 + 16, fx.Vector.from_elements(wds[4:], I32), align=16)
-                            hx.lstore(sm + X8C + (rr * 80 + bc) * 4, code)
+                            hx.lstore(sm + X8C(TR) + (rr * 80 + bc) * 4, code)
                             if fx.const_expr("axn" in c):   # the attention input normed (bf16) for the indexer / compressor
                                 if b < 2:
                                     for h in range_constexpr(4):
@@ -307,7 +313,7 @@ def stage_A(c):
                             kr = (w * 4 + i) * 128
                             pq = sm + X8L + rowx * 2560 + kr + (l // 16) * 16
                             parts = [hx.lload(pq + cc * 32, I32, 4, align=16) for cc in range(4)]
-                            cq = [hx.lload(sm + X8C + (rowx * 80 + kr // 32 + cc) * 4, I32) for cc in range(4)]
+                            cq = [hx.lload(sm + X8C(TR) + (rowx * 80 + kr // 32 + cc) * 4, I32) for cc in range(4)]
                             return (fx.Vector.from_elements([parts[cc][e] for cc in range(4) for e in range(4)], I32),
                                     cq[0] | (cq[1] << 8) | (cq[2] << 16) | (cq[3] << 24))
 

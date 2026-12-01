@@ -39,7 +39,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import sample_common as S4
-from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import (ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, lshr, I64MIN, hash32, skey,
+from atom.models.deepseek_v41.mono.gfx1250.kernels.sample_common import (geom as SGEOM, ROWS, CPR, NB, R, F32, I32, LN2, c32, i64, expf, log2f, lshr, I64MIN, hash32, skey,
                           latomic_max64, handoff, suffix_scan, crossing, UNITS, HB, roff, zload, poll_unit, xchg_hist)
 
 NREQ, ND = D.MAX_REQ, D.DSPARK_W
@@ -93,7 +93,7 @@ def _ctxmid(ctxp, i):   # (plain python: outside the AST rewriter)
 
 
 @ASTRewriter.transform
-def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None):
+def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None, rows=ROWS):
     """3 n i32 words of this rank's row record (n tagged units of slot p; 6 words: 2) -> LDS HB + src * 12 n for src
     0..3 (_lw's stride)."""
     nu = len(ws) // 3
@@ -102,7 +102,7 @@ def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None):
             v = fx.Vector.from_elements([ws[3 * u_], ws[3 * u_ + 1], ws[3 * u_ + 2], I32(tag)], I32)
             for o in range_constexpr(4):
                 if fx.const_expr(o != rank):
-                    hx.gstore(recv[o] + roff(p, rank, row, u_), v, nt=True)
+                    hx.gstore(recv[o] + roff(p, rank, row, u_, rows), v, nt=True)
     if t == rank:
         for q in range_constexpr(3 * nu):
             hx.lstore(sm + HB + t * (12 * nu) + q * 4, ws[q])
@@ -111,7 +111,7 @@ def xchg6(recv, rank, p, row, c, t, sm, ws, tag, mid=None):
     if (t < 4 * nu) & ((t % 4) != rank):
         src = t % 4
         u = t // 4
-        got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
+        got = poll_unit(recv[rank] + roff(p, src, row, u, rows), tag)
         for q in range_constexpr(3):
             hx.lstore(sm + HB + src * (12 * nu) + (u * 3 + q) * 4, got[q])
     hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
@@ -127,20 +127,20 @@ def _lw(sm, src, q, kind=F32, nw=6):
 assert CPR == 32
 
 
-def _bf_sum(x):
-    for o in (16, 8, 4, 2, 1):
+def _bf_sum(x, n=32):
+    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
         x = x + x.shuffle_xor(o, 32)
     return x
 
 
-def _bf_max(x):
-    for o in (16, 8, 4, 2, 1):
+def _bf_max(x, n=32):
+    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
         x = fx.max(x, x.shuffle_xor(o, 32))
     return x
 
 
-def _bf_max64(x):
-    for o in (16, 8, 4, 2, 1):
+def _bf_max64(x, n=32):
+    for o in (16, 8, 4, 2, 1)[(5 - (n.bit_length() - 1)):]:
         lo = I32(x & fx.Int64(0xFFFFFFFF)).shuffle_xor(o, 32)
         hi = I32(x >> 32).shuffle_xor(o, 32)
         x = fx.max(x, (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF)))
@@ -159,12 +159,13 @@ def _dg(k, rr):   # (dpre3, plain python) byte offset of word k of request rr in
 
 
 @ASTRewriter.transform
-def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True):
+def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True, TR=6):
     """(dpre3) D's part that needs only P4's outputs (ids, prow p / q, written before P4's handoff) and the launch's inputs,
     on one CTA outside the sampling (tail.target: a draft-context CTA after its ctx_split) once P4's handoff count is
     full: the same values D computed (the same ops: bit-identical) -> the global buffer ``buf`` ([DPW][NREQ] words; rec2,
     unused since p2a0), released with a count at cnt + 28 that D (CTA 0, after the last handoff) waits on. wait False:
     the caller already passed P4's handoff (the standalone sample kernel: CTA 0 itself, before D)."""
+    ROWS, CPR = SGEOM(TR)
     if fx.const_expr(wait):
         if t == 0:
             hx.wait_count(cnt + i64(16), I32(ROWS * CPR), 2)
@@ -228,7 +229,7 @@ def dpre_global(cnt, t, sp, dids, qids, prow, ids, buf, wait=True):
 
 
 @ASTRewriter.transform
-def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
+def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag, rows=ROWS):
     """(x1s) xchg_hist with the row's pushes from its first CTA alone (all 86 units, t < 86; was 1/CPR of them on each of
     the row's CTAs: every sending wave waits its remote stores' address translation, s_wait_xcnt, 192 CTAs at once); the
     receive / sum unchanged on every CTA (the same units, values and order: bit-identical)."""
@@ -241,14 +242,14 @@ def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
         v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
         for o in range_constexpr(4):
             if fx.const_expr(o != rank):
-                hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
+                hx.gstore(recv[o] + roff(p, rank, row, t, rows), v, nt=True)
     hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
     for it in range_constexpr(2):
         idx = t + it * 256
         src = idx // 86
         u = idx % 86
         if (idx < 4 * 86) & (src != rank):
-            got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
+            got = poll_unit(recv[rank] + roff(p, src, row, u, rows), tag)
             for k in range_constexpr(3):
                 if u * 3 + k < NB:
                     hx.lstore(sm + HB + (src * NB + u * 3 + k) * 4, got[k])
@@ -263,7 +264,13 @@ def _xchg_hist_x1s(recv, rank, p, row, c, t, sm, tag):
 
 @ASTRewriter.transform
 def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank, tag0, sp, qlog, dids, prow, outtok,
-                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None, dpg=None):
+                  verdict, anc, qids=None, ctxp=None, com=None, outsl=None, outh=None, dpg=None, TR=6):
+    ROWS, CPR = SGEOM(TR)   # (c2) the rows of the step and the CTAs a row (TR = 6: 6 x 32, as c1)
+    bf_sum = lambda x: _bf_sum(x, CPR)
+    bf_max = lambda x: _bf_max(x, CPR)
+    bf_max64 = lambda x: _bf_max64(x, CPR)
+    xchg6_ = lambda *a, **k: xchg6(*a, rows=ROWS, **k)
+    xhist_ = lambda *a, **k: _xchg_hist_x1s(*a, rows=ROWS, **k)
     t = hx.opaque_v(t)
     b = hx.opaque_s(b)
     row = b // CPR
@@ -416,20 +423,20 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
         hx.lstore(sm + PRB + t * 8, hx.gload(rec0 + i64(row * CPR + t) * 8, F32, 2))
         hx.lstore(sm + PRB + CPR * 8 + t * 16, hx.gload(qb + i64(t * 16), F32, 4))
     hx.bar()
-    lq = t % 32
+    lq = t % min(CPR, 32)
     mq_ = hx.lload(sm + PRB + lq * 8, F32)
-    mr = _bf_max(mq_)
-    sr = _bf_sum(hx.lload(sm + PRB + lq * 8 + 4, F32) * expf(mq_ - mr))
+    mr = bf_max(mq_)
+    sr = bf_sum(hx.lload(sm + PRB + lq * 8 + 4, F32) * expf(mq_ - mr))
     qm_ = hx.lload(sm + PRB + CPR * 8 + lq * 16, F32)
-    mqr = _bf_max(qm_)
-    dxr = _bf_max(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 8, F32))
-    sqr = _bf_sum(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 4, F32) * expf(qm_ - mqr))
+    mqr = bf_max(qm_)
+    dxr = bf_max(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 8, F32))
+    sqr = bf_sum(hx.lload(sm + PRB + CPR * 8 + lq * 16 + 4, F32) * expf(qm_ - mqr))
     wb0 = I64MIN()
     zxr0 = F32(NEG)
     if keepall:   # the rank-row race winner and z(x_k) (P4's fold of the CTA records)
-        wb0 = _bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
-        zxr0 = _bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
-    xchg6(recv, rank, 0, row, c, t, sm, [mr.bitcast(I32), sr.bitcast(I32), mqr.bitcast(I32), sqr.bitcast(I32),
+        wb0 = bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
+        zxr0 = bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
+    xchg6_(recv, rank, 0, row, c, t, sm, [mr.bitcast(I32), sr.bitcast(I32), mqr.bitcast(I32), sqr.bitcast(I32),
                                           dxr.bitcast(I32), zxr0.bitcast(I32), I32(wb0 & fx.Int64(0xFFFFFFFF)),
                                           I32(wb0 >> 32), I32(0)], tag0, mid=_ctxmid(ctxp, 0))
     M = F32(-1e30)
@@ -480,7 +487,7 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hs = hs + hx.gload(rec1 + (i64(row * CPR + q) * NB + i64(t)) * 4, F32)
         hx.lstore(sm + t * 4, hs)
         hx.bar()
-        _xchg_hist_x1s(recv, rank, 1, row, c, t, sm, tag0 + 1)
+        xhist_(recv, rank, 1, row, c, t, sm, tag0 + 1)
         suffix_scan(sm, t)
         b1, rem1 = crossing(sm, t, target)
         hx.lstore(sm + t * 4, F32(0.0))
@@ -522,10 +529,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + c) * 8 + i64(4), ((zxs < 0).select(zxs ^ I32(0x7FFFFFFF), zxs)).bitcast(F32))
         handoff(cnt + i64(12), t, NCT)
         # P4: rank-row winner, nucleus mass, z(x_k) -> exchange -> global (every CTA of a row, every rank)
-        wb = _bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
-        znr = _bf_sum(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8, F32))
-        zxr = _bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
-        xchg6(recv, rank, 3, row, c, t, sm, [I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), znr.bitcast(I32), zxr.bitcast(I32),
+        wb = bf_max64(hx.gload(rec3 + i64(row * CPR + lq) * 8, fx.Int64))
+        znr = bf_sum(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8, F32))
+        zxr = bf_max(hx.gload(rec3 + i64(ROWS * CPR * 12) + i64(row * CPR + lq) * 8 + i64(4), F32))
+        xchg6_(recv, rank, 3, row, c, t, sm, [I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), znr.bitcast(I32), zxr.bitcast(I32),
                                               I32(0), I32(0)], tag0 + 3, mid=_ctxmid(ctxp, 3))
         gb = I64MIN()
         ZN = F32(0.0)
@@ -581,8 +588,8 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
                 br = (valid & (wv > F32(0.0))).select(fx.max(br, pkey(ln(wv) + g, gid)), br)
                 bp = (valid & (p > F32(0.0))).select(fx.max(bp, pkey(ln(p) + g, gid)), bp)
         hx.latomic_add_f32(sm + 4096 + (t % 32) * 4, rm)
-        br = _bf_max64(br)   # (p5ar) the two maxima reduced in the wave first: one LDS atomic a wave, not a thread (max: exact)
-        bp = _bf_max64(bp)
+        br = bf_max64(br)   # (p5ar) the two maxima reduced in the wave first: one LDS atomic a wave, not a thread (max: exact)
+        bp = bf_max64(bp)
         if t % 32 == 0:
             latomic_max64(sm + 2048, br)
             latomic_max64(sm + 2056, bp)
@@ -597,10 +604,10 @@ def sample_once_p(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, recv, rank,
             hx.gstore(r5 + i64(16), hx.lload(sm + 2056, fx.Int64))
         handoff(cnt + i64(20), t, NCT)
         rq = rec1 + i64(row * CPR + lq) * 32
-        rmr = _bf_sum(hx.gload(rq, F32))
-        brr = _bf_max64(hx.gload(rq + i64(8), fx.Int64))
-        bpr = _bf_max64(hx.gload(rq + i64(16), fx.Int64))
-        xchg6(recv, rank, 1, row, c, t, sm, [rmr.bitcast(I32), I32(brr & fx.Int64(0xFFFFFFFF)), I32(brr >> 32),
+        rmr = bf_sum(hx.gload(rq, F32))
+        brr = bf_max64(hx.gload(rq + i64(8), fx.Int64))
+        bpr = bf_max64(hx.gload(rq + i64(16), fx.Int64))
+        xchg6_(recv, rank, 1, row, c, t, sm, [rmr.bitcast(I32), I32(brr & fx.Int64(0xFFFFFFFF)), I32(brr >> 32),
                                               I32(bpr & fx.Int64(0xFFFFFFFF)), I32(bpr >> 32), I32(0)], tag0 + 4)
         RM = F32(0.0)
         BR = I64MIN()

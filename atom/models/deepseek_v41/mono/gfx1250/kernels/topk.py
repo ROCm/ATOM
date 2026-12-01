@@ -395,11 +395,39 @@ MC_CTR = MC_ROWS * 8 * 4          # bytes a layer: [rows] (above, ties, round 0.
 MC_LAYER = MC_HIST + MC_CTR
 
 
+def mc_g(TR):
+    """CTAs a row for the grouped multi-CTA selection once the step's longest row has > MC_G_MIN_N keys: MC_G (32) while
+    TR * MC_G fits the grid (TR <= 8), else halved until it does (TR = 12: 16, TR = 24: 8) -- every row needs its own CTA group."""
+    g = MC_G
+    while TR * g > D.CTAS:
+        g //= 2
+    return max(g, 1)
+
+
 def mc_g_long(TR):
     """CTAs a FULL row once the step's longest row has > MC_G_LONG_N keys: as many as the grid holds for TR rows (TR = 6:
     42, 252 CTAs) -- a radix round's keys a CTA scale with the row (layers 2 / 8 / 14, ratio 2: 133K 66K, 400K 200K keys a
     row), its group count does not."""
-    return max(MC_G, D.CTAS // TR)
+    return max(mc_g(TR), D.CTAS // TR)
+
+
+def mc_rows(TR):
+    """Row slots of the selection's histogram / counter buffers for a TR-row build: 8, or the next multiple of 8 past TR."""
+    return 8 * max(1, -(-TR // 8))
+
+
+def configure(TR):
+    """(c2) Re-derive the row-slot constants for a TR-row build (the c1 values at TR <= 8). Called at the start of a build, before
+    anything is traced: the selection code reads these module constants as it is traced."""
+    global MC_ROWS, MC_HIST, MC_CTR, MC_LAYER, OC_BYTES, MA_LAYER, MF_LAYER, MF_KEEP
+    MC_ROWS = mc_rows(TR)
+    MC_HIST = 4 * MC_ROWS * 256 * 4
+    MC_CTR = MC_ROWS * 8 * 4
+    MC_LAYER = MC_HIST + MC_CTR
+    OC_BYTES = MC_ROWS * OC_ROW + MC_ROWS * 4
+    MA_LAYER = MC_ROWS * 256 * 4
+    MF_LAYER = MC_ROWS * 256 * 4
+    MF_KEEP = MF_KLIST + MC_ROWS * MF_CAP * 8
 
 
 O_MC = LDS_BYTES2                 # LDS: (prefix, mask, need, n) i32, then the CTA's 256-bin histogram

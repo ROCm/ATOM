@@ -1029,8 +1029,8 @@ def _post_body(c, TR, p):
             hx.wait_storecnt0()
             hx.bar()
             if t == 0:
-                hx.put(c["engflag"] + i64(b) * 8, I32(0), c["engtag"])
-            hx.wait_flags(c["engflag"], NOWN, c["engtag"], w, l, 13)
+                hx.put(c["engflag"] + i64(b if p == 0 else b + NOWN * p) * 8, I32(0), c["engtag"])   # (c2: a flag set a pass: the second pass's readers must not see the first pass's flags)
+            hx.wait_flags(c["engflag"] if p == 0 else c["engflag"] + i64(NOWN * 8 * p), NOWN, c["engtag"], w, l, 13)
             hx.bar()
             if rowoff(w, p) < TR:
                 tot = [F32(0.0)] * 12
@@ -1101,7 +1101,7 @@ def _post_body(c, TR, p):
     if (wq < TR) & (t % OC == 0):
         a = F32(0.0)
         z = F32(0.0)
-        V4 = [hx.lload(sm + 4096 + (wq * OC + 2 * kk) * 8, F32, 4, align=16) for kk in range(OC // 2)]   # (S2 rsum16)
+        V4 = [hx.lload(sm + 4096 + ((t // OC) * OC + 2 * kk) * 8, F32, 4, align=16) for kk in range(OC // 2)]   # (the wave's own 32 entries: written at 4096 + t * 8 this pass; wq = 8 p + wave past 8 rows would read other waves' / the gate words)   # (S2 rsum16)
         sched_barrier()   # (S2 rsum16: the 16 reads stay issued before the adds)
         for kk in range_constexpr(OC // 2):
             v4 = V4[kk]
@@ -1247,15 +1247,19 @@ def mix_owner_g(c, TR):
         wsum = [F32(0.0)] * max(8, TR)
         fh = [hx.gload(c["fnh"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
         fl = [hx.gload(c["fnl"] + i64((o * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)]
-        rqv = [[hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for rr in range(TR)]
-        fw = [fh[k // 4][k % 4].to(F32) + fl[k // 4][k % 4].to(F32) for k in range(OC)]
-        for rr in range_constexpr(TR):
-            s = F32(0.0)
-            for k in range_constexpr(OC):
-                s = fma(fw[k], rqv[rr][k // 4][k % 4].to(F32), s)
-            s = s + s.shuffle_xor(1, 32)
-            s = s + s.shuffle_xor(2, 32)
-            wsum[rr] = s
+        fw = None
+        for g0 in range_constexpr(0, TR, 6):   # (c2) the rows in groups of 6 (c1: one group): 6 x 8 loads live, not TR x 8 (VGPR spill)
+            rg = range(g0, min(g0 + 6, TR))
+            rqv = [[hx.gload(c["Rq"] + i64((rr * 4 + j) * H + col0 + 4 * k) * 2, BF16, 4, align=8) for k in range(OC // 4)] for rr in rg]
+            if g0 == 0:
+                fw = [fh[k // 4][k % 4].to(F32) + fl[k // 4][k % 4].to(F32) for k in range(OC)]
+            for ri, rr in enumerate(rg):
+                s = F32(0.0)
+                for k in range_constexpr(OC):
+                    s = fma(fw[k], rqv[ri][k // 4][k % 4].to(F32), s)
+                s = s + s.shuffle_xor(1, 32)
+                s = s + s.shuffle_xor(2, 32)
+                wsum[rr] = s
         if j == 0:
             for rr in range_constexpr(TR):
                 hx.stx_dev(c["part2"] + i64((b * MRW(TR) + rr) * 32 + o) * 4, wsum[rr])
