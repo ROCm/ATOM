@@ -57,12 +57,16 @@ def send_process_enabled(config) -> bool:
     producers = mooncake_producer_connectors(config)
     if not producers:
         return False
-    if not minimax_page_staging(config) or any(
-        c.get("enable_chunked_transfer", False) for c in producers
+    # ATOM_PD_EARLY_HANDOFF turns a producer's chunked transfer on as well.
+    if (
+        not minimax_page_staging(config)
+        or envs.ATOM_PD_EARLY_HANDOFF
+        or any(c.get("enable_chunked_transfer", False) for c in producers)
     ):
         raise RuntimeError(
             "ATOM_PD_SEND_PROCESS serves a MiniMax page-staging Mooncake producer "
-            "(ATOM_PD_MINIMAX_LANDING, TP1) without chunked transfer only"
+            "(ATOM_PD_MINIMAX_LANDING, TP1) without chunked transfer only "
+            "(no enable_chunked_transfer, ATOM_PD_EARLY_HANDOFF=0)"
         )
     return True
 

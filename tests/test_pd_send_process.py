@@ -671,6 +671,10 @@ def test_the_flag_is_off_unless_set_and_refused_where_it_cannot_serve(monkeypatc
     assert not sp.send_process_enabled(minimax_config(role="kv_consumer"))
     with pytest.raises(RuntimeError, match="without chunked transfer only"):
         sp.send_process_enabled(minimax_config(chunked=True))
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    with pytest.raises(RuntimeError, match="without chunked transfer only"):
+        sp.send_process_enabled(minimax_config())
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
     monkeypatch.setenv("ATOM_PD_MINIMAX_LANDING", "0")
     with pytest.raises(RuntimeError, match="MiniMax page-staging"):
         sp.send_process_enabled(minimax_config())
