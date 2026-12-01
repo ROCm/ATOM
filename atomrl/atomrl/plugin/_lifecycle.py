@@ -47,11 +47,10 @@ def default_engine_kwargs(args: Any, framework: str) -> dict[str, Any]:
     if memory is not None:
         kwargs["gpu_memory_utilization"] = float(memory)
 
-    max_model_len = int(getattr(args, "rollout_max_prompt_len", 0) or 0) + int(
-        getattr(args, "rollout_max_response_len", 0) or 0
-    )
-    if max_model_len > 0:
-        kwargs["max_model_len"] = max_model_len
+    max_prompt_len = getattr(args, "rollout_max_prompt_len", None)
+    max_response_len = getattr(args, "rollout_max_response_len", None)
+    if max_prompt_len is not None and max_response_len is not None:
+        kwargs["max_model_len"] = int(max_prompt_len) + int(max_response_len)
     return kwargs
 
 

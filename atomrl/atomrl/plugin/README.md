@@ -81,6 +81,10 @@ scoped temporary safetensors checkpoint and calls the public
 `ATOMReplicaManager.reload_weights_from_path()`. The temporary directory is
 removed after all ATOM replicas finish loading.
 
+For replicas placed on multiple nodes, set `ATOMRL_SHARED_WEIGHT_DIR` to a
+filesystem mounted at the same path on every node. The adapter fails before
+writing if it detects multiple replica nodes without shared staging.
+
 ### Lifecycle
 
 `atomrl.plugin.verl.lifecycle` creates and injects the manager into the rollout
@@ -123,7 +127,9 @@ python train.py \
 Set `args.atomrl_fp8_config` before training starts:
 
 ```python
-args.atomrl_fp8_config = {"training": {"fp8_recipe": "delayed"}}
+args.atomrl_fp8_config = {
+    "training": {"fp8": "fp8", "fp8_recipe": "blockwise"}
+}
 ```
 
 ### ATOM lifecycle
@@ -147,6 +153,11 @@ finally:
 Both adapters expose the same Megatron/FP8 lifecycle hooks as vime while
 returning their framework-native rollout output types. Their optional
 dependencies are imported only when a rollout runs.
+
+The rollout wrapper requests sampled-token log probabilities and runs the
+host's configured reward pipeline before returning samples. MILES
+`disk-delta` output is not a complete model checkpoint and is rejected; use a
+per-rollout full `--save-hf` export for ATOM reloads.
 
 ```python
 from atomrl.plugin.miles.lifecycle import setup_atom_manager as setup_miles

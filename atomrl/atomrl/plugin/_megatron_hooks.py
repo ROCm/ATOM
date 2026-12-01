@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from argparse import Namespace
 from typing import Any
 
@@ -17,16 +18,36 @@ logger = logging.getLogger(__name__)
 def megatron_init(args: Namespace) -> None:
     """Create the Lumen FP8 manager after Megatron distributed init."""
     fp8_config = getattr(args, "atomrl_fp8_config", None)
+    if fp8_config is None and os.environ.get("ATOMRL_PLUGIN_TRAIN_FP8") == "1":
+        from atomrl.core.config import QuantizationConfig, TrainingQuantConfig
+
+        fp8_config = QuantizationConfig(
+            training=TrainingQuantConfig(
+                fp8="fp8",
+                fp8_recipe="blockwise",
+            )
+        )
+        args.atomrl_fp8_config = fp8_config
     if fp8_config is None:
         logger.info("atomrl: args.atomrl_fp8_config not set; FP8 disabled")
         return
 
-    from atomrl.core.config import QuantizationConfig
+    from atomrl.core.config import (
+        QuantizationConfig,
+        RolloutQuantConfig,
+        TrainingQuantConfig,
+    )
     from atomrl.quantization.fp8_training import FP8TrainingManager
 
-    quant_config = (
-        QuantizationConfig(**fp8_config) if isinstance(fp8_config, dict) else fp8_config
-    )
+    if isinstance(fp8_config, dict):
+        values = dict(fp8_config)
+        if isinstance(values.get("rollout"), dict):
+            values["rollout"] = RolloutQuantConfig(**values["rollout"])
+        if isinstance(values.get("training"), dict):
+            values["training"] = TrainingQuantConfig(**values["training"])
+        quant_config = QuantizationConfig(**values)
+    else:
+        quant_config = fp8_config
     args._atomrl_fp8_manager = FP8TrainingManager(quant_config)
 
 
@@ -60,13 +81,22 @@ def post_save_hook(
     args: Any,
     rollout_id: int,
     checkpoint_dir: str,
-    hf_checkpoint_dir: str,
+    hf_checkpoint_dir: str | None,
 ) -> None:
-    """Default no-op checkpoint hook retained for host CLI compatibility."""
-    logger.debug(
-        "atomrl: post-save rollout=%d checkpoint=%s hf=%s",
+    """Reload ATOM from the full HF checkpoint exported by the host."""
+    manager = getattr(args, "_atomrl_atom_manager", None)
+    if manager is None:
+        logger.debug("atomrl: no ATOM manager; post-save reload skipped")
+        return
+    if not hf_checkpoint_dir:
+        raise RuntimeError(
+            "ATOM rollout requires a full Hugging Face checkpoint after each "
+            "MILES save; configure --save-hf and --save-interval 1"
+        )
+    _reload_full_checkpoint(args, hf_checkpoint_dir)
+    logger.info(
+        "atomrl: ATOM weights reloaded after rollout %d from %s",
         rollout_id,
-        checkpoint_dir,
         hf_checkpoint_dir,
     )
 
@@ -86,7 +116,17 @@ def update_weight_post_write(
     version_dir: str,
     rollout_engines: list,
 ) -> None:
-    """Reload an HF checkpoint on ATOM once, from distributed rank zero."""
+    """Reload a full checkpoint, rejecting MILES compressed disk deltas."""
+    if getattr(args, "update_weight_transfer_mode", None) == "disk-delta":
+        raise RuntimeError(
+            "ATOM rollout does not support MILES disk-delta checkpoints; "
+            "export a full Hugging Face checkpoint with --save-hf instead"
+        )
+    _reload_full_checkpoint(args, version_dir)
+
+
+def _reload_full_checkpoint(args: Any, checkpoint_dir: str) -> None:
+    """Reload a complete checkpoint on ATOM once, from distributed rank zero."""
     import torch.distributed as dist
 
     if dist.is_initialized() and dist.get_rank() != 0:
@@ -96,6 +136,6 @@ def update_weight_post_write(
         logger.debug("atomrl: no ATOM manager; checkpoint reload skipped")
         return
     manager.wake_all(tags=["weights"])
-    manager.reload_weights_from_path(version_dir)
+    manager.reload_weights_from_path(checkpoint_dir)
     manager.wake_all(tags=["kv_cache"])
-    logger.info("atomrl: ATOM weights reloaded from %s", version_dir)
+    logger.info("atomrl: ATOM weights reloaded from %s", checkpoint_dir)

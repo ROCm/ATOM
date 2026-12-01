@@ -38,5 +38,10 @@ docker run --rm -it \
 ```
 
 Set `TRAIN_FP8=1` to enable Lumen training patches and `STEPS=<n>` to change
-the smoke length. This example remains `unvalidated` in the unified harness
-until a reviewed miles source revision and runnable image are supplied.
+the smoke length. The launcher maps that toggle to AtomRL's structured FP8
+configuration. It exports a full HF checkpoint after every rollout for ATOM
+reload; MILES `disk-delta` transfer is intentionally unsupported because its
+post-write directory is not a complete checkpoint.
+
+This example remains `unvalidated` in the unified harness until its pinned
+MILES image completes an end-to-end GPU run.

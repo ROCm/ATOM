@@ -213,7 +213,7 @@ For FP8 training, set `args.atomrl_fp8_config` before Megatron init:
 from atomrl.core.config import QuantizationConfig, TrainingQuantConfig
 
 args.atomrl_fp8_config = QuantizationConfig(
-    training=TrainingQuantConfig(fp8_recipe="blockwise2d"),
+    training=TrainingQuantConfig(fp8="fp8", fp8_recipe="blockwise"),
 )
 ```
 
@@ -224,6 +224,13 @@ args.atomrl_fp8_config = QuantizationConfig(
 miles and slime expose the same Megatron, FP8 reset, lifecycle, and checkpoint
 reload hooks as vime. Their rollout wrappers import host-native `Sample` and
 `RolloutFn*Output` classes only when called.
+
+The wrappers preserve the host sampling distribution, request rollout
+log-probabilities, batch ATOM requests up to manager capacity, and run the
+configured host reward function (including group reward mode). MILES
+disk-delta directories contain compressed deltas rather than full model
+weights, so the adapter rejects that callback and reloads only a complete HF
+checkpoint supplied to the post-save hook.
 
 The miles smoke assets live in `examples/plugin/miles/`. No slime example was
 present in the synced Lumen-RL revision, so only the adapter and unit coverage

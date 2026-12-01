@@ -7,11 +7,53 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+async def _score_samples(
+    framework: str,
+    args: Any,
+    sample_groups: list[list[Any]],
+) -> None:
+    reward_module = importlib.import_module(f"{framework}.rollout.rm_hub")
+    batched_async_rm = reward_module.batched_async_rm
+
+    async def score(samples: list[Any]) -> None:
+        rewards = await batched_async_rm(args, samples)
+        if rewards is None or isinstance(rewards, (str, bytes, bytearray, dict)):
+            raise TypeError(
+                f"{framework} batched reward function returned "
+                f"{type(rewards).__name__}, expected one numeric reward per sample"
+            )
+        rewards = list(rewards)
+        if len(rewards) != len(samples):
+            raise ValueError(
+                f"{framework} batched reward function returned {len(rewards)} "
+                f"rewards for {len(samples)} samples"
+            )
+        for sample, reward in zip(samples, rewards, strict=True):
+            if getattr(sample, "reward", None) is not None:
+                raise ValueError("host reward pipeline attempted to overwrite a reward")
+            sample.reward = float(reward)
+
+    if getattr(args, "group_rm", False):
+        for group in sample_groups:
+            await score(group)
+        return
+
+    pending = [
+        sample
+        for group in sample_groups
+        for sample in group
+        if getattr(sample, "reward", None) is None
+    ]
+    if pending:
+        await score(pending)
 
 
 def _prompt_token_ids(sample: Any, tokenizer: Any) -> list[int]:
@@ -103,29 +145,52 @@ def generate_rollout(
     try:
         selector = rollout_id if framework == "vime" else batch_size
         sample_groups = data_source.get_samples(selector)
-        results = []
+        results = [[] for _ in sample_groups]
+        plans = []
         sample_index = 0
-        for group in sample_groups:
-            group_out = []
+        for group_index, group in enumerate(sample_groups):
             for sample in group:
                 prompt_ids = _prompt_token_ids(sample, tokenizer)
                 sample_rollout_id = (
                     sample.index if framework in {"miles", "slime"} else rollout_id
                 )
-                sampling_params = {
-                    "max_tokens": max_tokens,
-                    "temperature": getattr(args, "temperature", 1.0),
-                    "top_p": getattr(args, "top_p", 1.0),
-                }
                 server = servers[sample_index % len(servers)]
                 sample_index += 1
-                output = ray.get(
-                    server.generate.remote(
-                        prompt=prompt_ids,
-                        sampling_params=sampling_params,
+                plans.append(
+                    (
+                        group_index,
+                        sample,
+                        prompt_ids,
+                        sample_rollout_id,
+                        server,
                     )
                 )
-                group_out.append(
+
+        sampling_params = {
+            "max_tokens": max_tokens,
+            "temperature": getattr(args, "rollout_temperature", 1.0),
+            "top_p": getattr(args, "rollout_top_p", 1.0),
+            "top_k": getattr(args, "rollout_top_k", -1),
+            "logprobs": 0,
+        }
+        max_in_flight = max(
+            1,
+            len(servers) * int(getattr(manager, "max_concurrency", 1)),
+        )
+        for offset in range(0, len(plans), max_in_flight):
+            batch = plans[offset : offset + max_in_flight]
+            refs = [
+                server.generate.remote(
+                    prompt=prompt_ids,
+                    sampling_params=sampling_params.copy(),
+                )
+                for _, _, prompt_ids, _, server in batch
+            ]
+            outputs = ray.get(refs)
+            for (group_index, sample, prompt_ids, sample_rollout_id, _), output in zip(
+                batch, outputs, strict=True
+            ):
+                results[group_index].append(
                     _apply_output(
                         sample,
                         output,
@@ -135,7 +200,8 @@ def generate_rollout(
                         rollout_id=sample_rollout_id,
                     )
                 )
-            results.append(group_out)
+
+        asyncio.run(_score_samples(framework, args, results))
         return base_types.RolloutFnTrainOutput(samples=results)
     finally:
         manager.sleep_all()

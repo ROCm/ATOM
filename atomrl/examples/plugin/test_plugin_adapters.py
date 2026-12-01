@@ -76,10 +76,37 @@ def test_plugin_docker_sources_require_explicit_revisions():
         in dockerfile
     )
     assert dockerfile.count(':/workspace/ATOM/atomrl:${PYTHONPATH:-}"') == 2
+    assert "ENV MILES_ROOT=/workspace/miles" in dockerfile
     test_script = (PROJECT_ROOT / "examples" / "plugin" / "test.sh").read_text(
         encoding="utf-8"
     )
     assert "--build-arg" not in test_script
+
+
+def test_miles_launcher_uses_pinned_cli_and_full_checkpoint_sync():
+    launcher = (PROJECT_ROOT / "examples" / "plugin" / "miles" / "run.sh").read_text(
+        encoding="utf-8"
+    )
+
+    for argument in (
+        "--rollout-batch-size 128",
+        "--micro-batch-size 1",
+        "--n-samples-per-prompt 16",
+        "--rollout-max-response-len 2048",
+        "--advantage-estimator grpo",
+        "--save-interval 1",
+        "--save-hf",
+    ):
+        assert argument in launcher
+    for obsolete in (
+        "--train-micro-batch-size",
+        "--num-generation",
+        "--max-response-len",
+        "--loss-type grpo",
+        "--custom-update-weight-post-write-path",
+    ):
+        assert obsolete not in launcher
+    assert "ATOMRL_PLUGIN_TRAIN_FP8=1" in launcher
 
 
 def test_lumenrl_plugin_provenance_is_preserved():
@@ -131,6 +158,31 @@ def test_megatron_hook_modules_import_without_optional_framework(module_name):
     assert callable(module.custom_model_provider)
     assert callable(module.generate_rollout)
     assert callable(module.custom_update_weight_post_write)
+
+
+def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin._megatron_hooks")
+    created = []
+    fp8_training = types.ModuleType("atomrl.quantization.fp8_training")
+
+    class FakeFP8TrainingManager:
+        def __init__(self, config):
+            created.append(config)
+
+    fp8_training.FP8TrainingManager = FakeFP8TrainingManager
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.quantization.fp8_training",
+        fp8_training,
+    )
+    monkeypatch.setenv("ATOMRL_PLUGIN_TRAIN_FP8", "1")
+    args = SimpleNamespace()
+
+    hooks.megatron_init(args)
+
+    assert created == [args.atomrl_fp8_config]
+    assert args.atomrl_fp8_config.training.fp8 == "fp8"
+    assert args.atomrl_fp8_config.training.fp8_recipe == "blockwise"
 
 
 class _FakeManager:
@@ -220,6 +272,25 @@ def test_framework_lifecycle_accepts_model_name_and_drops_unsupported_dtype(
     assert "dtype" not in manager.kwargs["engine_kwargs"]
 
 
+def test_lifecycle_only_overrides_context_when_both_bounds_are_known():
+    lifecycle = importlib.import_module("atomrl.plugin._lifecycle")
+
+    response_only = lifecycle.default_engine_kwargs(
+        SimpleNamespace(rollout_max_response_len=2048),
+        "miles",
+    )
+    assert "max_model_len" not in response_only
+
+    bounded = lifecycle.default_engine_kwargs(
+        SimpleNamespace(
+            rollout_max_prompt_len=1024,
+            rollout_max_response_len=2048,
+        ),
+        "miles",
+    )
+    assert bounded["max_model_len"] == 3072
+
+
 def test_slime_unlimited_concurrency_uses_atom_capacity():
     lifecycle = importlib.import_module("atomrl.plugin._lifecycle")
     kwargs = lifecycle.default_engine_kwargs(
@@ -300,6 +371,36 @@ def test_checkpoint_reload_runs_on_rank_zero_only(monkeypatch, framework):
     ]
 
 
+def test_miles_disk_delta_reload_is_rejected(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin.miles.hooks")
+    manager = _FakeManager()
+    args = SimpleNamespace(
+        _atomrl_atom_manager=manager,
+        update_weight_transfer_mode="disk-delta",
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(RuntimeError, match="disk-delta"):
+        hooks.custom_update_weight_post_write(args, "/weights/v1", [])
+    assert manager.reloaded == []
+
+
+def test_miles_post_save_reloads_full_hf_checkpoint(monkeypatch, tmp_path):
+    hooks = importlib.import_module("atomrl.plugin.miles.hooks")
+    manager = _FakeManager()
+    args = SimpleNamespace(_atomrl_atom_manager=manager)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    hooks.custom_megatron_post_save_hook(
+        args,
+        rollout_id=4,
+        checkpoint_dir="/training/checkpoint",
+        hf_checkpoint_dir=str(tmp_path),
+    )
+
+    assert manager.reloaded == [str(tmp_path)]
+
+
 @pytest.mark.parametrize("framework", ("vime", "miles", "slime"))
 def test_eval_rollout_returns_framework_native_type(monkeypatch, framework):
     hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
@@ -346,6 +447,7 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
             self.rollout_log_probs = None
             self.status = self.Status.PENDING
             self.rollout_id = None
+            self.reward = None
             self.index = index
 
     class Tokenizer:
@@ -367,16 +469,25 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
             return self.fn(*args, **kwargs)
 
     outputs = [
-        {"token_ids": [21, 22, 23], "logprobs": [-1.0] * 3, "text": ""},
-        {"token_ids": [31], "logprobs": [-0.5], "text": "done"},
+        {"token_ids": [21, 22, 23], "text": ""},
+        {"token_ids": [31], "text": "done"},
     ]
     output_iter = iter(outputs)
+    observed_sampling_params = []
 
     def unexpected_generate_group(*args, **kwargs):
         raise AssertionError("host data source already expands sample groups")
 
+    def generate(**kwargs):
+        sampling_params = kwargs["sampling_params"]
+        observed_sampling_params.append(sampling_params)
+        output = next(output_iter)
+        if sampling_params.get("logprobs") == 0:
+            output["logprobs"] = [-0.25] * len(output["token_ids"])
+        return output
+
     server = SimpleNamespace(
-        generate=RemoteMethod(lambda **kwargs: next(output_iter)),
+        generate=RemoteMethod(generate),
         generate_group=RemoteMethod(unexpected_generate_group),
     )
     manager = _FakeManager()
@@ -390,7 +501,11 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         _atomrl_atom_manager=manager,
         rollout_batch_size=1,
         rollout_max_response_len=3,
+        rollout_temperature=0.7,
+        rollout_top_p=0.8,
+        rollout_top_k=17,
         n_samples_per_prompt=2,
+        group_rm=False,
         **model_arg,
     )
 
@@ -407,6 +522,12 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     processing.load_tokenizer = lambda *args, **kwargs: Tokenizer()
     framework_types = types.ModuleType(f"{framework}.utils.types")
     framework_types.Sample = Sample
+    reward_module = types.ModuleType(f"{framework}.rollout.rm_hub")
+
+    async def batched_async_rm(_args, samples):
+        return [1.0] * len(samples)
+
+    reward_module.batched_async_rm = batched_async_rm
     for name, module in (
         (framework, package),
         (f"{framework}.rollout", rollout),
@@ -414,6 +535,7 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         (f"{framework}.utils", utils),
         (f"{framework}.utils.processing_utils", processing),
         (f"{framework}.utils.types", framework_types),
+        (f"{framework}.rollout.rm_hub", reward_module),
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
@@ -428,7 +550,16 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     expected = 2 if framework == "slime" else 1
     assert len(generated) == expected
     assert generated[0].tokens == [11, 12, 21, 22, 23]
+    assert generated[0].rollout_log_probs == [-0.25, -0.25, -0.25]
+    assert generated[0].reward == 1.0
     assert generated[0].status == Sample.Status.TRUNCATED
+    assert observed_sampling_params[0] == {
+        "max_tokens": 3,
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 17,
+        "logprobs": 0,
+    }
     if framework == "slime":
         assert generated[1].status == Sample.Status.COMPLETED
         assert generated[0] is samples[0]
@@ -441,6 +572,129 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         assert generated[0].rollout_id == 7
     assert manager.wake_tags == ["weights", "kv_cache"]
     assert manager.slept
+
+
+def test_training_rollout_submits_a_bounded_batch_before_waiting(monkeypatch):
+    hooks = importlib.import_module("atomrl.plugin.miles.hooks")
+    submitted = []
+
+    class Sample:
+        class Status:
+            COMPLETED = "completed"
+            TRUNCATED = "truncated"
+
+        def __init__(self, index):
+            self.index = index
+            self.prompt = "hello"
+            self.tokens = [index]
+            self.reward = 1.0
+
+    class RemoteMethod:
+        def remote(self, **kwargs):
+            ref = SimpleNamespace(
+                output={
+                    "token_ids": [2],
+                    "text": "ok",
+                    "logprobs": [-0.1],
+                }
+            )
+            submitted.append(ref)
+            return ref
+
+    manager = _FakeManager()
+    manager.max_concurrency = 1
+    manager.servers = [
+        SimpleNamespace(generate=RemoteMethod()),
+        SimpleNamespace(generate=RemoteMethod()),
+    ]
+    args = SimpleNamespace(
+        _atomrl_atom_manager=manager,
+        hf_checkpoint="/models/qwen",
+        rollout_batch_size=2,
+        rollout_max_response_len=3,
+        rollout_temperature=1.0,
+        rollout_top_p=1.0,
+        rollout_top_k=-1,
+        group_rm=False,
+    )
+
+    package = types.ModuleType("miles")
+    package.__path__ = []
+    rollout = types.ModuleType("miles.rollout")
+    rollout.__path__ = []
+    base_types = types.ModuleType("miles.rollout.base_types")
+    base_types.RolloutFnTrainOutput = lambda samples: SimpleNamespace(samples=samples)
+    utils = types.ModuleType("miles.utils")
+    utils.__path__ = []
+    processing = types.ModuleType("miles.utils.processing_utils")
+    processing.load_tokenizer = lambda *args, **kwargs: SimpleNamespace(
+        decode=lambda tokens, **decode_kwargs: "ok"
+    )
+    reward_module = types.ModuleType("miles.rollout.rm_hub")
+
+    async def batched_async_rm(*args, **kwargs):
+        return []
+
+    reward_module.batched_async_rm = batched_async_rm
+    for name, module in (
+        ("miles", package),
+        ("miles.rollout", rollout),
+        ("miles.rollout.base_types", base_types),
+        ("miles.utils", utils),
+        ("miles.utils.processing_utils", processing),
+        ("miles.rollout.rm_hub", reward_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    ray = types.ModuleType("ray")
+
+    def ray_get(refs):
+        assert isinstance(refs, list)
+        assert len(submitted) >= 2
+        return [ref.output for ref in refs]
+
+    ray.get = ray_get
+    monkeypatch.setitem(sys.modules, "ray", ray)
+
+    samples = [Sample(1), Sample(2)]
+    result = hooks.generate_rollout(
+        args,
+        rollout_id=7,
+        data_source=SimpleNamespace(get_samples=lambda selector: [samples]),
+    )
+
+    assert len(result.samples[0]) == 2
+
+
+def test_group_reward_pipeline_scores_each_prompt_group(monkeypatch):
+    rollout_adapter = importlib.import_module("atomrl.plugin._sglang_host_rollout")
+    reward_module = types.ModuleType("miles.rollout.rm_hub")
+    calls = []
+
+    async def batched_async_rm(_args, samples):
+        calls.append(list(samples))
+        return [float(sample.index) for sample in samples]
+
+    reward_module.batched_async_rm = batched_async_rm
+    monkeypatch.setitem(sys.modules, "miles.rollout.rm_hub", reward_module)
+    groups = [
+        [SimpleNamespace(index=1, reward=None), SimpleNamespace(index=2, reward=None)],
+        [SimpleNamespace(index=3, reward=None)],
+    ]
+
+    asyncio.run(
+        rollout_adapter._score_samples(
+            "miles",
+            SimpleNamespace(group_rm=True),
+            groups,
+        )
+    )
+
+    assert [len(call) for call in calls] == [2, 1]
+    assert [[sample.reward for sample in group] for group in groups] == [
+        [1.0, 2.0],
+        [3.0],
+    ]
 
 
 def test_rollout_sleeps_when_generation_raises(monkeypatch):
@@ -572,6 +826,54 @@ def test_verl_weight_sync_keeps_checkpoint_until_slow_reload_finishes(monkeypatc
     assert not worker.is_alive()
     assert adapter._manager.reloaded
     assert not observed_paths[0].parent.exists()
+
+
+def test_verl_multinode_weight_sync_requires_shared_staging(monkeypatch):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._manager.replica_node_ids = {"node-a", "node-b"}
+    adapter._weight_version = 0
+    monkeypatch.delenv("ATOMRL_SHARED_WEIGHT_DIR", raising=False)
+
+    with pytest.raises(RuntimeError, match="ATOMRL_SHARED_WEIGHT_DIR"):
+        asyncio.run(adapter.update_weights(iter((("weight", torch.ones(2)),))))
+
+
+def test_verl_remote_replica_weight_sync_requires_shared_staging(monkeypatch):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._manager.driver_node_id = "node-a"
+    adapter._manager.replica_node_ids = {"node-b"}
+    adapter._weight_version = 0
+    monkeypatch.delenv("ATOMRL_SHARED_WEIGHT_DIR", raising=False)
+
+    with pytest.raises(RuntimeError, match="ATOMRL_SHARED_WEIGHT_DIR"):
+        asyncio.run(adapter.update_weights(iter((("weight", torch.ones(2)),))))
+
+
+def test_verl_multinode_weight_sync_uses_shared_staging(monkeypatch, tmp_path):
+    register = importlib.import_module("atomrl.plugin.verl.register")
+    adapter = register.ATOMRolloutAdapter.__new__(register.ATOMRolloutAdapter)
+    adapter._manager = _FakeManager()
+    adapter._manager.replica_node_ids = {"node-a", "node-b"}
+    adapter._weight_version = 0
+    monkeypatch.setenv("ATOMRL_SHARED_WEIGHT_DIR", str(tmp_path))
+
+    safetensors_torch = types.ModuleType("safetensors.torch")
+    safetensors_torch.save_file = lambda state_dict, path: Path(path).touch()
+    safetensors = types.ModuleType("safetensors")
+    safetensors.__path__ = []
+    safetensors.torch = safetensors_torch
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors)
+    monkeypatch.setitem(sys.modules, "safetensors.torch", safetensors_torch)
+
+    asyncio.run(adapter.update_weights(iter((("weight", torch.ones(2)),))))
+
+    reloaded = Path(adapter._manager.reloaded[0])
+    assert reloaded.parent == tmp_path
+    assert not reloaded.exists()
 
 
 def test_verl_lifecycle_injects_and_detaches_manager(monkeypatch):

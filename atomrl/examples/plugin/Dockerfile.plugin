@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     pip install --no-cache-dir pytest pyyaml safetensors \
-        omegaconf==2.3.0 "ray[default]==2.60.1" \
+        omegaconf==2.3.0 pylatexenc==2.10 "ray[default]==2.60.1" \
         "tomli>=2.0; python_version < '3.11'"
 ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     pip install --no-cache-dir pytest pyyaml safetensors \
-        omegaconf==2.3.0 "ray[default]==2.60.1" \
+        omegaconf==2.3.0 pylatexenc==2.10 "ray[default]==2.60.1" \
         "tomli>=2.0; python_version < '3.11'"
 ENV PYTHONPATH="/workspace/ATOM:/workspace/ATOM/atomrl:${PYTHONPATH:-}" \
     PYTHONDONTWRITEBYTECODE=1
@@ -92,7 +92,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-deps -e /workspace/miles && \
     pip install --no-deps "sglang-router==0.2.3" && \
     python -c "import sglang, torch; assert torch.version.hip is not None"
-ENV PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:/workspace/ATOM/atomrl"
+ENV MILES_ROOT=/workspace/miles \
+    PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM:/workspace/ATOM/atomrl"
 RUN python -m pytest /workspace/ATOM/atomrl/examples/plugin/test_plugin_adapters.py -q && \
     python /workspace/ATOM/atomrl/examples/plugin/verify_installed_plugin.py miles
 

@@ -31,6 +31,7 @@ def verify_verl() -> None:
 def verify_cli_framework(framework: str) -> None:
     importlib.import_module(framework)
     importlib.import_module(f"{framework}.rollout.base_types")
+    reward_module = importlib.import_module(f"{framework}.rollout.rm_hub")
     importlib.import_module(f"{framework}.utils.types")
     hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
     lifecycle = importlib.import_module(f"atomrl.plugin.{framework}.lifecycle")
@@ -43,6 +44,7 @@ def verify_cli_framework(framework: str) -> None:
         "evaluation",
     ]
     assert callable(hooks.custom_update_weight_post_write)
+    assert callable(reward_module.batched_async_rm)
     assert callable(lifecycle.setup_atom_manager)
     assert callable(lifecycle.teardown_atom_manager)
 

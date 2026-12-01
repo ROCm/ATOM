@@ -17,6 +17,7 @@ Registers:
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Generator
 from typing import Any
 
@@ -82,8 +83,23 @@ class ATOMRolloutAdapter:
             return
 
         self._weight_version += 1
+        replica_node_ids = set(getattr(self._manager, "replica_node_ids", ()) or ())
+        driver_node_id = getattr(self._manager, "driver_node_id", None)
+        remote_replica = bool(
+            driver_node_id
+            and replica_node_ids
+            and driver_node_id not in replica_node_ids
+        )
+        staging_root = os.environ.get("ATOMRL_SHARED_WEIGHT_DIR")
+        if (len(replica_node_ids) > 1 or remote_replica) and not staging_root:
+            raise RuntimeError(
+                "ATOM replicas are not all on the checkpoint writer's node; "
+                "set ATOMRL_SHARED_WEIGHT_DIR "
+                "to storage mounted at the same path on every node"
+            )
         with tempfile.TemporaryDirectory(
-            prefix=f"atomrl-verl-v{self._weight_version:06d}-"
+            prefix=f"atomrl-verl-v{self._weight_version:06d}-",
+            dir=staging_root,
         ) as weight_dir:
             save_file(state_dict, f"{weight_dir}/model.safetensors")
             self._manager.wake_all(tags=["weights"])
