@@ -16,11 +16,11 @@ actor and every EngineCore it spawns, only for ATOMRL_CONSISTENT=1 runs:
   index buffers so CUDA graphs can capture it.
 - Sampled tokens are scored with float32 ``log_softmax``, the trainer's formula.
 - BF16 ``TunedGemm.mm`` is padded onto reproducible rows (``stable_mm``).
+- Qwen3-MoE routed experts and gates run the trainer's batch-invariant
+  kernels (``align_moe``).
 - The scheduler's freed and preempted requests release their pool slots.
 """
 
-import importlib.abc
-import importlib.machinery
 import logging
 import os
 import sys
@@ -30,7 +30,8 @@ import torch
 
 from atom.config import get_current_atom_config
 from atom.model_ops.rotary_embedding import RotaryEmbedding
-from atomrl.engine.alignment import qlen1_kernels
+from atomrl.engine.alignment import align_moe, qlen1_kernels
+from atomrl.engine.import_hooks import after_import
 from atomrl.lumen.models.qwen3_atom import stable_mm
 from atomrl.lumen.ops import aligned_bf16
 
@@ -76,44 +77,6 @@ def _step_spans(new_tokens, ends):
     return spans
 
 
-def after_import(fullname, callback) -> None:
-    """Call ``callback(module)`` once ``fullname`` has executed (now if it has)."""
-    module = sys.modules.get(fullname)
-    if module is not None:
-        callback(module)
-        return
-    sys.meta_path.insert(0, _AfterImportFinder(fullname, callback))
-
-
-class _AfterImportFinder(importlib.abc.MetaPathFinder):
-    """Delegates to PathFinder and runs the callback after the module body."""
-
-    def __init__(self, fullname, callback) -> None:
-        self._fullname = fullname
-        self._callback = callback
-
-    def find_spec(self, fullname, path, target=None):
-        if fullname != self._fullname:
-            return None
-        # Step aside while asking PathFinder, or this finder recurses into itself.
-        sys.meta_path.remove(self)
-        try:
-            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-        finally:
-            sys.meta_path.insert(0, self)
-        if spec is None or spec.loader is None:
-            return spec
-        orig_exec = spec.loader.exec_module
-        callback = self._callback
-
-        def exec_module(module) -> None:
-            orig_exec(module)
-            callback(module)
-
-        spec.loader.exec_module = exec_module
-        return spec
-
-
 def install():
     """Patch aiter and ATOM in this process, once."""
     if getattr(sys, "_atomrl_alignment_installed", False):
@@ -121,6 +84,8 @@ def install():
     sys._atomrl_alignment_installed = True
     after_import("aiter.tuned_gemm", _patch_tuned_gemm)
     after_import("atom.models.qwen3", _patch_qwen3_attention)
+    after_import("atom.models.qwen3_moe", _patch_qwen3_moe)
+    after_import("atom.model_ops.moe", align_moe.patch_moe)
     after_import("atom.model_ops.attention_mha", patch_attention)
     after_import("atom.model_engine.token_logprobs", _patch_score_rows)
     after_import("atom.model_engine.model_runner", _patch_model_runner)
@@ -137,7 +102,7 @@ def _patch_tuned_gemm(module) -> None:
     logger.info("aligned BF16 TunedGemm.mm pads M onto reproducible rows")
 
 
-def _patch_qwen3_attention(module) -> None:
+def _patch_qwen3_attention(module, cls_name="Qwen3Attention") -> None:
     """q_norm and k_norm in one launch read from qkv, the kernel the trainer runs."""
     if not aligned_bf16.qk_norm_enabled():
         return
@@ -156,8 +121,13 @@ def _patch_qwen3_attention(module) -> None:
         o = self.attn(q, k, v, positions, **model_kwargs)
         return self.o_proj(o)
 
-    module.Qwen3Attention.forward = forward
-    logger.info("aligned Qwen3 q/k norm runs aligned_bf16.qk_rmsnorm")
+    getattr(module, cls_name).forward = forward
+    logger.info("aligned %s q/k norm runs aligned_bf16.qk_rmsnorm", cls_name)
+
+
+def _patch_qwen3_moe(module) -> None:
+    _patch_qwen3_attention(module, "Qwen3MoeAttention")
+    align_moe.patch_qwen3_moe_gate(module)
 
 
 def _patch_score_rows(module) -> None:

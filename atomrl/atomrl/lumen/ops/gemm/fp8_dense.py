@@ -163,7 +163,7 @@ _TABLE_PATH = (
 
 
 def _bpreshuffle_config(m, n, k):
-    """Kernel row of Lumen's table (Qwen3-8B shapes), or None for aiter's choice.
+    """Kernel row of Lumen's table (Qwen3-8B and Qwen3-30B-A3B shapes), or None for aiter's choice.
 
     ``ATOMRL_FP8_GEMM_TABLE=default`` returns None on the trainer too, matching the rollout
     side, which then reads aiter's built-in tables.

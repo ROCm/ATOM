@@ -17,6 +17,11 @@ trainer's logprob of a token equals the one rollout recorded:
 
 Attention is the packed q_len=1 path of ``engine/training/packing.py``.
 Backwards are plain matmuls and aiter's RMSNorm backward.
+
+Qwen3-MoE blocks route with ``fused_route`` on gate logits from ``router_gemm``
+(ATOMRL_BI_ROUTER_GEMM=1) or the BF16 linear above, and run the batch-invariant
+experts of ``atomrl.moe`` (per_1x128 FP8 with ``fp8``), the kernels the patched
+ATOM ``FusedMoE`` runs (``engine/alignment/align_moe.py``).
 """
 
 from __future__ import annotations
@@ -376,6 +381,39 @@ def _mlp_forward(module, linear):
     return forward
 
 
+def _router_forward(gate):
+    """Qwen3-MoE router on the gate logits ATOM's gate computes and ATOM's route."""
+    from atomrl.engine.alignment.align_moe import bi_router_gemm
+    from atomrl.moe.batch_invariant_experts import fused_route, router_gemm
+    from atomrl.moe.rollout_routing import replay_installed
+
+    if bi_router_gemm():
+        logits_of = router_gemm
+    else:
+        logits_of = _LinearFn.apply
+
+    def forward(hidden_states):
+        if replay_installed():
+            raise RuntimeError(
+                "ATOMRL_CONSISTENT=1 routes like rollout; disable rollout routing replay"
+            )
+        x = hidden_states.reshape(-1, gate.hidden_dim)
+        logits = logits_of(x, gate.weight)
+        weights, ids, _ = fused_route(logits, gate.top_k, bool(gate.norm_topk_prob))
+        return logits, weights, ids
+
+    return forward
+
+
+def _enable_atom_moe(mlp, fp8):
+    from atomrl.moe.batch_invariant_experts import BatchInvariantHFExperts
+    from atomrl.moe.batch_invariant_fp8_experts import BatchInvariantFp8HFExperts
+
+    experts_cls = BatchInvariantFp8HFExperts if fp8 else BatchInvariantHFExperts
+    mlp.experts = experts_cls(mlp.experts)
+    mlp.gate.forward = _router_forward(mlp.gate)
+
+
 def _split_residual(hidden_states):
     """Qwen3 hidden states are rank 3; rank 4 with a leading 2 is (hidden, residual)."""
     if hidden_states.dim() == 4 and hidden_states.shape[0] == 2:
@@ -431,34 +469,32 @@ def _final_norm_forward(norm):
 
 
 def enable_atom_forward(model, *, fp8: bool = False):
-    """Install the ATOM-matched forward on an HF Qwen3 causal LM, in place.
+    """Install the ATOM-matched forward on an HF Qwen3 or Qwen3-MoE causal LM, in place.
 
-    ``fp8`` runs the block linears as ATOM ``per_block_fp8`` (blockscale
-    bpreshuffle GEMMs); ``lm_head`` stays BF16 either way.
+    ``fp8`` runs the block linears and routed experts as ATOM ``per_block_fp8``
+    (blockscale bpreshuffle GEMMs, per_1x128 experts); the MoE gate and
+    ``lm_head`` stay BF16 either way.
     """
     backbone = model.model
     layers = backbone.layers
-    if type(layers[0]).__name__ != "Qwen3DecoderLayer":
+    if type(layers[0]).__name__ not in ("Qwen3DecoderLayer", "Qwen3MoeDecoderLayer"):
         raise ValueError(
-            f"ATOMRL_CONSISTENT=1 supports dense Qwen3, got {type(layers[0]).__name__}"
+            f"ATOMRL_CONSISTENT=1 supports Qwen3 and Qwen3-MoE, got {type(layers[0]).__name__}"
         )
     linear = _fp8_linear if fp8 else _bf16_linear
 
     for module in model.modules():
         for name, child in list(module.named_children()):
-            if type(child).__name__ == "Qwen3RMSNorm":
+            if type(child).__name__ in ("Qwen3RMSNorm", "Qwen3MoeRMSNorm"):
                 setattr(module, name, AtomRMSNorm(child.weight, child.variance_epsilon))
+    moe_blocks = 0
     for layer in layers:
         attn, mlp = layer.self_attn, layer.mlp
-        for proj in (
-            attn.q_proj,
-            attn.k_proj,
-            attn.v_proj,
-            attn.o_proj,
-            mlp.gate_proj,
-            mlp.up_proj,
-            mlp.down_proj,
-        ):
+        is_moe = hasattr(mlp, "experts")
+        projs = [attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj]
+        if not is_moe:
+            projs += [mlp.gate_proj, mlp.up_proj, mlp.down_proj]
+        for proj in projs:
             if proj.bias is not None:
                 raise ValueError(
                     "ATOMRL_CONSISTENT=1 needs bias-free Qwen3 projections"
@@ -466,14 +502,19 @@ def enable_atom_forward(model, *, fp8: bool = False):
         if attn.config.rope_parameters.get("rope_type", "default") != "default":
             raise ValueError("ATOMRL_CONSISTENT=1 supports default RoPE only")
         attn.forward = _attention_forward(attn, linear)
-        mlp.forward = _mlp_forward(mlp, linear)
+        if is_moe:
+            _enable_atom_moe(mlp, fp8)
+            moe_blocks += 1
+        else:
+            mlp.forward = _mlp_forward(mlp, linear)
         layer.forward = _layer_forward(layer)
     backbone.norm.forward = _final_norm_forward(backbone.norm)
     lm_head = model.lm_head
     lm_head.forward = lambda x: _bf16_linear(x, lm_head)
     logger.info(
-        "ATOM-matched forward on %d Qwen3 layers (linears=%s, lm_head=bf16)",
+        "ATOM-matched forward on %d Qwen3 layers, %d MoE (linears=%s, lm_head=bf16)",
         len(layers),
+        moe_blocks,
         "fp8 blockscale" if fp8 else "bf16 TunedGemm",
     )
     return model
