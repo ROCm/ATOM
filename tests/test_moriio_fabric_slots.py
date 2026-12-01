@@ -31,6 +31,8 @@ import pytest
 import torch
 from aiter_stub import stubbed_aiter
 
+from atom.utils.selector import Family
+
 with stubbed_aiter():
     _SKIP = "P/D backend deps (triton, mori) are absent on a CPU-only runner"
     mc = pytest.importorskip(
@@ -1074,6 +1076,125 @@ class RetiredSessionsTest(unittest.TestCase):
         p._sending_writes = Racing()
         p._release_retired_sessions()
         self.assertEqual(p._retired_sessions, ["retired meanwhile"])
+
+
+class ProducerInstanceTest(unittest.TestCase):
+    """A restarted producer refuses a push asked of the instance before it."""
+
+    def test_a_push_for_another_instance_releases_nothing(self):
+        p, _, e = pair()
+        serviceable(p, e)
+        p._instance_nonce = "new"
+        p._write_requests.put(ask_push(transfer_id=5, producer_nonce="old"))
+        p._service_write_requests()
+        self.assertEqual(p.moriio_wrapper.writes, [])
+        self.assertNotIn(5, p.done_sending)
+        self.assertIn(e, p._remote_agents)
+        p._write_requests.put(ask_push(transfer_id=6, producer_nonce="new"))
+        p._service_write_requests()
+        self.assertEqual(len(p.moriio_wrapper.writes), 3)
+
+    def test_a_full_slot_ask_without_the_id_is_refused(self):
+        """It can only come from a consumer without this change or a router
+        that dropped the id; an ask from before a restart looks the same."""
+        p, _, e = pair()
+        serviceable(p, e)
+        p._instance_nonce = "new"
+        p._write_requests.put(ask_push(transfer_id=6))
+        p._service_write_requests()
+        self.assertEqual(p.moriio_wrapper.writes, [])
+        self.assertNotIn(6, p.done_sending)
+        self.assertEqual([r["ok"] for r in p.reports], [False])
+        self.assertIn(e, p._remote_agents)
+
+    def test_other_layouts_need_no_id(self):
+        """A producer without full SLOT regions (Kimi-K3, RDMA) or without an
+        instance id accepts an ask that carries none, as before."""
+        p, _, _ = pair()
+        ask = ask_push(transfer_id=6)
+        p._instance_nonce = "new"
+        p._slot_layout = None
+        self.assertIsNone(p._foreign_ask_reason(ask))
+        p, _, _ = pair()
+        p._instance_nonce = None
+        self.assertIsNone(p._foreign_ask_reason(ask))
+
+    def test_the_nonce_travels_from_params_to_req_meta_to_the_ask(self):
+        from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+
+        meta = ConnectorMetadata._build_req_meta(
+            "r", [4, 5], {"remote_block_ids": [1, 2], "producer_nonce": "abc"}
+        )
+        self.assertEqual(meta.producer_nonce, "abc")
+        self.assertIsNone(ConnectorMetadata._build_req_meta("r", [], {}).producer_nonce)
+        ask = ConsumerAskTest()
+        conn = ask.consumer()
+        conn._request_write("r", ask.meta(producer_nonce="abc"))
+        self.assertEqual(ask.sent(conn)[0]["producer_nonce"], "abc")
+        base = {
+            "transfer_id": 1,
+            "decode_handshake_port": 6301,
+            "decode_req_id": "r",
+            "decode_host": "h",
+            "dst_block_ids": [],
+            "src_block_ids": [],
+        }
+        with self.assertLogs("atom", "ERROR"):
+            self.assertFalse(
+                mc.MoRIIOConnector._is_valid_write_request(
+                    {**base, "producer_nonce": 5}
+                )
+            )
+
+    def scheduler(self, kv_transfer_config, nonce="abc", family=Family.V4):
+        config = types.SimpleNamespace(
+            kv_transfer_config=kv_transfer_config,
+            tensor_parallel_size=1,
+            parallel_config=types.SimpleNamespace(
+                data_parallel_size=4, data_parallel_rank=2
+            ),
+            kv_cache_block_size=256,
+            decode_context_parallel_size=1,
+            state_transfer_slots=0,
+            kv_transfer_instance_nonce=nonce,
+            hf_config=object(),
+        )
+        with (
+            mock.patch.object(mc, "get_open_port", return_value=5555),
+            mock.patch.object(mc, "get_ip", return_value=P_HOST),
+            mock.patch("atom.utils.get_hf_text_config"),
+            mock.patch("atom.utils.selector.attn_family", return_value=family),
+        ):
+            return mc.MoRIIOConnectorScheduler(config)
+
+    def finished(self, sched):
+        seq = types.SimpleNamespace(
+            id=41,
+            leave_reason=None,
+            prefill_completed=True,
+            output_tokens=[7],
+            spec_token_ids=None,
+            block_table=[3, 4],
+            state_slot=9,
+            prefix_cache_hit_tokens=0,
+        )
+        sched.request_finished(seq)
+        return seq.kv_transfer_params_output
+
+    def test_only_a_full_slot_fabric_producer_stamps_its_instance(self):
+        fab = {"kv_role": "kv_producer", "moriio_backend": "fabric"}
+        out = self.finished(self.scheduler(fab))
+        self.assertEqual(
+            (out["producer_nonce"], out["remote_slot_index"], out["dp_rank"]),
+            ("abc", 9, 2),
+        )
+        for kw in (
+            {"kv_transfer_config": {"kv_role": "kv_producer"}},  # RDMA
+            {"kv_transfer_config": fab, "family": Family.KIMI_MLA},
+            {"kv_transfer_config": fab, "nonce": ""},
+        ):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                self.assertNotIn("producer_nonce", self.finished(self.scheduler(**kw)))
 
 
 if __name__ == "__main__":

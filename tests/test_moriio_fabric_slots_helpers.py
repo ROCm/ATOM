@@ -15,6 +15,7 @@ sized layout fixtures `test_moriio_fabric_slots` builds on.
 from __future__ import annotations
 
 import importlib.util
+import os
 import types
 import unittest
 from pathlib import Path
@@ -364,3 +365,43 @@ def test_a_deepseek_v4_fabric_producer_surfaces_its_token_itself(
         mock.patch("atom.model_engine.scheduler.attn_family", return_value=family),
     ):
         assert defers_output(config) is defers
+
+
+@pytest.mark.parametrize(
+    ("kv_config", "drawn"),
+    [
+        (FABRIC, True),
+        ({**FABRIC, "kv_role": "kv_consumer"}, True),
+        ({"kv_connector": "multi", "connectors": [FABRIC]}, True),
+        *[(cfg, True) for cfg in CASES],
+        (RDMA, False),
+        (MOONCAKE, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_an_instance_id_only_for_a_moriio_fabric_connector(kv_config, drawn):
+    from atom.config import kv_transfer_instance_nonce
+
+    first = kv_transfer_instance_nonce(kv_config)
+    assert bool(first) is drawn
+    if drawn:
+        assert first != kv_transfer_instance_nonce(kv_config)  # random each time
+        assert str(os.getpid()) not in first
+
+
+def test_the_instance_id_travels_with_the_pickled_config():
+    """Engine cores, their workers and TP ranks on another node get the
+    config by pickle, not by inheriting the environment."""
+    import dataclasses
+    import pickle
+
+    from atom.config import Config
+
+    config = object.__new__(Config)
+    config.__dict__.update(kv_transfer_instance_nonce="a1", pp_layer_partition=None)
+    assert pickle.loads(pickle.dumps(config)).kv_transfer_instance_nonce == "a1"
+    field = {f.name: f for f in dataclasses.fields(Config)}[
+        "kv_transfer_instance_nonce"
+    ]
+    assert not field.init and not field.compare

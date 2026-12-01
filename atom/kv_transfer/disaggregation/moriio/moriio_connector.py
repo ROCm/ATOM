@@ -180,6 +180,7 @@ class MoRIIOConnector(KVConnectorBase):
     # takes every pre-existing path unchanged.
     _slot_layout: list[tuple[int, int, int, int, bool, str]] | None = None
     _slot_views: tuple[tuple[str, Any, bool], ...] = ()
+    _instance_nonce: str | None = None
     _write_service_thread: threading.Thread | None = None
     # How long the write service sleeps between polls while a push is waiting
     # or in flight, and at most between passes while idle.
@@ -265,6 +266,8 @@ class MoRIIOConnector(KVConnectorBase):
             self.pp_size,
             self.dp_size,
         )
+        # This server instance (`Config.kv_transfer_instance_nonce`).
+        self._instance_nonce = getattr(config, "kv_transfer_instance_nonce", "") or None
         self.engine_id = f"{self.local_ip}:{handshake_port}"
         if self.pp_size > 1:
             self.engine_id += f":pp{self.pp_rank}"
@@ -2341,6 +2344,9 @@ class MoRIIOConnector(KVConnectorBase):
             if crc is not None:
                 request["decode_agent_crc"] = crc
             request["producer_dp_rank"] = int(meta.remote_dp_rank or 0)
+            nonce = getattr(meta, "producer_nonce", None)
+            if nonce is not None:
+                request["producer_nonce"] = str(nonce)
         if stages > 1:
             with self._write_reports_lock:
                 self._write_reports_expected[req_id] = stages
@@ -3658,6 +3664,8 @@ class MoRIIOConnector(KVConnectorBase):
             int(request.get("dst_slot_index", -1))
             int(request.get("decode_agent_crc") or 0)
             int(request.get("producer_dp_rank") or 0)
+            if not isinstance(request.get("producer_nonce", ""), str):
+                raise TypeError("producer_nonce")
             valid = (
                 "decode_req_id" in request
                 and isinstance(request["decode_host"], str)
@@ -3790,7 +3798,24 @@ class MoRIIOConnector(KVConnectorBase):
     def _foreign_ask_reason(self, request: dict[str, Any]) -> str | None:
         """Why an ask is not this rank's to serve, or None: it names another
         producer DP rank, so this rank's transfer of that id is another
-        request's."""
+        request's. Or it was asked of another instance of this producer: a
+        restarted producer reuses request ids."""
+        nonce = request.get("producer_nonce")
+        if nonce is None and self._instance_nonce and self._slot_layout is not None:
+            # Every ask for a full SLOT layout's push carries the id this
+            # producer stamped: without it, an ask made before a producer
+            # restart would be served from the request now holding its id.
+            return (
+                f"transfer {request['transfer_id']}: the ask carries no producer "
+                "instance id, and this producer requires one for full SLOT "
+                "regions"
+            )
+        if nonce is not None and nonce != self._instance_nonce:
+            return (
+                f"transfer {request['transfer_id']}: asked of producer instance "
+                f"{nonce!r}, this is {self._instance_nonce!r}; a restarted "
+                "producer reuses request ids, so this transfer is another request's"
+            )
         if "producer_dp_rank" in request and int(request["producer_dp_rank"]) != int(
             self.dp_rank
         ):
@@ -4436,6 +4461,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     4. Managing transfer_id <-> request_id mappings.
     """
 
+    # A class default, so a scheduler built without __init__ stamps nothing.
+    _instance_nonce: str | None = None
+
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
         self.is_producer = (
@@ -4456,6 +4484,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.pp_stage_hosts = [str(h) for h in getattr(config, "pp_stage_ips", ())]
         # The consumer pairs our blocks with its own by DCP (`_block_pairs`).
         self.dcp_size = int(getattr(config, "decode_context_parallel_size", 1) or 1)
+        # This server instance (`Config.kv_transfer_instance_nonce`), stamped
+        # into the transfer params of a fabric producer whose model moves full
+        # SLOT regions only.
+        self._instance_nonce = (
+            getattr(config, "kv_transfer_instance_nonce", "") or None
+            if is_fabric_backend(kv_transfer_config) and _moves_full_slots(config)
+            else None
+        )
         # Tokens one block-table entry covers, the unit of the reused prefix.
         self.hash_block_size = (
             config.kv_cache_block_size * config.decode_context_parallel_size
@@ -4622,6 +4658,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
             "dcp_size": self.dcp_size,
         }
+        if self.is_producer and self._instance_nonce:
+            # Echoed back in a fabric WRITE_REQ (`_request_write`), so a
+            # restarted producer refuses a push it never prefilled.
+            seq.kv_transfer_params_output["producer_nonce"] = self._instance_nonce
         if self.pp_size > 1:
             seq.kv_transfer_params_output["remote_pp_size"] = self.pp_size
             seq.kv_transfer_params_output["remote_pp_hosts"] = self.pp_stage_hosts
@@ -4722,6 +4762,17 @@ class _Region:
             index, self.total, self.unit, self.reverse
         )
         return offset // self.chunk_bytes, offset % self.chunk_bytes
+
+
+def _moves_full_slots(config: Any) -> bool:
+    """Whether the model publishes full per-request SLOT regions (DeepSeek-V4)."""
+    hf_config = getattr(config, "hf_config", None)
+    if hf_config is None:
+        return False
+    from atom.utils import get_hf_text_config
+    from atom.utils.selector import Family, attn_family
+
+    return attn_family(get_hf_text_config(hf_config)) == Family.V4
 
 
 def _agent_identity(packed: Any) -> int | None:
