@@ -92,7 +92,9 @@ def test_buckets_beyond_max_model_len_are_not_recorded(monkeypatch, m):
     monkeypatch.setattr(
         m.envs, "ATOM_TOKEN_GRAPH_SIZES", (256, 512, 1024, 2048, 3072), raising=False
     )
-    runner, recorded = _recorder(2048, 4096, within=True)
+    # the M3 (Aiter) builder's own setting, not a stand-in's
+    within = m.builder.AiterAttentionMetadataBuilder.token_graph_within_model_len
+    runner, recorded = _recorder(2048, 4096, within=within)
     m.model_runner.ModelRunner._record_tr_graphs(runner)
     assert {t for t, _ in recorded} == {256, 512, 1024, 2048}
     # a backend that sizes its own capture block table keeps every bucket
