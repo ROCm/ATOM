@@ -5181,10 +5181,13 @@ class ModelRunner:
             box = self.pp_mailbox
             logger.info(
                 "PP prefill graphs: stage=%d slots=%d buckets=%s "
+                "graph_reserved_bytes=%d graph_allocated_bytes=%d "
                 "max_send_snapshot_bytes=%d; runtime peak must be measured",
                 get_pp_group().rank_in_group,
                 len(self._fv_ring),
                 TokenGraph.captured_sizes("prefill"),
+                _pool_bytes,
+                _alloc_bytes,
                 (
                     0
                     if box is None or not box.send_enabled
