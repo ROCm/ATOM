@@ -86,5 +86,5 @@ Use the SGLang and Triton-kernels versions selected together by the
 follow an earlier optional `triton_kernels` import failure, so check the actual
 package versions and import error before adding a routing shim. See
 [#2065](https://github.com/ROCm/ATOM/issues/2065) for the old-image report and the
-current import-check evidence; an import check alone does not validate model
+`git7cb7b059` import-check evidence; an import check alone does not validate model
 startup, graph capture, or accuracy.
