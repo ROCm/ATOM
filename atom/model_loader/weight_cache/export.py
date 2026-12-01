@@ -628,6 +628,18 @@ def _leftover_meta(model: nn.Module) -> list[str]:
     return left
 
 
+def run_post_load_hooks(model: nn.Module) -> int:
+    """Each module's ``post_load()``, once its weights are final: run by both load
+    paths, the checkpoint (end of ``load_model``) and a weight-cache hit (after
+    mapping), which never re-runs ``process_weights_after_loading``."""
+    n = 0
+    for mod in model.modules():
+        if callable(getattr(type(mod), "post_load", None)):
+            mod.post_load()
+            n += 1
+    return n
+
+
 def _run_prepare_finalize(model: nn.Module) -> int:
     from atom.model_ops.moe import FusedMoEMethodBase
 

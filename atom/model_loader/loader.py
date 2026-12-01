@@ -25,6 +25,7 @@ from aiter.dist.parallel_state import get_tp_group
 
 from atom.model_loader.loading_core import load_weights_into_model, rank_tag
 from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
+from atom.model_loader.weight_cache.export import run_post_load_hooks
 from atom.model_loader.weight_iterator import (
     safetensors_weights_iterator,
 )
@@ -291,7 +292,8 @@ def load_model(
     shared-expert fusion) and owns everything that happens after the weights
     have landed.
 
-    `is_plugin_mode` is unused and kept for call-site compatibility.
+    Under `is_plugin_mode` the modules' `post_load` hooks (`run_post_load_hooks`)
+    are skipped: the plugin host owns the forward they set up for.
     """
 
     def _fuse_shared_expert(
@@ -502,4 +504,6 @@ def load_model(
                 peak_gpu_memory_gb,
             )
 
+    if not is_plugin_mode:
+        run_post_load_hooks(model)
     return loaded_weights_record

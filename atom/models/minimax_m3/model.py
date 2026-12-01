@@ -3,6 +3,7 @@
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -17,7 +18,7 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 from transformers import PretrainedConfig
 
-from atom.config import Config, QuantizationConfig
+from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
@@ -43,6 +44,7 @@ from atom.model_ops.linear import (
 )
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
+    QkvChainCodes,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.swiglu_oai import swiglu_oai_split
@@ -58,8 +60,11 @@ from atom.models.utils import (
 )
 from atom.quant_spec import effective_layer_quant
 from atom.utils import envs
+from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import support_torch_compile
 from atom.utils.region_graph import token_graph
+
+logger = logging.getLogger("atom")
 
 
 def _get_text_config(config: PretrainedConfig) -> PretrainedConfig:
@@ -457,6 +462,34 @@ class MiniMaxM3Attention(nn.Module):
         return self.o_proj(attn_output)
 
 
+def _minimax_m3_qkv_front(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
+    """`MiniMaxM3SparseAttention.qkv_front` of the layer registered as ``layer_name``:
+    opaque to compile, so whether a step takes the QKV chain is decided at run time."""
+    layer = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return layer.qkv_front(hidden_states)
+
+
+def _minimax_m3_qkv_front_fake(
+    hidden_states: torch.Tensor, layer_name: str
+) -> torch.Tensor:
+    layer = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return hidden_states.new_empty(
+        (hidden_states.shape[0], layer.qkv_width), dtype=torch.bfloat16
+    )
+
+
+minimax_m3_qkv_front = direct_register_custom_op(
+    op_name="minimax_m3_qkv_front",
+    op_func=_minimax_m3_qkv_front,
+    mutates_args=[],
+    fake_impl=_minimax_m3_qkv_front_fake,
+)
+
+
 class MiniMaxM3SparseAttention(nn.Module):
     """Native ATOM MiniMax-M3 lightning-indexer sparse attention."""
 
@@ -595,23 +628,75 @@ class MiniMaxM3SparseAttention(nn.Module):
             per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
             == (QuantType.per_Token, dtypes.fp8),
         )
-        # M3 QKV chain (default on, feature-detected): decode rows the chain takes run this qkv linear as MXFP8 quant only and the
-        # attention op's insert as the fused QKV GEMM + norm/RoPE/NVFP4 insert (decided at run time, qkv_chain.take).
+        # QKV front chain (`minimax_m3/qkv_chain.py`): decode steps run this layer's qkv
+        # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
+        # load (`post_load`); `qkv_chain` stays False wherever that never runs.
+        self.qkv_chain = False
+        self.qkv_chain_scale: torch.Tensor | None = None
+        self.qkv_width = (
+            self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
+        )
+        self.qkv_front_name = prefix
+        # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
+        self.qkv_chain_eligible = False
+        if cache_config == "nvfp4":
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self.qkv_chain_eligible = qkv_chain.layer_ok(
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_idx_heads,
+                rotary_dim,
+                cache_config,
+                index_cache_config,
+                self.skip_index_topk,
+                effective_layer_quant(quant_config, f"{prefix}.o_proj")
+                == (QuantType.per_Token, dtypes.fp8),
+            ) and qkv_chain.linear_ok(self.qkv_proj)
+        if self.qkv_chain_eligible:
+            # `minimax_m3_qkv_front` finds this layer by name
+            get_current_atom_config().compilation_config.static_forward_context[
+                self.qkv_front_name
+            ] = self
+
+    def post_load(self) -> None:
+        """Once every weight is final, on either load path (`run_post_load_hooks`):
+        the chain's weight scale and its warm-up (outside any graph capture)."""
+        if not self.qkv_chain_eligible:
+            return
         from atom.model_ops.minimax_m3 import qkv_chain
 
-        self.qkv_proj._qkv_chain = qkv_chain.linear_ok(
-            self.qkv_proj
-        ) and qkv_chain.layer_ok(
-            self.num_heads,
-            self.num_kv_heads,
-            self.num_idx_heads,
-            rotary_dim,
-            cache_config,
-            index_cache_config,
-            self.skip_index_topk,
-            effective_layer_quant(quant_config, f"{prefix}.o_proj")
-            == (QuantType.per_Token, dtypes.fp8),
+        weight = self.qkv_proj.weight
+        if not getattr(weight, "is_shuffled", False):
+            # the chain's GEMM reads the (16, 16)-preshuffled weight only
+            logger.warning(
+                "%s: the M3 QKV chain needs a preshuffled MXFP8 qkv weight "
+                "(ATOM_GROUP32_WEIGHT_PRESHUFFLE); chain off for this layer",
+                self.qkv_front_name,
+            )
+            self.qkv_chain = False
+            return
+        self.qkv_chain_scale = qkv_chain.chain_weight_scale(
+            self.qkv_proj.weight_scale.data
         )
+        qkv_chain.warm(weight, self.qkv_chain_scale)
+        self.qkv_chain = True
+
+    def qkv_front(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The qkv projection of a chain layer (`minimax_m3_qkv_front`). On a step
+        that takes the chain it only quantizes the activation and parks the codes on
+        this layer's attention impl, whose rope_cache runs the chain; the returned
+        qkv is then not computed (nothing reads it). Otherwise the qkv linear."""
+        from atom.model_ops.minimax_m3 import qkv_chain
+
+        m = hidden_states.shape[0]
+        if qkv_chain.takes_chain(m):
+            codes, scales = qkv_chain.quant_activation(hidden_states)
+            self.attn.impl.park_qkv_chain_codes(
+                QkvChainCodes(codes, scales, self.qkv_proj.weight, self.qkv_chain_scale)
+            )
+            return hidden_states.new_empty((m, self.qkv_width), dtype=torch.bfloat16)
+        return self.qkv_proj(hidden_states)
 
     def forward(
         self,
@@ -621,7 +706,10 @@ class MiniMaxM3SparseAttention(nn.Module):
     ) -> torch.Tensor:
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
+        if self.qkv_chain and hidden_states_scale is None:
+            qkv = minimax_m3_qkv_front(hidden_states, self.qkv_front_name)
+        else:
+            qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,

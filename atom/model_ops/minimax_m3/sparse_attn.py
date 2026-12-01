@@ -12,6 +12,7 @@ and split-K decode with a separate merge step.
 
 import functools
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import aiter
 import torch
@@ -107,6 +108,20 @@ class MiniMaxM3SparseMetadata:
     index_scorer: IndexScoreBuffers | None = None
     """The FP4 (MXFP4 or NVFP4) index scorer's record for this step; None for any other
     index cache and on an empty batch (the scorer then refuses)."""
+    qkv_chain: bool = False
+    """This step's chain-eligible sparse layers may run the QKV front chain
+    (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
+    that is not a drafter's warmup pass, False on prefill."""
+
+
+class QkvChainCodes(NamedTuple):
+    """What a sparse layer's qkv front hands its attention impl when it takes the
+    QKV chain: the quantized activation and the qkv weight the chain's GEMM reads."""
+
+    codes: torch.Tensor  # [m, K] e4m3, row-major
+    scales: torch.Tensor  # [m, K / 32] e8m0
+    weight: torch.Tensor  # the (16, 16)-preshuffled qkv weight
+    weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
 
 
 def make_sparse_prefill_metadata(
@@ -181,6 +196,7 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    qkv_chain: bool = True,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -189,7 +205,9 @@ def make_sparse_decode_metadata(
     (``num_idx_heads``, this rank's, times the world). ``seq_lens`` and
     ``block_table`` must be the requests whose rows the scorer, selector and attention
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
-    that batch.
+    that batch. ``qkv_chain`` is the step's QKV chain decision
+    (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
+    passes False.
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -227,6 +245,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
+        qkv_chain=qkv_chain,
     )
 
 
