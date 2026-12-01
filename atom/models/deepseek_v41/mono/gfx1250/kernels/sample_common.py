@@ -132,11 +132,13 @@ def crossing(sm, t, target):
 
 
 UNITS = 96          # 16-byte units a (pass, src, row) slot: 86 histogram units of 3 bins, or 1 scalar unit
-HB = 4096           # LDS: per-source records [src][256] f32 (16 KB) / scalars [src] 8 B
+HB = 4096           # LDS: per-source records [src][256] f32 (TP4: 4 KB) / scalars [src] 8 B
+HB_END = HB + D.TP * NB * 4   # the records' end (the next LDS area starts here)
+HIST_PASSES = -(-D.TP * 86 // 256)   # 256-thread passes over the TP * 86 histogram units (TP4: 2)
 
 
 def roff(p, src, row, u):
-    return (i64(p * 4 + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
+    return (i64(p * D.TP + src) * ROWS + i64(row)) * (UNITS * 16) + i64(u) * 16
 
 
 def zload(base, c0, CH, V, t, k, invT):
@@ -161,16 +163,16 @@ def poll_unit(addr, tag, site=3):
 
 @ASTRewriter.transform
 def xchg_scalar(recv, rank, p, row, c, t, sm, w0, w1, tag):
-    """(w0, w1) i32 words of this rank's row record -> LDS HB + src * 8 for src 0..3 (own written directly)."""
+    """(w0, w1) i32 words of this rank's row record -> LDS HB + src * 8 for src 0..TP-1 (own written directly)."""
     if (c == 0) & (t == 0):
         v = fx.Vector.from_elements([w0, w1, I32(0), I32(tag)], I32)
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
                 hx.gstore(recv[o] + roff(p, rank, row, 0), v, nt=True)
     if t == rank:
         hx.lstore(sm + HB + t * 8, w0)
         hx.lstore(sm + HB + t * 8 + 4, w1)
-    if (t < 4) & (t != rank):
+    if (t < D.TP) & (t != rank):
         got = poll_unit(recv[rank] + roff(p, t, row, 0), tag)
         hx.lstore(sm + HB + t * 8, got[0])
         hx.lstore(sm + HB + t * 8 + 4, got[1])
@@ -187,24 +189,24 @@ def xchg_hist(recv, rank, p, row, c, t, sm, tag, mid=None):
             vv = hx.lload(sm + bi * 4, F32)
             vs.append((t * 3 + k < NB).select(vv, F32(0.0)).bitcast(I32))
         v = fx.Vector.from_elements([vs[0], vs[1], vs[2], I32(tag)], I32)
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             if fx.const_expr(o != rank):
                 hx.gstore(recv[o] + roff(p, rank, row, t), v, nt=True)
     hx.lstore(sm + HB + (rank * NB + t) * 4, hx.lload(sm + t * 4, F32))
     if fx.const_expr(mid is not None):   # other work (all threads) while the peers' histograms travel
         mid()
-    for it in range_constexpr(2):
+    for it in range_constexpr(HIST_PASSES):
         idx = t + it * 256
         src = idx // 86
         u = idx % 86
-        if (idx < 4 * 86) & (src != rank):
+        if (idx < D.TP * 86) & (src != rank):
             got = poll_unit(recv[rank] + roff(p, src, row, u), tag)
             for k in range_constexpr(3):
                 if u * 3 + k < NB:
                     hx.lstore(sm + HB + (src * NB + u * 3 + k) * 4, got[k])
     hx.bar_lds()   # (nsw3) LDS only: the pushes need no local drain
     tot = hx.lload(sm + HB + t * 4, F32)
-    for o in range_constexpr(1, 4):
+    for o in range_constexpr(1, D.TP):
         tot = tot + hx.lload(sm + HB + (o * NB + t) * 4, F32)
     hx.bar()
     hx.lstore(sm + t * 4, tot)
@@ -278,10 +280,10 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
         sr = sr + hx.gload(rec0 + i64(row * CPR + q) * 8 + i64(4), F32) * expf(hx.gload(rec0 + i64(row * CPR + q) * 8, F32) - mr)
     xchg_scalar(recv, rank, 0, row, c, t, sm, mr.bitcast(I32), sr.bitcast(I32), tag0)
     M = F32(-1e30)
-    for o in range_constexpr(4):
+    for o in range_constexpr(D.TP):
         M = fx.max(M, hx.lload(sm + HB + o * 8, F32))
     Z = F32(0.0)
-    for o in range_constexpr(4):
+    for o in range_constexpr(D.TP):
         Z = Z + hx.lload(sm + HB + o * 8 + 4, F32) * expf(hx.lload(sm + HB + o * 8, F32) - M)
     hx.bar()
     hx.lstore(sm + t * 4, F32(0.0))
@@ -357,7 +359,7 @@ def sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt, t, b, sm, V, invT, topp, s
     xchg_scalar(recv, rank, 3, row, c, t, sm, I32(wb & fx.Int64(0xFFFFFFFF)), I32(wb >> 32), tag0 + 3)
     if act & (c == 0) & (t == 0):
         gb = I64MIN()
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             gb = fx.max(gb, hx.lload(sm + HB + o * 8, fx.Int64))
         hx.gstore(ids + i64(row) * 4, c32(0xFFFFFFFF) - I32(gb & fx.Int64(0xFFFFFFFF)))
 
@@ -370,6 +372,7 @@ def build(V, rank, rep=1):
         t = fx.thread_idx.x
         b = fx.block_idx.x
         sm = hx.lds_base()
+        assert D.TP == 4, "standalone kernel: four receive pointers"
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
             sample_once(lg, rec0, rec1, rec2, rec3, ids, cnt + i64(r) * 64, t, b, sm, V, invT, topp, seed, recv, rank,
@@ -380,6 +383,6 @@ def build(V, rank, rep=1):
                recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64,
                invT: fx.Float32, topp: fx.Float32, seed: fx.Int32, tagbase: fx.Int32, stream: fx.Stream = fx.Stream(None)):
         samp(lg, rec0, rec1, rec2, rec3, ids, cnt, recv0, recv1, recv2, recv3, invT, topp, seed, tagbase).launch(
-            grid=(256,), block=(256,), smem=HB + 4 * NB * 4, stream=stream)
+            grid=(256,), block=(256,), smem=HB_END, stream=stream)
 
     return launch

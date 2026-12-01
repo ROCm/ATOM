@@ -41,8 +41,8 @@ NT = VR // 16
 ES = RK * 2 + 16                  # LDS row stride of the staged W1 rows (bytes)
 LX = 16 * ES                      # LDS: x_{k-1} ids [8] i32
 LB = LX + 64                      # LDS: per-request CTA best [8] i64
-LP = LB + 64                      # LDS: per-source maxima [4][8] i64
-LF = LP + 4 * NREQ * 8            # (mkvd) LDS: this CTA completed the round's count (i32)
+LP = LB + 64                      # LDS: per-source maxima [TP][8] i64
+LF = LP + D.TP * NREQ * 8            # (mkvd) LDS: this CTA completed the round's count (i32)
 LDS = LF + 16
 MBZ = 16384                       # (M1) LDS: the rows' base logits of every position [TB][256][8] f32 (40 KB)
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -70,7 +70,7 @@ def head_local(t):
 
 
 def roff(k, src, req):
-    return (i64(k * 4 + src) * NREQ + i64(req)) * 16
+    return (i64(k * D.TP + src) * NREQ + i64(req)) * 16
 
 
 @ASTRewriter.transform
@@ -159,7 +159,7 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                 mine = hx.gload(best + i64(k * NREQ + t) * 8, fx.Int64, scope="agent")
                 hx.lstore(sm + LP + (rank * NREQ + t) * 8, mine)
                 v = fx.Vector.from_elements([I32(mine & fx.Int64(0xFFFFFFFF)), I32(mine >> 32), I32(0), I32(tag)], I32)
-                for o in range_constexpr(4):
+                for o in range_constexpr(D.TP):
                     hx.gstore(recv[o] + roff(k, rank, t), v, nt=True)
         # q's pre-temperature logits, 8 consecutive columns a lane -- stored here, past the count and CTA 0's push, not before
         # the local maximum (~1 MB a round over the CTAs: there they held the round's computation 1.5 -> 1.0 us, draft-tail fixture)
@@ -169,14 +169,14 @@ def markov_once(base, anchors, w1, w2s, ids_out, emb_out, best, cnt, recv, rank,
                 hx.gstore(qa, fx.Vector.from_elements(zs[:4], F32))
                 hx.gstore(qa + i64(16), fx.Vector.from_elements(zs[4:], F32))
         src = t // NREQ
-        if (t < 4 * NREQ) & ((src != rank) | (hx.lload(sm + LF, I32) == I32(0))):
+        if (t < D.TP * NREQ) & ((src != rank) | (hx.lload(sm + LF, I32) == I32(0))):
             got = poll_unit(recv[rank] + roff(k, src, t % NREQ), tag, site=9)
             hx.lstore(sm + LP + t * 8, got[0])
             hx.lstore(sm + LP + t * 8 + 4, got[1])
         hx.bar_lds()   # (nsw3) LDS only: CTA 0's push and qlog need no local drain (readers: peers by tag, later stages)
         if t < NREQ:
             g = I64MIN()
-            for o in range_constexpr(4):
+            for o in range_constexpr(D.TP):
                 g = fx.max(g, hx.lload(sm + LP + (o * NREQ + t) * 8, fx.Int64))
             xi = c32(0xFFFFFFFF) - I32(g & fx.Int64(0xFFFFFFFF))
             hx.lstore(sm + LX + t * 4, xi)
@@ -200,6 +200,7 @@ def build(rank, rep=1):
         t = fx.thread_idx.x
         b = fx.block_idx.x
         sm = hx.lds_base()
+        assert D.TP == 4, "standalone kernel: four receive pointers"
         recv = [recv0, recv1, recv2, recv3]
         for r in range(rep):
             markov_once(base, anchors, w1, w2s, ids_out, emb_out, best + i64(r) * (TB * NREQ * 8), cnt + i64(r) * 128,
