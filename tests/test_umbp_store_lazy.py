@@ -248,7 +248,8 @@ def test_a_demotion_is_a_store_save_of_its_blocks_digests(server):
     assert second.chunk_hashes == b"".join(digests[BATCH:])
     for req in (first, second):
         assert req.save_spec.skip_leading_tokens == 0 and req.save_spec.can_save
-        assert req.prehashed_save is None and req.token_ids == []
+        # Not an LMCache prehashed save (k3-455-dev's request has no such field).
+        assert getattr(req, "prehashed_save", None) is None and req.token_ids == []
         assert req.dispatched_at is not None and req.dispatch_clock
         op = req.save_operation
         assert req.req_id == op.req_id == f"umbp-lazy-demotion-{op.generation}"

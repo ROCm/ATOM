@@ -136,7 +136,7 @@ def register_backends(factory) -> None:
         reads_block_regions=offload_layout_reads_block_regions,
         # Dense and PAGE codecs preserve all planes.
         copies_whole_block_regions=True,
-        # PAGE units move whole, as in mooncake_store (the M3.1 stack runs its
-        # NVFP4 PAGE caches through this tier).
-        moves_nvfp4_pages=True,
+        # No moves_nvfp4_pages yet (as #3194): M3's NVFP4 caches stay refused
+        # beside umbp_store here, and the refusal's list of transports is
+        # k3-455-dev's own. The M3.1 branch declares it for its NVFP4 stack.
     )

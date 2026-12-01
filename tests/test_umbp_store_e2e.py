@@ -67,7 +67,7 @@ from unittest import mock
 import pytest
 import torch
 from conftest import MockConfig
-from kv_store_test_support import engine_config, use_one_rank
+from kv_store_test_support import engine_config, install_fake_aiter, use_one_rank
 from test_umbp_store_offload import ADDRESS, FakeServer
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
@@ -290,6 +290,10 @@ def _process_state(monkeypatch):
     ):
         monkeypatch.setenv(name, value)
     use_one_rank(monkeypatch)
+    # The store namespace asks AITER for the arch and its dtype names: a fake,
+    # so the test needs no AITER and no other test module's AITER stand-ins
+    # (test_pp.py leaves a plain `aiter.ops` behind) reach it.
+    install_fake_aiter(monkeypatch)
     _cpu_fences(monkeypatch)
     with mock.patch("torch.cuda.current_device", lambda: 0):
         yield
@@ -340,7 +344,12 @@ def _config(stage, extra):
         kv_cache_block_size=BLOCK,
         index_cache_dtype="fp4",
         max_num_batched_tokens=STEP,
-        parallel_config=SimpleNamespace(pipeline_parallel_rank=stage),
+        # One node: Config.is_multinode_tp reads the TP placement here.
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_rank=stage,
+            tensor_parallel_size_local=None,
+            tensor_parallel_rank=0,
+        ),
     )
     config.hf_config.model_type = "minimax_m3"
     return config
@@ -804,10 +813,14 @@ def test_a_chunk_one_stage_lost_is_loaded_from_no_stage(prefill_node, server):
 def test_a_turn_hbm_holds_is_admitted_without_waiting_for_its_lookup(
     prefill_node, monkeypatch
 ):
-    # At the default load floor (8192 tokens), a request whose HBM hit leaves
-    # less than that to compute is admitted without its lookup's answer
-    # (`detach_lookup`): the path most turns of an agentic conversation take.
-    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8192")
+    # A request whose HBM hit leaves less than the load floor to compute is
+    # admitted without its lookup's answer (`detach_lookup`): the path most
+    # turns of an agentic conversation take at the default floor (8192).
+    # Port note: k3-455-dev sends no lookup at all for a prompt too short to
+    # load at the floor (`KVStoreOffloadScheduler._lookup_wanted`), so the floor
+    # here is three blocks: the turn's prompt can reach it, and its HBM hit
+    # leaves one block to compute.
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", str(3 * BLOCK))
     node = prefill_node(lookup_threads=1)
     first = _seq(PROMPT)
     node.serve(first)

@@ -422,7 +422,8 @@ def test_shared_prefix_routing_with_umbp_is_single_node_only(dp_local):
 
 
 @pytest.mark.skipif(
-    "tensor_parallel_size_local" not in getattr(ParallelConfig, "__dataclass_fields__", {}),
+    "tensor_parallel_size_local"
+    not in getattr(ParallelConfig, "__dataclass_fields__", {}),
     reason="port note: v2 has no multi-node TP (main #2647)",
 )
 def test_a_tp_group_over_several_nodes_is_refused():
