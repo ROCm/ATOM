@@ -263,10 +263,24 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic policy charges per in-flight request; keep it equal to
-    /// the engine's ATOM_DP_LB_REQ_EQUIV
+    /// Tokens the agentic and dp_sticky (prefill) policies charge per in-flight
+    /// request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
+
+    /// dp_sticky in a prefill pool: move an established session that was not placed on
+    /// its parent's worker, at its next request, to the least-loaded worker when its
+    /// worker's prefill load (in-flight prompt tokens plus the request-equivalent per
+    /// in-flight request) exceeds the least load times this factor plus
+    /// --dp-sticky-rebalance-slack. The move costs the session's prefix cache. Must be
+    /// >= 1.0; unset never moves a session
+    #[arg(long, help_heading = "Routing Policy")]
+    pub dp_sticky_rebalance_factor: Option<f64>,
+
+    /// Prefill tokens a dp_sticky session's worker may carry above the least load times
+    /// --dp-sticky-rebalance-factor before the session moves
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub dp_sticky_rebalance_slack: u64,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -588,7 +602,11 @@ impl CliArgs {
         match policy_str {
             "random" => PolicyConfig::Random,
             "round_robin" => PolicyConfig::RoundRobin,
-            "dp_sticky" => PolicyConfig::DpSticky,
+            "dp_sticky" => PolicyConfig::DpSticky {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                rebalance_factor: self.dp_sticky_rebalance_factor,
+                rebalance_slack: self.dp_sticky_rebalance_slack,
+            },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
                 balance_abs_threshold: self.balance_abs_threshold,
@@ -965,7 +983,7 @@ mod tests {
         let args = CliArgs::default();
         assert!(matches!(
             args.parse_policy("dp_sticky"),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -982,7 +1000,7 @@ mod tests {
         assert_eq!(args.policy, "dp_sticky");
         assert!(matches!(
             args.parse_policy(&args.policy),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -1008,11 +1026,11 @@ mod tests {
         assert_eq!(args.decode_policy.as_deref(), Some("dp_sticky"));
         assert!(matches!(
             args.parse_policy(args.prefill_policy.as_deref().unwrap()),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
         assert!(matches!(
             args.parse_policy(args.decode_policy.as_deref().unwrap()),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -1063,6 +1081,42 @@ mod tests {
     }
 
     #[test]
+    fn dp_sticky_rebalances_only_when_asked() {
+        let parse = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_sticky")
+        };
+        let PolicyConfig::DpSticky {
+            request_token_equivalent,
+            rebalance_factor,
+            rebalance_slack,
+        } = parse("atomesh --pd-disaggregation --prefill-policy dp_sticky")
+        else {
+            panic!("dp_sticky");
+        };
+        assert_eq!(
+            (request_token_equivalent, rebalance_factor, rebalance_slack),
+            (512, None, 0)
+        );
+        let PolicyConfig::DpSticky {
+            request_token_equivalent,
+            rebalance_factor,
+            rebalance_slack,
+        } = parse(
+            "atomesh --pd-disaggregation --prefill-policy dp_sticky \
+             --agentic-request-token-equivalent 256 --dp-sticky-rebalance-factor 2.5 \
+             --dp-sticky-rebalance-slack 65536",
+        )
+        else {
+            panic!("dp_sticky");
+        };
+        assert_eq!(
+            (request_token_equivalent, rebalance_factor, rebalance_slack),
+            (256, Some(2.5), 65536)
+        );
+    }
+
+    #[test]
     fn cli_accepts_agentic_with_its_request_weight() {
         let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
                      --agentic-request-token-equivalent 256";
@@ -1097,6 +1151,8 @@ impl Default for CliArgs {
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: 512,
+            dp_sticky_rebalance_factor: None,
+            dp_sticky_rebalance_slack: 0,
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,

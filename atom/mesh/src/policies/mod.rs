@@ -22,7 +22,7 @@ pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
-pub use dp_sticky::DpStickyPolicy;
+pub use dp_sticky::{DpStickyConfig, DpStickyPolicy};
 pub use factory::PolicyFactory;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};

@@ -1581,3 +1581,142 @@ async fn atom_early_handoff_multi_prefill_routes_by_in_flight_prefill_load() {
         (0, 0, 0)
     );
 }
+
+/// Places a request of `session` on a prefill of `prefills` with dp_sticky and sends it
+/// through the vLLM dispatch, charged as the planner charges it.
+async fn dispatch_dp_sticky_vllm(
+    router: &PDRouter,
+    policy: &DpStickyPolicy,
+    prefills: &[Arc<dyn Worker>],
+    decode: &Arc<dyn Worker>,
+    session: &str,
+    prompt: &str,
+) -> (usize, JoinHandle<Response>) {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_str(session).unwrap());
+    let info = SelectWorkerInfo {
+        headers: Some(&headers),
+        request_text: Some(prompt),
+        ..Default::default()
+    };
+    let (selected, decision) = policy.select_with_decision(prefills, &info).await;
+    let selected = selected.unwrap();
+    let placement = router
+        .reserve_pair(
+            PlacementPlan::Pair {
+                prefill: prefills[selected].clone(),
+                decode: decode.clone(),
+                prefill_policy: "dp_sticky",
+                decode_policy: "round_robin",
+                prefill_tokens: decision.prefill_tokens.unwrap_or(0),
+            },
+            Some(&headers),
+        )
+        .unwrap();
+    let router = router.clone();
+    let task = tokio::spawn(async move {
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: 0,
+            model_id: None,
+            headers: Some(Arc::new(headers.clone())),
+        };
+        router
+            .dispatch_vllm_mooncake_internal(
+                Some(&headers),
+                json!({}),
+                json!({}),
+                context,
+                placement,
+                Instant::now(),
+                None,
+            )
+            .await
+    });
+    (selected, task)
+}
+
+/// dp_sticky places a new prefill session on the rank with the least prefill in
+/// flight; the vLLM prefill leg's completion, failure and cancellation release it.
+#[tokio::test]
+async fn dp_sticky_places_new_sessions_by_in_flight_vllm_prefill() {
+    let prefill = || {
+        IngressBackend::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+    };
+    let (mut p0, mut p1) = (prefill().await, prefill().await);
+    let mut decode = IngressBackend::start(WorkerType::Decode).await;
+    let decode_worker = decode.worker.clone();
+    let prefills = [p0.worker.clone(), p1.worker.clone()];
+    let router = tests::create_test_pd_router();
+    let policy = DpStickyPolicy::new();
+    // 4096 bytes of routing text stand for 1024 prompt tokens.
+    let prompt = "x".repeat(4096);
+    let place = |session: &'static str| {
+        dispatch_dp_sticky_vllm(
+            &router,
+            &policy,
+            &prefills,
+            &decode_worker,
+            session,
+            &prompt,
+        )
+    };
+
+    let (rank, a) = place("a").await;
+    assert_eq!(rank, 0);
+    assert_eq!((p0.worker.load(), p0.worker.prefill_tokens()), (1, 1024));
+    let (rank, b) = place("b").await;
+    assert_eq!(rank, 1, "rank 0 is prefilling a");
+    let (_, a_prefill) = p0.next_request().await;
+    let (_, b_prefill) = p1.next_request().await;
+
+    // Completion releases rank 0, which then takes c over rank 1 (equal sessions).
+    a_prefill.send(prefill_response()).unwrap();
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    let (rank, c) = place("c").await;
+    assert_eq!(rank, 0);
+
+    // A failed prefill releases rank 0: d goes there though it holds two sessions.
+    let (_, c_prefill) = p0.next_request().await;
+    c_prefill
+        .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        .unwrap();
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    let (rank, d_task) = place("d").await;
+    assert_eq!(rank, 0);
+
+    // A cancelled request aborts its prefill leg and releases rank 0.
+    let (_, _d_prefill) = p0.next_request().await;
+    d_task.abort();
+    assert!(d_task.await.unwrap_err().is_cancelled());
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    assert_eq!(p1.worker.prefill_tokens(), 1024, "b is still prefilling");
+    let (rank, e) = place("e").await;
+    assert_eq!(rank, 0);
+    let (_, e_prefill) = p0.next_request().await;
+
+    for reply in [b_prefill, e_prefill] {
+        reply.send(prefill_response()).unwrap();
+    }
+    // vLLM sends decode beside prefill; it answers only now.
+    let _decode = tokio::spawn(async move {
+        while let Some((_, reply)) = decode.requests.recv().await {
+            let _ = reply.send(axum::Json(json!({"choices": []})).into_response());
+        }
+    });
+    for task in [a, b, c, e] {
+        assert_eq!(result(task).await.status(), StatusCode::OK);
+    }
+    wait_load(&p0.worker, 0).await;
+    wait_load(&p1.worker, 0).await;
+}

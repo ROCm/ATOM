@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use super::{
-    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyPolicy,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy,
+    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
+    DpStickyPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
+    RandomPolicy, RoundRobinPolicy,
 };
 use crate::config::PolicyConfig;
 
@@ -18,7 +18,15 @@ impl PolicyFactory {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::DpSticky => Arc::new(DpStickyPolicy::new()),
+            PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+            } => Arc::new(DpStickyPolicy::with_config(DpStickyConfig {
+                request_token_equivalent: *request_token_equivalent,
+                rebalance_factor: *rebalance_factor,
+                rebalance_slack: *rebalance_slack,
+            })),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
@@ -87,7 +95,7 @@ mod tests {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
         assert_eq!(policy.name(), "round_robin");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::DpSticky);
+        let policy = PolicyFactory::create_from_config(&PolicyConfig::dp_sticky());
         assert_eq!(policy.name(), "dp_sticky");
 
         let policy = PolicyFactory::create_from_config(&PolicyConfig::PowerOfTwo {
@@ -150,7 +158,7 @@ mod tests {
         let configs = vec![
             ("random", PolicyConfig::Random),
             ("round_robin", PolicyConfig::RoundRobin),
-            ("dp_sticky", PolicyConfig::DpSticky),
+            ("dp_sticky", PolicyConfig::dp_sticky()),
             (
                 "power_of_two",
                 PolicyConfig::PowerOfTwo {
