@@ -824,17 +824,34 @@ def _alloc_emit(
     return (sparse_bt, sparse_ctx), args
 
 
-# Row widths (in 128-blocks) from which aiter's selector is the cheaper way to
-# serve the call; under them the fused Triton kernel is, being one launch that
-# also emits. Device us, MI355X, topk=16, rows 1..512, as triton/aiter:
+# Complete-path device us from which aiter's selector is the cheaper way to serve
+# the call; under them the fused Triton kernel is, being one launch that also
+# emits. gfx950 MI355X, torch.profiler median, 20 warmup + 50 iters, heads=1
+# topk=16 pages_per_block=8; aiter = topk_per_row_small_k_wave_s8 (+
+# _emit_sparse_block_table_kernel on emit), Triton = _topk_index_packed_kernel;
+# aiter and Triton outputs are bit-exact in every cell. Per phase x emit,
+# aiter/Triton us (width in 128-blocks):
 #
-#     width        64     512    1024    2048    8192
-#     emit=True   0.6x    0.7x    1.0x    1.4x    3.7x
-#     emit=False  0.8x    ~1.0x   1.25x   2.0x    4.8x
+#   PREFILL emit=ON    W512       W768       W1024      W1536      W2048
+#     R=4K rows      9.8/13.5   10.4/22.6  10.4/22.7  12.0/43.7  16.3/45.3
+#     R=8K           12.4/21.5  14.1/38.8  14.5/40.0  17.9/78.4  25.4/79.2
+#     R=16K          18.2/39.4  22.0/71.5  22.5/71.5  27.3/142.4 40.7/145.1
+#   PREFILL emit=OFF
+#     R=4K           5.5/12.4   6.2/21.7   6.2/21.9   7.6/42.7   11.2/43.2
+#     R=8K           7.2/21.2   8.0/37.0   8.8/37.5   11.6/76.1  20.4/76.0
+#     R=16K          11.4/35.7  13.5/68.3  14.1/70.7  19.4/136.1 34.8/134.2
+#   DECODE (R=32 == R=128) aiter/Triton: emit=ON 6.6/4.6 @512, ~6.9/6.6 @640-1024,
+#     8.2/8.8 @1536, 7.8/10.8 @2048; emit=OFF aiter wins 1.1x(<=512)..2.1x(@2048).
 #
-# Width decides, not rows: at fixed width the ratio moves <0.2x across 1..512
-# rows. Emission raises the bar because it costs a second kernel there, 26us
-# against the ~4us the fusion charges for the same work.
+# Device crossover: prefill emit=ON W~192 (8K/16K rows) / ~320 (4K); prefill
+# emit=OFF aiter wins at every W>=128; decode emit=ON between W1024 and W1536;
+# decode emit=OFF aiter everywhere. The shipped gates (prefill 512/768 on gfx950,
+# decode 1024/2048) sit at or above the measured crossover -- aiter is faster on
+# device at every gated width, with margin -- and are conservative; moving them
+# would need a new e2e. Host note: aiter+emit ~31us host/call (two launches +
+# Python) vs Triton ~22us, so event wall time favours Triton+emit at small W; in
+# real prefill the per-layer GPU work hides launch time, so device time (above)
+# is the relevant metric.
 #
 # gfx1250's wave32 build has a different crossover: the row count reaches tens
 # of thousands in DPEP prefill, and its one-pass narrowing repays the separate
@@ -856,11 +873,6 @@ _AITER_MIN_WIDTH_WITH_EMIT = 2048
 # applies them on gfx950 alone; other non-gfx1250 archs (e.g. gfx942) keep the
 # wider decode gate for prefill until they are benched, rather than inheriting a
 # gfx950 crossover unmeasured there.
-#
-# TODO(gpu-bench, #3788): the numbers above are the earlier partial bench; the
-# gate values and the per-phase crossover table (below) are being set from the
-# complete-path sweep (selector + _emit_sparse_block_table_kernel) at
-# W 512/640/768/1024/1536/2048, emit on/off, 4K-16K-token prefill chunks.
 _AITER_MIN_PREFILL_WIDTH = 512
 _AITER_MIN_PREFILL_WIDTH_WITH_EMIT = 768
 _GFX1250_AITER_MIN_WIDTH = 512
