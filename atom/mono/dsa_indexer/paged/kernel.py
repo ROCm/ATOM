@@ -50,6 +50,8 @@ from atom.mono.dsa_indexer.paged.projection import (
 )
 from atom.mono.dsa_indexer.paged.rowstream import (
     stage_row_split,
+    stage_row_multi,
+    stage_prod_multi,
     stage_row_parts,
     stage_row_stream,
     stage_sel_in_blocks,
@@ -286,7 +288,7 @@ def _run_fp4_local(c, s, bid, bound_max):
         if const_expr(c.get("full_only", False)):
             if const_expr(2 * s <= BLOCKS):
                 if long_rows:
-                    stage_row_split(c, s, bid, ip.chunks(bound_max))
+                    stage_row_multi(c, s, bid, ip.chunks(bound_max))
             elif const_expr(s > BLOCKS):
                 if long_rows:
                     # one CTA a row, then the rest several CTAs a row
@@ -305,10 +307,13 @@ def _run_fp4_local(c, s, bid, bound_max):
         else:
             producing = c["args"]["iprod"] != 0
             if long_rows & producing:
-                for t in range(bid, s, BLOCKS):
-                    raw = ld_i32(c["args"]["ibound"], t)
-                    stage_row_stream(c, t, raw, ip.chunks(bound_max), "blk")
-                    stage_sel_in_blocks(c, t, raw)
+                if const_expr(s <= BLOCKS):
+                    stage_prod_multi(c, s, bid, ip.chunks(bound_max))
+                else:
+                    for t in range(bid, s, BLOCKS):
+                        raw = ld_i32(c["args"]["ibound"], t)
+                        stage_row_stream(c, t, raw, ip.chunks(bound_max), "blk")
+                        stage_sel_in_blocks(c, t, raw)
             if long_rows & ~producing:
                 for t in range(bid, s, BLOCKS):
                     stage_row_stream(

@@ -674,3 +674,158 @@ def stage_row_parts(c, s, bid, max_chunks):
         _part_body(c, tt, raw, p, parts, max_chunks)
     if live & ~ok & (p == 0):
         stage_row_stream(c, tt, raw, max_chunks)
+
+
+@traced
+def _row_part(c, s, t, p, parts, max_chunks):
+    """Part p of ``parts`` of row t: ``_part_body``, or (a row the parts cannot
+    take: short, or no spare flag slots) its part 0 streams it alone."""
+    k = ip.TOPK
+    tt = fx.min(t, s - 1)
+    raw = fx.max(ld_i32(c["args"]["ibound"], tt), 0)
+    ok = (raw > parts * (2 * k + 128)) & (ip.score_chunks(raw) + parts <= max_chunks)
+    if ok:
+        _part_body(c, tt, raw, p, parts, max_chunks)
+    if ~ok & (p == 0):
+        stage_row_stream(c, tt, raw, max_chunks)
+
+
+@traced
+def stage_row_multi(c, s, bid, max_chunks):
+    """FULL rows of a step of <= BLOCKS / 2 rows over every CTA: rows below
+    BLOCKS % s take BLOCKS // s + 1 parts, the rest BLOCKS // s (at most
+    CAP / k a row)."""
+    k = ip.TOPK
+    cap = CAP // k
+    base = min(BLOCKS // s, cap)
+    extra = BLOCKS % s if base < cap else 0
+    big = base + 1
+    edge = extra * big
+    if const_expr(extra > 0):
+        if bid < edge:
+            _row_part(c, s, bid // big, bid % big, big, max_chunks)
+    rest = bid - edge
+    if (rest >= 0) & (extra + rest // base < s):
+        _row_part(c, s, extra + rest // base, rest % base, base, max_chunks)
+
+
+@traced
+def _part_top(c, kind, n, row_at):
+    """``_half_top`` for any kind: the exact top-k (``ip.KINDS[kind]``) of the n
+    values from ``row_at``, their columns relative to it in the final slots."""
+    k = ip.KINDS[kind]
+    first = _trip_loads(c, kind, n, row_at, fx.Int32(0))
+    d_est = _sample_digit(c, kind, n, row_at, k)
+    got = _gather_cand(c, kind, n, row_at, d_est, first)
+    fast = (got >= k) & (got <= CAP)
+    if fast:
+        _lds_select(c, kind, got)
+    if ~fast:
+        prefix, mask, need, done, cnt = _radix(
+            c, kind, n, row_at, (0,), Int32(0), Int32(0), Int32(k), fx.Boolean(False)
+        )
+        if (k - need) + cnt <= CAP:
+            _gather_cand(c, kind, n, row_at, (prefix >> 20) & 0xFFF)
+            _lds_select(c, kind, (k - need) + cnt)
+        else:
+            p2, _m2, need2, _d2, _c2 = _radix(
+                c, kind, n, row_at, (1, 2), prefix, mask, need, done
+            )
+            _gather(c, kind, n, row_at, p2, need2)
+
+
+@traced
+def _blk_part_body(c, t, raw, p, parts, max_chunks):
+    """Part p of ``parts`` of producer row t: its range's Top2048 of the block
+    maxima; parts past 0 leave (value, column) pairs over their own range's
+    first 2 x 2048 maxima and flag; part 0 merges, writes the candidate blocks
+    and selects the row's Top512 in them."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import rocdl
+
+    from atom.mono.device.ops import rsrc
+
+    tid = c["tid"]
+    k = ip.KINDS["blk"]
+    per = k // THREADS
+    a = c["args"]
+    keys = c["sel_lds"]["keys"]
+    fin = keys + 2 * CAP
+    n = ip.kind_bound("blk", raw)
+    _wait_chunks(c, t, max_chunks, fx.Int32(0), ip.score_chunks(raw), 2)
+    s0 = ((n * p) // parts) & ~63
+    s1 = (p == parts - 1).select(n, ((n * (p + 1)) // parts) & ~63)
+    row0 = t * a["bstride"]
+    _part_top(c, "blk", s1 - s0, row0 + s0)
+    rels = [fx.Int32(fx.ptr_load(fin + tid + r * THREADS)) for r in range(per)]
+    vs = [fx.Int32(ld_dev(a["ibmax"], row0 + s0 + fx.max(rel, 0))) for rel in rels]
+    gpu.barrier()
+    if p != 0:
+        for r in range_constexpr(per):
+            i = tid + r * THREADS
+            bo.buffer_store(vs[r], rsrc(a["ibmax"]), row0 + s0 + i, cache_modifier=16)
+            bo.buffer_store(s0 + rels[r], rsrc(a["ibmax"]), row0 + s0 + k + i, cache_modifier=16)
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["isf"], t * max_chunks + (max_chunks - p), 1)
+    if p == 0:
+        for r in range_constexpr(per):
+            i = tid + r * THREADS
+            fx.ptr_store(vs[r], keys + i)
+            fx.ptr_store(rels[r], keys + CAP + i)
+        if tid < parts - 1:
+            c["poll"]([(c["isf"], t * max_chunks + (max_chunks - 1 - tid), 1)])
+        gpu.barrier()
+        for q in range_constexpr(1, parts):
+            sq = ((n * q) // parts) & ~63
+            for r in range_constexpr(per):
+                i = tid + r * THREADS
+                pv = fx.Int32(ld_dev(a["ibmax"], row0 + sq + i))
+                pc = fx.Int32(ld_dev(a["ibmax"], row0 + sq + k + i))
+                fx.ptr_store(pv, keys + q * k + i)
+                fx.ptr_store(pc, keys + CAP + q * k + i)
+        gpu.barrier()
+        _lds_select(c, "blk", fx.Int32(parts * k))
+        for r in range_constexpr(per):
+            pos = tid + r * THREADS
+            _final(c, "blk", t, pos, fx.ptr_load(fin + pos))
+        gpu.barrier()
+        stage_sel_in_blocks(c, t, raw)
+
+
+@traced
+def _prod_part(c, s, t, p, parts, max_chunks):
+    """Part p of ``parts`` of producer row t, or (a row the parts cannot take)
+    its part 0 alone: the one-CTA block stream, then the Top512 in blocks."""
+    k = ip.KINDS["blk"]
+    tt = fx.min(t, s - 1)
+    raw = fx.max(ld_i32(c["args"]["ibound"], tt), 0)
+    n = ip.kind_bound("blk", raw)
+    ok = (n > parts * (2 * k + 128)) & (ip.score_chunks(raw) + parts <= max_chunks)
+    if const_expr(parts > 1):
+        if ok:
+            _blk_part_body(c, tt, raw, p, parts, max_chunks)
+        if ~ok & (p == 0):
+            stage_row_stream(c, tt, raw, max_chunks, "blk")
+            stage_sel_in_blocks(c, tt, raw)
+    else:
+        stage_row_stream(c, tt, raw, max_chunks, "blk")
+        stage_sel_in_blocks(c, tt, raw)
+
+
+@traced
+def stage_prod_multi(c, s, bid, max_chunks):
+    """A producer step of <= BLOCKS rows over every CTA: rows below BLOCKS % s
+    take BLOCKS // s + 1 parts, the rest BLOCKS // s (at most CAP / 2048)."""
+    cap = CAP // ip.KINDS["blk"]
+    base = min(BLOCKS // s, cap)
+    extra = BLOCKS % s if base < cap else 0
+    big = base + 1
+    edge = extra * big
+    if const_expr(extra > 0):
+        if bid < edge:
+            _prod_part(c, s, bid // big, bid % big, big, max_chunks)
+    rest = bid - edge
+    if (rest >= 0) & (extra + rest // base < s):
+        _prod_part(c, s, extra + rest // base, rest % base, base, max_chunks)
