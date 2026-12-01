@@ -50,13 +50,17 @@ H, HEAD, NQ, LAYERS = 2048, 128, 16, 5
 KV = HEAD
 
 
-@pytest.fixture(autouse=True)
-def tp1(monkeypatch):
+@pytest.fixture(scope="module", autouse=True)
+def tp1():
+    """One TP rank, and a real (not dummy) forward context, for the module:
+    the module-scoped layers below are built under it."""
     group = SimpleNamespace(world_size=1, rank_in_group=0)
-    monkeypatch.setattr(linear_mod, "get_tp_group", lambda: group)
     ctx = SimpleNamespace(context=SimpleNamespace(is_dummy_run=False))
-    monkeypatch.setattr(dspark, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(forward_context, "get_forward_context", lambda: ctx)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(linear_mod, "get_tp_group", lambda: group)
+        mp.setattr(dspark, "get_forward_context", lambda: ctx)
+        mp.setattr(forward_context, "get_forward_context", lambda: ctx)
+        yield
 
 
 def _qkv(layer):
@@ -87,7 +91,7 @@ def _qkv(layer):
 
 
 @pytest.fixture(scope="module")
-def projs():
+def projs(tp1):
     return [_qkv(i) for i in range(LAYERS)]
 
 
