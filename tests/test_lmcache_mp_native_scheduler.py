@@ -1171,6 +1171,8 @@ def test_engine_estimates_a_woken_replay_from_its_forward_start(monkeypatch):
     assert engine._local_prefill_pending_work(limits=engine._prefill_limits()) == (
         True,
         40 - (32 - _REPLAY),
+        1,
+        False,
     )
     starts = []
     real_cost = engine._chunk_cost
