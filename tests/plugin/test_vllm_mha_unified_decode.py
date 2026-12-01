@@ -148,14 +148,54 @@ def test_dispatch_routes_over_gluon_limit_to_unified(_mock_arch, monkeypatch):
     )
 
 
-def test_dispatch_routes_env_override_to_unified(_mock_arch, monkeypatch):
+def test_dispatch_ignores_atom_use_unified_attn_on_cdna(_mock_arch, monkeypatch):
+    """ATOM_USE_UNIFIED_ATTN=1 must NOT reroute vLLM bridge decode on CDNA.
+
+    The bridge's FP8 KV cache always uses per-token scales, which
+    unified_attention refuses; leaking ATOM_USE_UNIFIED_ATTN=1 from SGLang CI
+    or recipes must leave CDNA gluon/ASM routing untouched.
+    """
     _mock_arch("gfx950")
     monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", True)
-    layer = _make_layer()
-
-    assert layer._dispatch_decode_backend(num_decodes=4, max_qlen=1) == (
-        layer.paged_attention_unified
+    monkeypatch.setattr(
+        layer_mha, "gluon_decode_over_limit", lambda max_qlen, nh, nkv: False
     )
+
+    triton_layer = _make_layer(kv_cache_dtype="fp8", use_triton_attn=True)
+    assert triton_layer._dispatch_decode_backend(num_decodes=4, max_qlen=1) == (
+        triton_layer.paged_attention_triton
+    )
+
+    asm_layer = _make_layer(use_triton_attn=False, model_type="qwen3_5")
+    assert asm_layer._dispatch_decode_backend(num_decodes=4, max_qlen=1) == (
+        asm_layer.paged_attention_asm
+    )
+
+
+def test_flydsl_decode_seqs_rejects_invalid_kwargs_even_when_disabled(_mock_arch):
+    """Explicit signature prevents ATOM_PA_FLYDSL=0 short-circuit from hiding typos."""
+    _mock_arch("gfx1201", flydsl_enabled=False)
+    q = torch.empty((1, 16, 256), dtype=torch.bfloat16)
+    k_cache, v_cache = _make_shuffled_kv(kv_cache_dtype="bf16", block_size=16)
+    with pytest.raises(TypeError, match="k_scale"):
+        ba.flydsl_decode_seqs(
+            output=q,
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            context_lens=torch.ones((1,), dtype=torch.int32),
+            block_tables=torch.zeros((1, 16), dtype=torch.int32),
+            max_seqlen_q=1,
+            max_context_partition_num=1,
+            context_partition_size=256,
+            compute_type=torch.bfloat16,
+            q_scale=None,
+            k_scale=None,
+            alibi_slopes=None,
+            sinks=None,
+            sliding_window=-1,
+            ps=True,
+        )
 
 
 def test_dispatch_preserves_gluon_and_asm_on_supported_arch(_mock_arch, monkeypatch):
@@ -289,11 +329,16 @@ def test_paged_attention_unified_rejects_per_token_fp8_scales(
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("unified_env", [False, True])
 def test_gfx1250_flydsl_path_runs_through_real_flydsl_decode_seqs(
-    _mock_arch, monkeypatch, kv_cache_dtype
+    _mock_arch, monkeypatch, kv_cache_dtype, unified_env
 ):
-    """End-to-end bridge dispatch on gfx1250 with ATOM_PA_FLYDSL=1 using real flydsl_decode_seqs."""
+    """End-to-end bridge dispatch on gfx1250 with ATOM_PA_FLYDSL=1 using real flydsl_decode_seqs.
+
+    Also verifies a leaked ATOM_USE_UNIFIED_ATTN=1 does not kick gfx1250 off FlyDSL.
+    """
     _mock_arch("gfx1250", flydsl_enabled=True)
+    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", unified_env)
 
     pa_calls = []
 

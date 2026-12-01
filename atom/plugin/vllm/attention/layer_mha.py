@@ -3,12 +3,12 @@ from typing import TYPE_CHECKING
 import aiter
 import torch
 from aiter import dtypes, fused_qk_norm_rope_cache_quant_shuffle
-from aiter.ops.triton.attention.unified_attention import unified_attention
 from aiter.ops.triton.fused_kv_cache import fused_qk_rope_reshape_and_cache
 from aiter.ops.triton.gluon.pa_decode_gluon import (
     get_recommended_splits,
     pa_decode_gluon_supports_arch,
 )
+from aiter.ops.triton.unified_attention import unified_attention
 from torch import nn
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
@@ -16,10 +16,10 @@ from atom.config import get_current_atom_config, kv_cache_torch_dtype
 from atom.model_ops.attention_mla import MLAModules
 from atom.model_ops.base_attention import (
     PA_ASM_MAX_QUERY_GROUP_SIZE,
-    _flydsl_arch_supported,
     cp_mha_gather_cache,
     flydsl_decode_seqs,
     gluon_decode_over_limit,
+    reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
 )
@@ -803,15 +803,8 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
         attn_metadata: "AiterMhaMetadataForVllm",
         ps: bool = True,
     ) -> bool:
-        """On GPUs without gluon decode (e.g. gfx1250), check whether FlyDSL accepts this call.
-
-        ATOM_USE_UNIFIED_ATTN keeps the call on unified_attention.
-        """
-        if (
-            envs.ATOM_USE_UNIFIED_ATTN
-            or pa_decode_gluon_supports_arch()
-            or self.sliding_window > 0
-        ):
+        """On GPUs without gluon decode (e.g. gfx1250), check whether FlyDSL accepts this call."""
+        if pa_decode_gluon_supports_arch() or self.sliding_window > 0:
             return False
         decode_metadata = attn_metadata.decode_metadata
         max_qlen = decode_metadata.max_query_len
@@ -845,38 +838,6 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
             )
         )
 
-    def _reject_per_token_scales_on_unified(
-        self,
-        k_scale: torch.Tensor | None,
-        v_scale: torch.Tensor | None,
-    ) -> None:
-        """unified_attention carries one descale per tensor, not per-token scales."""
-        if (k_scale is not None and k_scale.numel() > 1) or (
-            v_scale is not None and v_scale.numel() > 1
-        ):
-            if not pa_decode_gluon_supports_arch():
-                if not _flydsl_arch_supported():
-                    raise NotImplementedError(
-                        f"layer {self.layer_num} cannot decode its per-token FP8 KV "
-                        "cache on this GPU: neither gluon nor FlyDSL paged decode "
-                        "supports this architecture, and unified_attention cannot "
-                        "carry per-token KV scales"
-                    )
-                reason = (
-                    "set ATOM_PA_FLYDSL=1"
-                    if not envs.ATOM_PA_FLYDSL
-                    else "FlyDSL paged decode did not take this call"
-                )
-                raise NotImplementedError(
-                    f"layer {self.layer_num} cannot decode its per-token FP8 KV "
-                    f"cache on this GPU: {reason}, unified_attention cannot "
-                    "carry per-token KV scales, and there is no gluon fallback"
-                )
-            raise NotImplementedError(
-                f"layer {self.layer_num} takes unified_attention for decode, "
-                "which cannot carry its per-token KV scales"
-            )
-
     def paged_attention_unified(
         self,
         q: torch.Tensor,
@@ -892,8 +853,7 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
         """Decode through AITER Triton unified_attention on the 5D SHUFFLE KV cache.
 
         Handles architectures without gluon PA decode (e.g. RDNA4 / gfx1201, and
-        gfx1250 calls declined by FlyDSL), queries past gluon's MTP group limit,
-        and explicit ATOM_USE_UNIFIED_ATTN opt-in.
+        gfx1250 calls declined by FlyDSL) and queries past gluon's MTP group limit.
         """
         if self._flydsl_takes_decode(
             q=q,
@@ -916,7 +876,7 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
                 ps=ps,
             )
 
-        self._reject_per_token_scales_on_unified(k_scale, v_scale)
+        reject_per_token_scales_on_unified(self.layer_num, k_scale, v_scale, "decode")
 
         decode_metadata = attn_metadata.decode_metadata
         seq_lens = attn_metadata.seq_lens[:num_decodes]
@@ -959,12 +919,12 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
     def _dispatch_decode_backend(self, num_decodes, max_qlen):
         # Route GPUs without gluon PA decode (e.g. RDNA4 / gfx1201; on gfx1250
         # paged_attention_unified delegates FlyDSL-eligible calls back to
-        # paged_attention_triton), queries past gluon's MTP group limit, and
-        # explicit ATOM_USE_UNIFIED_ATTN opt-in through unified_attention.
-        if (
-            envs.ATOM_USE_UNIFIED_ATTN
-            or not pa_decode_gluon_supports_arch()
-            or gluon_decode_over_limit(max_qlen, self.num_heads, self.num_kv_heads)
+        # paged_attention_triton) and queries past gluon's MTP group limit
+        # through unified_attention. Deliberately does not key on
+        # ATOM_USE_UNIFIED_ATTN because this bridge's FP8 KV cache always uses
+        # per-token scales, which unified_attention cannot consume.
+        if not pa_decode_gluon_supports_arch() or gluon_decode_over_limit(
+            max_qlen, self.num_heads, self.num_kv_heads
         ):
             return self.paged_attention_unified
         gluon_pa_decode_bs = _GLUON_PA_DECODE_BS_MAPPING.get(self.model_type, -1)
