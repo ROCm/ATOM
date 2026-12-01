@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`sparse_pa_mxfp4`: one sparse selection per row over the MXFP4 KV pool (gfx950).
 
 The oracle is attention over the dequantized pages the row selected, in the
@@ -15,12 +17,10 @@ import torch
 
 from atom.model_ops.minimax_m3.kv_mxfp4 import PAGE_BYTES, dequantize_pages
 
-aiter = pytest.importorskip("aiter")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-    or not hasattr(aiter.ops, "flydsl"),
-    reason="needs gfx950 and aiter's FlyDSL",
+    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="a GPU kernel test: needs a gfx950 GPU",
 )
 
 GROUP, TOPK, SCALE = 16, 16, 128**-0.5

@@ -111,8 +111,7 @@ class MiniMaxM3SparseMetadata:
     index_score_out: torch.Tensor | None = None
     """[H, rows, index_score_max_block] fp32 GPU -- the MXFP4 decode scorer's
     persistent output, refilled with -inf once a step here instead of by a
-    `torch.full` in every layer. None where the scorer lays its scores out
-    transposed, and wherever the index cache is not MXFP4.
+    `torch.full` in every layer. None wherever the index cache is not MXFP4.
     """
 
 
@@ -203,7 +202,6 @@ def make_sparse_decode_metadata(
             batch * max_query_len,
             num_idx_heads,
             index_score_max_block,
-            max_query_len,
         )
     return MiniMaxM3SparseMetadata(
         seq_lens=seq_lens,

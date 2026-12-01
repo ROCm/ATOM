@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MXFP4 page geometry of MiniMax-M3's sparse KV and index caches
 (``ATOM_M3_SPARSE_KV_MXFP4=1`` / ``--index-cache-dtype mxfp4``).
 
