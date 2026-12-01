@@ -696,7 +696,8 @@ def layer_part(E, Ly, part):
     stage_A(cwith(c, newA=newA, **pub, **v3a, apflag=apfl, aptag=aptg, attpost=lc + i64(ATT_POST), part2=plog(P2A),
                   x1a=plog(X1A), anw=ltab(fp, Lp, "anw")(), norm_eps=D.RMS_EPS, axn=fptr(fp, "axn")))
     pf_rows(c["wqb"] + i64(b) * (16 * QL), QL, 16, QL, t)
-    pf_rows(c["wqb"] + i64(b + CTAS) * (16 * QL), QL, 16, QL, t)
+    if fx.const_expr(AS.NJ == 2):   # (TP8: one wq_b N tile a CTA; the second tile's rows are past the plane)
+        pf_rows(c["wqb"] + i64(b + CTAS) * (16 * QL), QL, 16, QL, t)
     if fx.const_expr(not DRS):   # (c1 code size) no index chain in the draft launch (lflags 0)
         if hx.unlikely(lfl(8)):   # (index layers) stage_iq's weight tile + its scale row, and the iw CTAs' weights_proj
             # slice -> L2 now, ~8 us before the idx chain reads them (hi's idx.wq_b: its weights in flight before its input)
