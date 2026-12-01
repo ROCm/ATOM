@@ -69,12 +69,10 @@ from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.blockscale import native_quant_linear
-from atom.model_ops.dspark_markov_argmax import markov_weights_unsupported
-from atom.model_ops.dspark_markov_stage1 import (
-    BLOCK_K,
-    BLOCK_V,
-    markov_launch_geometry,
-    markov_logits_tile_of,
+from atom.model_ops.dspark_markov_argmax import (
+    dspark_markov_block_argmax_tp,
+    markov_block_packed,
+    markov_weights_unsupported,
 )
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import GemmaRMSNorm
@@ -85,7 +83,6 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     sparse_pa_per_row,
     to_page16_shuffle,
 )
-from atom.model_ops.tile_argmax import argmax_lowest_id
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
     triton_fused_norm_rope_cache,
 )
@@ -101,13 +98,6 @@ from atom.models.dspark_draft import (
     mxfp8_input_config,
 )
 from atom.models.minimax_m3.model import MiniMaxM3MLP
-from atom.models.minimax_m3.packed_argmax import (
-    EMPTY,
-    EMPTY_K,
-    pack_max_id,
-    ranks_best,
-    unpack_id,
-)
 from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
@@ -308,94 +298,6 @@ def _block_embed_kernel(
     tl.store(out_ptr + r.to(tl.int64) * D + cols, emb, mask=cols < D)
 
 
-@triton.jit
-def _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W: tl.constexpr):
-    """The id of the largest packed value over the W ranks' rows ``[W, B]``."""
-    return unpack_id(ranks_best(gathered_ptr, offs_row, row_mask, num_rows, W, 1))
-
-
-@triton.jit
-def _markov_step_atomic(
-    base_ptr,  # this position's base logits, this rank's vocab shard, rows strided
-    prev_ids_ptr,  # FIRST: [B] the anchors
-    gathered_ptr,  # not FIRST: [W, B] int64, every rank's packed best of the previous position
-    prev_packed_ptr,  # not FIRST: [B] int64, this rank's packed best of the previous position (reset here)
-    out_prev_ptr,  # not FIRST: the previous position's column of the [B, T] ids
-    w1_ptr,
-    w2_ptr,
-    packed_ptr,  # [B] int64: this position's best on this rank, atomic_max (reset by the next launch)
-    num_rows,
-    vocab_size,
-    rank,
-    stride_base_row,
-    stride_prev,
-    stride_out,
-    stride_w1_vocab,
-    stride_w2_vocab,
-    vocab_offset,
-    FIRST: tl.constexpr,
-    W: tl.constexpr,
-    BLOCK_ROW: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """One block position of the sharded greedy Markov block in one launch: the
-    previous position's cross-rank winner (tile 0 also writes it into the
-    previous column and resets this rank's previous packed best), the bias
-    GEMV of `markov_logits_tile_of`, and each tile's (max, lowest id) folded
-    into the row's packed best by ``atomic_max``: the reduction launch of
-    `dspark_markov_argmax` without the launch. The same values and tie rule,
-    so the same ids."""
-    tile = tl.program_id(0)
-    offs_row = tl.program_id(1) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
-    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    row_mask = offs_row < num_rows
-    v_mask = offs_v < vocab_size
-    if FIRST:
-        prev = tl.load(prev_ids_ptr + offs_row * stride_prev, mask=row_mask, other=0)
-    else:
-        prev = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
-        if tile == 0:
-            tl.store(out_prev_ptr + offs_row * stride_out, prev, mask=row_mask)
-            tl.store(
-                prev_packed_ptr + offs_row,
-                tl.full([BLOCK_ROW], EMPTY_K, tl.int64),
-                mask=row_mask,
-            )
-    vals = markov_logits_tile_of(
-        prev, base_ptr, w1_ptr, w2_ptr, base_ptr, tile, offs_row, offs_v, row_mask,
-        v_mask, rank, stride_base_row, stride_w1_vocab, 0, stride_w2_vocab,
-        vocab_offset, BLOCK_ROW, BLOCK_V, BLOCK_K, False,
-    )  # fmt: skip
-    tile_max, tile_idx = argmax_lowest_id(
-        vals, offs_v[None, :], v_mask[None, :], 2147483647
-    )
-    hit = tile_idx != 2147483647
-    packed = pack_max_id(tile_max, tile_idx + vocab_offset)
-    tl.atomic_max(packed_ptr + offs_row, packed, mask=row_mask & hit, sem="relaxed")
-
-
-@triton.jit
-def _markov_last_atomic(
-    gathered_ptr,
-    packed_ptr,
-    out_ptr,
-    num_rows,
-    stride_out,
-    W: tl.constexpr,
-    BLOCK_ROW: tl.constexpr,
-):
-    """The last position's cross-rank winner into its column; resets this rank's
-    packed best for the next block."""
-    offs_row = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
-    row_mask = offs_row < num_rows
-    best_id = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
-    tl.store(out_ptr + offs_row * stride_out, best_id, mask=row_mask)
-    tl.store(
-        packed_ptr + offs_row, tl.full([BLOCK_ROW], EMPTY_K, tl.int64), mask=row_mask
-    )
-
-
 class M3DSparkAttention(nn.Module):
     """GQA attention for one draft layer, with a second entry point for the
     target-derived context rows."""
@@ -467,6 +369,8 @@ class M3DSparkAttention(nn.Module):
             rope_scaling=None,
         )
         self.kv = KVCacheBinding(layer_num, page_tokens=ASM_PAGE_SIZE)
+        # 0: every block row attends the whole context (see `_window_rows`).
+        self.sliding_window = int(getattr(config, "sliding_window", 0) or 0)
 
     def _bound_cache(self):
         """This layer's KV cache in the layout every access of it uses.
@@ -587,6 +491,16 @@ class M3DSparkAttention(nn.Module):
             output=out,
             k_scale=ks16,
             v_scale=vs16,
+            # Every layer of the pass reads the same rows and lengths: one plan
+            # refresh per pass (the target's decode layers do the same).
+            plan_step_owner=md,
+            # A row reads at most the window, the page-16 start rounding and
+            # the block: the splits follow that instead of the legacy cap.
+            max_context_length=(
+                self.sliding_window + ASM_PAGE_SIZE + int(md.max_seqlen_q)
+                if self.sliding_window
+                else None
+            ),
         )
         return out.view(rows, -1)
 
@@ -726,8 +640,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # on its first call.
         self._meta_key = None
         self._meta_cap = None
-        # `_markov_atomic`'s per-position packed bests, allocated with the
-        # block rows
+        # The sharded Markov block's per-position packed bests, allocated with
+        # the block rows (`markov_block_packed`)
         self._mk_packed = None
 
     def _context_kv_weight(self):
@@ -777,7 +691,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             return super().write_context_kv(
                 taps, positions, slot_mapping, pcp_num_tokens
             )
-        weight, scale, group_rows, _, shuffled = kv_weight
+        weight, scale, group_rows, _ = kv_weight
         norm = self.hidden_norm
         xq, xs, _ = gemma_rmsnorm_mxfp8(
             linear_out(self.fc(self.concat_taps(taps))),
@@ -790,7 +704,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             scale,
             x_scale=xs,
             weight_group_rows=group_rows,
-            weight_preshuffled=shuffled,
+            weight_preshuffled=weight.is_shuffled,
         )
         for i, layer in enumerate(self.context_layers):
             attn = layer.self_attn
@@ -826,9 +740,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._alloc_markov_packed(T, device)
 
     def _alloc_markov_packed(self, num_draft: int, device) -> None:
-        self._mk_packed = torch.full(
-            (num_draft, self.max_num_seqs), EMPTY, dtype=torch.int64, device=device
-        )
+        self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
 
     def prepare_paged_block(
         self,
@@ -980,7 +892,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     def _sharded_markov_sample(self) -> bool:
         """Whether the block is sampled off this rank's vocab shard: the ranks
         exchange each position's ``(max, id)`` instead of all-gathering the
-        ``[B * T, V]`` logits, and each reads a quarter of ``W2`` per position
+        ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
         (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
         confidence head on, which reads each position's ``W1[prev]`` row: that
         block keeps the all-gathered path."""
@@ -991,11 +903,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             and head.tp_size > 1
             and head.bias is None
             # `_head_and_sample_sharded` multiplies the raw shard, so the head
-            # must be the plain TP-sharded one: an even, unpadded split of the
-            # vocab and no sequence-parallel logits path.
+            # must be the plain TP-sharded one, with no sequence-parallel logits
+            # path. (`VocabParallelEmbedding` always splits the vocab evenly and
+            # unpadded -- `num_embeddings % tp_size == 0`, `num_embeddings //
+            # tp_size` rows -- so no even/unpadded guard is needed here.)
             and not sp_is_enabled()
-            and head.num_embeddings % head.tp_size == 0
-            and head.weight.shape[0] == head.num_embeddings // head.tp_size
             and markov.fused_sample
             and markov_weights_unsupported(
                 markov.markov_w1.weight, markov.markov_w2.weight
@@ -1004,62 +916,28 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
 
     def _head_and_sample_sharded(self, hidden, anchor_ids, num_draft):
-        """``head_and_sample`` with the LM head left sharded; the same ids as
-        the whole-vocab op."""
+        """``head_and_sample`` with the LM head left sharded
+        (`dspark_markov_block_argmax_tp`); the same ids as the whole-vocab op."""
         bs = anchor_ids.shape[0]
         head, markov = self.lm_head, self.markov_head
         base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
-        tp_group = get_tp_group()
-        w1, w2 = markov.markov_w1.weight, markov.markov_w2.weight
-        out_ids = anchor_ids.new_empty(bs, num_draft)
-        self._markov_atomic(base_logits, anchor_ids, w1, w2, out_ids, head, tp_group)
-        return out_ids, None
-
-    def _markov_atomic(self, base_logits, anchor_ids, w1, w2, out_ids, head, tp_group):
-        """The sharded greedy Markov block, one launch and one all-gather per
-        position (`_markov_step_atomic`) and one closing launch. Each position's
-        packed best lives in a persistent ``[T, max_num_seqs]`` int64 buffer,
-        at its reset value between blocks (each is reset by the launch after the
-        all-gather that read it), so no launch clears it."""
-        bs, num_draft, v_local = base_logits.shape
-        world = tp_group.world_size
-        rank = w2.shape[1]
-        geometry = markov_launch_geometry(bs, v_local)
-        # Sized with the block buffers ahead of graph capture; never regrown
-        # here, a captured graph holds its address. A forward that runs before
-        # the block buffers exist (the profile pass) sizes it on first use.
+        # Sized with the block buffers ahead of graph capture; a forward that
+        # runs before them (the profile pass) sizes it on first use.
         if self._mk_packed is None:
             self._alloc_markov_packed(num_draft, base_logits.device)
-        assert num_draft <= self._mk_packed.shape[0]
-        assert bs <= self._mk_packed.shape[1]
-        gathered = None
-        for k in range(num_draft):
-            base_k = base_logits[:, k]
-            packed = self._mk_packed[k, :bs]
-            prev_packed = self._mk_packed[max(k - 1, 0), :bs]
-            _markov_step_atomic[(geometry.v_tiles, geometry.row_tiles)](
-                base_k, anchor_ids, packed if gathered is None else gathered,
-                prev_packed, out_ids[:, max(k - 1, 0)], w1, w2, packed,
-                bs, v_local, rank, base_k.stride(0), anchor_ids.stride(0),
-                out_ids.stride(0), w1.stride(0), w2.stride(0), head.vocab_start_idx,
-                FIRST=k == 0, W=world, BLOCK_ROW=geometry.block_row,
-                BLOCK_V=BLOCK_V, BLOCK_K=BLOCK_K, num_warps=geometry.num_warps,
-                num_stages=2,
-            )  # fmt: skip
-            gathered = (
-                tp_group.all_gather(
-                    packed.view(torch.float32).view(bs, 2),
-                    dim=0,
-                    use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
-                )
-                .view(torch.int64)
-                .view(-1)
-            )
-        block_row = min(1024, triton.next_power_of_2(bs))
-        _markov_last_atomic[(triton.cdiv(bs, block_row),)](
-            gathered, self._mk_packed[num_draft - 1, :bs], out_ids[:, num_draft - 1],
-            bs, out_ids.stride(0), W=world, BLOCK_ROW=block_row, num_warps=1,
-        )  # fmt: skip
+        out_ids = anchor_ids.new_empty(bs, num_draft)
+        dspark_markov_block_argmax_tp(
+            base_logits,
+            anchor_ids,
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            out_ids,
+            head.vocab_start_idx,
+            get_tp_group(),
+            self._mk_packed,
+            use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+        )
+        return out_ids, None
 
     def head_and_sample(self, hidden, anchor_ids, num_draft):
         if self._sharded_markov_sample():

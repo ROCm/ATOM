@@ -33,6 +33,7 @@ from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.utils import (
     atom_parameter,
     normalize_e4m3fn_to_e4m3fnuz,
+    padded_partition_size,
     requantize_with_max_scale,
     shuffle_weights,
 )
@@ -256,10 +257,6 @@ def _zero_pad_tail(param, dim: int, start: int, length: int) -> None:
         param.data.narrow(dim, start, length).view(torch.uint8).zero_()
 
 
-def padded_partition_size(size: int, align: int | None) -> int:
-    return size if not align else (size + align - 1) // align * align
-
-
 def _zero_k_pad(layer: nn.Module, quant_config, prefix: str) -> None:
     """Like MoE's intermediate_pad: a half that is MXFP4, group32 FP8 or bf16
     in the checkpoint is padded, zeroed at allocation (byte 0 is finite in
@@ -419,6 +416,9 @@ def gemm_a4w4_quant(
             x, x_scale = get_hip_quant(QuantType.per_1x32)(
                 x, quant_dtype=params_dtype, scale_layout_m32k4=True
             )
+        elif x_scale.dim() == 4:  # already 32x4 tiles [m / 32, g / 4, 32, 4]
+            x_scale = x_scale.view(-1, x_scale.shape[1] * 4).view(dtypes.fp8_e8m0)
+            x = x.view(torch.float4_e2m1fn_x2)
         else:  # a fused norm / act quant upstream laid it out for the preshuffle GEMM
             x_scale = _mxfp4_x_scale_to_m32k4(x_scale, x.shape[0], weight.shape[1] * 2)
             x = x.view(torch.float4_e2m1fn_x2)

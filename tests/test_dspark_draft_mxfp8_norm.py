@@ -156,7 +156,7 @@ def test_shards_of_one_layout_concatenate(m):
     got = m.draft.concat_row_shards([a, b])
     assert torch.equal(got.weight, torch.cat([a.weight, b.weight]))
     assert torch.equal(got.weight_scale, torch.cat([a.weight_scale, b.weight_scale]))
-    assert (got.group_rows, got.width, got.preshuffled) == (1, 4, False)
+    assert (got.group_rows, got.width, got.weight.is_shuffled) == (1, 4, False)
 
 
 @pytest.mark.parametrize(
