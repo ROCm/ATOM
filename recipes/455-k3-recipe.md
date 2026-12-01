@@ -10,6 +10,14 @@
 > - Bring the four trays up together: one power-cycle batch, `amdgpu` loaded on all four at the same moment, and loaded
 >   only once per boot ([Host preparation](#host-preparation-all-four-trays)). The runs that broke that rule took trays
 >   down with fatal errors.
+>
+> **12-01 (E17-05..08): first numbers with the MLPerf Endpoints v1.0 method** ([What it reproduces](#what-it-reproduces)).
+> Three settings, all already in `k3-455-dev`, are now in the script:
+> - P: `"state_transfer_slots": 128` (#632). A finished prefill parks its KDA state in a transfer slot, so P's 256 live
+>   slots no longer fill with requests waiting for D.
+> - D: `--api-server-count 4` on D0, which takes the load off D's single front-end process.
+> - D: `--gpu-memory-utilization 0.93`, and `--max-num-seqs 80` at c1024, so D does not run out of KV and preempt
+>   (LLM-Booster #864).
 
 ## What it reproduces
 
@@ -18,10 +26,52 @@ Decode (D) is one instance with DP attention and expert-parallel MoE over 8 GPUs
 trays. The MoRIIO connector writes KV and KDA state from P to D over the UALink fabric (`moriio_backend: fabric`, write
 mode). The router is atomesh in PD mode.
 
-Measured results, **old debug method** (see [Benchmark](#benchmark-mlperf-endpoints-agentic): the whole window of a
-1226 / 613-trajectory run, 270 s at c1024, 194 s at c512; tok/s/GPU = system tok/s / 16). The numbers from the
-official v1.0 method are still to be measured; at c1024 its ~20–40 min window should land near the ~1100 tok/s/GPU
-steady state seen inside this run.
+Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Benchmark](#benchmark-mlperf-endpoints-agentic).
+- Iteration budgets: c1024 6×613, c192 2×613.
+- tok/s/GPU = `system_tps` / 16. kW is the measured GPU package power, not provisioned power.
+- Code: ATOM `6d7b14c2a`, aiter `d03870f19`, ASM prefill, DSpark k=4 at c1024 and k=6 at c192.
+- The **false** rows ran `stop_issuing_on_first_user_complete: false` and stopped the client once every turn of the
+  performance window had completed. Their performance numbers are those of an official false run, but they have no
+  inline-accuracy tail. The **true** rows read a few percent high (see the Benchmark notes).
+
+| point | run | settings | window | tok/s/GPU | tok/s/kW | e2e_avg_interactivity | tps_per_user | TTFT p50 / p90 | TPOT p50 / p90 | stop flag |
+|---|---|---|---|---|---|---|---|---|---|---|
+| c1024 | **R7** | R6 + D `--max-num-seqs 80`, gpu-mem 0.93 | 1,361 s | **1,050** | 530 | **22.8** | 26.5 | 5.64 / 9.43 s | 28.6 / 37.7 ms | false |
+| c1024 | R6 | P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92, D 96 seqs | 1,312 s | 1,080 | 611 | 21.3 | 22.3 | 3.89 / 8.80 s | 30.7 / 44.9 ms | true |
+| c1024 | R4 | the script before this update | 1,354 s | 1,008 | 534 | 19.4 | 31.4 | 11.14 / 14.66 s | 24.1 / 31.8 ms | true |
+| c192 | R5b | DSpark k=6, P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92 | 2,030 s | 424 | 230 | 48.2 | 38.7 | 1.14 / 1.82 s | 16.9 / 25.9 ms | false |
+| c192 | R9c | R5b + DSpark k=7 + D lossless sampling + block verify (short run, 1×613) | 593 s | 438 | 218 | 64.7 | 61.8 | 1.14 / 1.80 s | 11.8 / 16.2 ms | false |
+
+- All runs passed GSM8K (0.961-0.969), the multi-turn check and the 64-way acceptance probe, with 0 failed turns. R4 / R6 inline accuracy: 66.1% / 65.2%.
+- **R4 → R6 (c1024).** R4 was bound by P's admission, not P's compute:
+  - D's single front-end process was saturated, so D's `/health` took 3.8 s.
+  - Each finished prefill held its KDA slot ~5 s until D took it.
+  - P's 256 slots were ≥ 90% full in 97% of samples, P ran ~51 requests in tiny micro-batches, and P's GPUs were 64% busy.
+  - The transfer slots and four front ends unblock P: P waiting 201 → 3, TTFT p50 11.1 → 3.9 s, P GPUs 51% busy.
+  - Then D runs out of KV ~15 min into the window: at 96 sequences per rank the contexts grow 26K → 46K tokens.
+    D preempts, and every preemption re-prefills on D and stalls all EP ranks (LLM-Booster #864).
+  - The last ~5 min of R6's window ran at about half rate.
+- **R6 → R7 (c1024).** D is capped at 80 sequences per rank with gpu-mem 0.93: 4.78M KV tokens per rank instead of
+  ~4.2M, partly because fewer per-sequence KDA state slots are reserved.
+  - D's KV peaks at 78%, with 0 preemptions.
+  - Steady state ~1,240 tok/s/GPU (R6: 1,149), TPOT p90 44.9 → 37.7 ms, interactivity 21.3 → 22.8.
+  - TTFT p50 rises to 5.6 s, because the requests D cannot take wait in D's queue.
+  - R7's window number (1,050, false) is below R6's (1,080, true) only because of the stop flag. R7's last window turn
+    finished 249 s after the stop under full load (an 8K-token output at ~78 ms per step). R6's drained on an emptying
+    system; R7 in true mode would read ~1,160.
+- **c192.** Steady state is ~490 tok/s/GPU at ITL 15-21 ms (it rises with the context), and P is mostly idle.
+  - The false-mode tail weighs on the window number: the last window turn finished 255 s after the stop.
+  - DSpark k=6 gives 2.9-3.0 tokens per forward (acceptance 0.31-0.33).
+- **R5b → R9c (c192): lossless speculative sampling.**
+  - R9c adds DSpark k=7, D `ATOM_SPEC_LOSSLESS_SAMPLING=1`, and block verify for the K3 draft (Sun et al. 2024;
+    `KimiK3DSpark.lossless_block_verify`, set on this branch; it applies only once lossless sampling arms).
+  - At the same load and the same minutes of the run: tokens per forward 2.94 → 3.52 (+20%), D step +4%, ITL 14.2 →
+    12.3 ms (−13%), D tok/s/GPU +10.5%. P(accepted ≥ 1) went from 0.683 to 0.777.
+  - ~85% of the gain is the lossless rule at positions 1-6; the 7th position adds the rest.
+  - R9c's window (593 s) is too short to compare with R5b's window numbers. A full-length c192 run is still to do.
+
+Older numbers, **old debug method** (the whole window of a 1226 / 613-trajectory run, 270 s at c1024, 194 s at c512;
+not comparable with the table above):
 
 | point | tok/s/GPU | tok/s/user | TTFT p50 / p90 | TPOT p50 | DSpark acceptance | run |
 |---|---|---|---|---|---|---|
@@ -132,7 +182,12 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D 0 | D 4: DP ranks 0-3 | 4-7 of the decode instance. D0 serves the API on :8000.
 # Environment knobs:
 #   POINT   c1024 | c512 | c192 (default c512): picks the per-point settings below
-#   D_SEQS  max-num-seqs per D DP rank (default 96 at c1024, else 64)
+#   D_SEQS  max-num-seqs per D DP rank (default 80 at c1024, else 64; 96 ran D out of KV at c1024, LLM-Booster #864)
+#   D_GMU   D's --gpu-memory-utilization (default 0.93)
+#   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
+#   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 128, #632; 0 = off)
+#   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
+#              draft with exact-match acceptance (default 1 at c192, else 0; P, a producer, ignores it)
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
@@ -175,7 +230,7 @@ export ATOM_MONO_ENABLE=0 ATOM_PROFILER_TIMEOUT=3600 ROCPROFILER_REGISTER_FORCE_
 export TIKTOKEN_CACHE_DIR=
 # --- both ends: DSpark k=4 with ReplaySSM (one KDA state slot per request), KDA state in fp16
 export ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp16
-DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 6 || echo 4)}   # c192 (12-01): k=6 439 tok/s/GPU vs k=4 383
+DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 7 || echo 4)}   # c192: k=7 is the draft's trained block size
 SPEC=(--method dspark --draft-model /models/Kimi-K3-DSpark --num-speculative-tokens "$DSPARK_K")
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
@@ -216,7 +271,11 @@ P)
     tray) export ATOM_PP_MAILBOX=1 ATOM_PP_TRIM_BANK=1 ;;
     off) ;;
   esac
-  KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
+  # A finished prefill parks its KDA state in one of these transfer slots until D takes it (#632, ROCm/ATOM#3571),
+  # instead of holding one of the 256 live slots: at c1024 the live slots were >= 90% full of requests waiting for D.
+  # Each slot costs ~50 MB per stage; 128 took 3% of P's KV blocks.
+  XS=""; [ "${P_TRANSFER_SLOTS:-128}" -gt 0 ] && XS=', "state_transfer_slots": '${P_TRANSFER_SLOTS:-128}
+  KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301'$XS'}'
   cd /tmp   # from /app, the image's aiter checkout would shadow the aiter package
   # PP runs eager (PP requires --enforce-eager)
   exec python3 -m atom.entrypoints.openai_server "${COMMON[@]}" \
@@ -226,7 +285,7 @@ P)
     --enforce-eager --max-num-seqs 256 --gpu-memory-utilization 0.88 --attn-prefill-chunk-size 32768 \
     "${SPEC[@]}" --kv-transfer-config "$KV" ;;
 D)
-  SEQS=${D_SEQS:-$([ "$POINT" = c1024 ] && echo 96 || echo 64)}
+  SEQS=${D_SEQS:-$([ "$POINT" = c1024 ] && echo 80 || echo 64)}
   # MegaMoE over mori v2, FP4 dispatch and combine wire (the #712 DP8 EP8 launch)
   export ATOM_MORI_V2=1 ATOM_MORI_V2_FUSED=1 MEGA_DISPATCH=flydsl ATOM_MEGA_STAGE1_FUSED=1 ATOM_MEGA_STAGE2_FUSED=1 \
     MEGA_DISPATCH_WIRE=fp4 ATOM_MEGA_COMBINE_WIRE=fp4 ATOM_MEGA_DECODE_FAST_PATH=0 \
@@ -235,7 +294,13 @@ D)
   # The default-on PrefillDelayer deadlocks DP8 EP8 on main-based ATOM (#722): ranks block in different collectives
   export ATOM_ENABLE_PREFILL_DELAYER=0
   export ATOM_DP_SESSION_AFFINITY=1 ATOM_LOADER_NUM_THREADS=2
+  # At temperature 1.0 a greedy draft is accepted only when the target samples its argmax; lossless sampling draws the
+  # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
+  [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
+  # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
+  # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
+  DX=(); [ "$FIRST" = 0 ] && [ "${D_API_SERVERS:-4}" -gt 1 ] && DX=(--api-server-count "${D_API_SERVERS:-4}")
   cd /tmp
   # DP must not run eager: an idle rank's dummy step runs an M=0 GEMM. --enable-dp-attention is required,
   # or the MoE runs with EP=1.
@@ -244,7 +309,7 @@ D)
     --data-parallel-master-ip "$D0" --data-parallel-master-port 29500 --data-parallel-base-port 29700 \
     --enable-expert-parallel --enable-dp-attention \
     --cudagraph-mode FULL --max-num-seqs "$SEQS" --cudagraph-capture-sizes "[$(seq -s, 1 "$SEQS")]" \
-    --gpu-memory-utilization 0.90 "${SPEC[@]}" --kv-transfer-config "$KV" ;;
+    --gpu-memory-utilization "${D_GMU:-0.93}" "${SPEC[@]}" "${DX[@]}" --kv-transfer-config "$KV" ;;
 *) echo "usage: k3pd_server.sh <P|D> <0|4>" >&2; exit 2 ;;
 esac
 ```
@@ -306,6 +371,10 @@ docker exec k3pd bash /opt/k3/gsm8k.sh http://<ROUTER_IP>:8100 /root/.cache/logs
   need not be identical). Also read DSpark's acceptance off D: `curl -s http://<D0>:8000/debug/mtp_stats`; the
   12-01 runs had 0.39-0.43 at k=4 (0.32 at k=6, where later draft positions accept less); a broken prefill path
   gave 0.05-0.21.
+  - The 64-way probe (64 Workato conversations at once): a turn that hits the cached prefix must accept at least
+    0.75× the same turn under a fresh salt.
+  - Its absolute floor depends on k: 0.30 at k=4, but ~0.18 at k=6. Healthy k=6 runs read 0.26-0.28 on the cached turn
+    and would fail a 0.30 floor.
 - To debug a transfer, `ATOM_MORIIO_VERIFY=1` on both ends checks every received PAGE region and state slot against
   the producer's digests, stage by stage.
 - Leave it off for performance runs.
@@ -340,6 +409,22 @@ to official ones.
   Warm the servers with other prompts, or not at all.
 - **Report per point:** `system_tps` (÷ 16 for tok/s/GPU), `e2e_avg_interactivity`, `tps_per_user` (1000 / TPOT p90),
   TTFT p90, the window length, and the inline accuracy score.
+- **The stop flag changes the number a little.**
+  - In the client (`4b385eb`, `metrics_table.TrackedBlock`), the window's duration runs to the completion of the last
+    turn issued before `STOP_PERFORMANCE_TRACKING`, not to the stop.
+  - `true` cancels the pending turns at the stop, so those last window turns finish on an emptying system.
+  - `false` keeps replaying trajectories outside the window, so they finish under full load. `true` therefore reads high.
+  - Example: c192 R5b (false) had its last window turn finish 255 s after the stop. Its window number is 424 tok/s/GPU,
+    against a ~490 steady state.
+- **The official-equivalent number without the up-to-1 h accuracy tail:**
+  - Run `false` and send SIGINT to the client once every window turn has completed. The live event log is
+    `/dev/shm/benchmark_cli_benchmark_*/events/events.jsonl`; the window opens at `session.start_performance_tracking`
+    and closes at `session.stop_performance_tracking`.
+  - The client then writes an `interrupted` report with the full performance metrics and no inline accuracy.
+  - Add `settings.timeouts.interrupted_teardown_grace_s: 3600`, or the interrupt cuts the metrics aggregator's
+    tokenization drain at 30 s and undercounts the output tokens.
+- **The client tokenizes every output in one process after the run** (Kimi-K3 has no fast tokenizer backend): ~7 min at
+  c1024, ~10 min for c192's longer window. Budget it.
 
 The YAML below is c1024 in iteration mode.
 
@@ -397,8 +482,12 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 
 | | c1024 | c512 | c192 |
 |---|---|---|---|
-| D max-num-seqs per DP rank | 96 | 64 | 64 |
-| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 6 |
+| D max-num-seqs per DP rank | 80 | 64 | 64 |
+| D `--gpu-memory-utilization` | 0.93 | 0.93 | 0.93 |
+| D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
+| P KDA transfer slots (`state_transfer_slots`) | 128 | 128 | 128 |
+| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
+| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (to test) | off (to test) | on |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
 | P checkpoint store | 1600 images per stage | same | same |
 | P kernel switches (`AITER_SITUV2_A4W4`, `AITER_FLYDSL_STAGE2_FP8`) | on | on | on |
@@ -438,6 +527,17 @@ docker exec k3pd sh -c 'rm -rf /root/.triton/cache /root/.cache/atom /root/.cach
 
 After a code change, clear at least `/root/.cache/atom` before the restart: a stale compile cache fails silently.
 
+## Tools
+
+[`recipes/455-k3/`](455-k3/README.md) has the stdlib-only scripts used with this recipe.
+- `accept_probe.py`: the 64-way DSpark acceptance probe.
+- `multiturn_check.py`: the multi-turn check.
+- `warmup_synth.py`: a synthetic warmup with no dataset samples.
+- `window_watch.py`: the official-equivalent false-mode number without the accuracy tail.
+- `pd_sampler.py` / `pd_sampler_report.py`: a read-only time series of P's and D's queues, P's hand-off backlog, D's KV,
+  preemptions, step time, DSpark and power.
+- `p_log_report.py`: P's micro-batches and KDA state-slot occupancy from its log.
+
 ## Where this differs from the runs, and what to watch
 
 - **`AITER_MEGA_S1F`.** The 11-22 runs had S1F off: the 1119 aiter crashed with `hipErrorInvalidValue` (#722).
@@ -466,8 +566,27 @@ After a code change, clear at least `/root/.cache/atom` before the restart: a st
   out.
 - **The PP checkpoint store** is on by default here under PP, with a share of 0.5. The script sets 0.75, as the runs
   did. ROCm/ATOM#3694's head makes the store opt-in, so keep setting the share explicitly.
-- **D at 96 sequences per rank** runs with fp16 KDA state (361 MB per sequence instead of 578 MB). If 96 does not fit,
-  try `--gpu-memory-utilization 0.92` (queued as PD27 with 80) or fewer sequences.
+- **D at c1024 runs out of KV once P is unblocked** (LLM-Booster #864).
+  - D's KV is 16.7 KB per token (MLA 13.8 KB + the DSpark draft 2.9 KB), ~4.2M tokens per rank at 0.92.
+  - The agentic contexts grow during a run (26K → 46K tokens in R6), so a rank fits ~160 sequences at the start but
+    ~89 at the end of a 22-min window, and ~56 at the ~75K of a 40-min window.
+  - At 96, D's KV reached 92% after ~15 min and D started preempting. A preempted PD request is re-prefilled on D in
+    full (no KDA checkpoint on D), and EP stalls the other ranks: step 90 → 160-210 ms, throughput halved.
+  - Keep `--max-num-seqs` below the KV wall (80 with gpu-mem 0.93 at c1024). The real fix, KV-aware admission and
+    re-pulling from P instead of re-prefilling, is #864.
+- **Lossless speculative sampling is off by default** (`ATOM_SPEC_LOSSLESS_SAMPLING`).
+  - Without it, DSpark at temperature 1.0 drafts the argmax and accepts only when the target samples the same token, so
+    a position is accepted with probability p(argmax).
+  - With it, the draft samples from q and the verify accepts by min(1, p/q), resampling from max(0, p − q). The output is
+    the same distribution and the acceptance is 1 − TV(p, q). The Inferact draft is distribution-distilled, so q ≈ p.
+  - The K3 draft verifies its sampled drafts as one block (`lossless_block_verify`), as the DeepSeek-V4.1 draft does.
+  - On at c192 here. At c1024 it is untested: check D's KV and step time at 80 seqs.
+- **D's single API process saturates at c1024.** It reads, templates, tokenizes and streams every request: `/health`
+  took 3.8 s, and every hand-off waited for it, which held P's KDA slots. `--api-server-count 4` cut `/health` to 1-2 ms.
+- **P's KV pool (~40M tokens) is enough for ~20-30-min windows** (P's prefix hit stayed 96-97% to the end), but not
+  for an official ≥ 40-min c1024 window. The live contexts reach 75-80M tokens and LRU collapses (#813).
+  - Fix it with an eviction policy that keeps a stable subset of sessions, and a host-DRAM tier (#855).
+  - Lending D's HBM (#863) helps less: D's own KV fills up at the same time.
 - **The torch profiler on P** crashed the process after a few minutes (glibc heap corruption or SIGSEGV). Profile D
   only.
 - **A cross-tray 4-rank group** (TP, DP or EP of 4 split over two trays) needs `ATOM_ENABLE_GLUON_FUSED_AR=0`.
