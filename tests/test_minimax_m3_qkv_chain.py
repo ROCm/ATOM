@@ -208,7 +208,7 @@ def test_the_op_and_its_fake_find_the_layer_by_name(monkeypatch, m):
 def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     monkeypatch, m, eligible, shuffled, want
 ):
-    layer = _layer(m, chain=False)
+    layer = _layer(m, chain=True)  # e.g. restored by a weight-cache hit
     layer.qkv_chain_eligible = eligible
     layer.qkv_chain_scale = None
     layer.qkv_proj.weight.is_shuffled = shuffled

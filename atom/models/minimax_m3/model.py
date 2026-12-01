@@ -661,7 +661,10 @@ class MiniMaxM3SparseAttention(nn.Module):
 
     def post_load(self) -> None:
         """Once every weight is final, on either load path (`run_post_load_hooks`):
-        the chain's weight scale and its warm-up (outside any graph capture)."""
+        the chain's weight scale and its warm-up (outside any graph capture).
+        Decided afresh on every load: a weight-cache hit restores the exporting
+        process's `qkv_chain`, which this layer may not be eligible for."""
+        self.qkv_chain = False
         if not self.qkv_chain_eligible:
             return
         from atom.model_ops.minimax_m3 import qkv_chain
@@ -674,7 +677,6 @@ class MiniMaxM3SparseAttention(nn.Module):
                 "(ATOM_GROUP32_WEIGHT_PRESHUFFLE); chain off for this layer",
                 self.qkv_front_name,
             )
-            self.qkv_chain = False
             return
         self.qkv_chain_scale = qkv_chain.chain_weight_scale(
             self.qkv_proj.weight_scale.data
