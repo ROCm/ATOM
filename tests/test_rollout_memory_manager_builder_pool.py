@@ -88,7 +88,9 @@ def _no_gpu(monkeypatch):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a, **k: (1 << 30, 2 << 30))
     monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
-    monkeypatch.setattr(memory_manager, "release_registered_graphs", lambda: 0, raising=False)
+    monkeypatch.setattr(
+        memory_manager, "release_registered_graphs", lambda: 0, raising=False
+    )
 
 
 def test_the_builders_pool_counts_as_the_runners_pool():
@@ -178,18 +180,24 @@ def _builder(module, name):
     pytest.importorskip("aiter", reason="the attention backends reach AITER")
     try:
         return getattr(__import__(module, fromlist=[name]), name)
-    except Exception as exc:  # noqa: BLE001 - triton / aiter fail in more ways than ImportError
+    except Exception as exc:
         pytest.skip(f"{module} needs a GPU stack: {type(exc).__name__}")
 
 
 class TestBuilders:
     def test_v41_holds_a_pool_while_its_cache_exists(self):
-        cls = _builder("atom.model_ops.attentions.deepseek_v41.backend", "DeepseekV41MetadataBuilder")
+        cls = _builder(
+            "atom.model_ops.attentions.deepseek_v41.backend",
+            "DeepseekV41MetadataBuilder",
+        )
         assert cls.holds_kv_pool(SimpleNamespace(cache=object()))
         assert not cls.holds_kv_pool(SimpleNamespace(cache=None))
 
     def test_v41_clears_every_allocation_of_its_cache(self):
-        cls = _builder("atom.model_ops.attentions.deepseek_v41.backend", "DeepseekV41MetadataBuilder")
+        cls = _builder(
+            "atom.model_ops.attentions.deepseek_v41.backend",
+            "DeepseekV41MetadataBuilder",
+        )
         planes = [torch.ones(4), torch.ones(2, 3)]
 
         cls.clear_kv_pools(SimpleNamespace(cache=SimpleNamespace(allocations=planes)))
