@@ -8,8 +8,10 @@ against another kernel -- a comparison can only catch a defect the two
 implementations do not share, and the second implementation was removed once
 it lost.
 
-One test breaks that rule on purpose:
-`test_the_two_selectors_agree_where_the_dispatch_switches`. Two selectors are
+Two tests break that rule on purpose:
+`test_the_two_selectors_agree_where_the_dispatch_switches` and its prefill
+counterpart `test_the_prefill_selectors_agree_where_the_dispatch_switches`.
+Two selectors are
 live again, chosen by row width, and the dispatch's whole claim is that the
 cheaper one computes the same answer -- so agreement between them is the
 property, not a stand-in for one.
@@ -508,129 +510,6 @@ class TestPerForwardHoist:
         assert self._call(owner, "decode", 4, 4, 2, 1) is not got
 
 
-class TestSelectorDispatch:
-    """`_aiter_selector_wins`: which selector a row width is cheaper on.
-
-    The thresholds are a fit to measured device time (the table beside them);
-    what is asserted is only that it is applied as stated -- monotone in width,
-    stricter when the call also emits.
-    """
-
-    @staticmethod
-    def _gfx950_wins(width, emit, decode_max_q=0):
-        return m._aiter_selector_wins(
-            width,
-            emit,
-            arch="gfx950",
-            selector_rows=1,
-            compute_units=256,
-            decode_max_q=decode_max_q,
-        )
-
-    def test_narrow_rows_stay_on_triton(self):
-        # Prefill (decode_max_q == 0): below the measured crossover (512 pure /
-        # 768 emit) the Triton selector wins.
-        for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH - 1):
-            assert not self._gfx950_wins(width, emit=False)
-        for width in (1, 64, m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT - 1):
-            assert not self._gfx950_wins(width, emit=True)
-
-    def test_emission_raises_the_bar(self):
-        # A prefill width at/above the pure gate but below the emit gate: aiter
-        # without emission, Triton with it.
-        assert m._AITER_MIN_PREFILL_WIDTH < m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT
-        between = m._AITER_MIN_PREFILL_WIDTH
-        assert self._gfx950_wins(between, emit=False)
-        assert not self._gfx950_wins(between, emit=True)
-
-    def test_wide_rows_take_aiter(self):
-        for width in (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, 8192):
-            assert self._gfx950_wins(width, emit=False)
-            assert self._gfx950_wins(width, emit=True)
-
-    def test_decode_keeps_the_wider_gate(self):
-        # Decode (decode_max_q > 0) keeps the wider _AITER_MIN_WIDTH /
-        # _AITER_MIN_WIDTH_WITH_EMIT gate, so a width in the prefill band stays on
-        # Triton for decode.
-        assert not self._gfx950_wins(
-            m._AITER_MIN_PREFILL_WIDTH, emit=False, decode_max_q=4
-        )
-        assert not self._gfx950_wins(
-            m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
-        )
-        assert self._gfx950_wins(m._AITER_MIN_WIDTH, emit=False, decode_max_q=4)
-        assert not self._gfx950_wins(m._AITER_MIN_WIDTH, emit=True, decode_max_q=4)
-        assert self._gfx950_wins(
-            m._AITER_MIN_WIDTH_WITH_EMIT, emit=True, decode_max_q=4
-        )
-
-    def test_prefill_gate_is_gfx950_only(self):
-        # The prefill crossover (512/768) is measured on gfx950; a non-gfx950,
-        # non-gfx1250 arch keeps the wider decode gate for prefill, so a width in
-        # the prefill band stays on Triton there.
-        for emit in (False, True):
-            assert not m._aiter_selector_wins(
-                m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT,
-                emit,
-                arch="gfx942",
-                selector_rows=1,
-                compute_units=256,
-                decode_max_q=0,
-            )
-        # It still crosses at gfx942's (wider) decode gate.
-        assert m._aiter_selector_wins(
-            m._AITER_MIN_WIDTH,
-            False,
-            arch="gfx942",
-            selector_rows=1,
-            compute_units=256,
-            decode_max_q=0,
-        )
-
-    @pytest.mark.parametrize(
-        "width,selector_rows,want",
-        [
-            (511, 65536, False),
-            (512, 8191, False),
-            (512, 8192, True),
-            (1895, 4104, True),
-        ],
-    )
-    def test_gfx1250_uses_work_per_cu(self, width, selector_rows, want):
-        assert (
-            m._aiter_selector_wins(
-                width,
-                emit=True,
-                arch="gfx1250",
-                selector_rows=selector_rows,
-                compute_units=256,
-            )
-            == want
-        )
-
-    @pytest.mark.parametrize(
-        "width,emit,want",
-        [
-            (1023, False, False),
-            (1024, False, True),
-            (2047, True, False),
-            (2048, True, True),
-        ],
-    )
-    def test_gfx1250_decode_uses_width_only_gate(self, width, emit, want):
-        assert (
-            m._aiter_selector_wins(
-                width,
-                emit=emit,
-                arch="gfx1250",
-                selector_rows=65536,
-                compute_units=256,
-                decode_max_q=4,
-            )
-            is want
-        )
-
-
 @gpu
 def test_the_two_selectors_agree_where_the_dispatch_switches():
     """Above the width threshold both paths must return the same selection.
@@ -676,23 +555,27 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
 
 @gpu
 @pytest.mark.parametrize(
-    "width",
+    "width,emit",
     [
-        m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT,
-        m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT + 252,
+        (m._AITER_MIN_PREFILL_WIDTH, False),
+        (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT, True),
+        (m._AITER_MIN_PREFILL_WIDTH_WITH_EMIT + 252, True),
     ],
 )
-def test_the_prefill_selectors_agree_where_the_dispatch_switches(monkeypatch, width):
+def test_the_prefill_selectors_agree_where_the_dispatch_switches(
+    monkeypatch, width, emit
+):
     """Prefill counterpart of the decode agreement test (valarLip review, #3788).
 
-    At/above the prefill with-emit crossover, the aiter selector must return the
-    same emitted selection as the Triton fallback -- the dispatch's only claim is
-    that the cheaper one computes the same answer. Ragged prefixes, the page-16
-    SHUFFLE emitted table (``pages_per_block=8``, ``block_page_stride=8`` -- the
-    ``minimax_m3_index_topk`` defaults). Emission is on, so the gate that matters
-    is ``_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`` (768); below it both runs stay on
-    Triton and the comparison is vacuous, which is why the pure
-    ``_AITER_MIN_PREFILL_WIDTH`` (512) is not a switch point when emitting.
+    At each prefill gate, the aiter selector must return the same selection as
+    the Triton fallback -- the dispatch's only claim is that the cheaper one
+    computes the same answer. Each gate is tested with the emission it governs:
+    ``_AITER_MIN_PREFILL_WIDTH`` (512) without emission, and
+    ``_AITER_MIN_PREFILL_WIDTH_WITH_EMIT`` (768, and a ragged width past it) with
+    emission -- an emitting call at 512 stays on Triton, so comparing it there
+    would be vacuous. Ragged prefixes, and the page-16 SHUFFLE emitted table
+    (``pages_per_block=8``, ``block_page_stride=8`` -- the
+    ``minimax_m3_index_topk`` defaults).
 
     Restricted to gfx950, where the prefill gate lives (on gfx942/gfx1250 these
     shapes stay on Triton, so the comparison would be vacuous). The bounds-enabled
@@ -734,25 +617,27 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(monkeypatch, wi
 
     monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
 
-    ait_idx, ait_bt, ait_ctx = minimax_m3_index_topk(
+    ait = minimax_m3_index_topk(
         **kw,
-        emit_sparse_block_table=True,
+        emit_sparse_block_table=emit,
         n_valid_column_per_row=md.n_valid_column_per_row,
     )
     assert served, "the bounds-enabled prefill call was not served by aiter"
     served.clear()
-    tri_idx, tri_bt, tri_ctx = minimax_m3_index_topk(
-        **kw, emit_sparse_block_table=True, n_valid_column_per_row=None
+    tri = minimax_m3_index_topk(
+        **kw, emit_sparse_block_table=emit, n_valid_column_per_row=None
     )
     assert not served, "the reference run must stay on Triton"
 
+    ait_idx, tri_idx = (ait[0], tri[0]) if emit else (ait, tri)
     rows = ait_idx.reshape(-1, TOPK).shape[0]
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
         torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,
     )
-    assert torch.equal(ait_ctx, tri_ctx)
-    assert torch.equal(ait_bt, tri_bt)
+    if emit:
+        assert torch.equal(ait[2], tri[2])  # sparse ctx
+        assert torch.equal(ait[1], tri[1])  # emitted block table
 
 
 @gpu

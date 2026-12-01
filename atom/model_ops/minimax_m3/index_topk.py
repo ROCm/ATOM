@@ -824,34 +824,39 @@ def _alloc_emit(
     return (sparse_bt, sparse_ctx), args
 
 
-# Complete-path device us from which aiter's selector is the cheaper way to serve
-# the call; under them the fused Triton kernel is, being one launch that also
-# emits. gfx950 MI355X, torch.profiler median, 20 warmup + 50 iters, heads=1
-# topk=16 pages_per_block=8; aiter = topk_per_row_small_k_wave_s8 (+
-# _emit_sparse_block_table_kernel on emit), Triton = _topk_index_packed_kernel;
-# aiter and Triton outputs are bit-exact in every cell. Per phase x emit,
-# aiter/Triton us (width in 128-blocks):
+# Which selector serves a row, by width (in 128-blocks), phase and emission.
+# The aiter route is topk_per_row_small_k_wave_s8, plus
+# _emit_sparse_block_table_kernel when the call emits; the Triton route is the
+# one fused launch (_topk_index_packed_kernel) that also emits. Complete-path
+# device us, aiter/Triton, gfx950 (MI355X), torch.profiler median of 50 iters
+# after 20 warmup, heads=1 topk=16 pages_per_block=8, R = selector rows; the two
+# routes' outputs (ids, emitted table, sparse ctx) were bit-exact in every cell:
 #
-#   PREFILL emit=ON    W512       W768       W1024      W1536      W2048
-#     R=4K rows      9.8/13.5   10.4/22.6  10.4/22.7  12.0/43.7  16.3/45.3
-#     R=8K           12.4/21.5  14.1/38.8  14.5/40.0  17.9/78.4  25.4/79.2
-#     R=16K          18.2/39.4  22.0/71.5  22.5/71.5  27.3/142.4 40.7/145.1
-#   PREFILL emit=OFF
-#     R=4K           5.5/12.4   6.2/21.7   6.2/21.9   7.6/42.7   11.2/43.2
-#     R=8K           7.2/21.2   8.0/37.0   8.8/37.5   11.6/76.1  20.4/76.0
-#     R=16K          11.4/35.7  13.5/68.3  14.1/70.7  19.4/136.1 34.8/134.2
-#   DECODE (R=32 == R=128) aiter/Triton: emit=ON 6.6/4.6 @512, ~6.9/6.6 @640-1024,
-#     8.2/8.8 @1536, 7.8/10.8 @2048; emit=OFF aiter wins 1.1x(<=512)..2.1x(@2048).
+#   PREFILL   R     W512       W640       W768       W1024      W1536       W2048
+#   emit=ON   4K    9.8/13.5   10.5/22.7  10.4/22.6  10.4/22.7  12.0/43.7   16.3/45.3
+#             8K    12.4/21.5  14.1/38.5  14.1/38.8  14.5/40.0  17.9/78.4   25.4/79.2
+#             16K   18.2/39.4  21.8/70.9  22.0/71.5  22.5/71.5  27.3/142.4  40.7/145.1
+#   emit=OFF  4K    5.5/12.4   6.2/22.2   6.2/21.7   6.2/21.9   7.6/42.7    11.2/43.2
+#             8K    7.2/21.2   7.5/37.0   8.0/37.0   8.8/37.5   11.6/76.1   20.4/76.0
+#             16K   11.4/35.7  13.4/67.6  13.5/68.3  14.1/70.7  19.4/136.1  34.8/134.2
+#   DECODE    R=32 and R=128 alike:
+#   emit=ON         6.6/4.6    ~6.9/6.6 over W640-W1024     8.2/8.8     7.8/10.8
+#   emit=OFF        aiter faster everywhere: 1.1x at W<=512, 1.5x at W640-W1024,
+#                   2.1x at W2048
 #
-# Device crossover: prefill emit=ON W~192 (8K/16K rows) / ~320 (4K); prefill
-# emit=OFF aiter wins at every W>=128; decode emit=ON between W1024 and W1536;
-# decode emit=OFF aiter everywhere. The shipped gates (prefill 512/768 on gfx950,
-# decode 1024/2048) sit at or above the measured crossover -- aiter is faster on
-# device at every gated width, with margin -- and are conservative; moving them
-# would need a new e2e. Host note: aiter+emit ~31us host/call (two launches +
-# Python) vs Triton ~22us, so event wall time favours Triton+emit at small W; in
-# real prefill the per-layer GPU work hides launch time, so device time (above)
-# is the relevant metric.
+# Device crossover: prefill with emission at W~192 (8K/16K rows) / ~320 (4K
+# rows); prefill without emission and decode without emission, none (aiter is
+# faster at every width measured, from W128); decode with emission between W1024
+# and W1536. Every gate below sits at or above its crossover, so every width a
+# gate sends to aiter is one aiter is faster on. The gates stay conservative
+# rather than chasing the crossover down: moving one needs a new end-to-end run.
+# Host time is not in the table: aiter with emission costs ~31us of Python launch
+# per call against Triton's ~22us, which a captured decode replay does not pay
+# and which prefill's per-layer GPU work hides.
+#
+# The prefill gates are gfx950 measurements and `_aiter_selector_wins` applies
+# them on gfx950 only; any other arch but gfx1250 serves prefill with the decode
+# gates until it is benched.
 #
 # gfx1250's wave32 build has a different crossover: the row count reaches tens
 # of thousands in DPEP prefill, and its one-pass narrowing repays the separate
@@ -862,17 +867,7 @@ def _alloc_emit(
 # (raw logs: https://gist.github.com/XiaobingSuper/8c205499e3dac1349c24d1914fde771d).
 _AITER_MIN_WIDTH = 1024
 _AITER_MIN_WIDTH_WITH_EMIT = 2048
-# Prefill (decode_max_q == 0) crosses over earlier than decode: the fused Triton
-# prefill selector grows with width while aiter's is nearly flat, so on gfx950
-# the M3.1 bench puts the crossover at ~512 blocks (pure) / ~768 (with emit) --
-# e.g. the p90 107K context (W=836) is 1.7-1.8x faster through aiter. Decode's
-# 512-tile/8-warp kernel stays cheaper out to ~p90, so decode keeps the wider
-# _AITER_MIN_WIDTH / _AITER_MIN_WIDTH_WITH_EMIT gate.
-#
-# NOTE (arch): these prefill gates are measured on gfx950 only. `_aiter_selector_wins`
-# applies them on gfx950 alone; other non-gfx1250 archs (e.g. gfx942) keep the
-# wider decode gate for prefill until they are benched, rather than inheriting a
-# gfx950 crossover unmeasured there.
+# Prefill (decode_max_q == 0) gates, gfx950 only; see the table above.
 _AITER_MIN_PREFILL_WIDTH = 512
 _AITER_MIN_PREFILL_WIDTH_WITH_EMIT = 768
 _GFX1250_AITER_MIN_WIDTH = 512
@@ -898,9 +893,8 @@ def _aiter_selector_wins(
             and selector_rows * width >= compute_units * _GFX1250_AITER_MIN_CELLS_PER_CU
         )
     if decode_max_q == 0 and arch == "gfx950":
-        # Prefill: the measured M3.1 crossover (512 pure / 768 emit), lower than
-        # decode's. Measured on gfx950 only, so other (non-gfx1250) archs keep
-        # the wider, conservative decode gate below until they are benched.
+        # Prefill: the gfx950 gates from the table above. Other (non-gfx1250)
+        # archs keep the decode gate below until they are benched.
         return width >= (
             _AITER_MIN_PREFILL_WIDTH_WITH_EMIT if emit else _AITER_MIN_PREFILL_WIDTH
         )
