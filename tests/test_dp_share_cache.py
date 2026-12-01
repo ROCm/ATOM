@@ -18,6 +18,7 @@ from atom.model_engine.dp_routing.share_cache import (
     ShareCacheRouter,
     SharedWorkPlacement,
     _smooth_max_rises,
+    lockstep_tier,
 )
 from atom.model_engine.engine_core_mgr import DP_LB_STRATEGIES, CoreManager
 
@@ -835,7 +836,7 @@ def test_pd_router_places_like_the_backlog_rule():
     import random
 
     rng = random.Random(7)
-    router = ShareCacheRouter(_store_tier(512), pd_req_equiv=512)
+    router = ShareCacheRouter(_store_tier(512), backlog_req_equiv=512)
     assert isinstance(router.placement, SharedWorkPlacement)
     seen = []
     inner = router.placement
@@ -899,3 +900,70 @@ def test_share_cache_keeps_the_backlog_rule_on_pd_engines_only():
             )
             assert isinstance(placement, SharedWorkPlacement)
             assert placement.req_equiv == 384
+
+
+def test_share_cache_uses_the_lockstep_rule_on_a_mooncake_store_only():
+    """The lockstep constants were fitted on a Mooncake Store: another offload
+    tier keeps the backlog rule, as before this rule existed."""
+    store = {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {
+            "mooncake_store.master": "127.0.0.1:1",
+            "mooncake_store.metadata": "http://127.0.0.1:2/metadata",
+        },
+    }
+
+    def build(kv_transfer_config):
+        mgr = _bare_mgr(2)
+        mgr.global_engine_count = 2
+        mgr._dp_session_affinity_enabled = False
+        mgr._dp_lb_strategy = "share_cache"
+        mgr._dp_lb_req_equiv = 384
+        config = SimpleNamespace(
+            offload_min_load_tokens=512,
+            dp_load_balance="share_cache",
+            enable_prefix_caching=True,
+            kv_transfer_config=kv_transfer_config,
+        )
+        return mgr._build_prefix_router(config).placement
+
+    for role in ("offload", "kv_both"):
+        assert isinstance(build(dict(store, kv_role=role)), LockstepCostPlacement)
+        assert isinstance(
+            build({"kv_connector": "multi", "connectors": [dict(store, kv_role=role)]}),
+            LockstepCostPlacement,
+        )
+        placement = build({"kv_connector": "lmcache_mp", "kv_role": role})
+        assert isinstance(placement, SharedWorkPlacement)
+        assert placement.req_equiv == 384
+    # A Store that only saves, beside the tier the ranks load from, is not the
+    # tier the constants describe.
+    placement = build(
+        {
+            "kv_connector": "multi",
+            "connectors": [
+                dict(store, kv_role="kv_producer"),
+                {"kv_connector": "lmcache_mp", "kv_role": "offload"},
+            ],
+        }
+    )
+    assert isinstance(placement, SharedWorkPlacement)
+
+
+def test_lockstep_tier_reads_the_loading_leaf():
+    def leaf(name, role=None):
+        cfg = {"kv_connector": name}
+        if role is not None:
+            cfg["kv_role"] = role
+        return (name, SimpleNamespace(kv_transfer_config=cfg))
+
+    assert lockstep_tier([leaf("mooncake_store")])
+    assert lockstep_tier([leaf("mooncake", "kv_producer"), leaf("mooncake_store")])
+    assert lockstep_tier([leaf("mooncake_store", "kv_both")])
+    assert not lockstep_tier([leaf("mooncake_store", "kv_producer")])
+    assert not lockstep_tier([leaf("mooncake_store", "kv_consumer")])
+    assert not lockstep_tier([leaf("lmcache_mp", "offload")])
+    assert not lockstep_tier([leaf("umbp_pool")])
+    assert not lockstep_tier([])
+    assert not lockstep_tier(None)
