@@ -53,7 +53,10 @@ from atom.model_engine.dynamic_chunking import (
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
-from atom.model_engine.multimodal_runtime import prefill_media_payload
+from atom.model_engine.multimodal_runtime import (
+    has_embedding_spans,
+    prefill_media_payload,
+)
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
@@ -529,7 +532,7 @@ class ScheduledBatch:
             data = getattr(seq, "multimodal_data", None)
             if data is None or seq.type != SequenceType.PREFILL:
                 continue
-            if "embedding_spans" in data:
+            if has_embedding_spans(data):
                 self.multimodal_data[seq.id] = prefill_media_payload(
                     data, seq.cache_seed, cache_ready=seq.multimodal_cache_ready
                 )

@@ -3482,8 +3482,12 @@ class ModelRunner:
                     and hasattr(batch, "multimodal_data")
                     and batch.multimodal_data
                 ):
+                    from atom.model_engine.multimodal_runtime import (
+                        has_embedding_spans,
+                    )
+
                     if all(
-                        "embedding_spans" in data
+                        has_embedding_spans(data)
                         for data in batch.multimodal_data.values()
                     ):
                         from atom.model_engine.multimodal_runtime import (

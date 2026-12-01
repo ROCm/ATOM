@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from ..inputs import (
     AudioData,
     AudioItem,
+    EncodedMedia,
     ImageItem,
     MediaData,
     Modality,
@@ -15,19 +18,28 @@ from ..inputs import (
     VideoData,
     VideoItem,
 )
+from .audio import load_audio
 from .connector import MediaConnector
 from .image import load_image
 
 
 class MediaLoader:
-    """Decode images and accept decoded audio/video with timing metadata.
+    """Decode images and audio; decode video through ``video_decoder``.
 
-    Encoded audio/video require a codec implementation of load_audio/load_video.
-    The native engine rejects unsupported modalities before loading media.
+    Audio decoding covers what libsndfile reads (WAV, FLAC, OGG, MP3, ...).
+    Encoded video needs a model's decoder, since which frames to sample is
+    the model's policy: its input builder provides ``load_video(encoded,
+    connector) -> VideoData`` (see ``prepare_multimodal_inputs``). Without
+    one, pass decoded VideoData.
     """
 
-    def __init__(self, timeout: float = 30):
+    def __init__(
+        self,
+        timeout: float = 30,
+        video_decoder: Callable[[bytes, MediaConnector], VideoData] | None = None,
+    ):
         self.connector = MediaConnector(timeout)
+        self.video_decoder = video_decoder
 
     def load_image(self, data: ImageItem):
         return load_image(data, self.connector)
@@ -37,18 +49,23 @@ class MediaLoader:
             data = AudioData(*data)
         if isinstance(data, AudioData):
             return data
-        raise ValueError(
-            "Audio decoding requires a media loader; pass decoded AudioData "
-            "or implement MediaLoader.load_audio"
-        )
+        return load_audio(data, self.connector)
 
     def load_video(self, data: VideoItem) -> VideoData:
         if isinstance(data, VideoData):
             return data
-        raise ValueError(
-            "Video decoding requires a media loader; pass decoded VideoData "
-            "or implement MediaLoader.load_video"
-        )
+        if self.video_decoder is None:
+            raise ValueError(
+                "Video decoding requires a decoder (the model's load_video); "
+                "pass decoded VideoData instead"
+            )
+        if isinstance(data, EncodedMedia):
+            encoded = data.data
+        elif isinstance(data, bytes):
+            encoded = data
+        else:
+            encoded = self.connector.read(data)
+        return self.video_decoder(encoded, self.connector)
 
     def load(self, modality: Modality, data: MediaData):
         loaders = {

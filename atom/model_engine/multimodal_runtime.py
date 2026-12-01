@@ -20,7 +20,14 @@ def multimodal_cache_seed(data):
     different image grids need not produce the same language embeddings.
     """
     digest = hashlib.blake2b(digest_size=8, person=b"ATOM-media-v1")
-    for name in ("pixel_values", "image_grid_thw", "token_types"):
+    for name in (
+        "pixel_values",
+        "image_grid_thw",
+        "video_grid_thw",
+        "vision_grid_thw",
+        "token_types",
+        "audio_feature",
+    ):
         value = data.get(name)
         if value is None:
             continue
@@ -33,14 +40,20 @@ def multimodal_cache_seed(data):
             digest.update(str((value.dtype, value.shape)).encode())
             digest.update(value.tobytes())
     digest.update(repr(data.get("embedding_spans", ())).encode())
+    digest.update(repr(data.get("audio_embedding_spans", ())).encode())
     return int.from_bytes(digest.digest(), "little")
+
+
+def has_embedding_spans(data) -> bool:
+    """Whether a payload declares image or audio token runs (the chunkable path)."""
+    return "embedding_spans" in data or "audio_embedding_spans" in data
 
 
 def prefill_media_payload(data, cache_seed, *, cache_ready):
     """Keep span metadata; send media tensors only until the worker owns a lease."""
     omitted = {"token_types"}
     if cache_ready:
-        omitted.update(("pixel_values", "image_grid_thw"))
+        omitted.update(("pixel_values", "image_grid_thw", "audio_feature"))
     return {
         **{key: value for key, value in data.items() if key not in omitted},
         "cache_seed": cache_seed,
@@ -70,6 +83,10 @@ class VisionEmbeddingCache:
         self.entries: dict[int, VisionEntry] = {}
         self.leases: dict[int, int] = {}
         self.encodes = 0
+        # Audio embeddings are encoded once per request and kept until it
+        # leaves; there is no cross-request sharing to key them by.
+        self.audio_entries: dict[int, VisionEntry] = {}
+        self.audio_encodes = 0
 
     def acquire(self, request_id, data, encode):
         seed = data["cache_seed"]
@@ -94,8 +111,25 @@ class VisionEmbeddingCache:
             entry.values.record_stream(torch.cuda.current_stream(entry.values.device))
         return entry.values
 
+    def acquire_audio(self, request_id, data, encode):
+        entry = self.audio_entries.get(request_id)
+        if entry is None:
+            if "audio_feature" not in data:
+                raise RuntimeError("Audio lease missing for an acknowledged request")
+            values = encode(data)
+            expected = sum(count for _, count in data["audio_embedding_spans"])
+            if values.shape[0] != expected:
+                raise ValueError("Audio output rows disagree with explicit audio spans")
+            entry = VisionEntry(values)
+            self.audio_entries[request_id] = entry
+            self.audio_encodes += len(data["audio_embedding_spans"])
+        if entry.values.is_cuda:
+            entry.values.record_stream(torch.cuda.current_stream(entry.values.device))
+        return entry.values
+
     def release(self, request_ids):
         for request_id in request_ids:
+            self.audio_entries.pop(request_id, None)
             seed = self.leases.pop(request_id, None)
             if seed is None:
                 continue
@@ -107,6 +141,7 @@ class VisionEmbeddingCache:
     def clear(self):
         self.entries.clear()
         self.leases.clear()
+        self.audio_entries.clear()
 
 
 def embed_multimodal_batch(model, cache, input_ids, batch, device, dtype, read=None):
@@ -123,10 +158,22 @@ def embed_multimodal_batch(model, cache, input_ids, batch, device, dtype, read=N
             rows = read(params, payload["cache_seed"], dtype)
             if rows is not None:
                 return rows
+        # ``vision_grid_thw`` lists a grid per pixel row group over every
+        # modality, in span order; images-only payloads carry image_grid_thw.
         return model.get_vision_embeddings(
             payload["pixel_values"].to(device=device, dtype=dtype),
-            payload["image_grid_thw"],
+            payload.get("vision_grid_thw", payload["image_grid_thw"]),
         )
+
+    def encode_audio(payload):
+        return model.get_audio_embeddings(payload["audio_feature"].to(device=device))
+
+    def scatter(hidden, values, spans, position, length, offset):
+        query, source = embedding_indices(spans, position, length)
+        if query:
+            query = torch.tensor(query, device=device) + offset
+            source = torch.tensor(source, device=device)
+            hidden[query] = values[source]
 
     hidden = model.embed_input_ids(input_ids)
     offset = 0
@@ -135,15 +182,23 @@ def embed_multimodal_batch(model, cache, input_ids, batch, device, dtype, read=N
     ):
         data = batch.multimodal_data.get(request_id)
         if data is not None:
+            position, length = int(end) - int(length), int(length)
             # Acquiring before the first image intersection lets later chunks
             # send descriptors only, even if the first chunk contains just text.
-            values = cache.acquire(request_id, data, encode)
-            query, source = embedding_indices(
-                data["embedding_spans"], int(end) - int(length), int(length)
-            )
-            if query:
-                query = torch.tensor(query, device=device) + offset
-                source = torch.tensor(source, device=device)
-                hidden[query] = values[source]
-        offset += int(length)
+            if "embedding_spans" in data:
+                values = cache.acquire(request_id, data, encode)
+                scatter(
+                    hidden, values, data["embedding_spans"], position, length, offset
+                )
+            if "audio_embedding_spans" in data:
+                values = cache.acquire_audio(request_id, data, encode_audio)
+                scatter(
+                    hidden,
+                    values,
+                    data["audio_embedding_spans"],
+                    position,
+                    length,
+                    offset,
+                )
+        offset += length
     return hidden

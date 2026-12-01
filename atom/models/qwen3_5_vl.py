@@ -5,7 +5,8 @@
 Native Qwen3.5 Vision Encoder for ATOM.
 
 Pure PyTorch implementation (no vLLM dependencies) of the Qwen3 VisionTransformer.
-Uses F.scaled_dot_product_attention for the vision self-attention blocks.
+Vision self-attention runs per frame (the checkpoint's ``cu_seqlens`` scope) with
+aiter's Triton varlen flash attention.
 """
 
 from functools import lru_cache
@@ -14,6 +15,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from aiter.ops.triton.attention.mha import flash_attn_varlen_func
 
 
 class Qwen3VisionPatchEmbed(nn.Module):
@@ -79,6 +81,8 @@ class Qwen3VisionAttention(nn.Module):
         x: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         # x: [seq_len, 1, embed_dim] (the VisionBlock adds a batch dim)
         seq_len = x.shape[0]
@@ -93,13 +97,23 @@ class Qwen3VisionAttention(nn.Module):
         q = self._apply_rotary_emb(q, rotary_pos_emb_cos, rotary_pos_emb_sin)
         k = self._apply_rotary_emb(k, rotary_pos_emb_cos, rotary_pos_emb_sin)
 
-        # Reshape for SDPA: [batch, heads, seq_len, head_dim]
-        q = q.unsqueeze(0).transpose(1, 2)  # [1, num_heads, seq_len, head_dim]
-        k = k.unsqueeze(0).transpose(1, 2)
-        v = v.unsqueeze(0).transpose(1, 2)
-
-        out = F.scaled_dot_product_attention(q, k, v)
-        out = out.transpose(1, 2).reshape(seq_len, self.embed_dim)
+        # Attention within each frame of each grid, the checkpoint's
+        # ``cu_seqlens`` scope: one image, or one temporal window of a video,
+        # attends within itself only; over all frames at once it would be a
+        # different model.
+        out = flash_attn_varlen_func(
+            q,
+            k,
+            v.contiguous(),
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            backend="triton",
+        )
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        out = out.reshape(seq_len, self.embed_dim)
         out = self.proj(out)
         return out.view(seq_len, batch, self.embed_dim)
 
@@ -144,11 +158,15 @@ class Qwen3VisionBlock(nn.Module):
         x: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
     ) -> torch.Tensor:
         x = x + self.attn(
             self.norm1(x),
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
         )
         x = x + self.mlp(self.norm2(x))
         return x
@@ -387,11 +405,25 @@ class Qwen3VisionTransformer(nn.Module):
         # Rotary position embeddings
         rotary_cos, rotary_sin = self._compute_rotary_emb(grid_thw_list)
 
+        # Attention sequences: one per temporal window of every grid, the
+        # checkpoint's cu_seqlens.
+        frame_lengths = [h * w for t, h, w in grid_thw_list for _ in range(t)]
+        cu_seqlens = F.pad(
+            torch.tensor(frame_lengths, dtype=torch.int32, device=self.device).cumsum(
+                dim=0, dtype=torch.int32
+            ),
+            (1, 0),
+            value=0,
+        )
+        max_seqlen = max(frame_lengths)
+
         for blk in self.blocks:
             hidden_states = blk(
                 hidden_states,
                 rotary_pos_emb_cos=rotary_cos,
                 rotary_pos_emb_sin=rotary_sin,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
             )
 
         hidden_states = self.merger(hidden_states)

@@ -13,6 +13,9 @@
 
 ## 📢 News
 
+- **[2026/12]** ATOM now supports **GLM-OCR** (`GlmOcrForConditionalGeneration`, image input) and **WeMM-Video** (`WeMMVideoForConditionalGeneration`, image, audio and video input) on the native engine and OpenAI-compatible chat API. See the [GLM-OCR recipe](recipes/GLM-OCR.md) and the [WeMM-Video recipe](recipes/WeMM-Video.md).
+- **[2026/12]** Qwen3.5 fixes: the vision encoder attends within each frame (multi-image and video requests were wrong), and a tied `lm_head` (Qwen3.5-4B) is a `ParallelLMHead` again.
+- **[2026/12]** gfx1201 (RX 9070 XT): greedy decoding and Qwen3.5's `GemmaRMSNorm` now fall back from the CDNA-only aiter kernels automatically (`ATOM_ENABLE_AITER_FUSED_QK_GEMMA_RMSNORM`, `ATOM_ENABLE_AITER_FUSED_GEMMA_RMSNORM_GROUP_QUANT`).
 - **[2026/11] Featured ROCm Blog:** [FlyDSL Mono Kernels for High-Interactivity LLM Serving in ATOM](https://rocm.blogs.amd.com/software-tools-optimization/flydsl-mono-atom/README.html) shows how ATOM brings FlyDSL mono kernels into decode for GLM-5.2, Kimi-K3, DeepSeek-V4.1, and MiniMax-M3, fusing a layer's stages so weight loads, ready outputs, and reductions overlap. On MI355X, MiniMax-M3 at TP4 and batch 1 moves from 11.47 ms per decode step with separate kernels to 7.00 ms with FlyDSL Mono (1.64x), and to 6.26 ms with indexer context parallelism (1.83x); DeepSeek-V4.1-Flash in vLLM at TP2 and concurrency 1 raises 90th-percentile interactivity from 318.1 to 429.1 tokens/s/user (1.35x). See [shared FlyDSL mono decode](atom/mono/).
 - **[2026/11] Featured KVCache.AI Blog:** [ATOM Meets Mooncake: A Shared KV Pool for Agentic Serving on AMD Instinct GPUs](https://kvcache.ai/blog/atom-meets-mooncake/) shows how ATOM, serving agentic workloads with P/D disaggregation, pools the prefill and decode sides' host memory into one KV pool with Mooncake Store. On one 8x MI355X server ATOM serves around a hundred concurrent agent sessions at about 44K tokens/s per GPU and reuses over 95% of prompt tokens; on four MI350X servers at NeuroSpark AI, one shared pool reaches up to about 2x the throughput of per-server pools. See [Mooncake Store offload](atom/kv_transfer/offload/README.md#mooncake-store-offload-without-lmcache-mooncake_store).
 - **[2026/08]** ATOM now supports **Qwen3.8** (`Qwen3_5MoeForCausalLM`, text-only MoE). The [amd/Qwen3.8-2.4T-A95B-Quark-MXFP4](https://huggingface.co/amd/Qwen3.8-2.4T-A95B-Quark-MXFP4) checkpoint, whose MoE (expert) weights are quantized to MXFP4, runs directly on a single 8-rank MI355 machine.
@@ -59,6 +62,8 @@
 | [GPT-OSS](https://huggingface.co/openai) | `GptOssForCausalLM` | MoE | Sliding window + attention sinks |
 | [Kimi-K2](https://huggingface.co/moonshotai/Kimi-K2-Thinking) | via `--trust-remote-code` | MoE | See [recipe](recipes/Kimi-K2-Thinking.md) |
 | [MiMo V2/V2.5](https://huggingface.co/XiaomiMiMo) | `MiMoV2ForCausalLM` | MoE | Hybrid full + SWA attention, 3-layer MTP. See [recipe](recipes/MiMo-V2.md) |
+| [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR) | `GlmOcrForConditionalGeneration` | Dense | Image input. See [recipe](recipes/GLM-OCR.md) |
+| [WeMM-Video](https://huggingface.co/tencent/WeMM-Video-4B) | `WeMMVideoForConditionalGeneration` | Dense | Image, audio and video input; Qwen3.5-4B based. See [recipe](recipes/WeMM-Video.md) |
 
 ## 📋 Requirements
 
@@ -273,6 +278,8 @@ lm_eval --model local-completions \
 - [Qwen3-235B-A22B](recipes/Qwen3-235b.md) — TP8 + EP with FP8 KV cache
 - [Qwen3-Next](recipes/Qwen3-Next.md) — Hybrid GDN + MoE architecture
 - [Qwen3.8-Flash-Next](recipes/Qwen3.8-Flash-Next.md) — Hybrid GDN + sparse attention (QSA) + n-gram memory, multimodal;
+- [GLM-OCR](recipes/GLM-OCR.md) — document OCR on one 16 GB card (bf16)
+- [WeMM-Video](recipes/WeMM-Video.md) — image, audio and video input (FP8 and BF16)
 - [Kimi-K2-Thinking](recipes/Kimi-K2-Thinking.md) — MXFP4 MoE on 4 GPUs
 - [GLM-5](recipes/GLM-5.md) — FP8 MoE with MLA on 8 GPUs
 - [GPT-OSS-120B](recipes/GPT-OSS.md) — Single GPU or DP+EP on 2 GPUs

@@ -822,7 +822,9 @@ class GemmaRMSNorm(nn.Module):
             from aiter import QuantType
 
             if quant_config.quant_type == QuantType.per_1x128:
-                self.use_fused_quant = True
+                self.use_fused_quant = (
+                    envs.ATOM_ENABLE_AITER_FUSED_GEMMA_RMSNORM_GROUP_QUANT
+                )
             elif (
                 quant_config.quant_type == QuantType.per_Token
                 and envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
@@ -888,6 +890,10 @@ class GemmaRMSNorm(nn.Module):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if not envs.ATOM_ENABLE_AITER_FUSED_QK_GEMMA_RMSNORM:
+            # fused_qk_rmsnorm_group_quant is CDNA-only (v_pk_mul_f32); RDNA
+            # (gfx1201) takes the same math through aiter's portable rmsnorm.
+            return self._forward_aiter_rmsnorm(x, residual)
         # Use the aiter HIP fused_qk_rmsnorm_group_quant kernel in no-quant mode
         # (q_out_scale=None) to perform Gemma RMSNorm + optional residual add.
         # Same math as the Triton kernel: out = rmsnorm(x [+ residual]) * (1 + w),
@@ -919,6 +925,32 @@ class GemmaRMSNorm(nn.Module):
         if residual is not None:
             return out, res_out.view(ori_shape)
         return out
+
+    def _forward_aiter_rmsnorm(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """``forward_cuda``'s math through aiter's generic ``rmsnorm`` and
+        ``add_rmsnorm`` kernels, which also build on RDNA, with ``gemma_norm``."""
+        from aiter.ops.rmsnorm import add_rmsnorm, rmsnorm
+
+        ori_shape = x.shape
+        x_2d = x.reshape(-1, ori_shape[-1])
+        out = torch.empty_like(x_2d)
+        if residual is None:
+            rmsnorm(out, x_2d, self.weight, self.variance_epsilon, gemma_norm=True)
+            return out.view(ori_shape)
+        residual_2d = residual.reshape(-1, ori_shape[-1])
+        res_out = torch.empty_like(x_2d)
+        add_rmsnorm(
+            out,
+            x_2d,
+            residual_2d,
+            res_out,
+            self.weight,
+            self.variance_epsilon,
+            gemma_norm=True,
+        )
+        return out.view(ori_shape), res_out.view(ori_shape)
 
     def _forward_fused_fp8(self, x, residual=None):
         from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
