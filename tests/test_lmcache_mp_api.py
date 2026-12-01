@@ -243,3 +243,31 @@ def test_an_external_backend_is_version_checked(monkeypatch):
         loading.load_backend(
             {**extra, loading.BACKEND_MODULE_KEY: f"{module.__name__}:NOT_A_SPEC"}
         )
+
+
+def test_a_full_external_connector_registers_through_the_factory(monkeypatch):
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    module = types.ModuleType("conformance_full_connector")
+
+    def register(factory):
+        factory.register(
+            "conformance_full",
+            worker_module="conformance_full_connector",
+            worker_class="Worker",
+            scheduler_module="conformance_full_connector",
+            scheduler_class="Scheduler",
+            offload=True,
+        )
+
+    module.register = register
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    for registry in ("_registry", "_aliases", "_offload"):
+        monkeypatch.setattr(
+            KVConnectorFactory, registry, dict(getattr(KVConnectorFactory, registry))
+        )
+    KVConnectorFactory.register_external(f"{module.__name__}:register")
+    assert KVConnectorFactory.canonical_name("conformance_full") == "conformance_full"
+    assert KVConnectorFactory.is_offload_backend("conformance_full")
+    with pytest.raises(ValueError, match="package.module:ATTRIBUTE"):
+        KVConnectorFactory.register_external(module.__name__)
