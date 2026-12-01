@@ -21,7 +21,6 @@ pytest.importorskip("lmcache", reason="real LMCache is required for lifecycle te
 from lmcache.v1 import memory_management
 from lmcache.v1.cache_engine import LMCacheEngineBuilder
 from lmcache.v1.config import LMCacheEngineConfig
-from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 from lmcache.v1.memory_management import MemoryFormat, TensorMemoryObj
 from lmcache.v1.metadata import LMCacheMetadata
 from lmcache.v1.pin_monitor import PinMonitor
@@ -30,7 +29,15 @@ from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import build_offload_engine
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import StateByteCodec
-from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+from atom.kv_transfer.offload.metadata import (
+    ATOMRawBytesLMCacheMetadata,
+    raw_bytes_memory_format,
+)
+
+# v0.4.5 keeps the real allocator in memory_management; newer wheels split it.
+MixedMemoryAllocator = getattr(memory_management, "MixedMemoryAllocator", None)
+if MixedMemoryAllocator is None:
+    from lmcache.v1.memory_allocators.mixed_memory_allocator import MixedMemoryAllocator
 
 
 @pytest.fixture
@@ -85,7 +92,7 @@ def _allocate_page(backend):
     return backend.allocate(
         metadata.get_shapes(6),
         metadata.get_dtypes(),
-        MemoryFormat.HS_TD,
+        raw_bytes_memory_format(),
         busy_loop=False,
     )
 
@@ -103,7 +110,7 @@ def test_raw_record_restore_pin_clear_and_close(cpu_backend, allocate):
     backend = cpu_backend()
     obj = allocate(backend)
     assert isinstance(obj, TensorMemoryObj)
-    assert obj.get_memory_format() == MemoryFormat.HS_TD
+    assert obj.get_memory_format() == raw_bytes_memory_format()
     assert obj.get_shape() == torch.Size((1, obj.get_size()))
     assert obj.get_num_tokens() == 1  # one opaque record, not prefix token coverage
     payload = (
@@ -152,7 +159,11 @@ def test_state_pressure_eviction_returns_memory_to_same_allocator(cpu_backend):
 def test_raw_record_batch_allocate_and_free(cpu_backend):
     backend = cpu_backend()
     objects = backend.batched_allocate(
-        torch.Size((1, 1272)), torch.uint8, 3, MemoryFormat.HS_TD, busy_loop=False
+        torch.Size((1, 1272)),
+        torch.uint8,
+        3,
+        raw_bytes_memory_format(),
+        busy_loop=False,
     )
     assert objects is not None and len(objects) == 3
     assert all(obj.get_num_tokens() == 1 for obj in objects)
@@ -233,7 +244,7 @@ def test_production_engine_state_and_raw_kv_share_valid_lifecycle(
         cfg=cfg,
     )
     try:
-        assert engine.fmt == MemoryFormat.HS_TD
+        assert engine.fmt == raw_bytes_memory_format()
         assert metadata.get_shapes(8) == [torch.Size((1, 64))]
         manager = engine.storage_manager
         backend = manager.local_cpu_backend
@@ -281,7 +292,7 @@ def test_production_engine_state_and_raw_kv_share_valid_lifecycle(
         assert codec.get(73, 0)
         assert torch.equal(target, state)
         assert all(
-            obj.get_memory_format() == MemoryFormat.HS_TD
+            obj.get_memory_format() == raw_bytes_memory_format()
             for obj in backend.hot_cache.values()
         )
         assert len(backend.hot_cache) == 3

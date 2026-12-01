@@ -17,7 +17,10 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     decode_checkpoint,
     encode_checkpoint,
 )
-from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+from atom.kv_transfer.offload.metadata import (
+    ATOMRawBytesLMCacheMetadata,
+    raw_bytes_memory_format,
+)
 
 torch = pytest.importorskip(
     "torch",
@@ -29,7 +32,6 @@ _LMCACHE_AVAILABLE = importlib.util.find_spec("lmcache") is not None
 if _LMCACHE_AVAILABLE:
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.config import LMCacheEngineConfig
-    from lmcache.v1.memory_management import MemoryFormat
     from lmcache.v1.metadata import LMCacheMetadata
 
 pytestmark = pytest.mark.skipif(
@@ -144,7 +146,7 @@ def test_lmcache_local_disk_round_trip_without_cpu_hot_cache(tmp_path: Path):
         lambda obj, source: obj,
     )
     try:
-        engine.fmt = MemoryFormat.HS_TD
+        engine.fmt = raw_bytes_memory_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
@@ -214,7 +216,7 @@ def test_slot_sidecar_aos1_round_trip_through_real_lmcache_disk(tmp_path: Path):
     )
 
     try:
-        engine.fmt = MemoryFormat.HS_TD
+        engine.fmt = raw_bytes_memory_format()
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()

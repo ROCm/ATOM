@@ -358,10 +358,10 @@ class StateByteCodec:
         return None
 
     def _allocate(self, nbytes: int) -> Any:
-        from lmcache.v1.memory_management import MemoryFormat
+        from atom.kv_transfer.offload.metadata import raw_bytes_memory_format
 
         # One indivisible state record, with its bytes on the trailing axis.
-        # HS_TD is accepted by MixedMemoryAllocator and makes get_num_tokens()
+        # The selected TD format uses pinned memory and makes get_num_tokens()
         # (used by LocalCPU.clear) count this record, not bytes or prefix tokens.
         # The byte codec flattens the tensor without changing its layout.
         # `busy_loop=False` because this is a *store*: LMCache warns
@@ -371,6 +371,6 @@ class StateByteCodec:
         return self._storage.allocate(
             torch.Size([1, nbytes]),
             torch.uint8,
-            fmt=MemoryFormat.HS_TD,
+            fmt=raw_bytes_memory_format(),
             busy_loop=False,
         )

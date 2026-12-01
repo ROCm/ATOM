@@ -212,12 +212,14 @@ def build_offload_engine(
     ``gpu_connector_factory(cfg, meta)`` builds the LMCache
     ``GPUConnectorInterface`` once the validated chunk size and uint8 metadata
     exist. Returns ``(engine, cfg, meta)``. Each uint8 object is one opaque
-    ``HS_TD`` record, so its shape also satisfies LMCache's lifecycle accounting.
+    record, so its shape also satisfies LMCache's lifecycle accounting.
     """
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
-    from lmcache.v1.memory_management import MemoryFormat
 
-    from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+    from atom.kv_transfer.offload.metadata import (
+        ATOMRawBytesLMCacheMetadata,
+        raw_bytes_memory_format,
+    )
 
     if cfg is None:
         cfg = offcfg.build_lmcache_config(getattr(config, "kv_transfer_config", None))
@@ -238,7 +240,7 @@ def build_offload_engine(
     engine = LMCacheEngineBuilder.get_or_create(
         engine_id, cfg, meta, gpu_connector, lambda t, s: None, lambda o, s: o
     )
-    engine.fmt = MemoryFormat.HS_TD
+    engine.fmt = raw_bytes_memory_format()
     engine.post_init()
     return engine, cfg, meta
 

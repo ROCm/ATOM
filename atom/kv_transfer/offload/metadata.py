@@ -29,11 +29,24 @@ def _cdiv(a: int, b: int) -> int:
     return -(-int(a) // int(b))
 
 
+def raw_bytes_memory_format() -> Any:
+    """One pinned opaque record on both release-image LMCache versions.
+
+    The ROCm 7 wheel has HS_TD. ROCm 10 still builds v0.4.5, whose EC_TD
+    has the same (record, bytes) shape, token dimension, and pinned allocator
+    dispatch. Prefer HS_TD when available; never select a byte-buffer allocator.
+    """
+    from lmcache.v1.memory_management import MemoryFormat
+
+    fmt = getattr(MemoryFormat, "HS_TD", None)
+    return MemoryFormat.EC_TD if fmt is None else fmt
+
+
 class ATOMRawBytesLMCacheMetadata:
     """Proxy around ``LMCacheMetadata`` with ATOM raw-byte allocation shapes.
 
-    Each chunk is one opaque record, not a token-major tensor. ``HS_TD`` with
-    shape ``(1, nbytes)`` preserves its byte layout while giving LMCache's
+    Each chunk is one opaque record, not a token-major tensor. ``HS_TD`` (or
+    ``EC_TD`` on LMCache v0.4.5) with shape ``(1, nbytes)`` preserves its byte layout while giving LMCache's
     object lifecycle a valid record dimension. Its ``get_num_tokens()`` and
     ``clear()`` count records here; request token ranges remain the token
     database's responsibility.
