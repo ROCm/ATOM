@@ -36,12 +36,12 @@ Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Ben
 
 | point | run | settings | window | tok/s/GPU | tok/s/kW | e2e_avg_interactivity | tps_per_user | TTFT p50 / p90 | TPOT p50 / p90 | stop flag |
 |---|---|---|---|---|---|---|---|---|---|---|
-| c1024 | R7 | R6 + D `--max-num-seqs 80`, gpu-mem 0.93 | (running) | | | | | | | false |
+| c1024 | **R7** | R6 + D `--max-num-seqs 80`, gpu-mem 0.93 | 1,361 s | **1,050** | 530 | **22.8** | 26.5 | 5.64 / 9.43 s | 28.6 / 37.7 ms | false |
 | c1024 | R6 | P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92, D 96 seqs | 1,312 s | 1,080 | 611 | 21.3 | 22.3 | 3.89 / 8.80 s | 30.7 / 44.9 ms | true |
 | c1024 | R4 | the script before this update | 1,354 s | 1,008 | 534 | 19.4 | 31.4 | 11.14 / 14.66 s | 24.1 / 31.8 ms | true |
 | c192 | R5b | DSpark k=6, P transfer slots 128, D `--api-server-count 4`, D gpu-mem 0.92 | 2,030 s | 424 | 230 | 48.2 | 38.7 | 1.14 / 1.82 s | 16.9 / 25.9 ms | false |
 
-- All runs passed GSM8K (0.964-0.969) and the multi-turn check, with 0 failed turns. R4 / R6 inline accuracy: 66.1% / 65.2%.
+- All runs passed GSM8K (0.961-0.969), the multi-turn check and the 64-way acceptance probe, with 0 failed turns. R4 / R6 inline accuracy: 66.1% / 65.2%.
 - **R4 → R6 (c1024).** R4 was bound by P's admission, not P's compute:
   - D's single front-end process was saturated, so D's `/health` took 3.8 s.
   - Each finished prefill held its KDA slot ~5 s until D took it.
@@ -50,6 +50,14 @@ Measured results, **MLPerf Endpoints v1.0 method** (12-01, E17-05..08). See [Ben
   - Then D runs out of KV ~15 min into the window: at 96 sequences per rank the contexts grow 26K → 46K tokens.
     D preempts, and every preemption re-prefills on D and stalls all EP ranks (LLM-Booster #864).
   - The last ~5 min of R6's window ran at about half rate.
+- **R6 → R7 (c1024).** D is capped at 80 sequences per rank with gpu-mem 0.93: 4.78M KV tokens per rank instead of
+  ~4.2M, partly because fewer per-sequence KDA state slots are reserved.
+  - D's KV peaks at 78%, with 0 preemptions.
+  - Steady state ~1,240 tok/s/GPU (R6: 1,149), TPOT p90 44.9 → 37.7 ms, interactivity 21.3 → 22.8.
+  - TTFT p50 rises to 5.6 s, because the requests D cannot take wait in D's queue.
+  - R7's window number (1,050, false) is below R6's (1,080, true) only because of the stop flag. R7's last window turn
+    finished 249 s after the stop under full load (an 8K-token output at ~78 ms per step). R6's drained on an emptying
+    system; R7 in true mode would read ~1,160.
 - **c192.** Steady state is ~490 tok/s/GPU at ITL 15-21 ms (it rises with the context), and P is mostly idle.
   - The false-mode tail weighs on the window number: the last window turn finished 255 s after the stop.
   - DSpark k=6 gives 2.9-3.0 tokens per forward (acceptance 0.31-0.33).
