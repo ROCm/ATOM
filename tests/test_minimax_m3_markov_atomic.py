@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The atomic fold of `dspark_markov_block_argmax_tp` (`_markov_step_atomic`,
 `_markov_last_atomic`) against the whole-vocab `dspark_markov_argmax` position
 by position, the TP4 exchange emulated on one GPU: the same ids, with ties

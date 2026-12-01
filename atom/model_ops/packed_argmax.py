@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A ``(value, id)`` argmax folded across programs with one 64-bit ``atomic_max``.
 
 The fp32 value's bits are remapped to signed-int order in the high word and the
