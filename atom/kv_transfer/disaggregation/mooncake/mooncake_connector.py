@@ -456,6 +456,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Early requests whose front end was told to answer the router
         # (`_answer`); from then on D may reserve pages for them.
         self._answered: set[ReqId] = set()
+        self._pending_early_answers: dict[ReqId, Sequence] = {}
         self._early_answer = (
             EarlyAnswerSender(early_answer_address(self.base_handshake_port))
             if early_handoff
@@ -647,6 +648,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         undo = self._producer_admission_undo.pop(seq.id, None)
         if undo is None or undo[0] is not seq:
             return
+        if (seq.kv_transfer_params or {}).get("pd_early_handoff"):
+            assert (
+                seq.id not in self._answered
+            ), "A committed early answer must be dispatched, not rolled back"
         _, previous_save, already_claimed, previous_waiting, was_ready = undo
         if previous_save is None:
             self._reqs_need_save.pop(seq.id, None)
@@ -656,21 +661,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._awaiting_send.discard(str(seq.id))
             self._unpin(seq.id)
             self._forget_early_source(seq.id)
-            if (seq.kv_transfer_params or {}).get(
-                "pd_early_handoff"
-            ) and seq.id not in self._answered:
+            if (seq.kv_transfer_params or {}).get("pd_early_handoff"):
                 self._pending_chunked_admissions.pop(seq.id, None)
         if previous_waiting is not None:
             self._set_waiting(*previous_waiting)
-        elif (
-            not already_claimed
-            and (seq.kv_transfer_params or {}).get("pd_early_handoff")
-            and seq.id in self._answered
-        ):
-            # Already answered at this allocation's prefill commit, so D may
-            # reserve it now:
-            # it waits registered until D reaches it or it can reallocate.
-            self._register_waiting(seq, time.monotonic())
         if was_ready:
             self._chunked_ready.add(seq.id)
 
@@ -707,6 +701,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if seq.has_per_req_cache:
                 self._spec_state_pins.add(str(seq.id))
             self._early_sources[str(seq.id)] = seq
+            self._pending_early_answers[seq.id] = seq
         if params.get("chunked_transfer") and (
             self.is_producer or params.get("do_remote_prefill")
         ):
@@ -932,7 +927,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return True  # Already admitted; e.g. resuming a MultiConnector load.
         if seq.status == SequenceStatus.ABORTED:
             return False
-        if params.get("pd_early_handoff") and seq.id not in self._answered:
+        if params.get("pd_early_handoff"):
+            assert (
+                seq.id not in self._answered
+            ), "An answered early request must retain its dispatched send claim"
             # Not answered yet, so D knows nothing of it: nothing is
             # registered and no admission clock runs.
             return self._may_allocate_before_d(seq)
@@ -942,12 +940,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         _, deadline = self._chunked_waiting[seq.id]
         if self._expire_chunked_admission(seq, deadline, now):
             return False
-        if seq.id in self._chunked_ready:
-            return True
-        if not params.get("pd_early_handoff"):
-            return False
-        # An answered request whose allocation was undone may reallocate.
-        return self._may_allocate_before_d(seq)
+        return seq.id in self._chunked_ready
 
     def _register_waiting(self, seq: Sequence, now: float) -> None:
         """Wait for D's write request: start the admission clock and register
@@ -987,9 +980,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def _answer(self, seq: Sequence) -> None:
         """Let `seq`'s front end answer the router now. The worker already
-        tracks its allocated source (or a registered allocation rollback)."""
+        tracks its allocated source."""
         transfer_id = seq.kv_transfer_params["transfer_id"]
         self._answered.add(seq.id)
+        self._pending_early_answers.pop(seq.id, None)
         if self._early_answer is not None:
             self._early_answer.send(transfer_id)
 
@@ -1002,17 +996,18 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         for an early Store load on a HOLD tick. Empty/zero-work ticks expose
         no request to D and start no admission or lookup timeout.
         """
-        if not self._speculative:
+        pending = self._pending_early_answers
+        if not pending:
             return
         for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens):
             if (
-                count > 0
-                and (seq.kv_transfer_params or {}).get("pd_early_handoff")
+                pending.get(seq.id) is seq
+                and count > 0
                 and seq.status != SequenceStatus.ABORTED
-                and str(seq.id) in self._awaiting_send
-                and seq.id not in self._answered
             ):
                 self._answer(seq)
+                if not pending:
+                    break
 
     # ---------------------------------------------- allocation before D's report
     #
@@ -1025,19 +1020,16 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # still leave room in P's pool for the largest other registered chunked
     # request:  pinned + pages(seq) + max_{r registered, r != seq} pages(r)
     # <= pool. Why that suffices: D learns of a request only from P's early
-    # answer, and P registers a request when it answers it, so every request D
-    # can hold pages for against this rank is registered here (or allocated,
-    # and then it progresses). Sources D has reserved (and every non-P/D
+    # answer, after source allocation. Legacy router-chunked requests register
+    # before D arrives; the rule keeps room for those D-first reservations.
+    # Sources D has reserved (and every non-P/D
     # allocation) finish and free on their own, so P's pool eventually holds
     # only pins, and the room above admits whatever D reserved. A request the
     # rule refuses is not answered: it waits for the pins to drain (D reaching
     # them, or the worker's lookup timeout releasing a finished one), and D
     # holds nothing for it, so nothing waits on it. Since P answers at
-    # prefill commit, a registered early request is one whose allocation was
-    # undone; D therefore reserves only requests P has
-    # allocated or registered, and the old gap (a larger request registered
-    # after the pins were taken, reserved by D ahead of a pinned one) cannot
-    # form.
+    # prefill commit, every early request D knows has a dispatched source.
+    # Only the legacy chunked protocol has registered, unallocated requests.
 
     def _prompt_pages(self, seq: Sequence) -> int:
         return -(-seq.num_prompt_tokens // (self.block_size * self.dcp_size))
@@ -1076,6 +1068,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def _unpin(self, req_id) -> None:
         if self._speculative:
+            source = self._early_sources.get(str(req_id))
+            if source is not None:
+                self._pending_early_answers.pop(source.id, None)
             pages = self._spec_pins.pop(str(req_id), None)
             if pages is not None:
                 self._pinned_pages -= pages
@@ -1088,7 +1083,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         early handoff carries no early-handoff state."""
         if not self._speculative:
             return None
-        return self._early_sources.pop(str(req_id), None)
+        source = self._early_sources.pop(str(req_id), None)
+        if source is not None:
+            self._pending_early_answers.pop(source.id, None)
+        return source
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bound the rule by what the allocator can actually hand out: its
