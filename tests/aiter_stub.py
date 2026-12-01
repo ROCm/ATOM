@@ -329,3 +329,31 @@ def atom_without_aiter():
     else:
         with atom_under_stubs() as load:
             yield load
+
+
+class _FlydslFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "flydsl" or fullname.startswith("flydsl."):
+            return importlib.util.spec_from_loader(
+                fullname, _ExternalModuleLoader(), is_package=True
+            )
+        return None
+
+
+@contextmanager
+def stubbed_flydsl():
+    """Serve `flydsl` imports from MagicMock stand-ins where FlyDSL is not
+    installed (the CPU job), for modules that only import FlyDSL kernels; a host
+    with FlyDSL keeps it. The stand-ins are dropped again afterwards."""
+    if importlib.util.find_spec("flydsl") is not None:
+        yield
+        return
+    finder = _FlydslFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in list(sys.modules):
+            if name == "flydsl" or name.startswith("flydsl."):
+                sys.modules.pop(name, None)

@@ -6,14 +6,19 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter, stubbed_flydsl
 
-pytest.importorskip("aiter")
-
-from atom.models.minimax_m3.mono import dispatch, runner
-from atom.models.minimax_m3.mono.config import HIDDEN, MAX_TOKENS
-from atom.mono.runtime import deployment
-from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.route import LazyRunner
+# On the CPU job (no usable AITER / FlyDSL) against stand-ins; a GPU host keeps
+# the real kernels. Nothing here launches a kernel: the runner's FlyDSL kernels
+# are only imported, through `dispatch` -> `runner`.
+with atom_without_aiter() as _load, stubbed_flydsl():
+    dispatch = _load("atom.models.minimax_m3.mono.dispatch")
+    runner = _load("atom.models.minimax_m3.mono.runner")
+    _config = _load("atom.models.minimax_m3.mono.config")
+    deployment = _load("atom.mono.runtime.deployment")
+    MonoUnsupported = _load("atom.mono.runtime.consensus").MonoUnsupported
+    LazyRunner = _load("atom.mono.runtime.route").LazyRunner
+HIDDEN, MAX_TOKENS = _config.HIDDEN, _config.MAX_TOKENS
 
 
 class _Mode:
@@ -52,6 +57,9 @@ def _atom_config(**overrides):
 def native(monkeypatch):
     monkeypatch.setattr(deployment, "is_vllm", lambda: False)
     monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    # the kernels' one arch: a host's own chip (or none, on the CPU job) must
+    # not decide which deployment refusal a test sees
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
 
 
 def test_supported_deployment_has_no_refusal(native):
