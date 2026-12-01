@@ -99,7 +99,10 @@ from atom.model_ops.linear import (
     MergedReplicatedLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    GROUP32_FP8_K_ALIGN,
+    _is_fp8_group32,
     fp8_group32_k_pad_align,
+    will_online_requant,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.quant_v4 import act_quant_inplace
@@ -2873,6 +2876,32 @@ class DeepseekV4Attention(nn.Module):
         )
 
 
+def _shared_expert_k_pad_align(quant_config, prefix: str) -> int | None:
+    """``fp8_group32_k_pad_align`` plus gfx1250, kept on the model side.
+
+    The FlyDSL gfx1250 batched mxfp8_32 GEMM takes only N % 128 == 0, so the
+    shared gate_up of V4.1-Flash at TP8 (2 x 288 = 576) has no kernel; padding
+    the rank share to a multiple of 64 (288 -> 320: N 640, down K 320 as a
+    ragged last k-tile) does. Same conditions as the gfx950 align: a native
+    32x32 group32 FP8 pair, not requantized online. A share already a multiple
+    of 64 (TP4: 576, TP2: 1152) is not padded.
+    """
+    k_pad = fp8_group32_k_pad_align(quant_config, prefix)
+    if k_pad is not None or quant_config is None:
+        return k_pad
+    if get_gfx_runtime() not in ("gfx1250", "gfx1250-strict"):
+        return None
+    cfg = quant_config.get_layer_quant_config(prefix)
+    if (
+        not _is_fp8_group32(cfg.quant_type, cfg.quant_dtype)
+        or cfg.quant_dtype != torch.float8_e4m3fn
+        or cfg.weight_block_size != (32, 32)
+        or will_online_requant(quant_config, prefix, cfg.quant_type, cfg.quant_dtype)
+    ):
+        return None
+    return GROUP32_FP8_K_ALIGN
+
+
 class Expert(nn.Module):
     """Single MoE expert: SwiGLU FFN (w1, w2, w3). Computation in float32 for stability.
 
@@ -2896,7 +2925,7 @@ class Expert(nn.Module):
         # packed_modules_mapping in DeepseekV4ForCausalLM.
         # A per-rank intermediate the group32 FP8 GEMM cannot step (V4.1-Flash's
         # 2304 at TP8: 288) is padded by the pair, zero rows / columns (320).
-        k_pad = fp8_group32_k_pad_align(quant_config, f"{prefix}.w2")
+        k_pad = _shared_expert_k_pad_align(quant_config, f"{prefix}.w2")
         self.gate_up_proj = MergedColumnParallelLinear(
             dim,
             [inter_dim, inter_dim],
