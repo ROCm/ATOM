@@ -188,7 +188,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             api.cleanup_request(request_id)
 
     async def Abort(self, request, context):
-        """Ends the request's Generate calls as a cancelled call ends, their seqs
+        """Ends the request's Generate call as a cancelled call ends, its seqs
         aborted, then CANCELLED. An unknown or finished request_id is no error."""
         work = self.live.get(request.request_id)
         if work is not None:

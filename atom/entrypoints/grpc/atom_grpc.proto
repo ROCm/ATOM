@@ -41,7 +41,7 @@ enum ProtocolVersion {
 }
 
 message GenerateRequest {
-  string request_id = 1;  // required, and unique among the running calls (else 409)
+  string request_id = 1;  // required (400), and unique among the running calls (409)
   repeated uint32 prompt_token_ids = 2;
   Sampling sampling = 3;
   repeated atom.engine.v1.TokenIds stop_token_sequences = 4;  // the stop strings, tokenized
