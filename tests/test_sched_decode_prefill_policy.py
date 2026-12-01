@@ -263,3 +263,160 @@ def test_capped_stateful_prefill_budget_covers_the_replay(seq_factory):
         sched.schedule()
     assert seen == [128 + sched.block_manager.hash_block_size]
     assert sched.max_num_batched_tokens == 512
+
+
+def _budget_seen(sched):
+    """The `max_num_batched_tokens` one `schedule()` hands to `_schedule()`."""
+    seen = []
+    with mock.patch.object(
+        sched,
+        "_schedule",
+        side_effect=lambda: seen.append(sched.max_num_batched_tokens),
+    ):
+        sched.schedule()
+    return seen
+
+
+def test_replay_floor_skips_partials_that_do_not_replay(seq_factory):
+    # A stateless (or already past its replay) partial prefill keeps the cap;
+    # a full hash block is only added when the chunk restarts below `resume`.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=2)
+    seq = seq_factory(list(range(200)))
+    seq.status = SequenceStatus.RUNNING
+    seq.num_cached_tokens = 128
+    seq.is_partial_prefill = True
+    sched.running = deque([seq])
+    sched._partial_prefill_count = 1
+    assert sched.block_manager.hash_block_size > 2
+    assert _budget_seen(sched) == [2]  # replay_start(...) == resume: no replay
+
+
+def test_waiting_prefix_hit_gets_the_replay_floor(seq_factory):
+    # A waiting stateful prefix hit resumes `replay_start` below its hit; under
+    # a cap narrower than that replay, `_waits_below_resume` requeued it on
+    # every tick. The capped budget covers replay + one hash block.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=16)
+    bm = sched.block_manager
+    hbs = bm.hash_block_size
+    seq = seq_factory(list(range(200)))
+    seq.has_per_req_cache = True
+    sched.add(seq)
+    hit_blocks = 128 // hbs
+    with (
+        mock.patch.object(bm, "can_allocate_memoized", return_value=hit_blocks),
+        mock.patch.object(bm, "replay_start", side_effect=lambda s, r, hit: r - 64),
+    ):
+        assert _budget_seen(sched) == [64 + hbs]
+    # Without a hit nothing replays: the cap stays.
+    with mock.patch.object(bm, "can_allocate_memoized", return_value=0):
+        assert _budget_seen(sched) == [16]
+    # A DeepSeek-V4 bounded replay never waits: the cap stays.
+    seq.replays_hit = True
+    with (
+        mock.patch.object(bm, "can_allocate_memoized", return_value=hit_blocks),
+        mock.patch.object(bm, "replay_start", side_effect=lambda s, r, hit: r - 64),
+    ):
+        assert _budget_seen(sched) == [16]
+
+
+def test_waiting_tier_resume_gets_the_replay_floor(seq_factory):
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=16)
+    hbs = sched.block_manager.hash_block_size
+    seq = seq_factory(list(range(200)))
+    seq.has_per_req_cache = True
+    sched.add(seq)
+    with mock.patch.object(sched, "_tier_waiter_resume", return_value=(128, 64)):
+        assert _budget_seen(sched) == [64 + hbs]
+
+
+def test_waiting_replay_is_admitted_across_capped_ticks():
+    # Multi-tick, nothing mocked: a stateful Scheduler under a `replay` state
+    # transfer (a hit rebuilds its state from one hash block below it), a real
+    # prefix hit from a finished identical prompt, and an idle cap of 2 tokens,
+    # below that block. Without the floor the second request waited below its
+    # resume (`_waits_below_resume`) on every tick, forever.
+    from test_state_checkpoint import BLOCK, ckpt_config, run_prompt, stateful_seq
+
+    from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+
+    with mock.patch.dict("os.environ", {"ATOM_SCHED_IDLE_PREFILL_CAP": "2"}):
+        sched = Scheduler(
+            ckpt_config(), state_runtime=StateRuntime(transfer=StateTransfer.replay())
+        )
+    bm = sched.block_manager
+    prompt = list(range(1000, 1000 + 10 * BLOCK + 1))
+    first = stateful_seq(prompt)
+    run_prompt(bm, first)
+    bm.deallocate(first)
+    second = stateful_seq(prompt)
+    sched.add(second)
+    assert bm.can_allocate_memoized(second) > 0  # a real hit, which replays
+    admitted = False
+    for _ in range(5):
+        out = sched.schedule()
+        if out is not None and out[0].total_seqs_num_prefill:
+            admitted = True
+            break
+    assert admitted and second not in sched.waiting
+    # It resumed one block below its hit, and the step passed the hit.
+    assert out[0].total_tokens_num_prefill > BLOCK
+
+
+def test_all_flags_unset_leaves_schedule_untouched(seq_factory):
+    # Default-off guarantee: no cap, no hold object, no probe walk, and
+    # `_schedule()` sees the configured budget and the same limits object.
+    sched = _sched()
+    assert sched._capped_prefill_budget(sched.max_num_batched_tokens) == 0
+    assert sched._prefill_duty is None
+    assert sched._finish_hold is None and sched._itl_risk is None
+    assert not sched.block_manager.demote_generated
+    limits = sched._unreserved_prefill_limits
+    seq = seq_factory(list(range(400)))
+    seq.has_per_req_cache = True
+    sched.add(seq)
+    seen = []
+    with (
+        mock.patch.object(
+            sched.block_manager, "can_allocate_memoized", side_effect=AssertionError
+        ),
+        mock.patch.object(
+            sched,
+            "_schedule",
+            side_effect=lambda: seen.append(
+                (sched.max_num_batched_tokens, sched._unreserved_prefill_limits)
+            ),
+        ),
+    ):
+        sched.schedule()
+    assert seen == [(512, limits)]
+
+
+def test_timing_holds_are_off_under_pipeline_parallelism(caplog):
+    import logging
+
+    env = {"ATOM_SCHED_PREFILL_DUTY": "0.5", "ATOM_SCHED_ITL_RISK_MS": "5"}
+    cfg = MockConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=512,
+        max_model_len=4096,
+        num_kvcache_blocks=400,
+        enable_chunked_prefill=True,
+        pipeline_parallel_size=2,
+    )
+    with mock.patch.dict("os.environ", env), caplog.at_level(logging.WARNING):
+        sched = Scheduler(cfg)
+    assert sched._prefill_duty is None and sched._itl_risk is None
+    assert "pipeline parallelism" in caplog.text
+
+
+def test_schedule_resets_pending_timing_after_an_idle_gap(seq_factory):
+    sched = _sched(ATOM_SCHED_PREFILL_DUTY=0.5, ATOM_SCHED_ITL_RISK_MS=5.0)
+    with (
+        mock.patch.object(sched._prefill_duty, "idle") as duty_idle,
+        mock.patch.object(sched._itl_risk, "idle") as risk_idle,
+    ):
+        sched.add(seq_factory(list(range(64))))
+        sched.schedule()  # nothing in flight before it: an idle boundary
+        assert duty_idle.call_count == 1 and risk_idle.call_count == 1
+        sched.schedule()  # the prefill is running now: not idle
+        assert duty_idle.call_count == 1 and risk_idle.call_count == 1

@@ -15,9 +15,14 @@ from atom.model_engine.sequence import SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
 
 
-def _seq(max_tokens, done, partial=False):
+def _seq(max_tokens, done, partial=False, placeholders=0):
+    # `done` finalized output tokens, plus `placeholders` deferred/speculative
+    # slots at the end of token_ids (counted by num_completion_tokens).
     return SimpleNamespace(
-        max_tokens=max_tokens, num_completion_tokens=done, is_partial_prefill=partial
+        max_tokens=max_tokens,
+        num_completion_tokens=done + placeholders,
+        num_placeholder_tokens=placeholders,
+        is_partial_prefill=partial,
     )
 
 
@@ -122,3 +127,11 @@ def test_zero_max_hold_never_holds():
     assert not fh.hold(10.0, True)
     assert not fh.hold(10.1, True)
     assert fh.holds == 0
+
+
+def test_due_excludes_speculative_placeholders():
+    # DSpark k=7: 25 finalized tokens plus 15 placeholders of a 100-token
+    # request leave 75 real tokens, above a 64-token threshold.
+    fh = FinishHold(tokens_left=64, max_hold_s=0.5, max_tokens_cap=400)
+    assert not fh.due([_seq(100, 25, placeholders=15)])
+    assert fh.due([_seq(100, 36, placeholders=15)])  # 64 real tokens left

@@ -976,6 +976,20 @@ class Scheduler:
             if risk_ms > 0
             else None
         )
+        if getattr(config, "pipeline_parallel_size", 1) > 1 and (
+            self._prefill_duty is not None or self._itl_risk is not None
+        ):
+            # Their step timing is the interval between two `schedule()` calls,
+            # one step behind (deferred output). The PP head schedules several
+            # micro-batches before any completes, so those intervals are not
+            # step times.
+            logger.warning(
+                "ATOM_SCHED_PREFILL_DUTY / ATOM_SCHED_ITL_RISK_MS ignored under "
+                "pipeline parallelism (pipeline_parallel_size=%d)",
+                config.pipeline_parallel_size,
+            )
+            self._prefill_duty = None
+            self._itl_risk = None
         # DP prefill cost balancing, on whenever DP attention runs more than
         # one rank: every rank estimates the cost of its chunk at the whole
         # batch budget; the ranks then aim at one cost target, a costlier rank
@@ -2732,6 +2746,54 @@ class Scheduler:
         self._rejected = []
         return out
 
+    def _capped_prefill_budget(self, full: int) -> int:
+        """This tick's prefill token budget under ATOM_SCHED_DECODE_PREFILL_CAP /
+        ATOM_SCHED_IDLE_PREFILL_CAP, or 0 when no cap applies (the default:
+        `schedule()` then leaves the budget untouched). Never below what the
+        head of the queue needs to make progress, so a cap only delays a
+        prefill, it never stalls one."""
+        if len(self.running) > self._partial_prefill_count:
+            cap = self._decode_prefill_cap
+        else:
+            cap = self._idle_prefill_cap
+        if not cap:
+            return 0
+        bm = self.block_manager
+        hbs = bm.hash_block_size
+        head = self.waiting[0] if self.waiting else None
+        if head is not None and self._requires_atomic_prefill(head):
+            # An atomic prompt cannot be split: a cap below its size would
+            # requeue it on every tick (a head-of-line stall), so the budget
+            # never drops below the head waiter's size.
+            cap = max(cap, min(head.num_tokens, full))
+        # A stateful prefill that resumes below its cached prefix
+        # (`replay_start`) waits (`_waits_below_resume`) until a step lets it
+        # pass that prefix: the budget covers the replay plus one hash block of
+        # progress, or it would wait on every capped tick. Only when it really
+        # replays (`start < resume`); any other chunk keeps the cap.
+        if self._partial_prefill_count:
+            for seq in self.running:
+                if seq.is_partial_prefill:
+                    resume = seq.num_cached_tokens
+                    start = bm.replay_start(seq, resume, hit=False)
+                    if start < resume:
+                        cap = max(cap, min(resume - start + hbs, full))
+        if head is not None and head.has_per_req_cache:
+            # The waiting head: a tier resume, or a prefix hit (the memoised
+            # probe the delayer asks too, which refreshes `replays_hit`). A
+            # DeepSeek-V4 bounded replay (`replays_hit`) never waits, it
+            # continues in the next forwards.
+            tier = self._tier_waiter_resume(head)
+            if tier is not None:
+                resume, start = tier
+            else:
+                hit = bm.can_allocate_memoized(head)
+                resume = max(hit, 0) * hbs
+                start = bm.replay_start(head, resume, hit=True) if hit > 0 else resume
+            if start < resume and not head.replays_hit:
+                cap = max(cap, min(resume - start + hbs, full))
+        return cap
+
     def schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
         """Run a scheduling pass and close the throughput window.
 
@@ -2746,28 +2808,18 @@ class Scheduler:
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
         self.block_manager.kv.poll_fetches()
-        if len(self.running) > self._partial_prefill_count:
-            cap = self._decode_prefill_cap
-        else:
-            cap = self._idle_prefill_cap
+        if not self.running and (
+            self._prefill_duty is not None or self._itl_risk is not None
+        ):
+            # Nothing in flight: the time since the last pass was an idle gap
+            # (or this is the first pass), not a step.
+            if self._prefill_duty is not None:
+                self._prefill_duty.idle(time.perf_counter())
+            if self._itl_risk is not None:
+                self._itl_risk.idle()
         full = self.max_num_batched_tokens
         unreserved = self._unreserved_prefill_limits
-        if cap and self.waiting and self._requires_atomic_prefill(self.waiting[0]):
-            # An atomic prompt cannot be split: a cap below its size would
-            # requeue it on every tick (a head-of-line stall), so the budget
-            # never drops below the head waiter's size.
-            cap = max(cap, min(self.waiting[0].num_tokens, full))
-        if cap and self._partial_prefill_count:
-            # A running stateful prefill resumes from `replay_start`, below its
-            # cached tokens: the budget has to cover that replay plus one hash
-            # block of forward progress, or `_partial_prefill_chunk` returns 0
-            # on every capped tick and the prefill never finishes.
-            for seq in self.running:
-                if seq.is_partial_prefill:
-                    resume = seq.num_cached_tokens
-                    start = self.block_manager.replay_start(seq, resume, hit=False)
-                    need = resume - start + self.block_manager.hash_block_size
-                    cap = max(cap, min(need, full))
+        cap = self._capped_prefill_budget(full)
         try:
             if cap:
                 self.max_num_batched_tokens = cap

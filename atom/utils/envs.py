@@ -1514,7 +1514,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_SCHED_DECODE_PREFILL_CAP"
     ),
     # Max share of recent step time spent in prefill while decodes run
-    # (atom/model_engine/prefill_duty.py). 1.0 (default) or 0: off.
+    # (atom/model_engine/prefill_duty.py). 1.0 (default) or 0: off. Off under
+    # pipeline parallelism.
     "ATOM_SCHED_PREFILL_DUTY": lambda: _finite_float_env(
         "ATOM_SCHED_PREFILL_DUTY", 1.0, allow_zero=True
     ),
@@ -1532,6 +1533,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finish-aware prefill hold (prefill_finish_hold.py).
     # Hold prefill while a running decode with max_tokens <= _MAX_TOKENS has
     # at most _LEFT tokens to go, for at most _MAX_MS per hold. 0: off.
+    # Reads max_tokens as the output length (fixed-length, ignore-EOS traffic);
+    # a request that may stop on EOS is still held for as if it ran to it.
     "ATOM_SCHED_FINISH_HOLD_LEFT": lambda: int(
         os.getenv("ATOM_SCHED_FINISH_HOLD_LEFT", "0")
     ),
@@ -1545,7 +1548,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill while its stall would push a running request's ITL from at or
     # below _MS (ms per token) to above it, for at most _MAX_MS per hold. The
     # stall is estimated as _PF_FIXED_MS + _PF_MS_PER_KTOK per 1K pending
-    # prefill tokens. 0: off.
+    # prefill tokens. 0: off. Off under pipeline parallelism. Like the finish
+    # hold, reads max_tokens as the output length (EOS-enabled requests too).
     "ATOM_SCHED_ITL_RISK_MS": lambda: _finite_float_env(
         "ATOM_SCHED_ITL_RISK_MS", 0.0, allow_zero=True
     ),

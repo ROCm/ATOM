@@ -16,6 +16,9 @@ max_tokens_cap`` has at most ``tokens_left`` tokens to go to its
 A hold never lasts longer than ``max_hold_s`` (then one tick is released),
 so prefill cannot starve. EOS can end a request sooner; ``max_tokens`` is
 only an upper bound, so the policy never holds for a request that cannot end.
+It does not read ``ignore_eos``: a request that may stop on EOS is held for
+as if it ran to ``max_tokens``, so the policy fits fixed-length traffic.
+Output tokens exclude the deferred / speculative placeholders.
 """
 
 from __future__ import annotations
@@ -38,7 +41,9 @@ class FinishHold:
                 continue
             if seq.max_tokens > self.max_tokens_cap:
                 continue
-            if seq.max_tokens - seq.num_completion_tokens <= reach:
+            # Placeholders (deferred / speculative) are not output yet.
+            done = seq.num_completion_tokens - seq.num_placeholder_tokens
+            if seq.max_tokens - done <= reach:
                 return True
         return False
 

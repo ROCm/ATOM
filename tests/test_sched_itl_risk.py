@@ -17,11 +17,14 @@ from atom.model_engine.sequence import SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
 
 
-def _seq(i, max_tokens, done, first_age_s, now=1000.0, partial=False):
+def _seq(i, max_tokens, done, first_age_s, now=1000.0, partial=False, placeholders=0):
+    # `done` finalized output tokens, plus `placeholders` deferred/speculative
+    # slots at the end of token_ids (counted by num_completion_tokens).
     return SimpleNamespace(
         id=i,
         max_tokens=max_tokens,
-        num_completion_tokens=done,
+        num_completion_tokens=done + placeholders,
+        num_placeholder_tokens=placeholders,
         is_partial_prefill=partial,
         first_token_time=(now - first_age_s) if first_age_s is not None else 0.0,
     )
@@ -188,3 +191,39 @@ def test_zero_max_hold_never_holds():
     assert not g.hold(10.0, True)
     assert not g.hold(10.1, True)
     assert g.holds == 0
+
+
+def test_due_excludes_speculative_placeholders():
+    # 101 tokens, 50 finalized plus 15 DSpark placeholders: 51 tokens are left
+    # (13 steps at 4 tokens/step), not 36 (9 steps). At age 0.30 s that is
+    # base 4.56 ms + 0.50 ms stall -> 5.06 > 5: due. Counting the placeholders
+    # as output gives base 4.08 + 0.50 = 4.58 < 5 and misses it.
+    g = _gate()
+    assert g.due(1000.0, [_seq(1, 101, 50, 0.30, placeholders=15)], 1000)
+
+
+def test_observe_counts_finalized_tokens_per_step():
+    g = ItlRiskHold(5.0, 0.3, 31.6, 18.65)
+    seq = _seq(1, 1000, 0, 1.0)
+    # Two finalized tokens per step; the 7 placeholders appear from the
+    # second tick on and must not read as 7 tokens gained.
+    for t, (done, ph) in enumerate([(0, 0), (2, 7), (4, 7), (6, 7), (8, 7)]):
+        seq.num_completion_tokens = done + ph
+        seq.num_placeholder_tokens = ph
+        g.observe(float(t), "d", [seq])
+    assert g.tokens_per_step == 2.0
+
+
+def test_idle_restarts_the_decode_run():
+    g = ItlRiskHold(5.0, 0.3, 31.6, 18.65)
+    seq = _seq(1, 1000, 0, 1.0)
+    for t in range(3):
+        seq.num_completion_tokens = 2 * t
+        g.observe(0.01 * t, "d", [seq])
+    g.observe(0.03, "d", [seq])
+    step = g.decode_step_s
+    assert step is not None
+    # An idle gap of 100 s is not a decode step.
+    g.idle()
+    g.observe(100.0, "d", [seq])
+    assert g.decode_step_s == step

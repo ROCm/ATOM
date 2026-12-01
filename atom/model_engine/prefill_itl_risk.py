@@ -13,7 +13,9 @@ while some running decode would be pushed from at or below ``theta`` to above
 it by this step's stall, and release it otherwise -- instead of holding every
 prefill for a fixed number of steps or a duty cycle.
 
-Per running decode (its own ``max_tokens`` is its output length):
+Per running decode (its own ``max_tokens`` is its output length; ``ignore_eos``
+is not read, so it fits fixed-length traffic, and output excludes the
+deferred / speculative placeholders):
     base = (elapsed since its first token + steps_left * decode_step) / (max_tokens - 1)
     at risk  <=>  base <= theta < base + stall / (max_tokens - 1)
 ``decode_step`` and the tokens a decode gains per step are measured here
@@ -29,6 +31,12 @@ import math
 
 # exponential averaging weight per decode-tick sample
 _EMA = 0.1
+
+
+def _done_tokens(seq) -> int:
+    """Output tokens a request really has: the deferred / speculative
+    placeholders at the end of `token_ids` are not output yet."""
+    return seq.num_completion_tokens - seq.num_placeholder_tokens
 
 
 class ItlRiskHold:
@@ -70,7 +78,7 @@ class ItlRiskHold:
         if kind == "d":
             for seq in running:
                 if not seq.is_partial_prefill:
-                    tokens[seq.id] = seq.num_completion_tokens
+                    tokens[seq.id] = _done_tokens(seq)
             if clean and self._last_tokens:
                 gains = [
                     n - self._last_tokens[i]
@@ -89,6 +97,14 @@ class ItlRiskHold:
         self._last_tokens = tokens
         self._kinds = [self._kinds[1], kind]
         self._last_t = now
+
+    def idle(self) -> None:
+        """No request was in flight since the last observation: the next
+        intervals are not consecutive decode steps of the last ones. The
+        learned rates stay."""
+        self._kinds = [None, None]
+        self._last_tokens = {}
+        self._last_t = None
 
     def stall_s(self, prefill_tokens: int) -> float:
         return self.pf_fixed_s + self.pf_s_per_tok * prefill_tokens
@@ -109,7 +125,7 @@ class ItlRiskHold:
             out_len = seq.max_tokens
             if out_len is None or out_len < 2:
                 continue
-            left = max(0, out_len - seq.num_completion_tokens)
+            left = max(0, out_len - _done_tokens(seq))
             base = (
                 max(0.0, wall_now - seq.first_token_time)
                 + math.ceil(left / per_step) * step

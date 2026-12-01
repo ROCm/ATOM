@@ -14,7 +14,8 @@ or a hold has lasted ``max_hold_s`` (so prefill never starves).
 Step time is the wall time between two ``schedule()`` calls. Under deferred
 output the forward RPC of step n returns once step n-1 has finished on the
 device, so that interval is charged to the step scheduled two calls earlier.
-Shares decay with time constant ``tau_s``.
+Shares decay with time constant ``tau_s``, idle time included; an idle gap
+(no request in flight) is charged to no step (:meth:`idle`).
 """
 
 from __future__ import annotations
@@ -41,19 +42,33 @@ class PrefillDuty:
 
     def observe(self, now: float, kind: str | None) -> None:
         """After a schedule() call that produced a step of ``kind``
-        ('p' prefill, 'd' decode, None nothing)."""
-        charged = self._kinds[0]
-        if self._last_t is not None and charged is not None:
+        ('p' prefill, 'd' decode, None nothing). History decays over every
+        interval; only an interval that ran a step is charged to it."""
+        if self._last_t is not None:
             dt = now - self._last_t
-            decay = math.exp(-dt / self.tau_s)
-            self.prefill_s *= decay
-            self.decode_s *= decay
-            if charged == "p":
-                self.prefill_s += dt
-            else:
-                self.decode_s += dt
+            if dt > 0:
+                self._decay(dt)
+                charged = self._kinds[0]
+                if charged == "p":
+                    self.prefill_s += dt
+                elif charged == "d":
+                    self.decode_s += dt
         self._kinds = [self._kinds[1], kind]
         self._last_t = now
+
+    def idle(self, now: float) -> None:
+        """The engine had no request in flight since the last observation
+        (`EngineCore.busy_loop` does not call schedule() then): that gap ran
+        no step, so it only decays the history, and no step is pending."""
+        if self._last_t is not None and now > self._last_t:
+            self._decay(now - self._last_t)
+        self._kinds = [None, None]
+        self._last_t = now
+
+    def _decay(self, dt: float) -> None:
+        decay = math.exp(-dt / self.tau_s)
+        self.prefill_s *= decay
+        self.decode_s *= decay
 
     def share(self) -> float:
         total = self.prefill_s + self.decode_s

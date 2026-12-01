@@ -71,3 +71,29 @@ def test_zero_max_hold_never_holds():
     assert d.share() > d.target
     assert not d.hold(10.0, True)
     assert not d.hold(10.1, True)
+
+
+def test_steps_with_nothing_scheduled_still_decay():
+    d = PrefillDuty(0.5, tau_s=1.0, max_hold_s=2.0)
+    st = {"t": 0.0, "prev": 0.0}
+    _run(d, [("p", 0.2)] * 3 + [(None, 0.0)] * 2, st)
+    before = d.prefill_s
+    assert before > 0
+    # Ticks that scheduled nothing, 5 s later: the history decays (e^-5),
+    # nothing is charged.
+    d.observe(st["t"] + 5.0, None)
+    assert d.prefill_s < before * 0.01
+    assert d.decode_s == 0.0
+
+
+def test_idle_gap_is_charged_to_no_step():
+    d = PrefillDuty(0.5, tau_s=1.0, max_hold_s=2.0)
+    st = {"t": 0.0, "prev": 0.0}
+    _run(d, [("d", 0.01)] * 50 + [("p", 0.05)] * 2, st)
+    share = d.share()
+    # The engine drains and sits idle for 30 s; the first call after it must
+    # not charge those 30 s to the prefill still pending in `_kinds`.
+    d.idle(st["t"] + 30.0)
+    d.observe(st["t"] + 30.0, "p")
+    assert abs(d.share() - share) < 1e-6
+    assert d.prefill_s < 1.0
