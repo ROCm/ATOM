@@ -16,6 +16,7 @@ from atom.config import get_current_atom_config, kv_cache_torch_dtype
 from atom.model_ops.attention_mla import MLAModules
 from atom.model_ops.base_attention import (
     PA_ASM_MAX_QUERY_GROUP_SIZE,
+    _flydsl_arch_supported,
     cp_mha_gather_cache,
     flydsl_decode_seqs,
     gluon_decode_over_limit,
@@ -797,8 +798,6 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
         q: torch.Tensor,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
-        k_scale: torch.Tensor | None,
-        v_scale: torch.Tensor | None,
         num_decodes: int,
         out: torch.Tensor,
         attn_metadata: "AiterMhaMetadataForVllm",
@@ -839,8 +838,6 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
                 context_partition_size=256,
                 compute_type=compute_type,
                 q_scale=None,
-                k_scale=k_scale if is_fp8_kv else None,
-                v_scale=v_scale if is_fp8_kv else None,
                 alibi_slopes=self.alibi_slopes,
                 sinks=self.sinks,
                 sliding_window=self.sliding_window,
@@ -858,6 +855,13 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
             v_scale is not None and v_scale.numel() > 1
         ):
             if not pa_decode_gluon_supports_arch():
+                if not _flydsl_arch_supported():
+                    raise NotImplementedError(
+                        f"layer {self.layer_num} cannot decode its per-token FP8 KV "
+                        "cache on this GPU: neither gluon nor FlyDSL paged decode "
+                        "supports this architecture, and unified_attention cannot "
+                        "carry per-token KV scales"
+                    )
                 reason = (
                     "set ATOM_PA_FLYDSL=1"
                     if not envs.ATOM_PA_FLYDSL
@@ -895,8 +899,6 @@ class AttentionForVllmMHA(nn.Module, AttentionLayerBase):
             q=q,
             k_cache=k_cache,
             v_cache=v_cache,
-            k_scale=k_scale,
-            v_scale=v_scale,
             num_decodes=num_decodes,
             out=out,
             attn_metadata=attn_metadata,

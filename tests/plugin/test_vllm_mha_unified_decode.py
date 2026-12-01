@@ -15,7 +15,42 @@ try:  # `importorskip` only catches ImportError, and vLLM's platform probe
 except (ImportError, RuntimeError) as exc:
     pytest.skip(f"vLLM is not importable here: {exc}", allow_module_level=True)
 
+import aiter
+from aiter.jit.utils import chip_info
+
+from atom.model_ops import base_attention as ba
 from atom.plugin.vllm.attention import layer_mha
+
+
+@pytest.fixture
+def _mock_arch(monkeypatch):
+    """Pin runtime arch for both gluon and real FlyDSL gate checks without a GPU."""
+
+    def _set(arch: str, *, flydsl_enabled: bool = False):
+        has_gluon = arch in ("gfx942", "gfx950")
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+        monkeypatch.setattr(
+            layer_mha, "pa_decode_gluon_supports_arch", lambda: has_gluon
+        )
+        monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: has_gluon)
+        monkeypatch.setattr(layer_mha.envs, "ATOM_PA_FLYDSL", flydsl_enabled)
+        monkeypatch.setattr(ba.envs, "ATOM_PA_FLYDSL", flydsl_enabled)
+        monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
+        monkeypatch.setattr(ba.torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            ba.torch.cuda,
+            "get_device_properties",
+            lambda _d=None: SimpleNamespace(
+                shared_memory_per_block=327680,
+                multi_processor_count=256 if arch == "gfx1250" else 32,
+            ),
+        )
+        ba._flydsl_arch_supported.cache_clear()
+        ba._flydsl_plan_max_batch.cache_clear()
+
+    yield _set
+    ba._flydsl_arch_supported.cache_clear()
+    ba._flydsl_plan_max_batch.cache_clear()
 
 
 def _make_layer(
@@ -66,9 +101,31 @@ def _make_metadata(
     )
 
 
-def test_dispatch_routes_non_gluon_arch_to_unified(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
+def _make_shuffled_kv(
+    *,
+    kv_cache_dtype: str,
+    num_pages: int = 8,
+    num_kv_heads: int = 4,
+    block_size: int = 16,
+    head_dim: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if kv_cache_dtype.startswith("fp8"):
+        dtype = aiter.dtypes.fp8
+        x = 16
+    else:
+        dtype = torch.bfloat16
+        x = 8
+    k_cache = torch.empty(
+        (num_pages, num_kv_heads, head_dim // x, block_size, x), dtype=dtype
+    )
+    v_cache = torch.empty(
+        (num_pages, num_kv_heads, block_size // x, head_dim, x), dtype=dtype
+    )
+    return k_cache, v_cache
+
+
+def test_dispatch_routes_non_gluon_arch_to_unified(_mock_arch):
+    _mock_arch("gfx1201")
     layer = _make_layer()
 
     assert layer._dispatch_decode_backend(num_decodes=16, max_qlen=1) == (
@@ -79,9 +136,8 @@ def test_dispatch_routes_non_gluon_arch_to_unified(monkeypatch):
     )
 
 
-def test_dispatch_routes_over_gluon_limit_to_unified(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: True)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
+def test_dispatch_routes_over_gluon_limit_to_unified(_mock_arch, monkeypatch):
+    _mock_arch("gfx950")
     monkeypatch.setattr(
         layer_mha, "gluon_decode_over_limit", lambda max_qlen, nh, nkv: True
     )
@@ -92,8 +148,8 @@ def test_dispatch_routes_over_gluon_limit_to_unified(monkeypatch):
     )
 
 
-def test_dispatch_routes_env_override_to_unified(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: True)
+def test_dispatch_routes_env_override_to_unified(_mock_arch, monkeypatch):
+    _mock_arch("gfx950")
     monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", True)
     layer = _make_layer()
 
@@ -102,9 +158,8 @@ def test_dispatch_routes_env_override_to_unified(monkeypatch):
     )
 
 
-def test_dispatch_preserves_gluon_and_asm_on_supported_arch(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: True)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
+def test_dispatch_preserves_gluon_and_asm_on_supported_arch(_mock_arch, monkeypatch):
+    _mock_arch("gfx950")
     monkeypatch.setattr(
         layer_mha, "gluon_decode_over_limit", lambda max_qlen, nh, nkv: False
     )
@@ -127,12 +182,17 @@ def test_dispatch_preserves_gluon_and_asm_on_supported_arch(monkeypatch):
         ("fp8", 128, (127, 0)),
     ],
 )
-def test_paged_attention_unified_wires_shuffled_kv_and_slices(
-    monkeypatch, kv_cache_dtype, sliding_window, expected_window
+@pytest.mark.parametrize("flydsl_enabled", [False, True])
+def test_paged_attention_unified_wires_shuffled_kv_and_slices_on_gfx1201(
+    _mock_arch,
+    monkeypatch,
+    kv_cache_dtype,
+    sliding_window,
+    expected_window,
+    flydsl_enabled,
 ):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
-    monkeypatch.setattr(layer_mha, "flydsl_decode_seqs", lambda **kw: None)
+    """Drives the real flydsl_decode_seqs on gfx1201 even with ATOM_PA_FLYDSL=1."""
+    _mock_arch("gfx1201", flydsl_enabled=flydsl_enabled)
 
     captured = {}
 
@@ -149,8 +209,7 @@ def test_paged_attention_unified_wires_shuffled_kv_and_slices(
     )
     num_decodes = 4
     q = torch.empty((num_decodes, 16, 256), dtype=torch.bfloat16)
-    k_cache = torch.empty((8, 4, 32, 64, 8), dtype=torch.bfloat16)
-    v_cache = torch.empty((8, 4, 8, 256, 8), dtype=torch.bfloat16)
+    k_cache, v_cache = _make_shuffled_kv(kv_cache_dtype=kv_cache_dtype, block_size=64)
     out = torch.empty_like(q)
     meta = _make_metadata(num_decodes=num_decodes, total_reqs=6)
     k_scale = (
@@ -188,20 +247,28 @@ def test_paged_attention_unified_wires_shuffled_kv_and_slices(
     assert captured["v_descale"] is v_scale
 
 
-def test_paged_attention_unified_rejects_per_token_fp8_scales(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
-    monkeypatch.setattr(layer_mha, "flydsl_decode_seqs", lambda **kw: None)
+@pytest.mark.parametrize(
+    ("arch", "flydsl_enabled", "expect_hint"),
+    [
+        ("gfx1201", False, False),
+        ("gfx1201", True, False),
+        ("gfx1250", False, True),
+    ],
+)
+def test_paged_attention_unified_rejects_per_token_fp8_scales(
+    _mock_arch, arch, flydsl_enabled, expect_hint
+):
+    """Per-token FP8 refusal only hints ATOM_PA_FLYDSL=1 on FlyDSL-capable GPUs."""
+    _mock_arch(arch, flydsl_enabled=flydsl_enabled)
 
     layer = _make_layer(kv_cache_dtype="fp8")
     q = torch.empty((4, 16, 256), dtype=torch.bfloat16)
-    k_cache = torch.empty((8, 4, 16, 64, 16), dtype=torch.bfloat16)
-    v_cache = torch.empty((8, 4, 4, 256, 16), dtype=torch.bfloat16)
+    k_cache, v_cache = _make_shuffled_kv(kv_cache_dtype="fp8", block_size=64)
     out = torch.empty_like(q)
     meta = _make_metadata(num_decodes=4)
     per_token_scale = torch.ones((8, 4, 64), dtype=torch.float32)
 
-    with pytest.raises(NotImplementedError, match="per-token"):
+    with pytest.raises(NotImplementedError, match="per-token") as exc_info:
         layer.paged_attention_unified(
             q=q,
             k_cache=k_cache,
@@ -213,36 +280,70 @@ def test_paged_attention_unified_rejects_per_token_fp8_scales(monkeypatch):
             attn_metadata=meta,
         )
 
+    msg = str(exc_info.value)
+    if expect_hint:
+        assert "ATOM_PA_FLYDSL=1" in msg
+    else:
+        assert "neither gluon nor FlyDSL" in msg
+        assert "ATOM_PA_FLYDSL=1" not in msg
 
-def test_paged_attention_unified_delegates_to_flydsl_when_accepted(monkeypatch):
-    monkeypatch.setattr(layer_mha, "pa_decode_gluon_supports_arch", lambda: False)
-    monkeypatch.setattr(layer_mha.envs, "ATOM_USE_UNIFIED_ATTN", False)
-    monkeypatch.setattr(layer_mha, "flydsl_decode_seqs", lambda **kw: 4)
 
-    layer = _make_layer(kv_cache_dtype="fp8")
-    delegated = {}
+@pytest.mark.parametrize("kv_cache_dtype", ["bf16", "fp8"])
+def test_gfx1250_flydsl_path_runs_through_real_flydsl_decode_seqs(
+    _mock_arch, monkeypatch, kv_cache_dtype
+):
+    """End-to-end bridge dispatch on gfx1250 with ATOM_PA_FLYDSL=1 using real flydsl_decode_seqs."""
+    _mock_arch("gfx1250", flydsl_enabled=True)
 
-    def fake_triton(**kwargs):
-        delegated.update(kwargs)
-        return "flydsl_ok"
+    pa_calls = []
 
-    layer.paged_attention_triton = fake_triton
-    q = torch.empty((4, 16, 256), dtype=torch.bfloat16)
-    k_cache = torch.empty((8, 4, 16, 64, 16), dtype=torch.bfloat16)
-    v_cache = torch.empty((8, 4, 4, 256, 16), dtype=torch.bfloat16)
+    def fake_run_pa_decode(**kwargs):
+        pa_calls.append(kwargs)
+        return kwargs["output"]
+
+    def fail_unified(**kwargs):
+        raise AssertionError("gfx1250 FlyDSL-eligible decode should not hit unified")
+
+    monkeypatch.setattr(layer_mha, "run_pa_decode", fake_run_pa_decode)
+    monkeypatch.setattr(layer_mha, "unified_attention", fail_unified)
+
+    layer = _make_layer(kv_cache_dtype=kv_cache_dtype)
+    num_decodes = 4
+    q = torch.empty((num_decodes, 16, 256), dtype=torch.bfloat16)
+    k_cache, v_cache = _make_shuffled_kv(kv_cache_dtype=kv_cache_dtype, block_size=16)
     out = torch.empty_like(q)
-    meta = _make_metadata(num_decodes=4)
+    meta = _make_metadata(num_decodes=num_decodes, total_reqs=6)
+    k_scale = (
+        torch.ones((8, 4, 16), dtype=torch.float32) if kv_cache_dtype == "fp8" else None
+    )
+    v_scale = (
+        torch.ones((8, 4, 16), dtype=torch.float32) if kv_cache_dtype == "fp8" else None
+    )
 
-    res = layer.paged_attention_unified(
+    backend = layer._dispatch_decode_backend(num_decodes=num_decodes, max_qlen=1)
+    assert backend == layer.paged_attention_unified
+
+    ret = backend(
         q=q,
         k_cache=k_cache,
         v_cache=v_cache,
-        k_scale=None,
-        v_scale=None,
-        num_decodes=4,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        num_decodes=num_decodes,
         out=out,
         attn_metadata=meta,
     )
-    assert res == "flydsl_ok"
-    assert delegated["num_decodes"] == 4
-    assert delegated["out"] is out
+
+    assert ret is out
+    assert len(pa_calls) == 1
+    assert pa_calls[0]["q"] is q
+    assert pa_calls[0]["k_cache"] is k_cache
+    assert pa_calls[0]["v_cache"] is v_cache
+    assert pa_calls[0]["context_lens"].shape == (num_decodes,)
+    assert pa_calls[0]["block_tables"].shape == (num_decodes, 16)
+    if kv_cache_dtype == "fp8":
+        assert pa_calls[0]["k_scale"].shape == (8, 4, 16, 1)
+        assert pa_calls[0]["v_scale"].shape == (8, 4, 16, 1)
+    else:
+        assert pa_calls[0]["k_scale"] is None
+        assert pa_calls[0]["v_scale"] is None
