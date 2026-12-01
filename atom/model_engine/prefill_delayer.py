@@ -226,11 +226,12 @@ def _ema(avg: float, sample: float) -> float:
 # a burst or one long prompt), the rule switches to the throughput optimum:
 # FIRE once sum over held ticks of W_t*T_d >= C*B (a hold costs each waiting
 # request a whole decode step; a pass stalls each decoding request for C).
-# This never admits less often than the fixed interval rule during a backlog.
-# Floor: no FIRE before the _FLOOR_TICKS-th decision of a cycle, so the rule
-# never admits more often than the fixed interval rule either. Together, a
-# sustained backlog runs at the fixed cadence (throughput unchanged) and the
-# product rule only stretches the cycle where that buys interactivity.
+# Floor: no FIRE before the _FLOOR_TICKS-th decision of a cycle (40, a lower
+# bound picked from end-to-end measurements; not the interval policy's or any
+# other policy's cadence). Under a sustained backlog at the loads measured
+# the throughput optimum falls below the floor, so such a backlog runs at the
+# floor's cadence and the product rule only stretches the cycle where that
+# buys interactivity.
 #
 # Lockstep: every term of the rule is a reduced (group) value, so every rank
 # decides alike; no rank-local estimate enters the decision (one that did
@@ -303,12 +304,11 @@ PREFILL_ADMIT_POLICIES = ("interval", "adaptive")
 # T_d (us); then dp_size one-hot slots of each rank's prefill tokens executed
 # on the previous tick
 _ADAPT_FIXED = 6
-# Throughput guard: the fewest decisions per cycle. The adaptive rule never
-# admits more often than the fixed interval rule's cadence (40 decisions, the
-# value the DEP serving recipes ran with), so its decode cadence is never
-# choppier than that baseline; the backlog rule below keeps it from admitting
-# less often while a backlog lasts, which pins a sustained backlog to this
-# cadence.
+# The fewest decisions per cycle: no adaptive FIRE before the 40th decision
+# after the previous FIRE (the must-fire bounds still release earlier). 40 is
+# a lower bound picked from end-to-end DEP8 A/B runs (DeepSeek-V4.1-Flash,
+# c128-c512); it is not the cadence of the interval policy, whose
+# ATOM_PREFILL_DECODE_INTERVAL is set per deployment.
 _FLOOR_TICKS = 40
 # one line per FIRE (rank 0): its n, reason and costs
 _ADAPT_LOG_FIRES = _DEBUG
@@ -862,6 +862,7 @@ class PrefillDelayer:
         free_slots: int = 0,
         probe: Callable[[], PrefillProbe] | None = None,
         read_kv_usage: Callable[[], float] | None = None,
+        partial_requests: int | None = None,
         *,
         prefill_budget: int,
     ) -> PrefillDecision:
@@ -917,6 +918,10 @@ class PrefillDelayer:
             read_kv_usage: reads the KV usage where the caller passed 0.0 for
                 its decode-protection window; the active ramp still ends on
                 high KV there.
+            partial_requests: (prefill_admit_policy adaptive) the resumable
+                mid-chunked-prefill seqs counted in `waiting_requests`; the
+                backlog flag counts only the fresh requests beyond them.
+                None falls back to 1 if `has_partial` else 0.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
@@ -1020,10 +1025,12 @@ class PrefillDelayer:
             buf[at + 3] = 1 if fitted else 0
             # Backlog: a waiting request that was already here at the
             # last FIRE -- more fresh heads wait than arrived since -- i.e. the
-            # pass could not take this rank's work. A resumable partial is not
-            # counted: one long prompt spans passes without a queue behind it.
+            # pass could not take this rank's work. Resumable partials are not
+            # counted: a long prompt spans passes without a queue behind it.
             self._adapt_arr_since_fire += int(arrived_requests)
-            heads = int(waiting_requests) - (1 if has_partial else 0)
+            if partial_requests is None:
+                partial_requests = 1 if has_partial else 0
+            heads = int(waiting_requests) - int(partial_requests)
             buf[at + 4] = 1 if prefillable and heads > self._adapt_arr_since_fire else 0
             buf[at + 5] = int(self._adapt_dec.mean()) if fitted else 0
             buf[at + _ADAPT_FIXED : at + _ADAPT_FIXED + self.dp_size] = 0

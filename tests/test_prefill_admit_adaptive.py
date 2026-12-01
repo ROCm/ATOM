@@ -811,11 +811,11 @@ def _backlog(t0_rule=None, fixed=None, ticks=16000, seed=0, fin_us=0.0):
     return sum(g) / len(g), sum(bb) / len(bb)
 
 
-def test_backlog_admits_at_least_as_often_as_the_fixed_interval():
-    # the product rule C*(B + W) alone held the c512 backlog past the fixed
-    # rule's 40 decisions (44-55 a pass, throughput -5.3%). In a sustained
-    # backlog the pass is weighed by the throughput rule sum W*T_d >= C*B: it admits
-    # at least as often as the fixed rule, so the queue drains no slower.
+def test_backlog_admits_at_least_as_often_as_a_fixed_40():
+    # the product rule C*(B + W) alone held the c512 backlog past a fixed
+    # 40-decision cadence (44-55 a pass, throughput -5.3%). In a sustained
+    # backlog the pass is weighed by the throughput rule sum W*T_d >= C*B: in
+    # this plant it admits at least as often as the fixed 40 cadence.
     gap7, _ = _backlog()
     gapf, _ = _backlog(fixed=40)
     assert gap7 <= gapf, (gap7, gapf)
@@ -829,11 +829,10 @@ def test_backlog_completions_leave_the_cycle_alone():
     assert abs(gap1 / gap0 - 1) < 0.1, (gap0, gap1)
 
 
-def test_floor_backlog_runs_the_fixed_cadence(monkeypatch):
-    # with the fixed rule's cadence as the floor (the shipped 40), the
-    # backlog cycle is the fixed rule's: never more often (decode keeps the
-    # fixed rule's interactivity), and the throughput rule fires on the
-    # floor, so never less often either
+def test_floor_backlog_runs_the_floor_cadence(monkeypatch):
+    # with the shipped floor (40), the backlog cycle matches a fixed 40
+    # cadence: the floor keeps it from admitting more often, and the
+    # throughput rule fires on the floor, so not less often either
     monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
     gap7, b7 = _backlog()
     gapf, bf = _backlog(fixed=40)
@@ -841,8 +840,8 @@ def test_floor_backlog_runs_the_fixed_cadence(monkeypatch):
     assert abs(b7 / bf - 1) < 0.03, (b7, bf)
 
 
-def test_floor_default_is_the_fixed_cadence():
-    # a built-in default (the fixed interval rule's 40), not an env knob
+def test_floor_default_is_40():
+    # a built-in constant (40, picked from end-to-end runs), not an env knob
     assert _DEFAULT_FLOOR == 40
     import inspect
 
@@ -968,6 +967,167 @@ def test_backlog_flag_counts_requests_older_than_the_fire():
     assert tick(1, 0) == 1  # one request older than the FIRE still waits
     d._adapt_arr_since_fire = 0
     assert tick(1, 0, partial=True) == 0  # only a chunked prompt's remainder
+
+
+def _flag_tick(d, waiting, arrived, partials):
+    """One decision of a rank whose `waiting` requests include `partials`
+    resumable chunked-prefill seqs, as the scheduler reports them; returns
+    the (reduced) backlog flag slot."""
+    d.should_allow_prefill(
+        prefillable=waiting > 0,
+        pending_tokens=1000 * waiting,
+        running_decode_batch=50,
+        has_partial=partials > 0,
+        waiting_requests=waiting,
+        admittable_requests=waiting,
+        arrived_requests=arrived,
+        partial_requests=partials,
+        prefill_budget=MNBT,
+    )
+    return int(d._reduce_buf[d._adapt_at + 4])
+
+
+@pytest.mark.parametrize("partials", [1, 2, 8])
+def test_backlog_flag_ignores_every_partial(partials):
+    # several long prompts mid-chunked-prefill and no fresh request: no
+    # backlog, however many partials are in flight
+    d = _adaptive()
+    d._decide(_zeros(d), 0.0)  # first call fires
+    d._adapt_arr_since_fire = 0
+    assert _flag_tick(d, partials, 0, partials) == 0
+
+
+def test_backlog_flag_counts_fresh_requests_beside_partials():
+    d = _adaptive()
+    d._decide(_zeros(d), 0.0)
+    d._adapt_arr_since_fire = 0
+    # 3 partials + 2 fresh requests, both arrived since the FIRE
+    assert _flag_tick(d, 5, 2, 3) == 0
+    d._adapt_arr_since_fire = 0  # a FIRE: one fresh request left behind
+    assert _flag_tick(d, 4, 0, 3) == 1
+    d._adapt_arr_since_fire = 0  # a FIRE that took it: only the partials
+    assert _flag_tick(d, 3, 0, 3) == 0
+    # one fresh arrival beside the partials is not older than the FIRE
+    assert _flag_tick(d, 4, 1, 3) == 0
+
+
+def test_backlog_flag_without_partial_count_falls_back_to_the_bool():
+    # callers that only report has_partial keep the one-partial reading
+    d = _adaptive()
+    d._decide(_zeros(d), 0.0)
+    d._adapt_arr_since_fire = 0
+
+    def tick(waiting, partial):
+        d.should_allow_prefill(
+            prefillable=True,
+            pending_tokens=1000 * waiting,
+            running_decode_batch=50,
+            has_partial=partial,
+            waiting_requests=waiting,
+            admittable_requests=waiting,
+            prefill_budget=MNBT,
+        )
+        return int(d._reduce_buf[d._adapt_at + 4])
+
+    assert tick(1, True) == 0
+    assert tick(2, True) == 1
+    assert tick(1, False) == 1
+
+
+def _two_rank_flags(per_rank):
+    """Two DP ranks (threads, SUM all_reduce over a barrier), one decision
+    each from (waiting, arrived, partials); returns each rank's reduced
+    backlog count."""
+    import threading
+
+    import torch
+
+    shared = [None, None]
+    barrier = threading.Barrier(2)
+
+    class _Group:
+        def __init__(self, r):
+            self.r = r
+
+        def rank(self):
+            return self.r
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        shared[group.r] = tensor.clone()
+        barrier.wait()
+        total = torch.stack(shared).sum(0)
+        barrier.wait()
+        tensor.copy_(total)
+
+    flags = [None, None]
+
+    def rank_loop(r):
+        d = PrefillDelayer(
+            dp_size=2,
+            cpu_group=_Group(r),
+            max_num_batched_tokens=MNBT,
+            admit_policy="adaptive",
+        )
+        d._adapt_arr_since_fire = 0
+        flags[r] = _flag_tick(d, *per_rank[r])
+
+    with mock.patch("torch.distributed.all_reduce", fake_all_reduce):
+        threads = [threading.Thread(target=rank_loop, args=(r,)) for r in (0, 1)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+    return flags
+
+
+def test_backlog_across_ranks_counts_only_fresh_leftovers():
+    # rank 0 carries 8 partials and nothing else; rank 1 carries 8 partials
+    # and 2 fresh requests older than the FIRE: only rank 1 has a backlog,
+    # and both ranks read the same count
+    assert _two_rank_flags([(8, 0, 8), (10, 0, 8)]) == [1, 1]
+    # partials alone on both ranks: no backlog anywhere
+    assert _two_rank_flags([(8, 0, 8), (3, 0, 3)]) == [0, 0]
+    # a fresh leftover on each rank: both counted
+    assert _two_rank_flags([(9, 0, 8), (1, 0, 0)]) == [2, 2]
+
+
+def test_partials_alone_keep_the_product_rule():
+    # closed loop: eight long prompts mid-chunked-prefill and no fresh
+    # request. Passing the partial count keeps the backlog flag clear, so
+    # every adaptive FIRE uses the product rule; reading only has_partial
+    # (one partial subtracted) would see 7 stale requests and switch rules.
+    def run(partials):
+        clk = _Clock()
+        d = PrefillDelayer(
+            dp_size=1,
+            cpu_group=None,
+            max_num_batched_tokens=MNBT,
+            clock=clk,
+            admit_policy="adaptive",
+        )
+        for _ in range(3000):
+            dec = d.should_allow_prefill(
+                prefillable=True,
+                pending_tokens=MNBT,
+                running_decode_batch=100,
+                has_partial=True,
+                waiting_requests=8,
+                admittable_requests=8,
+                partial_requests=partials,
+                prefill_budget=MNBT,
+            )
+            if dec.allow:
+                d.notify_prefill_executed(MNBT)
+                clk.t += 0.08
+            else:
+                clk.t += 0.02
+        return d
+
+    fixed = run(8)
+    assert fixed._stat_fire_backlog == 0
+    assert fixed._stat_fire_adaptive > 0
+    one = run(None)
+    assert one._stat_fire_backlog > 0
 
 
 def test_threshold_counts_waiting_and_decoding():
