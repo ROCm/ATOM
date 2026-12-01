@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from atom.models.glm52.mono.kernels.geometry import BLOCKS
 from atom.models.glm52.mono.kernels.geometry_config import (
     EPS,
     GLM5_AGENTX_BATCHES,
@@ -22,11 +21,7 @@ from atom.models.glm52.mono.kernels.geometry_config import (
 from atom.models.glm52.mono.kernels.layout import INDEX_SEG, index_cp_world
 from atom.models.utils import is_neox_rope_style
 from atom.mono.plan.shard import Shard
-from atom.mono.runtime.deployment import (
-    common_refusals,
-    first_refusal,
-    persistent_kernel_refusals,
-)
+from atom.mono.runtime.deployment import common_refusals, first_refusal
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 
@@ -34,8 +29,11 @@ from atom.utils import envs
 Q_HEADS = 64
 EXPERT_INTER = 2048  # moe_intermediate_size
 
-# the TP sizes the kernels are built for
-SUPPORTED_TP = (4,)
+# the TP sizes the kernels are built for: the kernel's reference shard is TP8
+# (``GLM5_CONFIG``, 8 heads / 256 intermediate) and TP4 is ``glm5_tp_config(4)``
+SUPPORTED_TP = (4, 8)
+# the TP size the fused indexer serves: ``Glm5TP4MonoKernel`` refuses any other
+FUSED_INDEXER_TP = 4
 # the batches a build covers, and the batches a step is routed at: only one and
 # two were measured faster than the production path, so only they are served
 GRAPH_BATCHES = GLM5_GRAPH_BATCHES
@@ -236,6 +234,17 @@ def model_geometry_refusal(hf_config, shard, tp_size: int) -> str | None:
     return None
 
 
+def _is_gfx950() -> bool:
+    """True on gfx950, and on no device at all -- a contract check builds
+    compile-only and never binds one, as ``deployment._cu_count`` does."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return True
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    return arch.startswith("gfx950")
+
+
 def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot use GLM-5.2 mono, or None."""
     hf = atom_config.hf_config
@@ -252,16 +261,18 @@ def config_refusal(atom_config) -> str | None:
     )
     checks = [(envs.ATOM_MONO_ENABLE, "switched off")]
     checks += common_refusals(
-        atom_config, Dims, SUPPORTED_TP, piecewise_cudagraph_required=False
-    )
-    checks += persistent_kernel_refusals(atom_config, BLOCKS)
-    checks += [
+        atom_config, Dims, SUPPORTED_TP, refuse_tr_hybrid=False
+    ) + [
         (geometry is not None, "native geometry"),
         (getattr(hf, "model_type", None) == "glm_moe_dsa", "model type"),
         (not atom_config.enable_dp_attention, "DP attention"),
         (not is_plugin_mode(), "plugin mode"),
         (not envs.ATOM_USE_TRITON_MLA_SHUFFLE_KV, "shuffled MLA cache"),
         (envs.ATOM_MLA_PAGE_SIZE == 1, "segmented MLA cache"),
+        # the kernel is built for gfx950's 163,840 B LDS budget and the runner
+        # always asks for native FP4 MFMA; another arch would be admitted here
+        # and fail at compile/launch instead of falling back
+        (_is_gfx950(), "not gfx950"),
     ]
     if geometry is not None:
         why = model_geometry_refusal(hf, geometry, tp_size)
@@ -363,8 +374,9 @@ def indexer_cp_refusal(atom_config) -> str | None:
       ``index_cp_world(npes, samples, index_max_seq)``, which is the TP size
       except for TP8's single-query medium contexts. A group of one is not
       context parallelism, so TP1 is refused by name rather than silently
-      building a CP kernel that shards nothing. (``SUPPORTED_TP`` is ``(4,)``
-      today, so this is a guard against a future TP, not a live case.)
+      building a CP kernel that shards nothing. (The runner turns the fused
+      indexer on at ``FUSED_INDEXER_TP`` only, so this is a guard against a
+      future TP, not a live case.)
     - **``index_max_seq`` a positive multiple of 64 that accommodates every
       query.** The multiple-of-64 half is checked here against
       ``FUSED_INDEX_MAX_SEQ``; the "accommodates every query" half is already

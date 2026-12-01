@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .images import NO_FILES_API
 from .reasoning import ReasoningChannel
 from .sse import event_frame
 from .tool_parser import ToolCallStreamParser
@@ -57,11 +58,151 @@ class AnthropicMessagesRequest(BaseModel):
     tools: list[dict] | None = None
     tool_choice: Any | None = None
     metadata: dict | None = None
+    output_config: dict | None = None
     thinking: dict | None = None  # {"type":"enabled","budget_tokens":N}
     kv_transfer_params: dict | None = None  # PD handoff metadata, as on chat
 
 
 # ── Format Conversion ──────────────────────────────────────────────────
+
+
+def _block_field(block: dict, key: str) -> Any:
+    """A field the Anthropic spec requires on this block type. A missing one is
+    the client's error (HTTP 400), not a ``KeyError``."""
+    value = block.get(key)
+    if value is None:
+        raise ValueError(f"{block.get('type')} block requires '{key}'")
+    return value
+
+
+_IMAGES_NOT_HERE = "images are allowed in user messages and tool results only, not in "
+
+
+def _has_image(blocks: Any) -> bool:
+    return isinstance(blocks, list) and any(
+        isinstance(block, dict) and block.get("type") == "image" for block in blocks
+    )
+
+
+def _parts(blocks: list) -> list[dict]:
+    """Text and image blocks as chat content parts, in their order."""
+    parts = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            parts.append({"type": "text", "text": _block_field(block, "text")})
+        elif block.get("type") == "image":
+            parts.append(_image_part(block))
+    return parts
+
+
+def _image_part(block: dict) -> dict:
+    """An ``image`` block as the chat ``image_url`` part; the server checks it
+    with every other image (``images.check_chat_images``)."""
+    source = block.get("source")
+    kind = source.get("type") if isinstance(source, dict) else None
+    if kind == "base64":
+        media_type, data = source.get("media_type"), source.get("data")
+        if not isinstance(media_type, str) or not isinstance(data, str):
+            raise ValueError("a base64 image source requires media_type and data")
+        url = f"data:{media_type};base64,{data}"
+    elif kind == "url":
+        url = source.get("url")
+    elif kind == "file":
+        raise ValueError(NO_FILES_API)
+    else:
+        raise ValueError("an image block needs a base64 or url source")
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _system_text(content: Any, where: str) -> str:
+    """A system prompt, string or text blocks, as the string a template takes."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    if _has_image(content):
+        raise ValueError(_IMAGES_NOT_HERE + where)
+    text_parts = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "text":
+            text = _block_field(b, "text")
+            if text.startswith("x-anthropic-billing-header"):
+                continue
+            text_parts.append(text)
+    return "\n".join(text_parts)
+
+
+def anthropic_context_length_message(
+    prompt_tokens: int, max_tokens: int, limit: int
+) -> str:
+    """An over-long request in the Anthropic API's wording, which Claude Code
+    reads: the first form makes it compact the conversation, the second retry
+    with a smaller ``max_tokens``."""
+    if prompt_tokens >= limit:
+        return f"prompt is too long: {prompt_tokens} tokens > {limit - 1} maximum"
+    return (
+        f"input length and `max_tokens` exceed context limit: {prompt_tokens} + "
+        f"{max_tokens} > {limit}, decrease input length or `max_tokens` and try again"
+    )
+
+
+def fold_mid_system(messages: list[dict]) -> list[dict]:
+    """System messages after the conversation has started, moved into user
+    turns: what Claude Code itself falls back to, for a template that cannot
+    take them (``template_takes_mid_system``).
+
+    Each joins the next user message when one follows (past any tool results,
+    which must stay right after the call they answer), else the user message
+    right before it, else becomes a user message of its own. The next one is
+    preferred because joining the previous one would, for a reminder between
+    an assistant reply and the next user turn, leave two user turns in a row.
+    """
+    result: list[dict] = []
+    pending: list[str] = []
+
+    def flush_back() -> None:
+        if result and result[-1]["role"] == "user":
+            last = result[-1]
+            result[-1] = {
+                **last,
+                "content": _with_text(last["content"], pending, before=False),
+            }
+        else:
+            result.append({"role": "user", "content": "\n\n".join(pending)})
+        pending.clear()
+
+    started = False
+    for message in messages:
+        role = message["role"]
+        if role == "system" and started:
+            pending.append(message["content"])
+            continue
+        started = started or role != "system"
+        if pending and role == "user":
+            message = {
+                **message,
+                "content": _with_text(message["content"], pending, before=True),
+            }
+            pending.clear()
+        elif pending and role != "tool":
+            flush_back()
+        result.append(message)
+    if pending:
+        flush_back()
+    return result
+
+
+def _with_text(content: Any, texts: list[str], *, before: bool) -> Any:
+    """``content`` (a string or chat parts) with ``texts`` added as text."""
+    if isinstance(content, list):
+        parts = [{"type": "text", "text": text} for text in texts]
+        return [*parts, *content] if before else [*content, *parts]
+    joined = "\n\n".join(texts)
+    if not content:
+        return joined
+    return f"{joined}\n\n{content}" if before else f"{content}\n\n{joined}"
 
 
 def anthropic_to_openai_messages(
@@ -73,18 +214,9 @@ def anthropic_to_openai_messages(
 
     # System message
     if system:
-        if isinstance(system, str):
-            result.append({"role": "system", "content": system})
-        elif isinstance(system, list):
-            text_parts = []
-            for b in system:
-                if b.get("type") == "text":
-                    text = b["text"]
-                    if text.startswith("x-anthropic-billing-header"):
-                        continue
-                    text_parts.append(text)
-            if text_parts:
-                result.append({"role": "system", "content": "\n".join(text_parts)})
+        text = _system_text(system, "the system prompt")
+        if text:
+            result.append({"role": "system", "content": text})
 
     for msg in messages:
         role = msg.role
@@ -94,13 +226,15 @@ def anthropic_to_openai_messages(
             if isinstance(content, str):
                 result.append({"role": "assistant", "content": content})
             elif isinstance(content, list):
+                if _has_image(content):
+                    raise ValueError(_IMAGES_NOT_HERE + "assistant messages")
                 text_parts = []
                 reasoning_parts = []
                 tool_calls = []
                 for block in content:
                     if isinstance(block, dict):
                         if block.get("type") == "text":
-                            text_parts.append(block["text"])
+                            text_parts.append(_block_field(block, "text"))
                         elif block.get("type") == "thinking":
                             thinking = block.get("thinking")
                             if isinstance(thinking, str) and thinking:
@@ -108,11 +242,13 @@ def anthropic_to_openai_messages(
                         elif block.get("type") == "tool_use":
                             tool_calls.append(
                                 {
-                                    "id": block["id"],
+                                    "id": _block_field(block, "id"),
                                     "type": "function",
                                     "function": {
-                                        "name": block["name"],
-                                        "arguments": json.dumps(block.get("input", {})),
+                                        "name": block.get("name"),
+                                        "arguments": json.dumps(
+                                            block.get("input", {}), ensure_ascii=False
+                                        ),
                                     },
                                 }
                             )
@@ -132,10 +268,12 @@ def anthropic_to_openai_messages(
                 for block in content:
                     if isinstance(block, dict):
                         if block.get("type") == "text":
-                            text_parts.append(block["text"])
+                            text_parts.append(_block_field(block, "text"))
                         elif block.get("type") == "tool_result":
                             tool_content = block.get("content", "")
-                            if isinstance(tool_content, list):
+                            if _has_image(tool_content):
+                                tool_content = _parts(tool_content)
+                            elif isinstance(tool_content, list):
                                 tool_content = "\n".join(
                                     b.get("text", "")
                                     for b in tool_content
@@ -144,15 +282,34 @@ def anthropic_to_openai_messages(
                             tool_results.append(
                                 {
                                     "role": "tool",
-                                    "tool_call_id": block["tool_use_id"],
-                                    "content": str(tool_content),
+                                    "tool_call_id": _block_field(block, "tool_use_id"),
+                                    "content": (
+                                        tool_content
+                                        if isinstance(tool_content, list)
+                                        else str(tool_content)
+                                    ),
                                 }
                             )
-                if text_parts:
-                    result.append({"role": "user", "content": "\n".join(text_parts)})
+                # Tool results first: they answer the call just before them,
+                # and Anthropic puts them first in the message too. Text after
+                # them (Claude Code adds reminders there) went first, leaving
+                # a user turn between a tool call and its result.
                 result.extend(tool_results)
+                if _has_image(content):
+                    result.append({"role": "user", "content": _parts(content)})
+                elif text_parts:
+                    result.append({"role": "user", "content": "\n".join(text_parts)})
+        elif role == "system":
+            # Mid-conversation system messages (Claude Code sends reminders
+            # this way). str() of a block list put its Python repr in the prompt.
+            text = _system_text(content, "system messages")
+            if text:
+                result.append({"role": "system", "content": text})
         else:
-            result.append({"role": role, "content": str(content) if content else ""})
+            raise ValueError(
+                f'Unexpected role "{role}": messages take "user", "assistant" '
+                f'and "system"'
+            )
 
     return result
 
@@ -209,15 +366,21 @@ def read_whole_blocks(
     tools: list | None = None,
     *,
     suppress_calls: bool = False,
+    stopped: bool,
 ) -> list:
     """One complete output as ordered events, reasoning included.
 
-    The streaming branch's own loop over a single chunk: the reasoning filter
-    first, the tool parser on the content segments it yields. `split()`
+    The streaming branch's own loop over the whole output: the reasoning
+    filter first, the tool parser on the content segments it yields. `split()`
     returns `(reasoning, content)` and loses the interleaving at that line, so
     blocks rebuilt from the pair put a whole answer in one block ahead of a
     `thinking` that belonged in the middle of it -- two blocks where streaming
     sent three, for the same generation.
+
+    Adjacent reasoning segments are one event. The filter splits a chain of
+    thought wherever it drops framing inside it, and each event becomes a
+    `thinking` block or a Responses reasoning item, while streaming sends the
+    same run as one. ``stopped`` is as for `ReasoningFilter.flush`.
 
     Not Anthropic-specific except that Anthropic is the only endpoint whose
     wire format has an order to lose; the chat path's fields are flat.
@@ -227,13 +390,19 @@ def read_whole_blocks(
         tools=tools, parser_cls=parser_cls, suppress_calls=suppress_calls
     )
     out: list = []
-    for field, segment in reader.process(text) + reader.flush():
+    thought: list[str] = []
+    for field, segment in reader.read_whole_events(text, stopped=stopped):
         if not segment:
             continue
         if field == "reasoning_content":
-            out.append(("reasoning", segment))
-        else:
-            out.extend(engine.process(segment))
+            thought.append(segment)
+            continue
+        if thought:
+            out.append(("reasoning", "".join(thought)))
+            thought = []
+        out.extend(engine.process(segment))
+    if thought:
+        out.append(("reasoning", "".join(thought)))
     out.extend(engine.flush())
     return out
 

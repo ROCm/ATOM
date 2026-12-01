@@ -2,6 +2,7 @@
 # Tests for atom/model_engine/scheduler.py — public API only
 
 
+import itertools
 import logging
 import time
 from collections import deque
@@ -11,13 +12,21 @@ from unittest import mock
 import numpy as np
 import pytest
 from conftest import MockConfig
+from test_state_checkpoint import ckpt_config, make_scheduler, stateful_seq
 
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     SaveOperationId,
 )
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
+from atom.model_engine.prefill_delayer import (
+    PrefillDecision,
+    PrefillDelayer,
+    PrefillProbe,
+)
 from atom.model_engine.scheduler import (
     ScheduledBatch,
     ScheduledBatchOutput,
@@ -27,7 +36,28 @@ from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
 
 
-class _OffloadMixinStub(OffloadSchedulerMixin):
+class _ConnectorStub(KVConnectorSchedulerBase):
+    """Concrete shared interface with no retained resources."""
+
+    def get_num_new_matched_tokens(self, seq):
+        return 0, False
+
+    def update_state_after_alloc(self, seq): ...
+    def build_connector_meta(self):
+        return None
+
+    def request_finished(self, seq): ...
+    def send_finished(self, req_id): ...
+    def source_blocks_released(self, seq): ...
+    def should_defer_free(self, seq):
+        return False
+
+
+class _ConnectorNamespace(SimpleNamespace, _ConnectorStub):
+    """A partial test double with the shared scheduler capability defaults."""
+
+
+class _OffloadMixinStub(OffloadSchedulerMixin, _ConnectorStub):
     """Concrete `OffloadSchedulerMixin` for scheduler tests.
 
     `OffloadSchedulerMixin` declares the seven save/load lifecycle methods
@@ -392,6 +422,21 @@ class TestScheduleTicksTheWindow:
         assert sched.engine_stats.num_prompt_tokens == 4
 
 
+class TestGroupPrefillTick:
+    """An idle DP rank dummy-prefills beside a peer's prefill only when the
+    runners recorded prefill token graphs, whatever ATOM_TOKEN_GRAPH_SIZES
+    says: a backend without `supports_token_graph` records none, and its
+    dummy prefill would have no bucket to run on."""
+
+    @pytest.mark.parametrize("recorded", [False, True])
+    def test_follows_recorded_graphs_not_the_env(self, monkeypatch, recorded):
+        monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,512")
+        sched = Scheduler(MockConfig(), prefill_token_graphs=recorded)
+        sched.set_prefill_delayer(SimpleNamespace(is_local=False))
+        decision = PrefillDecision(allow=True, prefillable_ranks=1)
+        assert sched._group_prefill_tick(decision) is recorded
+
+
 # ── add / extend / query ───────────────────────────────────────────────────
 
 
@@ -432,18 +477,21 @@ class TestSchedule:
         seq = SimpleNamespace(
             id=96,
             status=SequenceStatus.ABORTED,
+            offload_loaded=False,
+            offload_load_failed=False,
             _counted_as_inflight_load=True,
         )
         sched = Scheduler.__new__(Scheduler)
+        sched._early_load = EarlyLoadState()
         sched._rejected = []
         sched._inflight_prefix_wait = {}
         sched.deferred_free_blocks = {}
         sched.finished_recving_kv_req_ids = []
         sched.failed_recving_kv_req_ids = []
         sched._num_parked_remote_kv = 1
-        sched.kv_connector = SimpleNamespace(is_offload=False)
+        sched.kv_connector = _ConnectorNamespace(is_offload=False)
 
-        sched._reject_aborted_waiting(seq)
+        sched._finish_rejected_waiting(seq)
 
         assert sched.deferred_free_blocks == {seq.id: seq}
         assert sched._num_parked_remote_kv == 1
@@ -460,7 +508,7 @@ class TestSchedule:
                 num_kvcache_blocks=100,
             )
         )
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=False,
             is_offload=False,
             build_connector_meta=lambda: None,
@@ -518,6 +566,8 @@ class TestSchedule:
         seq = SimpleNamespace(
             id=97,
             status=SequenceStatus.ABORTED,
+            offload_loaded=False,
+            offload_load_failed=False,
             block_table=[1],
             has_per_req_cache=False,
             _counted_as_inflight_load=True,
@@ -561,6 +611,8 @@ class TestSchedule:
                 events.append(("source_blocks_released", value.id))
 
         sched = Scheduler.__new__(Scheduler)
+
+        sched._early_load = EarlyLoadState()
         sched.waiting = deque()
         sched.running = deque()
         sched._rejected = []
@@ -573,7 +625,7 @@ class TestSchedule:
         sched.block_manager = SimpleNamespace(
             deallocate=lambda value: events.append(("deallocate", value.id))
         )
-        sched._reject_aborted_waiting(seq)
+        sched._finish_rejected_waiting(seq)
 
         assert sched.deferred_free_blocks == {seq.id: seq}
         assert seq._awaiting_aborted_load_cleanup is True
@@ -702,6 +754,58 @@ class TestSchedule:
         # 200 - 128 = 72 for seq 2, floored to 64; the freed 8 stays unspent.
         assert list(batch.num_scheduled_tokens) == [128, 64]
         assert batch.total_tokens_num_prefill == 192
+
+    def test_prefill_completed_is_set_with_the_last_chunk(self, seq_factory):
+        """The DP router reads it to tell a prefix that exists (the last chunk
+        has completed its forward) from one that never
+        will."""
+        sched = Scheduler(
+            MockConfig(
+                max_num_batched_tokens=6,
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                enable_chunked_prefill=True,
+            )
+        )
+        seq = seq_factory(list(range(10)))
+        sched.add(seq)
+        assert seq.prefill_completed is False
+
+        batch1, _ = sched.schedule()
+        assert batch1.total_tokens_num_prefill == 6
+        assert seq.prefill_completed is False  # a middle chunk
+        sched.postprocess(
+            list(sched.running),
+            ScheduledBatchOutput(
+                req_ids=[],
+                token_ids=[],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+            batch=batch1,
+        )
+        batch2, _ = sched.schedule()  # dispatch alone is not completion
+        assert seq.prefill_completed is False
+        sched.postprocess(
+            list(sched.running),
+            ScheduledBatchOutput(
+                req_ids=[],
+                token_ids=[],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+            batch=batch2,
+        )
+        assert seq.prefill_completed is True
+
+        # A preempted request keeps it: the prefix it hashed is still the
+        # prefix the rank holds, whatever its next admission does.
+        sched.running.remove(seq) if seq in sched.running else None
+        sched.running.append(seq)
+        assert sched.preempt(seq)
+        assert seq.prefill_completed is True
 
     def test_chunked_prefill_splits_prompt_across_steps(self, seq_factory):
         sched = Scheduler(
@@ -970,16 +1074,278 @@ class TestSchedule:
 
     def test_ready_remote_kv_waiter_is_promoted_ahead_of_fresh_head(self):
         sched = Scheduler.__new__(Scheduler)
+        sched._early_load = EarlyLoadState()
         fresh = SimpleNamespace(id=1, status=SequenceStatus.WAITING)
         ready = SimpleNamespace(id=2, status=SequenceStatus.WAITING_FOR_REMOTE_KVS)
         blocked = SimpleNamespace(id=3, status=SequenceStatus.WAITING_FOR_REMOTE_KVS)
         sched.waiting = deque([fresh, ready, blocked])
         sched.finished_recving_kv_req_ids = ["2"]
         sched.failed_recving_kv_req_ids = []
+        sched.kv_connector = None  # P/D: resolved at admission
 
-        sched._promote_ready_remote_kv_requests()
+        sched._prioritize_ready_remote_kv_requests()
 
         assert [seq.id for seq in sched.waiting] == [2, 1, 3]
+
+    @pytest.mark.parametrize("failed", [False, True])
+    def test_settled_offload_resume_precedes_a_preempted_head(self, failed):
+        sched = self._offload_sched(3)
+        preempted = Sequence(list(range(16)), 16)
+        assert sched.block_manager.allocate(preempted)
+        resume = self._settled_resume(sched, 100, failed=failed)
+        preempted.num_cached_tokens = 16
+        preempted.status = SequenceStatus.RUNNING
+        preempted.append_token(77)
+        sched.waiting.append(resume)
+
+        # The finished id has already been consumed. A decode now needs a
+        # second block, preempts, and returns behind the allocated resume.
+        assert not sched.block_manager._has_page_units(
+            sched.block_manager.append_blocks_needed(preempted, 1, 0)
+        )
+        assert sched.preempt(preempted)
+        assert list(sched.waiting) == [resume, preempted]
+        assert sched.block_manager.can_allocate(preempted) < 0
+        assert not sched.finished_recving_kv_req_ids
+
+        batch, _ = sched.schedule()
+
+        assert list(batch.req_ids) == [resume.id]
+        assert list(batch.num_scheduled_tokens) == [16]
+        assert resume in sched.running
+        assert preempted in sched.waiting
+        assert sched._num_parked_remote_kv == 0
+
+    @staticmethod
+    def _offload_sched(num_blocks):
+        sched = Scheduler(
+            MockConfig(
+                max_num_seqs=4,
+                max_num_batched_tokens=32,
+                num_kvcache_blocks=num_blocks,
+                kv_cache_block_size=16,
+            )
+        )
+
+        class _Connector(_OffloadMixinStub):
+            _do_load = False
+
+            def get_num_new_matched_tokens(self, seq):
+                return 0, False
+
+            def build_connector_meta(self):
+                return None
+
+            def update_state_after_alloc(self, seq): ...
+
+        sched.kv_connector = _Connector()
+        return sched
+
+    @staticmethod
+    def _settled_resume(sched, first_token, failed=False):
+        """A two-block request whose offload load already settled: it keeps its
+        blocks and is not in flight any more."""
+        seq = Sequence(
+            list(range(first_token, first_token + 32)),
+            16,
+            SamplingParams(max_tokens=2),
+        )
+        assert sched.block_manager.allocate(seq)
+        seq.status = SequenceStatus.WAITING
+        seq.num_cached_tokens = 16
+        seq.offload_loaded = not failed
+        seq.offload_load_failed = failed
+        sched._count_inflight_load(seq)
+        return seq
+
+    @staticmethod
+    def _in_flight_load(sched, first_token, blocks=True):
+        seq = Sequence(
+            list(range(first_token, first_token + 32)),
+            16,
+            SamplingParams(max_tokens=2),
+        )
+        if blocks:
+            assert sched.block_manager.allocate(seq)
+        seq.num_cached_tokens = 16
+        seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched._count_inflight_load(seq)
+        return seq
+
+    def test_preempted_head_queues_behind_settled_resumes_and_all_finish(self):
+        """Over many ticks: two settled resumes hold four of five blocks and a
+        decode preempts. The victim queues behind both, in their order, and the
+        pool drains: resumes first, then the victim. At the head instead it
+        cannot allocate, admission stops there every tick, and the resumes that
+        would free its blocks never run."""
+        sched = self._offload_sched(5)
+        first = self._settled_resume(sched, 100)
+        second = self._settled_resume(sched, 200)
+        victim = Sequence(list(range(16)), 16, SamplingParams(max_tokens=2))
+        assert sched.block_manager.allocate(victim)
+        victim.status = SequenceStatus.RUNNING
+        victim.num_cached_tokens = 16
+        victim.append_token(77)
+        sched.running.append(victim)
+        sched.waiting.extend([first, second])
+        assert not sched.block_manager._has_page_units(
+            sched.block_manager.append_blocks_needed(victim, 1, 0)
+        )
+        sched.running.remove(victim)
+        assert sched.preempt(victim)
+        assert list(sched.waiting) == [first, second, victim]
+
+        admitted = []
+        for _ in range(30):
+            out = sched.schedule()
+            if out is not None:
+                batch, _ = out
+                admitted.extend(r for r in batch.req_ids if r not in admitted)
+                _step(sched, batch, batch.req_ids)
+            if not sched.waiting and not sched.running:
+                break
+
+        assert admitted == [first.id, second.id, victim.id]
+        for seq in (first, second, victim):
+            assert seq.status == SequenceStatus.FINISHED
+        assert sched._num_parked_remote_kv == 0
+
+    def test_preempt_queues_behind_the_resume_past_an_in_flight_load(self):
+        """An in-flight load at the head is skipped by admission, so it does not
+        count as ahead: the victim still goes behind the resume after it."""
+        sched = self._offload_sched(5)
+        in_flight = self._in_flight_load(sched, 300, blocks=False)
+        resume = self._settled_resume(sched, 100)
+        victim = Sequence(list(range(17)), 16, SamplingParams(max_tokens=2))
+        victim.status = SequenceStatus.RUNNING
+        sched.waiting.extend([in_flight, resume])
+
+        assert sched.preempt(victim)
+        assert list(sched.waiting) == [in_flight, resume, victim]
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids) == [resume.id]
+
+    def test_preempt_goes_in_front_of_in_flight_loads_with_no_resume_behind_them(self):
+        """With no settled resume behind them, in-flight loads (which admission
+        skips) are not ahead of the victim: it stays inside the first entries the
+        head-prefill probe reads, however many loads are in flight."""
+        sched = self._offload_sched(12)
+        loads = [self._in_flight_load(sched, 300 + 20 * i) for i in range(5)]
+        victim = Sequence(list(range(17)), 16, SamplingParams(max_tokens=2))
+        victim.status = SequenceStatus.RUNNING
+        sched.waiting.extend(loads)
+
+        assert sched.preempt(victim)
+        assert list(sched.waiting) == [victim, *loads]
+        assert sched._can_admit_head_prefill()
+
+    def test_preempt_goes_behind_the_last_resume_of_the_leading_run(self):
+        sched = self._offload_sched(12)
+        first = self._in_flight_load(sched, 300)
+        resume = self._settled_resume(sched, 100)
+        second = self._in_flight_load(sched, 400)
+        fresh = Sequence(list(range(500, 508)), 16)
+        victim = Sequence(list(range(17)), 16, SamplingParams(max_tokens=2))
+        victim.status = SequenceStatus.RUNNING
+        sched.waiting.extend([first, resume, second, fresh])
+
+        assert sched.preempt(victim)
+        assert list(sched.waiting) == [first, resume, victim, second, fresh]
+
+    def test_a_reload_in_flight_is_not_a_settled_resume_for_placement(self):
+        """A request parked again for a second load keeps the flags and blocks of
+        its first one; only its status says it is in flight. It must not count as
+        a settled resume when placing a victim."""
+        sched = self._offload_sched(12)
+        reloads = []
+        for i in range(4):
+            seq = self._in_flight_load(sched, 300 + 20 * i)
+            seq.offload_loaded = True  # left by the earlier load
+            assert sched._is_offload_prefill_resume(seq)
+            reloads.append(seq)
+        victim = Sequence(list(range(17)), 16, SamplingParams(max_tokens=2))
+        victim.status = SequenceStatus.RUNNING
+        sched.waiting.extend(reloads)
+
+        assert sched.preempt(victim)
+        assert list(sched.waiting) == [victim, *reloads]
+        assert sched._can_admit_head_prefill()
+
+    def test_parked_partial_prefills_queue_behind_a_settled_resume(self):
+        """Four partial prefills parked for their loads must not push a settled
+        resume out of the window `_can_admit_head_prefill` reads: event-free ticks
+        never re-rank, so the probe has to see it on every later tick too."""
+        sched = self._offload_sched(12)
+        sched.kv_connector.should_park_partial_prefill_for_load = lambda seq: True
+        resume = self._settled_resume(sched, 100)
+        sched.waiting.append(resume)
+        partials = []
+        for i in range(4):
+            seq = Sequence(list(range(300 + 20 * i, 316 + 20 * i)), 16)
+            seq.status = SequenceStatus.RUNNING
+            partials.append(seq)
+        sched.running.extend(partials)
+
+        sched._park_ready_offload_partial_prefills()
+
+        assert list(sched.waiting) == [resume, *partials]
+        for _ in range(2):  # event-free ticks leave the order alone
+            sched._prioritize_ready_remote_kv_requests()
+            assert next(iter(sched.waiting)) is resume
+            assert sched._can_admit_head_prefill()
+
+    def test_an_idle_tick_leaves_the_waiting_queue_alone(self):
+        """Without a finished or failed id nothing is scanned, however long the
+        queue: a settled resume is promoted once, when its load ends, and
+        `preempt` and parking, which both queue behind it, keep it in front
+        afterwards. Ready loads keep arrival order ahead of everyone else."""
+        sched = self._offload_sched(8)
+        early = self._settled_resume(sched, 100)
+        late = self._in_flight_load(sched, 200)
+        fresh = [Sequence(list(range(i, i + 8)), 16) for i in (400, 500)]
+        sched.waiting.extend([fresh[0], early, fresh[1], late])
+
+        with mock.patch.object(
+            sched,
+            "_is_offload_prefill_resume",
+            wraps=sched._is_offload_prefill_resume,
+        ) as scan:
+            sched._prioritize_ready_remote_kv_requests()
+            assert scan.call_count == 0
+            assert list(sched.waiting) == [fresh[0], early, fresh[1], late]
+
+            sched.finished_recving_kv_req_ids.append(late.id)
+            sched._prioritize_ready_remote_kv_requests()
+            assert scan.call_count == 4
+
+        assert list(sched.waiting) == [early, late, fresh[0], fresh[1]]
+        assert late.status == SequenceStatus.WAITING and late.offload_loaded
+
+    def test_failed_load_without_blocks_does_not_jump_a_resume(self):
+        sched = self._offload_sched(8)
+        resume = self._settled_resume(sched, 100)
+        lost = self._in_flight_load(sched, 200, blocks=False)
+        fresh = Sequence(list(range(400, 408)), 16)
+        sched.waiting.extend([lost, fresh, resume])
+        sched.failed_recving_kv_req_ids.append(lost.id)
+
+        sched._prioritize_ready_remote_kv_requests()
+
+        assert lost.status == SequenceStatus.WAITING and lost.offload_load_failed
+        assert list(sched.waiting) == [resume, lost, fresh]
+
+    def test_a_failed_load_alone_opens_the_promotion(self):
+        sched = self._offload_sched(8)
+        fresh = Sequence(list(range(400, 408)), 16)
+        failed = self._in_flight_load(sched, 200)
+        sched.waiting.extend([fresh, failed])
+        sched.failed_recving_kv_req_ids.append(failed.id)
+        assert not sched.finished_recving_kv_req_ids
+
+        sched._prioritize_ready_remote_kv_requests()
+
+        assert failed.offload_load_failed
+        assert list(sched.waiting) == [failed, fresh]
 
     def test_offload_parked_count_released_only_after_resume(self, seq_factory):
         sched = Scheduler(
@@ -989,7 +1355,7 @@ class TestSchedule:
                 num_kvcache_blocks=100,
             )
         )
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_offload=True,
             build_connector_meta=lambda: None,
         )
@@ -1002,7 +1368,12 @@ class TestSchedule:
         sched._count_inflight_load(seq)
         sched.finished_recving_kv_req_ids.append(seq.id)
 
-        assert sched._resolve_waiting_remote_kv(seq, deque()) is False
+        sched._resolve_offload_load(seq)
+        # Handed back to admission as a resume at the load's end, still
+        # counted as parked until it is admitted.
+        assert seq.status == SequenceStatus.WAITING and seq.offload_loaded
+        assert sched._is_offload_prefill_resume(seq)
+        assert seq.num_cached_tokens == 4
         assert sched._num_parked_remote_kv == 1
         sched.waiting.append(seq)
 
@@ -1028,6 +1399,43 @@ class TestSchedule:
         assert failed.block_table == [0]
         assert sched._num_parked_remote_kv == 0
 
+    def test_a_retreated_joint_resumes_on_its_existing_blocks(self, seq_factory):
+        sched = Scheduler(
+            MockConfig(
+                max_num_seqs=2,
+                max_num_batched_tokens=64,
+                num_kvcache_blocks=100,
+            )
+        )
+        sched.kv_connector = _ConnectorNamespace(
+            is_offload=True,
+            build_connector_meta=lambda: None,
+        )
+        seq = seq_factory(list(range(32)))
+        seq.num_cached_tokens = 8
+        seq.block_table = [7, 8]
+        seq.offload_joint.boundary_tokens = 256
+        seq.offload_joint.load_hash = 99
+
+        def retreat(retreated):
+            retreated.num_cached_tokens = 16
+            retreated.offload_joint.load_hash = -1
+            retreated.offload_joint.reset_joint()
+            return True
+
+        sched.block_manager.retreat_joint_to_hbm = retreat
+        sched._park_for_remote_load(seq, deque())
+        sched.failed_recving_kv_req_ids.append(seq.id)
+        sched.waiting.append(seq)
+
+        sched.schedule()
+
+        assert seq.offload_load_failed is True
+        assert seq.block_table == [7, 8]
+        assert seq.num_cached_tokens == 16
+        assert seq in sched.running
+        assert sched._num_parked_remote_kv == 0
+
     def test_a_resumed_offload_prefill_reports_the_hit_the_load_gave_it(
         self, seq_factory
     ):
@@ -1049,7 +1457,7 @@ class TestSchedule:
                 num_kvcache_blocks=100,
             )
         )
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_offload=True,
             build_connector_meta=lambda: None,
         )
@@ -1062,7 +1470,10 @@ class TestSchedule:
         sched._park_for_remote_load(seq, deque())
         sched._count_inflight_load(seq)
         sched.finished_recving_kv_req_ids.append(seq.id)
-        assert sched._resolve_waiting_remote_kv(seq, deque()) is False
+        sched._resolve_offload_load(seq)
+        assert seq.status == SequenceStatus.WAITING and seq.offload_loaded
+        assert sched._is_offload_prefill_resume(seq)
+        assert seq.num_cached_tokens == 6
         sched.waiting.append(seq)
 
         sched.schedule()
@@ -1072,11 +1483,13 @@ class TestSchedule:
         assert seq.prefix_cache_hit_tokens == 6
 
     def test_partial_prefill_ready_for_offload_load_moves_to_waiting(self):
-        class _Connector:
+        class _Connector(_ConnectorStub):
             def should_park_partial_prefill_for_load(self, seq):
                 return seq.id == 2
 
         sched = Scheduler.__new__(Scheduler)
+
+        sched._early_load = EarlyLoadState()
         sched.kv_connector = _Connector()
         sched.waiting = deque()
         sched._partial_prefill_count = 1
@@ -1182,6 +1595,50 @@ class TestWaitingNewTokenCount:
         sched.waiting = deque([normal, oversized])
         assert sched._waiting_new_token_count() == 8
 
+    def test_an_unschedulable_reject_takes_the_abort_teardown(
+        self, seq_factory, monkeypatch
+    ):
+        """A prompt over max_model_len leaves without running: the schedule
+        hands it to the abort teardown (`_finish_rejected_waiting`) with its own
+        reason."""
+        sched = self._sched()
+        calls = []
+        real = sched._finish_rejected_waiting
+        monkeypatch.setattr(
+            sched,
+            "_finish_rejected_waiting",
+            lambda seq, reason="aborted": (calls.append(reason), real(seq, reason)),
+        )
+        oversized = seq_factory(list(range(200)))  # > max_model_len=64
+        sched.add(oversized)
+        sched._lookup_detach_declined.add(oversized.id)
+        sched.schedule()
+        assert len(calls) == 1 and calls[0].startswith("unschedulable")
+        assert oversized.leave_reason == calls[0]
+        assert oversized in sched._rejected
+        assert oversized.id not in sched._lookup_detach_declined
+
+    def test_the_abort_teardown_tells_connectors_the_prefill_never_ran(
+        self, seq_factory
+    ):
+        sched = self._sched()
+        events = []
+
+        class _Connector(_ConnectorStub):
+            is_offload = True
+
+            def cancel_pending_load(self, seq):
+                events.append(("cancel", seq.id))
+
+            def request_finished(self, seq):
+                events.append(("finished", seq.id, seq.prefill_completed))
+
+        sched.kv_connector = _Connector()
+        seq = seq_factory(list(range(200)))
+        sched._finish_rejected_waiting(seq, reason="unschedulable: too long")
+        assert seq.leave_reason == "unschedulable: too long"
+        assert events == [("cancel", seq.id), ("finished", seq.id, False)]
+
     def test_saturates_at_cap(self, seq_factory):
         sched = Scheduler(
             MockConfig(
@@ -1245,6 +1702,694 @@ class TestPartialPrefillRemainingTokens:
         sched.running = deque([big])
         sched._partial_prefill_count = 1
         assert sched._partial_prefill_remaining_tokens() == 16  # capped
+
+
+_PREFIX = list(range(1, 37))  # 9 whole 4-token blocks
+
+
+def _probe_sched(**overrides):
+    config = {
+        "enable_prefix_caching": True,
+        "enable_chunked_prefill": True,
+        "kv_cache_block_size": 4,
+        "num_kvcache_blocks": 200,
+        "max_num_seqs": 8,
+        "max_num_batched_tokens": 32,
+        "max_model_len": 128,
+    }
+    config.update(overrides)
+    return Scheduler(MockConfig(**config))
+
+
+def _step(sched, batch, req_ids):
+    sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=list(req_ids),
+            token_ids=[(999,)] * len(req_ids),
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+        batch=batch,
+    )
+
+
+def _cache_prefix(sched, seq_factory):
+    """Prefill a prompt starting with `_PREFIX`; it stays running, decoding."""
+    seed = seq_factory(
+        _PREFIX + [500, 501, 502, 503], sampling_params=SamplingParams(max_tokens=64)
+    )
+    sched.add(seed)
+    for _ in range(8):
+        if seed in sched.running and not seed.is_partial_prefill:
+            return
+        batch, _ = sched.schedule()
+        _step(sched, batch, [seed.id])
+    assert seed in sched.running and not seed.is_partial_prefill
+
+
+def _count_fits(sched, monkeypatch):
+    calls = []
+    fit = sched.block_manager.can_allocate_memoized
+    monkeypatch.setattr(
+        sched.block_manager,
+        "can_allocate_memoized",
+        lambda seq, **kwargs: calls.append(seq) or fit(seq, **kwargs),
+    )
+    return calls
+
+
+def test_probe_scans_past_long_cached_prompts(seq_factory):
+    # Two 40-token prompts, each over the 32-token budget, with 4 uncached rows.
+    sched = _probe_sched()
+    _cache_prefix(sched, seq_factory)
+    for tail in ([600, 601, 602, 603], [700, 701, 702, 703]):
+        sched.add(seq_factory(_PREFIX + tail))
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        8,
+        2,
+        False,
+    )
+    batch, _ = sched.schedule()
+    assert batch.total_tokens_num_prefill == 8
+
+
+def test_probe_stops_once_the_budget_is_filled(seq_factory, monkeypatch):
+    sched = _probe_sched()
+    _cache_prefix(sched, seq_factory)
+    for i in range(3):  # 16 uncached rows each; two fill the budget
+        sched.add(seq_factory(_PREFIX + [600 + 16 * i + j for j in range(16)]))
+    fits = _count_fits(sched, monkeypatch)
+    # Scanning on would report the same; the stop saves the third fit.
+    assert sched._local_prefill_pending_work(
+        limits=sched._unreserved_prefill_limits
+    ) == (
+        True,
+        32,
+        2,
+        False,
+    )
+    assert len(fits) == 2
+    batch, _ = sched.schedule()
+    assert batch.total_tokens_num_prefill == 32
+
+
+def test_probe_stops_once_the_slots_are_used(seq_factory, monkeypatch):
+    sched = _probe_sched(max_num_seqs=2)  # the decoding seed takes one slot
+    _cache_prefix(sched, seq_factory)
+    for i in range(3):
+        sched.add(seq_factory(_PREFIX + [600 + 4 * i + j for j in range(4)]))
+    fits = _count_fits(sched, monkeypatch)
+    # Scanning on would report the same; the stop saves the other fits.
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        4,
+        1,
+        False,
+    )
+    assert len(fits) == 1
+    batch, _ = sched.schedule()
+    assert batch.total_tokens_num_prefill == 4
+
+
+class _LocalDelayer:
+    """A local coalescer that releases prefill every tick."""
+
+    is_local = True
+    max_queue_ms = None
+    ttft_max_ticks = 5
+    rank_prefill_costs = ()
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+        return PrefillDecision(allow=True, prefillable_ranks=1)
+
+
+def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
+    # A hybrid producer is prefilling a 200-token prompt; the consumer resends
+    # it with 8 more tokens, so admission defers it until the producer's
+    # prompt-end checkpoint. The probe must not count the consumer as fill.
+    sched = make_scheduler(
+        ckpt_config(
+            state_checkpoint_interval_tokens=-1,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            pool_entries={"state": 8},
+            long_prefill_token_threshold=16,
+        )
+    )
+    sched.set_prefill_delayer(_LocalDelayer())
+    producer = stateful_seq(list(range(3, 203)))
+    sched.add(producer)
+    batch, _ = sched.schedule()
+    _step(sched, batch, [])
+    assert producer.is_partial_prefill
+    consumer = stateful_seq(list(range(3, 203)) + list(range(900, 908)))
+    behind = stateful_seq(list(range(5000, 5020)))
+    sched.add(consumer)
+    sched.add(behind)
+
+    # The scan stops at the consumer: only the producer's next chunk counts,
+    # not a full budget. Admission still admits the request behind it.
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        16,
+        0,
+        False,
+    )
+    assert sched._inflight_prefix_wait == {}  # the probe starts no deadline
+    batch, _ = sched.schedule()
+    assert batch.num_scheduled_tokens[0] == 16
+    assert behind in sched.running
+    assert consumer not in sched.running
+    assert consumer.id in sched._inflight_prefix_wait
+
+
+class _RampDelayer(PrefillDelayer):
+    """A cross-DP delayer in its initial ramp that records what the scheduler
+    reports each tick and holds prefill: a PrefillDelayer whose __init__ is
+    not run, so the real `_ramp_full_chunk` reads what the scheduler passed."""
+
+    is_local = False
+    max_queue_ms = None
+    rank_prefill_costs = ()
+    prefill_ramp = True
+    ramp_active = True
+    target_fill = 0.5
+
+    def __init__(self):
+        self.reports = []
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+        # The real delayer's full-chunk decision over what the scheduler passed.
+        full = self.prefill_ramp and self._ramp_full_chunk(
+            prefillable,
+            kwargs["running_decode_batch"],
+            kwargs["free_slots"],
+            kwargs["probe"],
+            kwargs["prefill_budget"],
+        )
+        self.reports.append(
+            {
+                "prefillable": prefillable,
+                "pending_tokens": pending_tokens,
+                "full_chunk": full,
+                **kwargs,
+            }
+        )
+        return PrefillDecision(allow=False, prefillable_ranks=int(prefillable))
+
+
+class _ProtectingRampDelayer(_RampDelayer):
+    """In its decode-protection window (the decode interval a ramp FIRE arms):
+    the scheduler only checks prefill exists, as on main, and the ramp probes
+    its fill itself."""
+
+    def protects_decode(self, running_decode_batch):
+        return True
+
+
+class _LocalRampDelayer(_RampDelayer):
+    """DP 1: the local coalescer probes the queue."""
+
+    is_local = True
+    ttft_max_ticks = 5
+
+
+class TestInitialRampFullChunk:
+    """The ramp's full chunk: a fresh request waits for a free seq slot, and
+    admission's own probe of the resumable partials plus the waiting prompts
+    that fit the free seq slots reaches target_fill (0.5) of the 64-token
+    chunk, 32 tokens."""
+
+    def _sched(self):
+        return Scheduler(
+            MockConfig(num_kvcache_blocks=100, max_model_len=128, max_num_seqs=4)
+        )
+
+    def _report(self, sched, delayer):
+        sched.set_prefill_delayer(delayer)
+        sched.schedule()
+        return delayer.reports[-1]
+
+    def _partial(self, sched, seq_factory, tokens):
+        """A seq mid-chunked-prefill with ``tokens - 8`` tokens left."""
+        part = seq_factory(list(range(100, 100 + tokens)))
+        sched.add(part)
+        sched.schedule()
+        part.num_cached_tokens = 8
+        part.is_partial_prefill = True
+        sched._partial_prefill_count = 1
+        return part
+
+    def test_waiting_prompts_reach_target_fill(self, seq_factory):
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        sched.add(seq_factory(list(range(30, 50))))
+        report = self._report(sched, _RampDelayer())
+        assert report["full_chunk"] is True  # 20 + 20 >= 32
+        assert report["admittable_requests"] == 2
+
+    def test_fill_is_measured_against_this_steps_prefill_budget(self, seq_factory):
+        """With mixed batching the decode reservation shrinks the step's
+        prefill budget (`limits.tokens`); target_fill is a fraction of that,
+        not of max_num_batched_tokens (64): 12 probed tokens fill half of a
+        16-token budget but not half of 64."""
+        d = PrefillDelayer(
+            dp_size=1,
+            cpu_group=None,
+            max_num_batched_tokens=64,
+            target_fill=0.5,
+            prefill_decode_interval=2,
+            prefill_ramp=True,
+        )
+        found = PrefillProbe(prefillable=True, tokens=12, fresh=1, budget_stopped=False)
+        assert d._ramp_full_chunk(True, 1, 2, lambda: found, 16)
+        assert not d._ramp_full_chunk(True, 1, 2, lambda: found, 64)
+
+    def test_schedule_passes_the_decode_reserved_budget_to_the_ramp(self, seq_factory):
+        """Through schedule() with mixed batching and four decodes: the ramp
+        measures fill against the budget left after their reservation."""
+        sched = Scheduler(
+            MockConfig(
+                enable_mixed_prefill_decode=True,
+                max_num_batched_tokens=16,
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_seqs=8,
+            )
+        )
+        decodes = [seq_factory(list(range(4 * i, 4 * i + 4))) for i in range(4)]
+        for seq in decodes:
+            sched.add(seq)
+        sched.schedule()
+        for seq in decodes:
+            seq.num_cached_tokens = seq.num_prompt_tokens
+            seq.append_token(99)
+        sched.add(seq_factory(list(range(50, 57))))
+        report = self._report(sched, _RampDelayer())
+        # 7 tokens fill half of the 12 left, not half of 16.
+        assert report["prefill_budget"] == 12
+        assert report["full_chunk"] is True
+
+    def test_the_ramps_probe_runs_on_the_decode_reserved_budget(self, seq_factory):
+        """The probe the ramp calls sizes work against the same reserved budget
+        as `prefill_budget`. Four decodes leave 12 of 16 tokens; a partial with
+        12 tokens left fills them before the fresh 4-token request, so no fresh
+        request is counted. On the unreserved 16 it would count the fresh one
+        and report a full chunk."""
+        sched = Scheduler(
+            MockConfig(
+                enable_mixed_prefill_decode=True,
+                enable_chunked_prefill=True,
+                max_num_batched_tokens=16,
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_seqs=8,
+            )
+        )
+        decodes = [seq_factory(list(range(4 * i, 4 * i + 4))) for i in range(4)]
+        for seq in decodes:
+            sched.add(seq)
+        sched.schedule()
+        for seq in decodes:
+            seq.num_cached_tokens = seq.num_prompt_tokens
+            seq.append_token(99)
+        self._partial(sched, seq_factory, 20)  # 12 tokens left
+        sched.add(seq_factory(list(range(50, 54))))
+        report = self._report(sched, _RampDelayer())
+        assert report["prefill_budget"] == 12
+        assert report["probe"]() == (True, 12, 0, False)
+        assert report["full_chunk"] is False
+
+    def test_waiting_prompts_short_of_target_fill(self, seq_factory):
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        assert self._report(sched, _RampDelayer())["full_chunk"] is False  # 20
+
+    def test_partial_counts_toward_target_fill(self, seq_factory):
+        sched = self._sched()
+        self._partial(sched, seq_factory, 24)  # 16 tokens left, one slot
+        sched.add(seq_factory(list(range(10, 30))))
+        report = self._report(sched, _RampDelayer())
+        assert report["full_chunk"] is True  # 16 + 20 >= 32
+        assert report["admittable_requests"] == 2
+
+    def test_a_budget_that_cannot_take_the_next_prompt_is_full(self, seq_factory):
+        """Without chunked prefill whole prompts rarely pack to target_fill:
+        40 tokens fit, the next 40 do not (24 left of 64). The rank still has
+        more work than one batch, so it counts as full (40 < 0.9 * 64)."""
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                max_model_len=128,
+                max_num_seqs=4,
+                enable_chunked_prefill=False,
+            )
+        )
+        sched.add(seq_factory(list(range(10, 50))))
+        sched.add(seq_factory(list(range(50, 90))))
+        delayer = _RampDelayer()
+        delayer.target_fill = 0.9
+        assert self._report(sched, delayer)["full_chunk"] is True
+        # One 40-token prompt alone fits and leaves the budget unfilled.
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                max_model_len=128,
+                max_num_seqs=4,
+                enable_chunked_prefill=False,
+            )
+        )
+        sched.add(seq_factory(list(range(10, 50))))
+        delayer = _RampDelayer()
+        delayer.target_fill = 0.9
+        assert self._report(sched, delayer)["full_chunk"] is False
+
+    def test_a_partial_alone_is_not_a_full_chunk(self, seq_factory):
+        """One long prompt's remaining chunks fill a chunk every tick, but no
+        request waits for a slot: the ramp is for empty slots, not for it."""
+        sched = self._sched()
+        self._partial(sched, seq_factory, 120)
+        report = self._report(sched, _RampDelayer())
+        assert report["prefillable"] and report["full_chunk"] is False
+
+    def test_no_free_slot_skips_the_probe(self, seq_factory):
+        """A partial filling the budget and a waiting head, but every seq slot
+        taken: the ramp reports no full chunk without probing."""
+        sched = self._sched()
+        self._partial(sched, seq_factory, 120)
+        sched.max_num_seqs = len(sched.running)
+        sched.add(seq_factory(list(range(10, 30))))
+        with mock.patch.object(
+            sched,
+            "_local_prefill_pending_work",
+            side_effect=AssertionError("no probe without a free slot"),
+        ):
+            report = self._report(sched, _RampDelayer())
+        assert report["prefillable"] and report["full_chunk"] is False
+
+    def test_the_scheduler_hands_the_delayer_its_probe_slots_and_kv_reader(
+        self, seq_factory
+    ):
+        """The delayer decides the ramp; the scheduler passes its free seq
+        slots, admission's own probe and its KV reader."""
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        report = self._report(sched, _RampDelayer())
+        assert report["free_slots"] == sched.max_num_seqs - len(sched.running)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
+        assert report["probe"]() == found
+        reader = report["read_kv_usage"]
+        assert reader.__self__ is sched and reader.__func__ is Scheduler._kv_usage
+
+    def test_a_partial_filling_the_budget_ahead_of_a_waiting_request(self, seq_factory):
+        """A long prompt's partial fills the budget before the probe reaches
+        the waiting request: no fresh request is counted, so no full chunk."""
+        sched = self._sched()
+        self._partial(sched, seq_factory, 120)
+        sched.add(seq_factory(list(range(10, 14))))
+        report = self._report(sched, _RampDelayer())
+        assert report["probe"]() == (True, 64, 0, False)
+        assert report["full_chunk"] is False
+
+    def test_protection_window_passes_mains_kv_and_the_reader(self, seq_factory):
+        """Inside the protection window the scheduler passes 0 as on main, and
+        the KV reader the delayer's active ramp uses there."""
+        sched = self._sched()
+        self._partial(sched, seq_factory, 40)  # holds KV blocks
+        sched.add(seq_factory(list(range(10, 30))))
+        assert sched._kv_usage() > 0
+        report = self._report(sched, _ProtectingRampDelayer())
+        assert report["kv_usage"] == 0.0
+        reader = report["read_kv_usage"]
+        assert reader.__self__ is sched and reader.__func__ is Scheduler._kv_usage
+
+    def _unchunked(self):
+        return Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                max_model_len=128,
+                max_num_seqs=4,
+                enable_chunked_prefill=False,
+            )
+        )
+
+    def test_each_probe_starts_its_ramp_counts_afresh(self, seq_factory):
+        sched = self._unchunked()
+        sched.add(seq_factory(list(range(10, 50))))
+        second = seq_factory(list(range(50, 90)))
+        sched.add(second)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
+        assert found.budget_stopped and found.fresh == 1
+        sched.waiting.remove(second)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
+        assert not found.budget_stopped and found.fresh == 1
+
+    @pytest.mark.parametrize("stop", ["kv_refusal", "inflight_prefix", "replay"])
+    def test_a_stop_other_than_the_budget_is_not_fill(self, seq_factory, stop):
+        """Only the budget refusing the next request marks a full chunk; a KV
+        refusal, an in-flight prefix (where admission waits) or a replay wait
+        do not."""
+        sched = self._unchunked()
+        sched.add(seq_factory(list(range(10, 50))))
+        sched.add(seq_factory(list(range(50, 90))))
+        if stop == "kv_refusal":
+            patch = mock.patch.object(
+                sched.block_manager, "can_allocate_memoized", return_value=-1
+            )
+        elif stop == "inflight_prefix":
+            sched._local_prefill_coalescing = True
+            patch = mock.patch.object(
+                sched, "_waits_for_inflight_prefix", return_value=True
+            )
+        else:
+            patch = mock.patch.object(sched, "_waits_below_resume", return_value=True)
+        with patch:
+            found = sched._prefill_probe(sched._prefill_limits(), None)
+        assert not found.budget_stopped and found.fresh == 0
+
+    def test_dp_counts_past_an_in_flight_prefix_as_admission_does(self, seq_factory):
+        """On DP>1 admission does not wait for an in-flight prefix (only the
+        local coalescer does), so the probe counts that request."""
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        sched.add(seq_factory(list(range(30, 50))))
+        with mock.patch.object(sched, "_waits_for_inflight_prefix", return_value=True):
+            report = self._report(sched, _RampDelayer())
+        assert report["full_chunk"] is True  # 20 + 20 >= 32
+
+    @pytest.mark.parametrize("cost_balance", [False, True])
+    def test_a_checkpoint_held_partial_is_not_fill(self, seq_factory, cost_balance):
+        """Admission skips a held partial this tick, so the probe does too,
+        with or without the DP cost estimate."""
+        sched = self._sched()
+        sched.cost_balance = cost_balance
+        part = self._partial(sched, seq_factory, 120)
+        sched._checkpoint_holds[part.id] = object()
+        sched.add(seq_factory(list(range(10, 30))))
+        assert self._report(sched, _RampDelayer())["full_chunk"] is False  # 20
+
+    def test_parked_remote_kv_reserves_slots(self, seq_factory):
+        """With 3 of the 4 slots parked for remote-KV loads, admission's probe
+        counts only the first fresh prompt, as admission would admit it."""
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        sched.add(seq_factory(list(range(30, 50))))
+        sched._num_parked_remote_kv = 3
+        report = self._report(sched, _RampDelayer())
+        assert report["full_chunk"] is False  # 20 < 32
+
+    def test_default_dp_scans_the_backlog_once(self, seq_factory):
+        sched = self._sched()
+        for start in (10, 30, 50):
+            sched.add(seq_factory(list(range(start, start + 20))))
+        with mock.patch.object(
+            sched, "_waiting_new_token_count", wraps=sched._waiting_new_token_count
+        ) as waiting_scan:
+            report = self._report(sched, _RampDelayer())
+        assert waiting_scan.call_count == 1
+        assert report["pending_tokens"] == 60  # the coalescer's backlog
+        assert report["full_chunk"] is True
+
+    def _cached_head(self, sched, seq_factory):
+        """A 20-token prompt whose first 16 tokens hit the prefix cache, ahead
+        of a 20-token miss: 24 tokens to prefill, short of the 32-token fill,
+        though the un-probed upper bound reads 40."""
+        hit = seq_factory(list(range(10, 30)))
+        sched.add(hit)
+        sched.add(seq_factory(list(range(30, 50))))
+        probe = sched.block_manager.can_allocate_memoized
+        hit_blocks = 16 // sched.block_manager.hash_block_size
+        return mock.patch.object(
+            sched.block_manager,
+            "can_allocate_memoized",
+            side_effect=lambda seq: hit_blocks if seq is hit else probe(seq),
+        )
+
+    def test_cached_prefix_is_not_a_full_chunk(self, seq_factory):
+        sched = self._sched()
+        with self._cached_head(sched, seq_factory):
+            report = self._report(sched, _RampDelayer())
+        assert report["full_chunk"] is False
+        assert report["pending_tokens"] == 40  # the coalescer keeps its bound
+
+    def test_protection_window_keeps_mains_existence_check(self, seq_factory):
+        sched = self._sched()
+        with self._cached_head(sched, seq_factory):
+            report = self._report(sched, _ProtectingRampDelayer())
+        assert report["prefillable"] is True and report["full_chunk"] is False
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        sched.add(seq_factory(list(range(30, 50))))
+        report = self._report(sched, _ProtectingRampDelayer())
+        assert report["prefillable"] is True and report["full_chunk"] is True
+
+    def test_local_coalescer_and_the_ramp_count_alike(self, seq_factory):
+        """DP 1 with decode: the coalescer's pending tokens and the ramp's
+        probe count the same cached-prefix work."""
+        sched = self._sched()
+        sched.add(seq_factory(list(range(100, 108))))
+        sched.schedule()  # now decoding: the coalescer probes the queue
+        with self._cached_head(sched, seq_factory):
+            report = self._report(sched, _LocalRampDelayer())
+            assert report["pending_tokens"] == 24 == report["probe"]().tokens
+        assert report["full_chunk"] is False
+
+    @pytest.mark.parametrize("delayer", ["local_no_decode", "ramp_off"])
+    def test_no_probe_where_the_ramp_cannot_fire(self, seq_factory, delayer):
+        """A local delayer with no decode fires anyway; a delayer out of its
+        ramp ignores the flag: neither pays for the probe."""
+        sched = self._sched()
+        sched.add(seq_factory(list(range(10, 30))))
+        sched.add(seq_factory(list(range(30, 50))))
+        d = _LocalRampDelayer() if delayer == "local_no_decode" else _RampDelayer()
+        d.ramp_active = delayer != "ramp_off"
+        with mock.patch.object(
+            sched,
+            "_local_prefill_pending_work",
+            side_effect=AssertionError("no probe"),
+        ):
+            assert self._report(sched, d)["full_chunk"] is False
+
+
+class TestInitialRampWithTheDelayer:
+    """The real delayer (DP 1, decode interval 2) and the real scheduler, with
+    the engine's prefill report, from startup."""
+
+    def _pair(self, ramp, **config):
+        sched = Scheduler(
+            MockConfig(
+                **{
+                    "num_kvcache_blocks": 200,
+                    "max_model_len": 512,
+                    "max_num_seqs": 4,
+                    **config,
+                }
+            )
+        )
+        delayer = PrefillDelayer(
+            dp_size=1,
+            cpu_group=None,
+            max_num_batched_tokens=sched.max_num_batched_tokens,
+            target_fill=0.5,
+            prefill_decode_interval=2,
+            prefill_ramp=ramp,
+        )
+        sched.set_prefill_delayer(delayer)
+        return sched, delayer
+
+    def _run(self, sched, ticks):
+        """Each tick's prefilled tokens (0 for a decode), reporting a prefill
+        forward to the delayer as `EngineCore` does."""
+        kinds = []
+        for _ in range(ticks):
+            batch, seqs = sched.schedule()
+            kinds.append(batch.total_tokens_num_prefill)
+            if batch.total_seqs_num_prefill:
+                sched.prefill_delayer.notify_prefill_executed(
+                    batch.total_tokens_num_prefill
+                )
+            _step(sched, batch, list(seqs))
+        return kinds
+
+    def _decoding(self, sched, seq_factory, start):
+        seq = seq_factory(
+            list(range(start, start + 8)), sampling_params=SamplingParams(max_tokens=64)
+        )
+        sched.add(seq)
+        return seq
+
+    @pytest.mark.parametrize("ramp", [True, False])
+    def test_the_ramp_fills_empty_slots_back_to_back(self, seq_factory, ramp):
+        """A burst at startup: three 32-token prompts, each a full chunk while a
+        slot is free. The first tick (no decode yet) prefills two; the ramp
+        prefills the third on the next tick, where the interval would hold."""
+        sched, delayer = self._pair(ramp)
+        for start in (100, 140, 180):
+            sched.add(seq_factory(list(range(start, start + 32))))
+        kinds = self._run(sched, 2)
+        assert kinds[0] == 64
+        assert kinds[1] == (32 if ramp else 0)
+        assert delayer._stat_fire_ramp == int(ramp)
+
+    def test_one_probe_a_tick_while_the_ramp_runs(self, seq_factory, monkeypatch):
+        """DP 1 with decode running, outside the protection window: the
+        coalescer's probe also answers the ramp, one probe a tick."""
+        sched, delayer = self._pair(True)
+        self._decoding(sched, seq_factory, 10)
+        self._run(sched, 1)
+        sched.add(seq_factory(list(range(100, 132))))
+        # Past the decode interval the first prefill armed.
+        delayer._decode_interval_remaining = 0
+        delayer._prefill_only_since_last_decision = False
+        probe = mock.Mock(wraps=sched._probe_local_prefill_work)
+        monkeypatch.setattr(sched, "_probe_local_prefill_work", probe)
+        assert self._run(sched, 1) == [32]
+        assert delayer._stat_fire_ramp == 1 and probe.call_count == 1
+
+    def test_a_long_prompt_alone_lets_decode_run(self, seq_factory):
+        """A short prompt and a 256-token one at startup. The ramp admits the
+        waiting long prompt's first chunk; then only its partial is left. It
+        fills a chunk every tick, but no request waits for a slot, so the ramp
+        ends and the interval lets the short request decode."""
+        sched, delayer = self._pair(True)
+        self._decoding(sched, seq_factory, 10)
+        sched.add(seq_factory(list(range(100, 356))))
+        kinds = self._run(sched, 3)
+        assert kinds == [8, 64, 0]
+        assert not delayer.ramp_active and delayer._stat_fire_ramp == 1
+
+    def test_a_long_prompt_ahead_of_a_queued_request_does_not_ramp(self, seq_factory):
+        """At startup, with the ramp armed: a short request (decoding after
+        the first tick), a 640-token prompt (ten 64-token chunks) and a 4-token
+        request queued behind it. The ramp admits the long prompt's first chunk
+        (a fresh request into a free slot); from then on its partial fills
+        each chunk before the probe reaches the queued request, no fresh
+        request is counted, and the ramp ends: chunks alternate with decode as
+        with the ramp off, instead of running back to back."""
+        runs, fires = {}, {}
+        for ramp in (True, False):
+            sched, delayer = self._pair(
+                ramp, num_kvcache_blocks=400, max_model_len=1024
+            )
+            self._decoding(sched, seq_factory, 10)
+            sched.add(seq_factory(list(range(100, 740))))
+            sched.add(seq_factory(list(range(800, 804))))
+            runs[ramp] = self._run(sched, 14)
+            fires[ramp] = delayer._stat_fire_ramp
+        on = runs[True]
+        assert fires == {True: 1, False: 0}
+        assert not any(a and b for a, b in itertools.pairwise(on[1:]))
+        assert on.count(0) >= runs[False].count(0) - 1
 
 
 class TestOldestWaitingPrefillAge:
@@ -1415,6 +2560,284 @@ class TestLongPrefillTokenThreshold:
         # Step 2: partial-prefill resume, also capped at 8 (not 12 remaining).
         batch2, _ = sched.schedule()
         assert list(batch2.num_scheduled_tokens) == [8]
+
+
+# ── mixed prefill+decode (decode-first budget reservation) ──────────────────
+
+
+class TestMixedDecodeFirst:
+    """Decode reservation, mixed row layout and per-chunk bookkeeping."""
+
+    def _mixed_sched(self, **kw):
+        cfg = {
+            "enable_mixed_prefill_decode": True,
+            "enable_chunked_prefill": True,
+            "max_num_batched_tokens": 8,
+            "num_kvcache_blocks": 100,
+            "kv_cache_block_size": 4,
+            "max_num_seqs": 8,
+        }
+        cfg.update(kw)
+        return Scheduler(MockConfig(**cfg))
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_mixed_batch_layout_prefill_first(self, seq_factory, mixed):
+        sched = self._mixed_sched(enable_mixed_prefill_decode=mixed)
+        p, d = self._arm_mixed(sched, seq_factory)
+        batch, _ = sched.schedule()
+        assert batch.is_mixed is mixed
+        assert batch.req_ids == ([p.id, d.id] if mixed else [p.id])
+        assert batch.total_seqs_num_prefill == 1
+        assert (
+            batch.total_seqs_num_decode == batch.total_tokens_num_decode == int(mixed)
+        )
+
+    @pytest.mark.parametrize("prefix_cache", [False, True])
+    def test_new_prefill_cannot_spend_existing_decodes_last_page(
+        self, seq_factory, prefix_cache
+    ):
+        sched = self._mixed_sched(
+            num_kvcache_blocks=3, enable_prefix_caching=prefix_cache
+        )
+        old = seq_factory([1, 2, 3, 4])
+        sched.add(old)
+        sched.schedule()
+        old.num_cached_tokens = old.num_prompt_tokens
+        old.append_token(5)
+        new = seq_factory(list(range(20, 28)))  # needs the two remaining pages
+        sched.add(new)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [old.id]
+        assert batch.total_seqs_num_decode == 1
+        assert old in sched.running and new in sched.waiting
+        assert len(old.block_table) == 2
+        assert not new.block_table
+
+    def _arm_mixed(self, sched, seq_factory):
+        """Everything up to (but NOT including) the mixed schedule() call.
+
+        Split out so a spy can cover only the step under test: the setup step
+        below is itself a prefill schedule and calls the same bookkeeping.
+        """
+        d = seq_factory([1, 2, 3, 4])
+        sched.add(d)
+        sched.schedule()
+        d.num_cached_tokens = d.num_prompt_tokens
+        d.append_token(5)
+        p = seq_factory([10, 11, 12, 13, 14, 15, 16, 17])
+        sched.add(p)
+        return p, d
+
+    def _mixed_batch(self, sched, seq_factory):
+        p, d = self._arm_mixed(sched, seq_factory)
+        batch, _ = sched.schedule()
+        assert batch.is_mixed, "harness failed to build a mixed batch"
+        return batch, p, d
+
+    @pytest.mark.parametrize("readable", [False, True])
+    def test_plan_midstep_runs_for_readable_prefill_rows(self, seq_factory, readable):
+        """Mixed rows keep the cache-capability gate and plan only prefills."""
+        sched = self._mixed_sched()
+        p, _d = self._arm_mixed(sched, seq_factory)
+        with (
+            mock.patch.object(
+                type(sched.block_manager),
+                "plans_midstep",
+                new_callable=mock.PropertyMock,
+                return_value=readable,
+            ),
+            mock.patch.object(
+                sched.block_manager,
+                "plan_midstep",
+                wraps=sched.block_manager.plan_midstep,
+            ) as spy,
+        ):
+            batch, _ = sched.schedule()
+        assert batch.is_mixed, "harness failed to build a mixed batch"
+        assert spy.call_count == int(readable) * batch.total_seqs_num_prefill, (
+            f"plan_midstep called {spy.call_count}x for "
+            f"{batch.total_seqs_num_prefill} prefill row(s)"
+        )
+        # The prefill row, not the decode one.
+        if readable:
+            assert spy.call_args[0][0] is p
+
+    def test_is_final_chunk_is_set_and_row_aligned(self, seq_factory):
+        sched = self._mixed_sched()
+        batch, _p, _d = self._mixed_batch(sched, seq_factory)
+        assert batch.is_final_chunk is not None, (
+            "is_final_chunk left None on a mixed batch; produces_output() "
+            "reads None as True"
+        )
+        assert len(batch.is_final_chunk) == len(batch.req_ids), (
+            "is_final_chunk must have one entry per ROW -- "
+            "_record_kv_cache_ready zips it against req_ids with strict=True"
+        )
+        # This prompt is 8 tokens against a budget of 8 minus 1 reserved for
+        # decode, so the prefill row is a MIDDLE chunk.
+        assert batch.is_final_chunk[0] is False
+        # Decode rows are not prompt chunks.
+        assert batch.is_final_chunk[-1] is False
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("readable", [False, True])
+    def test_a_pure_prefill_batch_is_settled_with_either_flag(
+        self, seq_factory, mixed, readable
+    ):
+        """Both flag states settle final markers and honor cache readability."""
+        sched = self._mixed_sched(enable_mixed_prefill_decode=mixed)
+        p = seq_factory([10, 11, 12, 13])
+        sched.add(p)
+        with (
+            mock.patch.object(
+                type(sched.block_manager),
+                "plans_midstep",
+                new_callable=mock.PropertyMock,
+                return_value=readable,
+            ),
+            mock.patch.object(
+                sched.block_manager,
+                "plan_midstep",
+                wraps=sched.block_manager.plan_midstep,
+            ) as spy,
+        ):
+            batch, _ = sched.schedule()
+        assert batch.total_seqs_num_decode == 0, "expected a pure-prefill batch"
+        assert spy.call_count == int(readable)
+        assert batch.is_final_chunk == [True]
+
+    @pytest.mark.parametrize("cut", [0, 1])
+    def test_batch_snapshots_midstep_destinations_before_advancing(
+        self, monkeypatch, seq_factory, cut
+    ):
+        sched = self._mixed_sched()
+        p, d = self._arm_mixed(sched, seq_factory)
+        sched.advance_on_schedule = True
+        sched.drafter_needs_next_token = True
+        decode_cached = d.num_cached_tokens
+        planned = []
+
+        def plan(seq, start, end, **kwargs):
+            planned.append((seq.id, start, end))
+            seq.has_per_req_cache = True
+            seq.state_slots = [41]
+            seq.midstep_reservations = [(42, end - cut, 0)]
+            return end - cut
+
+        monkeypatch.setattr(
+            type(sched.block_manager), "plans_midstep", property(lambda _: True)
+        )
+        monkeypatch.setattr(sched.block_manager, "plan_midstep", plan)
+        batch, _ = sched.schedule()
+        assert batch.is_mixed
+        assert batch.req_ids == [p.id, d.id]
+        assert planned == [(p.id, 0, 7)]
+        end = 7 - cut
+        assert batch.state_save_all == [[(42, end)]]
+        assert batch.num_scheduled_tokens.tolist() == [end, 1]
+        assert batch.total_tokens_num_prefill == end
+        assert batch.total_tokens_num == end + 1
+        assert batch.num_cached_tokens == [0, decode_cached]
+        assert batch.scheduled_tokens[:end].tolist() == list(range(10, 10 + end))
+        assert batch.is_final_chunk == [False, False]
+        assert batch.next_token_ids == [10 + end, -1]
+        assert p.num_cached_tokens == end and p.is_partial_prefill
+        assert d.num_cached_tokens == decode_cached and not d.is_partial_prefill
+
+    def _finish_prefill(self, sched, batch):
+        sched.postprocess(
+            list(sched.running),
+            ScheduledBatchOutput(
+                req_ids=[],
+                token_ids=[],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+            batch=batch,
+        )
+
+    @pytest.mark.parametrize("prefix_cache", [False, True])
+    def test_final_prefills_do_not_reserve_decode_pages_in_the_same_step(
+        self, seq_factory, prefix_cache
+    ):
+        sched = self._mixed_sched(
+            max_num_seqs=4, num_kvcache_blocks=2, enable_prefix_caching=prefix_cache
+        )
+        first = seq_factory([1, 2, 3, 4])
+        second = seq_factory([5, 6, 7, 8])
+        sched.add(first)
+        sched.add(second)
+        batch, _ = sched.schedule()
+        assert batch.req_ids == [first.id, second.id]
+        assert batch.total_seqs_num_prefill == 2
+        assert batch.total_tokens_num == 8
+        assert not batch.is_mixed
+
+    def test_previous_final_prefill_still_reserves_first_decode(self, seq_factory):
+        sched = self._mixed_sched(max_num_seqs=4)
+        old = seq_factory([1, 2, 3, 4])
+        sched.add(old)
+        sched.schedule()
+        old.num_cached_tokens = old.num_prompt_tokens
+        old.append_token(5)
+        assert old.type == SequenceType.PREFILL
+        assert sched._prefill_limits().tokens == 7
+
+    def test_partial_prefill_probe_uses_the_scheduled_budget(
+        self, seq_factory, monkeypatch
+    ):
+        sched = self._mixed_sched(max_num_seqs=4)
+        decode = seq_factory([1, 2, 3, 4])
+        sched.add(decode)
+        sched.schedule()
+        decode.num_cached_tokens = decode.num_prompt_tokens
+        decode.append_token(5)
+        prompt = seq_factory(list(range(20, 52)))
+        sched.add(prompt)
+        first, _ = sched.schedule()
+        self._finish_prefill(sched, first)
+        assert first.is_mixed and prompt.is_partial_prefill
+        preview = mock.Mock(wraps=sched._preview_prefill_chunk)
+        monkeypatch.setattr(sched, "_preview_prefill_chunk", preview)
+        found = sched._probe_local_prefill_work(limits=sched._prefill_limits())
+        assert found == (True, 7, 0, False)
+        offered = preview.call_args.args[-1]
+        batch, _ = sched.schedule()
+        assert offered == batch.total_tokens_num_prefill == 7
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_connector_metadata_follows_midstep_settlement(
+        self, seq_factory, monkeypatch, mixed
+    ):
+        sched = self._mixed_sched(max_num_seqs=4, enable_mixed_prefill_decode=mixed)
+        prompt = seq_factory(list(range(20)))
+        sched.add(prompt)
+        first, _ = sched.schedule()
+        self._finish_prefill(sched, first)
+        events = []
+        # A resumed partial prefill needs no connector admission query.
+        sched.kv_connector = SimpleNamespace(
+            is_offload=False,
+            is_producer=False,
+            build_connector_meta=lambda: events.append("connector"),
+        )
+        monkeypatch.setattr(sched, "_publish_state_loads", lambda: None)
+        monkeypatch.setattr(sched, "_publish_state_stores", lambda: None)
+        monkeypatch.setattr(sched, "_note_connector_scheduled_tokens", lambda *a: None)
+        plan = sched.block_manager.plan_midstep
+
+        def record_plan(*args, **kwargs):
+            events.append("midstep")
+            return plan(*args, **kwargs)
+
+        monkeypatch.setattr(
+            type(sched.block_manager), "plans_midstep", property(lambda _: True)
+        )
+        monkeypatch.setattr(sched.block_manager, "plan_midstep", record_plan)
+        batch, _ = sched.schedule()
+        assert events == ["midstep", "connector"]
+        assert batch.is_final_chunk == [False]
 
 
 # ── prefix caching ────────────────────────────────────────────────────────
@@ -1675,7 +3098,7 @@ class TestPreempt:
         events: list[str] = []
         block_table_at_release: list = []
 
-        class _Connector:
+        class _Connector(_ConnectorStub):
             def should_defer_free(self, s):
                 return False  # stall-escaped -> preemptable
 
@@ -1698,6 +3121,34 @@ class TestPreempt:
         assert block_table_at_release  # non-empty at the moment of release
         assert seq.status == SequenceStatus.WAITING
         assert len(seq.block_table) == 0
+
+
+class TestNextDecodeCompletionSteps:
+    """Steps until a running decode reaches max_tokens, the delayer's
+    `next_completion_steps`: partial prefills excluded, drafts accepted."""
+
+    def test_none_without_decode(self, scheduler, seq_factory):
+        partial = seq_factory(list(range(8)))
+        partial.is_partial_prefill = True
+        scheduler.running = deque([partial])
+        assert scheduler._next_decode_completion_steps() is None
+
+    def test_fewest_tokens_left_in_steps(self, scheduler, seq_factory):
+        near = seq_factory(
+            list(range(8)), sampling_params=SamplingParams(max_tokens=10)
+        )
+        for t in range(3):
+            near.append_token(t)  # 7 left
+        far = seq_factory(list(range(8)), sampling_params=SamplingParams(max_tokens=50))
+        scheduler.running = deque([far, near])
+        assert scheduler._next_decode_completion_steps() == 7
+        scheduler.mtp_k = 3  # up to 4 tokens a step
+        scheduler.use_spec = True
+        assert scheduler._next_decode_completion_steps() == 2
+        # not speculating: a token a step
+        scheduler.use_spec = False
+        scheduler.mtp_k = 0  # __init__ clears the effective width with use_spec
+        assert scheduler._next_decode_completion_steps() == 7
 
 
 def _spec_config(mtp_k):
@@ -1723,7 +3174,7 @@ class TestProducerPreemptability:
         scheduler.add(seq)
         scheduler.schedule()
         published: set[str] = set()
-        scheduler.kv_connector = SimpleNamespace(
+        scheduler.kv_connector = _ConnectorNamespace(
             is_producer=True,
             # Claim only once the peer has the addresses, as the real ones do.
             request_finished=lambda s: published.add(str(s.id)),
@@ -1735,7 +3186,7 @@ class TestProducerPreemptability:
         assert scheduler._is_preemptable(seq) is False
 
         published.clear()
-        assert scheduler._preempt_one_running() is True
+        assert scheduler._preempt_one_running(seq) is True
         assert seq.status == SequenceStatus.WAITING
 
 
@@ -2197,7 +3648,7 @@ class TestPostprocess:
         sched = Scheduler(MockConfig(pipeline_parallel_size=pp_size))
         seq = self._prefill(sched, seq_factory([1, 2, 3, 4]))
         pending_send: set[str] = set()
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=True,
             request_finished=lambda s: pending_send.add(str(s.id)),
             should_defer_free=lambda s: str(s.id) in pending_send,
@@ -2227,7 +3678,7 @@ class TestPostprocess:
             seq_factory([1, 2, 3, 4], has_per_req_cache=True),
         )
         pending: set[str] = set()
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             request_finished=lambda s: pending.add(str(s.id)),
             should_defer_free=lambda s: str(s.id) in pending,
             protected_block_ids=lambda _s: frozenset(),
@@ -2288,7 +3739,7 @@ class TestPostprocess:
             if getattr(s, "leave_reason", None) != "aborted":
                 pending_send.add(str(s.id))
 
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=True,
             request_finished=_finish,
             should_defer_free=lambda s: str(s.id) in pending_send,
@@ -2320,7 +3771,7 @@ class TestPostprocess:
         sched = Scheduler(MockConfig())
         seq = self._prefill(sched, seq_factory([1, 2, 3, 4]))
         pending_send: set[str] = set()
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=True,
             request_finished=lambda s: pending_send.add(str(s.id)),
             should_defer_free=lambda s: str(s.id) in pending_send,
@@ -2346,7 +3797,7 @@ class TestPostprocess:
         saving = {str(seq.id)}
         finished: list = []
         released: list = []
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=False,
             request_finished=finished.append,
             should_defer_free=lambda s: str(s.id) in saving,
@@ -2369,7 +3820,7 @@ class TestPostprocess:
         # anyway, waiting for a send that was never issued.
         sched = Scheduler(MockConfig())
         seq = self._prefill(sched, seq_factory([1, 2, 3, 4]))
-        sched.kv_connector = SimpleNamespace(
+        sched.kv_connector = _ConnectorNamespace(
             is_producer=True, should_defer_free=lambda s: False
         )
         sched.postprocess([seq], self._output(seq.id, [2]))
@@ -2529,17 +3980,16 @@ class TestOffloadResumeAdmission:
     GENERATED = tuple(range(100, 112))  # owes 20 positions in total
 
     def _sched(self, **overrides):
-        sched = Scheduler(
-            MockConfig(
-                max_num_seqs=4,
-                max_num_batched_tokens=64,
-                num_kvcache_blocks=100,
-                kv_cache_block_size=4,
-                max_model_len=256,
-                **overrides,
-            )
-        )
-        sched.kv_connector = SimpleNamespace(
+        cfg = {
+            "max_num_seqs": 4,
+            "max_num_batched_tokens": 64,
+            "num_kvcache_blocks": 100,
+            "kv_cache_block_size": 4,
+            "max_model_len": 256,
+        }
+        cfg.update(overrides)
+        sched = Scheduler(MockConfig(**cfg))
+        sched.kv_connector = _ConnectorNamespace(
             is_offload=True,
             build_connector_meta=lambda: None,
             # Reached only by a sequence that is not resuming: nothing on the
@@ -2635,6 +4085,29 @@ class TestOffloadResumeAdmission:
         _, scheduled = sched.schedule()
 
         assert behind.id in scheduled, "starved behind the offload resume"
+
+    def test_a_resume_leaves_the_decode_reserve(self, seq_factory):
+        """With mixed batching on, a resume spends only `prefill_budget`, like
+        a first admission: sized against the whole batch budget it took every
+        token and pushed the running decode out of the step."""
+        sched = self._sched(
+            enable_mixed_prefill_decode=True,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=16,
+        )
+        d = seq_factory([1, 2, 3, 4])
+        sched.add(d)
+        sched.schedule()
+        d.num_cached_tokens = d.num_prompt_tokens
+        d.append_token(5)
+        # Owes 16 positions: exactly the batch budget.
+        seq = self._parked(sched, seq_factory, cached=4)
+
+        batch, scheduled = sched.schedule()
+
+        assert seq.id in scheduled and d.id in scheduled
+        assert batch.is_mixed
+        assert int(batch.num_scheduled_tokens[0]) == 15
 
 
 # ── get_next_batch_info ────────────────────────────────────────────────────
@@ -3055,7 +4528,7 @@ class TestStalledOffloadSaveReclaim:
         s._abandoned_saves = 0
         s._next_save_reconcile_at = 0.0
         # A connector reporting a non-positive window disables reclamation.
-        s.kv_connector = SimpleNamespace(save_abandon_timeout_s=lambda: 0.0)
+        s.kv_connector = _ConnectorNamespace(save_abandon_timeout_s=lambda: 0.0)
         s.block_manager = SimpleNamespace(deallocate=lambda q: pytest.fail("reclaimed"))
 
         assert s._reconcile_stalled_deferred_saves() == 0
@@ -3090,7 +4563,7 @@ class TestStalledOffloadSaveReclaim:
         s = object.__new__(sched_mod.Scheduler)
         s.kv_connector = None
         assert s._save_abandon_timeout_s() == 0.0
-        s.kv_connector = SimpleNamespace()  # a connector without the offload face
+        s.kv_connector = _ConnectorNamespace()  # a connector without the offload face
         assert s._save_abandon_timeout_s() == 0.0
 
 
@@ -3243,7 +4716,7 @@ def test_cancel_without_sampled_output_releases_state_and_pages(partial):
     scheduler.postprocess(list(seqs.values()), empty, batch=batch)
     assert seq.is_partial_prefill == partial
     assert seq.state_slot >= 0 and seq.block_table
-    scheduler.kv_connector = SimpleNamespace(
+    scheduler.kv_connector = _ConnectorNamespace(
         request_finished=mock.Mock(),
         send_finished=mock.Mock(),
         should_defer_free=lambda seq: False,
@@ -3260,3 +4733,413 @@ def test_cancel_without_sampled_output_releases_state_and_pages(partial):
     assert scheduler.total_finished_requests == 1
     scheduler.kv_connector.request_finished.assert_called_once_with(seq)
     scheduler.kv_connector.send_finished.assert_called_once_with(seq.id)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_scheduled_batch_logprob_gate(enabled):
+    seqs = [Sequence([1, 2], block_size=16) for _ in range(2)]
+    for seq in seqs:
+        seq.return_logprobs = False
+        del seq.top_logprobs
+    if enabled:
+        seqs[1].return_logprobs = True
+        seqs[0].top_logprobs = 0
+        seqs[1].top_logprobs = 5
+    batch = ScheduledBatch(
+        seqs={seq.id: seq for seq in seqs},
+        num_scheduled_tokens=[2, 2],
+        total_tokens_num=4,
+        total_seqs_num=2,
+        total_seqs_num_prefill=2,
+        total_tokens_num_prefill=4,
+    )
+    assert batch.any_logprobs is enabled
+    assert batch.logprob_requested == ((1,) if enabled else ())
+    assert batch.top_logprobs == ([0, 5] if enabled else None)
+
+
+@pytest.mark.parametrize("pp", [False, True])
+@pytest.mark.parametrize("final_chunk", [False, True])
+def test_abort_after_forward_keeps_actual_prefill_completion(
+    seq_factory, pp, final_chunk
+):
+    sched = Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            num_kvcache_blocks=40,
+            max_num_batched_tokens=8 if final_chunk else 4,
+        )
+    )
+    sched.advance_on_schedule = pp
+    seq = seq_factory(list(range(8)), sampling_params=SamplingParams(max_tokens=16))
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert not seq.prefill_completed  # even PP schedule-time advancement is not proof
+    seq.status = SequenceStatus.ABORTED
+    finished = sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[],
+            token_ids=[],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+            is_deferred_out=True,
+        ),
+        batch=batch,
+    )
+    assert seq in finished
+    assert seq.prefill_completed == final_chunk
+
+
+@pytest.mark.parametrize("resumes", [1, 2])
+@pytest.mark.parametrize("settled", ["loaded", "failed"])
+@pytest.mark.parametrize("counted", [False, True])
+def test_coalescing_ready_resume_consumes_one_slot(
+    seq_factory, resumes, settled, counted
+):
+    sched = _probe_sched(max_num_seqs=resumes + 2, max_num_batched_tokens=64)
+    sched.kv_connector = _ConnectorNamespace(is_offload=True)
+    decode = seq_factory([1000] * 4)
+    assert sched.block_manager.allocate(decode)
+    decode.status = SequenceStatus.RUNNING
+    decode.num_cached_tokens = 4
+    decode.append_token(1001)
+    decode.type = SequenceType.DECODE
+    sched.running.append(decode)
+    for i in range(resumes):
+        resume = seq_factory([2000 + i] * 16)
+        assert sched.block_manager.allocate(resume)
+        resume.num_cached_tokens = 8
+        resume.status = SequenceStatus.WAITING
+        setattr(
+            resume,
+            "offload_loaded" if settled == "loaded" else "offload_load_failed",
+            True,
+        )
+        if counted:
+            sched._count_inflight_load(resume)
+        sched.waiting.append(resume)
+    fresh = seq_factory([3000] * 16)
+    sched.waiting.append(fresh)
+    before = (
+        sched._num_parked_remote_kv,
+        [(q.status, list(q.block_table), q.num_cached_tokens) for q in sched.waiting],
+    )
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        resumes * 8 + 16,
+        resumes + 1,
+        False,
+    )
+    assert (
+        sched._num_parked_remote_kv,
+        [(q.status, list(q.block_table), q.num_cached_tokens) for q in sched.waiting],
+    ) == before
+
+
+def test_coalescing_keeps_inflight_load_slot_reserved(seq_factory):
+    sched = _probe_sched(max_num_seqs=2, max_num_batched_tokens=64)
+    sched.kv_connector = _ConnectorNamespace(is_offload=True)
+    ready = seq_factory([2000] * 16)
+    assert sched.block_manager.allocate(ready)
+    ready.num_cached_tokens = 8
+    ready.status = SequenceStatus.WAITING
+    ready.offload_loaded = True
+    sched._count_inflight_load(ready)
+    inflight = seq_factory([2100] * 16)
+    assert sched.block_manager.allocate(inflight)
+    inflight.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    sched._count_inflight_load(inflight)
+    fresh = seq_factory([3000] * 16)
+    sched.waiting.extend([ready, inflight, fresh])
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        8,
+        1,
+        False,
+    )
+    assert sched._num_parked_remote_kv == 2
+    assert inflight.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+# ── mixed prefill+decode batch (Phase 2) ───────────────────────────────────
+
+
+class TestMixedBatch:
+    """Verify that --enable-mixed-prefill-decode merges prefill chunks and
+    decode seqs into one ScheduledBatch (Phase 2 of chunked prefill)."""
+
+    def _mixed_scheduler(self, **overrides):
+        cfg = {
+            "enable_mixed_prefill_decode": True,
+            "num_kvcache_blocks": 20,
+            "max_num_seqs": 4,
+            "max_num_batched_tokens": 256,
+        }
+        cfg.update(overrides)
+        return Scheduler(MockConfig(**cfg))
+
+    def _prefill_only_scheduler(self, **overrides):
+        cfg = MockConfig(
+            enable_mixed_prefill_decode=False,
+            num_kvcache_blocks=20,
+            max_num_seqs=4,
+            max_num_batched_tokens=256,
+            **overrides,
+        )
+        return Scheduler(cfg)
+
+    def _ready_decode_seq(self, sched, seq_factory, token_ids):
+        seq = seq_factory(token_ids)
+        sched.add(seq)
+        sched.schedule()  # prefill
+        seq.num_cached_tokens = seq.num_prompt_tokens
+        seq.append_token(99)
+        return seq
+
+    def test_decode_page_reservation_defers_a_prefill_before_it_is_scheduled(
+        self, seq_factory
+    ):
+        """Do not admit a prompt whose pages would force a running decode out."""
+        sched = self._mixed_scheduler(
+            num_kvcache_blocks=3,
+            kv_cache_block_size=4,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+        )
+        d = self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        assert len(d.block_table) == 1  # its 5th token needs a second block
+        p = seq_factory([10, 11, 12, 13, 14, 15, 16, 17])
+        sched.add(p)
+
+        batch, scheduled = sched.schedule()
+
+        assert d.id in scheduled and d.status == SequenceStatus.RUNNING
+        assert p.id not in scheduled and p.status == SequenceStatus.WAITING
+        assert p in sched.waiting and not p.block_table
+        assert len(batch.block_tables) == batch.total_seqs_num
+
+    def test_prefill_hash_registration_skips_a_mixed_batchs_decode_rows(
+        self, seq_factory
+    ):
+        """PP hashes a middle chunk's blocks outside postprocess
+        (`register_prefill_hashes`). A decode row is not a prompt chunk, so its
+        tokens never go into the prefix cache, whatever batch reaches here."""
+        sched = self._mixed_scheduler(enable_prefix_caching=True)
+        decode_seq = self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        prefill_seq = seq_factory([5, 6, 7, 8])
+        sched.add(prefill_seq)
+        batch, _ = sched.schedule()
+        assert batch.is_mixed
+        assert batch.req_ids == [prefill_seq.id, decode_seq.id]
+
+        with mock.patch.object(sched.block_manager, "hash_blocks") as hash_blocks:
+            sched.register_prefill_hashes(batch, list(sched.running))
+        assert [c.args[0] for c in hash_blocks.call_args_list] == [prefill_seq]
+
+    def test_reserve_skips_rows_whose_pp_token_is_in_flight(self, seq_factory):
+        """The decode loop skips a row whose PP token is in flight, so the
+        reserve does not hold its width back from prefill."""
+        sched = self._mixed_scheduler(max_num_batched_tokens=64, max_num_seqs=16)
+        seqs = [
+            self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4]) for _ in range(6)
+        ]
+        assert sched._prefill_limits().tokens == 64 - 6
+        sched._pp_inflight_token_block.update(seq.id for seq in seqs[:3])
+        assert sched._prefill_limits().tokens == 64 - 3
+
+    def test_an_in_progress_prompt_keeps_a_chunk_under_a_full_reserve(
+        self, seq_factory
+    ):
+        """With more decodes than the batch budget the reserve would take all
+        of it, and a chunked prompt that already holds its blocks would get no
+        chunk until the decodes drain. It keeps `max_num_batched_tokens // 8`;
+        the decodes that do not fit wait a step, as on any full step."""
+        sched = self._mixed_scheduler(
+            max_num_batched_tokens=16, max_num_seqs=32, num_kvcache_blocks=200
+        )
+        for i in range(20):
+            self._ready_decode_seq(sched, seq_factory, [100 + i, 1, 2, 3])
+        prompt = seq_factory(list(range(200, 240)))  # 40 tokens: chunked
+        sched.add(prompt)
+        batch, _ = sched.schedule()
+        assert prompt.id in batch.req_ids
+        assert batch.num_scheduled_tokens[batch.req_ids.index(prompt.id)] >= 16 // 8
+
+    def test_mixed_final_prefill_chunk_completes_its_trace(self, seq_factory):
+        """With progress advanced at schedule time, a mixed step's final
+        prefill chunk closes its prefill span even though a decode row shares
+        the step: the loop covers prefill rows only, so the batch's decode
+        count says nothing about which rows are prefills."""
+        sched = self._mixed_scheduler()
+        decode_seq = self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        sched.advance_on_schedule = True
+        prefill_seq = seq_factory([5, 6, 7, 8])
+        sched.add(prefill_seq)
+        batch, _ = sched.schedule()
+        assert batch.is_mixed
+        assert batch.req_ids == [prefill_seq.id, decode_seq.id]
+
+        with mock.patch(
+            "atom.model_engine.scheduler.tracing.prefill_complete"
+        ) as prefill_complete:
+            sched.postprocess(
+                list(sched.running),
+                ScheduledBatchOutput(
+                    req_ids=[prefill_seq.id, decode_seq.id],
+                    token_ids=[(10,), (11,)],
+                    num_rejected=None,
+                    num_bonus=None,
+                    draft_token_ids=None,
+                ),
+                batch=batch,
+            )
+        prefill_complete.assert_called_once_with(prefill_seq)
+
+    def test_flag_off_full_budget_leaves_the_queue_order_alone(self, seq_factory):
+        """As on main: once the budget is full, the loop stops before popping
+        the next row, so a partial / PP-inflight row is not rotated to the
+        tail on the way out."""
+        sched = self._prefill_only_scheduler()
+        d1 = self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        d2 = self._ready_decode_seq(sched, seq_factory, [5, 6, 7, 8])
+        x = self._ready_decode_seq(sched, seq_factory, [9, 10, 11, 12])
+        d3 = self._ready_decode_seq(sched, seq_factory, [13, 14, 15, 16])
+        sched.running = deque([d1, d2, x, d3])
+        x.is_partial_prefill = True  # skipped by the decode loop if reached
+        sched.max_num_batched_tokens = 2  # room for exactly d1 and d2
+
+        _, scheduled = sched.schedule()
+
+        assert set(scheduled) == {d1.id, d2.id}
+        assert [s.id for s in sched.running] == [d1.id, d2.id, x.id, d3.id]
+
+    def test_flag_off_keeps_batch_pure_prefill(self, seq_factory):
+        """Back-compat: without the flag, a step with both pending prefill and
+        running decode emits prefill-only (decode waits)."""
+        sched = self._prefill_only_scheduler()
+        self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        sched.add(seq_factory([5, 6, 7, 8]))  # new prefill
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 1
+        assert batch.total_seqs_num_decode == 0
+        assert batch.is_mixed is False
+
+    def test_flag_on_produces_mixed_batch(self, seq_factory):
+        sched = self._mixed_scheduler()
+        self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        sched.add(seq_factory([5, 6, 7, 8]))  # new prefill
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 1
+        assert batch.total_seqs_num_decode == 1
+        assert batch.is_mixed is True
+        # prefill rows come first, then decode rows
+        assert batch.num_scheduled_tokens[0] == 4  # prefill chunk
+        assert batch.num_scheduled_tokens[1] == 1  # decode token
+
+    def test_decode_loop_skips_seq_already_scheduled_as_prefill(self, seq_factory):
+        """A newly-added prefill seq must not also be picked by the decode
+        loop in the same step (it isn't in running, but guard the contract)."""
+        sched = self._mixed_scheduler()
+        decode_seq = self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        prefill_seq = seq_factory([5, 6, 7, 8])
+        sched.add(prefill_seq)
+        batch, _ = sched.schedule()
+        # Both seqs scheduled exactly once
+        assert len(batch.num_scheduled_tokens) == 2
+        ids = list(batch.req_ids) if hasattr(batch, "req_ids") else None
+        if ids is not None:
+            assert ids.count(decode_seq.id) == 1
+            assert ids.count(prefill_seq.id) == 1
+
+    def test_mixed_batch_decode_only_when_no_prefill(self, seq_factory):
+        """If no prefill is pending, mixed flag still produces a decode-only
+        batch (is_mixed False)."""
+        sched = self._mixed_scheduler()
+        self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4])
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 0
+        assert batch.total_seqs_num_decode == 1
+        assert batch.is_mixed is False
+
+    def test_mixed_batch_prefill_only_when_no_decode(self, seq_factory):
+        """If no decode is ready, flag still produces a prefill-only batch."""
+        sched = self._mixed_scheduler()
+        sched.add(seq_factory([5, 6, 7, 8]))
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 1
+        assert batch.total_seqs_num_decode == 0
+        assert batch.is_mixed is False
+
+
+class TestMixedSpecDecodeReserve:
+    """Decode-first reserves what the decode loop spends, `mtp_k+1`.
+
+    Both use the engine's effective speculative width: target-only producers
+    reserve and schedule one token per decode.
+    """
+
+    def _sched(self, mtp_k, **overrides):
+        return Scheduler(
+            MockConfig(
+                enable_mixed_prefill_decode=overrides.pop(
+                    "enable_mixed_prefill_decode", True
+                ),
+                num_kvcache_blocks=64,
+                max_num_seqs=4,
+                max_num_batched_tokens=16,
+                max_model_len=128,
+                speculative_config=_spec_config(mtp_k),
+                **overrides,
+            )
+        )
+
+    def test_spend_and_reserve_share_one_width(self):
+        assert self._sched(3).mtp_k == 3
+        # PP now verifies drafts locally. Mixed + PP speculation is gated
+        # separately; the ordinary PP scheduler must retain the draft width.
+        assert (
+            self._sched(
+                3, pipeline_parallel_size=2, enable_mixed_prefill_decode=False
+            ).mtp_k
+            == 3
+        )
+
+    def test_a_pure_prefill_step_verifies_nothing(self, seq_factory):
+        """With the flag on a pure-prefill batch leaves through the decode
+        loop's fall-through, not the prefill-only return. It still verifies
+        nothing: under DP a block drafter MAX-reduces `num_spec_step + 1`, and
+        a prefill rank reporting the decode width widens its decoding peers."""
+        sched = self._sched(3)
+        sched.add(seq_factory([1, 2, 3, 4]))
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_decode == 0 and batch.total_seqs_num_prefill == 1
+        assert batch.num_spec_step == 0
+
+    def test_a_mixed_step_keeps_the_decode_width(self, seq_factory):
+        sched = self._sched(3)
+        decode = seq_factory([1, 2, 3, 4])
+        sched.add(decode)
+        sched.schedule()
+        decode.num_cached_tokens = decode.num_prompt_tokens
+        decode.append_token(99)
+        sched.add(seq_factory(list(range(10, 20))))
+        batch, _ = sched.schedule()
+        assert batch.is_mixed and batch.num_spec_step == 3
+
+    def test_mixed_step_fills_the_budget_exactly(self, seq_factory):
+        sched = self._sched(3)
+        decode = seq_factory([1, 2, 3, 4])
+        sched.add(decode)
+        sched.schedule()  # prefill
+        decode.num_cached_tokens = decode.num_prompt_tokens
+        decode.append_token(99)
+        sched.add(seq_factory(list(range(10, 40))))  # 30-token prompt: chunked
+        batch, _ = sched.schedule()
+        assert batch.is_mixed
+        # [prefill chunk | decode row]; the decode row forwards anchor + 3.
+        assert batch.num_scheduled_tokens[1] == 4
+        # 16 - one reserved row of 4 = 12 for prefill, and nothing left over.
+        assert batch.num_scheduled_tokens[0] == 12
+        assert batch.total_tokens_num == 16

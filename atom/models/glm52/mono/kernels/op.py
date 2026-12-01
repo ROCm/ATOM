@@ -9,6 +9,7 @@ import os
 from dataclasses import replace
 
 import torch
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from atom.models.glm52.mono.kernels.geometry_config import (
     GLM5_CONFIG,
@@ -32,10 +33,10 @@ from atom.models.glm52.mono.kernels.geometry_config import (
     validate_shard,
 )
 from atom.models.glm52.mono.kernels.kernel import build_glm5_monokernel
-from atom.models.glm52.mono.kernels.layout import INDEX_ALIGNED_DIM, INDEX_DIM, INDEX_TILE, layout, stage_tasks
+from atom.models.glm52.mono.kernels.layout import INDEX_ALIGNED_DIM, INDEX_DIM, INDEX_TILE, layout, stage_tasks, uv_by_head
 from atom.models.glm52.mono.kernels.geometry import WAVES as MONO_WAVES
 from atom.models.glm52.mono.kernels.geometry import TL_COLS
-from atom.models.glm52.mono.storage.packing import (
+from atom.mono.weights.packing import (
     pack_bf16,
     pack_fp8,
     pack_layer_weights,
@@ -45,7 +46,8 @@ from atom.models.glm52.mono.storage.packing import (
 )
 from atom.mono.runtime.consensus import tp_uniform_local_validation
 from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
-from atom.models.glm52.mono.storage.layer import LayerWeights, prepare_mxfp4_expert_storage
+from atom.mono.runtime.uncached import uncached_bytes
+from atom.mono.weights.layer import LayerWeights, prepare_mxfp4_expert_storage
 
 __all__ = ["Glm5MonoKernel"]
 
@@ -57,7 +59,9 @@ def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | st
     expert_mxfp4 = t["w_ug"].dtype is torch.uint8
     moe_mode = MoeMode.A16W4 if expert_mxfp4 else MoeMode.W8A8
     profile = replace(W.config, attention_weight=AttentionWeight(attention_weight))
-    if profile.attention_weight is AttentionWeight.FP8_PTPC:
+    # production's own projections, read in place
+    in_place = profile.attention_weight in (AttentionWeight.FP8_PTPC, AttentionWeight.BF16_ABSORB_FP8)
+    if in_place:
         attention = {
             "w_qkv_a": t["w_qkv_a"],
             "w_q_b": t["w_q_b"],
@@ -81,8 +85,8 @@ def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | st
         packed["w_r"] = pack_bf16(t["w_r"])
         packed.update(dict(zip(("w_ug", "s_ug", "w_dn", "s_dn"), prepare_mxfp4_expert_storage(W, canonical=False))))
         return packed
-    if profile.attention_weight is AttentionWeight.FP8_PTPC:
-        raise ValueError("PTPC attention currently requires ATOM expert storage")
+    if in_place:
+        raise ValueError(f"{profile.attention_weight.value} attention currently requires ATOM expert storage")
     packed = pack_layer_weights(
         t,
         moe_mode,
@@ -273,12 +277,14 @@ class Glm5MonoKernel:
             npes=npes,
             inter=W.config.inter,
             split_head_merge=W.heads // MONO_WAVES > 1,
+            uv_by_head=uv_by_head(samples, dcp_size),
         )
         n_tasks = sum(n for _, n in self.stages)
         self._owns_runtime = runtime is None
-        # Every rank-local device allocation of this constructor happens in one
-        # attempt-report-agree window, ahead of `SymmetricPeerBuffer`'s
-        # collective constructor. See `_allocate_rank_local`.
+        # The rank-local device allocations of this constructor. When this call
+        # owns the runtime they are agreed across ranks ahead of
+        # `SymmetricPeerBuffer`'s collective constructor; otherwise a failure
+        # propagates to the caller's own agreement. See `_allocate_rank_local`.
         self._allocate_rank_local(dev, group)
         if runtime is None:
             self.peer_buffer = SymmetricPeerBuffer(self.sym_layout["_bytes"], rank=rank, npes=npes, group=group)
@@ -314,9 +320,9 @@ class Glm5MonoKernel:
             native_fp4_mfma=native_fp4_mfma,
             rope_dtype=rope_dtype,
             uv_scale_rows=(
-                128
-                if self.attention_weight in (AttentionWeight.BF16, AttentionWeight.FP8_PTPC)
-                else W.t["w_uv"].shape[0] // W.t["s_uv"].shape[0]
+                W.t["w_uv"].shape[0] // W.t["s_uv"].shape[0]
+                if self.attention_weight is AttentionWeight.FP8_BLOCK128
+                else 128
             ),
             indexer_cp=indexer_cp,
         )
@@ -333,11 +339,20 @@ class Glm5MonoKernel:
         earlier one would be a collective ORDER mismatch, which hangs, instead
         of the uniform fallback every other refusal in this path gives.
 
-        So every rank attempts, every rank reports, and the whole group raises
-        together: a rank that succeeded locally still raises, so nobody is left
-        holding state the others do not have. It is `MonoUnsupported`, not a
-        `RuntimeError`, because `_build` routes on it; the verdict is already
-        agreed, so falling back on it is safe."""
+        So, when this call owns the runtime, every rank attempts, every rank
+        reports, and the whole group raises together: a rank that succeeded
+        locally still raises, so nobody is left holding state the others do not
+        have. It is `MonoUnsupported`, not a `RuntimeError`, because `_build`
+        routes on it; the verdict is already agreed, so falling back on it is
+        safe.
+
+        A layer that reuses a runtime creates no peer buffer, so it runs no
+        collective at all and a failure propagates as is. `_build` builds every
+        layer of a width inside one try and agrees once after the loop; a
+        per-layer agreement here would let a rank that failed later in one
+        layer (in `build_glm5_monokernel`, say) reach that outer agreement
+        while its peers sit in the next layer's, the two gathers pair up, and
+        the peers then wait in an outer gather nobody else enters."""
 
         failure = None
         try:
@@ -376,13 +391,16 @@ class Glm5MonoKernel:
             else:
                 self.index_params = None
             if self._owns_runtime:
-                self.scratch = torch.zeros(self.scr_layout["_bytes"], dtype=torch.uint8, device=dev)
+                self.scratch = uncached_bytes(self.scr_layout["_bytes"], dev)
                 self.step = torch.zeros(1, dtype=torch.int32, device=dev)
         except Exception as error:
+            if not self._owns_runtime:
+                raise
             failure = error
-        tp_uniform_local_validation(
-            failure, group=group, world_size=self.npes, context="mono rank-local allocation failed"
-        )
+        if self._owns_runtime:
+            tp_uniform_local_validation(
+                failure, group=group, world_size=self.npes, context="mono rank-local allocation failed"
+            )
 
     def debug(self, name: str, shape, dtype=torch.float32, pairs=True, bf2=False) -> torch.Tensor:
         """Values of a scratch mailbox (``(value, tag)`` pairs unless ``pairs=False``;
@@ -538,7 +556,8 @@ class Glm5MonoKernel:
         p = lambda x: x.data_ptr()  # noqa: E731
         for chunk in range(chunks):
             row = chunk * self.S
-            self.launch(
+            _run_compiled(
+                self.launch,
                 p(h) + row * HIDDEN * h.element_size(),
                 p(x_out) + row * HIDDEN * x_out.element_size(),
                 p(block_tables) if self.with_indexer and self.kv_cache_layout is KvCacheLayout.ATOM else p(cur_pos),
@@ -578,7 +597,7 @@ class Glm5MonoKernel:
                 p(self.step),
                 self.rank,
                 layer,
-                stream=torch.cuda.current_stream(),
+                torch.cuda.current_stream(),
             )
             if chunk + 1 < chunks or advance:
                 self.advance_step()

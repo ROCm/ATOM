@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """A rank-local allocation failure in ``Glm5MonoKernel.__init__`` must end in a
 UNIFORM refusal, not a hang.
 
@@ -8,6 +12,11 @@ in a gloo collective the failing rank never joins. This runs
 with one rank made to fail. It does not run the constructor: that needs a GPU
 and FlyDSL, so the line in ``__init__`` that calls the method is not covered
 here.
+
+Only the call that owns the runtime agrees. A layer that reuses a runtime
+creates no peer buffer, so its failure propagates to `_build`'s one agreement
+after the layer loop; a per-layer agreement there would pair with that outer
+one on a rank that failed later in a layer, and hang its peers.
 """
 
 from __future__ import annotations
@@ -37,8 +46,12 @@ def _worker(rank, world, init, fail_at, out):
     stub.build_glm5_monokernel = None
     sys.modules[stub.__name__] = stub
     try:
-        from atom.models.glm52.mono.kernels import op
-        from atom.mono.runtime.consensus import MonoUnsupported
+        from aiter_stub import atom_without_aiter
+
+        with atom_without_aiter() as load:
+            op = load("atom.models.glm52.mono.kernels.op")
+            consensus = load("atom.mono.runtime.consensus")
+        MonoUnsupported = consensus.MonoUnsupported
 
         dist.init_process_group("gloo", init_method=init, rank=rank, world_size=world)
         names = (
@@ -73,19 +86,43 @@ def _worker(rank, world, init, fail_at, out):
                 raise torch.OutOfMemoryError("HIP out of memory in pack_fp8")
 
             op.pack_fp8 = oom
-        if rank == FAILER and fail_at == "scratch":
-            real_zeros = torch.zeros
 
-            def zeros(*args, **kwargs):
-                # once: gloo's own all_gather_object allocates a uint8 zeros too
-                if kwargs.get("dtype") is torch.uint8 and not fired:
-                    fired.append(True)
-                    raise torch.OutOfMemoryError("HIP out of memory in scratch")
-                return real_zeros(*args, **kwargs)
+        # `scratch` is uncached device memory; on the CPU a zeroed tensor
+        # stands in for it.
+        def scratch(nbytes, _dev):
+            if rank == FAILER and fail_at == "scratch":
+                raise torch.OutOfMemoryError("HIP out of memory in scratch")
+            return torch.zeros(nbytes, dtype=torch.uint8)
 
-            fired = []
+        op.uncached_bytes = scratch
 
-            op.torch.zeros = zeros
+        if fail_at == "build":
+            # `_build`'s shape: every layer of a width inside one try, one
+            # agreement after the loop. Layer 0 owns the runtime (and agrees on
+            # its allocations); layers 1 and 2 reuse it. FAILER fails in layer
+            # 1 AFTER its allocations, as `build_glm5_monokernel` would.
+            failure = None
+            try:
+                for layer in range(3):
+                    this._owns_runtime = layer == 0
+                    op.Glm5MonoKernel._allocate_rank_local(
+                        this, "cpu", dist.group.WORLD
+                    )
+                    if rank == FAILER and layer == 1:
+                        raise RuntimeError("build_glm5_monokernel failed")
+            except Exception as error:  # noqa: BLE001 - agreed below
+                failure = error
+            try:
+                consensus.tp_uniform_local_validation(
+                    failure,
+                    group=dist.group.WORLD,
+                    world_size=world,
+                    context="GLM-5.2 ops build failed",
+                )
+                out[rank] = "BUILT"
+            except MonoUnsupported as error:
+                out[rank] = f"REFUSED: {error}"
+            return
 
         try:
             op.Glm5MonoKernel._allocate_rank_local(this, "cpu", dist.group.WORLD)
@@ -143,3 +180,13 @@ def test_one_ranks_allocation_failure_refuses_every_rank(fail_at):
             verdict,
         )
         assert f"rank {FAILER}: OutOfMemoryError" in verdict, (rank, verdict)
+
+
+def test_a_later_layers_build_failure_refuses_every_rank_in_the_outer_agreement():
+    """A layer that reuses the runtime runs no collective of its own, so a
+    rank that fails in it meets its peers in `_build`'s one agreement."""
+    out = _run("build")
+    assert sorted(out) == list(range(WORLD))
+    for rank, verdict in out.items():
+        assert verdict.startswith("REFUSED: GLM-5.2 ops build failed"), (rank, verdict)
+        assert f"rank {FAILER}: RuntimeError" in verdict, (rank, verdict)
