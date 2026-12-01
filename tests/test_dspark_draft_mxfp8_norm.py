@@ -173,5 +173,6 @@ def test_shards_of_one_layout_concatenate(m):
 def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
     other = _shard(**kw)
     assert m.draft.concat_row_shards([_shard(), other]) is None
-    if "native_a8_group_rows" not in kw and "output_size" not in kw:
+    # a shard that is not native A8, runs bf16 or has a bias: not even alone
+    if {"runs_bf16", "bias"} & kw.keys() or kw.get("native_a8_group_rows", 1) is None:
         assert m.draft.concat_row_shards([other, other]) is None
