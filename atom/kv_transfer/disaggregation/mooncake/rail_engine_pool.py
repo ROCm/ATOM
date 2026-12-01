@@ -16,8 +16,11 @@ class RailEnginePool:
 
     Memory belongs to the connector and must outlive this pool. All engines
     register exactly the same MR ranges, but own separate lkeys and metadata.
-    Additional engines are created once, under a lock, on the first request,
-    using the RPC address supplied by local_ip_for_device. Multiple rails can
+    Additional engines are created once, under that rail's own lock, on the
+    first request, using the RPC address supplied by local_ip_for_device. A
+    ready rail is returned without taking any lock, and initializing one rail
+    (tens of seconds of memory registration) never blocks transfers on other
+    rails or the initialization of other rails. Multiple rails can
     share a reachable host address while retaining separate HCA filters.
     A failed rail stays failed until restart rather than retrying registration
     on every request or silently falling back to an unreachable rail.
@@ -40,7 +43,9 @@ class RailEnginePool:
         self._errors = {}
         self._local_ip_for_device = local_ip_for_device
         self._regions = None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # guards set_regions only
+        # One lock per rail, created up front so no lock is created lazily.
+        self._device_locks = {device: threading.Lock() for device in self._devices}
 
     def set_regions(self, ptrs, sizes):
         if len(ptrs) != len(sizes) or not ptrs:
@@ -57,7 +62,13 @@ class RailEnginePool:
             raise ValueError(
                 f"Consumer HCA {device!r} is not a configured matching rail"
             )
-        with self._lock:
+        # Fast path: an engine is published only after it is fully registered,
+        # and a published engine is never replaced, so no lock is needed.
+        if self._regions is not None:
+            engine = self._engines.get(device)
+            if engine is not None:
+                return engine
+        with self._device_locks[device]:
             if self._regions is None:
                 raise RuntimeError("Rail memory regions are not ready")
             if device in self._errors:

@@ -2,7 +2,7 @@
 """CPU tests for per-rail registration ownership and concurrent first use."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock, call
 
 import pytest
@@ -241,3 +241,70 @@ def test_empty_rail_address_does_not_initialize_an_engine(address):
     with pytest.raises(ValueError, match="No local address"):
         pool.get("ionic_6")
     factory.assert_not_called()
+
+
+class BlockingEngine(FakeEngine):
+    """An engine whose initialize() waits until the test releases it."""
+
+    def __init__(self, entered, release):
+        super().__init__()
+        self._entered = entered
+        self._release = release
+
+    def initialize(self, ip, metadata, protocol, device):
+        self._entered.set()
+        assert self._release.wait(timeout=10), "test never released initialize()"
+        return super().initialize(ip, metadata, protocol, device)
+
+
+def test_ready_rails_are_not_blocked_by_another_rails_initialization():
+    primary = FakeEngine()
+    entered, release = Event(), Event()
+    engines = {"ionic_4": FakeEngine(), "ionic_6": BlockingEngine(entered, release)}
+    order = iter(["ionic_4", "ionic_6"])
+    pool = RailEnginePool(
+        lambda: engines[next(order)],
+        primary,
+        "ionic_2",
+        ["ionic_2", "ionic_4", "ionic_6"],
+        lambda device: "127.0.0.1",
+    )
+    pool.set_regions([1024], [64])
+    ready = pool.get("ionic_4")
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        slow = executor.submit(pool.get, "ionic_6")
+        assert entered.wait(timeout=10)
+        # While ionic_6 registers memory, the primary and an already
+        # initialized rail must still be served immediately.
+        assert executor.submit(pool.get, "ionic_2").result(timeout=2) is primary
+        assert executor.submit(pool.get, "ionic_4").result(timeout=2) is ready
+        assert not slow.done()
+        release.set()
+        assert slow.result(timeout=10) is engines["ionic_6"]
+    assert pool.get("ionic_6") is engines["ionic_6"]
+
+
+def test_cold_rails_initialize_concurrently():
+    both_inside = Barrier(2)
+
+    class RendezvousEngine(FakeEngine):
+        def initialize(self, ip, metadata, protocol, device):
+            # Fails with BrokenBarrierError if initializations are serialized.
+            both_inside.wait(timeout=10)
+            return super().initialize(ip, metadata, protocol, device)
+
+    pool = RailEnginePool(
+        RendezvousEngine,
+        FakeEngine(),
+        "ionic_2",
+        ["ionic_2", "ionic_4", "ionic_6"],
+        lambda device: "127.0.0.1",
+    )
+    pool.set_regions([1024], [64])
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = {d: executor.submit(pool.get, d) for d in ("ionic_4", "ionic_6")}
+        engines = {d: f.result(timeout=20) for d, f in futures.items()}
+    assert engines["ionic_4"].device == "ionic_4"
+    assert engines["ionic_6"].device == "ionic_6"
+    assert engines["ionic_4"] is not engines["ionic_6"]
