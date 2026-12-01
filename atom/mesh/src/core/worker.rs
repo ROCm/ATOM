@@ -111,7 +111,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
     fn url(&self) -> &str;
     /// Get the worker's API key
     fn api_key(&self) -> &Option<String>;
-    /// Get the worker's type (Regular, Prefill, or Decode)
+    /// Get the worker's type (Regular, Prefill, Decode or Encode)
     /// Returns a reference to avoid cloning on every access
     fn worker_type(&self) -> &WorkerType;
 
@@ -403,6 +403,9 @@ pub enum WorkerType {
     },
     /// Decode worker for PD disaggregated mode
     Decode,
+    /// Encode worker for PD disaggregated mode: runs a request's vision
+    /// encoder ahead of prefill
+    Encode,
 }
 
 impl fmt::Display for WorkerType {
@@ -414,18 +417,45 @@ impl fmt::Display for WorkerType {
                 None => write!(f, "Prefill"),
             },
             WorkerType::Decode => write!(f, "Decode"),
+            WorkerType::Encode => write!(f, "Encode"),
         }
     }
 }
 
 impl WorkerType {
-    /// Get the metric label for this worker type
-    pub fn as_metric_label(&self) -> &'static str {
+    /// The worker's pool by name: its `worker_type` in configs and the worker API,
+    /// its metric label and its cache-aware tree
+    pub fn as_str(&self) -> &'static str {
         match self {
             WorkerType::Regular => metrics_labels::WORKER_REGULAR,
             WorkerType::Prefill { .. } => metrics_labels::WORKER_PREFILL,
             WorkerType::Decode => metrics_labels::WORKER_DECODE,
+            WorkerType::Encode => metrics_labels::WORKER_ENCODE,
         }
+    }
+
+    /// Get the metric label for this worker type
+    pub fn as_metric_label(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Parses a name `as_str` gives; a prefill worker comes without a bootstrap port.
+impl std::str::FromStr for WorkerType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            WorkerType::Regular,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ]
+        .into_iter()
+        .find(|worker_type| worker_type.as_str() == s)
+        .ok_or_else(|| format!("unknown worker type '{s}'"))
     }
 }
 
@@ -1115,11 +1145,7 @@ pub fn worker_to_info(worker: &Arc<dyn Worker>) -> WorkerInfo {
     let url = worker.url();
     let model_id = worker.model_id();
 
-    let worker_type_str = match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-    };
+    let worker_type_str = worker_type.as_str();
 
     let bootstrap_port = match worker_type {
         WorkerType::Prefill { bootstrap_port } => *bootstrap_port,

@@ -83,12 +83,14 @@ from atom.model_ops.dcp_ops import (
 from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
+from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
 from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
     fused_kv_per_tensor_quant,
     fused_qkv_per_tensor_quant,
 )
+from atom.model_ops.triton_mla_prefill_k_cat import cat_prefill_k, kernel_arch
 from atom.model_ops.utils import (
     dynamic_per_batched_tensor_quant,
     get_and_maybe_dequant_weights,
@@ -633,9 +635,7 @@ def _mla_absorb_bf16_enabled() -> bool:
     SGLANG_MLA_ABSORB_BF16 (PR #31604): on the tight MLPerf DeepSeek-R1 accuracy
     gate the low-precision absorb bmm is decisive, and BF16 recovers the margin.
     Default off (unchanged FP8 behavior)."""
-    import os
-
-    return os.environ.get("ATOM_MLA_ABSORB_BF16", "0") == "1"
+    return envs.ATOM_MLA_ABSORB_BF16
 
 
 def _maybe_view_mxfp4_weight_for_gather(
@@ -821,6 +821,8 @@ def mla_decode_is_persistent(
 class MLAAttention(nn.Module):
     # (heads, padded heads, floor) already logged, so each decode width logs once.
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
+    # Decode q writer (`mla_fused.q_out_writer`), chosen at init; None: default.
+    _decode_q_writer = None
 
     def __init__(
         self,
@@ -837,6 +839,9 @@ class MLAAttention(nn.Module):
         super().__init__()
         self.use_flydsl_fp8_prefill_attn = bool(envs.ATOM_USE_FLYDSL_FP8_PREFILL_ATTN)
         self._flydsl_fp8_mha_ok: bool | None = None
+        # Prefill K by `cat_prefill_k` on gfx1250 layers; elsewhere each site keeps
+        # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
+        self._prefill_k_cat_arch = kernel_arch()
         # Set by a model whose prefill token graph records up to the attention
         # core (`records_prefill_split`).
         self.split_prefill_recording = False
@@ -960,6 +965,7 @@ class MLAAttention(nn.Module):
         self.use_seg_mla = (not self.use_triton_mla) and envs.ATOM_MLA_PAGE_SIZE > 1
         # Shuffled KV cache; the decode kernel follows use_triton_mla.
         self.kv_shuffled = bool(envs.ATOM_MLA_KV_SHUFFLED)
+        self._decode_q_writer = select_decode_q_writer(self)
         self.use_flydsl_gather_kv_b_proj = bool(envs.ATOM_USE_FLYDSL_GATHER_KV_B_PROJ)
         # Resolved on the first gather, when the weights and cache exist; see
         # `_kv_b_proj_gather`. None = not asked yet.
@@ -1327,9 +1333,12 @@ class MLAAttention(nn.Module):
         a short-prompt smoke test happens to reach leaves the others to fail
         later, under chunked prefill, as a head-dim error.
 
-        The slice is deliberately NOT made contiguous. It leaves
-        ``stride(-2) == qk_nope_head_dim + pad`` against ``size(-1) ==
-        qk_nope_head_dim``, and all five flash-attention sites take it as is.
+        The slice is deliberately NOT made contiguous. On q and on the gathered
+        workspace K it leaves ``stride(-2) == qk_nope_head_dim + pad`` against
+        ``size(-1) == qk_nope_head_dim``, and flash-attention takes it as is.
+        On gfx1250, K from kv_b_proj is already the split view (row pitch
+        ``qk_nope_head_dim + v_head_dim``, like V), and the slice is a no-op on
+        it; other arches slice the concatenated K like q.
         Measured on gfx950 rather than assumed: against a ``.contiguous()``
         copy of the same slice the output is bit-identical (max abs diff 0.0),
         so the kernel takes its row pitch from the stride and not from
@@ -1385,13 +1394,22 @@ class MLAAttention(nn.Module):
             )
 
     def _prepare_prefill_k(self, k_nope, k_rope):
-        """Keep K split for FP8 quantization; materialize it for BF16 attention."""
+        """Keep K split for FP8 quantization; materialize it for BF16 attention.
+
+        Other arches concatenate K as on main. On gfx1250 with a zero rope pad,
+        K is the kv_b_proj split view itself (row pitch ``qk_nope_head_dim +
+        v_head_dim``, like V); `_drop_rope_pad` is then a no-op on it.
+        """
         if self._flydsl_fp8_mha_ok:
             return k_nope, None if self.rope_is_zero_pad else k_rope
-        return (
-            torch.cat((k_nope, k_rope.expand((*k_nope.shape[:-1], -1))), dim=-1),
-            None,
-        )
+        if not self._prefill_k_cat_arch:
+            return (
+                torch.cat((k_nope, k_rope.expand((*k_nope.shape[:-1], -1))), dim=-1),
+                None,
+            )
+        if self.rope_is_zero_pad:
+            return k_nope, None
+        return cat_prefill_k(k_nope, k_rope), None
 
     def _flash_attn_prefill(
         self,
@@ -1549,8 +1567,9 @@ class MLAAttention(nn.Module):
             absorb_bf16 = _mla_absorb_bf16_enabled()
             if absorb_bf16:
                 # BF16 absorb: keep the up-proj matrices in BF16 and skip the
-                # per-batched-tensor FP8 quant; the bmm sites run torch.bmm. A
-                # None scale is the BF16 marker the bmm paths branch on.
+                # per-batched-tensor FP8 quant; the bmm sites run AITER's Triton
+                # batched_gemm_bf16. A None scale is the BF16 marker the bmm
+                # paths branch on.
                 self.W_K, self.W_K_scale = W_K.contiguous(), None
                 self.W_V, self.W_V_scale = W_V.contiguous(), None
             else:
@@ -1967,7 +1986,12 @@ class MLAAttention(nn.Module):
         )
 
     @mark_trace(prefix="q_proj_and_k_up_proj", torch_compile=False)
-    def _q_proj_and_k_up_proj(self, x, x_scale=None, group=False, k_up_proj=True):
+    def _q_proj_and_k_up_proj(
+        self, x, x_scale=None, group=False, k_up_proj=True, q_nope_out=None
+    ):
+        # q_nope_out: optional (B, N, L) destination (BF16-absorb path only),
+        # e.g. the q_nope slice of the fused-rope q_out; the GEMM stores into
+        # it in its dtype and it is returned as the K-up result.
         # QREP: q_proj emits the full DCP-group head set. group=True (decode)
         # keeps them all and uses W_K_qrep, so the caller skips the AllGather Q;
         # group=False (prefill / non-QREP) takes only this rank's heads.
@@ -2010,8 +2034,13 @@ class MLAAttention(nn.Module):
             # BF16 absorb via Triton batched GEMM (gfx1250-safe; torch.bmm's
             # hipBLASLt bf16 batched path memory-faults). batched_gemm_bf16 does
             # X @ W^T with W (B,N,K): q_nope (N,B,P) @ W_K (N,L,P)^T -> (N,B,L),
-            # then -> (B,N,L) to match the fp8/fp4 output layout.
-            ql_nope = _aiter_triton_bf16_bmm(q_nope, W_K).transpose(0, 1)
+            # then -> (B,N,L) to match the fp8/fp4 output layout. A prestored q_out
+            # (q_nope_out) takes the result through YQ's transposed strides.
+            if q_nope_out is None:
+                ql_nope = _aiter_triton_bf16_bmm(q_nope, W_K).transpose(0, 1)
+            else:
+                _aiter_triton_bf16_bmm(q_nope, W_K, YQ=q_nope_out.transpose(0, 1))
+                ql_nope = q_nope_out
         else:
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
@@ -3696,6 +3725,7 @@ class MLAAttention(nn.Module):
                 and self.dcp_prefill_qrep
                 and attn_metadata.dcp_sparse_prefill_kv is None,
             )
+            q_out_prestored = None
             absorb_into_q_out = (
                 use_qrep
                 and context.is_prefill
@@ -3705,6 +3735,28 @@ class MLAAttention(nn.Module):
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False
                 )
+            elif (
+                self._decode_q_writer is not None
+                and (
+                    pre := self._decode_q_writer.prepare(
+                        self,
+                        q=q,
+                        q_scale=q_scale,
+                        k_nope=k_nope,
+                        k_rope=k_rope,
+                        positions=positions,
+                        kv_cache=kv_cache,
+                        attn_metadata=attn_metadata,
+                        use_qrep=use_qrep,
+                    )
+                )
+                is not None
+            ):
+                if pre.rope_cache_done:
+                    # The writer also wrote the RoPE slice and the KV cache, on
+                    # pure decode: only the decode attention is left.
+                    return self._forward_decode(pre.q_out, kv_cache, attn_metadata)
+                q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
             else:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep
@@ -3737,7 +3789,9 @@ class MLAAttention(nn.Module):
             else:
                 write_slot_mapping = attn_metadata.slot_mapping
 
-            if self.use_seg_mla:
+            if q_out_prestored is not None:
+                q_out = q_out_prestored
+            elif self.use_seg_mla:
                 # Seg path: allocate q_out with a padded last dim so each head row
                 # has a 768-byte stride (required by the gfx1250 decode asm). The
                 # kernel only writes the first kv_lora_rank + qk_rope_head_dim
@@ -3800,6 +3854,7 @@ class MLAAttention(nn.Module):
                         apply_scale=True,
                         q_out=q_out,
                         shuffled_kv_cache=True,
+                        q_nope_prestored=q_out_prestored is not None,
                     )
                 elif self.use_seg_mla and self.dcp_world_size <= 1:
                     kv_cache_seg = self._seg_kv_cache_view(kv_cache)
