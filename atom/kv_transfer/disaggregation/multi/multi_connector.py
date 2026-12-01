@@ -506,6 +506,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def lookup_would_defer(self, seq: Any) -> bool:
         return any(c.lookup_would_defer(seq) for c in self._connectors)
 
+    def tier_probe(self, seq: Any, num_hbm_tokens: int) -> int:
+        """The longest prompt prefix any sub's tier likely holds (ranking only)."""
+        probes = self._sub_methods("tier_probe")
+        return max((int(p(seq, num_hbm_tokens)) for p in probes), default=0)
+
     def close(self) -> None:
         """Close every sub-connector that holds threads (the offload tier's)."""
         for connector in self._connectors:

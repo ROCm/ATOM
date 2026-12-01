@@ -2127,6 +2127,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the group has no decode. A release whose forward also decodes (mixed
     # batching) arms no interval, as no mixed forward does: intended.
     "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
+    # Order of the waiting queue at prefill admission (`Scheduler._order_waiting`).
+    # "fcfs": arrival order. "cached_first": the fewest prompt tokens left to
+    # compute (prompt minus the HBM prefix hit or the offload tier's known
+    # prefix) first, ties by arrival; a request waiting
+    # ATOM_PREFILL_ORDER_MAX_WAIT_S or longer goes first, in arrival order.
+    # A request the offload tier has not been asked about yet ranks by the
+    # connector's pin-free estimate (`tier_probe`; umbp_store's prefetched
+    # answers and its optional tier index, `offload/tier_index.py`).
+    "ATOM_PREFILL_ORDER": lambda: os.getenv("ATOM_PREFILL_ORDER", "fcfs").strip(),
+    "ATOM_PREFILL_ORDER_MAX_WAIT_S": lambda: _finite_float_env(
+        "ATOM_PREFILL_ORDER_MAX_WAIT_S", 60.0, allow_zero=True
+    ),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
