@@ -435,6 +435,7 @@ def test_pd_lifecycle_snapshot_tracks_actual_state_and_transfer_slots(
     seq.state_slots = bm.state.pop_many(1)
     seq.block_table = new_block_table([0])
     producer.update_state_after_alloc(seq)
+    producer.note_scheduled_tokens({seq.id: seq}, [1])
     admitted = snapshot()
     assert admitted["state_pins"] == admitted["state_slots_used"] == 1
     assert admitted["early_sources"] == 1
