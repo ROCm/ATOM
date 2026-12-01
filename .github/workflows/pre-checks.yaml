@@ -115,6 +115,13 @@ jobs:
           # A broken install fails here instead of skipping the module.
           python3 -c "import triton"
           python3 -m pytest tests/test_mla_prefill_k_cat.py -q --junitxml=mla-k-copy-report.xml
+      - name: Report unit test durations
+        if: ${{ !cancelled() }}
+        run: |
+          python3 .github/scripts/unit_test_durations.py \
+            unit-report.xml mla-k-copy-report.xml \
+            --out unit-test-durations.txt \
+            --summary "${GITHUB_STEP_SUMMARY}"
       - name: Upload JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -123,3 +130,4 @@ jobs:
           path: |
             unit-report.xml
             mla-k-copy-report.xml
+            unit-test-durations.txt
