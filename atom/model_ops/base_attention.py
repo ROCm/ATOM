@@ -757,6 +757,38 @@ def run_pa_decode(
         )
 
     if not pa_decode_gluon_supports_arch():
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        arch = get_gfx_runtime()
+        # Route GPUs with neither Gluon nor FlyDSL paged decode (e.g. RDNA4)
+        # to the Wave32 Triton 5D-SHUFFLE Split-KV decode kernel. FlyDSL-capable
+        # architectures (gfx1250) preserve their exact fail-fast contract.
+        if arch not in _FLYDSL_PA_ARCHS:
+            if k_cache.dim() == 5 and v_cache.dim() == 5:
+                from atom.model_ops.triton_pa_decode_rdna import (
+                    pa_decode_triton_shuffle,
+                )
+
+                return pa_decode_triton_shuffle(
+                    output=output,
+                    q=q,
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    context_lens=context_lens,
+                    block_tables=block_tables,
+                    softmax_scale=softmax_scale,
+                    max_seqlen_q=max_seqlen_q,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    alibi_slopes=alibi_slopes,
+                    sinks=sinks,
+                    sliding_window=sliding_window,
+                )
+            raise RuntimeError(
+                f"Neither gluon nor FlyDSL paged decode supports {arch}, and "
+                "Triton 5D-SHUFFLE decode requires 5D KV caches "
+                f"(got k_cache {tuple(k_cache.shape)}, v_cache {tuple(v_cache.shape)})"
+            )
         raise RuntimeError(
             "This GPU has no gluon paged decode: set ATOM_PA_FLYDSL=1"
             if not envs.ATOM_PA_FLYDSL
