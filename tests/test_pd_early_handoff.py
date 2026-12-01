@@ -144,6 +144,7 @@ def _allocate(p, seq, blocks):
 
     seq.block_table = new_block_table(blocks)
     p.update_state_after_alloc(seq)
+    p.note_scheduled_tokens({seq.id: seq}, [1])
     return p.build_connector_meta()
 
 
@@ -301,6 +302,26 @@ def test_obsolete_speculative_env_cannot_answer_a_queued_request(
     assert p._pinned_pages == 3
 
 
+def test_allocation_charges_pins_but_zero_work_does_not_answer(
+    monkeypatch, seq_factory
+):
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True, num_kvcache_blocks=4)
+    first = seq_factory(_prompt(3), kv_transfer_params=p_params("first"))
+    next_request = seq_factory(_prompt(2), kv_transfer_params=p_params("next"))
+    first.block_table = new_block_table([0, 1, 2])
+    p.update_state_after_alloc(first)
+    assert p._pinned_pages == 3 and not p._early_answer.sent
+    assert not p.admission_ready(next_request)  # same-pass capacity is already charged
+    p.note_scheduled_tokens({first.id: first}, [0])
+    assert not p._early_answer.sent
+    assert p._pending_chunked_admissions == {first.id: "first"}
+    p.note_scheduled_tokens({first.id: first}, [1])
+    p.note_scheduled_tokens({first.id: first}, [1])
+    assert p._early_answer.sent == ["first"] and p._pinned_pages == 3
+
+
 def test_lifecycle_without_early_handoff_touches_no_early_source_state(
     monkeypatch, seq_factory
 ):
@@ -429,6 +450,7 @@ def test_undone_allocation_releases_the_pin(monkeypatch, seq_factory):
 
     a.block_table = new_block_table([0, 1, 2])
     p.update_state_after_alloc(a)
+    p.note_scheduled_tokens({a.id: a}, [1])
     assert str(a.id) in p._spec_pins and p._early_answer.sent == ["early-a"]
     clock = mc.time.monotonic()
     p.cancel_preadmission(a)
@@ -484,6 +506,7 @@ def test_rolled_back_request_whose_d_never_comes_expires_without_a_source(
 
     seq.block_table = new_block_table([0, 1, 2])
     p.update_state_after_alloc(seq)
+    p.note_scheduled_tokens({seq.id: seq}, [1])
     p.cancel_preadmission(seq)
     seq.block_table = new_block_table([])
     assert p._waiting_stateful == 1 and p._pinned_pages == 0
@@ -580,6 +603,7 @@ def test_admission_room_tracks_pin_ack_and_allocation_rollback(
 
     a.block_table = new_block_table([0, 1])
     p.update_state_after_alloc(a)
+    p.note_scheduled_tokens({a.id: a}, [1])
     assert p.get_early_handoff_stats()["pinned_pages"] == 2
     assert p.get_early_handoff_stats()["state_pins"] == 1
     assert not p.admission_ready(b)

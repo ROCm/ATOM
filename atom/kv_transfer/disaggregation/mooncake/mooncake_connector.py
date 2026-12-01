@@ -663,6 +663,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._awaiting_send.discard(str(seq.id))
             self._unpin(seq.id)
             self._forget_early_source(seq.id)
+            if (seq.kv_transfer_params or {}).get(
+                "pd_early_handoff"
+            ) and seq.id not in self._answered:
+                self._pending_chunked_admissions.pop(seq.id, None)
         if previous_waiting is not None:
             self._set_waiting(*previous_waiting)
         elif (
@@ -670,7 +674,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             and (seq.kv_transfer_params or {}).get("pd_early_handoff")
             and seq.id in self._answered
         ):
-            # Answered when this allocation was made, so D may reserve it now:
+            # Already answered at this allocation's prefill commit, so D may
+            # reserve it now:
             # it waits registered until D reaches it or it can reallocate.
             self._register_waiting(seq, time.monotonic())
         if was_ready:
@@ -688,12 +693,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                     seq.id in self._chunked_ready,
                 ),
             )
-            if (seq.kv_transfer_params or {}).get(
-                "pd_early_handoff"
-            ) and seq.id not in self._answered:
-                # P schedules its prefill now: answer the router, so D
-                # reserves its pages while P computes.
-                self._answer(seq)
         d_reported = seq.id in self._chunked_ready
         self._pop_waiting(seq.id)
         self._chunked_ready.discard(seq.id)
@@ -709,6 +708,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._spec_pins[str(seq.id)] = len(seq.block_table)
             self._pinned_pages += len(seq.block_table)
             self._unanswered_page_room = None
+            # Internal source registration may precede prefill (a Store-only
+            # load). D learns nothing until the positive-work answer below.
+            self._pending_chunked_admissions[seq.id] = params["transfer_id"]
             if seq.has_per_req_cache:
                 self._spec_state_pins.add(str(seq.id))
             self._early_sources[str(seq.id)] = seq
@@ -979,7 +981,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     #
     # P answers the router (NDJSON line 1) for an early request when its
     # scheduler first schedules the request's prefill, not at DP dispatch: when
-    # it allocates the source (`update_state_after_alloc`). Until
+    # it commits positive prefill work (`note_scheduled_tokens`), after source
+    # allocation. A Store-only early load can allocate and register its owned
+    # source internally on a HOLD tick without scheduling prefill, so
+    # allocation alone must not notify D. Until
     # then D knows nothing of the request, so a request queued behind P's own
     # work makes D reserve no pages and starts neither P's admission clock
     # (`chunked_admission_timeout_s`) nor the worker's lookup clock
@@ -988,13 +993,33 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # engine loops and the request outputs carry nothing for it).
 
     def _answer(self, seq: Sequence) -> None:
-        """Let `seq`'s front end answer the router now. The transfer is
-        registered with the worker at once, so D's arrival is reported."""
+        """Let `seq`'s front end answer the router now. The worker already
+        tracks its allocated source (or a registered allocation rollback)."""
         transfer_id = seq.kv_transfer_params["transfer_id"]
         self._answered.add(seq.id)
-        self._pending_chunked_admissions[seq.id] = transfer_id
         if self._early_answer is not None:
             self._early_answer.send(transfer_id)
+
+    def note_scheduled_tokens(
+        self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
+    ) -> None:
+        """Answer only when the batch commits prefill work, before dispatch.
+
+        Allocation has already charged pins and protected the source, even
+        for an early Store load on a HOLD tick. Empty/zero-work ticks expose
+        no request to D and start no admission or lookup timeout.
+        """
+        if not self._speculative:
+            return
+        for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens):
+            if (
+                count > 0
+                and (seq.kv_transfer_params or {}).get("pd_early_handoff")
+                and seq.status != SequenceStatus.ABORTED
+                and str(seq.id) in self._awaiting_send
+                and seq.id not in self._answered
+            ):
+                self._answer(seq)
 
     # ---------------------------------------------- allocation before D's report
     #
@@ -1015,7 +1040,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # rule refuses is not answered: it waits for the pins to drain (D reaching
     # them, or the worker's lookup timeout releasing a finished one), and D
     # holds nothing for it, so nothing waits on it. Since P answers at
-    # allocation, a registered early request is one whose allocation was
+    # prefill commit, a registered early request is one whose allocation was
     # undone; D therefore reserves only requests P has
     # allocated or registered, and the old gap (a larger request registered
     # after the pins were taken, reserved by D ahead of a pinned one) cannot
