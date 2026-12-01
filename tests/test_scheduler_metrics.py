@@ -363,6 +363,140 @@ def test_deferred_free_counts_shared_blocks_once():
     assert values[("atom:kv_cache_blocks_deferred_free", ())] == 8
 
 
+@pytest.mark.parametrize("composite", [False, True])
+def test_pd_lifecycle_snapshot_tracks_actual_state_and_transfer_slots(
+    monkeypatch, composite
+):
+    """Connector reservations and allocator ownership are different readings;
+    preserve both through the core snapshot, DP aggregation and exporter."""
+    from aiter_stub import stubbed_aiter
+    from test_pd_early_handoff import (
+        _ack,
+        _finish_prefill,
+        make_scheduler_connector,
+        p_params,
+    )
+
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    scheduler = Scheduler(
+        MockConfig(
+            pool_entries={STATE_SLOT_CLASS: 4},
+            state_transfer_slots=1,
+            enable_prefix_caching=True,
+        )
+    )
+    bm = scheduler.block_manager
+    producer = make_scheduler_connector(monkeypatch, True, early=True)
+    producer.bind_block_manager(bm)
+    if composite:
+        connector = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+        # The real reporting producer plus a non-reporting tier exercises the
+        # composite forwarder without requiring an external Store service.
+        connector._connectors = [producer, SimpleNamespace()]
+    else:
+        connector = producer
+    scheduler.kv_connector = connector
+    handler = EngineUtilityHandler(None, Queue(), scheduler=scheduler)
+    exporter, _, _ = create_metrics_exporter()
+
+    def snapshot():
+        rank = handler.collect_metrics()
+        engine = SimpleNamespace(
+            core_mgr=SimpleNamespace(
+                latest_metrics={0: rank}, get_dp_router_statistics=dict
+            )
+        )
+        exporter.update(LLMEngine.get_metrics_statistics(engine))
+        values = samples(exporter)
+        labels = (("dp_rank", "0"), ("engine_role", "default"))
+        for key, value in rank["pd_lifecycle"].items():
+            name = "atom:pd_lifecycle_" + key
+            if name in {
+                "atom:pd_lifecycle_transfer_slot_moves",
+                "atom:pd_lifecycle_transfer_slots_full",
+            }:
+                continue  # cumulative transfer counters are not drain gauges
+            assert values[(name, labels)] == value
+        return rank["pd_lifecycle"]
+
+    initial = snapshot()
+    assert initial["state_slots_used"] == 0
+    assert initial["state_slots_total"] == 3
+    assert initial["transfer_slots_total"] == 1
+    seq = Sequence([1, 2], block_size=4, kv_transfer_params=p_params())
+    seq.has_per_req_cache = True
+    seq.state_slots = bm.state.pop_many(1)
+    seq.block_table = new_block_table([0])
+    producer.update_state_after_alloc(seq)
+    admitted = snapshot()
+    assert admitted["state_pins"] == admitted["state_slots_used"] == 1
+    assert admitted["early_sources"] == 1
+    _ack(producer, seq)
+    acknowledged = snapshot()
+    assert acknowledged["state_pins"] == 0
+    assert acknowledged["early_sources"] == 0
+    assert acknowledged["state_slots_used"] == 1  # ack did not free the live slot
+    bm.state._index(123, seq.state_slot)
+    assert bm.move_state_to_transfer_slot(seq) is not None
+    transferred = snapshot()
+    assert transferred["state_slots_used"] == 0
+    assert bm.state.occupancy()["slots_held"] == 1  # reusable checkpoint stays
+    assert transferred["transfer_slots_used"] == 1
+    _finish_prefill(producer, seq)
+    producer.send_finished(seq.id)
+    bm.state.release_many(seq.state_slots)
+    seq.state_slots = []
+    drained = snapshot()
+    assert all(
+        value == 0
+        for key, value in drained.items()
+        if key
+        not in {
+            "state_slots_total",
+            "transfer_slots_total",
+            "transfer_slot_moves",
+            "transfer_slots_full",
+            "sample_timestamp_seconds",
+        }
+    )
+
+
+def test_pd_lifecycle_timestamp_only_advances_when_owner_samples(monkeypatch):
+    from aiter_stub import stubbed_aiter
+    from test_pd_early_handoff import _p_scheduler
+
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    now = [100.0]
+    monkeypatch.setattr("atom.model_engine.engine_utility.time.time", lambda: now[0])
+    scheduler = _p_scheduler(monkeypatch)
+    handler = EngineUtilityHandler(None, Queue(), scheduler=scheduler)
+    ranks = {0: handler.collect_metrics()}
+    engine = SimpleNamespace(
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+    )
+    exporter, _, _ = create_metrics_exporter()
+    key = (
+        "atom:pd_lifecycle_sample_timestamp_seconds",
+        (("dp_rank", "0"), ("engine_role", "default")),
+    )
+    now[0] = 200.0
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    assert samples(exporter)[key] == 100.0  # a front-end refresh is not a new sample
+    now[0] = 300.0
+    ranks[0] = handler.collect_metrics()
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    assert samples(exporter)[key] == 300.0
+
+
 def test_cache_tiers_preserve_admitted_reuse_through_snapshots():
     from aiter_stub import stubbed_aiter
 

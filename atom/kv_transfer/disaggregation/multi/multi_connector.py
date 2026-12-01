@@ -1079,6 +1079,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(fn):
                 fn(seq)
 
+    def get_early_handoff_stats(self) -> dict[str, int]:
+        """Read P/D-owned lifecycle counters from the reporting sub-connectors."""
+        merged: dict[str, int] = {}
+        for read in self._sub_methods("get_early_handoff_stats"):
+            for key, value in read().items():
+                merged[key] = merged.get(key, 0) + value
+        return merged
+
     def get_statistics(self) -> dict[str, int]:
         """Merge offload metrics across subs, summing shared counters.
 

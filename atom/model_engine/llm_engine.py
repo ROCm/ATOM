@@ -632,6 +632,15 @@ class LLMEngine:
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
+            "pd_lifecycle_metrics": [
+                {
+                    "dp_rank": rank,
+                    "engine_role": stats.get("role") or "default",
+                    **stats["pd_lifecycle"],
+                }
+                for rank, stats in latest_metrics.items()
+                if stats.get("enabled") and "pd_lifecycle" in stats
+            ],
             "scheduler_metrics": [
                 {
                     "dp_rank": rank,

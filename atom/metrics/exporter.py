@@ -140,6 +140,51 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
+        for key, documentation in (
+            (
+                "sample_timestamp_seconds",
+                "Unix time of the actual engine-rank lifecycle sample; front-end refreshes do not advance it.",
+            ),
+            ("pinned_pages", "Producer pages reserved before D's admission report."),
+            (
+                "pinned_requests",
+                "Producer requests reserved before D's admission report.",
+            ),
+            ("state_pins", "Producer state reservations before D's admission report."),
+            ("early_sources", "Producer sources awaiting D's admission report."),
+            (
+                "registered_waiting",
+                "Registered P/D requests awaiting source allocation.",
+            ),
+            (
+                "stateful_waiting",
+                "Registered stateful requests awaiting source allocation.",
+            ),
+            ("answered", "Early requests already answered by the producer."),
+            ("send_claims", "P/D source allocations still claimed by a transfer."),
+            (
+                "state_slots_used",
+                "Actual allocator state slots occupied by requests or readers; reusable cached checkpoints are excluded.",
+            ),
+            ("state_slots_total", "Actual allocator state-slot capacity."),
+            ("transfer_slots_used", "Actual P/D state transfer slots occupied."),
+            ("transfer_slots_total", "Actual P/D state transfer-slot capacity."),
+            (
+                "orphan_state_load_requests",
+                "Requests whose abandoned state loads still retain allocator slots.",
+            ),
+        ):
+            metric = GaugeMetricFamily(
+                "atom:pd_lifecycle_" + key,
+                documentation,
+                labels=["dp_rank", "engine_role"],
+            )
+            for stats in snapshot.get("pd_lifecycle_metrics", ()):
+                metric.add_metric(
+                    [str(stats["dp_rank"]), stats["engine_role"]], float(stats[key])
+                )
+            yield metric
+
         for name, documentation, value in (
             (
                 "atom:requests_finished",
