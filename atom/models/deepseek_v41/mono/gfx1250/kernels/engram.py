@@ -70,9 +70,9 @@ RS = KCH + 16          # padded LDS row of the A chunk (bank spread)
 # (engtp) the kv sharded by TP rank: rank k computes the hidden columns [k * 1280, (k + 1) * 1280) of every branch
 # (ETL = 80 N tiles a branch, ENT = 400 a rank: CTAs 0..49 x 8 waves) and pushes them to the 3 peers' receive regions as
 # self-tagged LL words {rows 2p, 2p+1 | tag | rows 2p+2, 2p+3 | tag} (bf16, the same values it stores to its own engkv)
-ETL = HD5 // 16 // 4
+ETL = HD5 // 16 // D.TP
 ENT = 5 * ETL
-ETP_TG = 40960         # words a source rank in a receive region (attention.tp3's TP_TG)
+ETP_TG = D.TP_TG       # words a source rank in a receive region (attention.tp3's TP_TG)
 
 
 def eng_eoff(TR):
@@ -177,7 +177,7 @@ def stage_engkv(c):
                         v = fx.Vector.from_elements([_pk2(acc[mi][4 * u], acc[mi][4 * u + 1]), c["etag"],
                                                      _pk2(acc[mi][4 * u + 2], acc[mi][4 * u + 3]), c["etag"]], I32)
                         slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
-                        for o in range_constexpr(4):
+                        for o in range_constexpr(D.TP):
                             if o != c["rank"]:
                                 hx.gstore(c["erecv"][o] + i64(c["rank"] * ETP_TG + slot) * 16, v, nt=True)
 
@@ -187,9 +187,9 @@ def eng_fetch(c, b, r, cc, kvv):
     """(engtp) The gate owner b's kv of (row r, hidden col cc), 5 branches: its own rank's shard from kvv (the local
     engkv loads), another rank's (owner b's 32 cols: rank b // 40's) from that rank's pushes to this rank's receive
     words (c: erecv, etag, rank), polled on their tags (bounded, the stop protocol as moe.recv_owner)."""
-    ksrc = b // (160 // 4)
+    ksrc = b // (160 // D.TP)
     rem = ksrc != c["rank"]
-    q0 = (cc - ksrc * (HD5 // 4)) // 16
+    q0 = (cc - ksrc * (HD5 // D.TP)) // 16
     r8 = r % 8
     eb = c["erecv"] + i64(ksrc * ETP_TG + ((r // 8) * ENT + q0) * 32 + (cc % 16) * 2 + r8 // 4) * 16
     gps = [eb + i64(h * ETL * 32 * 16) for h in range(5)]
@@ -390,7 +390,7 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
                     v = fx.Vector.from_elements([_pk2(acc[mi][4 * u], acc[mi][4 * u + 1]), etag,
                                                  _pk2(acc[mi][4 * u + 2], acc[mi][4 * u + 3]), etag], I32)
                     slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
-                    for o in range_constexpr(4):
+                    for o in range_constexpr(D.TP):
                         if o != rank:
                             hx.gstore(erecv[o] + i64(rank * ETP_TG + slot) * 16, v, nt=True)
 
@@ -404,12 +404,12 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
 NGR = 4                # n-gram length (the token and 3 before it)
 NHC = 8                # hash columns a lookback length
 NCOL = (NGR - 1) * NHC # 24 hash columns ("heads")
-HPR = NCOL // 4        # columns a TP rank (its host shard)
+HPR = NCOL // D.TP        # columns a TP rank (its host shard)
 LKW = 33               # LL words a (row, column): 32 code words of 8 B, then the 8 scale bytes
 LW = 64                # int64 words a slot in englook (runner._englook fills them once)
 LW_MULT, LW_SIZE, LW_OFF, LW_PAD, LW_ROW0, LW_WP, LW_SP, LW_SNAP = 0, 4, 28, 52, 53, 54, 55, 56
-LOOK_OFF = 16 * 40960 * 16 + 4 * 4 * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
-LOOK_END = 16 * 40960 * 16 + (2 << 20)                            # the half's end (step.RECV_HALF)
+LOOK_OFF = D.RECV_SLOTS * D.TP_TG * 16 + 4 * D.TP * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
+LOOK_END = D.RECV_SLOTS * D.TP_TG * 16 + (2 << 20)                            # the half's end (step.RECV_HALF)
 
 
 def look_words(TR):
@@ -419,7 +419,7 @@ def look_words(TR):
 
 def look_ok(TR):
     """The pushes of TR rows fit the receive half's free tail (TR <= 32: every served width, runner.MAX_STEP_ROWS = 6)."""
-    return LOOK_OFF + 4 * look_words(TR) * 16 <= LOOK_END
+    return LOOK_OFF + D.TP * look_words(TR) * 16 <= LOOK_END
 
 
 @ASTRewriter.transform
@@ -486,7 +486,7 @@ def stage_englook(c, e0, ncta, S):
         v = fx.Vector.from_elements([padded.select(z, cw[0]), tag, padded.select(z, cw[1]), tag], I32)
         vs = fx.Vector.from_elements([padded.select(z, sw[0]), tag, padded.select(z, sw[1]), tag], I32)
         wi = rank * look_words(TR) + ((sl * TR + row) * HPR + hl) * LKW
-        for o in range_constexpr(4):
+        for o in range_constexpr(D.TP):
             hx.gstore(Sd["lrecv"][o] + i64(wi + l) * 16, v, nt=True)
             if l == 0:
                 hx.gstore(Sd["lrecv"][o] + i64(wi + 32) * 16, vs, nt=True)

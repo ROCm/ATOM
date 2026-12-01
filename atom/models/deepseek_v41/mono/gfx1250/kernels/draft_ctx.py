@@ -396,11 +396,11 @@ def ctptr(tab, name):
 # unit ((tile * T + row) * 3 + j) of source slot r = columns 6 j .. 6 j + 5 of that tile row (3 words of bf16 pairs; j = 2:
 # columns 12..15, the last word padding). The slots live in each rank's receive half at CX_OFF (zeroed with the half a
 # step; tag: the step epoch's), between the sampling slots and the Markov words (tail.SOFF .. SOFF2).
-TPR = 4
-CX_TILES = H // 16 // TPR                     # 80 N tiles a rank
+TPR = D.TP
+CX_TILES = H // 16 // TPR                     # N tiles a rank (TP4: 80)
 CX_TMAX = 8                                   # rows a step (c1: 6)
-CX_SRC = CX_TILES * CX_TMAX * 3 * 16          # 30720 bytes a source slot
-CX_OFF = 16 * 40960 * 16 + (512 << 10)        # bytes into a receive half (tail.SOFF + 512 KB)
+CX_SRC = CX_TILES * CX_TMAX * 3 * 16          # bytes a source slot (TP4: 30720; the TP ranks' slots share the same area)
+CX_OFF = D.RECV_SLOTS * D.TP_TG * 16 + (512 << 10)        # bytes into a receive half (tail.SOFF + 512 KB)
 CX_DEPTH = 6                                  # K steps in flight a wave (latency-bound: 4 took 5.1-5.6 us a tile)
 CX_STAGE = 8192                               # LDS bytes: a tile's [T][16] bf16, past _lds_sum_out's partials
 
