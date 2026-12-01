@@ -54,6 +54,16 @@ from atom.model_engine.dynamic_chunking import (
 )
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
+from atom.model_engine.kv_swap import (
+    SWAP_DROP,
+    SWAP_IN,
+    SWAP_OUT,
+    SwapOp,
+    SwapRecord,
+    SwapSpace,
+    swap_in_reserve_blocks,
+    swap_unsupported_reason,
+)
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
@@ -1039,6 +1049,40 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # `--preemption-mode swap` (`kv_swap`): a preempted decode parks its
+        # blocks and state slots in host memory and resumes exactly, instead of
+        # recomputing. `swapped` holds them in swap-out order; `_swap_settling`
+        # the ones whose last forward's deferred output has not arrived yet
+        # (postprocess still settles them, as for any seq that skips a step).
+        # The engine sets `swap_executor`, which runs a pass's queued copies on
+        # every worker before `schedule` returns (see `kv_swap` on ordering).
+        self.preemption_mode = getattr(config, "preemption_mode", "recompute")
+        self.swap_space: SwapSpace | None = None
+        self.swapped: deque[Sequence] = deque()
+        self._swap_settling: dict[int, Sequence] = {}
+        self._swap_ops: list[SwapOp] = []
+        self.swap_executor = None
+        self.last_swap_stats: dict | None = None
+        self.swap_copy_ms_total = 0.0
+        # Requests of the last batch whose sampled output is still owed: a seq
+        # swapped out of it must wait for that output before coming back.
+        self._owed_output_ids: frozenset = frozenset()
+        if self.preemption_mode == "swap":
+            reason = swap_unsupported_reason(config)
+            if reason is not None:
+                raise ValueError(f"--preemption-mode swap is unsupported with {reason}")
+            self.swap_space = SwapSpace.from_config(config)
+            self._swap_reserve_blocks = swap_in_reserve_blocks(
+                int(config.num_kvcache_blocks)
+            )
+            logger.info(
+                "Preemption by swap: %.1f GiB host per rank, %d B a block, "
+                "%d B a slot, swap-in keeps %d blocks free",
+                self.swap_space.capacity_bytes / (1 << 30),
+                self.swap_space.block_bytes,
+                self.swap_space.slot_bytes,
+                self._swap_reserve_blocks,
+            )
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -2104,6 +2148,7 @@ class Scheduler:
         return (
             not self.waiting
             and not self.running
+            and not self.swapped
             and not self._rejected
             and not self.deferred_free_blocks
         )
@@ -2143,7 +2188,8 @@ class Scheduler:
             waiting_ids = {seq.id for seq in self.waiting}
             for sid in [sid for sid in blocked_since if sid not in waiting_ids]:
                 del blocked_since[sid]
-        if self.running or self._rejected:
+        if self.running or self._rejected or self.swapped:
+            # Swapped seqs come back (or recompute) only in a pass.
             return True
         if not self.waiting:
             return False
@@ -2663,12 +2709,26 @@ class Scheduler:
             result = self._schedule()
         finally:
             self.block_manager.reserved_decode_blocks = 0
+        if (
+            self._swap_settling
+            and not self.running
+            and (result is None or result[0] is None or not result[0].req_ids)
+        ):
+            self._recompute_unsettled_swaps()
+        # Before anything leaves this pass: the blocks a swap-out freed must
+        # not reach a writer off the forward stream until their copy is done.
+        self._flush_swap_ops()
         if self.pd_admission is not None and result is not None:
             batch, seqs = result
             if not batch.is_dummy_run:
                 self.pd_admission.scheduled(seqs.values())
+        if result is not None and result[0] is not None:
+            batch = result[0]
+            if batch.req_ids and batch.produces_output():
+                self._owed_output_ids = frozenset(batch.req_ids)
         # Here for the same reason as the tick: what this pass decided about
         # blocks reaches the pool's backend once, whichever return was taken.
+        # After `_flush_swap_ops`: blocks a swap-out freed are copied by then.
         self.block_manager.kv.flush()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
         return result
@@ -2831,7 +2891,12 @@ class Scheduler:
             self._balance_prefill_step(prefill_cost)
 
         # Rejections may still need an empty batch to dispatch connector cleanup.
-        if not self.running and not self.waiting and not self._rejected:
+        if (
+            not self.running
+            and not self.waiting
+            and not self._rejected
+            and not self.swapped
+        ):
             return None
 
         # Prefill and its probes share the tick's token and KV reservation.
@@ -2938,6 +3003,14 @@ class Scheduler:
                     seq, reason=f"unschedulable: {unschedulable}"
                 )
                 continue
+
+            if self._swap_in_pending() and not seq.block_table:
+                # A swapped-out decode ready to come back gets free blocks
+                # before new admissions (`_swap_in_swapped`). One already
+                # holding blocks -- a P/D receive, ready or not -- goes on, or
+                # neither could move.
+                self.waiting.appendleft(seq)
+                break
 
             if len(self.running) >= self.max_num_seqs:
                 self.waiting.appendleft(seq)
@@ -3474,6 +3547,10 @@ class Scheduler:
         max_decode_seqs = self.max_num_seqs - num_seqs_prefill
 
         # --- Decode scheduling ---
+        if self.swapped:
+            # Ahead of the decode loop, so a seq coming back is scheduled in
+            # this very batch and its copy-in runs before it (`schedule`).
+            self._swap_in_swapped(max_decode_seqs)
         num_seqs_decode = 0
         num_decode_tokens = total_tokens_num_prefill
         # anchor + drafts if verifying locally, anchor alone otherwise.
@@ -3505,9 +3582,9 @@ class Scheduler:
                     seq, num_new_tokens, self.draft_lookahead
                 )
             ):
-                if self._preempt_one_running(seq):
+                if self._preempt_one_running(seq, allow_swap=True):
                     continue
-                if self.preempt(seq):
+                if self._preempt_or_swap(seq):
                     preempted_current = True
                     break
                 self.running.appendleft(seq)
@@ -3908,6 +3985,16 @@ class Scheduler:
         for seq in self.running:
             if seq.id == req_id:
                 seq.status = SequenceStatus.ABORTED
+                return True
+        for seq in self.swapped:
+            if seq.id == req_id:
+                # No forward will carry it again: finish it here and drop its
+                # host copy (with the next pass's copies).
+                self._drop_swapped(seq)
+                self._mark_finished(
+                    seq, "aborted", seq.num_tokens - seq.num_placeholder_tokens
+                )
+                self._rejected.append(seq)
                 return True
         return False
 
@@ -5237,8 +5324,13 @@ class Scheduler:
     def _is_preemptable(self, seq: Sequence) -> bool:
         return not self._connector_should_defer_free(seq)
 
-    def _preempt_one_running(self, current: Sequence) -> bool:
-        """Reclaim a running tail or a newer settled waiting KV owner."""
+    def _preempt_one_running(
+        self, current: Sequence, *, allow_swap: bool = False
+    ) -> bool:
+        """Reclaim a running tail or a newer settled waiting KV owner.
+        ``allow_swap``: the running tail by swap where `_can_swap_out` agrees
+        (the decode loop's room-making); a KV change (`preempt_running`)
+        always recomputes."""
         for index in range(len(self.running) - 1, -1, -1):
             candidate = self.running[index]
             if not self._is_preemptable(candidate):
@@ -5248,7 +5340,11 @@ class Scheduler:
             ):
                 return True
             del self.running[index]
-            reclaimed = self.preempt(candidate)
+            reclaimed = (
+                self._preempt_or_swap(candidate)
+                if allow_swap
+                else self.preempt(candidate)
+            )
             assert reclaimed, "the selected running victim became pinned"
             return True
         # With no running victim, compare against the decode that would
@@ -5302,6 +5398,214 @@ class Scheduler:
             return True
         return False
 
+    # -- Preemption by swap (`kv_swap`) -------------------------------------
+    def _preempt_or_swap(self, seq: Sequence) -> bool:
+        """Swap `seq` out if it can go, else recompute it (`preempt`)."""
+        if self._can_swap_out(seq):
+            self._swap_out(seq)
+            return True
+        return self.preempt(seq)
+
+    def _can_swap_out(self, seq: Sequence) -> bool:
+        """Whether `seq`'s blocks and slots can move to host as they stand.
+
+        Anything with a copy, load or fork still writing or reading its state
+        recomputes instead, as does a seq the host pool has no room for. A P/D
+        consumer still receiving is not running, and a connector holding the
+        blocks makes it unpreemptable (`_is_preemptable`) either way.
+        """
+        space = self.swap_space
+        if space is None or self.swap_executor is None:
+            return False
+        if seq.status != SequenceStatus.RUNNING or not seq.block_table:
+            return False
+        if seq.is_partial_prefill or seq.id in self._pp_inflight_token_block:
+            return False
+        if not self._is_preemptable(seq):
+            return False
+        if seq.midstep_reservations or seq.offload_joint.load_hash != -1:
+            return False
+        num_slots = 0
+        if seq.has_per_req_cache:
+            slots = seq.state_slots
+            if seq.state_fork_src >= 0 or not slots:
+                return False
+            limit = self.block_manager.num_state_slots
+            if any(s < 0 or s >= limit for s in slots):
+                return False  # a transfer slot, or never claimed
+            num_slots = len(slots)
+        return space.fits(len(seq.block_table), num_slots)
+
+    def _swap_out(self, seq: Sequence) -> None:
+        """Queue `seq`'s copy-out, free its blocks and slots, park it.
+
+        Its tokens, placeholders and drafts stay as they are: the forward that
+        wrote its last KV also sampled tokens that postprocess has not seen
+        yet, and settles exactly as it would for a seq left out of one batch.
+        """
+        bm = self.block_manager
+        slots = list(seq.state_slots) if seq.has_per_req_cache else []
+        hashed = []
+        if bm.enable_prefix_caching:
+            hbs = bm.hash_block_size
+            for block_id in seq.block_table[: seq.num_hashed_tokens // hbs]:
+                block = bm.kv.block(block_id)
+                if block.hash == -1:
+                    break
+                hashed.append((block.hash, block.token_ids))
+        num_blocks = len(seq.block_table)
+        record = SwapRecord(
+            num_blocks=num_blocks,
+            num_slots=len(slots),
+            nbytes=self.swap_space.bytes_for(num_blocks, len(slots)),
+            num_hashed_tokens=len(hashed) * bm.hash_block_size,
+            hashed=hashed,
+        )
+        self.swap_space.reserve(seq.id, record)
+        self._swap_ops.append(
+            SwapOp(SWAP_OUT, seq.id, tuple(seq.block_table), tuple(slots))
+        )
+        self.total_preemptions += 1
+        seq.dp_est_cached_tokens = 0
+        # `deallocate` forgets what describes one admission; a swapped seq
+        # resumes the same one, so put back what decode goes on reading.
+        kept = (
+            seq.num_cached_tokens,
+            seq.checkpoint_end_pos,
+            seq.last_checkpoint_pos,
+            seq.scheduled_checkpoint_pos,
+        )
+        self._connector_release_stalled_save(seq)
+        bm.deallocate(seq)
+        (
+            seq.num_cached_tokens,
+            seq.checkpoint_end_pos,
+            seq.last_checkpoint_pos,
+            seq.scheduled_checkpoint_pos,
+        ) = kept
+        seq.status = SequenceStatus.SWAPPED
+        self.swapped.append(seq)
+        if self.is_deferred_out and seq.id in self._owed_output_ids:
+            self._swap_settling[seq.id] = seq
+        logger.info(
+            "[swap] out t=%.3f seq=%s req=%s prompt=%d tokens=%d blocks=%d slots=%d "
+            "kv_free=%d running=%d swapped=%d",
+            time.time(),
+            seq.id,
+            seq.external_request_id,
+            seq.num_prompt_tokens,
+            seq.num_tokens,
+            num_blocks,
+            len(slots),
+            bm.kv.num_free,
+            len(self.running),
+            len(self.swapped),
+        )
+        if self.pd_admission is not None:
+            self.pd_admission.release(seq)
+
+    def _swap_in_swapped(self, max_running: int) -> None:
+        """Bring swapped seqs back, oldest first, while the pool has room for
+        each one's blocks and slots, its next step and a reserve, and
+        `running` has a decode seat (``max_running``: what this tick's
+        prefills left of `max_num_seqs`)."""
+        bm = self.block_manager
+        space = self.swap_space
+        while self._swap_in_pending() and len(self.running) < max_running:
+            seq = self.swapped[0]
+            record = space.record(seq.id)
+            if not bm.can_swap_in(
+                seq,
+                record.num_blocks,
+                record.num_slots,
+                num_new_tokens=self.mtp_k + 1,
+                lookahead=self.draft_lookahead,
+                # Room for the others' growth, when there are others.
+                reserve_blocks=self._swap_reserve_blocks if self.running else 0,
+            ):
+                break
+            self.swapped.popleft()
+            record = space.release(seq.id, swapped_in=True)
+            bm.allocate_swapped_in(seq, record.num_blocks, record.num_slots)
+            bm.republish_swapped_in(seq, record.hashed)
+            seq.num_hashed_tokens = record.num_hashed_tokens
+            slots = tuple(seq.state_slots) if record.num_slots else ()
+            self._swap_ops.append(
+                SwapOp(SWAP_IN, seq.id, tuple(seq.block_table), slots)
+            )
+            seq.status = SequenceStatus.RUNNING
+            self.running.append(seq)
+            logger.info(
+                "[swap] in t=%.3f seq=%s tokens=%d blocks=%d kv_free=%d swapped=%d",
+                time.time(),
+                seq.id,
+                seq.num_tokens,
+                record.num_blocks,
+                bm.kv.num_free,
+                len(self.swapped),
+            )
+
+    def _swap_in_pending(self) -> bool:
+        """Whether the oldest swapped seq could come back now but for room:
+        its last forward's output has been settled."""
+        return bool(self.swapped) and self.swapped[0].id not in self._swap_settling
+
+    def _recompute_unsettled_swaps(self) -> None:
+        """Send swapped seqs still owed their last output back to recompute.
+
+        Their output arrives with the next forward that produces any, and a
+        pass that leaves nothing running schedules none: nothing would ever
+        settle them. Dropped from host and stripped of their placeholders,
+        they prefill again like any recomputed preemption.
+        """
+        for seq in list(self._swap_settling.values()):
+            self._drop_swapped(seq)
+            seq.status = SequenceStatus.RUNNING
+            self.total_preemptions -= 1  # counted once, at the swap-out
+            self.preempt(seq)
+
+    def _is_swapped(self, seq: Sequence) -> bool:
+        return self.swap_space is not None and seq.id in self.swap_space
+
+    def _drop_swapped(self, seq: Sequence) -> None:
+        """Forget a swapped seq that is finishing: free its host copy."""
+        try:
+            self.swapped.remove(seq)
+        except ValueError:
+            pass
+        self._swap_settling.pop(seq.id, None)
+        self.swap_space.release(seq.id, swapped_in=False)
+        self._swap_ops.append(SwapOp(SWAP_DROP, seq.id))
+
+    def _flush_swap_ops(self) -> None:
+        """Run the pass's queued copies on every worker, blocking until done."""
+        if not self._swap_ops:
+            return
+        ops, self._swap_ops = self._swap_ops, []
+        t0 = time.perf_counter()
+        stats = self.swap_executor(ops) or {}
+        wall_ms = (time.perf_counter() - t0) * 1e3
+        self.last_swap_stats = dict(stats, scheduler_wall_ms=wall_ms)
+        self.swap_copy_ms_total += float(stats.get("copy_ms", 0.0))
+        counts = Counter(op.kind for op in ops)
+        logger.info(
+            "[swap] out=%d in=%d drop=%d | %.1f MB out, %.1f MB in | copy "
+            "%.2f ms, call %.2f ms | swapped=%d host=%.2f GiB | verify ok=%s "
+            "mismatch=%s | totals %s",
+            counts[SWAP_OUT],
+            counts[SWAP_IN],
+            counts[SWAP_DROP],
+            stats.get("bytes_out", 0) / 1e6,
+            stats.get("bytes_in", 0) / 1e6,
+            float(stats.get("copy_ms", 0.0)),
+            wall_ms,
+            len(self.swapped),
+            self.swap_space.used_bytes / (1 << 30),
+            stats.get("verified_ok", "-"),
+            stats.get("verify_mismatch", "-"),
+            " ".join(f"{k}={v}" for k, v in self.swap_space.stats().items()),
+        )
+
     def preempt_running(self) -> int:
         """Preempt every running sequence ahead of a KV change; return how many.
 
@@ -5328,6 +5632,20 @@ class Scheduler:
                 f"cannot preempt {len(held)} running sequence(s) whose KV a "
                 f"connector holds or whose token is in the pipeline: {held[:8]}"
             )
+        if self._swap_settling:
+            raise RuntimeError(
+                f"cannot preempt while {len(self._swap_settling)} swapped-out "
+                "sequence(s) still wait for their last output"
+            )
+        # A host copy is KV like any other, so a KV change drops it too: each
+        # swapped seq goes back to waiting to recompute.
+        while self.swapped:
+            seq = self.swapped.popleft()
+            self.swap_space.release(seq.id, swapped_in=False)
+            self._swap_ops.append(SwapOp(SWAP_DROP, seq.id))
+            seq.status = SequenceStatus.RUNNING
+            self.preempt(seq)
+        self._flush_swap_ops()
         preempted = 0
         while self.running:
             if not self._preempt_one_running(self.running[-1]):
@@ -5714,7 +6032,18 @@ class Scheduler:
         # spec, the one-step lag slot).
         num_placeholder = self.mtp_k + 1
 
-        for seq in self.running:
+        # A seq swapped out of the batch this output belongs to settles here
+        # like a running one; once settled it may come back (`_swap_settling`).
+        settling = ()
+        if self._swap_settling:
+            settling = [
+                seq
+                for seq in self._swap_settling.values()
+                if fwd_output.get_idx(seq.id) is not None
+            ]
+            for seq in settling:
+                del self._swap_settling[seq.id]
+        for seq in itertools.chain(self.running, settling):
             error = fwd_output.constraint_errors.get(seq.id)
             if error is not None:
                 logger.error(
@@ -6142,6 +6471,11 @@ class Scheduler:
                     seq.num_placeholder_tokens += num
         for seq in finished_seqs:
             logger.debug("Freeing blocks for finished seq %s", seq.id)
+            if self._is_swapped(seq):
+                # Finished by the output it settled while swapped out: it
+                # holds no blocks, only its host copy.
+                self._drop_swapped(seq)
+                continue
             if seq.is_partial_prefill:
                 seq.is_partial_prefill = False
                 self._partial_prefill_count -= 1
@@ -6772,11 +7106,12 @@ class Scheduler:
             bm.reconcile_orphan_load_slots(self._save_abandon_timeout_s())
 
     def get_request_counts(self) -> tuple[int, int]:
-        """Returns (num_running_reqs, num_waiting_reqs)."""
-        return len(self.running), len(self.waiting)
+        """Returns (num_running_reqs, num_waiting_reqs); a swapped-out seq
+        waits for room, like one preempted to recompute."""
+        return len(self.running), len(self.waiting) + len(self.swapped)
 
     def get_num_unfinished_requests(self) -> int:
-        return len(self.waiting) + len(self.running)
+        return len(self.waiting) + len(self.running) + len(self.swapped)
 
     def has_unfinished_requests(self) -> bool:
         """Returns True if there are unfinished requests in the scheduler's
