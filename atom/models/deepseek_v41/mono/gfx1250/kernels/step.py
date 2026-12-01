@@ -67,6 +67,15 @@ RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts
+# (build-time LDS map check, TP4 and TP8: the MoE's fixed absolute LDS regions, in address order, must not overlap; every one
+# of them only shrinks with TP, its start fixed)
+assert FRONT_LDS_OFF + MS.MOE_LDS <= MS.SHDL, "LDS: MoE area past the shared down slice"
+assert MS.SHDL + 8 * MS.DNU * MS.UNIT8 <= MS.SHAL, "LDS: shared down slice past SHAL"
+assert MS.SHAL + MS.MROW + MS.KCODES <= MS.PAL, "LDS: shared MID row past PAL"
+assert MS.DFL + 8 * 32 <= MS.X8LO, "LDS: pick-wave MID rows / DFL past X8LO"
+assert MS.X8LS + 6 * 160 + 1024 <= MS.DRED, "LDS: x8 codes past DRED"
+assert MS.DRED + 7 * 512 + 64 * 4 <= RKOFF, "LDS: down partials past the residual streams"
+assert ST.SPF.ZOFF == ST.SF.HB_END, "LDS: sampling z chunk not at the end of the histogram records"
 LCB = LY.LAYER_BYTES             # (+ 128..255: the TP1 / TP2 column-group counters, gpub / gwait)  # bytes of handoff counters a layer (16: the indexer layers' extra phases use 4, 44.., 60)
 IDX_LEVELS = 3        # selection-tree capacity (the index capacity buffers.ILW); actual passes depend on the current bound
 MC_BYTES = (D.LAYERS + 4) * (4 * 8 * 256 * 4 + 8 * 8 * 4)   # mchist: [layers] ([4 rounds][8 rows][256] + [8 rows][8]) i32

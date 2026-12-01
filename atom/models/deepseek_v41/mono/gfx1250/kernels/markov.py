@@ -45,6 +45,7 @@ LP = LB + 64                      # LDS: per-source maxima [TP][8] i64
 LF = LP + D.TP * NREQ * 8            # (mkvd) LDS: this CTA completed the round's count (i32)
 LDS = LF + 16
 MBZ = 16384                       # (M1) LDS: the rows' base logits of every position [TB][256][8] f32 (40 KB)
+assert LDS <= MBZ, "LDS: the Markov words past the base-logit area"
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
 
 
