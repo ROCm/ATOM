@@ -19,6 +19,7 @@ key of this connector is ever a Mooncake Store key.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from math import isfinite
@@ -31,6 +32,8 @@ from atom.kv_transfer.offload.kv_store.layouts import (
     StoreLayouts,
     check_store_engine,
 )
+
+logger = logging.getLogger("atom")
 
 KEY_PREFIX = "umbp_store."
 _MIB = 1 << 20
@@ -102,6 +105,16 @@ class UMBPStoreOffloadConfig:
     # (one store, one load) must fit the stage's image: 80 MiB holds two of
     # the largest K3 PP8 image (36.6 MB).
     state_staging_mib: int = 80
+    # Under PP across nodes, where the PP head reaches each node's UMBP
+    # standalone server for lookups: one address per node, in node order
+    # (node k runs stages k * pp_size_local onwards). Every stage puts and
+    # gets through ``address``, its own node's server, so the head asks each
+    # node's server for that node's stages' objects. Node 0's entry is
+    # normally ``address`` itself; another node's is that server's lookup
+    # listener (``host:port``, started with UMBP_STANDALONE_LOOKUP_ADDRESS),
+    # which answers lookups only. Only the head asks them. Empty: one node,
+    # whose server at ``address`` answers every lookup.
+    lookup_addresses: tuple[str, ...] = ()
 
     @property
     def state_staging_bytes(self) -> int:
@@ -221,7 +234,150 @@ def parse_umbp_store_config(
             values.get("state_staging_mib", 80),
             minimum=1,
         ),
+        lookup_addresses=_lookup_addresses(values.get("lookup_addresses", ())),
     )
+
+
+def _lookup_addresses(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        # A settings error, as every other one of `umbp_store.*`.
+        raise ValueError(  # noqa: TRY004
+            f"{KEY_PREFIX}lookup_addresses must be a list of server addresses, "
+            f"one per node, got {value!r}"
+        )
+    return tuple(
+        offcfg._strict_text(f"{KEY_PREFIX}lookup_addresses[{index}]", address)
+        for index, address in enumerate(value)
+    )
+
+
+def pp_nodes(config: Any) -> tuple[int, int]:
+    """``(nodes, stages per node)`` of the engine's pipeline: one node unless
+    it spans several (``--pipeline-parallel-size-local``)."""
+    pp = max(1, int(getattr(config, "pipeline_parallel_size", 1) or 1))
+    local = int(getattr(config, "pp_size_local", pp) or pp)
+    if local < 1 or pp % local:
+        return 1, pp  # a slice Config refuses itself (`_check_multinode_pp`)
+    return pp // local, local
+
+
+def rank_nodes(config: Any, world: int) -> list[int]:
+    """The node of each store rank (``pp_rank * tp + tp_rank``,
+    `pp_aware_rank_and_world`): node k runs stages k * pp_size_local onwards,
+    and a stage's TP ranks never span nodes."""
+    _, local = pp_nodes(config)
+    pp = max(1, int(getattr(config, "pipeline_parallel_size", 1) or 1))
+    tp = max(1, int(world) // pp)
+    return [(rank // tp) // local for rank in range(int(world))]
+
+
+def rank_lookup_addresses(
+    cfg: UMBPStoreOffloadConfig, config: Any, world: int
+) -> list[str]:
+    """Per store rank, the server the PP head asks for that rank's objects:
+    its node's entry of ``lookup_addresses``, else ``address``.
+
+    Raises:
+        ValueError: ``lookup_addresses`` does not name one server per node.
+    """
+    if not cfg.lookup_addresses:
+        return [cfg.address] * int(world)
+    nodes, _ = pp_nodes(config)
+    if len(cfg.lookup_addresses) != nodes:
+        raise ValueError(
+            f"{KEY_PREFIX}lookup_addresses names {len(cfg.lookup_addresses)} "
+            f"servers, but the pipeline runs on {nodes} node(s): give one per "
+            "node, in node order"
+        )
+    return [cfg.lookup_addresses[node] for node in rank_nodes(config, world)]
+
+
+def endpoint_key(namespace: str, rank: int) -> str:
+    """The object a rank puts on its own node's server at startup when the PP
+    head asks several (``lookup_addresses``): the head finds it on the server
+    it asks for that rank's objects, under the namespace it computed, or the
+    two disagree (`_ServerLookup`'s endpoint check). A fixed key, held across
+    restarts: a repeated put of it succeeds."""
+    return store_keys.probe_key(namespace, rank, "endpoint")
+
+
+def _target_host(address: str) -> str:
+    """The host of a gRPC ``host:port`` target (``dns:///``, ``ipv4:``
+    prefixes and ``[v6]`` brackets allowed)."""
+    for scheme in ("dns:///", "dns:", "ipv4:", "ipv6:"):
+        if address.startswith(scheme):
+            address = address[len(scheme) :]
+            break
+    if address.startswith("["):
+        return address[1:].split("]", 1)[0]
+    return address.rsplit(":", 1)[0]
+
+
+def check_multinode_pp(config: Any, cfg: UMBPStoreOffloadConfig | None = None) -> None:
+    """One server per node: under PP across nodes every stage stores its own
+    layers on its own node's UMBP standalone server, so the PP head must
+    reach every node's server for lookups (``lookup_addresses``).
+
+    ``config`` is the engine config with the UMBP leaf's
+    ``kv_transfer_config``; ``cfg`` its parsed settings, parsed here if not
+    given. Registered as the backend's check of a pipeline across nodes
+    (`KVConnectorFactory.multinode_pp_check`), and run again by
+    `check_engine_compatibility`.
+
+    Raises:
+        ValueError: ``lookup_addresses`` does not name one server per node,
+            or names another node's server by an address the head's node
+            cannot reach it by (a Unix socket, loopback).
+    """
+    if cfg is None:
+        cfg = parse_umbp_store_config(getattr(config, "kv_transfer_config", None))
+    nodes, local = pp_nodes(config)
+    addresses = cfg.lookup_addresses
+    if nodes <= 1:
+        if len(addresses) > 1:
+            raise ValueError(
+                f"{KEY_PREFIX}lookup_addresses names {len(addresses)} servers, "
+                "but the pipeline runs on one node: name one, or none"
+            )
+        return
+    if len(addresses) != nodes:
+        raise ValueError(
+            f"the UMBP offload under pipeline parallelism across {nodes} nodes "
+            f"needs {KEY_PREFIX}lookup_addresses: one server address per node, "
+            "in node order, where the PP head reaches that node's UMBP "
+            "standalone server for lookups. Each stage stores its own layers on "
+            f"its own node's server, so a head that asks only {cfg.address!r} "
+            "misses every chunk of the other nodes' stages. Start each other "
+            "node's server with UMBP_STANDALONE_LOOKUP_ADDRESS=<ip>:<port> and "
+            f"list that address; got {list(addresses)}"
+        )
+    stage_ips = list(getattr(config, "pp_stage_ips", None) or ())
+    for node, address in enumerate(addresses):
+        if node == 0:
+            continue  # the head's own node: any address of its server will do
+        if address.startswith(("unix:", "/")):
+            raise ValueError(
+                f"{KEY_PREFIX}lookup_addresses[{node}] = {address!r} is a Unix "
+                f"socket: the PP head, on node 0, cannot reach node {node}'s "
+                "server by it; give that server's lookup listener (host:port)"
+            )
+        host = _target_host(address)
+        if host in ("localhost", "0.0.0.0", "::1", "") or host.startswith("127."):
+            raise ValueError(
+                f"{KEY_PREFIX}lookup_addresses[{node}] = {address!r} is not an "
+                f"address the PP head, on node 0, reaches node {node} by"
+            )
+        if len(stage_ips) > node * local and host != stage_ips[node * local]:
+            # Maybe on purpose: another NIC of that node.
+            logger.warning(
+                "UMBP offload: %slookup_addresses[%d] = %r is not on node %d's "
+                "--pipeline-parallel-node-ips address %s",
+                KEY_PREFIX,
+                node,
+                address,
+                node,
+                stage_ips[node * local],
+            )
 
 
 SAVE_POLICIES = ("eager", "lazy")
@@ -239,20 +395,25 @@ def _save_policy(value: Any) -> str:
 
 def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None:
     """Accept dense and M3 PAGE bytes, and Kimi-K3's MLA rows beside its KDA
-    state tier; refuse other stateful layouts, DCP and a TP group over several
-    nodes.
+    state tier; refuse other stateful layouts, DCP, a TP group over several
+    nodes, and a pipeline over nodes without a server per node to ask.
 
     M3 uses complete PAGE regions, including its NSA index cache. Other
     stateful layouts would need a state tier this connector does not host,
     while a DCP rank's pages cover a virtual block that the chunk keys do not
     name. One server serves one node: with TP over several nodes each node's
     ranks would put to their own server while the scheduler asks only its own
-    for every rank's keys, so every lookup would miss.
+    for every rank's keys, so every lookup would miss. A pipeline's stages
+    never split a TP group, so across nodes the PP head asks each node's
+    server for its own stages' keys (`check_multinode_pp`); Kimi-K3's state
+    images stay with the stage that owns them, put and got by that stage's
+    worker on its own node's server.
 
     Raises:
         ValueError: The model uses none of those layouts, DCP > 1, TP spans
-            nodes, the chunk is not a whole number of KV blocks, or Kimi-K3
-            runs without what its state tier needs (`_check_kimi_k3`).
+            nodes, PP spans nodes without one lookup address per node, the
+            chunk is not a whole number of KV blocks, or Kimi-K3 runs without
+            what its state tier needs (`_check_kimi_k3`).
     """
     layout = offcfg.select_offload_layout(config)
     UMBP_LAYOUTS.require(layout)
@@ -262,6 +423,7 @@ def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None
             "several nodes is not supported (each node's ranks reach only "
             "that node's UMBP standalone server)"
         )
+    check_multinode_pp(config, cfg)
     check_store_engine(
         config,
         cfg.chunk_tokens,
@@ -325,6 +487,11 @@ __all__ = [
     "UMBP_LAYOUTS",
     "UMBPStoreOffloadConfig",
     "check_engine_compatibility",
+    "check_multinode_pp",
+    "endpoint_key",
     "parse_umbp_store_config",
+    "pp_nodes",
+    "rank_lookup_addresses",
+    "rank_nodes",
     "store_namespace",
 ]

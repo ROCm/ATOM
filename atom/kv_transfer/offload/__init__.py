@@ -31,7 +31,11 @@ Defines four backends registered by the shared KV connector factory:
   state tier of its own (one image object per boundary and PP stage); other
   stateful layouts and DCP greater than 1 refused; an aggregated instance, or
   a P/D prefill instance beside its P/D producer (``multi``), and
-  shared-prefix DP routing on one node only.
+  shared-prefix DP routing on one node only. A pipeline across nodes runs one
+  server per node, the PP head asking each for its own stages' chunks
+  (``umbp_store.lookup_addresses``) and each stage putting its chunks and
+  state images to its own node's server; the other tiers refuse such a
+  pipeline.
 """
 
 
@@ -140,4 +144,8 @@ def register_backends(factory) -> None:
         # No moves_nvfp4_pages yet (as #3194): M3's NVFP4 caches stay refused
         # beside umbp_store here, and the refusal's list of transports is
         # k3-455-dev's own. The M3.1 branch declares it for its NVFP4 stack.
+        # A pipeline across nodes, one server per node, given where the PP
+        # head reaches each (`umbp_store.lookup_addresses`).
+        multinode_pp_check="atom.kv_transfer.offload.umbp_store.config:"
+        "check_multinode_pp",
     )

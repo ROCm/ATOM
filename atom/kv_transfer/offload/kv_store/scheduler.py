@@ -19,6 +19,8 @@ from __future__ import annotations
 import functools
 import logging
 import time
+from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 from atom.distributed import pp_clock
@@ -191,23 +193,39 @@ class StoreLookupBase(LookupClient):
         self.lookups = 0
         self.uneven_lookups = 0
         self.stranded_objects = 0
+        # Under PP across nodes, each node's store evicting on its own
+        # (``node_runs`` of `_count_lookup`): lookups whose nodes held runs of
+        # different lengths; the chunks a longer run held past the shortest,
+        # hits lost to the other node's eviction (counted again by every
+        # lookup that meets them: a rate); per node, the lookups where its run
+        # was the shortest -- the node that evicts first.
+        self.xnode_uneven_lookups = 0
+        self.xnode_lost_chunks = 0
+        self.xnode_short_by_node: Counter[int] = Counter()
+        self._across_nodes = False
         self._next_stats_at = time.monotonic() + _LOOKUP_STATS_INTERVAL_S
 
-    def _rank_keys(self, hashes: bytes, first: int, last: int) -> list[str]:
-        """Every rank's keys of chunks ``[first, last)``, rank by rank.
+    def _rank_keys(
+        self, hashes: bytes, first: int, last: int, ranks: Iterable[int] | None = None
+    ) -> list[str]:
+        """Every rank's keys of chunks ``[first, last)``, rank by rank; only
+        ``ranks``' when given.
 
         Every rank's keys share the chunks' digests: each is hex-encoded once.
         """
         digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
         keys = []
-        for rank in range(self._world):
+        for rank in range(self._world) if ranks is None else ranks:
             prefix = rank_key_prefix(self._namespace, rank, self._world)
             keys += [prefix + digest for digest in digests]
         return keys
 
-    def _tail_first_keys(self, hashes: bytes, first: int, last: int) -> list[str]:
+    def _tail_first_keys(
+        self, hashes: bytes, first: int, last: int, ranks: Iterable[int] | None = None
+    ) -> list[str]:
         """Every rank's keys of chunks ``[first, last)``: the highest chunk
-        first, and one chunk's ranks side by side.
+        first, and one chunk's ranks side by side; only ``ranks``' when given
+        (one server's, under PP across nodes), in that order within a chunk.
 
         For a store that refreshes its LRU in the order a lookup names the keys
         it finds (UMBP's ``BatchContains``). Asked rank by rank from chunk 0,
@@ -221,18 +239,22 @@ class StoreLookupBase(LookupClient):
         digests = [chunk_digest(hashes, index).hex() for index in range(first, last)]
         prefixes = [
             rank_key_prefix(self._namespace, rank, self._world)
-            for rank in range(self._world)
+            for rank in (range(self._world) if ranks is None else ranks)
         ]
         return [prefix + digest for digest in reversed(digests) for prefix in prefixes]
 
-    def _rank_major(self, answers: list[Any], chunks: int) -> list[Any]:
+    def _rank_major(
+        self, answers: list[Any], chunks: int, rank_count: int | None = None
+    ) -> list[Any]:
         """Answers to `_tail_first_keys` over ``chunks`` chunks, in
-        `_rank_keys` order (rank by rank, chunk ascending)."""
-        world = self._world
-        ordered: list[Any] = [None] * (world * chunks)
+        `_rank_keys` order (rank by rank, chunk ascending). ``rank_count``: how
+        many ranks were asked (``len(ranks)`` of `_tail_first_keys`), every
+        rank by default."""
+        width = self._world if rank_count is None else int(rank_count)
+        ordered: list[Any] = [None] * (width * chunks)
         position = 0
         for index in reversed(range(chunks)):
-            for rank in range(world):
+            for rank in range(width):
                 ordered[rank * chunks + index] = answers[position]
                 position += 1
         return ordered
@@ -254,21 +276,48 @@ class StoreLookupBase(LookupClient):
             bound.append(next((i for i, code in enumerate(shard) if code == 0), chunks))
         return held, bound
 
-    def _count_lookup(self, stranded: int) -> None:
-        """Count an answered lookup, logging the totals once a minute."""
+    def _count_lookup(self, stranded: int, node_runs: list[int] | None = None) -> None:
+        """Count an answered lookup, logging the totals once a minute.
+
+        ``node_runs``: per node of a pipeline across nodes, in node order, the
+        run its store held, the shortest of its ranks'.
+        """
         self.lookups += 1
         if stranded:
             self.uneven_lookups += 1
             self.stranded_objects += stranded
+        if node_runs is not None and len(node_runs) > 1:
+            self._across_nodes = True
+            shortest = min(node_runs)
+            if max(node_runs) != shortest:
+                self.xnode_uneven_lookups += 1
+                self.xnode_lost_chunks += max(node_runs) - shortest
+                for node, run in enumerate(node_runs):
+                    if run == shortest:
+                        self.xnode_short_by_node[node] += 1
         now = time.monotonic()
         if now < self._next_stats_at:
             return
         self._next_stats_at = now + _LOOKUP_STATS_INTERVAL_S
+        if not self._across_nodes:
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d "
+                "stranded_objects=%d",
+                self.lookups,
+                self.uneven_lookups,
+                self.stranded_objects,
+            )
+            return
         logger.info(
-            "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d stranded_objects=%d",
+            "[OFFLOAD-LOOKUP-STATS] lookups=%d uneven_lookups=%d "
+            "stranded_objects=%d xnode_uneven_lookups=%d xnode_lost_chunks=%d "
+            "short_by_node=%s",
             self.lookups,
             self.uneven_lookups,
             self.stranded_objects,
+            self.xnode_uneven_lookups,
+            self.xnode_lost_chunks,
+            dict(sorted(self.xnode_short_by_node.items())),
         )
 
 

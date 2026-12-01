@@ -2756,30 +2756,37 @@ class Config:
             )
 
     def _check_multinode_pp_offload(self) -> None:
-        """Refuse a KV offload tier when the pipeline spans nodes.
+        """Refuse a KV offload tier that cannot serve a pipeline over nodes.
 
-        Each assumes that every stage runs on the head's host. An LMCache
-        tier's scheduler asks every worker's lookup server, which listens on
-        an ipc:// path of its own host. A store-backed tier times a save from
-        the head's CLOCK_MONOTONIC, which a worker on another host cannot
-        read, so that worker's saves read nothing. Called once
-        `kv_transfer_config` is parsed.
+        An LMCache tier's scheduler asks every worker's lookup server, which
+        listens on an ipc:// path of its own host; the other store tiers have
+        not been validated across hosts. A tier registered with a check of its
+        own (`KVConnectorFactory.multinode_pp_check`: umbp_store, one server
+        per node) is run through it, which names what its settings lack.
+        Called once `kv_transfer_config` is parsed.
         """
         if not self.is_multinode_pp:
             return
-        offload = sorted(
+        offload = [
+            (name, leaf)
+            for name, leaf in KVConnectorFactory.leaf_connectors(self) or ()
+            if KVConnectorFactory.is_offload_backend(name)
+        ]
+        refused = sorted(
             {
                 name
-                for name, _ in KVConnectorFactory.leaf_connectors(self) or ()
-                if KVConnectorFactory.is_offload_backend(name)
+                for name, _ in offload
+                if KVConnectorFactory.multinode_pp_check(name) is None
             }
         )
-        if offload:
+        if refused:
             raise ValueError(
                 "pipeline parallelism across nodes does not support a KV offload "
-                f"tier ({', '.join(offload)}): its lookups and saves assume every "
+                f"tier ({', '.join(refused)}): its lookups and saves assume every "
                 "stage runs on the head's host"
             )
+        for name, leaf in offload:
+            KVConnectorFactory.multinode_pp_check(name)(leaf)
 
     @property
     def capture_sizes(self) -> list[int]:

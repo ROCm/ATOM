@@ -61,7 +61,9 @@ from atom.kv_transfer.offload.umbp_store.config import (
     KEY_PREFIX,
     UMBP_LAYOUTS,
     check_engine_compatibility,
+    endpoint_key,
     parse_umbp_store_config,
+    rank_nodes,
     store_namespace,
 )
 from atom.kv_transfer.offload.umbp_store.scheduler import require_monotonic_clock_id
@@ -280,7 +282,8 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         registering its memory answers False to early puts. A slot whose call
         raised stays quarantined when startup gives up. UMBP cannot remove by
         key, so the probe's object stays on the server until it is evicted:
-        one chunk per worker start.
+        one chunk per worker start. Under ``umbp_store.lookup_addresses`` the
+        rank's endpoint beacon (`endpoint_key`) is put too, once per rank.
         """
         key = probe_key(namespace, rank, uuid.uuid4().hex)
         nbytes = pool.chunk_bytes
@@ -342,6 +345,23 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
                     "UMBP startup probe: the chunk read back differs from the "
                     "one written"
                 )
+            beacon = None
+            if self._store_cfg.lookup_addresses:
+                # The PP head asks a server per node, and checks this on the
+                # one it asks for this rank's objects (`_ServerLookup`).
+                beacon = endpoint_key(namespace, rank)
+                [stored] = self._probe_call(
+                    pool,
+                    leased,
+                    source,
+                    lambda: client.put([beacon], [source.ptr], [nbytes]),
+                    on_raise=self._distrust_store,
+                )
+                if not stored:
+                    raise RuntimeError(
+                        f"UMBP startup probe: the server at {client.address} did "
+                        f"not store this rank's endpoint beacon {beacon}"
+                    )
         except BaseException:
             self._release_once_device_idle(pool, leased)
             raise
@@ -351,6 +371,15 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
             "stays on the server until it is evicted",
             key,
         )
+        if beacon is not None:
+            logger.info(
+                "UMBP offload: rank %d (node %d) stores to the server at %s; its "
+                "endpoint beacon %s is there for the PP head's check",
+                rank,
+                rank_nodes(self._config, self._world)[rank],
+                client.address,
+                beacon,
+            )
 
     @staticmethod
     def _probe_call(

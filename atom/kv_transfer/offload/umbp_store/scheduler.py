@@ -37,6 +37,7 @@ from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.scheduler import (
     LOOKUP_BACKOFF_S,
     LOOKUP_RECONNECT_INTERVAL_S,
+    LOOKUP_WARNING_INTERVAL_S,
     KVStoreOffloadScheduler,
     LookupWarnings,
     StoreLookupBase,
@@ -53,7 +54,9 @@ from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
 from atom.kv_transfer.offload.umbp_store.config import (
     UMBPStoreOffloadConfig,
     check_engine_compatibility,
+    endpoint_key,
     parse_umbp_store_config,
+    rank_lookup_addresses,
     store_namespace,
 )
 from atom.utils import envs
@@ -113,9 +116,16 @@ class _ServerLookup(StoreLookupBase):
     lookups. The mark is this process's only; the workers, which place it,
     refuse their own loads either way.
 
+    **Under PP across nodes** every stage puts to its own node's server, so a
+    lookup asks each node's server (``umbp_store.lookup_addresses``,
+    `rank_lookup_addresses`) for that node's ranks' keys, one call per server
+    in turn, and puts each answer back at its ranks' places. A chunk counts
+    only when every rank holds it, so a server that gives no usable answer
+    leaves the whole lookup unanswered.
+
     The clients are opened on the first lookup, not at construction: every PP
-    stage builds a scheduler, and only the head ever schedules. A server the
-    scheduler cannot reach, or whose lookup raised or was slow, is not asked
+    stage builds a scheduler, and only the head ever schedules. When a server
+    cannot be reached, or its lookup raised or was slow, no server is asked
     for a while (``LOOKUP_RECONNECT_INTERVAL_S``, ``LOOKUP_BACKOFF_S``).
     """
 
@@ -126,11 +136,29 @@ class _ServerLookup(StoreLookupBase):
         namespace: str,
         world: int,
         chunk_tokens: int,
+        rank_addresses: list[str] | None = None,
     ) -> None:
+        """``rank_addresses``: per rank, the server holding its objects
+        (`rank_lookup_addresses`); ``umbp_store.address`` for every rank by
+        default."""
         super().__init__(namespace=namespace, world=world, chunk_tokens=chunk_tokens)
         self._cfg = cfg
-        self.client: UMBPStoreClient | None = None
+        # Per server asked, its ranks in rank order.
+        self._servers: dict[str, list[int]] = {}
+        for rank, address in enumerate(rank_addresses or [cfg.address] * self._world):
+            self._servers.setdefault(address, []).append(rank)
+        # Servers whose mark (`taint`) in this process empties every lookup.
+        self._marked_by = tuple(dict.fromkeys((cfg.address, *self._servers)))
+        # The synchronous clients (``lookup_threads`` 0), per server.
+        self.clients: dict[str, UMBPStoreClient] = {}
         self.paused_until = 0.0
+        # Under ``lookup_addresses``, the servers where every rank asked of
+        # them was found to have put its endpoint beacon, and when to look
+        # again at one where some had not (`_endpoints_found`).
+        self._endpoint_check = bool(cfg.lookup_addresses)
+        self._endpoints_ok: set[str] = set()
+        self._endpoints_recheck_at: dict[str, float] = {}
+        self.endpoint_mismatch = 0
         self._warnings = LookupWarnings("UMBP offload")
         self._threads = int(cfg.lookup_threads)
         self._pool: ThreadPoolExecutor | None = None
@@ -149,6 +177,11 @@ class _ServerLookup(StoreLookupBase):
         self.prefetched = 0
         self.prefetch_answers_used = 0
         self.prefetch_answers_stale = 0
+
+    @property
+    def client(self) -> UMBPStoreClient | None:
+        """The synchronous client of the first server asked (node 0's)."""
+        return self.clients.get(next(iter(self._servers)))
 
     # -- the scheduler's lookup ------------------------------------------
     def lookup(
@@ -384,27 +417,108 @@ class _ServerLookup(StoreLookupBase):
 
     def _presence(self, hashes: bytes, first: int, last: int) -> list[bool] | None:
         """Per chunk of ``[first, last)``, whether every rank's object is held;
-        None when the server gave no usable answer (which pauses lookups)."""
+        None when a server gave no usable answer (which pauses lookups)."""
         count = last - first
-        if taint.reason(self._cfg.address) is not None:
+        if any(taint.reason(address) is not None for address in self._marked_by):
             return [False] * count
-        client = self._client_to_ask()
+        # Per key of `_rank_keys` over every rank, filled server by server.
+        present: list[bool] = [False] * (self._world * count)
+        for address, ranks in self._servers.items():
+            if self._endpoint_check and address not in self._endpoints_ok:
+                found = self._endpoints_found(address, ranks)
+                if found is None:
+                    return None
+                if not found:
+                    return [False] * count  # not where its ranks put: all miss
+            # Tail first: the server refreshes what a lookup finds in the order
+            # it is named (`_tail_first_keys`), each server its own ranks.
+            answers = self._ask(
+                address, self._tail_first_keys(hashes, first, last, ranks)
+            )
+            if answers is None:
+                return None
+            answers = self._rank_major(answers, count, len(ranks))
+            for index, rank in enumerate(ranks):
+                present[rank * count : (rank + 1) * count] = answers[
+                    index * count : (index + 1) * count
+                ]
+        # Per rank, the run from `first`; the objects past the shortest run are
+        # stranded (another rank lacks the chunk).
+        held, _ = self._rank_prefixes(present, count)
+        shortest = min(held)
+        self._count_lookup(
+            sum(n - shortest for n in held),
+            # Per node's server, in node order: each evicts on its own.
+            node_runs=[min(held[rank] for rank in r) for r in self._servers.values()],
+        )
+        world = self._world
+        return [
+            all(present[rank * count + index] for rank in range(world))
+            for index in range(count)
+        ]
+
+    def _endpoints_found(self, address: str, ranks: list[int]) -> bool | None:
+        """Whether every rank in ``ranks`` put its endpoint beacon on the server
+        at ``address``, under the namespace this scheduler computed; None when
+        the server gave no usable answer.
+
+        Every rank puts one at startup (`endpoint_key`), before the engine
+        takes requests. One missing means the head asks the wrong server for
+        that rank's objects -- a wrong ``lookup_addresses`` entry -- or the
+        nodes compute different namespaces (model path, dtypes, environment),
+        and every lookup would miss in silence: that is said once a minute,
+        the server is looked at again as often, and lookups answer every chunk
+        absent meanwhile (``umbp_endpoint_mismatch``).
+        """
+        now = time.monotonic()
+        if now < self._endpoints_recheck_at.get(address, 0.0):
+            return False
+        answers = self._ask(address, [endpoint_key(self._namespace, r) for r in ranks])
+        if answers is None:
+            return None
+        missing = [rank for rank, held in zip(ranks, answers, strict=True) if not held]
+        if missing:
+            self._endpoints_recheck_at[address] = now + LOOKUP_WARNING_INTERVAL_S
+            self.endpoint_mismatch = 1
+            logger.error(
+                "UMBP offload: rank(s) %s did not put their endpoint beacons on "
+                "the server at %s, which the PP head asks for their objects: a "
+                "wrong umbp_store.lookup_addresses entry, or a key namespace "
+                "that differs between nodes (%s here). Every lookup answers "
+                "every chunk absent; the server is looked at again in %.0fs",
+                missing,
+                address,
+                self._namespace,
+                LOOKUP_WARNING_INTERVAL_S,
+            )
+            return False
+        if self._endpoints_recheck_at.pop(address, None) is not None:
+            logger.info(
+                "UMBP offload: every endpoint beacon is now on the server at %s",
+                address,
+            )
+        self._endpoints_ok.add(address)
+        self.endpoint_mismatch = int(bool(self._endpoints_recheck_at))
+        return True
+
+    def _ask(self, address: str, keys: list[str]) -> list[bool] | None:
+        """``batch_exists`` of ``keys`` at the server at ``address``; None when
+        it gave no usable answer, which pauses every lookup."""
+        client = self._client_to_ask(address)
         if client is None:
             return None
-        # Tail first: the server refreshes what a lookup finds in the order
-        # it is named (`_tail_first_keys`).
-        keys = self._tail_first_keys(hashes, first, last)
         asked_at = time.monotonic()
         try:
-            present = client.exists(keys)
+            answers = client.exists(keys)
         except Exception as exc:  # noqa: BLE001  # the server is not asked a while
             self._warn(
                 "the UMBP server at %s failed a lookup of %d keys; it is not "
                 "asked for %.0fs",
-                self._cfg.address,
+                address,
                 len(keys),
                 pause_lookups(self, LOOKUP_BACKOFF_S, asked_at),
                 exc_info=exc,
+                server=address,
             )
             return None
         waited_ms = (time.monotonic() - asked_at) * 1000
@@ -413,39 +527,38 @@ class _ServerLookup(StoreLookupBase):
             self._warn(
                 "the UMBP server at %s took %.0f ms to answer a lookup of %d "
                 "keys (umbp_store.lookup_timeout_ms=%d); it is not asked for %.0fs",
-                self._cfg.address,
+                address,
                 waited_ms,
                 len(keys),
                 self._cfg.lookup_timeout_ms,
                 pause_lookups(self, LOOKUP_BACKOFF_S, asked_at),
+                server=address,
             )
             return None
-        present = self._rank_major(present, count)
-        # Per rank, the run from `first`; the objects past the shortest run are
-        # stranded (another rank lacks the chunk).
-        held, _ = self._rank_prefixes(present, count)
-        shortest = min(held)
-        self._count_lookup(sum(n - shortest for n in held))
-        world = self._world
-        return [
-            all(present[rank * count + index] for rank in range(world))
-            for index in range(count)
-        ]
+        return answers
 
-    def _client_to_ask(self) -> UMBPStoreClient | None:
-        """This thread's client, connecting it if needed; None while paused or
-        when it cannot connect (which pauses it)."""
+    def _client_to_ask(self, address: str | None = None) -> UMBPStoreClient | None:
+        """This thread's client of the server at ``address`` (the first one
+        asked by default), connecting it if needed; None while paused or when
+        it cannot connect (which pauses lookups)."""
         if time.monotonic() < self.paused_until:
             return None
+        address = next(iter(self._servers)) if address is None else address
         threaded = self._threads > 0
-        client = getattr(self._local, "client", None) if threaded else self.client
+        if threaded:
+            clients = getattr(self._local, "clients", None)
+            if clients is None:
+                clients = self._local.clients = {}
+        else:
+            clients = self.clients
+        client = clients.get(address)
         if client is not None:
             return client
         started = time.monotonic()
         try:
             # Lookups only: no memory is registered.
             client = UMBPStoreClient(
-                address=self._cfg.address,
+                address=address,
                 startup_timeout_ms=self._cfg.startup_timeout_ms,
                 lookup_timeout_ms=self._cfg.lookup_timeout_ms,
             )
@@ -454,25 +567,31 @@ class _ServerLookup(StoreLookupBase):
             logger.warning(
                 "UMBP offload: the scheduler cannot reach the server at %s; "
                 "lookups do not ask it for the next %.0fs",
-                self._cfg.address,
+                address,
                 pause,
                 exc_info=True,
             )
             return None
-        if threaded:
-            self._local.client = client
-        else:
-            self.client = client
+        clients[address] = client
         logger.info(
             "UMBP offload: scheduler lookups use %s (%s)",
-            self._cfg.address,
+            address,
             f"{self._threads} lookup thread(s)" if threaded else "synchronous",
         )
         return client
 
-    def _warn(self, message: str, *args: Any, exc_info: Any = None) -> None:
-        """At most one warning per `LOOKUP_WARNING_INTERVAL_S`."""
-        self._warnings.warn(self._cfg.address, message, *args, exc_info=exc_info)
+    def _warn(
+        self,
+        message: str,
+        *args: Any,
+        exc_info: Any = None,
+        server: str | None = None,
+    ) -> None:
+        """At most one warning per server (``umbp_store.address`` by default)
+        and `LOOKUP_WARNING_INTERVAL_S`."""
+        self._warnings.warn(
+            server or self._cfg.address, message, *args, exc_info=exc_info
+        )
 
 
 def _sid_of(req_id: Any) -> str:
@@ -501,15 +620,26 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
         require_monotonic_clock_id()
         world = offcfg.lmcache_replica_world_size(config)
         namespace = store_namespace(config, cfg.chunk_tokens)
+        # One server per node: each rank's objects are on its node's.
+        rank_addresses = rank_lookup_addresses(cfg, config, world)
+        servers = list(dict.fromkeys(rank_addresses))
         super().__init__(
             config,
             store_cfg=cfg,
             namespace=namespace,
             world=world,
             lookup_client=_ServerLookup(
-                cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
+                cfg,
+                namespace=namespace,
+                world=world,
+                chunk_tokens=cfg.chunk_tokens,
+                rank_addresses=rank_addresses,
             ),
-            endpoint=f"server={cfg.address}",
+            endpoint=(
+                f"server={servers[0]}"
+                if len(servers) == 1
+                else f"lookup servers (one per node)={','.join(servers)}"
+            ),
         )
         # What the server is known to hold, for `tier_probe` ranking only.
         self._tier_index: TierIndex | None = (
@@ -606,8 +736,13 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
                 "umbp_lookups_prefetched": lookup.prefetched,
                 "umbp_prefetch_answers_used": lookup.prefetch_answers_used,
                 "umbp_prefetch_answers_stale": lookup.prefetch_answers_stale,
+                "umbp_endpoint_mismatch": lookup.endpoint_mismatch,
+                "umbp_xnode_uneven_lookups": lookup.xnode_uneven_lookups,
+                "umbp_xnode_lost_chunks": lookup.xnode_lost_chunks,
             }
         )
+        for node, shortest in sorted(lookup.xnode_short_by_node.items()):
+            statistics[f"umbp_xnode_short_node{node}"] = shortest
         if self._miss_accounting is not None:
             statistics.update(self._miss_accounting.statistics())
         return statistics
