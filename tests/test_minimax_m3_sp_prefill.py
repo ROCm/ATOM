@@ -437,6 +437,20 @@ def test_plan_thresholds_and_shard(sp, tp4, monkeypatch, run_as):
     assert sp.plan(8192) is None
 
 
+@pytest.mark.parametrize("tbo", [False, True])
+def test_o_proj_exchange_is_aiters_all_to_all(sp, monkeypatch, tbo):
+    """Heads side by side (``gather_dim=-1``), and under TBO off the TP group's IPC
+    buffer, which the partner micro-batch's indexer CP exchange uses meanwhile."""
+    tp = mock.Mock()
+    tp.all_to_all.return_value = ("x_q", "x_s")
+    monkeypatch.setattr(sp, "_tp", lambda: tp)
+    codes, scales = torch.zeros(8, 64), torch.zeros(8, 2)
+    assert sp._Coll(None, None, tbo).all_to_all(codes, scales) == ("x_q", "x_s")
+    tp.all_to_all.assert_called_once_with(
+        codes, 0, -1, scales=scales, use_custom=not tbo
+    )
+
+
 def test_seq_shard_pads_the_last_rank(sp):
     x = torch.arange(10.0).unsqueeze(1)
     assert sp.SeqShard(10, 3, 4, 1).shard(x).flatten().tolist() == [3, 4, 5]
