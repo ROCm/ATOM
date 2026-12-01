@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+import threading
 import weakref
 
 import torch
@@ -127,6 +128,11 @@ def pin_fp8_moe_dispatch() -> None:
     if getattr(orig, "_atomrl_fp8_pinned", False):
         return
 
+    # no_splitk briefly removes the per_1x128 rows from the shared
+    # fused_moe_1stage_dict; every lookup through this wrapper holds the lock,
+    # so no other thread's dispatch reads the dict in that window.
+    lock = threading.RLock()
+
     @functools.cache
     def no_splitk(token, args, kwargs):
         held = {}
@@ -167,27 +173,37 @@ def pin_fp8_moe_dispatch() -> None:
         *args,
         **kwargs,
     ):
-        if topk != 1 or q_type != QuantType.per_1x128:
-            return orig(
-                token,
-                model_dim,
-                inter_dim,
-                expert,
-                topk,
-                dtype,
-                q_dtype_a,
-                q_dtype_w,
-                q_type,
-                *args,
-                **kwargs,
+        with lock:
+            if topk != 1 or q_type != QuantType.per_1x128:
+                return orig(
+                    token,
+                    model_dim,
+                    inter_dim,
+                    expert,
+                    topk,
+                    dtype,
+                    q_dtype_a,
+                    q_dtype_w,
+                    q_type,
+                    *args,
+                    **kwargs,
+                )
+            tile_token = _SMALL_TOKEN if token <= _SMALL_ROWS else _PIN_TOKEN
+            return no_splitk(
+                tile_token,
+                (
+                    model_dim,
+                    inter_dim,
+                    expert,
+                    topk,
+                    dtype,
+                    q_dtype_a,
+                    q_dtype_w,
+                    q_type,
+                )
+                + args,
+                tuple(sorted(kwargs.items())),
             )
-        tile_token = _SMALL_TOKEN if token <= _SMALL_ROWS else _PIN_TOKEN
-        return no_splitk(
-            tile_token,
-            (model_dim, inter_dim, expert, topk, dtype, q_dtype_a, q_dtype_w, q_type)
-            + args,
-            tuple(sorted(kwargs.items())),
-        )
 
     pinned._atomrl_fp8_pinned = True
     fm.get_2stage_cfgs = pinned

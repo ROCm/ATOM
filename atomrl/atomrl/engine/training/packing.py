@@ -380,6 +380,7 @@ def unpack_log_probs(
 _original_attn_fn = None  # saved reference to the previous sdpa function
 
 _chunk_meta_cache: tuple | None = None
+_warned_split_backward = False
 
 
 def _chunk_meta(cu_seqlens: torch.Tensor, total: int):
@@ -403,15 +404,31 @@ class _RowwiseAttention(torch.autograd.Function):
     The forward is ``chunked_causal_attention``, the values ATOM decode computes
     for each token over its own KV prefix. Overlapping key ranges of its chunks
     rule out the varlen backward on that launch, so the backward differentiates
-    the ordinary causal varlen call on the same Q, K and V. The two kernels
-    agree on short sequences and diverge once a query reads past 2048 keys, so
-    this gradient is not exactly the gradient of the forward.
+    the ordinary causal varlen call on the same Q, K and V. Both compute the
+    same causal softmax attention; they round differently, and rows past
+    ``SPLIT_KEYS`` keys add the forward's split-KV merge to that difference.
+    So the gradient is that of an equal function in exact arithmetic, not
+    bit for bit the gradient of the values the forward returned.
     """
 
     @staticmethod
     def forward(ctx, q, k, v, cu_seqlens, max_seqlen, softmax_scale):
-        from atomrl.engine.alignment.qlen1_kernels import chunked_causal_attention
+        from atomrl.engine.alignment.qlen1_kernels import (
+            SPLIT_KEYS,
+            chunked_causal_attention,
+        )
 
+        global _warned_split_backward
+        if not _warned_split_backward and int(max_seqlen) > SPLIT_KEYS:
+            _warned_split_backward = True
+            logger.warning(
+                "ATOMRL_CONSISTENT=1 attention: a sequence of %d tokens exceeds "
+                "SPLIT_KEYS=%d. The forward merges split-KV blocks as ATOM decode "
+                "does; the backward differentiates standard causal varlen "
+                "attention, the same function with different rounding (logged once)",
+                int(max_seqlen),
+                SPLIT_KEYS,
+            )
         meta = _chunk_meta(cu_seqlens, q.shape[0])
         out = chunked_causal_attention(q, k, v, meta, softmax_scale)
         ctx.save_for_backward(q, k, v, cu_seqlens)
