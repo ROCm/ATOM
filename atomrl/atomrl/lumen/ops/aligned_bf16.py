@@ -227,7 +227,11 @@ def qk_rmsnorm(q, k, weight_q, weight_k, eps: float, head_dim: int):
     k_out = torch.empty((t, nk * head_dim), dtype=k.dtype, device=k.device)
     if t == 0:
         return q_out, k_out
-    assert q.stride(1) == 1 and k.stride(1) == 1
+    if q.stride(1) != 1 or k.stride(1) != 1:
+        raise ValueError(
+            "qk_rmsnorm needs q and k with unit stride over the head dim, "
+            f"got strides {tuple(q.stride())} and {tuple(k.stride())}"
+        )
     _qk_rmsnorm_kernel[(t * (nq + nk),)](
         q,
         k,

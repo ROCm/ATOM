@@ -990,7 +990,15 @@ class ATOMRayServer:
 def _alignment_startup_dir() -> str:
     """Directory whose ``sitecustomize`` installs the train-inference alignment hooks."""
     engine_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(engine_dir, "alignment", "startup")
+    startup_dir = os.path.join(engine_dir, "alignment", "startup")
+    # A directory on PYTHONPATH without sitecustomize.py is a silent no-op: the
+    # rollout would run unpatched while ATOMRL_CONSISTENT=1 claims otherwise.
+    if not os.path.isfile(os.path.join(startup_dir, "sitecustomize.py")):
+        raise FileNotFoundError(
+            f"{startup_dir}/sitecustomize.py is missing; the atomrl install does not "
+            "ship the rollout startup hook (package-data engine/alignment/startup/*.py)"
+        )
+    return startup_dir
 
 
 class ATOMReplicaManager:

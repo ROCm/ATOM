@@ -41,7 +41,13 @@ class _AfterImportFinder(importlib.abc.MetaPathFinder):
 
         def exec_module(module) -> None:
             orig_exec(module)
-            callback(module)
+            # The module is loaded: this finder is done, so later imports do
+            # not pay for it. A failed body keeps it for the retry.
+            try:
+                callback(module)
+            finally:
+                if self in sys.meta_path:
+                    sys.meta_path.remove(self)
 
         spec.loader.exec_module = exec_module
         return spec

@@ -42,4 +42,6 @@ atomrl = [
     "lumen/csrc/*.c",
     "lumen/csrc/*.cu",
     "lumen/ops/configs/*.csv",
+    # sitecustomize.py of the ATOM rollout processes; the directory has no __init__.py.
+    "engine/alignment/startup/*.py",
 ]
