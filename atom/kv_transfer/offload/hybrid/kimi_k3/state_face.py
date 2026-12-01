@@ -450,6 +450,11 @@ class K3StateTierWorkerMixin:
         `received_at` is when this worker took the metadata, on its own
         monotonic clock; a codec that must stop reading its source within a
         window of it (`takes_receipt_time`) is handed it and counts from there.
+        No dispatch stamp is read, unlike a KV save's (`save_dispatch_fields`):
+        a stage on another host than the PP head's times its image stores the
+        same way, on its own clock. The receipt trails the engine's pin by the
+        pipeline's transit only, which the window's margin below the engine's
+        reclaim covers.
 
         A store with no tier is reported failed rather than dropped -- the
         engine holds those units pinned against a report, and silence would
