@@ -175,7 +175,9 @@ def test_sharded_head_dispatch_layout(monkeypatch, returns_input):
     from atom.models.minimax_m3 import dspark as mod
 
     dev = torch.device("cuda")
-    bs, vs = 7, 4096
+    # More V tiles than the GPU runs at once, so some start after tile 0 of
+    # the same launch has reset the previous position's word.
+    bs, vs = 7, W * VS
     w1 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     w2 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     base = (torch.randn(bs, T, vs, device=dev) * 2).to(torch.bfloat16)
