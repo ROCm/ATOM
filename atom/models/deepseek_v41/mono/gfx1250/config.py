@@ -10,7 +10,8 @@ DeepSeek-V4.1-Flash.
 
 from atom.mono.runtime.deployment import common_refusals, first_refusal
 
-TP = 4
+from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import TP  # the one place the TP is set
+
 SUPPORTED_TP = (TP,)
 SPEC_TOKENS = 5
 ROWS_PER_REQ = SPEC_TOKENS + 1  # a request's verify rows: the anchor and its 5 drafts
