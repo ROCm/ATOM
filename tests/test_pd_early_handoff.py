@@ -216,9 +216,8 @@ def test_answering_follows_the_request_to_its_end(monkeypatch, seq_factory):
     assert not p._answered
 
 
-def test_the_api_server_and_the_connector_name_the_same_channel(monkeypatch):
-    """P's front end listens where P's scheduler connector sends: both derive
-    it from the producer's handshake port."""
+def test_connector_channel_uses_configured_handshake_port(monkeypatch):
+    """The connector derives its notification channel from its handshake port."""
     from atom.kv_transfer.disaggregation.mooncake.early_answer import (
         early_answer_address,
     )

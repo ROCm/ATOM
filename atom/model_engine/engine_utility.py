@@ -1232,6 +1232,26 @@ class EngineUtilityHandler:
                 "cache": cache,
                 "offload": offload,
             }
+            early_stats = getattr(kv_connector, "get_early_handoff_stats", None)
+            if callable(early_stats):
+                lifecycle = early_stats()
+                if lifecycle and block_manager is not None:
+                    # Actual allocator occupancy, not the connector's state
+                    # reservations. Cached checkpoints on the free list do
+                    # not count as occupied slots. All reads here are O(1).
+                    state = block_manager.state
+                    lifecycle |= {
+                        "state_slots_used": state.num_slots - state.num_free(),
+                        "state_slots_total": state.num_slots,
+                        **block_manager.transfer_slot_occupancy(),
+                        "orphan_state_load_requests": len(
+                            block_manager._orphan_load_slots
+                        ),
+                        # A front-end refresh can re-export an old rank
+                        # snapshot; only this owner-side sample advances it.
+                        "sample_timestamp_seconds": time.time(),
+                    }
+                    result["pd_lifecycle"] = lifecycle
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free
                 # Finished or aborted requests held whole until every connector
