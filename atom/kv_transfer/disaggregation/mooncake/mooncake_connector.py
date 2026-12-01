@@ -1722,8 +1722,8 @@ class MooncakeConnector(KVConnectorBase):
         self._register_and_serve(tt)
 
     def _register_and_serve(self, tt) -> None:
-        """Register this rank's KV, staging and landing with the NIC, then start
-        its side channel."""
+        """Build this rank's KV staging and landing, register them and its KV with
+        the NIC, then start its side channel."""
         # Chunk all regions for RDMA memory registration
         reg_ptrs: list[int] = []
         reg_sizes: list[int] = []
