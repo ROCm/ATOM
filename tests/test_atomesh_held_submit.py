@@ -6,9 +6,11 @@
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -57,6 +59,7 @@ case "$1" in
   --spur-worker)
     echo "worker ${FAKE_HOST} rank=${SPUR_TASK_OFFSET} peers=${SPUR_PEER_NODES} nodes=${SPUR_NODELIST} cell=${ATOMESH_CELL_ID} extra=${CELL_EXTRA}"
     [[ "${FAIL_RANK:-}" == "${SPUR_TASK_OFFSET}" ]] && exit 7
+    sleep "${WORKER_SECONDS:-0}"
     exit 0 ;;
 esac
 """
@@ -143,6 +146,44 @@ class HeldSubmitTest(unittest.TestCase):
     def test_a_failed_rank_fails_the_cell_and_the_lease_is_released(self):
         result = self.run_held(FAIL_RANK="1")
         self.assertIn("RESULT rc=0 state=FAILED job_rc=7", result.stdout, result.stderr)
+        self.assertEqual(self.gpool_calls()[-1], "release")
+
+    def test_a_cancelled_cell_still_releases_its_lease(self):
+        # The release is slow here, as when GPU memory lingers, and the
+        # submitter is long dead by then: the cleanup must not die with it.
+        gpool = self.bin / "gpool"
+        gpool.write_text(
+            gpool.read_text().replace("release) exit 0", "release) sleep 2; exit 0")
+        )
+        driver = DRIVER.format(
+            root=ROOT, job=self.job, tmp=self.tmp, helpers=HELPERS, held=HELD
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "ATOMESH_GPOOL_BIN": str(gpool),
+            "GPOOL_CALLS": str(self.calls),
+            "GPOOL_STATUS": str(self.status),
+            "ATOMESH_HELD_POLL_SECONDS": "0.2",
+            "WORKER_SECONDS": "15",
+        }
+        # To files: the workers outlive the submitter here and would keep a
+        # pipe open (on a runner the job's process tree is killed).
+        with open(self.tmp / "driver.log", "w") as log:
+            proc = subprocess.Popen(
+                ["bash", "-c", driver], env=env, stdout=log, stderr=log
+            )
+            deadline = time.monotonic() + 60
+            while "touch" not in self.gpool_calls() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=30)
+        err = (self.tmp / "driver.log").read_text()
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertNotIn("release", self.gpool_calls())
+        deadline = time.monotonic() + 30
+        while "release" not in self.gpool_calls() and time.monotonic() < deadline:
+            time.sleep(0.2)
         self.assertEqual(self.gpool_calls()[-1], "release")
 
     def test_busy_gpus_stop_the_cell_before_any_worker(self):
