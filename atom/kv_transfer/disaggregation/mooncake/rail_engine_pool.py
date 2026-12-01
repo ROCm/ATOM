@@ -15,13 +15,18 @@ class RailEnginePool:
     """Keep each engine on one rail; never mutate a shared engine per request.
 
     Memory belongs to the connector and must outlive this pool. All engines
-    register exactly the same MR ranges, but own separate lkeys and metadata.
-    Additional engines are created once, under that rail's own lock, on the
-    first request, using the RPC address supplied by local_ip_for_device. A
-    ready rail is returned without taking any lock, and initializing one rail
-    (tens of seconds of memory registration) never blocks transfers on other
-    rails or the initialization of other rails. Multiple rails can
+    register exactly the same MR ranges, but own separate lkeys and metadata,
+    using the RPC address supplied by local_ip_for_device. Multiple rails can
     share a reachable host address while retaining separate HCA filters.
+
+    The connector calls initialize_rails() at startup, right after
+    set_regions() and before the producer serves: every non-primary rail is
+    created and registered in its own thread, in parallel, so startup grows
+    by about the slowest rail and no registration runs on the transfer path.
+    A ready rail is returned without taking any lock. get() still creates a
+    rail under that rail's own lock if it is asked for one that is not ready
+    (initialize_rails() not called yet); that request then holds its caller's
+    thread until the rail is registered. Each rail is created at most once.
     A failed rail stays failed until restart rather than retrying registration
     on every request or silently falling back to an unreachable rail.
     """
@@ -57,6 +62,42 @@ class RailEnginePool:
                 )
             self._regions = tuple(zip(ptrs, sizes))
 
+    def initialize_rails(self):
+        """Create and register every non-primary rail, one thread per rail,
+        and wait for all of them. A rail that fails is logged and stays
+        failed (get() raises its cached error); the primary and the other
+        rails are unaffected. Returns the sorted names of the failed rails."""
+        if self._regions is None:
+            raise RuntimeError("Rail memory regions are not ready")
+        devices = sorted(self._devices - {self._primary_device})
+        failed = []
+
+        def init_one(device):
+            try:
+                self._initialize(device)
+            except Exception:
+                logger.exception("PD_RAIL_INIT_FAILED device=%s", device)
+                failed.append(device)
+
+        started = time.monotonic()
+        threads = [
+            threading.Thread(
+                target=init_one, args=(device,), name=f"rail-init-{device}", daemon=True
+            )
+            for device in devices
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        logger.info(
+            "PD_RAILS_INITIALIZED rails=%d failed=%s elapsed_ms=%.3f",
+            len(devices),
+            ",".join(sorted(failed)) or "none",
+            (time.monotonic() - started) * 1000,
+        )
+        return sorted(failed)
+
     def get(self, device):
         if not isinstance(device, str) or not device or device not in self._devices:
             raise ValueError(
@@ -68,6 +109,9 @@ class RailEnginePool:
             engine = self._engines.get(device)
             if engine is not None:
                 return engine
+        return self._initialize(device)
+
+    def _initialize(self, device):
         with self._device_locks[device]:
             if self._regions is None:
                 raise RuntimeError("Rail memory regions are not ready")

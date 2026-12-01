@@ -753,7 +753,7 @@ See `atom/utils/envs.py` for the full list of lazy-evaluated environment variabl
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_MOONCAKE_MATCHED_RAILS** | str | "" | Use `auto` to discover ACTIVE local HCAs in the primary HCA's numbered name family, or set a comma-separated allowlist. Enables a lazy single-HCA engine pool on P, selected by D's advertised HCA name. Requires RDMA, a single primary HCA, and corresponding same-name rails across hosts. Unset preserves existing behavior. |
+| **ATOM_MOONCAKE_MATCHED_RAILS** | str | "" | Use `auto` to discover ACTIVE local HCAs in the primary HCA's numbered name family, or set a comma-separated allowlist. Enables a single-HCA engine pool on P, selected by D's advertised HCA name. P registers every matched rail at startup, in parallel, before it serves (startup grows by about the slowest rail); a rail that fails stays failed and the others serve. With `auto` this includes discovered rails a given D may never use. Requires RDMA, a single primary HCA, and corresponding same-name rails across hosts. Unset preserves existing behavior. |
 
 See [Mooncake matched rails](mooncake_matched_rails.md) for independent P/D
 rank configuration, deployment requirements, and registration lifetime.

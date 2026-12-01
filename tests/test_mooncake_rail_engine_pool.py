@@ -308,3 +308,114 @@ def test_cold_rails_initialize_concurrently():
     assert engines["ionic_4"].device == "ionic_4"
     assert engines["ionic_6"].device == "ionic_6"
     assert engines["ionic_4"] is not engines["ionic_6"]
+
+
+def _pool(factory, devices, primary=None):
+    return RailEnginePool(
+        factory,
+        primary if primary is not None else FakeEngine(),
+        "ionic_2",
+        ["ionic_2", *devices],
+        lambda device: "127.0.0.1",
+    )
+
+
+def test_initialize_rails_registers_every_rail_in_parallel():
+    rails = ["ionic_4", "ionic_6", "ionic_8"]
+    all_inside = Barrier(len(rails))
+    created = []
+
+    class RendezvousEngine(FakeEngine):
+        def initialize(self, ip, metadata, protocol, device):
+            # Fails with BrokenBarrierError unless all rails initialize at once.
+            all_inside.wait(timeout=10)
+            created.append(self)
+            return super().initialize(ip, metadata, protocol, device)
+
+    primary = FakeEngine()
+    pool = _pool(RendezvousEngine, rails, primary)
+    pool.set_regions([1024, 2048], [64, 128])
+    assert pool.initialize_rails() == []
+
+    assert sorted(engine.device for engine in created) == rails
+    for engine in created:
+        assert engine.regions == [(1024, 64), (2048, 128)]
+        assert pool.get(engine.device) is engine
+    assert pool.get("ionic_2") is primary
+    assert primary.device is None and not primary.regions
+    assert len(created) == len(rails)  # get() created nothing more
+
+
+def test_initialize_rails_keeps_a_failed_rail_failed_and_serves_the_rest():
+    class FailingOnSix(FakeEngine):
+        def initialize(self, ip, metadata, protocol, device):
+            if device == "ionic_6":
+                return -1
+            return super().initialize(ip, metadata, protocol, device)
+
+    created = []
+
+    def failing_factory():
+        engine = FailingOnSix()
+        created.append(engine)
+        return engine
+
+    primary = FakeEngine()
+    pool = _pool(failing_factory, ["ionic_4", "ionic_6", "ionic_8"], primary)
+    pool.set_regions([1024], [64])
+    assert pool.initialize_rails() == ["ionic_6"]
+
+    with pytest.raises(RuntimeError, match="previously failed"):
+        pool.get("ionic_6")
+    for device in ("ionic_4", "ionic_8"):
+        assert pool.get(device).device == device
+    assert pool.get("ionic_2") is primary
+    assert len(created) == 3  # the failed rail is not retried
+
+
+def test_initialize_rails_requires_regions():
+    pool = _pool(FakeEngine, ["ionic_6"])
+    with pytest.raises(RuntimeError, match="not ready"):
+        pool.initialize_rails()
+
+
+def test_saturated_executor_never_waits_on_registration_after_startup():
+    # The 4-worker probe: requests for one cold rail fill every worker.
+    workers = 4
+
+    def lazy_pool():
+        entered, release = Event(), Event()
+        engines = iter([BlockingEngine(entered, release), FakeEngine()])
+        pool = _pool(lambda: next(engines), ["ionic_4", "ionic_6"])
+        pool.set_regions([1024], [64])
+        return pool, entered, release
+
+    # Without startup initialization, a ready rail waits behind the cold one.
+    pool, entered, release = lazy_pool()
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        cold = [executor.submit(pool.get, "ionic_6") for _ in range(workers)]
+        assert entered.wait(timeout=10)
+        primary = executor.submit(pool.get, "ionic_2")
+        assert not primary.done()
+        release.set()
+        assert primary.result(timeout=10) is not None
+        assert len({f.result(timeout=10) for f in cold}) == 1
+
+    # After initialize_rails(), the same burst runs no registration at all.
+    primary_engine = FakeEngine()
+    pool = _pool(FakeEngine, ["ionic_4", "ionic_6"], primary_engine)
+    pool.set_regions([1024], [64])
+    assert pool.initialize_rails() == []
+    ready = {device: pool.get(device) for device in ("ionic_4", "ionic_6")}
+
+    def no_registration(device):
+        raise AssertionError(f"registration on the request path for {device}")
+
+    pool._initialize = no_registration
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        burst = [executor.submit(pool.get, "ionic_6") for _ in range(4 * workers)]
+        other = executor.submit(pool.get, "ionic_4")
+        prim = executor.submit(pool.get, "ionic_2")
+        assert other.result(timeout=2) is ready["ionic_4"]
+        assert prim.result(timeout=2) is primary_engine
+        assert all(f.result(timeout=2) is ready["ionic_6"] for f in burst)

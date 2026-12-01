@@ -1784,6 +1784,10 @@ class MooncakeConnector(KVConnectorBase):
 
         if self._rail_pool is not None:
             self._rail_pool.set_regions(reg_ptrs, reg_sizes)
+            # Register every matched rail now, in parallel, before the producer
+            # serves, so no transfer waits on a rail's memory registration. A
+            # rail that fails stays failed; the primary and other rails serve.
+            self._rail_pool.initialize_rails()
         if self._landing is not None:
             # Registered and warmed up before any producer can learn its
             # address, and before CUDA graph capture.
