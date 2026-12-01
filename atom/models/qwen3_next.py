@@ -1323,10 +1323,16 @@ class Qwen3NextAttention(nn.Module):
         """`select_rows` (the MTP drafter, ATOM_MTP_SELECT_ROWS_BEFORE_O_PROJ):
         every row attends (and writes its KV), and only these rows go on to the
         output gate and o_proj: the output has `len(select_rows)` rows."""
+        # ATOM_MTP_MONO_PRE: the drafter's pre-attention kernel already produced the
+        # q/k/v projection (handed over by the decoder layer). It takes precedence
+        # over every qkv producer below: the folds would recompute it, and each
+        # one only runs while qkv is None, so the attention then does its own
+        # Q/K norm + MRoPE + KV write (no fold pending), as when a fold declines.
+        # Never set with ATOM_MTP_MONO_PRE off: the chain below as on the tip.
+        qkv = self.__dict__.pop("_mono_qkv", None)
         # ATOM_FOLD_QKV_BF16_INPUT_NORM: the layer left its input norm to the bf16 fold below
         input_norm = self.__dict__.pop("_pending_input_norm", None)
-        qkv = None
-        if input_norm is not None:
+        if qkv is None and input_norm is not None:
             from atom.model_ops import fold_qkv_qknorm_bf16
 
             qkv = fold_qkv_qknorm_bf16.try_fold_qkv_bf16(
@@ -1962,8 +1968,18 @@ class Qwen3NextDecoderLayer(nn.Module):
             else None
         )
         # Self Attention
-        mx32_in = self._input_norm_mx32(hidden_states, residual)
-        if mx32_in is not None:
+        pre_out = self.__dict__.pop("_mono_pre_out", None)
+        mx32_in = (
+            None
+            if pre_out is not None
+            else self._input_norm_mx32(hidden_states, residual)
+        )
+        if pre_out is not None:
+            # ATOM_MTP_MONO_PRE: the residual and the q/k/v projection come from
+            # the drafter's pre-attention kernel
+            residual, self.self_attn._mono_qkv = pre_out
+            x_scale = hidden_bf16 = None
+        elif mx32_in is not None:
             hidden_states, x_scale, residual = mx32_in
             hidden_bf16 = None
         elif self.input_layernorm.use_fused_quant:
@@ -2003,16 +2019,59 @@ class Qwen3NextDecoderLayer(nn.Module):
                 x_scale=x_scale,
             )
         elif self.layer_type == "full_attention":
-            hidden_states = self.self_attn(
-                hidden_states=hidden_states,
-                positions=positions,
-                x_scale=x_scale,
-                **(
-                    {"select_rows": rows_before_o_proj}
-                    if rows_before_o_proj is not None
-                    else {}
-                ),
-            )
+            # ATOM_MTP_MONO (the MTP drafter): the attention keeps its gated output
+            # before o_proj; one kernel runs the rest of the pass on the selected
+            # rows (qwen3_5_draft_mono). Precedence vs the tip's paths:
+            # - ATOM_MTP_SELECT_ROWS_BEFORE_O_PROJ: mono selects its rows before
+            #   o_proj itself (index_select of the gated output; the kernel gathers
+            #   the residual rows), the same rows as rows_before_o_proj; mono wins.
+            # - ATOM_FOLD_POSTNORM (pn_proj, o_proj's epilogue) and the TP gemm +
+            #   all-reduce + norm (fuse_gemm_ar, attention skips o_proj for good):
+            #   both own o_proj, so mono declines and the tip's path runs.
+            # - layer_scale: not in the kernel; mono declines.
+            # With ATOM_MTP_MONO off draft_mono is unset: the tip's call below.
+            mono = getattr(self, "draft_mono", None)
+            if (
+                mono is not None
+                and pn_proj is None
+                and not self.fuse_gemm_ar
+                and not self.layer_scale
+                and mono.applies(self.self_attn, hidden_states, select_rows)
+            ):
+                keep = self.self_attn.skip_out_proj
+                self.self_attn.skip_out_proj = True
+                try:
+                    x0 = self.self_attn(
+                        hidden_states=hidden_states,
+                        positions=positions,
+                        x_scale=x_scale,
+                    )
+                finally:
+                    self.self_attn.skip_out_proj = keep
+                if select_rows is not None:
+                    x0 = torch.index_select(x0, 0, select_rows)
+                out = mono.run(x0, residual, select_rows)
+                if out is not None:
+                    return out, None
+                # ATOM_MTP_MONO_CHECK: ATOM's own path from here, on the selected
+                # rows (already selected: the tip's rows_before_o_proj / select_rows
+                # handling below must not select again)
+                hidden_states = self.self_attn.o_proj(x0)
+                if select_rows is not None:
+                    residual = torch.index_select(residual, 0, select_rows)
+                    select_rows = None
+                rows_before_o_proj = None
+            else:
+                hidden_states = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                    x_scale=x_scale,
+                    **(
+                        {"select_rows": rows_before_o_proj}
+                        if rows_before_o_proj is not None
+                        else {}
+                    ),
+                )
         else:
             raise ValueError("Invalid layer_type")
 

@@ -130,6 +130,14 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if draft_window > 0:
             for layer in self.layers:
                 layer.self_attn.attn.impl.sliding_window = draft_window
+        # ATOM_MTP_MONO: one kernel for the pass after the attention (TP1 / DP
+        # ranks only; off by default)
+        if envs.ATOM_MTP_MONO and get_tp_group().world_size == 1:
+            from atom.models.qwen3_5_draft_mono import make_hook
+
+            hook = make_hook(atom_config.model)
+            for layer in self.layers:
+                layer.draft_mono = hook
 
         self.norm = Qwen3_5RMSNorm(
             config.hidden_size,
@@ -339,7 +347,29 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         """The final-normed hidden states, of rows `select_rows` only when
         given (`out[i]` is row `select_rows[i]`, as `index_select` picks them)."""
         fc_input = fc_out = None
-        if inputs_embeds is None and self.normed_embedding is not None:
+        # Precedence (fc_out producers, first that applies wins):
+        # 1. ATOM_MTP_MONO_PRE (TP1, <= 16 rows): one kernel up to the q/k/v
+        #    projection; it also hands the layer the qkv, so it goes first.
+        # 2. ATOM_MTP_FUSED_FC_NORM: the norms and the fc in one launch (the same
+        #    fc output, no qkv); passes MONO_PRE declines (prefill, > 16 rows).
+        # 3. ATOM_MTP_FUSED_EMBED_PRE_FC_NORM / the unfused norms, then fc.
+        # With ATOM_MTP_MONO_PRE off `_mono_pre` is never set: the tip's order.
+        pre = self.__dict__.get("_mono_pre")
+        if (
+            pre is not None
+            and inputs_embeds is None
+            and pre.applies(input_ids, hidden_states)
+        ):
+            # ATOM_MTP_MONO_PRE: one kernel up to the q/k/v projection; the layer
+            # takes its residual (the fc output) and the attention its q/k/v from it
+            fc_out, qkv = pre.run(input_ids, hidden_states)
+            layer = self.layers[spec_step_idx % self.num_mtp_layers]
+            layer._mono_pre_out = (fc_out, qkv)
+        if (
+            fc_out is None
+            and inputs_embeds is None
+            and self.normed_embedding is not None
+        ):
             # ATOM_MTP_FUSED_FC_NORM: the norms and the fc in one launch.
             fc_out = self._fused_fc_norm(input_ids, hidden_states)
         if fc_out is None and inputs_embeds is None and self.fused_embed_pre_fc_norm:
@@ -384,6 +414,17 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         )
         if layer_rows is not None:
             select_rows = None  # already selected
+        mono = getattr(self.layers[current_step_idx], "draft_mono", None)
+        if mono is not None and residual is None and mono.last is hidden_states:
+            # ATOM_MTP_MONO: the kernel ran the MoE, the final norm and the head;
+            # these are the final-normed rows. It takes precedence over the tip's
+            # MoE tails below (ATOM_FUSED_MOE_TAIL_NORM, ATOM_MTP_TAIL_LMHEAD_QUANT:
+            # nothing is prepared for the FP8 draft head, which then quantizes
+            # its input itself). With ATOM_MTP_SELECT_ROWS_BEFORE_MOE the layer
+            # already kept the rows (select_rows is None here).
+            if select_rows is not None:
+                hidden_states = torch.index_select(hidden_states, 0, select_rows)
+            return hidden_states
 
         if isinstance(hidden_states, MoEGatedSum):
             # ATOM_MTP_TAIL_LMHEAD_QUANT: the same launch also writes the draft
@@ -403,22 +444,30 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
                 )
                 <= draft_tail_quant.MAX_ROWS
             ):
-                return draft_tail_quant.moe_gather_tail_rmsnorm_fp8g128(
+                out = draft_tail_quant.moe_gather_tail_rmsnorm_fp8g128(
                     hidden_states,
                     residual,
                     self.norm.weight,
                     self.norm.variance_epsilon,
                     select_rows,
                 )
+                if mono is not None:  # ATOM_MTP_MONO_CHECK (a no-op otherwise)
+                    mono.check_hidden(out)
+                return out
             # ATOM_FUSED_MOE_TAIL_NORM: the layer's gated shared-expert add, its
             # residual add and this norm in one launch, over the selected rows
             # only, and no residual store (nothing reads it).
-            return self.norm.forward_moe_tail(
+            out = self.norm.forward_moe_tail(
                 hidden_states, residual, rows=select_rows, write_residual=False
             )
+            if mono is not None:  # ATOM_MTP_MONO_CHECK (a no-op otherwise)
+                mono.check_hidden(out)
+            return out
         hidden_states, _ = self.norm(hidden_states, residual)
         if select_rows is not None:
             hidden_states = torch.index_select(hidden_states, 0, select_rows)
+        if mono is not None:
+            mono.check_hidden(hidden_states)
         return hidden_states
 
 
@@ -496,6 +545,12 @@ class Qwen3_5MTP(nn.Module):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
 
+    def _draft_mono(self):
+        """The ATOM_MTP_MONO hook of the drafter layer, or None (flag off, or a
+        predictor without layers)."""
+        layers = getattr(self.model, "layers", None)
+        return getattr(layers[0], "draft_mono", None) if layers else None
+
     def post_share_with_target(self, target_base: nn.Module) -> None:
         """Replicate the draft's embedding once it is final
         (ATOM_QWEN35_MTP_REPLICATED_EMBED).
@@ -506,6 +561,13 @@ class Qwen3_5MTP(nn.Module):
         those very bits. Then, with ATOM_MTP_FUSED_FC_NORM, the normed copy of
         the final table for the fused fc. A no-op with both flags off.
         """
+        mono = self._draft_mono()
+        if mono is not None:
+            mono._init()  # compile and bind before any graph capture
+        if envs.ATOM_MTP_MONO_PRE and get_tp_group().world_size == 1:
+            from atom.models.qwen3_5_draft_mono import make_pre_hook
+
+            self.model._mono_pre = make_pre_hook(self.model)
         tp = get_tp_group()
         if envs.ATOM_QWEN35_MTP_REPLICATED_EMBED and tp.world_size > 1:
             self._replicate_embedding(tp)
@@ -575,7 +637,30 @@ class Qwen3_5MTP(nn.Module):
         prefill last-token slice (is_draft is set for the whole propose loop),
         so both see the same rows.
         """
-        return self.lm_head.compute_argmax_token(hidden_states, out=out)
+        mono = self._draft_mono()
+        if (
+            mono is not None
+            and mono.last is hidden_states
+            and mono.ids is not None
+            and not any(
+                getattr(self.lm_head, name, None) is not None
+                for name in ("spec_rs", "draft_presence", "draft_vocab")
+            )
+        ):
+            # ATOM_MTP_MONO: the kernel's own argmax (of its MXFP8 head). It stands
+            # in for the plain argmax and for ATOM_MTP_DRAFT_LM_HEAD_FP8's (both an
+            # argmax of a head copy: only acceptance can differ). Not for what
+            # compute_argmax_token does beyond an argmax: ATOM_MTP_REJECTION_SAMPLING
+            # (draws the draft from q and records q for the verify; skipping it
+            # would leave the verify a stale q), ATOM_MTP_DRAFT_PRESENCE_PENALTY and
+            # ATOM_MTP_DRAFT_VOCAB. With any of those the head below runs on the
+            # kernel's final-normed rows.
+            out.reshape(-1)[: mono.ids.shape[0]].copy_(mono.ids)
+            return out
+        ids = self.lm_head.compute_argmax_token(hidden_states, out=out)
+        if mono is not None:
+            mono.check_ids(ids)
+        return ids
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales
