@@ -897,7 +897,9 @@ def test_the_weights_and_the_pool_hold_the_engine_separately():
     mgr._replies = _counts(True, True)
     _process_one(h, out, engine, "resume_memory", {"tags": ["weights"]})
     assert not engine._is_rl_weights_offloaded
-    assert engine._kv_pool_released, "weights back, pool not: still nothing to serve with"
+    assert (
+        engine._kv_pool_released
+    ), "weights back, pool not: still nothing to serve with"
 
     _process_one(h, out, engine, "resume_memory", {"tags": ["kv_cache"]})
     assert not engine._kv_pool_released
