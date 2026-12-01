@@ -149,6 +149,8 @@ the bottleneck.
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
 | `atom/mesh/src/routers/atom_bridge/events.rs` | backend-neutral: `EventRegistry`, `SeqEventSource` (events -> `TokenChunk`), `Admission` |
+| `atom/mesh/src/routers/atom_bridge/responses.rs` | `/v1/responses`: a request as the chat the bridge serves, the chat's reply as the Responses object or event stream |
+| `atom/mesh/src/routers/atom_bridge/chat_reply.rs` | a chat's reply read back for another API: its usage, its SSE rewritten as that API's events |
 | `atom/mesh/src/routers/atom_bridge/messages.rs` | `/v1/messages`: a message as the chat the bridge serves, the chat's reply as Anthropic's message or event stream |
 | `atom/mesh/src/routers/atom_bridge/py_bridge.rs` | `StepSink` (PyO3), `BridgeDispatcher`, what a request may carry (`BridgeRequest`) |
 | `atom/mesh/src/python.rs` | `launch_mesh(token_bridge=..., served_model_name=..., default_chat_template_kwargs=...)`, exports `StepSink` |
@@ -180,6 +182,29 @@ mesh's gRPC routing already runs.
   `cache_read_input_tokens`, pings in place of withheld reasoning, errors in
   Anthropic's shape. What the chat route refuses (images; regex and EBNF
   grammars) is refused here too.
+* `/v1/responses`, streaming and not, as `serving_responses.py` and the
+  OpenAI server's route serve it, not as the mesh's own Responses
+  (`routers/openai/responses`, the gRPC routers'): the request is read as
+  loosely as there (Codex's history: items without `id`, `call_id` as the
+  call's id, assistant `output_text`, reasoning summaries and text,
+  `developer` as user, unknown items skipped, built-in tools left out,
+  any `reasoning.effort` as `thinking_effort`, `stop`, `top_k`, sampling
+  falling back on `generation_config`) and served as a chat; the reply comes
+  back with the OpenAI server's items, ids, `status` (`incomplete` with
+  `incomplete_details` at the length cap, `failed` with an `error`, the
+  engine's `aborted`, `rejected` or `unschedulable: ...` included, read off
+  `Returned::leave_reason`), usage
+  (`input_tokens_details.cached_tokens`), echoed request fields, and its
+  event sequence (reasoning items with `response.reasoning_text.*`, message
+  and function_call items added, streamed and done in turn, a
+  `response.completed` / `incomplete` / `failed` terminal, no `[DONE]`). As
+  there, nothing is stored: `previous_response_id`, `conversation` and
+  `background` are refused (`unsupported_parameter`), `store` echoes
+  `false`, and `GET` / `DELETE` / `cancel` / `input_items` of a response
+  answer 404. Codex's `custom`, `namespace` and `tool_search` tools and
+  their items, which the OpenAI server rewrites into function calls, are
+  refused; `text.format` holds the reply to its schema as a chat's
+  `response_format` does.
 * `/beta/chat/completions` and `/beta/completions`, DeepSeek's beta contract
   as the OpenAI server serves it (`prefix_completion.py`, `fim.py`): a chat
   whose last message is an assistant message with `prefix: true` is rendered
@@ -341,14 +366,17 @@ siblings through the chat render, the abort on either side of the
 submit, the finish-reason mapping, an engine end that fails the request);
 `py_bridge.rs` (the prompt hash chain is Python's);
 `render/atom_logprobs.rs` (a chat's logprobs per field); `reasoning/kimi_k3.rs` (the K3 channels);
-`render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
+`render/chat_aggregator.rs` (`split_reasoning`); `messages.rs` and
+`responses.rs` (a request as its chat, a chat reply and stream as the API's);
+`prepare/prefix_completion.rs` (taking and continuing a prefix); the rest end
+to end on a GPU.
 
 ### Not yet
 
 | Phase | Work |
 |---|---|
 | P2 | streaming a completion with `n > 1` (the completion and generate renders write one choice) |
-| P3 | `/v1/responses` checked against the OpenAI server |
+| P3 | Codex's `custom`, `namespace` and `tool_search` tools on `/v1/responses` (`normalize_codex_request` and its restore), refused until then |
 | P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
 
 Each model served this way is checked against the OpenAI server: the prompt
@@ -406,6 +434,16 @@ every endpoint, GSM8K, and a concurrency sweep.
   text it inserts, or a delta whose text the reply does not hold as bytes (a
   replacement character), claims nothing here. A streamed delta's logprobs
   go out with it, not held back while the tool parser holds earlier text.
+* `/v1/responses`: Codex's `custom`, `namespace` and `tool_search` tools are
+  refused (the OpenAI server rewrites them into function calls and back);
+  output items come in the order reasoning, message, function_call, not the
+  order the model wrote them; a response without `max_output_tokens` takes
+  the bridge's default (8192, fitted to the context) rather than 4096; the
+  error body is the mesh's (`code` a string). The mesh's own Responses,
+  which the gRPC routers serve, still differs from the OpenAI server in what
+  this one fixes (strict typed request, stored state, no reasoning events,
+  `text` parts, an always-`completed` terminal and `[DONE]`), and is left
+  as it is.
 * `/beta/completions` takes what `/v1/completions` takes on this router:
   `echo` is refused, `max_tokens: 0` is not answered with the prompt alone,
   and `stream_options.include_usage` is not written as DeepSeek's contract

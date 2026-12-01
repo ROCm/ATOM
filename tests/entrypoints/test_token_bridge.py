@@ -189,7 +189,7 @@ def test_messages_take_the_templates_switch_and_the_models_sampling():
         takes_mid_system=False,
         model_starts_in_reasoning=True,
     )
-    assert json.loads(token_bridge.messages_defaults(config, chat_format)) == {
+    assert json.loads(token_bridge.model_defaults(config, chat_format)) == {
         "reasoning_toggle": ["enable_thinking", False, True],
         "takes_mid_system": False,
         "starts_in_reasoning": True,

@@ -17,18 +17,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{body::Body, http::header, response::Response};
-use bytes::Bytes;
-use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::warn;
 
-/// What the OpenAI server reads of the model for `/v1/messages` at startup,
-/// which `TokenBridge.messages_defaults` hands over as JSON.
+use super::chat_reply::{event_frame as frame, ChatStreamReader, ChatUsage as Usage};
+
+/// What the OpenAI server reads of the model at startup for `/v1/messages`
+/// and `/v1/responses`, which `TokenBridge.model_defaults` hands over as JSON.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MessagesModel {
+pub(crate) struct ModelDefaults {
     /// `template_takes_mid_system`: a system message inside the conversation
     /// renders where it was sent; else it is folded into a user turn.
     pub takes_mid_system: bool,
@@ -36,14 +33,15 @@ pub(crate) struct MessagesModel {
     /// and its off and on values.
     pub reasoning_toggle: Option<(String, Value, Value)>,
     /// The model's `generation_config` sampling defaults (`temperature`,
-    /// `top_p`, `top_k`), which a message takes where it names none.
+    /// `top_p`, `top_k`), which a message or a response takes where it names
+    /// none.
     pub sampling_defaults: Map<String, Value>,
     /// `template_opens_reasoning_implicitly`: the template begins its reply
     /// inside reasoning with no opener in the prompt.
     pub starts_in_reasoning: bool,
 }
 
-impl MessagesModel {
+impl ModelDefaults {
     pub(crate) fn from_json(raw: &str) -> Result<Self, String> {
         let raw: Map<String, Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let reasoning_toggle = match raw.get("reasoning_toggle") {
@@ -377,7 +375,7 @@ fn chat_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
 /// not held to, there as here.
 pub(crate) fn to_chat(
     body: &Value,
-    model: &MessagesModel,
+    model: &ModelDefaults,
     renderer: Renderer,
     served_model: &str,
 ) -> Result<MessagesChat, String> {
@@ -485,32 +483,14 @@ fn stop_reason(finish: Option<&str>, has_calls: bool, leave_reason: Option<&str>
     }
 }
 
-/// The usage a chat reports, in Anthropic's terms: `input_tokens` without
-/// the prefix-cache hit, which is `cache_read_input_tokens`.
-#[derive(Debug, Default, Clone, Copy)]
-struct Usage {
-    prompt: u64,
-    completion: u64,
-    cached: u64,
-}
-
-impl Usage {
-    fn of(usage: &Value) -> Self {
-        let n = |p: &str| usage.pointer(p).and_then(Value::as_u64).unwrap_or(0);
-        Self {
-            prompt: n("/prompt_tokens"),
-            completion: n("/completion_tokens"),
-            cached: n("/prompt_tokens_details/cached_tokens"),
-        }
-    }
-
-    fn input(&self) -> Value {
-        json!({
-            "input_tokens": self.prompt.saturating_sub(self.cached),
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": self.cached,
-        })
-    }
+/// A chat's usage in Anthropic's terms: `input_tokens` without the
+/// prefix-cache hit, which is `cache_read_input_tokens`.
+fn anthropic_usage(usage: &Usage) -> Value {
+    json!({
+        "input_tokens": usage.prompt.saturating_sub(usage.cached),
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": usage.cached,
+    })
 }
 
 /// A `tool_use` block's input: the arguments as decoded, `{}` where they
@@ -567,7 +547,7 @@ pub(crate) fn to_message(chat: &Value, reply: &Reply) -> Value {
         content.push(json!({"type": "text", "text": ""}));
     }
     let usage = Usage::of(&chat["usage"]);
-    let mut usage_json = usage.input();
+    let mut usage_json = anthropic_usage(&usage);
     usage_json["output_tokens"] = json!(usage.completion);
     json!({
         "id": reply.id,
@@ -599,10 +579,6 @@ fn signature() -> String {
     }
     out.push('=');
     out
-}
-
-fn frame(event: &str, data: Value) -> String {
-    format!("event: {event}\ndata: {data}\n\n")
 }
 
 /// Anthropic's keepalive, sent at most this often in place of reasoning the
@@ -655,7 +631,7 @@ impl MessageStream {
             prompt: self.prompt_tokens,
             ..Usage::default()
         };
-        let mut usage = usage.input();
+        let mut usage = anthropic_usage(&usage);
         usage["output_tokens"] = json!(0);
         out.push(frame(
             "message_start",
@@ -716,9 +692,11 @@ impl MessageStream {
             json!({"type": "content_block_delta", "index": self.index, "delta": delta}),
         ));
     }
+}
 
+impl ChatStreamReader for MessageStream {
     /// The frames one chat chunk makes.
-    pub(crate) fn chunk(&mut self, chunk: &Value) -> Vec<String> {
+    fn chunk(&mut self, chunk: &Value) -> Vec<String> {
         let mut out = Vec::new();
         self.start(&mut out);
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
@@ -765,9 +743,13 @@ impl MessageStream {
         out
     }
 
+    fn finished(&self) -> bool {
+        self.finish.is_some()
+    }
+
     /// The frames that end the stream: a final text block where no tool was
     /// called and none is open, the stop reason and usage.
-    pub(crate) fn finish(&mut self) -> Vec<String> {
+    fn finish(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         self.start(&mut out);
         if !self.has_calls && self.open.map(|(kind, _)| kind) != Some("text") {
@@ -779,7 +761,7 @@ impl MessageStream {
             self.has_calls,
             self.reply.leave_reason.get().map(String::as_str),
         );
-        let mut usage = self.usage.input();
+        let mut usage = anthropic_usage(&self.usage);
         usage["output_tokens"] = json!(self.usage.completion);
         out.push(frame(
             "message_delta",
@@ -791,7 +773,7 @@ impl MessageStream {
     }
 
     /// The frames a stream that failed still owes (`stream_failure_frames`).
-    pub(crate) fn fail(&mut self, message: &str) -> Vec<String> {
+    fn fail(&mut self, message: &str) -> Vec<String> {
         let mut out = Vec::new();
         self.start(&mut out);
         self.close(&mut out);
@@ -810,77 +792,6 @@ impl MessageStream {
     }
 }
 
-/// Each complete `data:` payload in `buffer`, which keeps a partial frame.
-pub(crate) fn sse_data(buffer: &mut String) -> Vec<String> {
-    let mut data = Vec::new();
-    while let Some(end) = buffer.find("\n\n") {
-        let frame: String = buffer.drain(..end + 2).collect();
-        let payload: Vec<&str> = frame
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start)
-            .collect();
-        if !payload.is_empty() {
-            data.push(payload.join("\n"));
-        }
-    }
-    data
-}
-
-/// A chat's streamed response as Anthropic's event stream.
-pub(crate) fn stream_response(chat: Response, mut stream: MessageStream) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-    let send = move |frames: Vec<String>| {
-        frames
-            .into_iter()
-            .all(|f| tx.send(Ok(Bytes::from(f))).is_ok())
-    };
-    tokio::spawn(async move {
-        let mut body = chat.into_body().into_data_stream();
-        let mut buffer = String::new();
-        while let Some(bytes) = body.next().await {
-            let bytes = match bytes {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    send(stream.fail(&e.to_string()));
-                    return;
-                }
-            };
-            buffer.push_str(&String::from_utf8_lossy(&bytes));
-            for data in sse_data(&mut buffer) {
-                if data == "[DONE]" {
-                    continue;
-                }
-                let chunk: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-                let frames = match chunk.get("error") {
-                    Some(error) => {
-                        let message = error["message"].as_str().unwrap_or("stream failed");
-                        let frames = stream.fail(message);
-                        send(frames);
-                        return;
-                    }
-                    None => stream.chunk(&chunk),
-                };
-                // The client left: dropping the chat's body aborts the request.
-                if !send(frames) {
-                    return;
-                }
-            }
-        }
-        let frames = match stream.finish.is_some() {
-            true => stream.finish(),
-            false => stream.fail("the stream ended before the reply did"),
-        };
-        send(frames);
-    });
-    Response::builder()
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("anthropic-version", "2023-06-01")
-        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
-        .expect("static headers")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,7 +799,7 @@ mod tests {
     fn convert(body: Value) -> MessagesChat {
         to_chat(
             &body,
-            &MessagesModel::default(),
+            &ModelDefaults::default(),
             Renderer::default(),
             "served",
         )
@@ -897,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_message_becomes_the_chat_the_openai_server_renders() {
-        let model = MessagesModel {
+        let model = ModelDefaults {
             takes_mid_system: true,
             reasoning_toggle: Some(("enable_thinking".into(), json!(false), json!(true))),
             sampling_defaults: Map::from_iter([("temperature".into(), json!(0.6))]),
@@ -1002,7 +913,7 @@ mod tests {
             ),
         ] {
             let err =
-                to_chat(&body, &MessagesModel::default(), Renderer::default(), "m").unwrap_err();
+                to_chat(&body, &ModelDefaults::default(), Renderer::default(), "m").unwrap_err();
             assert!(err.contains(message), "{err}");
         }
     }

@@ -279,8 +279,8 @@ class TokenBridge:
         self._token_bytes = None
         # Read by Rust: how `/beta/completions` writes a `suffix`'s prompt.
         self.fim_markers = fim_markers(tokenizer)
-        # Read by Rust: what `/v1/messages` takes of the model.
-        self.messages_defaults = messages_defaults(config, self._format)
+        # Read by Rust: what `/v1/messages` and `/v1/responses` take of the model.
+        self.model_defaults = model_defaults(config, self._format)
         self._max_model_len = getattr(config, "max_model_len", None)
         # The OpenAI server's cap, its message encoder's included (V4.1's).
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
@@ -770,13 +770,13 @@ def fim_markers(tokenizer: Any) -> tuple[str, str, str] | None:
     return bos + fim.begin, fim.hole, fim.end
 
 
-def messages_defaults(config: Any, chat_format: ChatFormat) -> str:
-    """What the OpenAI server's `/v1/messages` reads of the model, as JSON:
-    the template's reasoning switch, whether it takes a system message inside
-    the conversation (else such messages fold into user turns), whether it
-    begins its reply inside reasoning with no opener (`/beta` refuses an
-    assistant prefix there), and the `generation_config` sampling a message
-    falls back on."""
+def model_defaults(config: Any, chat_format: ChatFormat) -> str:
+    """What the OpenAI server's `/v1/messages` and `/v1/responses` read of
+    the model, as JSON: the template's reasoning switch, whether it takes a
+    system message inside the conversation (else a message's fold into user
+    turns), whether it begins its reply inside reasoning with no opener
+    (`/beta` refuses an assistant prefix there), and the `generation_config`
+    sampling both fall back on."""
     generation = getattr(config, "generation_config", None)
     sampling = {
         name: getattr(generation, name, None)

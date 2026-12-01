@@ -16,9 +16,11 @@
 //! handoff back (`Returned`); `kv_transfer_info` / `server_info` answer the
 //! router's registration.
 
+pub(crate) mod chat_reply;
 pub(crate) mod events;
 pub(crate) mod messages;
 pub mod py_bridge;
+pub(crate) mod responses;
 
 use std::{sync::Arc, time::Instant};
 
@@ -36,7 +38,7 @@ use serde_json::{json, Map, Value};
 
 use self::{
     events::{EventRegistry, Returned},
-    messages::{MessagesChat, MessagesModel},
+    messages::{MessagesChat, ModelDefaults},
     py_bridge::BridgeDispatcher,
 };
 use crate::{
@@ -57,7 +59,7 @@ use crate::{
         validated::Normalizable,
     },
     routers::{
-        comm::error::{self, IngressError, MeshLocalError},
+        comm::error::{self, MeshLocalError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
@@ -104,8 +106,9 @@ pub struct AtomBridgeRuntime {
     /// The model's fill-in-the-middle markers (`TokenBridge.fim_markers`):
     /// what opens the prefix, the hole and the end.
     pub(crate) fim_markers: Option<[String; 3]>,
-    /// What `/v1/messages` reads of the model (`TokenBridge.messages_defaults`).
-    pub(crate) messages_model: MessagesModel,
+    /// What `/v1/messages` and `/v1/responses` read of the model
+    /// (`TokenBridge.model_defaults`).
+    pub(crate) model_defaults: ModelDefaults,
 }
 
 impl AtomBridgeRuntime {
@@ -147,10 +150,9 @@ impl AtomBridgeRuntime {
             .getattr("fim_markers")?
             .extract::<Option<(String, String, String)>>()?
             .map(|(begin, hole, end)| [begin, hole, end]);
-        let messages_model = bridge.getattr("messages_defaults")?.extract::<String>()?;
-        let messages_model = MessagesModel::from_json(&messages_model).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("messages_defaults: {e}"))
-        })?;
+        let model_defaults = bridge.getattr("model_defaults")?.extract::<String>()?;
+        let model_defaults = ModelDefaults::from_json(&model_defaults)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("model_defaults: {e}")))?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
             Some(raw) => serde_json::from_str(raw).map_err(|e| {
@@ -171,7 +173,7 @@ impl AtomBridgeRuntime {
             reasoning_toggle,
             special_token_ids,
             fim_markers,
-            messages_model,
+            model_defaults,
         })
     }
 
@@ -690,6 +692,22 @@ async fn attach(returned: &Returned, response: Response) -> Response {
     Response::from_parts(parts, Body::from(Value::Object(object).to_string()))
 }
 
+fn response_not_stored(id: &str) -> Response {
+    error::not_found(
+        "response_not_found",
+        format!("Response with id '{id}' not found: the ATOM server stores no responses"),
+    )
+}
+
+/// A chat's JSON response body.
+async fn read_json(response: Response) -> Result<Value, Response> {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map_err(|e| error::internal_error("response_read_failed", e.to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| error::internal_error("invalid_chat_response", e.to_string()))
+}
+
 /// Every request goes to the one local engine; CoreManager picks its DP rank.
 struct LocalPlanner {
     worker: Arc<dyn Worker>,
@@ -782,49 +800,40 @@ impl AtomBridgeRouter {
         };
         let MessagesChat { chat, mut reply } = match messages::to_chat(
             body,
-            &self.runtime.messages_model,
+            &self.runtime.model_defaults,
             renderer,
             &self.runtime.served_model_name,
         ) {
             Ok(converted) => converted,
             Err(e) => return error::bad_request("invalid_request", e),
         };
-        let mut typed: ChatCompletionRequest =
-            match serde_json::from_value(Value::Object(chat.clone())) {
-                Ok(typed) => typed,
-                Err(e) => return error::bad_request("invalid_request", e.to_string()),
-            };
-        typed.normalize();
-        if let Err(e) = validator::Validate::validate(&typed) {
-            return error::bad_request("invalid_request", e.to_string());
-        }
+        let returned = Arc::new(Returned::new(false));
         let mut extras = RequestExtras::current();
-        extras.chat_body = Some(Arc::new(chat));
-        let returned = Arc::clone(
-            extras
-                .returned
-                .get_or_insert_with(|| Arc::new(Returned::new(false))),
-        );
+        let returned = Arc::clone(extras.returned.get_or_insert(returned));
         reply.leave_reason = Arc::clone(&returned.leave_reason);
+        let stream = chat.get("stream") == Some(&Value::Bool(true));
         let response = REQUEST_EXTRAS
-            .scope(extras, self.route_chat(headers, &typed, model))
+            .scope(extras, self.route_converted_chat(headers, chat, model))
             .await;
-        if !response.status().is_success() {
-            return response;
-        }
-        if typed.stream {
+        let response = match response {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) | Err(response) => return response,
+        };
+        if stream {
             let prompt_tokens = returned.prompt_tokens.get().copied().unwrap_or(0) as u64;
-            return messages::stream_response(
+            let mut response = chat_reply::read_chat_stream(
                 response,
                 messages::MessageStream::new(reply, prompt_tokens),
             );
+            response.headers_mut().insert(
+                "anthropic-version",
+                header::HeaderValue::from_static("2023-06-01"),
+            );
+            return response;
         }
-        match axum::body::to_bytes(response.into_body(), usize::MAX).await {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(chat) => Json(messages::to_message(&chat, &reply)).into_response(),
-                Err(e) => error::internal_error("invalid_chat_response", e.to_string()),
-            },
-            Err(e) => error::internal_error("response_read_failed", e.to_string()),
+        match read_json(response).await {
+            Ok(chat) => Json(messages::to_message(&chat, &reply)).into_response(),
+            Err(response) => response,
         }
     }
 
@@ -861,7 +870,7 @@ impl AtomBridgeRouter {
         else {
             return Ok((None, chat_body));
         };
-        if let Some(refusal) = prefix_refusal(body, self.runtime.messages_model.starts_in_reasoning)
+        if let Some(refusal) = prefix_refusal(body, self.runtime.model_defaults.starts_in_reasoning)
         {
             return Err(refusal.into());
         }
@@ -876,6 +885,65 @@ impl AtomBridgeRouter {
             messages.pop();
         }
         Ok((Some(prefix), chat_body))
+    }
+
+    /// `/v1/responses`: the request as a chat (`responses::to_chat`), served
+    /// by `route_chat`, its reply as the Responses object or event stream.
+    async fn route_responses_body(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &Value,
+        model: Option<&str>,
+    ) -> Response {
+        let converted = responses::to_chat(
+            body,
+            &self.runtime.model_defaults,
+            &self.runtime.served_model_name,
+        );
+        let responses::ResponsesChat { chat, mut echo } = match converted {
+            Ok(converted) => converted,
+            Err(refusal) => return error::bad_request(refusal.code, refusal.message),
+        };
+        let mut extras = RequestExtras::current();
+        let returned = extras
+            .returned
+            .get_or_insert_with(|| Arc::new(Returned::new(false)));
+        echo.leave_reason = Arc::clone(&returned.leave_reason);
+        let stream = chat.get("stream") == Some(&Value::Bool(true));
+        let response = REQUEST_EXTRAS
+            .scope(extras, self.route_converted_chat(headers, chat, model))
+            .await;
+        let response = match response {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) | Err(response) => return response,
+        };
+        if stream {
+            return chat_reply::read_chat_stream(response, responses::ResponseStream::new(echo));
+        }
+        match read_json(response).await {
+            Ok(chat) => Json(responses::to_response(&chat, &echo)).into_response(),
+            Err(response) => response,
+        }
+    }
+
+    /// A chat another API was converted to, typed as an ingress types a
+    /// chat's body and served by `route_chat` with that body as sent.
+    async fn route_converted_chat(
+        &self,
+        headers: Option<&HeaderMap>,
+        chat: Map<String, Value>,
+        model: Option<&str>,
+    ) -> Result<Response, Response> {
+        let mut typed: ChatCompletionRequest = serde_json::from_value(Value::Object(chat.clone()))
+            .map_err(|e| error::bad_request("invalid_request", e.to_string()))?;
+        typed.normalize();
+        validator::Validate::validate(&typed)
+            .map_err(|e| error::bad_request("invalid_request", e.to_string()))?;
+        let mut extras = RequestExtras::current();
+        extras.chat_body = Some(Arc::new(chat));
+        Ok(REQUEST_EXTRAS
+            .scope(extras, self.route_chat(headers, &typed, model))
+            .await)
     }
 }
 
@@ -1031,7 +1099,7 @@ impl RouterTrait for AtomBridgeRouter {
             Err(response) => return response,
         };
         let returned = extras.returned.clone();
-        let (uri, headers, parsed, metadata) = request.into_native_parts();
+        let (_, headers, parsed, metadata) = request.into_native_parts();
         let headers = Some(&headers);
         let model = metadata.model.as_deref();
         let response = REQUEST_EXTRAS
@@ -1047,12 +1115,9 @@ impl RouterTrait for AtomBridgeRouter {
                     ParsedInference::Messages(body) => {
                         self.route_messages(headers, &body, model).await
                     }
-                    ParsedInference::Responses(_) => IngressError::new(
-                        StatusCode::NOT_IMPLEMENTED,
-                        "unsupported_api",
-                        "not served by the ATOM Rust frontend yet",
-                    )
-                    .response(uri.path()),
+                    ParsedInference::Responses(body) => {
+                        self.route_responses_body(headers, &body, model).await
+                    }
                 }
             })
             .await;
@@ -1068,6 +1133,28 @@ impl RouterTrait for AtomBridgeRouter {
             Ok(false) => (StatusCode::SERVICE_UNAVAILABLE, "engine unhealthy").into_response(),
             Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
         }
+    }
+
+    /// The OpenAI server stores no response: there is none to read or cancel.
+    async fn get_response(&self, _: Option<&HeaderMap>, id: &str, _: Option<&str>) -> Response {
+        response_not_stored(id)
+    }
+
+    async fn cancel_response(&self, _: Option<&HeaderMap>, id: &str, _: Option<&str>) -> Response {
+        response_not_stored(id)
+    }
+
+    async fn delete_response(&self, _: Option<&HeaderMap>, id: &str, _: Option<&str>) -> Response {
+        response_not_stored(id)
+    }
+
+    async fn list_response_input_items(
+        &self,
+        _: Option<&HeaderMap>,
+        id: &str,
+        _: Option<&str>,
+    ) -> Response {
+        response_not_stored(id)
     }
 
     async fn get_server_info(&self, _req: Request<Body>) -> Response {
@@ -1341,7 +1428,7 @@ class Bridge:
     end_token_ids = []
     special_token_ids = []
     prompt_hash_block_size = 0
-    messages_defaults = '{}'
+    model_defaults = '{}'
     fim_markers = None
     metrics_content_type = 'text/plain; version=0.0.4; charset=utf-8'
     reasoning_toggle = '[\"enable_thinking\", false, true]'
