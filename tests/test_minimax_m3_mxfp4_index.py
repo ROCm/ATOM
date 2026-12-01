@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3 index selection over the MXFP4 index cache (gfx950).
 
 Scores come from aiter's FlyDSL scorers; what is pinned here is the ATOM side:
@@ -14,12 +16,10 @@ import torch
 
 from atom.model_ops.minimax_m3.kv_mxfp4 import PAGE_BYTES, dequantize_pages
 
-aiter = pytest.importorskip("aiter")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-    or not hasattr(aiter.ops, "flydsl"),
-    reason="needs gfx950 and aiter's FlyDSL",
+    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="a GPU kernel test: needs a gfx950 GPU",
 )
 
 TOPK, HEADS, DIM = 16, 1, 128
@@ -217,10 +217,13 @@ def _score_steps(batch, S, seed):
     ]
 
 
-def test_a_persistent_score_buffer_changes_nothing():
+@pytest.mark.parametrize("S", [8, 16])
+def test_a_persistent_score_buffer_changes_nothing(S):
     """The scorer leaves a page no row reaches unstored, so the buffer holds -inf there
     only if refilled: one refill a step must give the very scores (and selection)
-    a fresh -inf buffer per call does, across permuted, shorter and smaller steps."""
+    a fresh -inf buffer per call does, across permuted, shorter and smaller steps.
+    S=16 is a shape where the scorer's own allocation is feature-contiguous: the
+    page-contiguous buffer must give the same scores there too."""
     from atom.model_ops.minimax_m3.index_mxfp4 import (
         build_index_work_map,
         decode_score_mxfp4,
@@ -230,7 +233,7 @@ def test_a_persistent_score_buffer_changes_nothing():
     )
     from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk_decode
 
-    batch, S = 6, 8
+    batch = 6
     cache, steps = _score_steps(batch, S, seed=21)
     max_block = steps[0][0].shape[1]
     wbuf = torch.empty(
@@ -268,7 +271,7 @@ def test_a_persistent_score_buffer_changes_nothing():
             )[0]
             fresh = run(table, seq, q, None)[0]
             assert not torch.equal(stale, fresh), "the control must see stale scores"  # fmt: skip
-        out = fresh_index_score(sbuf, rows, HEADS, max_block, S)
+        out = fresh_index_score(sbuf, rows, HEADS, max_block)
         got_score, got_sel = run(table, seq, q, out)
         want_score, want_sel = run(table, seq, q, None)
         assert torch.equal(got_score, want_score), f"step {i} scores"
@@ -301,7 +304,7 @@ def test_a_captured_decode_follows_the_refilled_score_buffer():
     rows = batch * S
 
     def prepare():
-        out = fresh_index_score(sbuf, rows, HEADS, max_block, S)
+        out = fresh_index_score(sbuf, rows, HEADS, max_block)
         wmap = build_index_work_map(
             static_seq, max_block=max_block, max_query_len=S, num_idx_heads=HEADS,
             out=wbuf,

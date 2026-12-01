@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Block-sparse attention over the MXFP4 KV cache (``ATOM_M3_SPARSE_KV_MXFP4=1``).
 
 A row is a decode query token or a prefill query token: one sparse selection of

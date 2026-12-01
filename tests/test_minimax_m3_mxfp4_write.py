@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`SparseMHAPagedAttentionImpl.rope_cache` with the MXFP4 caches (gfx950).
 
 The fused aiter kernel quantizes K, V and the index key into 8704 B pages and
@@ -14,12 +16,10 @@ import torch
 
 from atom.model_ops.minimax_m3.kv_mxfp4 import PAGE_BYTES, dequantize_pages
 
-aiter = pytest.importorskip("aiter")
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-    or not hasattr(aiter, "fused_qknorm_idxrqknorm"),
-    reason="needs gfx950 and aiter.fused_qknorm_idxrqknorm",
+    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="a GPU kernel test: needs a gfx950 GPU",
 )
 
 NQ, NKV, D, NIQ, PAGES = 16, 1, 128, 1, 6
@@ -76,6 +76,8 @@ def run(impl, qkv, position, slots, k_cache, v_cache, index_cache):
 
 @pytest.mark.parametrize("index_q_fp8", [False, True])
 def test_mxfp4_pages_match_the_bf16_write(index_q_fp8, monkeypatch):
+    import aiter
+
     from atom.utils import envs
 
     monkeypatch.setattr(envs, "ATOM_M3_INDEX_Q_FP8", index_q_fp8)
