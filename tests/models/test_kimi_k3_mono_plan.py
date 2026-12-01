@@ -23,7 +23,6 @@ from atom.models.kimi_k3.mono.config import (
     SUPPORTED_TP,
     Dims,
     layer_block,
-    num_blocks,
 )
 from atom.mono.plan.shard import shard_refusal
 
@@ -70,11 +69,10 @@ def test_attn_res_block_bookkeeping():
     assert layer_block(ATTN_RES_BLOCK) == (1, 1)
     assert layer_block(ATTN_RES_BLOCK + 1) == (2, -1)
     assert layer_block(LAYERS - 1) == (8, -1)
-    assert num_blocks(LAYERS) == 8
     # every write lands in a distinct slot inside the buffer
     writes = [w for _, w in map(layer_block, range(LAYERS)) if w >= 0]
     assert writes == sorted(set(writes))
-    assert max(writes) < num_blocks(LAYERS)
+    assert max(writes) == 7
 
 
 def _metadata(**over):
@@ -88,6 +86,7 @@ def _metadata(**over):
         "spec_state_indices_tensor": torch.zeros(2, 4, dtype=torch.int32),
         "num_accepted_tokens": torch.ones(2, dtype=torch.int32),
         "replayssm": False,
+        "has_state_fork": False,
     }
     base.update(over)
     return SimpleNamespace(**base)
@@ -109,6 +108,7 @@ def test_step_rows_accepts_a_uniform_spec_verify():
         {"num_accepted_tokens": None},
         {"num_actual_tokens": 7},  # disagrees with the rows
         {"spec_state_indices_tensor": torch.zeros(2, 4, dtype=torch.int64)},
+        {"has_state_fork": True},  # K1 has no read-side slot index
     ],
 )
 def test_step_rows_refuses_every_other_shape(over):
@@ -126,6 +126,7 @@ def _plain_metadata(requests=3, **over):
         "num_spec_decodes": 0,
         "num_actual_tokens": requests,
         "non_spec_state_indices_tensor": torch.arange(requests, dtype=torch.int32),
+        "has_state_fork": False,
     }
     base.update(over)
     return SimpleNamespace(**base)
@@ -148,6 +149,7 @@ def test_step_rows_accepts_a_plain_decode_as_one_token_a_request():
         {"non_spec_state_indices_tensor": torch.arange(3, dtype=torch.int64)},
         # a strided slot table: K1 reads it at a stride of one
         {"non_spec_state_indices_tensor": torch.arange(6, dtype=torch.int32)[::2]},
+        {"has_state_fork": True},
     ],
 )
 def test_step_rows_refuses_every_other_plain_shape(over):

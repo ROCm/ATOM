@@ -11,18 +11,17 @@ use axum::{
 };
 
 use crate::protocols::{
-    chat::ChatCompletionRequest,
-    completion::CompletionRequest,
-    generate::GenerateRequest,
-    responses::{ResponsesGetParams, ResponsesRequest},
+    chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
+    responses::ResponsesRequest,
 };
 
-pub mod atom_standalone;
+pub mod atom_bridge;
 pub mod comm;
 pub mod factory;
 pub mod grpc;
 pub mod http_pd_router;
 pub mod http_router;
+pub mod ingress;
 pub mod openai;
 pub mod prepare;
 pub mod render;
@@ -32,6 +31,45 @@ pub(crate) mod test_mocks;
 pub mod token_handle;
 
 pub use factory::RouterFactory;
+
+/// A chat's body as the client sent it (`RouterTrait::sent_chat_body`).
+pub type SentChatBody = std::sync::Arc<serde_json::Map<String, serde_json::Value>>;
+
+/// A Responses request from its JSON body. The typed request fills in a
+/// `medium` effort for a `reasoning` that names none, which the client did not
+/// ask for (and ATOM's `/v1/responses` does not read): it is left unset.
+fn responses_request(body: serde_json::Value) -> serde_json::Result<ResponsesRequest> {
+    let unstated_effort = body
+        .get("reasoning")
+        .and_then(|r| r.as_object())
+        .is_some_and(|r| r.get("effort").is_none_or(|e| e.is_null()));
+    let mut request: ResponsesRequest = serde_json::from_value(body)?;
+    if unstated_effort {
+        if let Some(reasoning) = request.reasoning.as_mut() {
+            reasoning.effort = None;
+        }
+    }
+    Ok(request)
+}
+
+#[cfg(test)]
+mod responses_request_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_unstated_effort_stays_unset() {
+        let effort = |reasoning| {
+            let body = json!({"model": "m", "input": "hi", "reasoning": reasoning});
+            let request = responses_request(body).unwrap();
+            serde_json::to_value(request.reasoning.and_then(|r| r.effort)).unwrap()
+        };
+        assert_eq!(effort(json!({"summary": "auto"})), json!(null));
+        assert_eq!(effort(json!({"effort": null})), json!(null));
+        assert_eq!(effort(json!({"effort": "low"})), json!("low"));
+    }
+}
 
 /// Core trait for all router implementations
 ///
@@ -44,6 +82,57 @@ pub trait RouterTrait: Send + Sync + Debug {
 
     /// Gracefully release router-owned resources during server shutdown.
     async fn shutdown(&self) {}
+
+    /// Raw ingress dispatch. Native backends retain their existing typed API handling.
+    async fn route_inference(
+        &self,
+        request: ingress::InferenceEnvelope,
+        _app: &std::sync::Arc<crate::app_context::AppContext>,
+    ) -> Response {
+        use prepare::inference::ParsedInference;
+        let sent = match &request.parsed {
+            ParsedInference::Chat(_) => {
+                match self.sent_chat_body(&request.body, request.metadata.model.as_deref()) {
+                    Ok(sent) => sent,
+                    Err(response) => return response,
+                }
+            }
+            _ => None,
+        };
+        let (uri, headers, parsed, metadata) = request.into_native_parts();
+        let headers = Some(&headers);
+        let model = metadata.model.as_deref();
+        match parsed {
+            ParsedInference::Chat(body) => {
+                self.route_chat_as_sent(headers, &body, sent, model).await
+            }
+            ParsedInference::Completion(body) => self.route_completion(headers, &body, model).await,
+            ParsedInference::Generate(body) => self.route_generate(headers, &body, model).await,
+            ParsedInference::Responses(body) => {
+                use crate::protocols::validated::Normalizable;
+                use validator::Validate;
+                match responses_request(body) {
+                    Ok(mut body) => {
+                        body.normalize();
+                        if let Err(err) = body.validate() {
+                            return comm::error::IngressError::invalid(err.to_string())
+                                .response(uri.path());
+                        }
+                        self.route_responses(headers, &body, model).await
+                    }
+                    Err(err) => {
+                        comm::error::IngressError::invalid(err.to_string()).response(uri.path())
+                    }
+                }
+            }
+            ParsedInference::Messages(_) => comm::error::IngressError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_api",
+                "Messages requires an HTTP backend",
+            )
+            .response(uri.path()),
+        }
+    }
 
     /// Route a health generate request
     async fn health_generate(&self, _req: Request<Body>) -> Response {
@@ -87,13 +176,42 @@ pub trait RouterTrait: Send + Sync + Debug {
             .into_response()
     }
 
-    /// Route a chat completion request
-    async fn route_chat(
+    /// A chat's body as the client `sent` it (JSON bytes), read before the
+    /// raw request is released, for a router whose prompt render reads fields
+    /// the typed request drops (`chat_render`); the others keep none.
+    fn sent_chat_body(
+        &self,
+        _sent: &[u8],
+        _model_id: Option<&str>,
+    ) -> Result<Option<SentChatBody>, Response> {
+        Ok(None)
+    }
+
+    /// Route a chat completion request, given also its body as sent where
+    /// `sent_chat_body` kept it. The others route the typed request.
+    async fn route_chat_as_sent(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
+        _sent: Option<SentChatBody>,
         model_id: Option<&str>,
-    ) -> Response;
+    ) -> Response {
+        self.route_chat(headers, body, model_id).await
+    }
+
+    /// Route a chat completion request
+    async fn route_chat(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _body: &ChatCompletionRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "Chat completions endpoint not implemented",
+        )
+            .into_response()
+    }
 
     /// Route a completion request
     async fn route_completion(
@@ -128,13 +246,18 @@ pub trait RouterTrait: Send + Sync + Debug {
         &self,
         _headers: Option<&HeaderMap>,
         _response_id: &str,
-        _params: &ResponsesGetParams,
+        _query: Option<&str>,
     ) -> Response {
         (StatusCode::NOT_IMPLEMENTED, "Get response not implemented").into_response()
     }
 
     /// Cancel a background response by id
-    async fn cancel_response(&self, _headers: Option<&HeaderMap>, _response_id: &str) -> Response {
+    async fn cancel_response(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _response_id: &str,
+        _query: Option<&str>,
+    ) -> Response {
         (
             StatusCode::NOT_IMPLEMENTED,
             "Cancel response not implemented",
@@ -143,7 +266,12 @@ pub trait RouterTrait: Send + Sync + Debug {
     }
 
     /// Delete a response by id
-    async fn delete_response(&self, _headers: Option<&HeaderMap>, _response_id: &str) -> Response {
+    async fn delete_response(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _response_id: &str,
+        _query: Option<&str>,
+    ) -> Response {
         (
             StatusCode::NOT_IMPLEMENTED,
             "Responses delete endpoint not implemented",
@@ -156,6 +284,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         &self,
         _headers: Option<&HeaderMap>,
         _response_id: &str,
+        _query: Option<&str>,
     ) -> Response {
         (
             StatusCode::NOT_IMPLEMENTED,

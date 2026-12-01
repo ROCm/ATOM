@@ -21,11 +21,11 @@ decides which is which; the two paths hand each other the same tensors. A
 full-attention layer still runs K2 for everything after its attention
 (``_pre_o_core``), unless ``bind_model`` left it on the production path.
 
-The block-residual buffer is the one place the mono loop cannot reuse
-``KimiDecoderLayer.forward``: ``AttnRes.maybe_close_block`` grows the candidates
-with ``torch.cat``, while the kernels write their block into a slot of a buffer
-sized for the whole stack. ``_fallback`` is that same forward with the ``cat``
-replaced by a slot copy, so a fallback layer's numerics are the original path's.
+The kernels write each block into a slot of a bank sized for the whole stack.
+The attention-residual close writes the same slots in its kernel, except for
+layer 0's ``AttnRes.maybe_close_block`` fallback. ``_fallback`` calls the original
+layer forward on that bank, bypassing module hooks because mono records aux taps
+itself.
 
 ATOM carries two pending adds between layers (an MoE layer defers its routed and
 its shared output separately); K2 all-reduces one MoE output, so a mono layer
@@ -49,7 +49,6 @@ from atom.models.kimi_k3.mono.config import (
     MAX_ROWS,
     Dims,
     layer_block,
-    num_blocks,
 )
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
@@ -86,6 +85,8 @@ logger = logging.getLogger("atom")
 K2_TAG0 = 128
 # the DSA layers' indexer launches, past every K2's
 IX_TAG0 = 2 * K2_TAG0
+# the recurrent state pools K1 has a build for (``KdaPreBuild.state16``)
+STATE_DTYPES = (torch.float32, torch.float16)
 
 
 def inner_model(model):
@@ -194,7 +195,6 @@ class K3MonoDecodeRunner:
         self.debug = envs.ATOM_MONO_DEBUG
         self.inner = inner_model(model)
         self.plans = bind_model(self.inner, self.dims, self.rank)
-        self.num_blocks = num_blocks(len(self.inner.layers))
         # a DSpark drafter taps hidden states; a plain-decode deployment has none
         self.aux = (
             AuxTaps((), ())
@@ -203,7 +203,7 @@ class K3MonoDecodeRunner:
         )
         first = next(p for p in self.plans if p.mono)
         self.device = first.kda.w_in.device
-        self.state_len = self._state_len()
+        self.state_len, self.state16 = self._state_constants()
         self.replay_cap = self._replay_cap()
         self._replay_tables = {}  # layer id -> (K1's ReplaySSM table, its pointers)
         # the DSA layers' indexers: static checks every rank shares, so no
@@ -220,9 +220,10 @@ class K3MonoDecodeRunner:
             self.ix = None
         self._allocate()
 
-    def _state_len(self) -> int:
-        """The conv state's window, a build constant: ``CONV_WIDTH - 1`` plus the
-        verify window the KDA state pool was allocated for.
+    def _state_constants(self) -> tuple[int, bool]:
+        """The KDA state pools' build constants: the conv state's window
+        (``CONV_WIDTH - 1`` plus the verify window the pool was allocated for)
+        and whether the recurrent state is fp16 (``state16``).
 
         Every mono layer is checked, not just the first. ``_conv_state`` and
         ``_recurrent_state`` are the only validation the KDA state pools get,
@@ -250,25 +251,31 @@ class K3MonoDecodeRunner:
           which is the overhead mono exists to remove.
 
         Build time has that vote for free: ``bind_agreed`` turns this rank's
-        ``MonoUnsupported`` into a ``tp_agree(False)`` every peer follows.
+        ``MonoUnsupported`` into a ``group_agree(False)`` every peer follows.
         """
-        lens = set()
+        lens, dtypes = set(), set()
         for plan in self.plans:
             if not plan.mono:
                 continue
             lens.add(self._conv_state(plan.layer_id).size(-1))
-            self._recurrent_state(plan.layer_id)
+            dtypes.add(self._recurrent_state(plan.layer_id).dtype)
         if len(lens) != 1:
             raise MonoUnsupported(
                 f"mono layers disagree on the conv window: {sorted(lens)}; "
                 "`state_len` is one build constant for all of them"
             )
-        return lens.pop()
+        if len(dtypes) != 1:
+            raise MonoUnsupported(
+                "mono layers disagree on the recurrent state dtype: "
+                f"{sorted(map(str, dtypes))}"
+            )
+        self.state_dtypes = (dtypes.pop(),)  # the one dtype a step admits
+        return lens.pop(), self.state_dtypes[0] == torch.float16
 
     def _replay_cap(self) -> int:
         """ReplaySSM's record buffer length (its ``cache_len``), 0 without:
         read off the buffers allocated, every mono layer's checked as
-        ``_state_len`` checks the state pools -- a build constant, refused for
+        ``_state_constants`` checks the state pools -- a build constant, refused for
         the whole runner. K1 indexes them as contiguous [slot][head][cap][128]:
         k and u bf16, the log gates fp32."""
         caps = set()
@@ -297,22 +304,22 @@ class K3MonoDecodeRunner:
             raise MonoUnsupported(f"mono layers disagree on ReplaySSM: {sorted(caps)}")
         return caps.pop()
 
-    def _recurrent_state(self, layer_id: int) -> torch.Tensor:
+    def _recurrent_state(self, layer_id: int, dtypes=STATE_DTYPES) -> torch.Tensor:
         """The layer's KDA recurrent state, checked.
 
         `config_refusal` checks `ATOM_GDN_SSM_DTYPE`, which is the *request*;
         this is the pool that was actually allocated. The recurrence reads and
-        writes it in place as fp32 (see `_allocate`), so a narrower pool is
-        reinterpreted rather than converted -- wrong numbers, no error. The
-        conv state next door has been checked all along; this one was not,
-        although the module docstring claimed both were.
+        writes it in place as fp32, or as fp16 under ``state16``, so any other
+        dtype is reinterpreted rather than converted -- wrong numbers, no
+        error. A step admits only ``state_dtypes``: K1 reads the pool at the
+        element size its build was made for.
         """
         cache = get_forward_context().kv_cache_data[f"layer_{layer_id}"]
         state = cache.v_cache
-        if state.dtype != torch.float32:
+        if state.dtype not in dtypes:
             raise MonoUnsupported(
-                f"layer {layer_id}: recurrent state {state.dtype}, the "
-                "recurrence reads it in place as float32"
+                f"layer {layer_id}: recurrent state {state.dtype}, K1 is built "
+                f"for {' or '.join(map(str, dtypes))}"
             )
         return state
 
@@ -395,6 +402,7 @@ class K3MonoDecodeRunner:
                 onorm_eps=p.kda.onorm_eps,
                 lower_bound=p.kda.lower_bound,
                 write_idx=p.kda.write_idx,
+                state16=self.state16,
                 replay_cap=self.replay_cap,
                 replay_window=window,
                 **k1.gemv_staging(rows),
@@ -456,9 +464,7 @@ class K3MonoDecodeRunner:
         build = self.widths[width_key(rows, qlen)]
         metadata = kda_metadata(get_forward_context())
         prefix = self.inner.get_input_embeddings(input_ids)
-        # the kernels write their block into a slot, so the stack's candidates
-        # are allocated once rather than grown layer by layer
-        blocks = prefix.new_empty(rows, self.num_blocks, prefix.size(1))
+        blocks = self.inner.block_bank(prefix)
         self.mailboxes.begin_step()
         add = add2 = None
         serving = (
@@ -517,7 +523,7 @@ class K3MonoDecodeRunner:
             # K2 updates ``prefix`` in place: on a block-write layer it restarts
             # it at the all-reduced o_proj output, which K1 has already banked
             out = (prefix, self._k2(build, plan, core, prefix, blocks), None)
-        self._write_aux(plan.layer_id, out)
+        self._write_aux(plan.layer_id, out, blocks)
         return out
 
     def _pre_o_core(self, plan, positions, prefix, blocks, add, add2):
@@ -550,50 +556,35 @@ class K3MonoDecodeRunner:
         """The layer's attention-side AttnRes seam, on the blocks behind it."""
         layer = self.inner.layers[plan.layer_id]
         before, write_idx = layer_block(plan.layer_id)
-        normed, prefix = layer.self_attention_attn_res(
-            prefix, blocks[:, :before], add, add2
-        )
+        normed, prefix = layer.self_attention_attn_res(prefix, blocks, add, add2)
         return layer, normed, prefix, before, write_idx
 
-    def _write_aux(self, layer_id: int, out: tuple) -> None:
+    def _write_aux(self, layer_id: int, out: tuple, blocks) -> None:
         """This layer's aux hidden state, for a DSpark drafter tapping it.
 
         The drafter hooks ``layers[layer_id]`` (``Drafter.arm_aux_capture``),
-        and NEITHER branch above calls that module -- ``_fallback`` reruns the
-        layer's forward from its submodules -- so the hook cannot fire on a
+        and NEITHER branch above calls that module -- ``_fallback`` calls
+        ``layer.forward`` directly -- so the hook cannot fire on a
         mono step and the drafter would keep reading whatever the last
         production step left in the buffer: every DSpark deployment would
         draft from stale features.
 
-        The reconstruction is the layer's own ``aux_hidden_state``, called on
-        this step's return rather than reimplemented, so the two cannot drift
-        apart -- which is exactly what that method's docstring asks of a caller.
-        ``out`` is ``(prefix, add, add2)``; the layer's own return carries the
-        block residual in a fourth slot that the reconstruction ignores, and
-        mono keeps that in ``blocks``.
+        So this runs the drafter's own extract, the function its hook would
+        have run, on this step's return rather than reimplementing it, so the
+        two cannot drift apart. ``out`` is ``(prefix, add, add2)``; the layer's
+        own return carries the block bank in a fourth slot, and mono keeps that
+        in ``blocks`` -- the same fixed-size bank the forward carries. Only
+        the slots banked so far hold this step's data.
         """
         if layer_id not in self.aux.layer_ids:
             return
-        layer = self.inner.layers[layer_id]
-        self.aux.write(layer_id, layer.aux_hidden_state((*out, None)))
+        tap = self.aux.extract((*out, blocks), self.inner.layers[layer_id])
+        self.aux.write(layer_id, tap)
 
     def _fallback(self, plan, positions, prefix, blocks, add, add2):
-        """``KimiDecoderLayer.forward`` with ``maybe_close_block``'s ``cat``
-        replaced by a slot copy."""
-        layer, normed, prefix, before, write_idx = self._seam(
-            plan, prefix, blocks, add, add2
-        )
-        if write_idx >= 0:
-            blocks[:, write_idx].copy_(prefix)
-            prefix = None
-        if layer.is_linear_attn:
-            attn_out = layer.self_attn(normed)
-        else:
-            attn_out = layer.self_attn(positions, normed)
-        after = before + (write_idx >= 0)
-        normed, prefix = layer.mlp_attn_res(prefix, blocks[:, :after], attn_out)
-        out, shared = layer._ffn(normed)
-        return prefix, out, shared
+        """Use the production forward; _write_aux owns the single aux tap."""
+        layer = self.inner.layers[plan.layer_id]
+        return layer.forward(positions, prefix, blocks, add, add2)[:3]
 
     def _k1(self, build, plan, prefix, delta, blocks, metadata, taps=None):
         """K1 -> the gated core rows (``o_proj``'s input).
@@ -617,7 +608,7 @@ class K3MonoDecodeRunner:
                 f"layer {plan.layer_id}: conv window {state.size(-1)} != the "
                 f"built {key.state_len}"
             )
-        rstate = self._recurrent_state(plan.layer_id)
+        rstate = self._recurrent_state(plan.layer_id, self.state_dtypes)
         slots, accepted = state_slots(metadata, self.ones)
         core = prefix.new_empty(prefix.size(0), self.dims.proj)
         p = torch.Tensor.data_ptr

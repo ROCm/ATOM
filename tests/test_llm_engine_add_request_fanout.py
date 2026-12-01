@@ -138,7 +138,7 @@ def test_generate_hands_back_the_siblings_prompt_major():
     caller pairing prompts with outputs expands its own list by `n`; it does not
     get a list of lists, and nothing downstream regroups the siblings. Pinned
     because it is now the only statement of that ordering that a change can
-    break: `Lumen-RL`'s ATOM server groups equal prompts, sets `n` to the group
+    break: AtomRL's ATOM server groups equal prompts, sets `n` to the group
     size, and zips the result against the same expansion.
     """
     outputs = _GeneratingEngine().generate(
@@ -167,3 +167,19 @@ def test_preprocess_still_refuses_n_greater_than_one():
         io.preprocess("hello", SamplingParams(n=2))
 
     assert io.preprocess("hello", SamplingParams(n=1)).choice_index == 0
+
+
+def test_offline_add_turns_on_the_finished_outputs_queue_before_submitting():
+    # `step` / `generate` read outputs_queue, so the offline entry point turns
+    # it on (Config.keep_finished_outputs defaults to off for online servers)
+    # before any of its sequences can finish.
+    engine, _io, _submitted = _engine()
+    seen = []
+    engine.core_mgr.keep_finished_outputs = False
+    engine.core_mgr.add_request = lambda seqs: seen.append(
+        engine.core_mgr.keep_finished_outputs
+    )
+
+    LLMEngine.add_request(engine, ["hello"], SamplingParams())
+
+    assert seen == [True]
