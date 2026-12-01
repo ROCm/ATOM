@@ -936,13 +936,9 @@ def stage_D(c):
     # Absent (the draft launch): always poll.
     dw = "dwait" in c
     dwv = c["dwait"] if dw else None
-    if fx.const_expr("cflag" in c):   # (v3 e4) the kv ring rows first: the key rows load while C still runs
-        if cl < (TR + RPC - 1) // RPC:
-            hx.wait_flags(c["kvflag"], (TR + 3) // 4, c["kvtag"], w, l, 8)
-            hx.bar()
     if cl < (TR + RPC - 1) // RPC:
-        _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
-        # the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) fetched now, used at the end
+        # (p1a) the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) and sink weight: step
+        # tables / weights only (no C output, no selection) -- issued before the kv-ring flag wait, rpos's round trip under the poll
         rrow = r0 + fx.min(t // 8, I32(QV - 1)) // H   # (the merge: 8 lanes a qv)
         if fx.const_expr(WMERGE(QV)):   # (m8w) RoPE lanes l < 16 of wave w: qv 2 w + l // 8
             rrow = r0 + fx.min(w * 2 + (l % 16) // 8, I32(QV - 1)) // H
@@ -950,9 +946,13 @@ def stage_D(c):
             rrow = fx.min(rrow, I32(TR - 1))
         rf0 = fx.max(jj * 32 - (HD - 64), I32(0)) // 2
         rpp = hx.gload(c["rpos"] + i64(rrow) * 8, fx.Int64)
+        msk = _d_merge_sink(c, w, l)   # (c1) the merge's sink weight too
+        if fx.const_expr("cflag" in c):   # (v3 e4) the kv ring rows first: the key rows load while C still runs
+            hx.wait_flags(c["kvflag"], (TR + 3) // 4, c["kvtag"], w, l, 8)
+            hx.bar()
         rcv = hx.gload(c["rcos"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
         rsv = hx.gload(c["rsin"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
-        msk = _d_merge_sink(c, w, l)   # (c1) the merge's sink weight too
+        _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
         if fx.const_expr(kv_fp4_of(c)):   # (e1w) only the FP4 fetch reads _kg_rows' LDS ids across waves
             hx.bar()
         if fx.const_expr(kv_fp4_of(c)):   # FP4 KV: the raw key rows staged by async copies (decoded below)
