@@ -252,6 +252,7 @@ def test_forward_orders_window_and_side_stream_joins(
         (None, None),
     )[1]
     instance._use_fused_attention = lambda *a: fused
+    instance._use_a8w4_attention = lambda *a: False
     instance._fused_output_buffers = MethodType(
         Attention._fused_output_buffers, instance
     )

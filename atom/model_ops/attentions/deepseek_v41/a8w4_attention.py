@@ -10,8 +10,10 @@ from atom.utils import envs
 def supports_a8w4_attention(query, softmax_scale):
     """Query before Q preparation; AITER owns all native backend eligibility.
 
-    Describe the contiguous quantized planes produced below, not the BF16
-    input. AITER's public V4.1 capability API is a required dependency.
+    A8W4 runs AITER's fused Q/O ASM entry: raw BF16 Q in (forward RoPE and
+    MXFP8 quant in-kernel), MXFP8 O out (inverse RoPE and quant in-kernel).
+    Describe that contract plus the contiguous KV planes. AITER's public V4.1
+    capability API is a required dependency.
     """
     mode = envs.ATOM_DSV41_A8W4_ATTN
     if mode == "off":
@@ -22,14 +24,13 @@ def supports_a8w4_attention(query, softmax_scale):
             (query.shape[:-2].numel(), *query.shape[-2:]),
             unified_kv_dtype=torch.uint8,
             softmax_scale=softmax_scale,
-            q_dtype=torch.float8_e4m3fn,
-            q_scale_dtype=torch.float8_e8m0fnu,
+            q_dtype=torch.bfloat16,
             unified_kv_scale_dtype=torch.float8_e4m3fn,
             kv_dtype=torch.float8_e4m3fn,
             kv_scale_dtype=torch.float8_e8m0fnu,
             layout="contiguous",
         )
-        is not None
+        == "asm"
     )
 
 
