@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """The copies a Qwen3.8 hyper-connection derives from its weights at load --
 `fused_w_cat` and the interleaved up weight `hc_silu_up_mix` reads -- follow
 the weights through a sync and through a release and resume of their memory."""
