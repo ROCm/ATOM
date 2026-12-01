@@ -21,6 +21,8 @@ from __future__ import annotations
 import threading
 import types
 import unittest
+import zlib
+from concurrent.futures import Future
 from unittest import mock
 
 import msgpack
@@ -153,6 +155,9 @@ def make_connector(
     conn._has_transfer_slots = False
     conn._staged_sources = {}
     conn._built_sessions = {}
+    conn._retired_identities = {}
+    conn._handshake_identities = {}
+    conn._handshake_requesters = {}
     conn.remote_moriio_metadata = {}
     conn._started = []
     conn._start_handshake_listener = conn._started.append
@@ -745,6 +750,330 @@ class WriteServiceTest(unittest.TestCase):
         p._write_requests.put(ask_push())
         p._service_write_requests()
         self.assertEqual(len(p.moriio_wrapper.writes), 3)
+
+
+class _Executor:
+    """A handshake executor whose futures complete when the test says so."""
+
+    def __init__(self):
+        self.pending = []
+
+    def submit(self, fn, *args):
+        future = Future()
+        self.pending.append((future, fn, args))
+        return future
+
+    def run(self):
+        for future, fn, args in self.pending:
+            future.set_result(fn(*args))
+        self.pending = []
+
+
+class PeerIdentityTest(unittest.TestCase):
+    """A restarted consumer, with the real `_forget_peer` and a handshake that
+    meets whichever consumer process listens at the host and port now."""
+
+    def ready_pair(self):
+        p, d, e = pair()
+        serviceable(p, e)
+        p._handshake_executor = _Executor()
+        p._handshake_identities = {e: identity(d)}  # our first handshake's
+        p.listening = d
+
+        def handshake_now(host, port, tp_size, engine_id, dp_rank, tp_rank):
+            handshake(p, p.listening, engine_id)
+            return {"agent"}
+
+        p._execute_handshake = handshake_now
+        return p, d, e
+
+    def ask(self, conn=None, **kw):
+        r = {
+            "transfer_id": 9,
+            "decode_host": "D",
+            "decode_handshake_port": 6301,
+            "decode_dp_rank": 0,
+            "decode_tp_rank": 0,
+        }
+        if conn is not None:
+            r["decode_agent_crc"] = identity(conn)
+        r.update(kw)
+        return r
+
+    def ready(self, p, request):
+        """`_write_target_ready`, letting a handshake it starts complete."""
+        ready = p._write_target_ready(request)
+        if ready is None:
+            p._handshake_executor.run()
+            ready = p._write_target_ready(request)
+        return ready
+
+    def test_the_same_process_or_no_identity_changes_nothing(self):
+        p, d, e = self.ready_pair()
+        self.assertTrue(p._write_target_ready(self.ask(d)))
+        self.assertTrue(p._write_target_ready(self.ask()))
+        self.assertIn(e, p._remote_agents)
+        self.assertEqual(p._handshake_executor.pending, [])
+
+    def test_a_restarted_consumer_is_handshaken_again(self):
+        p, d, e = self.ready_pair()
+        p.listening = d2 = restarted(d)
+        self.assertIsNone(p._write_target_ready(self.ask(d2)))  # forgot, handshaking
+        self.assertNotIn(e, p._remote_agents)
+        p._handshake_executor.run()
+        self.assertTrue(p._write_target_ready(self.ask(d2)))
+        # The process our first handshake met is gone.
+        self.assertEqual(p._retired_identities[e], {identity(d)})
+
+    def test_a_dead_processs_push_is_refused_after_a_failure_forget(self):
+        """The consumer dies, a write to it fails and the peer is forgotten;
+        a push it had queued must not be written into its successor."""
+        p, d, e = self.ready_pair()
+        p._forget_peer(e)
+        p.listening = d2 = restarted(d)
+        with self.assertLogs("atom", "ERROR"):
+            self.assertFalse(self.ready(p, self.ask(d)))
+        self.assertTrue(p._write_target_ready(self.ask(d2)))
+
+    def test_a_dead_processs_push_is_refused_on_the_poll_completing_a_handshake(
+        self,
+    ):
+        p, d, _ = self.ready_pair()
+        p.listening = d2 = restarted(d)
+        self.assertIsNone(p._write_target_ready(self.ask(d2)))  # starts it
+        # The dead process's push was queued first, so it is polled first.
+        p._handshake_executor.run()
+        with self.assertLogs("atom", "ERROR"):
+            self.assertFalse(p._write_target_ready(self.ask(d)))
+        self.assertTrue(p._write_target_ready(self.ask(d2)))
+
+    def test_a_live_consumer_is_never_locked_out(self):
+        """Failure forget, then the new process's push, a stale push, and
+        more of the new process's pushes."""
+        p, d, e = self.ready_pair()
+        p._forget_peer(e)
+        p.listening = d2 = restarted(d)
+        self.assertTrue(self.ready(p, self.ask(d2)))
+        with self.assertLogs("atom", "ERROR"):
+            self.assertFalse(self.ready(p, self.ask(d)))
+        results = [self.ready(p, self.ask(d2)) for _ in range(3)]
+        self.assertEqual(results, [True, True, True])
+        self.assertNotIn(identity(d2), p._retired_identities[e])
+
+    def test_a_stale_handshake_result_never_locks_out_the_successor(self):
+        """A dead process's ask starts a handshake the dying process still
+        answers, then leaves the queue without polling it; the successor's
+        first ask completes that result."""
+        p, d, e = self.ready_pair()
+        p._forget_peer(e)
+        self.assertIsNone(p._write_target_ready(self.ask(d)))  # starts it
+        p._handshake_executor.run()  # the old process answers
+        p.listening = d2 = restarted(d)
+        p._write_target_ready(self.ask(d2))
+        results = [self.ready(p, self.ask(d2)) for _ in range(3)]
+        self.assertEqual(results, [True, True, True])
+        self.assertNotIn(identity(d2), p._retired_identities[e])
+
+    def test_a_stale_ask_polling_a_fresh_handshake_is_never_written(self):
+        """No earlier handshake identity on record: the successor's ask
+        starts the handshake, a stale ask completes it."""
+        p, d, e = self.ready_pair()
+        p._handshake_identities = {}
+        p.listening = d2 = restarted(d)
+        self.assertIsNone(p._write_target_ready(self.ask(d2)))
+        p._handshake_executor.run()
+        stale = [self.ready(p, self.ask(d)) for _ in range(2)]
+        self.assertNotIn(True, stale)
+        self.assertTrue(self.ready(p, self.ask(d2)))
+        self.assertNotIn(identity(d2), p._retired_identities.get(e, set()))
+
+    def test_agent_identity_is_the_engine_key(self):
+        a = msgpack.packb([b"atom:k+uuid1", b"n", 1])
+        b = msgpack.packb([b"atom:k+uuid1", b"other", 2])
+        c = msgpack.packb([b"atom:k+uuid2", b"n", 1])
+        self.assertEqual(mc._agent_identity(a), mc._agent_identity(b))
+        self.assertNotEqual(mc._agent_identity(a), mc._agent_identity(c))
+        self.assertIsNone(mc._agent_identity(None))
+        # Not a packed EngineDesc: the whole packing.
+        self.assertEqual(mc._agent_identity(b"\xc1"), zlib.crc32(b"\xc1"))
+
+    def test_write_req_fields_are_validated(self):
+        base = {
+            "transfer_id": 1,
+            "decode_handshake_port": 6301,
+            "decode_req_id": "r",
+            "decode_host": "h",
+            "dst_block_ids": [],
+            "src_block_ids": [],
+        }
+        valid = mc.MoRIIOConnector._is_valid_write_request
+        self.assertTrue(valid({**base, "decode_agent_crc": 5, "producer_dp_rank": 3}))
+        with self.assertLogs("atom", "ERROR"):
+            self.assertFalse(valid({**base, "producer_dp_rank": "x"}))
+
+
+def identity(conn):
+    return mc._agent_identity(conn.moriio_wrapper.get_agent_metadata())
+
+
+def restarted(consumer):
+    """A new consumer process at the same host and port."""
+    tt, _ = dsv4_tensors(base=0x7E00_0000_0000, num_slots=480)
+    return registered(tt, producer=False, key=consumer.moriio_wrapper.key + b"'")
+
+
+class MisroutedPushTest(unittest.TestCase):
+    """A push asked of another producer DP rank is refused without touching
+    this rank's own transfer of that id or the consumer's handshake."""
+
+    def test_a_misrouted_push_releases_nothing(self):
+        p, _, e = pair()
+        serviceable(p, e)
+        p.dp_rank = 1
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=2))
+        p._service_write_requests()
+        self.assertEqual(p.moriio_wrapper.writes, [])
+        self.assertNotIn(77, p.done_sending)
+        self.assertEqual(p._pushes_done, {})
+        self.assertIn(e, p._remote_agents)
+        self.assertEqual([r["ok"] for r in p.reports], [False])
+        # This rank's real ask for transfer 77 is still accepted and served.
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=1))
+        p._service_write_requests()
+        self.assertEqual(len(p.moriio_wrapper.writes), 3)
+
+    def test_a_genuine_ask_sharing_the_misrouted_asks_push_key_is_served(self):
+        """Both queued before the service runs: the refusal must not drop the
+        genuine ask as a duplicate."""
+        p, _, e = pair()
+        serviceable(p, e)
+        p.dp_rank = 1
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=2))
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=1))
+        p._service_write_requests()
+        p._service_write_requests()
+        self.assertEqual(len(p.moriio_wrapper.writes), 3)
+        self.assertEqual([r["ok"] for r in p.reports], [False, True])
+        self.assertEqual(p.done_sending, {77})
+
+    def test_a_misrouted_ask_queued_behind_the_genuine_one_is_refused(self):
+        p, _, e = pair()
+        serviceable(p, e)
+        p.dp_rank = 1
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=1))
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=2))
+        p._service_write_requests()
+        p._service_write_requests()
+        self.assertEqual(len(p.moriio_wrapper.writes), 3)
+        self.assertEqual(sorted(r["ok"] for r in p.reports), [False, True])
+        self.assertEqual(p.done_sending, {77})
+
+    def test_accepting_either_order_keeps_the_genuine_ask(self):
+        """`_accept_write_request` itself refuses the foreign ask before it
+        can occupy the push key."""
+        for order in ((2, 1), (1, 2)):
+            with self.subTest(order=order):
+                p, _, e = pair()
+                serviceable(p, e)
+                p.dp_rank = 1
+                for rank in order:
+                    p._accept_write_request(
+                        ask_push(transfer_id=9, producer_dp_rank=rank)
+                    )
+                pending = [r["producer_dp_rank"] for r, _ in p._pending_writes]
+                self.assertEqual(pending, [1])
+                self.assertEqual([r["ok"] for r in p.reports], [False])
+
+    def test_a_misrouted_ask_after_the_genuine_push_finished_releases_nothing(self):
+        p, _, e = pair()
+        serviceable(p, e)
+        p.dp_rank = 1
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=1))
+        p._service_write_requests()
+        p._service_write_requests()
+        self.assertEqual(p.done_sending, {77})
+        p.done_sending.clear()
+        finished = dict(p._write_ids)
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=2))
+        p._service_write_requests()
+        self.assertEqual(p.done_sending, set())  # nothing released again
+        self.assertEqual(p._write_ids, finished)
+        self.assertEqual([r["ok"] for r in p.reports], [True, False])
+
+    def test_a_misrouted_ask_behind_a_genuine_push_in_flight_is_answered(self):
+        p, _, e = pair()
+        serviceable(p, e)
+        p.dp_rank = 1
+
+        class Pending:
+            def Succeeded(self) -> bool:
+                return False
+
+            def Failed(self) -> bool:
+                return False
+
+        p.moriio_wrapper.write_remote_data_status = lambda *a: Pending()
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=1))
+        p._service_write_requests()  # the genuine push is in flight
+        p._write_requests.put(ask_push(transfer_id=77, producer_dp_rank=2))
+        p._service_write_requests()
+        self.assertEqual([r["ok"] for r in p.reports], [False])
+        self.assertEqual(len(p._sending_writes), 1)  # the genuine push, untouched
+
+    def test_the_ask_carries_identity_and_producer_rank(self):
+        ask = ConsumerAskTest()
+        conn = ask.consumer()
+        conn._request_write("r", ask.meta())
+        req = ask.sent(conn)[0]
+        self.assertEqual(req["producer_dp_rank"], 2)
+        self.assertEqual(req["decode_agent_crc"], identity(conn))
+
+    def test_a_consumer_without_slots_sends_neither(self):
+        ask = ConsumerAskTest()
+        conn = ask.consumer()
+        conn._slot_layout = None
+        conn._request_write("r", ask.meta())
+        req = ask.sent(conn)[0]
+        self.assertNotIn("decode_agent_crc", req)
+        self.assertNotIn("producer_dp_rank", req)
+
+
+class RetiredSessionsTest(unittest.TestCase):
+    def forgotten(self, slots=True):
+        p, _, e = pair()
+        serviceable(p, e)
+        p._get_or_build_buffer_sessions(e)
+        p._forget_peer(e)
+        if not slots:
+            p._slot_layout = None
+        return p
+
+    def test_released_once_nothing_is_in_flight(self):
+        p = self.forgotten()
+        self.assertEqual(len(p._retired_sessions), 1)
+        p._sending_writes = {(1, 0, 0): ([("status", 1)], {})}
+        p._release_retired_sessions()
+        self.assertEqual(len(p._retired_sessions), 1)  # a push may still use them
+        p._sending_writes = {}
+        p._release_retired_sessions()
+        self.assertEqual(p._retired_sessions, [])
+
+    def test_other_layouts_keep_them_as_before(self):
+        p = self.forgotten(slots=False)
+        p._release_retired_sessions()
+        self.assertEqual(len(p._retired_sessions), 1)
+
+    def test_one_retired_during_the_in_flight_check_is_kept(self):
+        p = self.forgotten()
+
+        class Racing(dict):
+            def __bool__(self):
+                p._retired_sessions.append("retired meanwhile")
+                return False
+
+        p._sending_writes = Racing()
+        p._release_retired_sessions()
+        self.assertEqual(p._retired_sessions, ["retired meanwhile"])
 
 
 if __name__ == "__main__":

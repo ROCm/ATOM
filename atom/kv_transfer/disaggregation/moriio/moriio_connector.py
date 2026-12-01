@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 import uuid
+import zlib
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -379,6 +380,13 @@ class MoRIIOConnector(KVConnectorBase):
         # Sessions of peers dropped after a failed transfer; kept alive for
         # transfers still posted on them.
         self._retired_sessions: list[Any] = []
+        # Per consumer, the identities (`_agent_identity`) of its processes we
+        # handshook with and dropped after it restarted.
+        self._retired_identities: dict[EngineId, set[int]] = {}
+        # Per consumer, the identity of the process our last handshake met,
+        # and the identity of the ask that started a running handshake.
+        self._handshake_identities: dict[EngineId, int] = {}
+        self._handshake_requesters: dict[EngineId, int | None] = {}
 
         # In-flight receive transfers
         self._recving_transfers: defaultdict[ReqId, list] = defaultdict(list)
@@ -1182,6 +1190,9 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> list[Any]:
         """`_write_pages` for a PAGE + full SLOT layout: the request's PAGE
         blocks and its slot, one batch per buffer."""
+        reason = self._foreign_ask_reason(request)
+        if reason is not None:  # refused on dequeue already; kept as a guard
+            raise _PushRefused(reason)
         src_slot = int(request.get("src_slot_index", -1))
         dst_slot = int(request.get("dst_slot_index", -1))
         if src_slot < 0 or dst_slot < 0:
@@ -2318,6 +2329,18 @@ class MoRIIOConnector(KVConnectorBase):
             "src_slot_index": src_slot,
             "dst_slot_index": dst_slot,
         }
+        # This process's IOEngine identity (its key carries a per-process uuid):
+        # a producer holding a handshake with an earlier process on the same
+        # host and port re-handshakes instead of writing into the memory that
+        # process registered. Older producers ignore the extra keys. Also names
+        # the producer DP rank the router chose: a WRITE_REQ that lands on
+        # another rank must not push that rank's transfer of the same id. Sent
+        # with full SLOT regions only, so other layouts' pushes are unchanged.
+        if self._slot_layout is not None:
+            crc = _agent_identity(self.moriio_wrapper.get_agent_metadata())
+            if crc is not None:
+                request["decode_agent_crc"] = crc
+            request["producer_dp_rank"] = int(meta.remote_dp_rank or 0)
         if stages > 1:
             with self._write_reports_lock:
                 self._write_reports_expected[req_id] = stages
@@ -3525,6 +3548,12 @@ class MoRIIOConnector(KVConnectorBase):
                 continue
             try:
                 statuses = self._write_blocks(request, self._write_engine_id(request))
+            except _PushRefused as error:
+                # Not this rank's push to make: nothing is released and the
+                # consumer's handshake stays.
+                logger.error("%s; refusing it", error)
+                self._refuse_write(request)
+                continue
             except _PushInvalid as error:
                 # Refused before anything was posted: the push fails, and the
                 # peer's handshake, which is not at fault, stays.
@@ -3565,9 +3594,19 @@ class MoRIIOConnector(KVConnectorBase):
                 if self._verify_kv:
                     self._recheck_page_source(request)
                 self._finish_write(request, ok=True)
+        self._release_retired_sessions()
 
     def _accept_write_request(self, request: dict[str, Any]) -> None:
-        """Queue a push, unless it is a second ask for the same push."""
+        """Queue a push, unless it is a second ask for the same push, or an
+        ask that is not this rank's to serve (`_foreign_ask_reason`)."""
+        reason = self._foreign_ask_reason(request)
+        if reason is not None:
+            # Before de-duplication: it can share its push key with this
+            # rank's genuine ask, queued, in flight or finished, which it
+            # must neither displace nor answer for.
+            logger.error("%s; refusing it", reason)
+            self._send_write_report(request, ok=False)
+            return
         transfer_id = int(request["transfer_id"])
         key = self._push_key(request)
         if key not in self._write_ids:
@@ -3617,6 +3656,8 @@ class MoRIIOConnector(KVConnectorBase):
             float(request.get("deadline") or 0.0)
             int(request.get("src_slot_index", -1))
             int(request.get("dst_slot_index", -1))
+            int(request.get("decode_agent_crc") or 0)
+            int(request.get("producer_dp_rank") or 0)
             valid = (
                 "decode_req_id" in request
                 and isinstance(request["decode_host"], str)
@@ -3672,6 +3713,24 @@ class MoRIIOConnector(KVConnectorBase):
         this rank's worker loop.
         """
         engine_id = self._write_engine_id(request)
+        crc = request.get("decode_agent_crc")
+        crc = None if crc is None else int(crc)
+        if crc is not None and crc in self._retired_identities.get(engine_id, ()):
+            return self._refuse_stale_ask(request, engine_id)
+        if (
+            crc is not None
+            and engine_id in self._remote_agents
+            and crc != self._peer_identity(engine_id)
+        ):
+            # Either the consumer restarted since our handshake, or this ask
+            # was queued by a process that has since gone: handshake again to
+            # learn which process listens now (checked once it completes).
+            logger.warning(
+                "consumer %s: an ask from another process than our handshake's; "
+                "handshaking again",
+                engine_id,
+            )
+            self._forget_peer(engine_id)
         with self._handshake_lock:
             if engine_id in self._remote_agents:
                 return True
@@ -3687,17 +3746,90 @@ class MoRIIOConnector(KVConnectorBase):
                     self._consumer_tp_rank(request),
                 )
                 self._write_handshakes[engine_id] = future
+                if crc is not None:
+                    self._handshake_requesters[engine_id] = crc
             if not future.done():
                 return None
             # Dropped either way: success is recorded in _remote_agents, and a
             # failure should be retried by the next request, not cached.
             del self._write_handshakes[engine_id]
+            requester = (
+                None if crc is None else self._handshake_requesters.pop(engine_id, None)
+            )
             try:
                 self._remote_agents[engine_id] = future.result()
             except Exception:
                 logger.exception("Handshake with consumer %s failed", engine_id)
                 return False
-            return True
+        listening = self._peer_identity(engine_id)
+        if listening is not None:
+            # Every process seen on this host and port before the one that
+            # answered is gone.
+            retired = self._retired_identities.setdefault(engine_id, set())
+            previous = self._handshake_identities.get(engine_id)
+            known = retired | ({previous} if previous is not None else set())
+            if previous is not None and previous != listening:
+                retired.add(previous)
+            retired.discard(listening)
+            self._handshake_identities[engine_id] = listening
+            if crc is not None and crc != listening:
+                if crc in known:
+                    # A process we handshook with before, gone now.
+                    retired.add(crc)
+                    return self._refuse_stale_ask(request, engine_id)
+                if requester != crc:
+                    # Another ask started this handshake, perhaps long ago and
+                    # answered by a process that has gone since: handshake
+                    # again for this one. A process never handshaken with is
+                    # never retired.
+                    self._forget_peer(engine_id)
+                    return None
+                return self._refuse_stale_ask(request, engine_id)
+        return True
+
+    def _foreign_ask_reason(self, request: dict[str, Any]) -> str | None:
+        """Why an ask is not this rank's to serve, or None: it names another
+        producer DP rank, so this rank's transfer of that id is another
+        request's."""
+        if "producer_dp_rank" in request and int(request["producer_dp_rank"]) != int(
+            self.dp_rank
+        ):
+            return (
+                f"transfer {request['transfer_id']}: the consumer asked producer DP "
+                f"rank {request['producer_dp_rank']}, this is DP rank {self.dp_rank}; "
+                "its transfer of that id is another request's"
+            )
+        return None
+
+    def _peer_identity(self, engine_id: EngineId) -> int | None:
+        """The identity (`_agent_identity`) of the consumer process we hold a
+        handshake with, or None."""
+        meta = self.remote_moriio_metadata.get(engine_id)
+        return None if meta is None else _agent_identity(meta.agent_metadata)
+
+    def _refuse_stale_ask(self, request: dict[str, Any], engine_id: EngineId) -> bool:
+        """False, for an ask queued by a consumer process that has since gone:
+        its blocks are not the new process's."""
+        logger.error(
+            "transfer %s: asked by a consumer %s process that has since "
+            "restarted; refusing it",
+            request.get("transfer_id"),
+            engine_id,
+        )
+        return False
+
+    def _refuse_write(self, request: dict[str, Any]) -> None:
+        """Tell the consumer its push failed without releasing anything.
+
+        For an ask that names another producer DP rank or instance: this
+        rank's transfer of that id is another request's, whose source blocks
+        stay held and whose own ask is still accepted.
+        """
+        key = self._push_key(request)
+        self._sending_writes.pop(key, None)
+        if self._write_ids.get(key) is None:
+            self._write_ids.pop(key, None)
+        self._send_write_report(request, ok=False)
 
     def _finish_write(self, request: dict[str, Any], ok: bool) -> None:
         """Release the source blocks and tell the consumer how the push went."""
@@ -3733,6 +3865,11 @@ class MoRIIOConnector(KVConnectorBase):
             if self.pp_size == 1:
                 with self._done_sending_lock:
                     self.done_sending.add(transfer_id)
+        self._send_write_report(request, ok)
+
+    def _send_write_report(self, request: dict[str, Any], ok: bool) -> None:
+        """Send the consumer that asked the WRITE_DONE for its push."""
+        transfer_id = int(request["transfer_id"])
         port = int(request["decode_handshake_port"]) + get_port_offset(
             int(request.get("decode_dp_rank", 0)),
             self._consumer_tp_rank(request),
@@ -4182,6 +4319,25 @@ class MoRIIOConnector(KVConnectorBase):
             engine_id,
         )
 
+    def _release_retired_sessions(self) -> None:
+        """Drop the sessions of forgotten peers once nothing posted on them can
+        still be in flight: no push on this rank's books and no read either.
+        Each forget would otherwise keep its sessions for the process's life.
+        """
+        if self._slot_layout is None or not getattr(self, "_retired_sessions", None):
+            # Other layouts keep them for the process's life, as before.
+            return
+        # Only those retired before the in-flight check: one a concurrent
+        # forget adds after it may still have a post in flight.
+        count = len(self._retired_sessions)
+        if getattr(self, "_sending_writes", None) or getattr(
+            self, "_recving_transfers", None
+        ):
+            return
+        with self._handshake_lock:
+            del self._retired_sessions[:count]
+        logger.info("Released the sessions of %d forgotten peer(s)", count)
+
     def get_finished(self) -> KVConnectorOutput:
         """Return the finished sending, receiving, and failed request IDs.
 
@@ -4231,6 +4387,9 @@ class MoRIIOConnector(KVConnectorBase):
                 with self._write_reports_lock:
                     self._write_state_digests.pop(req_id, None)
                     self._stage_digests.pop(req_id, None)
+        if not self.is_producer:
+            # A producer releases them where it services its pushes.
+            self._release_retired_sessions()
         with self._done_sending_lock:
             done_sending, self.done_sending = self.done_sending, set()
         if not self.is_producer:
@@ -4565,8 +4724,30 @@ class _Region:
         return offset // self.chunk_bytes, offset % self.chunk_bytes
 
 
+def _agent_identity(packed: Any) -> int | None:
+    """CRC of a peer's IOEngine key (packed EngineDesc field 0), which carries a
+    per-process uuid: a different value on the same host and port is a
+    restarted process. The whole packing when it cannot be decoded."""
+    if not isinstance(packed, (bytes, bytearray)):
+        return None
+    try:
+        fields = msgpack.unpackb(bytes(packed), raw=True)
+    except Exception:  # noqa: BLE001
+        fields = None
+    key = fields[0] if isinstance(fields, (list, tuple)) and fields else None
+    if isinstance(key, (bytes, bytearray)):
+        return zlib.crc32(key)
+    return zlib.crc32(bytes(packed))
+
+
 class _PushInvalid(ValueError):
     """A push refused before anything was posted, for what the ask names."""
+
+
+class _PushRefused(ValueError):
+    """An ask for a push this rank must not make: it names another producer
+    DP rank or instance, so this rank's transfer of that id is another
+    request's."""
 
 
 class _PostFailed:
