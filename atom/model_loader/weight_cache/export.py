@@ -629,9 +629,11 @@ def _leftover_meta(model: nn.Module) -> list[str]:
 
 
 def run_post_load_hooks(model: nn.Module) -> int:
-    """Each module's ``post_load()``, once its weights are final: run by both load
-    paths, the checkpoint (end of ``load_model``) and a weight-cache hit (after
-    mapping), which never re-runs ``process_weights_after_loading``."""
+    """Each module's ``post_load()``, once its weights are final, in the serving
+    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
+    and after a weight-cache hit (the client), which never re-runs
+    ``process_weights_after_loading``. Never inside the daemon's load: its
+    process changes would be exported to every client."""
     n = 0
     for mod in model.modules():
         if callable(getattr(type(mod), "post_load", None)):
