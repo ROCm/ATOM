@@ -9,20 +9,29 @@ transfer gates and the producer's deferred output. Also the DeepSeek-V4-Pro
 sized layout fixtures `test_moriio_fabric_slots` builds on.
 """
 
+# Pytest discovers the imported fixture by its original name.
+# ruff: noqa: F811
+
 from __future__ import annotations
 
 import importlib.util
 import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import msgpack
+import pytest
+from test_deepseek_v4_transfer_regions import v4_builder_cls  # noqa: F401
 
 from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     KVTransferTensors,
     PageRegion,
 )
+from atom.model_engine.scheduler import defers_output
+from atom.utils.selector import Family
 
 
 def _load_fabric():
@@ -265,3 +274,93 @@ class HelperTest(unittest.TestCase):
 
     def test_desc_size_is_the_registered_size(self):
         self.assertEqual(fabric.desc_size(packed_desc(b"k", 0x1000, 4096)), 4096)
+
+
+FABRIC = {
+    "kv_connector": "moriio",
+    "moriio_backend": "fabric",
+    "kv_role": "kv_producer",
+}
+RDMA = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+MOONCAKE = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+
+
+CASES = [
+    {**FABRIC, "kv_connector": "MoRIIO"},
+    {**FABRIC, "kv_connector": " moriio "},
+    {"kv_connector": "Multi", "connectors": [{**FABRIC, "kv_connector": "MORIIO"}]},
+    {**FABRIC, "moriio_backend": " Fabric "},
+]
+
+
+def test_the_connectors_own_backend_test_agrees():
+    """`is_fabric_backend` picks the connector's backend; a spelling every
+    gate calls fabric must not run RDMA."""
+    for cfg in [FABRIC, *CASES]:
+        leaf = cfg["connectors"][0] if "connectors" in cfg else cfg
+        assert fabric.is_fabric_backend(leaf), cfg
+    assert not fabric.is_fabric_backend(RDMA)
+
+
+def test_one_fabric_detector_for_every_spelling():
+    from atom.kv_transfer.disaggregation.factory import moriio_fabric_config
+
+    for cfg in [FABRIC, *CASES]:
+        assert moriio_fabric_config(cfg) is not None, cfg
+    for cfg in (RDMA, MOONCAKE, {}, None, {"kv_connector": "nonsense"}):
+        assert moriio_fabric_config(cfg) is None, cfg
+
+
+def _gates(builder_cls):
+    """The DeepSeek-V4 backend module's transfer gates."""
+    module = builder_cls.allocate_kv_cache_tensors.__globals__
+    return (
+        module["_moriio_fabric"],
+        module["_uses_pd_staging"],
+        module["_validate_fp4_indexer_transfer"],
+    )
+
+
+def test_fabric_needs_no_staging_and_takes_the_fp4_indexer(v4_builder_cls):
+    moriio_fabric, uses_pd_staging, validate_fp4 = _gates(v4_builder_cls)
+    assert moriio_fabric(FABRIC)
+    assert not moriio_fabric(RDMA)
+    assert not moriio_fabric({})
+    assert not moriio_fabric(None)
+    assert not uses_pd_staging(FABRIC)
+    assert uses_pd_staging(RDMA)
+    assert uses_pd_staging(MOONCAKE)
+    assert not uses_pd_staging({})
+    validate_fp4(FABRIC)
+    validate_fp4(MOONCAKE)
+    with pytest.raises(NotImplementedError, match="requires Mooncake"):
+        validate_fp4(RDMA)
+    for cfg in CASES:
+        assert moriio_fabric(cfg) and not uses_pd_staging(cfg), cfg
+
+
+@pytest.mark.parametrize(
+    ("family", "kv_config", "defers"),
+    [
+        (Family.V4, FABRIC, False),
+        (Family.V4, {"kv_connector": "multi", "connectors": [FABRIC]}, False),
+        (Family.V4, RDMA, True),
+        (Family.V4, MOONCAKE, True),
+        (Family.V4, {**FABRIC, "kv_role": "kv_consumer"}, True),
+        (Family.MLA, FABRIC, True),
+        *[(Family.V4, cfg, False) for cfg in CASES],
+    ],
+)
+def test_a_deepseek_v4_fabric_producer_surfaces_its_token_itself(
+    family, kv_config, defers
+):
+    """Its push reads the live state slot, which a deferred decode would
+    write; other producers and every consumer keep deferring."""
+    config = SimpleNamespace(
+        pipeline_parallel_size=1, kv_transfer_config=kv_config, hf_config=object()
+    )
+    with (
+        mock.patch("atom.model_engine.scheduler.get_hf_text_config"),
+        mock.patch("atom.model_engine.scheduler.attn_family", return_value=family),
+    ):
+        assert defers_output(config) is defers
