@@ -99,6 +99,11 @@ class PPEngineCoreProc(EngineCore):
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
+                if self.kv_transfer_enabled:
+                    # The stages' clock samples, read before anything is
+                    # scheduled: a save dispatched next is stamped for their
+                    # hosts from them (`pp_clock`).
+                    self.pp_transport.pump_kv_status()
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
@@ -562,7 +567,14 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.close_kv_connector()
 
     def _poll_and_send_kv_status(self):
-        """Downstream: collect TP-aggregated KV status and send to head."""
+        """Downstream: collect TP-aggregated KV status and send to head.
+
+        With nothing to report, a clock beacon at most once a second: the
+        head stamps the saves it dispatches for this stage's host from the
+        latest (`pp_clock`), the first well before any save.
+        """
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is not None and not kvoutput.is_empty():
             self.pp_transport.send_kv_status(kvoutput)
+        else:
+            self.pp_transport.send_clock_beacon()

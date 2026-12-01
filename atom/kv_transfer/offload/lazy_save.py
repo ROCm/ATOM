@@ -428,7 +428,7 @@ class LazySaveSchedulerMixin:
             picked.append((block_id, key[1]))
             if len(picked) == budget:
                 break
-        now, chunk = time.monotonic(), int(self.chunk_size)
+        chunk = int(self.chunk_size)
         for start in range(0, len(picked), size):
             batch = picked[start : start + size]
             block_ids = [block_id for block_id, _ in batch]
@@ -440,7 +440,10 @@ class LazySaveSchedulerMixin:
             meta.add_request(
                 self._demotion_request(operation, block_ids, [h for _, h in batch])
             )
-            self._demotions[operation] = (block_ids, now)
+            # Read after the request's dispatch stamp, as an eager save's
+            # reclaim clock is (`_refresh_save_reclaim_clock`): no worker
+            # counts the demotion younger than `_abandon_stalled_demotions`.
+            self._demotions[operation] = (block_ids, time.monotonic())
             self._track_save_statistics(operation, len(block_ids) * chunk)
         # A window past the free list's end gains every block freed, and a look
         # with no room for a pin waits for a free: either wants any change, a

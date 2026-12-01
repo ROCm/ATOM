@@ -561,37 +561,47 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         super().start_load_kv(metadata)
 
     def _dispatch_time(self, req: LMCacheReqMeta, received_at: float) -> float:
-        """When the scheduler dispatched ``req``, on this worker's monotonic clock.
+        """When the scheduler dispatched ``req``, on this worker's monotonic
+        clock, or an instant no later: never a save younger than the
+        scheduler counts it.
 
         The scheduler stamps it on its CLOCK_MONOTONIC, the clock its reclaim
-        deadline runs on. Every process of an engine runs on one host -- the PP
-        stages pass metadata over ipc:// sockets, the TP workers their calls
-        over shared memory -- where that is one clock, shared by all and moved
-        by no wall-clock step: a save's age read off it is the age the
-        scheduler counts, never less. A stamp from another clock has no age
-        this worker can read, and one counted too short would let the save
-        read blocks the scheduler already handed to other requests: the save
-        is placed a whole read window before its receipt, so it reads nothing.
-        A save without a stamp counts from its receipt. Both sides refuse to
-        start where the kernel does not name the boot
-        (`require_monotonic_clock_id`), so the clock here is always named.
+        deadline runs on. On the scheduler's host that is this worker's clock
+        too, shared by every process of the boot and moved by no wall-clock
+        step: a save's age read off it is the age the scheduler counts. A PP
+        stage on another host reads the stamp the PP head bounded for its
+        host's clock (``dispatch_stamps``; `atom.distributed.pp_clock`), never
+        later than the dispatch there, so the age it counts is never less.
+        A save from another clock with no stamp for this one -- the head held
+        no bound on this host yet -- has no age this worker can read, and one
+        counted too short would let the save read blocks the scheduler already
+        handed to other requests: the save is placed a whole read window
+        before its receipt, so it reads nothing (and is retried). A save
+        without a stamp counts from its receipt. Both sides refuse to start
+        where the kernel does not name the boot (`require_monotonic_clock_id`),
+        so the clock here is always named.
         """
         if req.dispatched_at is None:
             return received_at
         clock = monotonic_clock_id()
-        if req.dispatch_clock != clock:
+        if req.dispatch_clock == clock:
+            stamp = req.dispatched_at
+        else:
+            stamp = (req.dispatch_stamps or {}).get(clock)
+        if stamp is None:
             self._warn_rate_limited(
                 "save:foreign_clock",
-                "%s: req=%s was dispatched on another clock "
-                "(boot %s; this worker's is %s); its save reads nothing",
+                "%s: req=%s was dispatched on another clock (boot %s; this "
+                "worker's is %s) with no bound on this host's clock; its save "
+                "reads nothing",
                 self.LABEL,
                 req.req_id,
                 req.dispatch_clock,
                 clock,
             )
             return received_at - self._source_read_window_s
-        # On one clock a dispatch never comes after its receipt.
-        return min(float(req.dispatched_at), received_at)
+        # On this clock a dispatch never comes after its receipt.
+        return min(float(stamp), received_at)
 
     def _source_read_deadline(self, req: LMCacheReqMeta) -> float | None:
         """When a save must stop starting GPU reads of its source blocks.
@@ -603,8 +613,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         reach a window past the deadline stop instead. The window counts from
         the dispatch too, not from when this worker received the save: a
         downstream PP stage receives it only after the forwards queued ahead
-        of it, seconds later (`_dispatch_time`). The margin covers the copy in
-        flight, which finishes within milliseconds.
+        of it, seconds later, maybe on another host (`_dispatch_time`). The
+        margin covers the copy in flight, which finishes within milliseconds.
         """
         dispatched_at = getattr(req, "_kv_store_dispatched_at", None)
         if dispatched_at is None:

@@ -40,9 +40,9 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     KVStoreOffloadScheduler,
     LookupWarnings,
     StoreLookupBase,
-    monotonic_clock_id,
     pause_lookups,
     prompt_chunk_hashes,
+    save_dispatch_fields,
 )
 from atom.kv_transfer.offload.lazy_save import LazySaveSchedulerMixin
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, SaveSpec
@@ -708,8 +708,7 @@ class UMBPLazyStoreScheduler(LazySaveSchedulerMixin, UMBPStoreOffloadScheduler):
             save_spec=SaveSpec(skip_leading_tokens=0, can_save=True),
             save_operation=operation,
             chunk_hashes=b"".join(hashes),
-            dispatched_at=time.monotonic(),
-            dispatch_clock=monotonic_clock_id(),
+            **save_dispatch_fields(),
         )
 
 

@@ -21,6 +21,7 @@ import logging
 import time
 from typing import Any
 
+from atom.distributed import pp_clock
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
 from atom.kv_transfer.offload._offload_common import max_pending_saves
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
@@ -113,10 +114,11 @@ def monotonic_clock_id() -> str | None:
 def require_monotonic_clock_id(who: str = "the KV store offload") -> str:
     """`monotonic_clock_id`, or a refusal to start without one.
 
-    A worker reads a save's dispatch stamp only on the clock the stamp names,
-    and treats any other as one it cannot place (the save then reads nothing):
-    without a boot ID every save would fail on its deadline, with no other sign
-    than a rate-limited warning. ``who`` names the connector in the refusal.
+    A worker reads a save's dispatch stamp only on a clock the save names (the
+    scheduler's, or one the PP head bounded for another host), and treats any
+    other as one it cannot place (the save then reads nothing): without a boot
+    ID every save would fail on its deadline, with no other sign than a
+    rate-limited warning. ``who`` names the connector in the refusal.
 
     Raises:
         RuntimeError: The kernel does not name this boot.
@@ -129,6 +131,23 @@ def require_monotonic_clock_id(who: str = "the KV store offload") -> str:
             "would store nothing"
         )
     return clock
+
+
+def save_dispatch_fields() -> dict[str, Any]:
+    """A save request's dispatch stamp, read now: ``dispatched_at`` on this
+    CLOCK_MONOTONIC, ``dispatch_clock`` naming it, and ``dispatch_stamps``,
+    the same instant bounded on every other host of the pipeline the PP head
+    holds a bound for (`pp_clock.HeadClockBounds.translate`; None on one
+    host). Taken before the save's reclaim clock starts, so that no worker,
+    whichever host it runs on, counts the save younger than the scheduler
+    does (the worker's `_dispatch_time`).
+    """
+    now = time.monotonic()
+    return {
+        "dispatched_at": now,
+        "dispatch_clock": monotonic_clock_id(),
+        "dispatch_stamps": pp_clock.BOUNDS.translate(now) or None,
+    }
 
 
 def prompt_chunk_hashes(seq: Any, chunk_tokens: int) -> bytes:
@@ -398,7 +417,8 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         No token ids: every PP stage receives each request, and the digests
         are all the worker needs to name its objects. The dispatch time starts
         the workers' source read deadline where the reclaim clock starts, on
-        the same CLOCK_MONOTONIC (the reclaim stamps the save just after).
+        the same CLOCK_MONOTONIC or bounded on another host's
+        (`save_dispatch_fields`; the reclaim stamps the save just after).
         """
         hashes = prompt_chunk_hashes(seq, self.chunk_size)
         return LMCacheReqMeta(
@@ -409,8 +429,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             is_last_prefill=is_last_prefill,
             save_operation=operation,
             chunk_hashes=hashes[: (aligned // self.chunk_size) * DIGEST_BYTES],
-            dispatched_at=time.monotonic(),
-            dispatch_clock=monotonic_clock_id(),
+            **save_dispatch_fields(),
         )
 
     def _build_load_request(
@@ -447,4 +466,5 @@ __all__ = [
     "monotonic_clock_id",
     "prompt_chunk_hashes",
     "require_monotonic_clock_id",
+    "save_dispatch_fields",
 ]
