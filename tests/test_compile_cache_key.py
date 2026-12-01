@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU-only: the torch.compile cache keys every graph on the graph Dynamo traced.
 
 A flag the model reads from the environment changes the traced graph without
@@ -13,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
+from torch import fx, nn
 
 from atom.config import CompilationConfig
 from atom.utils import backends, envs
@@ -95,3 +97,18 @@ def test_a_flag_that_changes_the_graph_gets_its_own_cache_entry(monkeypatch, tmp
     again = _backend(monkeypatch, tmp_path, _trace(monkeypatch, "0"))
     assert again.compilation_config.local_cache_dir == off_dir
     assert list(again.compiler_manager.cache.values()) == ["off-artifact"]
+
+
+@pytest.mark.parametrize("change", ["dtype", "shape"])
+def test_the_same_code_on_other_inputs_gets_its_own_key(change):
+    """The key reads the example inputs, not only the code: the same traced
+    code over inputs of another dtype or (static) shape hashes apart."""
+    graph = fx.symbolic_trace(lambda x: x * 2)
+    x = torch.randn(4, 8)
+    other = x.to(torch.float16) if change == "dtype" else torch.randn(4, 16)
+    assert backends._hash_traced_graph(graph, [x]) == backends._hash_traced_graph(
+        graph, [x.clone()]
+    )
+    assert backends._hash_traced_graph(graph, [x]) != backends._hash_traced_graph(
+        graph, [other]
+    )
