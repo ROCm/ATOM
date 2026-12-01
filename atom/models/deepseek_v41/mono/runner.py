@@ -981,6 +981,15 @@ class V41MonoDecodeRunner:
             n = math.prod(shape) * dtype.itemsize
             return uncached_bytes(-(-n // 16) * 16, dev)[:n].view(dtype).view(*shape)
 
+        def shared(*shape, dtype):
+            """Written and read across CTAs (and XCDs) within one launch: the
+            standalone indexer's projections (its scorers on other XCDs must
+            not hit a line an earlier layer left in their L2), else ``hand``."""
+            if not self.indexer_apart:
+                return hand(*shape, dtype=dtype)
+            n = math.prod(shape) * dtype.itemsize
+            return uncached_bytes(-(-n // 16) * 16, dev)[:n].view(dtype).view(*shape)
+
         def gates(alloc):
             return (
                 alloc(1, s, hc, dtype=f32),  # pre
@@ -1070,13 +1079,13 @@ class V41MonoDecodeRunner:
         # (``hand``)
         heads, dim = config.index_n_heads, config.index_head_dim
         if self.index_fp4:
-            self.iq = hand(s, heads, dim // 2, dtype=torch.uint8)
+            self.iq = shared(s, heads, dim // 2, dtype=torch.uint8)
             # the FP4 scales' padding is never written: zero
-            self.iq_scale = hand(s, QS_BYTES, dtype=torch.uint8).zero_()
+            self.iq_scale = shared(s, QS_BYTES, dtype=torch.uint8).zero_()
         else:
-            self.iq = hand(s, heads, dim, dtype=torch.float8_e4m3fn)
-            self.iq_scale = hand(s, heads, dtype=f32)
-        self.iw = hand(s, heads, dtype=f32)
+            self.iq = shared(s, heads, dim, dtype=torch.float8_e4m3fn)
+            self.iq_scale = shared(s, heads, dtype=f32)
+        self.iw = shared(s, heads, dtype=f32)
         workspace = self.indexer_workspace
         self.index_scratch = None if workspace is None else workspace.scratch
         self.local_index_scratch = (
