@@ -1778,6 +1778,12 @@ def minimax_m3_index_score_decode(
     assert (
         num_idx_heads == num_kv_heads
     ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
+    assert total_q % max_query_len == 0, (
+        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
+        "decode segment must be uniform (every request contributes exactly "
+        "max_query_len rows); a ragged segment is routed to the prefill path by "
+        "the attention metadata builder."
+    )
     views, _, score_decode = _fp4_index_ops(index_scorer)
     if index_scorer.work_map is None:
         raise ValueError(

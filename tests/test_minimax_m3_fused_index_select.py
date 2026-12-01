@@ -5,8 +5,6 @@
 attention select its own top-16 and when it keeps scorer + selector.
 """
 
-import sys
-import types
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +21,9 @@ except ImportError as exc:  # no aiter on a CPU-only runner
 
 def _impl(**kw):
     base = {
-        "_decode_select_supported": lambda rows, topk=16: 1 <= rows <= 256,
+        # aiter's decode_select_supported enforces topk == 16 and the row window
+        "_decode_select_supported": lambda rows, topk=16: topk == 16
+        and 1 <= rows <= 256,
         "kv_cache_dtype": "nvfp4",
         "indexer_cp_group": None,
         "index_cache_dtype": "nvfp4",
@@ -39,16 +39,6 @@ def _md(nvfp4=True, scorer=True):
     )
 
 
-def _aiter_module(monkeypatch, supported=True):
-    name = "aiter.ops.flydsl.kernels.sparse_pa_nvfp4_decode"
-    if supported:
-        mod = types.ModuleType(name)
-        mod.decode_select_supported = lambda rows, topk=16: 1 <= rows <= 256
-        monkeypatch.setitem(sys.modules, name, mod)
-    else:  # an aiter without the fused selection
-        monkeypatch.setitem(sys.modules, name, None)
-
-
 @pytest.fixture
 def aiter_with_select(monkeypatch):
     monkeypatch.setattr(attention_mha, "FP4_CACHE_DTYPES", ("fp4", "nvfp4"))
@@ -58,13 +48,6 @@ def _call(impl, rows, md):
     return SparseMHAPagedAttentionImpl._fused_index_select(impl, rows, md)
 
 
-def _probe(monkeypatch, supported=True, kv="nvfp4"):
-    _aiter_module(monkeypatch, supported)
-    return SparseMHAPagedAttentionImpl._probe_decode_select(
-        SimpleNamespace(kv_cache_dtype=kv)
-    )
-
-
 def test_taken(aiter_with_select):
     assert _call(_impl(), 64, _md())
 
@@ -72,7 +55,7 @@ def test_taken(aiter_with_select):
 @pytest.mark.parametrize(
     "impl_kw, md_kw, rows",
     [
-        ({"_decode_select_supported": None}, {}, 64),
+        ({"kv_cache_dtype": "fp4"}, {}, 64),
         ({"indexer_cp_group": object()}, {}, 64),
         ({"index_cache_dtype": "bf16"}, {}, 64),
         ({"topk": 8}, {}, 64),
@@ -83,18 +66,6 @@ def test_taken(aiter_with_select):
 )
 def test_refused(aiter_with_select, impl_kw, md_kw, rows):
     assert not _call(_impl(**impl_kw), rows, _md(**md_kw))
-
-
-def test_probe_binds_aiter_check(monkeypatch):
-    assert _probe(monkeypatch)(64) is True
-
-
-@pytest.mark.parametrize(
-    "kw",
-    [{"supported": False}, {"kv": "fp4"}, {"kv": "bf16"}],
-)
-def test_probe_off(monkeypatch, kw):
-    assert _probe(monkeypatch, **kw) is None
 
 
 def _sparse_decode_layer(*, skip_index_topk):
