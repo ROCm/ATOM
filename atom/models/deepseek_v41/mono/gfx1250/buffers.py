@@ -9,7 +9,7 @@ Each name is one of:
 
 - ``SCRATCH``: owned by the runner, allocated once at the widest step (``T_MAX`` rows), never read across steps but
   through the kernel itself (``scratch_bytes`` gives their sizes);
-- ``PEER``: the TP group's receive buffers (``recv0..3``), the step epoch word (``tpep``) flips them, no host clear;
+- ``PEER``: the TP group's receive buffers (``recv0..``: one a TP rank), the step epoch word (``tpep``) flips them, no host clear;
 - ``WEIGHT``: the model's tensors, or a layout the runner derives from them once (planes, head tiles, f32 norms);
 - ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
   (``write_step_meta`` / ``write_draft_step_meta``), the input ids / anchors, the cache pool;
@@ -21,6 +21,8 @@ Every WEIGHT pointer the runner binds lies in a parameter / buffer of the model 
 from them through ``StepTables.reg`` (rebuilt after a weight sync) or registered there as a constant -- checked at bind
 (``StepTables._check_weights``).
 """
+
+from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import TP
 
 SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = "scratch", "peer", "weight", "step", "state", "value"
 
@@ -150,10 +152,7 @@ ATAB_ROLE = {
     "out": SCRATCH,
     "opart": SCRATCH,
     "tpout": SCRATCH,
-    "recv0": PEER,
-    "recv1": PEER,
-    "recv2": PEER,
-    "recv3": PEER,
+    **{f"recv{o}": PEER for o in range(TP)},  # the TP ranks' receive buffers
 }
 
 # tp table (tail.TPTRS)

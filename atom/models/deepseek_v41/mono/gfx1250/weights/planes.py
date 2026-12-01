@@ -12,14 +12,15 @@ import numpy as np
 import torch
 
 from atom.model_ops.linear import weight_is_stored_preshuffled
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels.dims import MOE_IPAD
 from atom.mono.runtime.consensus import MonoUnsupported
 
 logger = logging.getLogger("atom")
 
-H, I = 5120, 576  # hidden, the rank's intermediate slice (TP4)
+H, I = D.HID, D.MOE_I  # hidden, the rank's intermediate slice (TP4: 576, TP8: 288)
 PAD = MOE_IPAD  # the MoE's intermediate width, padded (the kernel's strides assume it)
-UGU, NUG, DNU, NDN = 160, 18, 5, 320
+UGU, NUG, DNU, NDN = 160, I // 32, PAD // 128, H // 16   # (kernels/moe.py's: UG groups, the down's K units, its output tiles)
 EXPU = NUG * UGU + NDN * DNU
 
 # the routed experts as aiter's gfx1250 FlyDSL fused_moe keeps them (Mxfp4MoEMethod, FP8 activations: gate / up rows
@@ -140,7 +141,7 @@ def _maps8():
     ug_u = (g[:, None] * 40 + np.arange(40)[None, :]) * 4 + tl[:, None]
     dn_rows = np.arange(NDN)[:, None] * 16 + r[None, :]
     dn_off = np.arange(DNU)[:, None, None, None] * 128 + wofs[None]
-    dn_u = NUG * UGU + np.arange(NDN)[:, None] * 5 + np.arange(DNU)[None, :]
+    dn_u = NUG * UGU + np.arange(NDN)[:, None] * DNU + np.arange(DNU)[None, :]
     sc_ug = np.arange(40)[:, None] * 4 + np.arange(4)[None, :]
     sc_dn = np.arange(DNU)[:, None] * 4 + np.arange(4)[None, :]
     return ug_rows, ug_off, ug_u, dn_rows, dn_off, dn_u, sc_ug, sc_dn
@@ -163,19 +164,19 @@ def pack_shared_local(gate_up, gate_up_scale, w2, w2_scale, out=None):
         out = torch.empty((EXPU, UNIT8), dtype=torch.uint8, device=dev)
     out[ug_u.reshape(-1), :2048] = ug[
         ug_rows[:, None, :, None, None], ug_off[None]
-    ].reshape(72 * 40, 2048)
+    ].reshape(NUG * 4 * 40, 2048)
     out[ug_u.reshape(-1), 2048:] = ugs[
         ug_rows[:, None, :, None], sc_ug[None, :, None, :]
-    ].reshape(72 * 40, 128)
+    ].reshape(NUG * 4 * 40, 128)
     kd = dn.shape[1]
     w = dn[dn_rows[:, None, :, None, None], dn_off.clamp(max=kd - 1)[None]]
     w = torch.where(
         (dn_off < kd)[None], w, torch.zeros((), dtype=torch.uint8, device=dev)
     )
     out[dn_u.reshape(-1), :2048] = w.reshape(NDN * DNU, 2048)
-    sc = dns[dn_rows[:, None, :, None], sc_dn.clamp(max=17)[None, :, None, :]]
+    sc = dns[dn_rows[:, None, :, None], sc_dn.clamp(max=NUG - 1)[None, :, None, :]]
     sc = torch.where(
-        (sc_dn < 18)[None, :, None, :],
+        (sc_dn < NUG)[None, :, None, :],
         sc,
         torch.full((), 127, dtype=torch.uint8, device=dev),
     )

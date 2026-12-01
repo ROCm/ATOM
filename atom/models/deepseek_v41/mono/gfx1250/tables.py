@@ -643,7 +643,7 @@ class StepTables:
 
     def _fill(self):
         M, CX = self.M, self.CX
-        rv = dict(zip(("recv0", "recv1", "recv2", "recv3"), self.recv))
+        rv = {f"recv{o}": a for o, a in enumerate(self.recv)}
         head = [self.src[k].data_ptr() for k in M.FPTRS]
         head += [
             rv[k] if k in rv else (self.pool if k == "kv" else self.src[k]).data_ptr()

@@ -17,6 +17,7 @@ Kept apart from ``runner.py`` so a CPU test can build a row from a module stub."
 
 import torch
 
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.weights.planes import (
     checkpoint_weight,
 )
@@ -26,9 +27,9 @@ H = 5120
 FN_ROWS = 128  # fnh / fnl: 32 x 4 rows of H (the hc fn's 24 x 4 H, zero padded)
 ATTN_SHAPES = {  # name -> (rows, K): the rank shard the kernel reads
     "wqkv": (1792, 5120),
-    "wqb": (8192, 1280),
-    "woa": (2048, 4096),
-    "wob": (5120, 2048),
+    "wqb": (D.HEADS * D.KV_DIM, 1280),  # TP4: 8192
+    "woa": (D.GROUPS * D.O_RANK, 8 * D.KV_DIM),  # TP4: 2048 x 4096 (a group: 8 heads x 512)
+    "wob": (5120, D.GROUPS * D.O_RANK),  # TP4: 5120 x 2048
 }
 QKV_ROW = ATTN_SHAPES["wqkv"][0]  # q_lora 1280 + kv 512
 ATTN_SRC = {"wqkv": "wqkv_a", "wqb": "wq_b", "woa": "wo_a", "wob": "wo_b"}

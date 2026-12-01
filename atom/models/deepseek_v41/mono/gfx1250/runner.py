@@ -30,6 +30,7 @@ from aiter.dist.parallel_state import (
 
 from atom.model_ops.engram.device.staging import EngramStagedRows, EngramStaging
 from atom.models.deepseek_v41.mono.gfx1250 import buffers
+from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.config import (
     NDR,
     NL,
@@ -66,10 +67,10 @@ def _base_model(model):
 
 
 KERNELS = __package__ + ".kernels"
-# the receive regions: 4 TP regions x 4 sources x 40960 16-byte words, the sampling and Markov exchange after them
+# the receive regions: 4 TP regions x TP sources x 40960 16-byte words, the sampling and Markov exchange after them
 # (tail SOFF / SOFF2), 2 MB-rounded, doubled for the step epoch
 RECV_BYTES = 2 * (
-    (16 * 40960 * 16 + 4 * 4 * 48 * 256 * 16 + (2 << 20) - 1) // (2 << 20) * (2 << 20)
+    (D.RECV_SLOTS * D.TP_TG * 16 + 4 * TP * 48 * 256 * 16 + (2 << 20) - 1) // (2 << 20) * (2 << 20)
 )
 
 
@@ -323,7 +324,7 @@ class SingleStepRunner(StepInputs):
     def _launch_args(self) -> tuple:
         T_ = self.tables
         return (
-            *self.recv,
+            *self.recv[:4],   # (the kernel's four receive arguments; ranks past 4: its pointer table)
             self.scratch["cnt"].data_ptr(),
             float(self.base.layers[0].attn.softmax_scale),
             T_.fptab.data_ptr(),
@@ -497,7 +498,7 @@ class SingleStepRunner(StepInputs):
             or host.head_start != self.rank * ES.HPR
             or st.snapshot.shape[1] != ES.NGR
         ):
-            raise MonoUnsupported("engram: staging geometry (the step kernel's lookup: 4-grams, 24 columns, 6 a rank)")
+            raise MonoUnsupported("engram: staging geometry (the step kernel's lookup: 4-grams, 24 columns, ES.HPR a rank)")
         w = torch.zeros(ES.NSLOT, ES.LW, dtype=torch.int64)
         for s_, lid in enumerate(lids):
             mult, sizes, offs = (x.detach().cpu().to(torch.int64) for x in tabs.layers[lid])
