@@ -440,6 +440,112 @@ class TestGroupPrefillTick:
         assert sched._group_prefill_tick(decision) is recorded
 
 
+class _ReportingDelayer:
+    """Cross-DP delayer stub for a group whose ranks all look like this one:
+    releases every tick and reports as many prefillable ranks as this rank's
+    own probe found."""
+
+    is_local = False
+    max_queue_ms = None
+    ttft_max_ticks = 5
+    rank_prefill_costs = ()
+    sync_prefill = False
+    dp_size = 4
+    last_fire_aligned = False
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+        return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
+
+
+class TestPhaseLockstep:
+    """`ATOM_DP_PHASE_LOCKSTEP`: with token graphs off, a rank with no prefill of
+    its own idles beside a peer's prefill (the engine runs `dummy_execution`)
+    instead of decoding. It shares `_group_prefill_tick` with the token-graph
+    idle."""
+
+    @staticmethod
+    def _tick(graphs, lockstep, *, allow=True, ranks=1, dp_local=False):
+        sched = Scheduler(MockConfig(), prefill_token_graphs=graphs)
+        sched.dp_phase_lockstep = lockstep
+        sched.set_prefill_delayer(SimpleNamespace(is_local=dp_local))
+        return sched._group_prefill_tick(
+            PrefillDecision(allow=allow, prefillable_ranks=ranks)
+        )
+
+    @pytest.mark.parametrize(
+        "graphs, lockstep, idles",
+        [
+            (False, False, False),  # default: decode beside the prefill
+            (False, True, True),  # lockstep idles without token graphs
+            (True, False, True),  # token graphs idle on their own
+            (True, True, True),  # both: the flag changes nothing
+        ],
+    )
+    def test_idle_matrix(self, graphs, lockstep, idles):
+        assert self._tick(graphs, lockstep) is idles
+
+    @pytest.mark.parametrize("graphs", [False, True])
+    def test_no_idle_without_a_prefilling_peer_or_a_release(self, graphs):
+        assert self._tick(graphs, True, ranks=0) is False
+        assert self._tick(graphs, True, allow=False) is False
+
+    def test_local_delayer_never_idles(self):
+        # dp_size 1: the delayer is local, there is no peer to keep company.
+        assert self._tick(False, True, dp_local=True) is False
+
+    def test_idle_tick_schedules_nothing_so_the_engine_dummies(self, seq_factory):
+        # A decoding rank with a prefilling peer returns no batch, and the
+        # engine then runs dummy_execution (no hand-built batch to go stale).
+        sched = _probe_sched()
+        sched.dp_phase_lockstep = True
+        _cache_prefix(sched, seq_factory)  # one seq running and decoding
+        sched.set_prefill_delayer(_LockstepPeerDelayer())
+        assert sched.schedule() is None
+        assert sched._phase_lockstep_idles == 1
+
+    def test_without_the_flag_the_same_state_decodes(self, seq_factory):
+        sched = _probe_sched()
+        _cache_prefix(sched, seq_factory)
+        sched.set_prefill_delayer(_LockstepPeerDelayer())
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 0  # a decode step
+        assert sched._phase_lockstep_idles == 0
+
+    @pytest.mark.parametrize(
+        "graphs, lockstep", [(False, True), (True, False)], ids=["lockstep", "graphs"]
+    )
+    def test_saturated_rank_keeps_decoding(self, seq_factory, graphs, lockstep):
+        # Every seq slot is decoding and a request waits behind them. The head
+        # fits in KV but Phase 2 cannot admit it, so the rank is not prefillable.
+        # Reporting it prefillable would idle the group beside a prefill that
+        # never runs, and with all ranks full no decode would free a slot.
+        sched = _probe_sched(max_num_seqs=1)
+        sched.prefill_token_graphs = graphs
+        sched.dp_phase_lockstep = lockstep
+        _cache_prefix(sched, seq_factory)  # the decoding seed takes the one slot
+        sched.add(seq_factory([700, 701, 702, 703]))
+        assert sched._can_admit_head_prefill() is False
+        sched.set_prefill_delayer(_ReportingDelayer())
+        for _ in range(3):
+            out = sched.schedule()
+            assert out is not None
+            batch, _ = out
+            assert batch.total_seqs_num_decode == 1
+            assert batch.total_seqs_num_prefill == 0
+            _step(sched, batch, [batch.req_ids[0]])
+        assert sched._phase_lockstep_idles == 0
+
+
+class _LockstepPeerDelayer(_ReportingDelayer):
+    """A peer rank can prefill whatever this rank's own probe says."""
+
+    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+        return PrefillDecision(allow=True, prefillable_ranks=1)
+
+
 class _SyncDelayer:
     """DP prefill-sync delayer stub: releases every tick. `last_fire_aligned`
     toggles whether this tick was a full-group align (which arms the

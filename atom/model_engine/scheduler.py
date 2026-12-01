@@ -900,6 +900,10 @@ class Scheduler:
         # backend without `supports_token_graph` records none, and its decoding
         # rank has no bucket to yield its decode to.
         self.prefill_token_graphs = prefill_token_graphs
+        # ATOM_DP_PHASE_LOCKSTEP: without token graphs, idle beside a peer's
+        # prefill all the same (`_group_prefill_tick`). Off by default.
+        self.dp_phase_lockstep = envs.ATOM_DP_PHASE_LOCKSTEP
+        self._phase_lockstep_idles = 0
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
@@ -1215,16 +1219,34 @@ class Scheduler:
         self.dp_reuse_reports: list[tuple] = []
 
     def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
-        """Whether some DP rank prefills this tick, from the delayer's reduce.
-        Only with token graphs recorded: without them a rank's decode beside a
-        peer's prefill costs that peer nothing it was not already paying."""
+        """Whether some DP rank prefills this tick, from the delayer's reduce,
+        and a rank with no prefill of its own idles beside it (the engine runs
+        `dummy_execution`) instead of decoding.
+
+        With token graphs recorded, the idle rank rides the group's bucket, so
+        its decode beside the peer's prefill would only break the replay. Without
+        them a decode beside a peer's prefill costs that peer nothing it was not
+        already paying, so the rank idles only under `ATOM_DP_PHASE_LOCKSTEP`.
+        `prefillable_ranks` counts every rank (this one too) whose probe says it
+        can admit a prefill, not those that do: a rank that still fails admission
+        leaves its peers idle for that tick.
+        """
         # No delayer reports no prefillable rank.
         return bool(
-            self.prefill_token_graphs
+            (self.prefill_token_graphs or self.dp_phase_lockstep)
             and decision.allow
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
         )
+
+    def _note_phase_lockstep_idle(self) -> None:
+        """Count idle ticks taken for `ATOM_DP_PHASE_LOCKSTEP`, logged now and
+        then, so a run shows how often this rank sat out a peer's prefill."""
+        self._phase_lockstep_idles += 1
+        if self._phase_lockstep_idles == 1 or self._phase_lockstep_idles % 1000 == 0:
+            logger.info(
+                "DP phase lockstep idle prefill: count=%d", self._phase_lockstep_idles
+            )
 
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
@@ -1805,6 +1827,11 @@ class Scheduler:
         if self._partial_prefill_count > 0:
             return True
         if not self.waiting:
+            return False
+        # Phase 2 admits nothing with every seq slot taken. Reporting this rank
+        # prefillable anyway makes the group idle beside a prefill that never
+        # runs, and with every rank at `max_num_seqs` no decode frees a slot.
+        if len(self.running) >= self.max_num_seqs:
             return False
         # Same reach as Phase 2: it walks past heads whose tier lookup is in
         # flight (`prefix_waiters`), up to `prefix_bypass_left` of them, and
@@ -3464,6 +3491,8 @@ class Scheduler:
             # The group's prefill step, with no prefill of this rank's own: it
             # keeps its peers company on an idle step rather than decode, so
             # every rank's forward replays its token graph (`ForwardMode.decide`).
+            if not self.prefill_token_graphs:
+                self._note_phase_lockstep_idle()
             return None
 
         # P/D demand was included before selecting these prefills, and admission
