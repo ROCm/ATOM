@@ -6,6 +6,12 @@
 import pytest
 import torch
 
+if not torch.cuda.is_available():
+    pytest.skip(
+        "atom.model_ops.base_attention imports aiter/triton, which needs a ROCm device",
+        allow_module_level=True,
+    )
+
 import atom.model_ops.base_attention as ba
 import atom.model_ops.triton_pa_decode_rdna as rdna_pa
 
