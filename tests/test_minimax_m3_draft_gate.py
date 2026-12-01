@@ -6,9 +6,19 @@ scales, tile-misaligned offsets) takes the unfused path."""
 from types import SimpleNamespace
 
 import pytest
+import torch
+from aiter_stub import atom_without_aiter
 
-torch = pytest.importorskip("torch")
-dspark = pytest.importorskip("atom.models.minimax_m3.dspark")
+
+@pytest.fixture(scope="module")
+def dspark():
+    """Load the draft module against the AITER stand-ins so the gate runs on
+    the CPU suite too. A bare ``importorskip`` would skip every case there,
+    because ``dspark``'s import chain reaches an AITER kernel submodule that
+    cannot bind without a GPU. Mirrors ``tests/test_minimax_m3_pa_output_quant.py``.
+    """
+    with atom_without_aiter() as load:
+        yield load("atom.models.minimax_m3.dspark")
 
 
 def _lin(**kw):
@@ -22,7 +32,7 @@ def _lin(**kw):
     return SimpleNamespace(**d)
 
 
-def test_native_mxfp8_accepted():
+def test_native_mxfp8_accepted(dspark):
     assert dspark._is_native_mxfp8(_lin())
 
 
@@ -35,11 +45,17 @@ def test_native_mxfp8_accepted():
         {"weight_scale": None},
     ],
 )
-def test_other_linears_rejected(kw):
+def test_other_linears_rejected(dspark, kw):
     assert not dspark._is_native_mxfp8(_lin(**kw))
 
 
-def test_context_kv_weight_falls_back():
+def test_context_kv_weight_falls_back(dspark, monkeypatch):
+    # `_context_kv_weight()` probes stream capture before rejecting BF16
+    # projections; on the CPU suite there is no capture, so pin it False so the
+    # method reaches the gate instead of depending on the host's CUDA state.
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: False, raising=False
+    )
     attn = SimpleNamespace(
         qkv_proj=_lin(runs_bf16=True, bias=None), q_size=2048, kv_size=128
     )
