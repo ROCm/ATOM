@@ -421,3 +421,20 @@ def test_schedule_resets_pending_timing_after_an_idle_gap(seq_factory):
         assert duty_idle.call_count == 1 and risk_idle.call_count == 1
         sched.schedule()  # the prefill is running now: not idle
         assert duty_idle.call_count == 1 and risk_idle.call_count == 1
+
+
+def test_a_head_parked_for_remote_kv_is_not_probed(seq_factory):
+    # A stateful head parked for a remote / tier KV load keeps the replay flags
+    # admission set for that load: the capped budget must not re-probe it
+    # (`_replay_hit` clears them), and it gets no replay floor this tick.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=16)
+    bm = sched.block_manager
+    seq = seq_factory(list(range(200)))
+    seq.has_per_req_cache = True
+    sched.add(seq)
+    seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    seq.replays_hit = seq.replay_kv_load = True
+    with mock.patch.object(bm, "can_allocate_memoized") as probe:
+        assert sched._capped_prefill_budget(512) == 16
+    probe.assert_not_called()
+    assert seq.replays_hit and seq.replay_kv_load

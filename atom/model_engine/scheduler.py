@@ -2786,10 +2786,15 @@ class Scheduler:
             tier = self._tier_waiter_resume(head)
             if tier is not None:
                 resume, start = tier
-            else:
+            elif head.status == SequenceStatus.WAITING:
                 hit = bm.can_allocate_memoized(head)
                 resume = max(hit, 0) * hbs
                 start = bm.replay_start(head, resume, hit=True) if hit > 0 else resume
+            else:
+                # Parked for a remote KV load: not admittable this tick, and a
+                # probe (`_replay_hit`) would clear the replay flags admission
+                # set for that load.
+                resume = start = 0
             if start < resume and not head.replays_hit:
                 cap = max(cap, min(resume - start + hbs, full))
         return cap
@@ -3002,6 +3007,15 @@ class Scheduler:
         # decode into an idle step, so they stay off for such a tick.
         group_prefill_tick = self._group_prefill_tick(decision)
         holds_on = not group_prefill_tick
+        # The finish / ITL-risk holds veto local prefill only: a waiting queue
+        # that holds no prefill tokens (a completed remote KV receive on a
+        # decode rank) gives them nothing to delay.
+        local_prefill_waiting = (
+            holds_on
+            and delayer_allows
+            and (self._finish_hold is not None or self._itl_risk is not None)
+            and (self._partial_prefill_count > 0 or self._waiting_new_token_count() > 0)
+        )
         if (
             holds_on
             and delayer_allows
@@ -3015,7 +3029,7 @@ class Scheduler:
             delayer_allows = False
         if holds_on and delayer_allows and self._finish_hold is not None:
             finish_due = (
-                (self._partial_prefill_count > 0 or bool(self.waiting))
+                local_prefill_waiting
                 and len(self.running) > self._partial_prefill_count
                 and self._finish_hold.due(self.running)
             )
@@ -3023,7 +3037,7 @@ class Scheduler:
                 delayer_allows = False
         if holds_on and delayer_allows and self._itl_risk is not None:
             risk_due = (
-                (self._partial_prefill_count > 0 or bool(self.waiting))
+                local_prefill_waiting
                 and len(self.running) > self._partial_prefill_count
                 and self._itl_risk.due(
                     time.time(),

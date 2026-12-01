@@ -136,3 +136,28 @@ def test_due_excludes_speculative_placeholders():
     fh = FinishHold(tokens_left=64, max_hold_s=0.5, max_tokens_cap=400)
     assert not fh.due([_seq(100, 25, placeholders=15)])
     assert fh.due([_seq(100, 36, placeholders=15)])  # 64 real tokens left
+
+
+def test_no_hold_when_waiting_holds_no_local_prefill(seq_factory):
+    # A decode rank whose waiting queue holds only a request parked for its
+    # remote KV (nothing to prefill locally) is not held: the hold would only
+    # delay that request's admission.
+    sched = _sched(
+        ATOM_SCHED_FINISH_HOLD_LEFT=64,
+        ATOM_SCHED_FINISH_HOLD_MAX_MS=500,
+        ATOM_SCHED_FINISH_HOLD_MAX_TOKENS=400,
+    )
+    sched.running = deque([_decoding(seq_factory, 50)])
+    parked = seq_factory(list(range(64)))
+    sched.add(parked)
+    parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    dues = []
+    hold = sched._finish_hold.hold
+
+    def record(now, due):
+        dues.append(due)
+        return hold(now, due)
+
+    with mock.patch.object(sched._finish_hold, "hold", side_effect=record):
+        sched.schedule()
+    assert dues == [False]
