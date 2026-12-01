@@ -29,7 +29,7 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Iterable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -54,11 +54,7 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.prefill_delayer import (
-    PrefillDecision,
-    PrefillDelayer,
-    PrefillProbe,
-)
+from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -78,6 +74,9 @@ from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
 from atom.utils import envs, get_hf_text_config
 from atom.utils.selector import attn_family
+
+if TYPE_CHECKING:
+    from atom.model_engine.prefill_delayer import PrefillDelayer
 
 logger = logging.getLogger("atom")
 
@@ -1205,7 +1204,6 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
-        self._prefill_ramp = False
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -1231,10 +1229,6 @@ class Scheduler:
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
         self._local_prefill_coalescing = delayer is not None and delayer.is_local
-        # Only the real delayer has an initial ramp, which takes `_ramp_probe`.
-        self._prefill_ramp = (
-            isinstance(delayer, PrefillDelayer) and delayer.prefill_ramp
-        )
         self._inflight_prefix_wait = {}
 
     def _wait_for_inflight_prefix(self, seq: Sequence, cached_tokens: int) -> bool:
@@ -1365,10 +1359,11 @@ class Scheduler:
         finally:
             self._dynamic_chunking_counts = counts
 
-    def _ramp_probe(
+    def _prefill_probe(
         self, limits: PrefillLimits, found: ProbedWork | None
     ) -> PrefillProbe:
-        """The initial ramp's probe: the one this tick already ran, else now."""
+        """Admission's probe for the delayer: the one this tick already ran, else
+        a fresh one."""
         return PrefillProbe._make(
             self._local_prefill_pending_work(limits) if found is None else found
         )
@@ -2777,12 +2772,7 @@ class Scheduler:
                 else 0.0
             )
             waiting_requests = len(self.waiting) + self._partial_prefill_count
-            if self._prefill_ramp:
-                self.prefill_delayer.set_ramp_inputs(
-                    max(0, self.max_num_seqs - len(self.running)),
-                    functools.partial(self._ramp_probe, limits, found),
-                    self._kv_usage,
-                )
+            free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -2810,10 +2800,11 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(
-                    len(self.waiting),
-                    max(0, self.max_num_seqs - len(self.running)),
-                ),
+                + min(len(self.waiting), free_slots),
+                # read by the delayer's initial ramp only
+                free_slots=free_slots,
+                probe=functools.partial(self._prefill_probe, limits, found),
+                read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )
         else:

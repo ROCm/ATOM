@@ -100,14 +100,9 @@ def call(
 ):
     # The ramp reads admission's probe: a fresh request filling the budget, or none.
     found = PrefillProbe(True, MAX_BATCHED if full_chunk else 0, int(full_chunk), False)
-    # The scheduler sets these only with a ramp configured; a test may pass its own.
-    given = {k: kw.pop(k) for k in ("free_slots", "probe", "read_kv_usage") if k in kw}
-    if d.prefill_ramp or given:
-        d.set_ramp_inputs(
-            given.get("free_slots", 1),
-            given.get("probe", lambda: found),
-            given.get("read_kv_usage", lambda: kv_usage),
-        )
+    kw.setdefault("free_slots", 1)
+    kw.setdefault("probe", lambda: found)
+    kw.setdefault("read_kv_usage", lambda: kv_usage)
     with mock.patch("torch.distributed.all_reduce", reduce):
         return d.should_allow_prefill(
             prefillable=prefillable,

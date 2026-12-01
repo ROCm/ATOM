@@ -321,9 +321,6 @@ class PrefillDelayer:
         "_prev_running_dec",
         # buffer / episode state
         "_ramp_done",
-        "_ramp_free_slots",
-        "_ramp_probe",
-        "_ramp_read_kv_usage",
         "_rank",
         "_reduce_buf",
         "_reduce_np",
@@ -539,9 +536,6 @@ class PrefillDelayer:
         self._first = True
         self._decode_interval_remaining = 0
         self._ramp_done = False
-        self._ramp_free_slots = 0
-        self._ramp_probe: Callable[[], PrefillProbe] | None = None
-        self._ramp_read_kv_usage: Callable[[], float] | None = None
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
 
@@ -602,24 +596,13 @@ class PrefillDelayer:
         (or stops because the batch budget cannot take the next request)."""
         return self.prefill_ramp and not self._ramp_done
 
-    def set_ramp_inputs(
+    def _ramp_full_chunk(
         self,
+        prefillable: bool,
+        running_decode_batch: int,
         free_slots: int,
         probe: Callable[[], PrefillProbe],
-        read_kv_usage: Callable[[], float],
-    ) -> None:
-        """What the next decision's initial ramp reads from the scheduler: its
-        free seq slots, admission's probe of its prefill work (called only
-        while the ramp is active, `_ramp_full_chunk`) and its KV reader (read
-        where the scheduler passed 0.0 for its decode-protection window; the
-        active ramp still ends on high KV there). The scheduler sets them every
-        tick, and only when the ramp is configured (`prefill_ramp`)."""
-        self._ramp_free_slots = free_slots
-        self._ramp_probe = probe
-        self._ramp_read_kv_usage = read_kv_usage
-
-    def _ramp_full_chunk(
-        self, prefillable: bool, running_decode_batch: int, prefill_budget: int
+        prefill_budget: int,
     ) -> bool:
         """The initial ramp's signal for this rank: admission's own probe
         counts at least one fresh request into a free seq slot, and fills
@@ -633,11 +616,11 @@ class PrefillDelayer:
         if (
             not prefillable
             or not self.ramp_active
-            or self._ramp_free_slots == 0
+            or free_slots == 0
             or (self.is_local and not running_decode_batch)
         ):
             return False
-        found = self._ramp_probe()
+        found = probe()
         return found.fresh > 0 and (
             found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
         )
@@ -671,6 +654,9 @@ class PrefillDelayer:
         arrived_requests: int = 0,
         next_completion_steps: int | None = None,
         admittable_requests: int | None = None,
+        free_slots: int = 0,
+        probe: Callable[[], PrefillProbe] | None = None,
+        read_kv_usage: Callable[[], float] | None = None,
         *,
         prefill_budget: int,
     ) -> PrefillDecision:
@@ -720,6 +706,12 @@ class PrefillDelayer:
                 FIRE could put into this rank's decode batch now: resumable
                 partials plus waiting heads that fit the free seq slots.
                 None falls back to `waiting_requests`.
+            free_slots: free seq slots on this rank (read by the prefill ramp).
+            probe: runs admission's probe of this rank's prefill work; called
+                only while the prefill ramp is active (`_ramp_full_chunk`).
+            read_kv_usage: reads the KV usage where the caller passed 0.0 for
+                its decode-protection window; the active ramp still ends on
+                high KV there.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
@@ -730,7 +722,7 @@ class PrefillDelayer:
             and self.ramp_active
             and self.protects_decode(running_decode_batch)
         ):
-            kv_usage = self._ramp_read_kv_usage()
+            kv_usage = read_kv_usage()
         # KV + queue-age bounds are gated on this rank actually having prefill to
         # push (firing when this rank can't admit anything would be a no-op).
         low = self.token_usage_low_watermark
@@ -776,7 +768,7 @@ class PrefillDelayer:
         self._reduce_np[12] = int(prefill_budget) if prefillable else 0
         if self.prefill_ramp:
             full = self._ramp_full_chunk(
-                prefillable, running_decode_batch, prefill_budget
+                prefillable, running_decode_batch, free_slots, probe, prefill_budget
             )
             self._reduce_np[13] = 1 if full else 0
         if self._cost_slots:

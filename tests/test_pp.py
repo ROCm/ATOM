@@ -1010,7 +1010,7 @@ def test_the_ramps_own_probe_leaves_the_sizing_report_alone():
     sched.add(_make_seq(10000))
     _with_census(sched)
 
-    found = sched._ramp_probe(sched._prefill_limits(), None)
+    found = sched._prefill_probe(sched._prefill_limits(), None)
     assert found == (True, 256, 1, False) and found.fresh == 1
     assert not sched._dynamic_chunking_counts
 

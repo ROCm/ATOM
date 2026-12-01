@@ -1872,8 +1872,8 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
 
 class _RampDelayer(PrefillDelayer):
     """A cross-DP delayer in its initial ramp that records what the scheduler
-    reports each tick and holds prefill. A PrefillDelayer (its __init__ not
-    run): the scheduler sets ramp inputs only on the real delayer."""
+    reports each tick and holds prefill: a PrefillDelayer whose __init__ is
+    not run, so the real `_ramp_full_chunk` reads what the scheduler passed."""
 
     is_local = False
     max_queue_ms = None
@@ -1884,25 +1884,24 @@ class _RampDelayer(PrefillDelayer):
 
     def __init__(self):
         self.reports = []
-        self._ramp_free_slots = 0
-        self._ramp_probe = self._ramp_read_kv_usage = None
 
     def protects_decode(self, running_decode_batch):
         return False
 
     def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
-        # The real delayer's full-chunk decision over what the scheduler set.
+        # The real delayer's full-chunk decision over what the scheduler passed.
         full = self.prefill_ramp and self._ramp_full_chunk(
-            prefillable, kwargs["running_decode_batch"], kwargs["prefill_budget"]
+            prefillable,
+            kwargs["running_decode_batch"],
+            kwargs["free_slots"],
+            kwargs["probe"],
+            kwargs["prefill_budget"],
         )
         self.reports.append(
             {
                 "prefillable": prefillable,
                 "pending_tokens": pending_tokens,
                 "full_chunk": full,
-                "free_slots": self._ramp_free_slots,
-                "probe": self._ramp_probe,
-                "read_kv_usage": self._ramp_read_kv_usage,
                 **kwargs,
             }
         )
@@ -1973,9 +1972,8 @@ class TestInitialRampFullChunk:
             prefill_ramp=True,
         )
         found = PrefillProbe(prefillable=True, tokens=12, fresh=1, budget_stopped=False)
-        d.set_ramp_inputs(2, lambda: found, lambda: 0.0)
-        assert d._ramp_full_chunk(True, 1, 16)
-        assert not d._ramp_full_chunk(True, 1, 64)
+        assert d._ramp_full_chunk(True, 1, 2, lambda: found, 16)
+        assert not d._ramp_full_chunk(True, 1, 2, lambda: found, 64)
 
     def test_schedule_passes_the_decode_reserved_budget_to_the_ramp(self, seq_factory):
         """Through schedule() with mixed batching and four decodes: the ramp
@@ -2001,6 +1999,36 @@ class TestInitialRampFullChunk:
         # 7 tokens fill half of the 12 left, not half of 16.
         assert report["prefill_budget"] == 12
         assert report["full_chunk"] is True
+
+    def test_the_ramps_probe_runs_on_the_decode_reserved_budget(self, seq_factory):
+        """The probe the ramp calls sizes work against the same reserved budget
+        as `prefill_budget`. Four decodes leave 12 of 16 tokens; a partial with
+        12 tokens left fills them before the fresh 4-token request, so no fresh
+        request is counted. On the unreserved 16 it would count the fresh one
+        and report a full chunk."""
+        sched = Scheduler(
+            MockConfig(
+                enable_mixed_prefill_decode=True,
+                enable_chunked_prefill=True,
+                max_num_batched_tokens=16,
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_seqs=8,
+            )
+        )
+        decodes = [seq_factory(list(range(4 * i, 4 * i + 4))) for i in range(4)]
+        for seq in decodes:
+            sched.add(seq)
+        sched.schedule()
+        for seq in decodes:
+            seq.num_cached_tokens = seq.num_prompt_tokens
+            seq.append_token(99)
+        self._partial(sched, seq_factory, 20)  # 12 tokens left
+        sched.add(seq_factory(list(range(50, 54))))
+        report = self._report(sched, _RampDelayer())
+        assert report["prefill_budget"] == 12
+        assert report["probe"]() == (True, 12, 0, False)
+        assert report["full_chunk"] is False
 
     def test_waiting_prompts_short_of_target_fill(self, seq_factory):
         sched = self._sched()
@@ -2069,16 +2097,6 @@ class TestInitialRampFullChunk:
             report = self._report(sched, _RampDelayer())
         assert report["prefillable"] and report["full_chunk"] is False
 
-    def test_without_the_ramp_the_scheduler_passes_no_probe(self, seq_factory):
-        """With the ramp off the scheduler builds no probe and no KV reader:
-        the default path pays nothing for it."""
-        sched = self._sched()
-        sched.add(seq_factory(list(range(10, 30))))
-        delayer = _RampDelayer()
-        delayer.prefill_ramp = False
-        report = self._report(sched, delayer)
-        assert report["probe"] is None and report["read_kv_usage"] is None
-
     def test_the_scheduler_hands_the_delayer_its_probe_slots_and_kv_reader(
         self, seq_factory
     ):
@@ -2088,7 +2106,7 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 30))))
         report = self._report(sched, _RampDelayer())
         assert report["free_slots"] == sched.max_num_seqs - len(sched.running)
-        found = sched._ramp_probe(sched._prefill_limits(), None)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
         assert report["probe"]() == found
         reader = report["read_kv_usage"]
         assert reader.__self__ is sched and reader.__func__ is Scheduler._kv_usage
@@ -2130,10 +2148,10 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 50))))
         second = seq_factory(list(range(50, 90)))
         sched.add(second)
-        found = sched._ramp_probe(sched._prefill_limits(), None)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
         assert found.budget_stopped and found.fresh == 1
         sched.waiting.remove(second)
-        found = sched._ramp_probe(sched._prefill_limits(), None)
+        found = sched._prefill_probe(sched._prefill_limits(), None)
         assert not found.budget_stopped and found.fresh == 1
 
     @pytest.mark.parametrize("stop", ["kv_refusal", "inflight_prefix", "replay"])
@@ -2156,7 +2174,7 @@ class TestInitialRampFullChunk:
         else:
             patch = mock.patch.object(sched, "_waits_below_resume", return_value=True)
         with patch:
-            found = sched._ramp_probe(sched._prefill_limits(), None)
+            found = sched._prefill_probe(sched._prefill_limits(), None)
         assert not found.budget_stopped and found.fresh == 0
 
     def test_dp_counts_past_an_in_flight_prefix_as_admission_does(self, seq_factory):
