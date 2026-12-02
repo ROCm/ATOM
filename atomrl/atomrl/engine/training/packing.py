@@ -464,6 +464,8 @@ class _RowwiseAttention(torch.autograd.Function):
     def backward(ctx, grad_out):
         from aiter.ops.mha import flash_attn_varlen_func
 
+        # Not a derivative of chunked_causal_attention: the gradient of the same
+        # attention through the standard kernel (see the class docstring).
         q, k, v, cu_seqlens = ctx.saved_tensors
         with torch.enable_grad():
             q_ = q.detach().requires_grad_()
@@ -480,6 +482,8 @@ class _RowwiseAttention(torch.autograd.Function):
                 dropout_p=0.0,
                 softmax_scale=ctx.softmax_scale,
                 causal=True,
+                # aiter's FlashAttnVarlenFunc asserts return_lse whenever it
+                # records a graph for backward, and saves the lse for it.
                 return_lse=True,
             )
             out = result[0] if isinstance(result, tuple) else result

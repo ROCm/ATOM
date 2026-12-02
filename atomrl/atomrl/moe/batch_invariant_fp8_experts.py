@@ -133,6 +133,10 @@ def pin_fp8_moe_dispatch() -> None:
     # so no other thread's dispatch reads the dict in that window.
     lock = threading.RLock()
 
+    # The key is every argument of the lookup (tile token, dims, dtypes, quant
+    # type), as for aiter's own lru_cache on get_2stage_cfgs, so a hit returns
+    # what a fresh call would. The table rows are back in place before a call
+    # returns; a hit needs none removed, and pinned() holds the lock either way.
     @functools.cache
     def no_splitk(token, args, kwargs):
         held = {}

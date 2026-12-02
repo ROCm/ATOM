@@ -63,6 +63,10 @@ def _rowinv_mm_kernel(
     gsize = tl.minimum(num_pid_m - first_m, GROUP_M)
     pid_m = first_m + (pid % group) % gsize
     pid_n = (pid % group) // gsize
+    # Rows and columns past M and N wrap onto real ones, so the K loop needs no
+    # load masks; only the store is masked. A masked load would feed zeros to the
+    # same MFMAs (the tile's MFMA count is fixed), and a row's result never
+    # depends on the other rows of the tile.
     offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
     offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
     offs_k = tl.arange(0, BLOCK_K)

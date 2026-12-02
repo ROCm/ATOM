@@ -60,8 +60,11 @@ def test_fused_route_matches_softmax_topk():
     logits = torch.randn(500, 128, device="cuda").bfloat16()
     w, ids, ones = bi.fused_route(logits, K, True)
     probs = torch.softmax(logits.float(), dim=-1)
-    top, ref_ids = torch.topk(probs, K, dim=-1)
-    assert torch.equal(ids.long().sort(-1).values, ref_ids.sort(-1).values)
+    top, _ = torch.topk(probs, K, dim=-1)
+    # bf16 logits tie at the K-th probability, and which tied expert torch.topk
+    # keeps differs between torch builds: compare what the chosen experts score.
+    assert torch.equal(probs.gather(1, ids.long()).sort(-1).values, top.sort(-1).values)
+    assert bool((ids.long().sort(-1).values.diff(dim=-1) > 0).all())
     assert torch.allclose(w.float(), top / top.sum(-1, keepdim=True), atol=1e-2)
     assert ones.shape == (500 * K, 1) and bool((ones == 1).all())
     x = torch.randn(500, H, device="cuda").bfloat16()

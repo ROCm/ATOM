@@ -284,6 +284,136 @@ def test_fp8_moe_pin_hides_the_1stage_table_from_other_threads(monkeypatch):
     assert seen == [1]
 
 
+def test_reset_state_clears_a_previous_engines_singletons(monkeypatch):
+    for name, value in (
+        ("_step", (("req",), (1,), (4,), ((0, 1, 3, 4),))),
+        ("_plan", {"blocked": True}),
+        ("_static", {"rows": 1}),
+        ("_prefill_plan", ("key", "plan")),
+        ("_num_slots", 3),
+        ("_capacity", 4096),
+        ("_retired_seen", True),
+    ):
+        monkeypatch.setattr(decode_align, name, value)
+    decode_align._slot_of[7] = 0
+    decode_align._slot_len[7] = 5
+    decode_align._free_slots.append(2)
+    decode_align._retired.add(7)
+    decode_align._sched_retired[7] = 3
+    decode_align._paged_write_skipped.add(7)
+    decode_align._flags["ATOMRL_ALIGN_STATIC_DECODE"] = True
+
+    decode_align.reset_state()
+
+    assert decode_align._step is None
+    assert decode_align._plan is None
+    assert decode_align._static is None
+    assert decode_align._prefill_plan is None
+    assert decode_align._num_slots == 0
+    assert decode_align._capacity == 8192
+    assert decode_align._retired_seen is False
+    assert not (
+        decode_align._slot_of
+        or decode_align._slot_len
+        or decode_align._free_slots
+        or decode_align._retired
+        or decode_align._sched_retired
+        or decode_align._paged_write_skipped
+        or decode_align._flags
+    )
+
+
+def test_pool_grow_refuses_a_pool_built_for_another_slot_capacity(monkeypatch):
+    module = types.SimpleNamespace()
+    like = torch.zeros(4, 2, 8)
+    monkeypatch.setattr(decode_align, "_num_slots", 1)
+    monkeypatch.setattr(decode_align, "_pool_cap", lambda: 16)
+    pool = decode_align._pool_grow(module, like)
+    assert pool[0].shape[0] == 8 * 16
+    assert decode_align._pool_grow(module, like) is pool
+    monkeypatch.setattr(decode_align, "_pool_cap", lambda: 32)
+    with pytest.raises(RuntimeError, match="built with 16"):
+        decode_align._pool_grow(module, like)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_pool_grow_on_gpu_keeps_every_row_and_never_trips_the_capacity_guard(
+    monkeypatch,
+):
+    """Drive plan -> write -> grow over several steps with real device tensors.
+
+    A step with more than 8 sequences forces ``_pool_grow`` to reallocate. A
+    planless ``_pool`` call, as a dummy or capture step makes, must read the
+    same slot capacity as the planned writes, and every row written earlier
+    must survive the copy.
+    """
+    decode_align.reset_state()
+    cap, hk, d = 64, 2, 8
+    monkeypatch.setattr(decode_align, "_capacity", cap)
+    module = types.SimpleNamespace()
+    expected: dict[tuple[int, int], float] = {}
+
+    def run_step(req_ids, new_tokens, ends):
+        spans = decode_align._step_spans(new_tokens, ends)
+        monkeypatch.setattr(
+            decode_align,
+            "_step",
+            (tuple(req_ids), tuple(new_tokens), tuple(ends), spans),
+        )
+        decode_align._plan_step()
+        vals = []
+        for req, new, end in zip(req_ids, new_tokens, ends):
+            for pos in range(end - new, end):
+                vals.append(float((req * 13 + pos) % 251))
+                expected[(req, pos)] = vals[-1]
+        k = (
+            torch.tensor(vals, device="cuda")
+            .view(-1, 1, 1)
+            .expand(-1, hk, d)
+            .contiguous()
+            .bfloat16()
+        )
+        decode_align._pool_write(module, k, k.clone())
+        plan = decode_align._plan
+        decode_align._plan = None
+        try:
+            decode_align._pool(module, k)
+        finally:
+            decode_align._plan = plan
+        decode_align._finish_step()
+
+    def check_rows():
+        k_pool, _ = module._atomrl_pool
+        for (req, pos), value in expected.items():
+            row = decode_align._slot_of[req] * cap + pos
+            assert bool((k_pool[row] == value).all()), (req, pos)
+
+    try:
+        run_step([1, 2], [5, 3], [5, 3])
+        check_rows()
+        assert module._atomrl_pool[0].shape[0] == 8 * cap
+        run_step([1, 2], [1, 1], [6, 4])
+        check_rows()
+        run_step(
+            [1, 2, *range(3, 11)], [1, 1, *[2] * 8], [7, 5, *[2] * 8]
+        )  # 10 sequences: past 8 slots
+        assert module._atomrl_pool[0].shape[0] == 16 * cap
+        check_rows()
+    finally:
+        decode_align.reset_state()
+
+
+def test_split_keys_env_names_a_non_integer_value(monkeypatch):
+    qlen1 = pytest.importorskip("atomrl.engine.alignment.qlen1_kernels")
+    monkeypatch.setenv("ATOMRL_ALIGN_SPLIT_KEYS", "1k")
+    with pytest.raises(
+        ValueError, match="ATOMRL_ALIGN_SPLIT_KEYS='1k' is not an integer"
+    ):
+        qlen1._env_int("ATOMRL_ALIGN_SPLIT_KEYS", 1024)
+    monkeypatch.setenv("ATOMRL_ALIGN_SPLIT_KEYS", "")
+    assert qlen1._env_int("ATOMRL_ALIGN_SPLIT_KEYS", 1024) == 1024
+
+
 def test_aligned_rope_cache_leaves_the_triton_branch(monkeypatch):
     """Prefill RoPE must run ATOM's aiter ``rotary_emb`` branch, not Triton.
 

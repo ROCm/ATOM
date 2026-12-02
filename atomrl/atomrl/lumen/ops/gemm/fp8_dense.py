@@ -167,6 +167,10 @@ def _bpreshuffle_config(m, n, k):
 
     ``ATOMRL_FP8_GEMM_TABLE=default`` returns None on the trainer too, matching the rollout
     side, which then reads aiter's built-in tables.
+
+    Only that switch is read on every call. The table file is fixed, and each
+    (m, n, k) row is looked up once per process and kept in ``_BPRESHUFFLE``; a
+    test that needs a different table starts a new process or clears that dict.
     """
     if os.environ.get("ATOMRL_FP8_GEMM_TABLE", "tuned") == "default":
         return None

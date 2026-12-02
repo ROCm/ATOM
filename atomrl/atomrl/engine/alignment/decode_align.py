@@ -65,6 +65,31 @@ _plan = None
 _prefill_plan = None
 
 
+def reset_state() -> None:
+    """Put every module-level singleton back to its import-time value.
+
+    For a process that builds a second ATOM engine (a test suite, a multi-trial
+    job): the first engine's requests, slots and plans must not leak into it.
+    K/V pools hang off the attention modules and go with them. Never call it
+    while a CUDA graph captured against ``_static`` can still replay.
+    """
+    global _step, _retired_seen, _capacity, _num_slots, _plan, _prefill_plan, _static
+    _step = None
+    _retired.clear()
+    _retired_seen = False
+    _sched_retired.clear()
+    _capacity = 8192
+    _slot_of.clear()
+    _slot_len.clear()
+    _free_slots.clear()
+    _num_slots = 0
+    _plan = None
+    _prefill_plan = None
+    _static = None
+    _paged_write_skipped.clear()
+    _flags.clear()
+
+
 def _step_spans(new_tokens, ends):
     """(row_start, row_end, hist_start, hist_end) for each sequence.
 
@@ -307,6 +332,11 @@ def _finish_step():
     global _plan
     plan = _plan
     _plan = None
+    # A blocked step (microbatched, too few K/V rows, or a gather of the wrong
+    # size) leaves the lengths as they were. The next step then sees a hole,
+    # as after a prefix-cache hit, and gathers the paged cache. A request whose
+    # paged write static decode skipped cannot do that: _gather_step_kv raises
+    # instead of reading rows that were never written.
     if plan is None or plan["blocked"] or _step is None:
         return
     req_ids, _new, ends, _spans = _step
@@ -447,6 +477,13 @@ def _pool_grow(module, like):
             f"batched decode: K/V {tuple(like.shape[1:])} {like.dtype} does not match "
             f"pool {tuple(pool[0].shape[1:])} {pool[0].dtype}"
         )
+    # Slot s starts at row s * cap, so a pool is only valid for the cap it was built with.
+    built_cap = module.__dict__.get("_atomrl_pool_cap", cap)
+    if pool is not None and built_cap != cap:
+        raise RuntimeError(
+            f"batched decode: slot capacity is {cap} but this pool was built with "
+            f"{built_cap}; its slots would be read from the wrong rows"
+        )
     if pool is not None and pool[0].shape[0] >= _num_slots * cap:
         return pool
     slots = (max(_num_slots, 1) + 7) // 8 * 8
@@ -458,6 +495,7 @@ def _pool_grow(module, like):
         k[: pool[0].shape[0]].copy_(pool[0])
         v[: pool[1].shape[0]].copy_(pool[1])
     module._atomrl_pool = (k, v)
+    module._atomrl_pool_cap = cap
     return module._atomrl_pool
 
 
@@ -722,6 +760,9 @@ def _gather_step_kv(impl, q, k, v, k_cache, v_cache, k_scale, v_scale, meta):
         torch.arange(nseq, device=q.device, dtype=torch.int32),
         lengths,
     )
+    # Each sequence's whole context is gathered from its first token, so the
+    # offsets are zero, as ATOM keeps them ("prefix at position 0",
+    # atom/model_ops/attentions/backends.py).
     seq_starts = torch.zeros(nseq, dtype=torch.int32, device=q.device)
     gather_meta = type("GatherMeta", (), {})()
     gather_meta.cu_seqlens_k = cu_k
