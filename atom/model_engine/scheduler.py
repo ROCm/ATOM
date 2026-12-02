@@ -5267,6 +5267,7 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._pp_inflight_token_block
                 or not self._is_preemptable(seq)
+                or self._held_back(seq)  # a drain holds it: it is not started, nor resolved here
             ):
                 continue
             index = self.waiting.index(seq)

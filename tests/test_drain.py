@@ -14,7 +14,7 @@ import threading
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
-from test_mixed_kv_owners import receive, scheduler
+from test_mixed_kv_owners import decode, partial, receive, scheduler
 
 with stubbed_aiter():
     from atom.model_engine import engine_core
@@ -246,6 +246,31 @@ def test_a_failed_receive_is_held_too():
     assert _drained(engine), "nothing in flight: the request has produced no token"
     _, active = sched.schedule()
     assert seq.id not in active and not sched.running and list(sched.waiting) == [seq]
+
+
+@pytest.mark.parametrize("waiter_newer", [True, False])
+def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candidate(waiter_newer):
+    """Under pressure the mixed scheduler reclaims the newest settled waiter before a running prompt; a landed receive
+    held by a drain is not one: it is neither resolved (which starts its first decode) nor preempted."""
+    sched = scheduler(pages=4, width=1)
+    older = decode(sched)
+    held = receive(sched)  # landed: the pages it holds are the pressure
+    prompt = partial(sched)
+    older.arrive_time = 1.0
+    held.arrive_time = 3.0 if waiter_newer else 2.0
+    prompt.arrive_time = 2.0 if waiter_newer else 3.0
+    sched.max_num_seqs = 2
+    assert sched.block_manager.kv.num_free == 0
+    held_pages = list(held.block_table)
+    engine = _engine(sched)
+    _close(engine)
+
+    batch, _ = sched.schedule()
+
+    assert older.id in batch.req_ids and held.id not in batch.req_ids
+    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and list(sched.waiting) == [held]
+    assert list(held.block_table) == held_pages and held not in sched.running
+    assert not prompt.block_table, "the running candidate gave its pages up instead"
 
 
 # ── the manager: close, poll, reopen ──────────────────────────────────────────────
