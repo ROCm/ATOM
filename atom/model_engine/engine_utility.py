@@ -1034,7 +1034,9 @@ class EngineUtilityHandler:
                 engine.begin_drain()
             elif action == "open":
                 engine.scheduler.open_admission()
-            drained = engine.scheduler.is_finished() and not engine.has_pending_kv_work()
+            drained = (
+                engine.scheduler.is_finished() and not engine.has_pending_kv_work()
+            )
             reply = {"cmd": DRAIN_CMD, "drained": drained}
         except RuntimeError as exc:
             reply = self._error_reply(DRAIN_CMD, exc)

@@ -2398,10 +2398,14 @@ class CoreManager:
         self._draining = True
         deadline = time.monotonic() + timeout
         try:
-            replies = self.broadcast_utility_command_sync(DRAIN_CMD, timeout, action="close")
+            replies = self.broadcast_utility_command_sync(
+                DRAIN_CMD, timeout, action="close"
+            )
             while not all(r["drained"] for r in replies):
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"{self.label}: the running requests did not finish in time")
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish in time"
+                    )
                 time.sleep(0.05)
                 replies = self.broadcast_utility_command_sync(
                     DRAIN_CMD, max(deadline - time.monotonic(), 0.01)

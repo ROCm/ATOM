@@ -97,7 +97,9 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
     engine = _engine(sched)
 
     assert _close(engine)["drained"] is False, "two requests are running"
-    assert sched._admission_closed and not engine._generation_paused  # no hold of the engine
+    assert (
+        sched._admission_closed and not engine._generation_paused
+    )  # no hold of the engine
     new = _new_seq()
     sched.add(new)  # an ordinary arrival: the waiting queue, nothing beside it
     _, active = sched.schedule()
@@ -125,7 +127,9 @@ def test_a_preempted_request_that_has_produced_tokens_finishes_during_the_drain(
     sched.waiting.remove(new)
     sched.waiting.appendleft(new)  # as the worst case, in front of it
 
-    assert _close(engine)["drained"] is False, "the preempted request still has to finish"
+    assert (
+        _close(engine)["drained"] is False
+    ), "the preempted request still has to finish"
     _, active = sched.schedule()
 
     assert victim.id in active and new.id not in active
@@ -147,7 +151,9 @@ def test_an_abort_of_a_waiting_request_during_the_drain_finishes_it_through_the_
 
     assert aborted not in sched.waiting and kept in sched.waiting
     assert not _drained(engine), "the finished request is still to be reported"
-    assert sched.take_rejected() == [aborted]  # answered as a rejected waiting request is
+    assert sched.take_rejected() == [
+        aborted
+    ]  # answered as a rejected waiting request is
     assert list(sched.waiting) == [kept] and _drained(engine)
 
 
@@ -162,14 +168,18 @@ def test_a_drain_waits_for_pending_kv_transfers_too():
     assert _drained(engine)
 
 
-@pytest.mark.parametrize("flag", ["_generation_paused", "_is_rl_weights_offloaded", "_weight_sync_fenced"])
+@pytest.mark.parametrize(
+    "flag", ["_generation_paused", "_is_rl_weights_offloaded", "_weight_sync_fenced"]
+)
 def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
-    setattr(engine, flag, True)  # keep-paused, weights offloaded, a weight sync in progress
+    setattr(
+        engine, flag, True
+    )  # keep-paused, weights offloaded, a weight sync in progress
 
     reply = _command(engine, action="close")
 
-    assert "engine is held" in reply["error"] and not engine.scheduler._admission_closed
+    assert "cannot drain: the engine is held" in reply["error"] and not engine.scheduler._admission_closed
 
 
 @pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
@@ -180,7 +190,9 @@ def test_the_engines_that_cannot_drain_refuse(cls):
         "pp": PPEngineCoreProc,
     }[cls]
     sched = Scheduler(MockConfig(num_kvcache_blocks=64))
-    if cls == "prefill":  # the real class, built bare: it needs the decode side's shared memory
+    if (
+        cls == "prefill"
+    ):  # the real class, built bare: it needs the decode side's shared memory
         sched = PrefillScheduler.__new__(PrefillScheduler)
         sched.waiting, sched.running = [], []
     engine = _engine(sched, klass)
@@ -199,10 +211,14 @@ def test_the_engines_that_cannot_drain_refuse(cls):
 @pytest.mark.parametrize("mixed", [True, False])
 def test_a_drain_lets_a_receive_in_flight_land_then_holds_it_until_it_ends(mixed):
     sched = scheduler(mixed, pages=100)
-    seq = receive(sched, ready=False)  # admitted: blocks allocated, the transfer in flight
+    seq = receive(
+        sched, ready=False
+    )  # admitted: blocks allocated, the transfer in flight
     engine = _engine(sched)
 
-    assert _close(engine)["drained"] is False, "the transfer writes into the request's blocks"
+    assert (
+        _close(engine)["drained"] is False
+    ), "the transfer writes into the request's blocks"
     sched.finished_recving_kv_req_ids.append(str(seq.id))  # the receive landed
     assert _drained(engine), "it has produced no token: held like any waiting request"
 
@@ -305,7 +321,9 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert mgr._draining and (DRAIN_CMD, "open") not in sent, "the outer drain is untouched"
+        assert (
+            mgr._draining and (DRAIN_CMD, "open") not in sent
+        ), "the outer drain is untouched"
 
     assert sent[-1] == (DRAIN_CMD, "open")
 
@@ -354,9 +372,12 @@ def test_a_weight_sync_session_can_drain_first(monkeypatch):
         yield
 
     engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
-    engine.core_mgr = SimpleNamespace(drained=drained, weight_sync_session=weight_sync_session)
+    engine.core_mgr = SimpleNamespace(
+        drained=drained, weight_sync_session=weight_sync_session
+    )
     monkeypatch.setattr(
-        "atom.rollout.async_engine._abort_weight_sync", lambda *a, **k: events.append(("abort",))
+        "atom.rollout.async_engine._abort_weight_sync",
+        lambda *a, **k: events.append(("abort",)),
     )
 
     with engine.weight_sync_session(drain_timeout=30.0):

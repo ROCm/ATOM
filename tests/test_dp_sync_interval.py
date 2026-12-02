@@ -83,7 +83,9 @@ def _drain_methods(scope):
     """The repository's own drain: ``EngineCore.begin_drain`` and the reply of ``EngineUtilityHandler`` to ``DRAIN_CMD``."""
     scope["DRAIN_CMD"] = "drain"
     methods = _class_methods(scope, "EngineCore", {"begin_drain"})
-    handler = _class_methods(scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE)
+    handler = _class_methods(
+        scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE
+    )
     return {**methods, "_handle_drain": handler["_handle_drain"]}
 
 
@@ -154,9 +156,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         for name, method in {**_loop_methods(scope), **_drain_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
         # what the manager's command does on this rank: the handler's reply to ``{"action": action}``
-        engine.drain = lambda action=None, e=engine: e._handle_drain(
-            {"action": action}
-        )
+        engine.drain = lambda action=None, e=engine: e._handle_drain({"action": action})
         engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
         engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
@@ -340,7 +340,9 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
 
 
 @pytest.mark.parametrize("interval", [1, 8])
-def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(interval):
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
     """A drain that reaches every rank through the loop's command gate (the repository's own ``begin_drain`` and
     drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
     always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
@@ -369,15 +371,20 @@ def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(i
     engines, failures = _run([interval] * 4, work, commands)
 
     assert not failures
-    assert all(e.admission == ["close", "open"] for e in engines), "closed, then reopened"
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "closed, then reopened"
     assert all(
         sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
     ), "both commands went through the gate"
     assert all(
-        drained == (tick >= busy_until[rank]) for rank, (tick, drained) in probes.items()
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
     ), probes
     assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
-    steps = [[t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
     assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
     assert any(kind == "dummy" for kind, _ in engines[1].events)
     assert not any(e._generation_paused for e in engines), "no rank was held"
