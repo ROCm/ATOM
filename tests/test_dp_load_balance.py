@@ -72,6 +72,8 @@ def _make_mgr(
     mgr._rank_reqs = [0] * n_ranks
     mgr._rank_tokens = [0] * n_ranks
     mgr._seq_load = {}
+    mgr._rank_ctx = [0] * n_ranks
+    mgr._seq_ctx = {}
     mgr._seq_id_to_callback = {}
     mgr._prefix_router = None
     mgr._lb_lock = Lock()
@@ -230,6 +232,7 @@ def test_affinity_routes_across_global_ranks_on_multinode_coordinator():
     mgr.global_engine_count = 4
     mgr._rank_reqs = [0, 0, 0, 0]
     mgr._rank_tokens = [1000, 1000, 1000, 0]
+    mgr._rank_ctx = [0, 0, 0, 0]
     mgr._rank_routed_total = [0, 0, 0, 0]
 
     rank = _route(mgr, [_FakeSeq("new", 100, dp_session_id="global-session")])[0]
@@ -362,6 +365,33 @@ def test_first_output_releases_prefill_tokens_but_not_request_count():
 
     mgr._release_seq(seq.id)
     assert mgr._rank_reqs == [0, 0]
+
+
+def test_inflight_context_is_held_until_the_request_finishes():
+    mgr = _make_mgr(2, strategy="least_tokens")
+    a = _FakeSeq("a", num_prompt_tokens=50_000)
+    b = _FakeSeq("b", num_prompt_tokens=7_000)
+    _route(mgr, [a, b])
+    ra, rb = mgr._seq_load["a"][0], mgr._seq_load["b"][0]
+    expect = [0, 0]
+    expect[ra] += 50_000
+    expect[rb] += 7_000
+    assert mgr._rank_ctx == expect
+    stats = mgr.get_dp_router_statistics()
+    assert stats["inflight_context_tokens_per_rank"] == expect
+
+    # The prefill completing releases the prefill debt, not the context the
+    # request keeps decoding against.
+    mgr._mark_seq_prefill_complete("a")
+    assert mgr._rank_tokens[ra] == expect[ra] - 50_000
+    assert mgr._rank_ctx == expect
+
+    mgr._release_seq("a")
+    mgr._release_seq("a")  # idempotent
+    expect[ra] -= 50_000
+    assert mgr._rank_ctx == expect
+    mgr._release_seq("b")
+    assert mgr._rank_ctx == [0, 0] and mgr._seq_ctx == {}
 
 
 def test_burst_does_not_dogpile_one_rank():

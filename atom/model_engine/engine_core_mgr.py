@@ -477,9 +477,16 @@ class CoreManager:
         # completion/release runs on the per-rank output threads.
         self._rank_reqs = [0] * self.global_engine_count
         self._rank_tokens = [0] * self.global_engine_count
+        # In-flight context per rank: the prompt tokens of each charged request,
+        # held for its whole life (a rank's decode step grows with the context its
+        # requests attend to, not only with their count). Released with the
+        # request count; read by decode-cost placement and router statistics.
+        self._rank_ctx = [0] * self.global_engine_count
         # seq_id -> (dp_rank, req_cost, tok_cost) so release subtracts exactly
         # what dispatch added, and only for ranks that were actually charged.
         self._seq_load = {}
+        # seq_id -> (dp_rank, context tokens) charged to _rank_ctx.
+        self._seq_ctx = {}
         self._lb_lock = Lock()
         # --- Backpressure (lazy) DP dispatch --------------------------------
         # ATOM_DP_DISPATCH_DEPTH > 0 holds load-balanced seqs in _bp_pending and
@@ -1838,6 +1845,7 @@ class CoreManager:
                 "requests_per_rank": list(self._rank_routed_total),
                 "inflight_requests_per_rank": list(self._rank_reqs),
                 "queued_prefill_tokens_per_rank": list(self._rank_tokens),
+                "inflight_context_tokens_per_rank": list(self._rank_ctx),
                 "session_count_per_rank": sessions_per_rank,
             }
             if self._prefix_router is not None:
@@ -1859,6 +1867,9 @@ class CoreManager:
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
+        if seq.id not in self._seq_ctx:
+            self._rank_ctx[dp_rank] += prompt_tokens
+            self._seq_ctx[seq.id] = (dp_rank, prompt_tokens)
 
     def _deliver_terminal_output(self, seq) -> bool:
         """Give an online client the terminal output for a seq that never streamed.
@@ -1930,6 +1941,9 @@ class CoreManager:
         dp_rank, req_cost, tok_cost = entry
         self._rank_reqs[dp_rank] -= req_cost
         self._rank_tokens[dp_rank] -= tok_cost
+        ctx = self._seq_ctx.pop(seq_id, None)
+        if ctx is not None:
+            self._rank_ctx[ctx[0]] -= ctx[1]
 
     def _release_seq(self, seq_id) -> None:
         """Release a seq's prefix-router state, then its per-rank charge."""
@@ -2016,7 +2030,9 @@ class CoreManager:
             self._rank_rotation_cursor = 0
             self._rank_reqs[:] = [0] * self._routable_engine_count
             self._rank_tokens[:] = [0] * self._routable_engine_count
+            self._rank_ctx[:] = [0] * self._routable_engine_count
             self._seq_load.clear()
+            self._seq_ctx.clear()
             self._get_dp_policy().reset()
             # Clear dormant session bookkeeping too, including after a policy
             # replacement; the public reset applies to all routing state.

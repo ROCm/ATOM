@@ -181,6 +181,8 @@ class TestShareCacheRouting:
         mgr.local_engine_count = mgr.global_engine_count = 2
         mgr._rank_tokens = [0, 0]
         mgr._seq_load = {}
+        mgr._rank_ctx = [0, 0]
+        mgr._seq_ctx = {}
         mgr._lb_lock = Lock()
         mgr._backlog = BacklogLedger(2)
         mgr._dp_session_affinity_enabled = False
