@@ -35,6 +35,11 @@ pub struct MoriioPeerPool {
     pub notify_port: u16,
     /// Node hosts in pod order: `hosts[i]` owns ranks `i*L .. (i+1)*L`.
     pub hosts: Vec<String>,
+    /// Whether the entries describe the pool's nodes (`dp_size_local` or
+    /// `dp_start_rank` given, or several entries). A legacy single entry
+    /// (ROCm/ATOM#3593 form) does not, so the router leaves `remote_hosts` to
+    /// the worker's serve config (`fill_remote_pod_from_config`).
+    pub explicit_pods: bool,
 }
 
 impl MoriioPeerPool {
@@ -183,7 +188,12 @@ fn assemble(url: &str, entries: &[&VllmMoriioPeer]) -> Result<MoriioPeerPool, St
             "MoRI-IO peer {url}: each node of a DP pool needs a distinct host"
         ));
     }
+    let explicit_pods = entries.len() > 1
+        || entries
+            .iter()
+            .any(|peer| peer.dp_size_local.is_some() || peer.dp_start_rank.is_some());
     Ok(MoriioPeerPool {
+        explicit_pods,
         url: url.to_string(),
         tp_size: first.tp_size,
         pp_size: first.pp_size.unwrap_or(1),
