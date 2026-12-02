@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Resource reading adapted from ATOM atom/mono/runtime/compile.py (MIT,
 # Copyright (C) 2026 Advanced Micro Devices, Inc.).
 """Compile a launcher without launching, trace its hand-offs, read its resources.
@@ -32,6 +33,8 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 from atom.mono.runtime import srcloc
+from atom.mono.runtime.compile import _code_object
+from atom.process_env import scoped_env
 
 from ..plan.check import check, check_memory
 from ..plan.program import Program
@@ -47,9 +50,6 @@ _RESOURCE_KEYS = {
     "sgpr_spill": b".sgpr_spill_count",
 }
 _OPTIONAL = ("vgpr_spill", "sgpr_spill", "agpr")
-# the opening quote of the gpu.object's ELF string: after ``bin =``, or after
-# its kernel metadata where FlyDSL records it, bare
-_BIN = re.compile(r'"(?=\\7FELF)')
 
 
 class ResourceError(Exception):
@@ -126,20 +126,6 @@ def _keyed_env(name: str) -> bool:
     )
 
 
-@contextmanager
-def _env(**values):
-    before = {k: os.environ.get(k) for k in values}
-    os.environ.update({k: str(v) for k, v in values.items()})
-    try:
-        yield
-    finally:
-        for k, v in before.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 _SERVING = ContextVar("dsv41hi_serving", default=False)
 
 
@@ -164,7 +150,7 @@ def compile_traced(launcher, program: Program) -> Record | None:
     serve = _SERVING.get()
     with (
         nullcontext() if serve else recording() as rec,
-        _env(COMPILE_ONLY=1, ARCH=arch, FLYDSL_GPU_ARCH=arch),
+        scoped_env(COMPILE_ONLY="1", ARCH=arch, FLYDSL_GPU_ARCH=arch),
         # (the source locations one frame deep; serving: none, unless debug info is on)
         srcloc.unlocated() if serve else srcloc.scoped(),
     ):
@@ -331,27 +317,6 @@ def gate(
         problems.append(f"HIP admits {blocks} x {cus} CUs < the grid of {grid} CTAs")
     if problems:
         raise ResourceError("; ".join(problems))
-
-
-def _code_object(module_text: str) -> bytes:
-    """The gpu.binary's ELF from the module text (its object's string,
-    MLIR-escaped)."""
-    m = _BIN.search(module_text)
-    if m is None:
-        raise RuntimeError("no gpu.binary in the compiled module")
-    out, i = bytearray(), m.end()
-    while module_text[i] != '"':
-        ch = module_text[i]
-        if ch != "\\":
-            out.append(ord(ch))
-            i += 1
-        elif module_text[i + 1] in '\\"':
-            out.append(ord(module_text[i + 1]))
-            i += 2
-        else:
-            out.append(int(module_text[i + 1 : i + 3], 16))
-            i += 3
-    return bytes(out)
 
 
 def _note_uint(elf: bytes, key: bytes, optional: bool = False):

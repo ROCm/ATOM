@@ -63,6 +63,29 @@ def pd_transfer_config(kv_transfer_config: dict | None) -> dict | None:
     return cfg if name in PD_TRANSFER_BACKENDS else None
 
 
+def requested_state_transfer_slots(connector: dict) -> int:
+    """A connector entry's validated ``state_transfer_slots``, 0 when unset."""
+    slots = connector.get("state_transfer_slots", 0)
+    if isinstance(slots, bool) or not isinstance(slots, int) or slots < 0:
+        raise ValueError(
+            f"state_transfer_slots must be a non-negative integer, got {slots!r}"
+        )
+    return slots
+
+
+def warn_unsized_state_transfer_slots(kv_transfer_config: dict | None, sized: int):
+    """Warn when `state_transfer_slots` is set anywhere but sized no slots."""
+    cfg = kv_transfer_config or {}
+    subs = [cfg, *(sub or {} for sub in cfg.get("connectors") or ())]
+    requested = max(requested_state_transfer_slots(sub) for sub in subs)
+    if requested and not sized:
+        logger.warning(
+            "state_transfer_slots=%d is ignored: only a MoRIIO producer that is "
+            "the only connector, serving a KDA/GDN model, uses it",
+            requested,
+        )
+
+
 class KVConnectorFactory:
     """Registry + factory for KV connector backends.
 
@@ -116,6 +139,10 @@ class KVConnectorFactory:
     # "module:function" taking the leaf's `kv_transfer_config`. Absent means 1.
     _chunk_tokens: ClassVar[dict[str, str]] = {}
     _lowers_hbm_hit_to_chunk: ClassVar[dict[str, bool]] = {}
+    # A backend that provides the paged pool and shares it across DP ranks:
+    # "module:function" taking the leaf's `kv_transfer_config`, returning what
+    # routing may count on (`pool_sharing`).
+    _shares_pool: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -138,6 +165,7 @@ class KVConnectorFactory:
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
+        shares_pool: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -168,6 +196,10 @@ class KVConnectorFactory:
                 head runs their layout declares, or whole.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
+            shares_pool: ``"module:function"`` for a backend that provides the
+                paged pool and shares it across DP ranks, returning from the
+                leaf's ``kv_transfer_config`` what routing may count on
+                (`pool_sharing`).
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -205,6 +237,8 @@ class KVConnectorFactory:
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
         if chunk_tokens:
             cls._chunk_tokens[name] = chunk_tokens
+        if shares_pool:
+            cls._shares_pool[name] = shares_pool
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -225,6 +259,25 @@ class KVConnectorFactory:
                 f"{path} has unknown KV connector {value!r}; available: {available}"
             )
         return canonical
+
+    @classmethod
+    def pool_sharing(cls, config: Any) -> dict[str, Any] | None:
+        """What a configured pool-providing backend offers DP routing, or None.
+
+        ``{"loads": bool, "session_migrate_margin": float | None}``: whether a
+        rank copies a prefix it lacks from another rank's pool, and how crowded
+        a rank may get before a session moves off it. From the registry and
+        ``config`` alone; nothing is built.
+        """
+        for name, sub in cls.leaf_connectors(config) or ():
+            target = cls._shares_pool.get(name)
+            if target is None:
+                continue
+            module, attr = target.split(":", 1)
+            return getattr(importlib.import_module(module), attr)(
+                sub.kv_transfer_config
+            )
+        return None
 
     @classmethod
     def is_offload_backend(cls, name: str) -> bool:
@@ -281,6 +334,7 @@ class KVConnectorFactory:
         tier = shared = False
         chunk_tokens = 1
         lowers_hbm_hit_to_chunk = False
+        loading: set[str] = set()
         for name, sub in cls.leaf_connectors(config) or ():
             role = (getattr(sub, "kv_transfer_config", None) or {}).get(
                 "kv_role", "offload"
@@ -305,6 +359,7 @@ class KVConnectorFactory:
                                 "distinct master/metadata pairs"
                             )
                 tier = True
+                loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
                 lowers_hbm_hit_to_chunk |= cls._lowers_hbm_hit_to_chunk.get(name, False)
                 hook = cls._chunk_tokens.get(name)
@@ -320,6 +375,7 @@ class KVConnectorFactory:
             min_load_tokens=config.offload_min_load_tokens,
             load_chunk_tokens=chunk_tokens,
             lowers_hbm_hit_to_chunk=lowers_hbm_hit_to_chunk,
+            loading_tiers=frozenset(loading),
         )
 
     @classmethod
@@ -493,11 +549,22 @@ class KVConnectorFactory:
         # An unparsable `multi` (None) reserves nothing: building it raises
         # before any buffer is allocated.
         for name, leaf_config in cls.leaf_connectors(config) or ():
-            entry = cls._registry[name]
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(name, leaf_config)
             total += klass.kv_budget_reserve_bytes(leaf_config)
         return total
+
+    @classmethod
+    def _worker_class(cls, name: str, config: Any) -> type:
+        """The worker connector class backend *name* builds for *config*."""
+        entry = cls._registry[name]
+        mod = importlib.import_module(entry["worker_module"])
+        if name == "mooncake":
+            from atom.kv_transfer.disaggregation.mooncake import send_process
+
+            # ATOM_PD_SEND_PROCESS: a producer stage sends from its own process.
+            if send_process.send_process_enabled(config):
+                return send_process.stage_class()
+        return getattr(mod, entry["worker_class"])
 
     @classmethod
     def create_connector(
@@ -524,8 +591,7 @@ class KVConnectorFactory:
         entry = cls._registry[backend_name]
 
         if role == "worker":
-            mod = importlib.import_module(entry["worker_module"])
-            klass = getattr(mod, entry["worker_class"])
+            klass = cls._worker_class(backend_name, config)
         elif role == "scheduler":
             mod = importlib.import_module(entry["scheduler_module"])
             klass = getattr(mod, entry["scheduler_class"])
@@ -582,3 +648,8 @@ KVConnectorFactory.register(
 # Registration is explicit after the factory exists; importing an offload
 # value type does not recursively import this factory.
 register_backends(KVConnectorFactory)
+
+# Connectors that provide the paged pool itself (atom/kv_transfer/pool).
+from atom.kv_transfer.pool import register_backends as _register_pool
+
+_register_pool(KVConnectorFactory)

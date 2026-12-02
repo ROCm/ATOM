@@ -7,7 +7,8 @@ import logging
 from copy import copy
 
 import torch
-from aiter.dist.parallel_state import get_tp_group
+import torch.distributed as dist
+from aiter.dist.parallel_state import get_dp_group, get_tp_group
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
@@ -22,6 +23,7 @@ from atom.model_ops.deepseek_v41.draft_block import DraftStep, draft_step, rotat
 from atom.model_ops.deepseek_v41.dspark import (
     DraftSrcBuffers,
     build_block_state,
+    build_peer_block_state,
     draft_attention,
     draft_attention_fp8,
     draft_src_indices,
@@ -31,13 +33,16 @@ from atom.model_ops.deepseek_v41.dspark import (
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
+from atom.model_ops.dp_vocab_shard_pad import shard_gemm_pad
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_argmax_tp,
     markov_weights_unsupported,
 )
+from atom.model_ops.embed_head import VocabParallelEmbedding, masked_embedding
 from atom.model_ops.layernorm import RMSNorm, rmsnorm2d_fwd_
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.moe import FusedMoE
+from atom.model_ops.peer_embedding import PeerEmbedding, shared_peer_embedding
 from atom.models.deepseek_v4 import make_v4_quant_config
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -45,6 +50,7 @@ from atom.models.deepseek_v4_dspark import (
     _DSparkInner,
 )
 from atom.models.dspark_draft import DSparkDraftModel, VocabShard
+from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
 
@@ -206,6 +212,36 @@ class DraftBlock(Block):
             )
 
 
+def _markov_pick_block(markov, base_logits, anchor_ids, vocab_start, group):
+    """The greedy block picked position by position off a vocab shard:
+    `dspark_markov_argmax_tp` over ``group`` on this rank's ``base_logits``
+    ``[B, T, V / n]`` (its vocab from ``vocab_start``) -> the ids ``[B, T]``
+    and the ``W1[x_{k-1}]`` rows ``[B, T, r]`` each position read, which the
+    confidence head takes. The TP and DP shards of the block both pick here."""
+    B, T, _ = base_logits.shape
+    use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+    # Position k's id lands in column k and is position k + 1's previous
+    # id; position 0 reads the anchors where they are, not a copy of them.
+    out_ids = anchor_ids.new_empty(B, T)
+    # Each step writes its W1[x] rows into its column of this block, so
+    # the confidence head reads them without a stack.
+    markov_w1 = markov.markov_w1.weight
+    markov_embeds = markov_w1.new_empty(B, T, markov_w1.shape[1])
+    for k in range(T):
+        dspark_markov_argmax_tp(
+            base_logits[:, k],
+            anchor_ids if k == 0 else out_ids[:, k - 1],
+            markov_w1,
+            markov.markov_w2.weight,
+            out_ids[:, k],
+            vocab_start,
+            group,
+            use_custom=use_custom,
+            embed_out=markov_embeds[:, k],
+        )
+    return out_ids, markov_embeds
+
+
 class DeepseekV41DSpark(DSparkDraftModel):
     # Same checkpoint and the same layer types as the backbone, so its rules are
     # referenced rather than restated and the two cannot drift apart. The rule
@@ -281,6 +317,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             args.qk_rope_head_dim, capacity + self.block_size, base=args.rope_theta
         )
         self.embed = self.head = None
+        self._unbind_embedding()
 
     @property
     def model(self):
@@ -309,6 +346,61 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
     def share_with_target(self, target_base, loaded=None):
         self.embed, self.head = target_base.embed, target_base.head
+        self._unbind_embedding()
+
+    def _unbind_embedding(self) -> None:
+        self._embedding_bound = False
+        self._embed_peer: PeerEmbedding | None = None
+        self._noise_row: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def _bind_embedding(self) -> None:
+        """Where the draft reads the shared embedding's rows, and the noise
+        row, resolved once on the first draft step outside a graph capture
+        (a warmup forward), as `LazyRunner` binds mono.
+
+        A vocab-parallel bf16 table is read from its owner ranks' shards
+        (`shared_peer_embedding`, the mapping mono's draft also reads):
+        the anchors in `build_peer_block_state`, no lookup and no all-reduce.
+        The noise row is one fixed row every draft path reuses (this block,
+        hi's, mono's without the peer read); it is never taken through the
+        custom all-reduce, which returns zeros during a graph warmup.
+        """
+        if self._embedding_bound:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "V4.1 DSpark binds its embedding on an eager draft step, "
+                "not under graph capture"
+            )
+        embed = self.embed
+        sharded = isinstance(embed, VocabParallelEmbedding) and embed.tp_size > 1
+        if sharded and embed.weight.dtype == torch.bfloat16:
+            try:
+                self._embed_peer = shared_peer_embedding(
+                    embed, get_tp_group().cpu_group
+                )
+            except MonoUnsupported as why:
+                logger.warning("V4.1 DSpark: peer embedding off: %s", why)
+        ids = torch.full(
+            (1,),
+            self.config.dspark_noise_token_id,
+            dtype=torch.long,
+            device=embed.weight.device,
+        )
+        if self._embed_peer is not None:
+            row = self._embed_peer(
+                ids, embed.weight.new_empty(1, embed.weight.shape[1])
+            )
+        elif sharded:
+            row = masked_embedding(
+                ids, embed.weight, embed.vocab_start_idx, embed.vocab_end_idx
+            )
+            dist.all_reduce(row, group=get_tp_group().device_group)
+        else:
+            row = embed(ids)
+        self._noise_row = row.flatten()
+        self._embedding_bound = True
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
@@ -323,10 +415,11 @@ class DeepseekV41DSpark(DSparkDraftModel):
     def _target_layer_input(inputs, block):
         # Settled, because a pre-hook runs before the fold: the block ahead of
         # this one leaves its FFN post owed, and `residual` is by definition
-        # the value before it. The block pays the same post again into its own
-        # pre, which is the one seam where the draft costs the target a kernel.
-        residual = inputs[0].settle().residual
-        return residual.mean(dim=-2).reshape(-1, residual.shape[-1])
+        # the value before it. The block still pays that post into its own pre;
+        # the tap reads it with the mean (`stream_mean`), in one launch where
+        # `post_reduce_supported` holds, without writing the settled residual.
+        state = inputs[0]
+        return state.stream_mean().reshape(-1, state.residual.shape[-1])
 
     def project_context(self, taps):
         """`main_norm(main_proj(concat(taps)))` as `[1, N, hidden]`."""
@@ -587,27 +680,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
             self._context_ids = ids
         return ids
 
-    def _noise_embedding(self):
-        """The noise token's embedding row, embedded once and kept.
-
-        Every draft column past the anchor carries `dspark_noise_token_id`, and
-        the embedding is a TP all-reduce: embedding it per step per column put
-        `width` identical rows through the collective for no reason. The table
-        is fixed once the checkpoint is loaded, so the row is too -- resolved on
-        the first drafting step rather than at construction, which is when the
-        shared target embedding has actually been attached.
-        """
-        row = self.__dict__.get("_noise_row")
-        if row is None:
-            ids = torch.full(
-                (1,),
-                self.config.dspark_noise_token_id,
-                dtype=torch.long,
-                device=self.embed.weight.device,
-            )
-            row = self.embed(ids).flatten()
-            self._noise_row = row
-        return row
+    def _noise_embedding(self) -> torch.Tensor:
+        """The noise token's embedding row (`_bind_embedding`)."""
+        self._bind_embedding()
+        return self._noise_row
 
     def block_backbone(self, input_ids, positions, num_draft):
         from atom.utils.forward_context import get_forward_context
@@ -692,19 +768,17 @@ class DeepseekV41DSpark(DSparkDraftModel):
         width = self.block_size if num_draft is None else num_draft
         if not 1 <= width <= self.block_size:
             raise ValueError("Draft width must fit the published DSpark block")
-        # Only the anchors are embedded: every other column of the block is the
-        # same noise token, whose row never changes, so it is embedded once and
-        # kept. That takes `width` out of the embedding's TP all-reduce, and
-        # the block state is then written straight out rather than broadcast
-        # and copied. See `build_block_state`.
-        state = SinglePassHCState(
-            *build_block_state(
-                self.embed(anchor_ids),
-                self._noise_embedding(),
-                width,
-                self.config.hc_mult,
+        # Every column past the anchor is the same noise token, whose row is
+        # kept (`_bind_embedding`); only the anchors are read per step.
+        noise = self._noise_embedding()
+        hc_mult = self.config.hc_mult
+        if self._embed_peer is not None:
+            block = build_peer_block_state(
+                self._embed_peer, anchor_ids.reshape(-1), noise, width, hc_mult
             )
-        )
+        else:
+            block = build_block_state(self.embed(anchor_ids), noise, width, hc_mult)
+        state = SinglePassHCState(*block)
         if step is None:
             step = draft_step(context_positions, anchors, width, self.window_size)
         for layer in self.mtp:
@@ -736,6 +810,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
             return self._head_and_sample_q(*out, anchor_ids)
         if self._sharded_markov_sample():
             return self._head_and_sample_sharded(*out, anchor_ids)
+        pad = self._dp_markov_sample_pad(*out, anchor_ids)
+        if pad is not None:
+            return self._head_and_sample_dp(*out, anchor_ids, pad)
         return self._head_and_sample(*out, anchor_ids)
 
     def _head_and_sample_q(self, normed, hc_hidden, anchor_ids):
@@ -764,6 +841,15 @@ class DeepseekV41DSpark(DSparkDraftModel):
         confidence = self.mtp[-1].confidence_head(hc_hidden, markov.markov_w1(prev_ids))
         return out_ids, confidence
 
+    def _fused_markov(self) -> bool:
+        """Whether the greedy block picks through the fused Markov op, the one
+        whose pick over a vocab shard is exact (`dspark_markov_argmax_tp`)."""
+        markov = self.mtp[-1].markov_head
+        return markov.fused_sample and (
+            markov_weights_unsupported(markov.markov_w1.weight, markov.markov_w2.weight)
+            is None
+        )
+
     def _sharded_markov_sample(self) -> bool:
         """Whether the block is sampled off this rank's vocab shard.
 
@@ -773,17 +859,74 @@ class DeepseekV41DSpark(DSparkDraftModel):
         instead: T small gathers in place of one of the whole vocab.
         """
         head = self.head
-        markov = self.mtp[-1].markov_head
         return (
             head is not None
             and head.tp_size > 1
             and head.bias is None
-            and markov.fused_sample
-            and markov_weights_unsupported(
-                markov.markov_w1.weight, markov.markov_w2.weight
-            )
-            is None
+            and self._fused_markov()
         )
+
+    def _dp_markov_sample_pad(self, normed, hc_hidden, anchor_ids) -> "int | None":
+        """The GEMM row pad of the DP-vocab-sharded greedy block, or None to
+        keep the replicated head.
+
+        Pure DP (TP1) replicates the LM head, so every rank's draft reads the
+        whole ``[V, dim]`` table for a few rows. ``ATOM_DP_DRAFT_ARGMAX``
+        shards that read over DP for ``ParallelLMHead.compute_argmax_token``,
+        which the DSpark block never calls -- its pick adds the Markov bias
+        first. This is the block's form of it (`_head_and_sample_dp`), under
+        the head's own gate (`_can_use_dp_sharded_argmax`): a pure-DP,
+        DP-uniform draft of at most ``ATOM_DP_DRAFT_ARGMAX_MAX_ROWS`` rows.
+        Every term is DP-agreed, so all ranks take the same branch.
+
+        The pad is `shard_gemm_pad`'s: measured, not assumed, so a shape whose
+        sharded GEMM it cannot make bit-identical to the replicated one stays
+        replicated, and the drafts are the replicated head's on every shape.
+        """
+        from atom.utils.forward_context import get_forward_context
+
+        head = self.head
+        if head is None or head.bias is not None or not self._fused_markov():
+            return None
+        if not head._can_use_dp_sharded_argmax(get_forward_context().context):
+            return None
+        # The anchors ride the hidden gather as one extra row.
+        if not head.payload_fits_row(normed, anchor_ids):
+            return None
+        dp = get_dp_group()
+        return shard_gemm_pad(
+            head, normed.shape[0], dp.rank_in_group, dp.world_size, dp.cpu_group
+        )
+
+    def _head_and_sample_dp(self, normed, hc_hidden, anchor_ids, pad: int):
+        """``_head_and_sample`` with the LM head's vocab sharded over DP; the
+        same ids and confidences.
+
+        One all-gather brings every rank's ``[B * T, dim]`` rows and anchors;
+        each rank projects all of them onto its ``V / dp`` slice (``pad`` zero
+        rows appended, see `shard_gemm_pad`) -- both the head's
+        `_dp_gathered_shard_logits` -- and the block is picked over the DP
+        group (`_markov_pick_block`), which exchanges only ``[dp * B, 2]`` per
+        position. Each rank keeps its rows.
+        """
+        B, T, _ = hc_hidden.shape
+        head, last = self.head, self.mtp[-1]
+        dp = get_dp_group()
+        world, rank = dp.world_size, dp.rank_in_group
+        vshard = head.num_embeddings // world
+        base_logits, anchors = head._dp_gathered_shard_logits(
+            normed, dp, pad=pad, payload=anchor_ids
+        )
+        out_ids, markov_embeds = _markov_pick_block(
+            last.markov_head,
+            base_logits.view(world * B, T, vshard),
+            anchors.reshape(world * B),
+            rank * vshard,
+            dp,
+        )
+        own = slice(rank * B, (rank + 1) * B)
+        confidence = last.confidence_head(hc_hidden, markov_embeds[own])
+        return out_ids[own], confidence
 
     def _head_and_sample_sharded(self, normed, hc_hidden, anchor_ids):
         """``_head_and_sample`` with the LM head left sharded (see
@@ -791,26 +934,12 @@ class DeepseekV41DSpark(DSparkDraftModel):
         B, T, _ = hc_hidden.shape
         head, last = self.head, self.mtp[-1]
         base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B, T, V/tp]
-        tp_group = get_tp_group()
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        # Position k's id lands in column k and is position k + 1's previous
-        # id; position 0 reads the anchors where they are, not a copy of them.
-        out_ids = anchor_ids.new_empty(B, T)
-        # Each step writes its W1[x] rows into its column of this block, so
-        # the confidence head reads them without a stack.
-        markov_w1 = last.markov_head.markov_w1.weight
-        markov_embeds = markov_w1.new_empty(B, T, markov_w1.shape[1])
-        for k in range(T):
-            dspark_markov_argmax_tp(
-                base_logits[:, k],
-                anchor_ids if k == 0 else out_ids[:, k - 1],
-                last.markov_head.markov_w1.weight,
-                last.markov_head.markov_w2.weight,
-                out_ids[:, k],
-                head.vocab_start_idx,
-                tp_group,
-                use_custom=use_custom,
-                embed_out=markov_embeds[:, k],
-            )
+        out_ids, markov_embeds = _markov_pick_block(
+            last.markov_head,
+            base_logits,
+            anchor_ids,
+            head.vocab_start_idx,
+            get_tp_group(),
+        )
         confidence = last.confidence_head(hc_hidden, markov_embeds)
         return out_ids, confidence

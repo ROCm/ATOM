@@ -6,6 +6,7 @@ one case that needed a Triton kernel is `test_draft_attention.py`.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,12 +23,133 @@ def _rope():
     return RotaryEmbedding
 
 
-def _draft_model():
+def _draft_module():
     """The draft model builds ATOM layers, which reach AITER."""
     pytest.importorskip("aiter", reason="the draft model builds AITER-backed layers")
-    from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
+    from atom.models.deepseek_v41 import dspark
 
-    return DeepseekV41DSpark
+    return dspark
+
+
+def _draft_model():
+    return _draft_module().DeepseekV41DSpark
+
+
+def _draft_sharing(embed, noise_token_id=2):
+    model = _draft_model()
+    draft = model.__new__(model)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(dspark_noise_token_id=noise_token_id)
+    draft.share_with_target(SimpleNamespace(embed=embed, head=torch.nn.Identity()))
+    return draft
+
+
+def _sharded_embedding(fill, dtype):
+    """A rank's `VocabParallelEmbedding` (rows 2 and 3 of 4 over TP 2) whose
+    module forward -- the custom all-reduce -- must never run."""
+    from atom.model_ops.embed_head import VocabParallelEmbedding
+
+    embed = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
+    torch.nn.Module.__init__(embed)
+    embed.tp_rank, embed.tp_size = 1, 2
+    embed.vocab_start_idx, embed.vocab_end_idx = 2, 4
+    embed.weight = torch.nn.Parameter(
+        torch.full((2, 8), fill, dtype=dtype), requires_grad=False
+    )
+    embed.forward = Mock(side_effect=AssertionError("custom all-reduce"))
+    return embed
+
+
+def test_noise_row_binds_once_and_rebinds_with_a_new_target(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    embed = torch.nn.Embedding.from_pretrained(torch.full((4, 8), 3.0))
+    forward = Mock(wraps=embed.forward)
+    monkeypatch.setattr(embed, "forward", forward)
+    draft = _draft_sharing(embed)
+
+    row = draft._noise_embedding()
+    torch.testing.assert_close(row, torch.full((8,), 3.0))
+    assert not row.requires_grad
+    assert draft._noise_embedding() is row
+    forward.assert_called_once()
+    assert draft._embed_peer is None
+
+    draft.share_with_target(
+        SimpleNamespace(
+            embed=torch.nn.Embedding.from_pretrained(torch.full((4, 8), 5.0)),
+            head=torch.nn.Identity(),
+        )
+    )
+    torch.testing.assert_close(draft._noise_embedding(), torch.full((8,), 5.0))
+
+
+def test_noise_row_is_not_bound_under_graph_capture(monkeypatch):
+    capturing = [True]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    draft = _draft_sharing(torch.nn.Embedding.from_pretrained(torch.ones(4, 8)))
+    with pytest.raises(RuntimeError, match="not under graph capture"):
+        draft._noise_embedding()
+    capturing[0] = False
+    torch.testing.assert_close(draft._noise_embedding(), torch.ones(8))
+
+
+def test_sharded_noise_row_reads_the_owner_shard(monkeypatch):
+    dspark = _draft_module()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    tp = SimpleNamespace(cpu_group=object(), device_group=object())
+    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
+    embed = _sharded_embedding(4.0, torch.bfloat16)
+
+    def read(ids, out):
+        assert ids.tolist() == [3]
+        return out.fill_(7.0)
+
+    peer = Mock(side_effect=read)
+    bind = Mock(return_value=peer)
+    monkeypatch.setattr(dspark, "shared_peer_embedding", bind)
+    draft = _draft_sharing(embed, noise_token_id=3)
+
+    torch.testing.assert_close(
+        draft._noise_embedding(), torch.full((8,), 7.0, dtype=torch.bfloat16)
+    )
+    bind.assert_called_once_with(embed, tp.cpu_group)
+    assert draft._embed_peer is peer
+
+
+@pytest.mark.parametrize("refusal", ["unmapped", "fp32"])
+def test_sharded_noise_row_falls_back_to_nccl(monkeypatch, refusal):
+    dspark = _draft_module()
+    MonoUnsupported = dspark.MonoUnsupported
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    tp = SimpleNamespace(cpu_group=object(), device_group=object())
+    monkeypatch.setattr(dspark, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(
+        dspark,
+        "shared_peer_embedding",
+        Mock(side_effect=MonoUnsupported("no IPC")),
+    )
+    dtype = torch.float32 if refusal == "fp32" else torch.bfloat16
+    embed = _sharded_embedding(4.0, dtype)
+
+    def lookup(ids, weight, start, end):
+        assert (start, end) == (2, 4)
+        return weight[ids - start].clone()
+
+    reduced = []
+    monkeypatch.setattr(dspark, "masked_embedding", lookup)
+    monkeypatch.setattr(
+        dspark.dist, "all_reduce", lambda t, group: reduced.append(group)
+    )
+    draft = _draft_sharing(embed, noise_token_id=3)
+
+    torch.testing.assert_close(
+        draft._noise_embedding(), torch.full((8,), 4.0, dtype=dtype)
+    )
+    assert reduced == [tp.device_group]
+    assert draft._embed_peer is None
+    if refusal == "fp32":
+        dspark.shared_peer_embedding.assert_not_called()
 
 
 def test_block_mask_keeps_all_draft_rows_and_only_the_visible_window():
@@ -185,6 +307,7 @@ def test_the_block_head_takes_the_sampled_block_only_when_bound(bound, greedy, s
     model = SimpleNamespace(
         draft_sampling="bound" if bound else None,
         _sharded_markov_sample=lambda: sharded,
+        _dp_markov_sample_pad=lambda *a: None,
         _head_and_sample_q=lambda *a: "sampled",
         _head_and_sample_sharded=lambda *a: "greedy-sharded",
         _head_and_sample=lambda *a: "greedy",
@@ -246,3 +369,204 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         assert shape == (B, T, V) and shard is None
     prev = torch.tensor([[7, 1, 2], [8, 4, 5]])
     assert torch.equal(seen["embeds"], markov.markov_w1(prev))
+
+
+@pytest.fixture(scope="module")
+def cpu_draft():
+    """The V4.1 draft module and the LM head's, importable on the CPU lane
+    (AITER stand-ins where AITER cannot run, as in `test_dp_main_argmax`)."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            dspark=load("atom.models.deepseek_v41.dspark"),
+            embed_head=load("atom.model_ops.embed_head"),
+            forward_context=load("atom.utils.forward_context"),
+        )
+
+
+@pytest.mark.parametrize("pad", [None, 0, 8])
+def test_the_greedy_block_takes_the_dp_shard_where_a_pad_is_measured(cpu_draft, pad):
+    """TP sharding first; else the DP shard when its gate hands back a pad;
+    else the replicated head. Never the DP shard for the sampled block."""
+    cls = cpu_draft.dspark.DeepseekV41DSpark
+    model = SimpleNamespace(
+        draft_sampling=None,
+        _sharded_markov_sample=lambda: False,
+        _dp_markov_sample_pad=lambda *a: pad,
+        _head_and_sample_dp=lambda *a: ("greedy-dp", a[-1]),
+        _head_and_sample=lambda *a: "greedy",
+    )
+    got = cls.head_and_sample(model, ("normed", "hc"), "anchors", 5)
+    assert got == ("greedy" if pad is None else ("greedy-dp", pad))
+    model.draft_sampling = "bound"
+    model._head_and_sample_q = lambda *a: "sampled"
+    assert cls.head_and_sample(model, ("normed", "hc"), "anchors", 5) == "sampled"
+
+
+_GATE_OK = {
+    "head": True,
+    "bias": False,
+    "fused": True,
+    "supported": True,
+    "head_gate": True,
+    "anchors": 2,
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {},
+        {"head": False},
+        {"bias": True},
+        {"fused": False},
+        {"supported": False},
+        {"head_gate": False},
+        # 4 bf16 columns hold 8 bytes: two int32 anchors fit, three do not.
+        {"anchors": 3},
+    ],
+    ids=lambda c: ",".join(f"{k}={v}" for k, v in c.items()) or "all-pass",
+)
+def test_the_dp_gate_measures_only_where_the_block_may_shard(
+    cpu_draft, monkeypatch, case
+):
+    """`_dp_markov_sample_pad` itself: no head, a biased head, an unfused or
+    kernel-unsupported Markov pick, the head's own DP-argmax gate saying no,
+    or anchors too wide for the gather's extra row -> None, with no pad
+    measured; otherwise `shard_gemm_pad(head, rows, rank, world, cpu_group)`."""
+    dspark, eh = cpu_draft.dspark, cpu_draft.embed_head
+    cls = dspark.DeepseekV41DSpark
+    c = {**_GATE_OK, **case}
+    rows, dim = 6, 4
+    context = SimpleNamespace(name="draft-context")
+    gate_saw, measured = [], []
+
+    head = SimpleNamespace(
+        bias=torch.zeros(1) if c["bias"] else None,
+        payload_fits_row=eh.ParallelLMHead.payload_fits_row,
+        _can_use_dp_sharded_argmax=lambda ctx: gate_saw.append(ctx) or c["head_gate"],
+    )
+    markov = SimpleNamespace(
+        fused_sample=c["fused"],
+        markov_w1=SimpleNamespace(weight="w1"),
+        markov_w2=SimpleNamespace(weight="w2"),
+    )
+    model = SimpleNamespace(
+        head=head if c["head"] else None,
+        mtp=[SimpleNamespace(markov_head=markov)],
+    )
+    model._fused_markov = lambda: cls._fused_markov(model)
+    monkeypatch.setattr(
+        dspark,
+        "markov_weights_unsupported",
+        lambda w1, w2: None if c["supported"] else "unsupported",
+    )
+    monkeypatch.setattr(
+        cpu_draft.forward_context,
+        "get_forward_context",
+        lambda: SimpleNamespace(context=context),
+    )
+    group = SimpleNamespace(world_size=4, rank_in_group=3, cpu_group="cpu-group")
+    monkeypatch.setattr(dspark, "get_dp_group", lambda: group)
+
+    def shard_gemm_pad(*args):
+        measured.append(args)
+        return 24
+
+    monkeypatch.setattr(dspark, "shard_gemm_pad", shard_gemm_pad)
+    normed = torch.zeros(rows, dim, dtype=torch.bfloat16)
+    anchors = torch.zeros(c["anchors"], dtype=torch.int32)
+    got = cls._dp_markov_sample_pad(model, normed, None, anchors)
+    if not case:
+        assert got == 24
+        assert measured == [(head, rows, 3, 4, "cpu-group")]
+        assert gate_saw == [context]
+    else:
+        assert got is None and not measured
+
+
+def _markov_argmax_shard(base, prev, w1, w2, out, start, group, **kwargs):
+    """`dspark_markov_argmax_tp` in torch: this shard's (max, id), the lowest
+    rank among equal maxima."""
+    embed = w1[prev.long()]
+    logits = (
+        base.float() + embed.float() @ w2[start : start + base.shape[1]].float().t()
+    )
+    idx = logits.argmax(-1)
+    val = logits.gather(1, idx[:, None])[:, 0]
+    packed = torch.stack([val, (idx + start).float()], -1)
+    pairs = group.all_gather(packed, dim=0).view(group.world_size, -1, 2)
+    winner = pairs[:, :, 0].argmax(0)
+    out.copy_(pairs[:, :, 1].gather(0, winner[None])[0].to(out.dtype))
+    kwargs["embed_out"].copy_(embed)
+
+
+@pytest.mark.parametrize("pad", [0, 8])
+def test_the_dp_sharded_block_drafts_what_the_replicated_head_does(
+    cpu_draft, monkeypatch, pad
+):
+    """Two DP ranks with their own rows: each one's DP-sharded block (one
+    gather of rows + anchors through the head's `_dp_gathered_shard_logits`,
+    its vocab slice, the pick over both ranks) gives the ids and confidences
+    its replicated head gives. Integer weights keep every sum exact, and the
+    narrow value range makes ties common."""
+    import functools
+    import threading
+
+    from thread_all_gather import run_ranks
+
+    dspark, eh = cpu_draft.dspark, cpu_draft.embed_head
+    cls = dspark.DeepseekV41DSpark
+    world, B, T, V, r, dim = 2, 3, 4, 16, 4, 8
+    gen = torch.Generator().manual_seed(0)
+
+    def ints(*shape):
+        return torch.randint(-2, 3, shape, generator=gen).float()
+
+    markov = DSparkMarkovHead(V, r)
+    markov.fused_sample = False  # the replicated reference picks in torch
+    markov.markov_w1.weight.data = ints(V, r)
+    markov.markov_w2.weight.data = ints(V, r)
+    weight = ints(V, dim)
+    head = SimpleNamespace(
+        num_embeddings=V,
+        weight=weight,
+        get_logits=lambda x: x @ weight.t(),
+        _vocab_shard_logits=lambda x, rank, n: x
+        @ weight[rank * V // n : (rank + 1) * V // n].t(),
+    )
+    head._dp_gathered_shard_logits = functools.partial(
+        eh.ParallelLMHead._dp_gathered_shard_logits, head
+    )
+
+    def confidence(hidden, embeds):
+        return hidden.sum(-1) + embeds.sum(-1)
+
+    model = SimpleNamespace(
+        head=head, mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)]
+    )
+    model.forward_head = functools.partial(cls.forward_head, model)
+
+    inputs = [
+        (
+            ints(B * T, dim),
+            ints(B, T, dim),
+            torch.randint(0, V, (B,), generator=gen).int(),
+        )
+        for _ in range(world)
+    ]
+    local = threading.local()
+    monkeypatch.setattr(dspark, "get_dp_group", lambda: local.group)
+    monkeypatch.setattr(dspark, "dspark_markov_argmax_tp", _markov_argmax_shard)
+
+    def rank_main(rank, group):
+        local.group = group
+        return cls._head_and_sample_dp(model, *inputs[rank], pad)
+
+    got = run_ranks(world, rank_main)
+    for rank in range(world):
+        ref_ids, ref_conf = cls._head_and_sample(model, *inputs[rank])
+        ids, conf = got[rank]
+        assert torch.equal(ids, ref_ids.to(ids.dtype))
+        assert torch.equal(conf, ref_conf)
