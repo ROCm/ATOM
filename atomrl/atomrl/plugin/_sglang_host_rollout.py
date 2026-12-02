@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import logging
 from typing import Any
@@ -103,6 +104,123 @@ def _apply_output(
     return sample
 
 
+def _generate_eval(
+    framework: str,
+    args: Any,
+    rollout_id: int,
+    manager: Any,
+    base_types: Any,
+    tokenizer: Any,
+) -> Any:
+    if getattr(args, "group_rm", False):
+        raise ValueError("group reward is not supported for evaluation")
+
+    import ray
+
+    processing = importlib.import_module(f"{framework}.utils.processing_utils")
+    processor_loader = getattr(processing, "load_processor", None)
+    processor = (
+        processor_loader(
+            getattr(args, "hf_checkpoint", None) or getattr(args, "model_name", None),
+            trust_remote_code=True,
+        )
+        if processor_loader is not None
+        else None
+    )
+    dataset_type = importlib.import_module(f"{framework}.utils.data").Dataset
+    results: dict[str, dict[str, Any]] = {}
+    sample_index = 0
+
+    manager.wake_all(tags=["weights", "kv_cache"])
+    try:
+        for dataset_cfg in getattr(args, "eval_datasets", None) or []:
+            dataset = dataset_type(
+                path=dataset_cfg.path,
+                tokenizer=tokenizer,
+                processor=processor,
+                max_length=getattr(args, "eval_max_prompt_len", None),
+                prompt_key=getattr(dataset_cfg, "input_key", None),
+                label_key=getattr(dataset_cfg, "label_key", None),
+                multimodal_keys=getattr(dataset_cfg, "multimodal_keys", None),
+                metadata_key=getattr(dataset_cfg, "metadata_key", None),
+                tool_key=getattr(dataset_cfg, "tool_key", None),
+                apply_chat_template=getattr(dataset_cfg, "apply_chat_template", None),
+                apply_chat_template_kwargs=getattr(
+                    dataset_cfg, "apply_chat_template_kwargs", None
+                ),
+            )
+            samples = []
+            prompt_ids = []
+            repeat = int(getattr(dataset_cfg, "n_samples_per_eval_prompt", 1))
+            for prompt_sample in dataset.samples:
+                for _ in range(repeat):
+                    sample = copy.deepcopy(prompt_sample)
+                    sample.index = sample_index
+                    sample_index += 1
+                    inject_metadata = getattr(dataset_cfg, "inject_metadata", None)
+                    if inject_metadata is not None:
+                        sample.metadata = inject_metadata(
+                            getattr(sample, "metadata", None)
+                        )
+                    sample.custom_rm_path = getattr(dataset_cfg, "custom_rm_path", None)
+                    samples.append(sample)
+                    prompt_ids.append(_prompt_token_ids(sample, tokenizer))
+
+            max_tokens = int(dataset_cfg.max_response_len)
+            sampling_params = {
+                "max_tokens": max_tokens,
+                "temperature": dataset_cfg.temperature,
+                "top_p": dataset_cfg.top_p,
+                "top_k": dataset_cfg.top_k,
+                "logprobs": 0,
+            }
+            refs = [
+                manager.servers[index % len(manager.servers)].generate_group.remote(
+                    prompt=ids,
+                    num_generations=1,
+                    sampling_params=sampling_params.copy(),
+                )
+                for index, ids in enumerate(prompt_ids)
+            ]
+            outputs = ray.get(refs)
+            for sample, ids, grouped_output in zip(
+                samples, prompt_ids, outputs, strict=True
+            ):
+                if len(grouped_output) != 1:
+                    raise RuntimeError(
+                        "ATOM generate_group(num_generations=1) returned "
+                        f"{len(grouped_output)} outputs"
+                    )
+                _apply_output(
+                    sample,
+                    grouped_output[0],
+                    prompt_ids=ids,
+                    tokenizer=tokenizer,
+                    max_tokens=max_tokens,
+                    rollout_id=rollout_id,
+                )
+
+            async_utils = importlib.import_module(f"{framework}.utils.async_utils")
+            async_utils.run(_score_samples(framework, args, [samples]))
+            reward_key = getattr(args, "eval_reward_key", None) or getattr(
+                args, "reward_key", None
+            )
+            results[dataset_cfg.name] = {
+                "rewards": [
+                    sample.reward if not reward_key else sample.reward[reward_key]
+                    for sample in samples
+                ],
+                "truncated": [
+                    sample.status == sample.Status.TRUNCATED for sample in samples
+                ],
+                "samples": samples,
+            }
+    finally:
+        manager.sleep_all()
+
+    return base_types.RolloutFnEvalOutput(data=results)
+
+
 def generate_rollout(
     framework: str,
     args: Any,
@@ -119,11 +237,6 @@ def generate_rollout(
         )
 
     base_types = importlib.import_module(f"{framework}.rollout.base_types")
-    if evaluation:
-        return base_types.RolloutFnEvalOutput(data={})
-
-    import ray
-
     processing = importlib.import_module(f"{framework}.utils.processing_utils")
     model_path = getattr(args, "hf_checkpoint", None) or getattr(
         args, "model_name", None
@@ -134,6 +247,18 @@ def generate_rollout(
         model_path,
         trust_remote_code=True,
     )
+    if evaluation:
+        return _generate_eval(
+            framework,
+            args,
+            rollout_id,
+            manager,
+            base_types,
+            tokenizer,
+        )
+
+    import ray
+
     max_tokens = int(getattr(args, "rollout_max_response_len", 2048))
     batch_size = int(getattr(args, "rollout_batch_size", 1))
     servers = manager.servers
@@ -142,8 +267,7 @@ def generate_rollout(
 
     manager.wake_all(tags=["weights", "kv_cache"])
     try:
-        selector = rollout_id if framework == "vime" else batch_size
-        sample_groups = data_source.get_samples(selector)
+        sample_groups = data_source.get_samples(batch_size)
         results = [[] for _ in sample_groups]
         plans = []
         sample_index = 0

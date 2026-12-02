@@ -498,22 +498,106 @@ def test_miles_post_save_reloads_full_hf_checkpoint(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("framework", ("vime", "miles", "slime"))
-def test_eval_rollout_returns_framework_native_type(monkeypatch, framework):
+def test_eval_rollout_generates_and_scores_framework_samples(monkeypatch, framework):
     hooks = importlib.import_module(f"atomrl.plugin.{framework}.hooks")
-    result_type = type(f"{framework.title()}EvalOutput", (), {})
 
+    class Sample:
+        class Status:
+            PENDING = "pending"
+            COMPLETED = "completed"
+            TRUNCATED = "truncated"
+
+        def __init__(self):
+            self.prompt = "question"
+            self.tokens = [11]
+            self.response = ""
+            self.response_length = 0
+            self.rollout_log_probs = None
+            self.status = self.Status.PENDING
+            self.rollout_id = None
+            self.reward = None
+            self.index = None
+            self.metadata = {}
+
+    class RemoteMethod:
+        def remote(self, **kwargs):
+            assert kwargs["prompt"] == [11]
+            assert kwargs["num_generations"] == 1
+            return [
+                {
+                    "token_ids": [21, 22],
+                    "text": "answer",
+                    "logprobs": [-0.1, -0.2],
+                }
+            ]
+
+    manager = _FakeManager()
+    manager.max_concurrency = 1
+    manager.servers = [SimpleNamespace(generate_group=RemoteMethod())]
+    result_type = type(
+        f"{framework.title()}EvalOutput",
+        (),
+        {"__init__": lambda self, data: setattr(self, "data", data)},
+    )
     base_types = types.ModuleType(f"{framework}.rollout.base_types")
-    base_types.RolloutFnEvalOutput = lambda data: result_type()
+    base_types.RolloutFnEvalOutput = result_type
     rollout = types.ModuleType(f"{framework}.rollout")
     rollout.base_types = base_types
     package = types.ModuleType(framework)
     package.__path__ = []
     package.rollout = rollout
+    utils = types.ModuleType(f"{framework}.utils")
+    utils.__path__ = []
+    processing = types.ModuleType(f"{framework}.utils.processing_utils")
+    processing.load_tokenizer = lambda *args, **kwargs: SimpleNamespace()
+    data_module = types.ModuleType(f"{framework}.utils.data")
+    data_module.Dataset = lambda **kwargs: SimpleNamespace(samples=[Sample()])
+    reward_module = types.ModuleType(f"{framework}.rollout.rm_hub")
+
+    async def batched_async_rm(_args, samples):
+        return [{"score": 0.75}] * len(samples)
+
+    reward_module.batched_async_rm = batched_async_rm
+    async_utils = types.ModuleType(f"{framework}.utils.async_utils")
+    async_utils.run = asyncio.run
     monkeypatch.setitem(sys.modules, framework, package)
     monkeypatch.setitem(sys.modules, f"{framework}.rollout", rollout)
     monkeypatch.setitem(sys.modules, f"{framework}.rollout.base_types", base_types)
+    monkeypatch.setitem(sys.modules, f"{framework}.utils", utils)
+    monkeypatch.setitem(sys.modules, f"{framework}.utils.async_utils", async_utils)
+    monkeypatch.setitem(sys.modules, f"{framework}.utils.data", data_module)
+    monkeypatch.setitem(sys.modules, f"{framework}.utils.processing_utils", processing)
+    monkeypatch.setitem(sys.modules, f"{framework}.rollout.rm_hub", reward_module)
+    ray = types.ModuleType("ray")
+    ray.get = lambda refs: refs
+    monkeypatch.setitem(sys.modules, "ray", ray)
 
-    args = SimpleNamespace(_atomrl_atom_manager=_FakeManager())
+    dataset_cfg = SimpleNamespace(
+        name="math",
+        path="/data/eval.jsonl",
+        input_key="prompt",
+        label_key="answer",
+        metadata_key="metadata",
+        tool_key=None,
+        multimodal_keys=None,
+        apply_chat_template=False,
+        apply_chat_template_kwargs={},
+        n_samples_per_eval_prompt=1,
+        temperature=0.2,
+        top_p=0.9,
+        top_k=-1,
+        max_response_len=8,
+        inject_metadata=lambda metadata: {**metadata, "split": "eval"},
+    )
+    args = SimpleNamespace(
+        _atomrl_atom_manager=manager,
+        hf_checkpoint="/models/qwen",
+        eval_datasets=[dataset_cfg],
+        eval_max_prompt_len=128,
+        eval_reward_key="score",
+        reward_key=None,
+        group_rm=False,
+    )
     output = hooks.generate_rollout(
         args,
         rollout_id=3,
@@ -521,6 +605,13 @@ def test_eval_rollout_returns_framework_native_type(monkeypatch, framework):
         evaluation=True,
     )
     assert isinstance(output, result_type)
+    assert output.data["math"]["rewards"] == [0.75]
+    assert output.data["math"]["truncated"] == [False]
+    sample = output.data["math"]["samples"][0]
+    assert sample.response == "answer"
+    assert sample.metadata == {"split": "eval"}
+    assert manager.wake_tags == ["weights", "kv_cache"]
+    assert manager.slept
 
 
 @pytest.mark.parametrize("framework", ("vime", "miles", "slime"))
@@ -649,7 +740,13 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
     ray.get = lambda value: value
     monkeypatch.setitem(sys.modules, "ray", ray)
     samples = [Sample(101), Sample(102)] if framework == "slime" else [Sample(101)]
-    data_source = SimpleNamespace(get_samples=lambda selector: [samples])
+    selectors = []
+
+    def get_samples(selector):
+        selectors.append(selector)
+        return [samples]
+
+    data_source = SimpleNamespace(get_samples=get_samples)
 
     result = hooks.generate_rollout(args, 7, data_source, evaluation=False)
     generated = result.samples[0]
@@ -667,6 +764,7 @@ def test_training_rollout_converts_chat_samples_and_always_sleeps(
         "top_k": 17,
         "logprobs": 0,
     }
+    assert selectors == [args.rollout_batch_size]
     if framework == "slime":
         assert generated[1].status == Sample.Status.COMPLETED
         assert generated[0] is samples[0]
