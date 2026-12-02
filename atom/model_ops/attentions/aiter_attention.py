@@ -20,7 +20,6 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     make_sparse_decode_metadata,
     make_sparse_prefill_metadata,
 )
-from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.utils import CpuGpuBuffer, envs
 from atom.utils.block_convert import (
     block_table_convert_triton,
@@ -50,23 +49,19 @@ from .token_layout.slots import slot_mapping
 logger = logging.getLogger("atom")
 
 
-def _dense_decode_metadata_read(text_config, drafter) -> bool:
-    """Whether a MiniMax-M3 decode step's dense-attention metadata, `kv_indices`
-    and the FlyDSL work plan, has a reader.
+def _dense_decode_metadata_read(model_runner) -> bool:
+    """Whether a decode step's dense-attention metadata, `kv_indices` and the
+    FlyDSL work plan, has a reader.
 
-    A sparse layer reads neither: its pages come from the indexer's top-k and
-    its FlyDSL plans are its own. M3.1 has only sparse layers
-    (`every_attention_layer_sparse`); M3's original checkpoints have dense
-    layers, which read both. A DSpark drafter builds its block's metadata
-    itself; any other drafter may read the target's.
+    The model and its drafter each say (`reads_dense_decode_metadata`): a model
+    whose attention layers all find their pages another way, or a drafter that
+    builds its own, says no. One that does not say reads them.
     """
-    if not every_attention_layer_sparse(text_config):
-        return True
-    if drafter is None:
-        return False
-    from atom.spec_decode.dspark_proposer import DSparkProposer
-
-    return not isinstance(drafter, DSparkProposer)
+    model = getattr(model_runner, "model", None)
+    drafter = getattr(model_runner, "drafter", None)
+    return getattr(model, "reads_dense_decode_metadata", True) or (
+        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    )
 
 
 def cdiv(a, b):
@@ -233,16 +228,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
-        self._dense_decode_metadata_read = (
-            not self._has_sparse_attention
-            or _dense_decode_metadata_read(
-                text_config, getattr(model_runner, "drafter", None)
-            )
-        )
+        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
         if not self._dense_decode_metadata_read:
             logger.info(
-                "decode steps build no kv_indices / FlyDSL work plan: every "
-                "attention layer is sparse and nothing else reads them"
+                "decode steps build no kv_indices / FlyDSL work plan: neither "
+                "the model nor its drafter reads them"
             )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
@@ -1191,8 +1181,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        # The base's work is the micro-batch's kv_indices, which only a dense
-        # layer or another drafter reads (`_dense_decode_metadata_read`).
+        # The base's work is the micro-batch's kv_indices, built only for a
+        # reader (`_dense_decode_metadata_read`).
         if self._dense_decode_metadata_read:
             super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs

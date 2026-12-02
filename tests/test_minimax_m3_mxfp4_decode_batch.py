@@ -270,32 +270,50 @@ def _m3_text_config(freq, use_sparse=True):
 
 
 @pytest.mark.parametrize(
-    "freq,drafter,read",
+    "freq,sparse",
     [
-        ([1, 1, 1], None, False),  # M3.1: every layer sparse, no drafter
-        ([1, 1, 1], "dspark", False),  # a DSpark drafter builds its own
-        ([1, 1, 1], "other", True),  # another drafter may read the target's
-        ([0, 1, 1], None, True),  # M3's original checkpoints: a dense layer
-        ([1, 1], None, True),  # a freq that does not cover every layer
-        ([1, 2, 1], None, True),  # not one literal 1 a layer
-        ("off", None, True),  # use_sparse_attention off
+        ([1, 1, 1], True),  # M3.1
+        ([0, 1, 1], False),  # M3's original checkpoints: a dense layer
+        ([1, 1], False),  # a freq that does not cover every layer
+        ([1, 2, 1], False),  # not one literal 1 a layer
+        ("off", False),  # use_sparse_attention off
     ],
 )
-def test_a_decode_step_builds_dense_metadata_only_for_a_reader(
-    mod, load, freq, drafter, read
-):
+def test_every_attention_layer_sparse(load, freq, sparse):
     if freq == "off":
         text_config = _m3_text_config([1, 1, 1], use_sparse=False)
     else:
         text_config = _m3_text_config(freq)
     if freq == [1, 1]:
         text_config.num_hidden_layers = 3
+    m3_config = load("atom.models.minimax_m3.config")
+    assert m3_config.every_attention_layer_sparse(text_config) is sparse
+
+
+@pytest.mark.parametrize(
+    "model,drafter,read",
+    [
+        (False, None, False),  # no layer reads them, no drafter
+        (False, "dspark", False),  # a DSpark drafter builds its own
+        (False, "other", True),  # another drafter may read the target's
+        (True, None, True),
+        ("unsaid", None, True),  # a model that does not say reads them
+    ],
+)
+def test_a_decode_step_builds_dense_metadata_only_for_a_reader(
+    mod, load, model, drafter, read
+):
+    if model == "unsaid":
+        model = object()
+    else:
+        model = types.SimpleNamespace(reads_dense_decode_metadata=model)
     if drafter == "dspark":
         proposer = load("atom.spec_decode.dspark_proposer").DSparkProposer
         drafter = object.__new__(proposer)
     elif drafter == "other":
-        drafter = object()
-    assert mod._dense_decode_metadata_read(text_config, drafter) is read
+        drafter = object.__new__(load("atom.spec_decode.eagle_proposer").EagleProposer)
+    runner = types.SimpleNamespace(model=model, drafter=drafter)
+    assert mod._dense_decode_metadata_read(runner) is read
 
 
 @pytest.mark.parametrize("read", [True, False])
