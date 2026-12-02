@@ -22,8 +22,14 @@ class TestSelectorDispatch:
     """`_aiter_selector_wins`: which selector a row width is cheaper on.
 
     The thresholds come from measured device and host time (the table beside
-    them, gfx950); what is asserted is only that they are applied as stated --
-    monotone in width, stricter when the call also emits.
+    them, gfx950); what is asserted is only that they are applied as stated.
+    A decode replay (and any arch without its own prefill rule) takes a width
+    gate, a higher one when the call also emits. A gfx950 prefill without
+    emission takes a width gate (`_AITER_MIN_PREFILL_WIDTH`); with emission it
+    takes the work gate alone (selector rows * width above
+    `compute_units * _AITER_MIN_CELLS_PER_CU`), so emission is not uniformly
+    stricter there: a one-row emitting prefill stays on Triton at every
+    width, while 16K rows at W320 take aiter with emission and Triton without.
     """
 
     @staticmethod
