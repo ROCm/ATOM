@@ -571,9 +571,9 @@ fn healthy_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Opti
         .map(|(index, _)| index)
 }
 
-/// Downcast through the session-affinity wrapper so cache-aware tree seeding
-/// still sees the inner policy.
-pub(crate) fn as_cache_aware(policy: &dyn LoadBalancingPolicy) -> Option<&super::CacheAwarePolicy> {
+/// Downcast through the session-affinity wrapper, so the registry still reaches
+/// a wrapped cache-aware or agentic policy's trees and KV event index.
+pub(crate) fn downcast_policy<T: 'static>(policy: &dyn LoadBalancingPolicy) -> Option<&T> {
     if let Some(wrapper) = policy.as_any().downcast_ref::<SessionAffinityPolicy>() {
         return wrapper.inner.as_any().downcast_ref();
     }
@@ -1173,7 +1173,7 @@ mod tests {
             SessionAffinityScope::Regular,
         );
         assert_eq!(policy.name(), "cache_aware");
-        assert!(as_cache_aware(policy.as_ref()).is_some());
+        assert!(downcast_policy::<crate::policies::CacheAwarePolicy>(policy.as_ref()).is_some());
     }
 
     fn soft_around(inner: Arc<dyn LoadBalancingPolicy>) -> SessionAffinityPolicy {

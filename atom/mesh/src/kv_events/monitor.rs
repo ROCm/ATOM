@@ -307,10 +307,16 @@ impl PrefixMatchProvider for KvEventMonitor {
         let Some((stores, _)) = self.stores.get() else {
             return cached;
         };
-        // A decode worker takes the prompt's KV from its prefill worker.
+        // Only prefill and regular workers load a prompt's KV from the stores: a decode
+        // worker takes it from its prefill worker, and an encode worker holds no KV.
         let (readers, asked): (Vec<usize>, Vec<(&str, u32)>) = (workers.iter().zip(device))
             .enumerate()
-            .filter(|(_, (worker, _))| !matches!(worker.worker_type(), WorkerType::Decode))
+            .filter(|(_, (worker, _))| {
+                matches!(
+                    worker.worker_type(),
+                    WorkerType::Prefill { .. } | WorkerType::Regular
+                )
+            })
             .filter_map(|(i, (worker, device))| Some((i, (worker.url(), (*device)?))))
             .unzip();
         for (i, found) in readers
@@ -1097,11 +1103,12 @@ mod tests {
         assert!(recorder.handle().render().contains(dropped));
     }
 
-    /// A decode worker takes the prompt's KV from its prefill worker, and a worker whose
-    /// device cache the index knows nothing of is not asked for: of four readers of a
-    /// store, it answers for the last two, each by what its own device holds.
+    /// A decode worker takes the prompt's KV from its prefill worker, an encode worker
+    /// holds none, and a worker whose device cache the index knows nothing of is not
+    /// asked for: of five workers registered with a store, it answers for the last two,
+    /// each by what its own device holds.
     #[tokio::test]
-    async fn a_store_answers_for_its_readers_the_index_knows_but_decode_workers() {
+    async fn a_store_answers_for_its_readers_the_index_knows_but_decode_and_encode_workers() {
         use std::collections::HashMap;
 
         use axum::{extract::Query, routing::get, Json, Router};
@@ -1133,6 +1140,7 @@ mod tests {
         };
         let urls = [
             "http://d:8000",
+            "http://e:8000",
             "http://n:8000",
             "http://r:8000",
             "http://h:8000",
@@ -1143,18 +1151,20 @@ mod tests {
         let monitor = KvEventMonitor::start().unwrap();
         monitor.read_stores(Arc::new(stores), 1.0);
         let decode = BasicWorkerBuilder::new(urls[0]).worker_type(WorkerType::Decode);
+        let encode = BasicWorkerBuilder::new(urls[1]).worker_type(WorkerType::Encode);
         let workers: Vec<Arc<dyn Worker>> = vec![
             Arc::new(decode.build()),
-            Arc::new(BasicWorkerBuilder::new(urls[1]).build()),
+            Arc::new(encode.build()),
             Arc::new(BasicWorkerBuilder::new(urls[2]).build()),
             Arc::new(BasicWorkerBuilder::new(urls[3]).build()),
+            Arc::new(BasicWorkerBuilder::new(urls[4]).build()),
         ];
         // The store holds the 6 chunks of 12 tokens, of which the engine takes 10. With 8 on
         // the device, the 2 more are under the 4 it loads at least.
         let prompt: Vec<u32> = (0..12).collect();
-        let device = [Some(0), None, Some(0), Some(8)];
+        let device = [Some(0), Some(0), None, Some(0), Some(8)];
         let cached = monitor.cached_tokens(&prompt, &workers, &device).await;
-        assert_eq!(cached, [Some(0), None, Some(10), Some(8)]);
+        assert_eq!(cached, [Some(0), Some(0), None, Some(10), Some(8)]);
     }
 
     #[test]
