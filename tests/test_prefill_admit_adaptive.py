@@ -7,6 +7,7 @@ the end also run a two-rank group through a mocked all_reduce. No GPU /
 distributed group.
 """
 
+import itertools
 import math
 import random
 from unittest import mock
@@ -828,17 +829,15 @@ def test_backlog_completions_leave_the_cycle_alone():
     assert abs(gap1 / gap0 - 1) < 0.1, (gap0, gap1)
 
 
-def test_floor_leaves_a_sustained_backlog_to_the_throughput_rule(monkeypatch):
-    # with the shipped floor (40) the backlog cycle is the throughput rule's,
-    # the same as with no floor at all, and shorter than a fixed 40 cadence:
-    # the floor does not hold a pass the backlog is waiting for
-    gap1, b1 = _backlog()
+def test_floor_backlog_runs_the_floor_cadence(monkeypatch):
+    # with the shipped floor (40), the backlog cycle matches a fixed 40
+    # cadence: the floor keeps it from admitting more often, and the
+    # throughput rule fires on the floor, so not less often either
     monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
-    gap40, b40 = _backlog()
-    gapf, _ = _backlog(fixed=40)
-    assert abs(gap40 / gap1 - 1) < 0.02, (gap40, gap1)
-    assert abs(b40 / b1 - 1) < 0.02, (b40, b1)
-    assert gap40 < gapf, (gap40, gapf)
+    gap7, b7 = _backlog()
+    gapf, bf = _backlog(fixed=40)
+    assert gapf <= gap7 <= 1.02 * gapf, (gap7, gapf)
+    assert abs(b7 / bf - 1) < 0.03, (b7, bf)
 
 
 def test_floor_default_is_40():
@@ -855,10 +854,9 @@ def test_floor_holds_even_when_the_rule_would_fire(monkeypatch):
     d = _adaptive()
     red = _zeros(d)
     at = d._adapt_at
-    # no backlog; W 1000 * T0 1 ms against C 1 ms * (B 10 + W 1000): the
-    # product rule would fire on the second decision
-    red[at : at + 6] = [1000, 1000, 1000, 1, 0, 2000]
-    d._adapt_backlog_prev = False
+    # W 1000 against B 10: either rule would fire on the first decision
+    red[at : at + 6] = [1000, 1000, 100000, 1, 1, 2000]
+    d._adapt_backlog_prev = True
     n = 0
     while not d._adapt_decide(list(red), 10, 0):
         n += 1
@@ -903,9 +901,9 @@ def test_one_pass_leftover_keeps_the_product_rule(backlog_now, backlog_prev):
     assert n == 1000, n
 
 
-def test_sustained_backlog_is_not_held_to_the_floor(monkeypatch):
-    # the throughput rule fires on the first decision (W 1000 * T_d 2 ms
-    # against C 100 ms * B 10), well before the floor's 40th
+def test_sustained_backlog_respects_the_floor(monkeypatch):
+    # the throughput rule would fire on decision 5 (W 1000 * 2 ms against
+    # C 100 ms * B 10 at decision 1), the floor holds it to the 40th
     monkeypatch.setattr(pd_mod, "_FLOOR_TICKS", _DEFAULT_FLOOR)
     d = _adaptive()
     red = _zeros(d)
@@ -917,7 +915,7 @@ def test_sustained_backlog_is_not_held_to_the_floor(monkeypatch):
         n += 1
         if d._adapt_decide(list(red), 10, 0):
             break
-    assert n == 1, n
+    assert n == _DEFAULT_FLOOR, n
     assert d._adapt_last_fire[0] == "backlog"
 
 
@@ -1272,8 +1270,10 @@ def test_ranks_decide_alike_when_one_rank_has_a_backlog(monkeypatch):
         assert d._stat_fire_adaptive == d0._stat_fire_adaptive
         assert d._adapt_backlog_prev == d0._adapt_backlog_prev
         assert d._adapt_regret_td == d0._adapt_regret_td
-    # both rules fired; backlog FIREs are not held to the floor
-    assert d0._stat_fire_adaptive > 0, d0._stat_fire_adaptive
+    # no cycle shorter than the floor
+    fires = [i for i, a in enumerate(allows[0]) if a]
+    gaps = [b - a for a, b in itertools.pairwise(fires[1:])]
+    assert gaps and min(gaps) >= _DEFAULT_FLOOR, min(gaps)
 
 
 # ---- wiring of the slope into the delayer ----
@@ -1428,8 +1428,7 @@ def _sibling(full=True, running=10):
 
 def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
     """One decision of a rank with a whole chunk pending and 5 admittable
-    requests, 5 of them new since the last decision (so no rank ever has a
-    sustained backlog); `sibling` adds the other rank's reduce slots."""
+    requests; `sibling` adds the other rank's reduce slots."""
 
     def all_reduce(tensor, op=None, group=None):
         for slot, value in (sibling or {}).items():
@@ -1443,7 +1442,6 @@ def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
             kv_usage=kv_usage,
             waiting_requests=5,
             admittable_requests=5,
-            arrived_requests=5,
             free_slots=5,
             probe=lambda: PrefillProbe(True, 16384 if full else 0, int(full), False),
             prefill_budget=16384,
@@ -1451,8 +1449,8 @@ def _tick(d, full=True, running=10, kv_usage=0.5, sibling=None):
 
 
 def _rule_fires(d):
-    # requests arrive on every tick, so there is no sustained backlog: the
-    # product rule FIREs (and on the floor); a backlog FIRE would count too
+    # 5 requests wait on every tick and none arrive: a sustained backlog, so
+    # the rule FIREs under either name
     return d._stat_fire_adaptive + d._stat_fire_backlog
 
 
