@@ -407,38 +407,43 @@ class Drafter(abc.ABC):
         runner = self.runner
         capture_sizes = sorted(runner.capture_sizes)  # capture leaves it descending
         start = time.time()
+        vote = runner.capture_vote  # every rank agrees before each warmup (`capture_vote`)
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
-                attn_metadata, context = build_context(bs=bs)
-                context.is_draft = True
-                # Every warmed pass is decode-shaped and DP-uniform: the graphs
-                # belong to the DSpark block and Eagle's mid-steps, and step 0
-                # has none. Stated, not inherited, per the rule above.
-                context.is_prefill = False
-                context.running_tokens_are_unified = True
-                # The synthetic batch is full, so the pass's scheduled and
-                # running counts are the same number.
-                running_tokens = bs * self.draft_tokens_per_seq
-                runner.running_tokens_per_dp_rank.fill(running_tokens)
-                set_forward_context(
-                    attn_metadata=attn_metadata,
-                    atom_config=self.config,
-                    context=context,
-                    running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
-                )
-                self._publish_draft_shape(
-                    get_forward_context(),
-                    running_tokens,
-                    running_tokens,
-                    running_tokens_are_unified=True,
-                    scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
-                )
-                pass_.warmup(bs)
-                if end_trace is not None:
-                    step = pass_.name.rsplit(".", 1)[-1].lstrip("_")
-                    end_trace(f"draft_{step}_bs_{bs}")
-        torch.cuda.synchronize()
-        if runner.rank == 0:
+                if not vote.proceed():  # the pass's warmup runs the model's collectives
+                    return  # a rank failed: every rank stops here, paired
+                with vote.guard():
+                    attn_metadata, context = build_context(bs=bs)
+                    context.is_draft = True
+                    # Every warmed pass is decode-shaped and DP-uniform: the graphs
+                    # belong to the DSpark block and Eagle's mid-steps, and step 0
+                    # has none. Stated, not inherited, per the rule above.
+                    context.is_prefill = False
+                    context.running_tokens_are_unified = True
+                    # The synthetic batch is full, so the pass's scheduled and
+                    # running counts are the same number.
+                    running_tokens = bs * self.draft_tokens_per_seq
+                    runner.running_tokens_per_dp_rank.fill(running_tokens)
+                    set_forward_context(
+                        attn_metadata=attn_metadata,
+                        atom_config=self.config,
+                        context=context,
+                        running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
+                    )
+                    self._publish_draft_shape(
+                        get_forward_context(),
+                        running_tokens,
+                        running_tokens,
+                        running_tokens_are_unified=True,
+                        scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
+                    )
+                    pass_.warmup(bs)
+                    if end_trace is not None:
+                        step = pass_.name.rsplit(".", 1)[-1].lstrip("_")
+                        end_trace(f"draft_{step}_bs_{bs}")
+        with vote.guard():
+            torch.cuda.synchronize()
+        if runner.rank == 0 and vote.failure is None:
             logger.info(
                 "Draft passes warmed at %s in %.2fs: %s",
                 capture_sizes,
