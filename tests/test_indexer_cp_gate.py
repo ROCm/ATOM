@@ -23,7 +23,7 @@ which is why it must keep answering False.
 import pytest
 import torch
 
-from atom.config import indexer_cp_unsupported_reason
+from atom.config import DCPConfig, indexer_cp_unsupported_reason
 
 M3 = ["MiniMaxM3SparseForCausalLM"]
 
@@ -59,6 +59,13 @@ def test_topology_gate_truth_table(arches, tp, kv_heads, block, dcp, tbo, expect
         assert reason is not None and expected in reason
 
 
+def test_topology_gate_refuses_dp_attention():
+    """`-tp 4 --enable-dp-attention` reaches the gate as TP4 (CoreManager folds TP
+    into DP afterwards), so the square case alone would let the flag through."""
+    reason = indexer_cp_unsupported_reason(M3, 4, 4, 128, 1, False, dp_attention=True)
+    assert reason is not None and "--enable-dp-attention" in reason
+
+
 def test_topology_gate_does_not_reject_speculative_decode():
     """Spec decode is the configuration this feature is FOR, not a blocker.
 
@@ -87,6 +94,28 @@ def test_topology_gate_reasons_are_human_readable():
     )
 
 
+@pytest.mark.parametrize("kv_dtype", ["fp4", "bf16"])  # the MXFP4 index, with / without
+def test_mxfp4_caches_keep_the_cp_scorer(monkeypatch, caplog, kv_dtype):
+    """The MXFP4 index, alone or with the MXFP4 KV, keeps the CP flag: its decode
+    scorer takes the shard (`indexer_context_scores_fp4`)."""
+    from tests.test_minimax_m3_mxfp4_cache import _m3, sparse_hf
+
+    with caplog.at_level("INFO", logger="atom"):
+        config = _m3(
+            monkeypatch,
+            kv_cache_dtype=kv_dtype,
+            index_cache_dtype="fp4",
+            tensor_parallel_size=4,
+            hf={**sparse_hf(), "num_key_value_heads": 4},
+            dcp_config=DCPConfig(indexer_dcp_only=True),
+        )
+
+    assert (config.kv_cache_dtype, config.index_cache_dtype) == (kv_dtype, "fp4")
+    assert config.dcp_config.indexer_dcp_only is True
+    assert "indexer_dcp_only enabled" in caplog.text
+    assert "indexer_dcp_only disabled" not in caplog.text
+
+
 # ───────────────────────────────────────────────────── compilation key ──
 
 
@@ -109,12 +138,17 @@ def _hash_with(indexer_dcp_only: bool) -> str:
         parallel_config=None,
         tensor_parallel_size=4,
         prefill_context_parallel_size=1,
+        sequence_parallel_size=1,
         dcp_config=SimpleNamespace(indexer_dcp_only=indexer_dcp_only),
         enable_dp_attention=False,
+        enable_mixed_prefill_decode=False,
         index_cache_dtype="fp8",
+        kv_cache_dtype="fp8",
+        index_cache_layout=None,
         hf_config=SimpleNamespace(),
         max_model_len=4096,
         max_num_seqs=256,
+        max_num_batched_tokens=16384,
         speculative_config=None,
     )
     return Config.compute_hash(stub)

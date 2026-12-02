@@ -1,0 +1,1583 @@
+//! PD load accounting and credential forwarding to prefill and decode workers.
+use super::*;
+use crate::{
+    core::{BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType},
+    policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo},
+};
+use axum::{routing::post, Router};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, Mutex, Notify},
+    task::JoinHandle,
+    time::{sleep, timeout, Duration},
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+#[derive(Clone, Copy, Debug)]
+enum DispatchKind {
+    Atom,
+    AtomChunked,
+    /// ATOM with `--atom-pd-concurrent`: decode is sent while prefill runs.
+    AtomConcurrent,
+    Vllm,
+    Sglang,
+}
+
+const KINDS: [DispatchKind; 3] = [DispatchKind::Atom, DispatchKind::Vllm, DispatchKind::Sglang];
+
+struct GatedServer {
+    worker: Arc<dyn Worker>,
+    entered: Arc<Notify>,
+    captured: mpsc::UnboundedReceiver<HeaderMap>,
+    bodies: mpsc::UnboundedReceiver<Bytes>,
+    response: Option<oneshot::Sender<Response>>,
+    task: JoinHandle<()>,
+}
+
+impl GatedServer {
+    async fn start(role: WorkerType) -> Self {
+        Self::start_with_api_key(role, None).await
+    }
+
+    async fn start_with_api_key(role: WorkerType, api_key: Option<&str>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let entered = Arc::new(Notify::new());
+        let notify = entered.clone();
+        let (tx, rx) = oneshot::channel::<Response>();
+        let response = Arc::new(Mutex::new(Some(rx)));
+        let (capture, captured) = mpsc::unbounded_channel();
+        let (capture_body, bodies) = mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let notify = notify.clone();
+                let response = response.clone();
+                let capture = capture.clone();
+                let capture_body = capture_body.clone();
+                async move {
+                    capture.send(headers).unwrap();
+                    capture_body.send(body).unwrap();
+                    let rx = response.lock().await.take().unwrap();
+                    notify.notify_one();
+                    rx.await
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut worker = BasicWorkerBuilder::new(url).worker_type(role);
+        if let Some(key) = api_key {
+            worker = worker.api_key(key);
+        }
+        Self {
+            worker: Arc::new(worker.build()),
+            entered,
+            captured,
+            bodies,
+            response: Some(tx),
+            task,
+        }
+    }
+
+    async fn wait_entered(&self) {
+        timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .unwrap();
+    }
+
+    fn respond(&mut self, response: Response) {
+        self.response.take().unwrap().send(response).unwrap();
+    }
+}
+
+impl Drop for GatedServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn servers() -> (GatedServer, GatedServer) {
+    (
+        GatedServer::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+        .await,
+        GatedServer::start(WorkerType::Decode).await,
+    )
+}
+
+fn prefill_response() -> Response {
+    axum::Json(json!({"kv_transfer_params": {"dp_rank": 0}})).into_response()
+}
+
+fn stream_response(
+    status: StatusCode,
+) -> (
+    Response,
+    mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let body = Body::from_stream(UnboundedReceiverStream::new(rx));
+    let response = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(body)
+        .unwrap();
+    (response, tx)
+}
+
+fn dispatch(
+    kind: DispatchKind,
+    p: &GatedServer,
+    d: &GatedServer,
+    streaming: bool,
+) -> JoinHandle<Response> {
+    dispatch_with_headers(kind, p, d, streaming, None)
+}
+
+fn dispatch_with_headers(
+    kind: DispatchKind,
+    p: &GatedServer,
+    d: &GatedServer,
+    streaming: bool,
+    headers: Option<HeaderMap>,
+) -> JoinHandle<Response> {
+    dispatch_with_policy(kind, p, d, streaming, headers, None, None)
+}
+
+fn dispatch_with_policy(
+    kind: DispatchKind,
+    p: &GatedServer,
+    d: &GatedServer,
+    streaming: bool,
+    headers: Option<HeaderMap>,
+    prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
+    decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
+) -> JoinHandle<Response> {
+    let mut router = tests::create_test_pd_router();
+    // As ATOM PD runs in CI; it maps only DP-aware workers.
+    router.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
+    router.atom_pd_concurrent = matches!(kind, DispatchKind::AtomConcurrent);
+    if let Some(policy) = prefill_policy {
+        router.policy_registry.set_prefill_policy(policy);
+    }
+    if let Some(policy) = decode_policy {
+        router.policy_registry.set_decode_policy(policy);
+    }
+    let prefill = p.worker.clone();
+    let decode = d.worker.clone();
+    let mut info = AtomPrefillInfo::default();
+    info.tp_sizes.insert(prefill.url().to_string(), 1);
+    let atom = Arc::new(AtomAdapter::new(Arc::new(info)));
+    let ctx = atom
+        .prepare_pair(prefill.as_ref(), decode.as_ref())
+        .unwrap();
+    router.atom_adapter = Some(atom);
+    tokio::spawn(async move {
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: streaming,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: 0,
+            model_id: None,
+            headers: headers.clone().map(Arc::new),
+        };
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill,
+                    decode,
+                    prefill_policy: "round_robin",
+                    decode_policy: "round_robin",
+                    prefill_tokens: 7,
+                },
+                headers.as_ref(),
+            )
+            .unwrap();
+        match kind {
+            DispatchKind::Atom | DispatchKind::AtomChunked | DispatchKind::AtomConcurrent => {
+                let decode_body = if matches!(kind, DispatchKind::AtomChunked) {
+                    json!({"kv_transfer_params": {"chunked_transfer": true}})
+                } else {
+                    json!({})
+                };
+                router
+                    .dispatch_atom_relay_internal(
+                        headers.as_ref(),
+                        json!({}),
+                        decode_body,
+                        context,
+                        placement,
+                        ctx,
+                        Instant::now(),
+                        None,
+                    )
+                    .await
+            }
+            DispatchKind::Vllm => {
+                router
+                    .dispatch_vllm_mooncake_internal(
+                        headers.as_ref(),
+                        json!({}),
+                        json!({}),
+                        context,
+                        placement,
+                        Instant::now(),
+                        None,
+                    )
+                    .await
+            }
+            DispatchKind::Sglang => {
+                router
+                    .execute_dual_dispatch_internal(
+                        headers.as_ref(),
+                        json!({}),
+                        context,
+                        placement,
+                        Instant::now(),
+                    )
+                    .await
+            }
+        }
+    })
+}
+
+async fn wait_load(worker: &Arc<dyn Worker>, expected: usize) {
+    timeout(Duration::from_secs(5), async {
+        while worker.load() != expected {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn result(task: JoinHandle<Response>) -> Response {
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+struct IngressBackend {
+    worker: Arc<dyn Worker>,
+    requests: mpsc::UnboundedReceiver<(Value, oneshot::Sender<Response>)>,
+    task: JoinHandle<()>,
+}
+
+impl IngressBackend {
+    async fn start(role: WorkerType) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (capture, requests) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let capture = capture.clone();
+                    async move {
+                        let (reply, response) = oneshot::channel();
+                        capture
+                            .send((serde_json::from_slice::<Value>(&body).unwrap(), reply))
+                            .unwrap();
+                        response.await.unwrap()
+                    }
+                }),
+            )
+            // An ATOM prefill that offers chunked transfer, for ATOM PD routers.
+            .route(
+                "/kv_transfer_info",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"tp_size": 1, "kv_role": "kv_producer",
+                        "chunked_transfer": {"remote_host": "127.0.0.1"}}))
+                }),
+            );
+        Self {
+            worker: Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(role)
+                    .model_id("pd-ingress-test")
+                    .build(),
+            ),
+            requests,
+            task: tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+        }
+    }
+
+    async fn next_request(&mut self) -> (Value, oneshot::Sender<Response>) {
+        timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+impl Drop for IngressBackend {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn pd_ingress_dispatches_next_request_while_prefill_body_is_blocked() {
+    use crate::{
+        app_context::AppContext,
+        config::{PolicyConfig, PreparePoolConfig, RouterConfig, RoutingMode},
+        core::prepare_pool::PreparePoolRuntime,
+        routers::ingress::InferenceEnvelope,
+    };
+
+    let mut prefill = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut decode = IngressBackend::start(WorkerType::Decode).await;
+    let raw = Bytes::from_static(
+        br#"{"model":"pd-ingress-test","messages":[{"role":"user","content":"hello"}],"vendor":{"keep":[1,2]}}"#,
+    );
+    let config = RouterConfig {
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        },
+        policy: PolicyConfig::RoundRobin,
+        backend: BackendType::Sglang,
+        disable_retries: true,
+        prepare_pool: PreparePoolConfig {
+            workers: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    app.worker_registry.register(prefill.worker.clone());
+    app.worker_registry.register(decode.worker.clone());
+    let router = Arc::new(PDRouter::new(&app).await.unwrap());
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let parse = || {
+        InferenceEnvelope::parse(
+            "/v1/chat/completions".parse().unwrap(),
+            headers.clone(),
+            raw.clone(),
+            &app,
+        )
+    };
+    let dispatch = |request| {
+        let app = app.clone();
+        let router = router.clone();
+        tokio::spawn(async move { router.route_inference(request, &app).await })
+    };
+    let first = dispatch(parse().await.unwrap());
+    let (first_prefill, prefill_reply) = prefill.next_request().await;
+    let (first_decode, decode_reply) = decode.next_request().await;
+    assert_eq!(first_prefill["vendor"], json!({"keep":[1,2]}));
+    assert_eq!(first_decode["vendor"], first_prefill["vendor"]);
+
+    let (body_started, started) = oneshot::channel();
+    let (release_body, body_gate) = oneshot::channel();
+    let gated_body = futures_util::stream::once(async move {
+        body_started.send(()).unwrap();
+        body_gate.await.unwrap();
+        Ok::<_, std::io::Error>(Bytes::from_static(b"{}"))
+    });
+    prefill_reply
+        .send(
+            Response::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(gated_body))
+                .unwrap(),
+        )
+        .unwrap();
+    let (decode_sent, decode_done) = oneshot::channel();
+    let decode_body = futures_util::stream::once(async move {
+        decode_sent.send(()).unwrap();
+        Ok::<_, std::io::Error>(Bytes::from_static(br#"{"choices":[]}"#))
+    });
+    decode_reply
+        .send(
+            Response::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(decode_body))
+                .unwrap(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), decode_done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !first.is_finished(),
+        "prefill body must still block the first request"
+    );
+
+    // An identical request must reach both workers while the first prefill
+    // body is still gated.
+    let second = dispatch(parse().await.unwrap());
+    let (second_prefill, prefill_reply) = prefill.next_request().await;
+    let (second_decode, decode_reply) = decode.next_request().await;
+    assert_eq!(second_prefill["vendor"], first_prefill["vendor"]);
+    assert_eq!(second_decode["vendor"], first_decode["vendor"]);
+    prefill_reply.send(prefill_response()).unwrap();
+    decode_reply
+        .send(axum::Json(json!({"choices":[]})).into_response())
+        .unwrap();
+    let second = result(second).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    second.into_body().collect().await.unwrap();
+    assert!(!first.is_finished());
+
+    release_body.send(()).unwrap();
+    let first = result(first).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    first.into_body().collect().await.unwrap();
+    assert_eq!((prefill.worker.load(), decode.worker.load()), (0, 0));
+    assert_eq!(pool.shutdown().await, 0);
+}
+
+/// Through ingress, an ATOM PD router dispatches a text chat chunked when its prefill offers
+/// chunked transfer, but an `image_url` chat through the response relay: decode receives it
+/// only after prefill answers, with no `chunked_transfer` in its `kv_transfer_params`. The
+/// relay needs prefill's handoff: a prefill that answers an image chat with a null or absent
+/// `kv_transfer_params` gets the chat a 502 and decode never sees it.
+#[tokio::test]
+async fn atom_pd_ingress_relays_an_image_chat_without_chunked_transfer() {
+    use crate::{
+        app_context::AppContext,
+        config::{PolicyConfig, RouterConfig, RoutingMode},
+        core::prepare_pool::PreparePoolRuntime,
+        routers::ingress::InferenceEnvelope,
+    };
+
+    let mut prefill = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut decode = IngressBackend::start(WorkerType::Decode).await;
+    let config = RouterConfig {
+        mode: RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        },
+        policy: PolicyConfig::RoundRobin,
+        backend: BackendType::Atom,
+        disable_retries: true,
+        ..Default::default()
+    };
+    let mut pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+    let app = Arc::new(
+        AppContext::from_config(config, 5, pool.handle())
+            .await
+            .unwrap(),
+    );
+    app.worker_registry.register(prefill.worker.clone());
+    app.worker_registry.register(decode.worker.clone());
+    let router = PDRouter::new(&app).await.unwrap();
+    let text = json!({"type": "text", "text": "Which color is this?"});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://x/red.png"}});
+    let prompt_ids = json!([101, 102, 103, 104]);
+    // An ATOM multimodal prefill that hands off (ROCm/ATOM#3410) answers non-streaming with
+    // the prompt ids it expanded from the media, and a handoff carrying the media's cache seed
+    // and MRoPE offset, with which decode skips the media.
+    let handoff = json!({"do_remote_prefill": true, "do_remote_decode": false,
+        "remote_engine_id": "prefill-0", "remote_block_ids": [3, 4],
+        "cache_seed": 7, "mrope_position_delta": -2});
+    let with_handoff = json!({"choices": [], "prompt_token_ids": prompt_ids,
+        "kv_transfer_params": handoff});
+    // One that does not hand off answers `"kv_transfer_params": null`, as ATOM's prefill does;
+    // an answer without the field is refused alike.
+    let null_handoff = json!({"choices": [], "prompt_token_ids": prompt_ids,
+        "kv_transfer_params": null});
+    let absent_handoff = json!({"choices": [], "prompt_token_ids": prompt_ids});
+    for (content, prefill_answer) in [
+        (json!([text]), None),
+        (json!([text, image]), Some(with_handoff)),
+        (json!([text, image]), Some(null_handoff)),
+        (json!([text, image]), Some(absent_handoff)),
+    ] {
+        let body = json!({"model": "pd-ingress-test",
+            "messages": [{"role": "user", "content": content}]});
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let request = InferenceEnvelope::parse(
+            "/v1/chat/completions".parse().unwrap(),
+            headers,
+            Bytes::from(body.to_string()),
+            &app,
+        )
+        .await
+        .unwrap();
+        let (router, app) = (router.clone(), app.clone());
+        let task = tokio::spawn(async move { router.route_inference(request, &app).await });
+        let (prefill_body, prefill_reply) = prefill.next_request().await;
+        let chunked_param = |body: &Value| body["kv_transfer_params"]["chunked_transfer"].clone();
+        let Some(prefill_answer) = prefill_answer else {
+            assert_eq!(chunked_param(&prefill_body), json!(true));
+            let (decode_body, decode_reply) = decode.next_request().await;
+            assert_eq!(chunked_param(&decode_body), json!(true));
+            prefill_reply
+                .send(axum::Json(json!({"choices": []})).into_response())
+                .unwrap();
+            decode_reply
+                .send(axum::Json(json!({"choices": []})).into_response())
+                .unwrap();
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body().collect().await.unwrap();
+            continue;
+        };
+        assert_eq!(chunked_param(&prefill_body), Value::Null, "{prefill_body}");
+        assert_eq!(prefill_body["stream"], json!(false), "{prefill_body}");
+        // Decode waits for prefill's answer.
+        assert!(timeout(Duration::from_millis(100), decode.requests.recv())
+            .await
+            .is_err());
+        let handoff = prefill_answer["kv_transfer_params"].clone();
+        prefill_reply
+            .send(axum::Json(prefill_answer).into_response())
+            .unwrap();
+        if handoff.is_null() {
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                response.headers()["x-mesh-error-code"],
+                "prefill_missing_kv_transfer_params"
+            );
+            assert!(decode.requests.try_recv().is_err());
+            continue;
+        }
+        let (decode_body, decode_reply) = decode.next_request().await;
+        assert_eq!(decode_body["messages"], body["messages"]);
+        let decode_kv = &decode_body["kv_transfer_params"];
+        for key in ["cache_seed", "mrope_position_delta", "remote_block_ids"] {
+            assert_eq!(decode_kv[key], handoff[key], "{key}: {decode_body}");
+        }
+        assert_eq!(decode_kv["prompt_token_ids"], prompt_ids, "{decode_body}");
+        assert_eq!(chunked_param(&decode_body), Value::Null, "{decode_body}");
+        decode_reply
+            .send(axum::Json(json!({"choices": []})).into_response())
+            .unwrap();
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap();
+    }
+    assert_eq!((prefill.worker.load(), decode.worker.load()), (0, 0));
+    assert_eq!(pool.shutdown().await, 0);
+}
+
+#[tokio::test]
+async fn pd_dispatch_uses_each_workers_credentials_without_leaking_client_keys() {
+    for kind in KINDS {
+        for (prefill_key, decode_key) in [
+            (Some("prefill-secret"), Some("decode-secret")),
+            (Some("prefill-secret"), None),
+            (None, Some("decode-secret")),
+            (None, None),
+        ] {
+            let mut p = GatedServer::start_with_api_key(
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                prefill_key,
+            )
+            .await;
+            let mut d = GatedServer::start_with_api_key(WorkerType::Decode, decode_key).await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                HeaderValue::from_static("Bearer client-secret"),
+            );
+            headers.append("x-api-key", HeaderValue::from_static("client-key"));
+            headers.append("X-Api-Key", HeaderValue::from_static("second-client-key"));
+            headers.insert("x-request-id", HeaderValue::from_static("pd-credentials"));
+            headers.insert("cookie", HeaderValue::from_static("private=session"));
+            let task = dispatch_with_headers(kind, &p, &d, false, Some(headers));
+
+            p.wait_entered().await;
+            p.respond(prefill_response());
+            d.wait_entered().await;
+            d.respond(axum::Json(json!({"choices": []})).into_response());
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::OK, "{kind:?}");
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+
+            for (server, key) in [(&mut p, prefill_key), (&mut d, decode_key)] {
+                let received = server.captured.try_recv().unwrap();
+                assert_eq!(received.get_all("authorization").iter().count(), 1);
+                if let Some(key) = key {
+                    assert_eq!(received["authorization"], format!("Bearer {key}"));
+                    assert!(
+                        !received.contains_key("x-api-key"),
+                        "{kind:?}: client API keys leaked to a worker with its own credentials"
+                    );
+                } else {
+                    assert_eq!(received["authorization"], "Bearer client-secret");
+                    assert_eq!(
+                        received.get_all("x-api-key").iter().collect::<Vec<_>>(),
+                        ["client-key", "second-client-key"]
+                    );
+                }
+                assert_eq!(received["x-request-id"], "pd-credentials");
+                assert!(!received.contains_key("cookie"));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamEnd {
+    Eof,
+    Done,
+    Disconnect,
+    Error,
+}
+
+async fn check_streaming_lifecycle(kind: DispatchKind, end: StreamEnd) {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(kind, &p, &d, true);
+    p.wait_entered().await;
+    assert_eq!(
+        p.worker.load(),
+        1,
+        "{kind:?}: P must count before response headers"
+    );
+    assert_eq!(d.worker.load(), 1, "{kind:?}: selected D must be reserved");
+    assert_eq!(p.worker.prefill_tokens(), 7, "{kind:?}: P holds the prompt");
+    assert_eq!(d.worker.prefill_tokens(), 0, "{kind:?}: D has no prefill");
+
+    p.respond(prefill_response());
+    d.wait_entered().await;
+    wait_load(&p.worker, 0).await;
+    assert_eq!(p.worker.prefill_tokens(), 0, "{kind:?}: prefill done");
+    assert_eq!(d.worker.load(), 1, "D must count while waiting for headers");
+
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    assert_eq!(p.worker.load(), 0, "D streaming must not increment P again");
+    assert_eq!(
+        d.worker.load(),
+        1,
+        "moving the guard must not double-count D"
+    );
+    let mut body = response.into_body();
+    tx.send(Ok(Bytes::from_static(b"data: {\"text\":\"hello\"}\n\n")))
+        .unwrap();
+    timeout(Duration::from_secs(5), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.worker.load(), 1);
+
+    match end {
+        StreamEnd::Eof => drop(tx),
+        StreamEnd::Done => {
+            tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
+                .unwrap();
+        }
+        StreamEnd::Disconnect => {
+            drop(body);
+            assert_eq!(d.worker.load(), 0);
+            return;
+        }
+        StreamEnd::Error => {
+            tx.send(Err(std::io::Error::other("upstream failed")))
+                .unwrap();
+        }
+    }
+    let completed = timeout(Duration::from_secs(5), body.collect())
+        .await
+        .unwrap();
+    if matches!(end, StreamEnd::Error) {
+        assert!(completed.is_err());
+    } else {
+        assert!(completed.is_ok());
+    }
+    assert_eq!(p.worker.load(), 0);
+    assert_eq!(d.worker.load(), 0);
+}
+
+#[tokio::test]
+async fn streaming_load_covers_prefill_and_decode_waits() {
+    for kind in KINDS {
+        check_streaming_lifecycle(kind, StreamEnd::Eof).await;
+    }
+}
+
+#[tokio::test]
+async fn streaming_done_releases_load() {
+    for kind in KINDS {
+        check_streaming_lifecycle(kind, StreamEnd::Done).await;
+    }
+}
+
+#[tokio::test]
+async fn client_disconnect_releases_streaming_load() {
+    for kind in KINDS {
+        check_streaming_lifecycle(kind, StreamEnd::Disconnect).await;
+    }
+}
+
+#[tokio::test]
+async fn upstream_stream_error_releases_load() {
+    for kind in KINDS {
+        check_streaming_lifecycle(kind, StreamEnd::Error).await;
+    }
+}
+
+#[tokio::test]
+async fn atom_prefill_failure_releases_pair_without_dispatching_decode() {
+    for response in [
+        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Body::from("invalid JSON").into_response(),
+        axum::Json(json!({})).into_response(),
+    ] {
+        let (mut p, d) = servers().await;
+        let task = dispatch(DispatchKind::Atom, &p, &d, true);
+        p.wait_entered().await;
+        assert_eq!(p.worker.load(), 1);
+        p.respond(response);
+        assert!(result(task).await.status().is_server_error());
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 0);
+        assert!(timeout(Duration::from_millis(20), d.entered.notified())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn dispatch_hooks_wait_until_the_new_decode_receives_a_request() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let changes = || -> Vec<String> {
+        handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("mesh_session_worker_change_total{"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let decode_dispatches = || -> u64 {
+        handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with(r#"mesh_selected_dp_rank_total{pool="decode""#))
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum()
+    };
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+    let mut a = GatedServer::start(WorkerType::Decode).await;
+    let mut b = GatedServer::start(WorkerType::Decode).await;
+    let decode = [a.worker.clone(), b.worker.clone()];
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+    let info = SelectWorkerInfo {
+        headers: Some(&headers),
+        ..Default::default()
+    };
+    let prefill = || {
+        GatedServer::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+    };
+    let session_request = |p: &GatedServer, d: &GatedServer| {
+        let policy = Some(policy.clone());
+        dispatch_with_policy(
+            DispatchKind::Atom,
+            p,
+            d,
+            false,
+            Some(headers.clone()),
+            None,
+            policy,
+        )
+    };
+
+    let (selected, _) = policy.select_with_decision(&decode, &info).await;
+    assert_eq!(selected, Some(0));
+    let mut p = prefill().await;
+    let task = session_request(&p, &a);
+    p.wait_entered().await;
+    p.respond(prefill_response());
+    a.wait_entered().await;
+    a.respond(axum::Json(json!({"choices": []})).into_response());
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+    assert_eq!(decode_dispatches(), 1);
+
+    // A is down, so the session rebinds to B. Neither a failed prefill nor an
+    // unexecuted reservation sends anything to B.
+    a.worker.set_healthy(false);
+    let (selected, _) = policy.select_with_decision(&decode, &info).await;
+    assert_eq!(selected, Some(1));
+    let mut p = prefill().await;
+    let task = session_request(&p, &b);
+    p.wait_entered().await;
+    p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    assert!(result(task).await.status().is_server_error());
+    let router = tests::create_test_pd_router();
+    router.policy_registry.set_decode_policy(policy.clone());
+    let reservation = router.reserve_pair(
+        PlacementPlan::Pair {
+            prefill: p.worker.clone(),
+            decode: b.worker.clone(),
+            prefill_policy: "round_robin",
+            decode_policy: "dp_sticky",
+            prefill_tokens: 0,
+        },
+        Some(&headers),
+    );
+    drop(reservation.unwrap());
+    assert!(b.captured.try_recv().is_err());
+    assert!(changes().is_empty());
+    assert_eq!(decode_dispatches(), 1);
+
+    // The first request B receives is compared against A.
+    let (selected, _) = policy.select_with_decision(&decode, &info).await;
+    assert_eq!(selected, Some(1));
+    let mut p = prefill().await;
+    let task = session_request(&p, &b);
+    p.wait_entered().await;
+    p.respond(prefill_response());
+    b.wait_entered().await;
+    b.respond(axum::Json(json!({"choices": []})).into_response());
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+    assert_eq!(
+        changes(),
+        [r#"mesh_session_worker_change_total{pool="decode",reason="rebind"} 1"#]
+    );
+    assert_eq!(decode_dispatches(), 2);
+}
+
+#[tokio::test]
+async fn a_decode_server_error_releases_the_session_binding_and_a_client_error_does_not() {
+    for kind in KINDS {
+        for (status, kept) in [
+            (StatusCode::BAD_REQUEST, true),
+            (StatusCode::SERVICE_UNAVAILABLE, false),
+        ] {
+            let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+            let (mut p, mut a) = servers().await;
+            let b = GatedServer::start(WorkerType::Decode).await;
+            let decode = [a.worker.clone(), b.worker.clone()];
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                ..Default::default()
+            };
+
+            let (selected, _) = policy.select_with_decision(&decode, &info).await;
+            assert_eq!(selected, Some(0));
+            let task = dispatch_with_policy(
+                kind,
+                &p,
+                &a,
+                false,
+                Some(headers.clone()),
+                None,
+                Some(policy.clone()),
+            );
+            p.wait_entered().await;
+            p.respond(prefill_response());
+            a.wait_entered().await;
+            a.respond(status.into_response());
+            assert_eq!(result(task).await.status(), status, "{kind:?}");
+
+            // The retry or next request: a 5xx placed the session again, away
+            // from the worker that failed; a 4xx kept the binding.
+            let (selected, decision) = policy.select_with_decision(&decode, &info).await;
+            let expected = if kept {
+                (Some(0), "hit")
+            } else {
+                (Some(1), "rebind")
+            };
+            assert_eq!((selected, decision.branch), expected, "{kind:?} {status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prefill_server_error_releases_only_the_prefill_binding() {
+    for kind in KINDS {
+        let prefill_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let (mut p, mut d) = servers().await;
+        let other_prefill = GatedServer::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+        .await;
+        let other_decode = GatedServer::start(WorkerType::Decode).await;
+        let prefill = [p.worker.clone(), other_prefill.worker.clone()];
+        let decode = [d.worker.clone(), other_decode.worker.clone()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let (selected, _) = prefill_policy.select_with_decision(&prefill, &info).await;
+        assert_eq!(selected, Some(0));
+        let (selected, _) = decode_policy.select_with_decision(&decode, &info).await;
+        assert_eq!(selected, Some(0));
+        let task = dispatch_with_policy(
+            kind,
+            &p,
+            &d,
+            false,
+            Some(headers.clone()),
+            Some(prefill_policy.clone()),
+            Some(decode_policy.clone()),
+        );
+        p.wait_entered().await;
+        p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        if matches!(kind, DispatchKind::Vllm) {
+            // vLLM's prefill is detached: the decode answers the client.
+            d.wait_entered().await;
+            d.respond(prefill_response());
+        }
+        drop(result(task).await);
+        wait_load(&p.worker, 0).await;
+
+        let (selected, decision) = prefill_policy.select_with_decision(&prefill, &info).await;
+        assert_eq!((selected, decision.branch), (Some(1), "rebind"), "{kind:?}");
+        let (selected, decision) = decode_policy.select_with_decision(&decode, &info).await;
+        assert_eq!((selected, decision.branch), (Some(0), "hit"), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_idx2idx_prefill_server_error_places_the_decode_session_again() {
+    for kind in [
+        DispatchKind::Atom,
+        DispatchKind::AtomChunked,
+        DispatchKind::AtomConcurrent,
+    ] {
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        let (mut p, mut d) = servers().await;
+        let dp_worker = |server: &GatedServer, rank, role| -> Arc<dyn Worker> {
+            let url = server.worker.url().to_string();
+            Arc::new(DPAwareWorkerBuilder::new_with_type(url, rank, 2, role).build())
+        };
+        // The prefill runs on the decode's rank 0, as idx2idx maps it.
+        let prefill = dp_worker(
+            &p,
+            0,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        p.worker = prefill;
+        let decode = [
+            dp_worker(&d, 0, WorkerType::Decode),
+            dp_worker(&d, 1, WorkerType::Decode),
+        ];
+        d.worker = decode[0].clone();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let (selected, _) = policy.select_with_decision(&decode, &info).await;
+        assert_eq!(selected, Some(0));
+        let task = dispatch_with_policy(
+            kind,
+            &p,
+            &d,
+            false,
+            Some(headers.clone()),
+            None,
+            Some(policy.clone()),
+        );
+        p.wait_entered().await;
+        p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        assert!(result(task).await.status().is_server_error(), "{kind:?}");
+
+        // The retry places the decode session again, so its prefill maps to
+        // the other rank instead of the one that failed.
+        let (selected, decision) = policy.select_with_decision(&decode, &info).await;
+        assert_eq!((selected, decision.branch), (Some(1), "rebind"), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn decode_http_error_does_not_reacquire_prefill_load() {
+    for kind in KINDS {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(kind, &p, &d, true);
+        p.wait_entered().await;
+        p.respond(prefill_response());
+        d.wait_entered().await;
+        wait_load(&p.worker, 0).await;
+        d.respond((StatusCode::SERVICE_UNAVAILABLE, "decode failed").into_response());
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 1);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("decode failed"));
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_dispatch_releases_pending_load() {
+    for kind in [
+        DispatchKind::Atom,
+        DispatchKind::AtomChunked,
+        DispatchKind::Sglang,
+    ] {
+        let (p, d) = servers().await;
+        let task = dispatch(kind, &p, &d, true);
+        p.wait_entered().await;
+        assert_eq!(p.worker.load(), 1);
+        assert_eq!(p.worker.prefill_tokens(), 7);
+        assert_eq!(d.worker.load(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(p.worker.prefill_tokens(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+#[tokio::test]
+async fn vllm_detached_prefill_retains_load_until_it_finishes() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Vllm, &p, &d, true);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    drop(response);
+    assert_eq!(d.worker.load(), 0);
+    assert_eq!(p.worker.load(), 1);
+    p.respond(prefill_response());
+    wait_load(&p.worker, 0).await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn vllm_prefill_aborted_before_it_starts_records_no_dispatch() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let mut p = GatedServer::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    // The decode request fails to build before the detached prefill task runs.
+    let d = GatedServer::start_with_api_key(WorkerType::Decode, Some("bad\nkey")).await;
+
+    let task = dispatch(DispatchKind::Vllm, &p, &d, false);
+    assert_eq!(result(task).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    sleep(Duration::from_millis(20)).await;
+    assert!(p.captured.try_recv().is_err());
+    let rendered = handle.render();
+    assert!(
+        !rendered.contains("mesh_selected_dp_rank_total"),
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn nonstreaming_dispatch_releases_prefill_before_decode_body() {
+    for kind in KINDS {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(kind, &p, &d, false);
+        p.wait_entered().await;
+        assert_eq!(p.worker.load(), 1);
+        p.respond(prefill_response());
+        d.wait_entered().await;
+        wait_load(&p.worker, 0).await;
+        assert_eq!(d.worker.load(), 1);
+        d.respond(axum::Json(json!({"text":"done"})).into_response());
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+#[tokio::test]
+async fn dual_dispatch_error_cancels_the_pending_peer() {
+    for fail_prefill in [true, false] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::Sglang, &p, &d, true);
+        p.wait_entered().await;
+        d.wait_entered().await;
+        assert_eq!(p.worker.load(), 1);
+        assert_eq!(d.worker.load(), 1);
+        let failed = if fail_prefill { &mut p } else { &mut d };
+        failed.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(response);
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+async fn check_stalled_dual_dispatch_error(fail_prefill: bool) {
+    for streaming in [true, false] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::Sglang, &p, &d, streaming);
+        p.wait_entered().await;
+        d.wait_entered().await;
+        assert_eq!(p.worker.prefill_tokens(), 7);
+        let (failed, peer) = if fail_prefill {
+            (&mut p, &d)
+        } else {
+            (&mut d, &p)
+        };
+        let (response, tx) = stream_response(StatusCode::SERVICE_UNAVAILABLE);
+        failed.respond(response);
+
+        // Keep the error body open: the peer must be cancelled on headers,
+        // without waiting for the failing worker's error payload to arrive.
+        wait_load(&peer.worker, 0).await;
+        assert_eq!(failed.worker.load(), 1);
+        assert!(!task.is_finished());
+        tx.send(Ok(Bytes::from_static(b"upstream unavailable")))
+            .unwrap();
+        drop(tx);
+
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("upstream unavailable"));
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(p.worker.prefill_tokens(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+#[tokio::test]
+async fn stalled_prefill_error_body_cancels_pending_decode() {
+    check_stalled_dual_dispatch_error(true).await;
+}
+
+#[tokio::test]
+async fn stalled_decode_error_body_cancels_pending_prefill() {
+    check_stalled_dual_dispatch_error(false).await;
+}
+
+#[tokio::test]
+async fn atom_chunked_dispatch_starts_decode_before_prefill_completes() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
+    // P has not produced any response. D must nevertheless be able to
+    // preallocate and send its write request to every PP stage.
+    p.wait_entered().await;
+    d.wait_entered().await;
+    assert!(!task.is_finished());
+    p.respond(axum::Json(json!({"choices": []})).into_response());
+    wait_load(&p.worker, 0).await;
+    assert_eq!(d.worker.load(), 1);
+    d.respond(axum::Json(json!({"choices": ["decoded"]})).into_response());
+    let response = timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"choices": ["decoded"]})
+    );
+}
+
+#[tokio::test]
+async fn atom_chunked_streaming_lifecycle() {
+    for end in [
+        StreamEnd::Eof,
+        StreamEnd::Done,
+        StreamEnd::Disconnect,
+        StreamEnd::Error,
+    ] {
+        check_streaming_lifecycle(DispatchKind::AtomChunked, end).await;
+    }
+}
+
+#[tokio::test]
+async fn atom_chunked_http_error_cancels_the_pending_peer() {
+    for fail_prefill in [true, false] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
+        p.wait_entered().await;
+        d.wait_entered().await;
+        let response = (StatusCode::SERVICE_UNAVAILABLE, "failed").into_response();
+        if fail_prefill {
+            p.respond(response);
+        } else {
+            d.respond(response);
+        }
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+#[tokio::test]
+async fn atom_chunked_decode_admission_rejection_cancels_pending_prefill() {
+    for streaming in [false, true] {
+        let (p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::AtomChunked, &p, &d, streaming);
+        p.wait_entered().await;
+        d.wait_entered().await;
+        // D rejects before enqueue/200 headers. P is still waiting for ready
+        // and never supplies a response; the HTTP error must end both leases.
+        d.respond((StatusCode::BAD_REQUEST, "unsupported chunked topology").into_response());
+        assert_eq!(result(task).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(p.worker.load(), 0);
+        assert_eq!(d.worker.load(), 0);
+    }
+}
+
+/// An early-handoff prefill answer (wire contract v1): NDJSON whose lines the
+/// test writes through the returned sender.
+fn early_prefill_response() -> (
+    Response,
+    mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/x-ndjson")
+        .header("x-atom-pd-early-handoff", "1")
+        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .unwrap();
+    (response, tx)
+}
+
+/// Line 1, split over two chunks so the relay has to join them.
+fn send_early_handoff_line(tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>) {
+    let line = json!({
+        "id": "cmpl-p",
+        "prompt_token_ids": [5, 6, 7],
+        "kv_transfer_params": {
+            "do_remote_prefill": true, "do_remote_decode": false,
+            "chunked_transfer": true, "transfer_id": "xfer-early", "dp_rank": 3,
+            "remote_host": "10.0.0.1", "remote_handshake_port": 6301,
+        },
+    })
+    .to_string()
+        + "\n";
+    let (head, tail) = line.split_at(line.len() / 2);
+    tx.send(Ok(Bytes::from(head.to_string()))).unwrap();
+    tx.send(Ok(Bytes::from(tail.to_string()))).unwrap();
+}
+
+fn prefill_done_line(ok: bool) -> Bytes {
+    let reason = if ok { json!("length") } else { json!("abort") };
+    Bytes::from(
+        json!({"atom_pd_prefill_done": {"ok": ok, "finish_reason": reason}}).to_string() + "\n",
+    )
+}
+
+async fn decode_request_body(d: &mut GatedServer) -> Value {
+    let body = timeout(Duration::from_secs(5), d.bodies.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn atom_early_handoff_starts_decode_and_holds_prefill_load_until_done() {
+    for streaming in [false, true] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::Atom, &p, &d, streaming);
+        p.wait_entered().await;
+        let (response, p_tx) = early_prefill_response();
+        p.respond(response);
+        send_early_handoff_line(&p_tx);
+
+        // D gets its request from line 1, before P reports the prefill's end.
+        d.wait_entered().await;
+        let decode_body = decode_request_body(&mut d).await;
+        let kv = &decode_body["kv_transfer_params"];
+        assert_eq!(kv["remote_dp_rank"], 3, "{decode_body}");
+        assert_eq!(kv["remote_dp_size"], 1, "{decode_body}");
+        assert_eq!(kv["remote_tp_size"], 1, "{decode_body}");
+        assert_eq!(kv["transfer_id"], "xfer-early", "{decode_body}");
+        assert_eq!(kv["chunked_transfer"], true, "{decode_body}");
+        assert_eq!(kv["remote_host"], "10.0.0.1", "{decode_body}");
+        assert_eq!(kv["prompt_token_ids"], json!([5, 6, 7]), "{decode_body}");
+
+        // P is still prefilling: its load stays held while D waits.
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(p.worker.load(), 1, "P load must be held until line 2");
+        assert_eq!(p.worker.prefill_tokens(), 7, "P still holds the prompt");
+        assert_eq!(d.worker.load(), 1);
+        assert!(!task.is_finished());
+
+        p_tx.send(Ok(prefill_done_line(true))).unwrap();
+        drop(p_tx);
+        wait_load(&p.worker, 0).await;
+        assert_eq!(p.worker.prefill_tokens(), 0);
+        assert_eq!(d.worker.load(), 1);
+
+        d.respond(axum::Json(json!({"choices": ["decoded"]})).into_response());
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK, "streaming={streaming}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"choices": ["decoded"]})
+        );
+        assert_eq!((p.worker.load(), d.worker.load()), (0, 0));
+    }
+}
+
+/// D's headers can come before P's line 2 (a streaming D answers at once).
+/// The response goes out; P stays charged until its line 2, whatever it says.
+#[tokio::test]
+async fn atom_early_handoff_holds_prefill_past_decode_headers_until_line_two() {
+    for ok in [true, false] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::Atom, &p, &d, true);
+        p.wait_entered().await;
+        let (response, p_tx) = early_prefill_response();
+        p.respond(response);
+        send_early_handoff_line(&p_tx);
+        d.wait_entered().await;
+        let (response, d_tx) = stream_response(StatusCode::OK);
+        d.respond(response);
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sleep(Duration::from_millis(150)).await;
+        assert_eq!(p.worker.load(), 1, "ok={ok}: P load held until line 2");
+        assert_eq!(p.worker.prefill_tokens(), 7);
+        // A failure reported after D's headers is only logged; D ends on its own.
+        p_tx.send(Ok(prefill_done_line(ok))).unwrap();
+        drop(p_tx);
+        wait_load(&p.worker, 0).await;
+        assert_eq!(p.worker.prefill_tokens(), 0);
+        assert_eq!(d.worker.load(), 1);
+        d_tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
+            .unwrap();
+        drop(d_tx);
+        response.into_body().collect().await.unwrap();
+        assert_eq!((p.worker.load(), d.worker.load()), (0, 0));
+    }
+}
+
+/// If the client leaves after D's headers, P's load still ends with P's line 2.
+#[tokio::test]
+async fn atom_early_handoff_client_disconnect_keeps_prefill_charged_until_line_two() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Atom, &p, &d, true);
+    p.wait_entered().await;
+    let (response, p_tx) = early_prefill_response();
+    p.respond(response);
+    send_early_handoff_line(&p_tx);
+    d.wait_entered().await;
+    let (response, _d_tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    drop(result(task).await);
+    assert_eq!(d.worker.load(), 0);
+    assert_eq!(p.worker.load(), 1);
+    p_tx.send(Ok(prefill_done_line(true))).unwrap();
+    drop(p_tx);
+    wait_load(&p.worker, 0).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EarlyPrefillFailure {
+    NotOk,
+    EofWithoutDone,
+    StreamError,
+}
+
+#[tokio::test]
+async fn atom_early_handoff_prefill_failure_cancels_decode() {
+    for failure in [
+        EarlyPrefillFailure::NotOk,
+        EarlyPrefillFailure::EofWithoutDone,
+        EarlyPrefillFailure::StreamError,
+    ] {
+        let (mut p, mut d) = servers().await;
+        let task = dispatch(DispatchKind::Atom, &p, &d, true);
+        p.wait_entered().await;
+        let (response, p_tx) = early_prefill_response();
+        p.respond(response);
+        send_early_handoff_line(&p_tx);
+        d.wait_entered().await;
+        match failure {
+            EarlyPrefillFailure::NotOk => p_tx.send(Ok(prefill_done_line(false))).unwrap(),
+            EarlyPrefillFailure::EofWithoutDone => {}
+            EarlyPrefillFailure::StreamError => p_tx
+                .send(Err(std::io::Error::other("prefill died")))
+                .unwrap(),
+        }
+        drop(p_tx);
+        let response = result(task).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{failure:?}");
+        assert_eq!(response.headers()["x-mesh-error-code"], "prefill_error");
+        // D's request was dropped before it answered.
+        timeout(
+            Duration::from_secs(5),
+            d.response.as_mut().unwrap().closed(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{failure:?}: decode request was not cancelled"));
+        assert_eq!((p.worker.load(), d.worker.load()), (0, 0), "{failure:?}");
+        assert_eq!(p.worker.prefill_tokens(), 0);
+    }
+}
+
+#[tokio::test]
+async fn atom_early_handoff_decode_error_cancels_running_prefill() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Atom, &p, &d, false);
+    p.wait_entered().await;
+    let (response, p_tx) = early_prefill_response();
+    p.respond(response);
+    send_early_handoff_line(&p_tx);
+    d.wait_entered().await;
+    d.respond((StatusCode::BAD_REQUEST, "cannot receive a chunked transfer").into_response());
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // P's body is dropped: the relay stops reading it and frees P's load.
+    assert_eq!((p.worker.load(), d.worker.load()), (0, 0));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("cannot receive a chunked transfer"));
+    timeout(Duration::from_secs(5), p_tx.closed())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn atom_early_handoff_unparsable_first_line_skips_decode() {
+    let (mut p, d) = servers().await;
+    let task = dispatch(DispatchKind::Atom, &p, &d, false);
+    p.wait_entered().await;
+    let (response, p_tx) = early_prefill_response();
+    p.respond(response);
+    p_tx.send(Ok(Bytes::from_static(b"not json\n"))).unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers()["x-mesh-error-code"],
+        "prefill_parse_error"
+    );
+    assert_eq!((p.worker.load(), d.worker.load()), (0, 0));
+    assert!(timeout(Duration::from_millis(20), d.entered.notified())
+        .await
+        .is_err());
+}
+
+/// A P asked for an early handoff may still answer the legacy way (an old P,
+/// or one that declined this request): the relay behaves as today.
+#[tokio::test]
+async fn atom_legacy_prefill_answer_without_early_header_keeps_relay() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Atom, &p, &d, false);
+    p.wait_entered().await;
+    p.respond(
+        axum::Json(json!({"prompt_token_ids": [9, 9],
+            "kv_transfer_params": {"dp_rank": 2, "remote_block_ids": [1]}}))
+        .into_response(),
+    );
+    d.wait_entered().await;
+    // Legacy: P's load is gone as soon as it answered.
+    wait_load(&p.worker, 0).await;
+    let decode_body = decode_request_body(&mut d).await;
+    let kv = &decode_body["kv_transfer_params"];
+    assert_eq!(kv["remote_dp_rank"], 2, "{decode_body}");
+    assert_eq!(kv["remote_block_ids"], json!([1]), "{decode_body}");
+    assert_eq!(kv["prompt_token_ids"], json!([9, 9]), "{decode_body}");
+    d.respond(axum::Json(json!({"choices": []})).into_response());
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+    assert_eq!((p.worker.load(), d.worker.load()), (0, 0));
+}
+
+/// Two P instances behind one router. A request whose P answered early (line
+/// 1) and whose D already answered is still prefilling on that P, so P keeps
+/// its load until line 2 and the prefill policy (`cache_aware`, with the
+/// recipe's balance thresholds) sends the next request to the other, idle P,
+/// even though the busy P holds its prefix. Line 2 then releases the load.
+/// (Before this design P's guard went at line 1, so a still-prefilling P
+/// looked idle and drew the next requests.)
+#[tokio::test]
+async fn atom_early_handoff_multi_prefill_routes_by_in_flight_prefill_load() {
+    use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+    let (mut p1, mut d) = servers().await;
+    let p2 = GatedServer::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let prefills: Vec<Arc<dyn Worker>> = vec![p1.worker.clone(), p2.worker.clone()];
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 1.0,
+        balance_abs_threshold: 0,
+        balance_rel_threshold: 1.0,
+        eviction_interval_secs: 0,
+        max_tree_size: 1000,
+    });
+    policy.init_workers(&prefills);
+    let info = SelectWorkerInfo {
+        request_text: Some("the shared system prompt"),
+        ..Default::default()
+    };
+    // The first request's prefix goes to P1.
+    assert_eq!(policy.select_worker(&prefills[..1], &info).await, Some(0));
+
+    let task = dispatch(DispatchKind::Atom, &p1, &d, false);
+    p1.wait_entered().await;
+    let (response, p_tx) = early_prefill_response();
+    p1.respond(response);
+    send_early_handoff_line(&p_tx);
+    d.wait_entered().await;
+    d.respond(axum::Json(json!({"choices": ["decoded"]})).into_response());
+    // D answered (its headers and body are out) while P1 still prefills.
+    assert_eq!(result(task).await.status(), StatusCode::OK);
+    assert_eq!(p1.worker.load(), 1, "P1 stays charged until line 2");
+    assert_eq!(p1.worker.prefill_tokens(), 7);
+    assert_eq!(p2.worker.load(), 0);
+
+    // The next request with the same prefix goes to the idle P2.
+    assert_eq!(policy.select_worker(&prefills, &info).await, Some(1));
+
+    // Line 2 ends P1's prefill and its charge.
+    p_tx.send(Ok(prefill_done_line(true))).unwrap();
+    drop(p_tx);
+    wait_load(&p1.worker, 0).await;
+    assert_eq!(p1.worker.prefill_tokens(), 0);
+    assert_eq!(
+        (p1.worker.load(), p2.worker.load(), d.worker.load()),
+        (0, 0, 0)
+    );
+}
