@@ -13,8 +13,7 @@ This recipe covers these P/D deployments of DeepSeek-V4.1-Flash on MI355X:
   - c1, c32: P DEP4 (4 GPUs) + D TP8 Mono (8 GPUs), 12 GPUs, on the Mono review branch ([c1](#c1), [c32](#c32));
   - c64: P DEP4 + D DEP8 Mono, 12 GPUs ([c64](#c64));
   - c2, c4, c8, c16: P DEP4 + D TP8 Mono on the 11-26 stack ([c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16));
-  - c256: P DEP4 + D DEP8 on the 11-26 stack; a latest-stack point is pending ([c256](#c256));
-  - c512, c768: P 2x DEP2 (EPLB) + D DEP8, 12 GPUs, latest stack ([c512](#c512): result pending, [c768](#c768));
+  - c256, c512, c768: P 2x DEP2 (EPLB) + D DEP8, 12 GPUs, latest stack ([c256](#c256), [c512](#c512), [c768](#c768));
   - c1280: P 3x DEP2 (EPLB) + D DEP8, 14 GPUs, latest stack ([c1280](#c1280));
   - c2048: P 2x DEP4 (EPLB) + D DEP8, 16 GPUs, latest stack ([c2048](#c2048)).
 - **Earlier multi-P layouts at c1280 and c2048** (11-28/11-29), superseded by the points above but kept for what they showed, in [Earlier multi-P measurements](#earlier-multi-p-measurements-at-c1280-and-c2048-superseded).
@@ -70,8 +69,8 @@ Status as of 2026-12-02. "Latest stack" is described in
 | [c2](#c2), [c4](#c4), [c8](#c8), [c16](#c16) | 1P1D: P DEP4 (4) + D TP8 Mono (8), 12 | 11-26 stack | see [Points](#points) | | | 2026-11-25 | measured; not rerun on the Mono branch |
 | [c32](#c32) | 1P1D: P DEP4 (4) + D TP8 Mono (8), 12 | Mono branch | 602.6 | 22,691 | 445 | 2026-11-30 | measured |
 | [c64](#c64) | 1P1D: P DEP4 (4) + D DEP8 Mono (8), 12 | Mono branch | 431.0 | 43,709 | 728 | 2026-11-30 | measured |
-| [c256](#c256) | 1P1D: P DEP4 (4) + D DEP8 (8), 12 | 11-26 stack | 257.7 | 151,919 | 407 | 2026-11-25 | measured; latest-stack point pending |
-| [c512](#c512) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | pending | pending | pending | 2026-12-02 | run in progress; config final |
+| [c256](#c256) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 265.8 | 152,884 | 314 | 2026-12-02 | measured (Store on the P node) |
+| [c512](#c512) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 224.7 | 282,778 | 559 | 2026-12-02 | measured |
 | [c768](#c768) | 2P1D: P 2x DEP2 (2+2) + D DEP8 (8), 12 | latest stack | 194.2 | 394,524 | 2,251 | 2026-12-02 | measured, conservative (Store `-800` on P0) |
 | [c1280](#c1280) | 3P1D: P 3x DEP2 (2+2+2) + D DEP8 (8), 14 | latest stack | 135.0 | 524,189 | 1,855 | 2026-12-02 | measured |
 | [c2048](#c2048) | 2P1D: P 2x DEP4 (4+4) + D DEP8 (8), 16 | latest stack | 83.7 | 644,264 | 1,753 | 2026-12-02 | measured |
@@ -93,8 +92,8 @@ P 3x DEP2 + D DEP8, 14 GPUs, x 175.4 / y 576.6K; c2048 P 4x DEP2 + D DEP8,
 | [c16](#c16) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 753.8 | 10,754 | 378.0 | 198 / 154 / 356 / 971 | 1.002 / 0.946 / 1.327 / 1.817 | 2,856 |
 | [c32](#c32) | P DEP4 + D TP8 Mono (12) | `--max-num-seqs 64`, Mono capture table, poll 16 | 602.6 | 22,691 | - | 445 / 192 / 501 / 5,005 | - / 1.120 / 1.660 / 3.174 | 5,215 |
 | [c64](#c64) | P DEP4 + D DEP8 Mono (12) | DEP8 MegaMoE, `--max-num-seqs 16`, capture 1-16, poll 16 | 431.0 | 43,709 | - | 728 / 191 / 530 / 18,564 | - / 1.976 / 2.320 / 2.847 | 12,350 |
-| [c256](#c256) | P DEP4 + D DEP8 (12) | MegaMoE, default DEP capture table, 1 API server | 257.7 | 151,919 | 133.3 | 407 / 323 / 666 / 1,942 | 3.696 / 3.713 / 3.880 / 4.443 | 43,463 |
-| [c512](#c512) | P 2x DEP2 + D DEP8 (12) | MegaMoE large route in graphs, 81-size capture table, 4 API servers | pending | pending | - | pending | pending | pending |
+| [c256](#c256) | P 2x DEP2 + D DEP8 (12) | as c512, but 1 API server | 265.8 | 152,884 | - | 314 / 237 / 504 / 1,536 | 3.573 / 3.592 / 3.763 / 4.226 | 43,654 |
+| [c512](#c512) | P 2x DEP2 + D DEP8 (12) | MegaMoE large route in graphs, 81-size capture table, 4 API servers | 224.7 | 282,778 | - | 559 / 374 / 880 / 4,002 | 4.259 / 4.248 / 4.451 / 5.215 | 83,568 |
 | [c768](#c768) | P 2x DEP2 + D DEP8 (12) | as c512 | 194.2 | 394,524 | - | 2,251 / 1,342 / 4,630 / 14,157 | 4.797 / 4.876 / 5.150 / 5.377 | 118,626 |
 | [c1280](#c1280) | P 3x DEP2 + D DEP8 (14) | as c512 | 135.0 | 524,189 | - | 1,855 / 1,085 / 4,029 / 11,194 | 6.710 / 6.899 / 7.408 / 8.173 | 186,894 |
 | [c2048](#c2048) | P 2x DEP4 + D DEP8 (16) | as c512 | 83.7 | 644,264 | - | 1,753 / 1,239 / 2,822 / 13,147 | 10.913 / 11.275 / 11.948 / 13.572 | 269,014 |
@@ -103,7 +102,7 @@ Every point had 0 request errors and was not cancelled. "-": not computed
 for that point (mean ITL was not kept for the Mono-branch points; P90 E2E
 interactivity was computed for the 11-26 points only). Compiles inside the
 measurement window (FlyDSL AOT / aiter JIT): 0 on P and D for c2, c8, c256,
-c768 and c1280; D 0 for c32 and c64 (P not counted); P 3 (c4), P 8 (c16);
+c768 and c1280; c512 P 0 and D 1; D 0 for c32 and c64 (P not counted); P 3 (c4), P 8 (c16);
 c2048 P0 44 + P1 13 and D 0, all but one in the first minute of the window.
 For c1 the pre-warm's last pass added 0 compiles; compiles inside the window
 were not counted.
@@ -117,7 +116,8 @@ were not counted.
 | c16 | 129,047 | 819 | 1.42 | - | 161.6K | 1,032 | 98.1% |
 | c32 | 272,292 | 1,572 | 2.12 (TP8: whole D) | 4.27 | - | - | - |
 | c64 | 524,508 | 3,558 | 1.25 | 6.96 | - | - | - |
-| c256 | 1,823,027 | 12,199 | 5.67 | - | 151.0K | 1,017 | 97.0% |
+| c256 | 1,834,607 | 11,313 | 5.53 | 12.7 | 151.3K | 1,018 | 97.0% |
+| c512 | 3,393,334 | 22,174 | 12.8 | 15.1 | 146.1K | 1,043 | 96.5% |
 | c768 | 4,734,289 | 31,041 | 20.2 | 17.1 | 143.8K | 1,028 | 96.2% |
 | c1280 | 7,338,642 | 48,740 | 43.2 | 23.9 | 141.5K | 1,025 | 96.4% |
 | c2048 | 10,308,219 | 68,813 | 96.6 | 39.0 | 138.1K | 1,005 | 96.6% |
@@ -126,15 +126,17 @@ D step is derived: server-side ITL mean x 3.51 tokens per forward. At c2048
 the window average includes the ramp; in the steady part (minutes 6-52) D
 held 113.3 requests per rank at 40.4 ms per step. "-": not recorded.
 
-Superseded 11-26 points (same layout as the c1, c32, c512 and c768 rows of
-the 11-26 ladder, P DEP4 + D TP8 Mono or D DEP8, 12 GPUs; their full commands
-are in the previous revision of this recipe, ROCm/ATOM #3984):
+Superseded 11-26 points (same layout as the c1, c32, c256, c512 and c768 rows
+of the 11-26 ladder, P DEP4 + D TP8 Mono or D DEP8, 12 GPUs; their full
+commands are in the previous revision of this recipe, ROCm/ATOM #3984; the
+11-26 c256 commands are also kept in [c256](#c256)):
 
 | Point | x | y | TTFT mean (ms) | Replaced by |
 |---|---:|---:|---:|---|
 | c1 (P DEP4 + D TP8 Mono, 11-26 stack) | 1244.6 | 2,830 | 271 | c1 on the Mono branch: x +4.5%, same y |
 | c32 (P DEP4 + D TP8 Mono, 11-26 stack) | 469.6 | 22,831 | 291 | c32 on the Mono branch: x +28%, same y, TTFT tail worse (see [c32](#c32)) |
-| c512 (P DEP4 + D DEP8, 11-26 stack) | 203.6 | 273,135 | 1,170 | c512 on the latest stack (pending) |
+| c256 (P DEP4 + D DEP8, 11-26 stack) | 257.7 | 151,919 | 407 | c256 on the latest stack: x +3.1%, y +0.6%, TTFT mean -23% |
+| c512 (P DEP4 + D DEP8, 11-26 stack) | 203.6 | 273,135 | 1,170 | c512 on the latest stack: x +10.4%, y +3.5%, TTFT mean -52% |
 | c768 (P DEP4 + D DEP8, 1 TiB Store, 11-26 stack) | 160.7 | 375,861 | 2,707 | c768 on the latest stack: x +21%, y +5% |
 
 ### Per-point configuration summary
@@ -145,7 +147,7 @@ are in the previous revision of this recipe, ROCm/ATOM #3984):
 | c2-c16 | 11-26 stack | DEP4, MegaMoE, no EPLB | TP8 Mono, standard MoE, poll 16, 0.65 | 64 | Mono table (1-64) | 1 | 256 GiB on the P node | on (old #3773 revision) |
 | c32 | Mono branch | DEP4, MegaMoE, no EPLB | TP8 Mono, standard MoE, poll 16, 0.65 | 64 | Mono table (1-64) | 1 | 256 GiB on the P node | off |
 | c64 | Mono branch | DEP4, MegaMoE, no EPLB | DEP8 Mono, MegaMoE, poll 16, 0.9 | 16 | 1-16 | 1 | 256 GiB on the P node | off |
-| c256 | 11-26 stack | DEP4, MegaMoE, no EPLB | DEP8 MegaMoE, 0.9 | 128 | default DEP table (1-128) | 1 | 256 GiB on the P node | on (old #3773 revision) |
+| c256 | latest stack | as c512 | as c512 | 128 | 81 sizes | 1 | 256 GiB (4 x 64 GiB) on the P node | off |
 | c512 | latest stack | 2x DEP2, MegaMoE A4W4, EPLB (32 redundant experts) | DEP8 MegaMoE A4W4, large route in graphs, 0.9 | 128 | 81 sizes | 4 | 256 GiB (4 x 64 GiB) on a dedicated host | off |
 | c768 | latest stack | as c512 | as c512 | 128 | 81 sizes | 4 | 2 TiB (4 x 512 GiB) on a dedicated host | off |
 | c1280 | latest stack | 3x DEP2, as c512 | as c512 | 128 | 81 sizes | 4 | 2 TiB on a dedicated host | off |
@@ -168,7 +170,8 @@ per rank).
 
 ### Latest stack (c512-c2048)
 
-The c512, c768, c1280 and c2048 points (2026-12-02) share one software stack.
+The c256, c512, c768, c1280 and c2048 points (2026-12-02) share one software
+stack (the section title keeps its original range).
 P and D run the same image and ATOM tree; they differ in the aiter files.
 PR states are as of 2026-12-02. None of the local changes below is in a PR;
 they are listed so that the tree can be rebuilt.
@@ -191,7 +194,8 @@ its staging row is taken) came after these runs and was not measured.
 **Not in the measured tree:**
 
 - Early handoff. The tree has the old #3773 revision, and every P sets
-  `ATOM_PD_EARLY_HANDOFF=0`, so early handoff was **off** (EH=0) at c512-c2048.
+  `ATOM_PD_EARLY_HANDOFF=0`, so early handoff was **off** (EH=0) at c256 and
+  c512-c2048.
   #3773 has since been merged (2026-11-30, default `0`); its follow-up
   [#3976](https://github.com/ROCm/ATOM/pull/3976) (answer at schedule,
   default `1`) is open and was not used.
@@ -209,7 +213,7 @@ its staging row is taken) came after these runs and was not measured.
 |---|---|---|---|
 | `$AITER_COMMON` | P and D | `configs/model_configs/dsv41_bf16_tuned_gemm.csv`, `ops/flydsl/kernels/bmm_a8w8_mxscale_gfx950.py`, `ops/gemm_op_a8w8.py`, `ops/mhc.py`; on D also `configs/model_configs/dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv` | the ladder's aiter files (#8547, #8636, #8171, #8633), with 11 extra bf16 GEMM rows (N=32320) that this layout does not use |
 | `$AITER_D_MOE` | D | `ops/flydsl/kernels/mega_moe/` (directory), `ops/flydsl/kernels/communication_ops_utils.py` | aiter main [`4122ef51`](https://github.com/ROCm/aiter/commit/4122ef5186e2a6e14f6dc383e62ca4b92dba9793) |
-| `$AITER_P_DEP2` | P DEP2 (c512, c768, c1280) | `mega_moe/`, `communication_ops_utils.py`, and the ten #8975 files (below) | aiter main `4122ef51` + [#8946](https://github.com/ROCm/aiter/pull/8946) at `1c18a6bec` (MegaMoEV2 large_m: GEMM2 in GEMM1 completion order) + local EP2 tuning `bnt0ep1` (`AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`) + local redundant-expert layout (`AITER_MEGA_EP2_REDUNDANT=1`) + [#8975](https://github.com/ROCm/aiter/pull/8975) at `1b8a09253` |
+| `$AITER_P_DEP2` | P DEP2 (c256, c512, c768, c1280) | `mega_moe/`, `communication_ops_utils.py`, and the ten #8975 files (below) | aiter main `4122ef51` + [#8946](https://github.com/ROCm/aiter/pull/8946) at `1c18a6bec` (MegaMoEV2 large_m: GEMM2 in GEMM1 completion order) + local EP2 tuning `bnt0ep1` (`AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`) + local redundant-expert layout (`AITER_MEGA_EP2_REDUNDANT=1`) + [#8975](https://github.com/ROCm/aiter/pull/8975) at `1b8a09253` |
 | `$AITER_P_DEP4` | P DEP4 (c2048) | as `$AITER_P_DEP2` | [#8985](https://github.com/ROCm/aiter/pull/8985) at `f45e1fb3b` (EP4 MegaMoE scheduling) + local redundant-expert layout for EP4 (`AITER_MEGA_EP2_REDUNDANT=1`) + local switch that gives A4W4 #8985's 16K schedule (`AITER_MEGA_EP4_A4W4_T8985=1`, bit-identical output) + #8975 at `1b8a09253` |
 
 The ten #8975 files (4-wave MXFP8 GEMMs for DSv4.1 dense and batched
@@ -234,7 +238,7 @@ Per point, which aiter build and which switches turn each optimization on
 
 | Point | P aiter | P MegaMoE / EPLB switches | D aiter | D switches |
 |---|---|---|---|---|
-| c512, c768 (P 2x DEP2), c1280 (P 3x DEP2) | `$AITER_COMMON` (4 files) + `$AITER_P_DEP2`: #8946 done order + `bnt0ep1` + R16 + #8975 | `ATOM_MEGA_MOE_QUANT=a4w4`, `AITER_MEGA_EP2_REDUNDANT=1`, `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`, `--enable-eplb` with `num_redundant_experts` 32, `ATOM_EPLB_MAX_REBALANCES=1` | `$AITER_COMMON` (5 files) + `$AITER_D_MOE` (main `4122ef51`) | `ATOM_MEGA_MOE_QUANT=a4w4`, `ATOM_MEGA_CAPTURE_LARGE=1` (L3), no EPLB |
+| c256, c512, c768 (P 2x DEP2), c1280 (P 3x DEP2) | `$AITER_COMMON` (4 files) + `$AITER_P_DEP2`: #8946 done order + `bnt0ep1` + R16 + #8975 | `ATOM_MEGA_MOE_QUANT=a4w4`, `AITER_MEGA_EP2_REDUNDANT=1`, `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1`, `--enable-eplb` with `num_redundant_experts` 32, `ATOM_EPLB_MAX_REBALANCES=1` | `$AITER_COMMON` (5 files) + `$AITER_D_MOE` (main `4122ef51`) | `ATOM_MEGA_MOE_QUANT=a4w4`, `ATOM_MEGA_CAPTURE_LARGE=1` (L3), no EPLB |
 | c2048 (P 2x DEP4) | `$AITER_COMMON` (4 files) + `$AITER_P_DEP4`: #8985 EP4 scheduling + R16 + #8975 (no #8946, no `bnt0ep1`) | `ATOM_MEGA_MOE_QUANT=a4w4`, `AITER_MEGA_EP2_REDUNDANT=1` (also gates the EP4 redundant layout), `AITER_MEGA_EP4_A4W4_T8985=1`, `--enable-eplb` with `num_redundant_experts` 64, `ATOM_EPLB_MAX_REBALANCES=1` | as above | as above |
 
 Why A4W4 with #8985 on DEP4 P needs the extra switch: #8985's EP4 tuning
@@ -266,11 +270,14 @@ c32, c64) used the ladder's frozen router build.
   per rank.
 - **`--gpu-memory-utilization` stays at the command's value** (0.9 on P and
   D). Do not raise it.
-- **API servers:** D `--api-server-count 4` at c512 and above; P one.
-- **Mooncake Store:** a fresh Store on a dedicated host that runs no P or D:
-  master + four owners, one per NIC `rdma4`-`rdma7`. Size it to the
-  concurrency: 4 x 64 GiB = 256 GiB at c512, 4 x 512 GiB = 2 TiB at c768,
-  c1280 and c2048. `MC_RDMA_NOTIFY_ENABLED=0` on P, D, master and
+- **API servers:** D `--api-server-count 4` at c512 and above, one at c256;
+  P one.
+- **Mooncake Store:** a fresh Store, master + four owners, one per NIC
+  `rdma4`-`rdma7`. At c512-c2048 it ran on a dedicated host that runs no P
+  or D; at c256 it ran on the P node (P on GPUs 0-3 and NICs `rdma0`-`rdma3`).
+  See [Mooncake Store placement](#mooncake-store-placement) for the
+  InferenceX rule. Size it to the concurrency: 4 x 64 GiB = 256 GiB at c256
+  and c512, 4 x 512 GiB = 2 TiB at c768, c1280 and c2048. `MC_RDMA_NOTIFY_ENABLED=0` on P, D, master and
   owners (ATOM does not use Mooncake's native RDMA notify, which adds a QP and
   two 16 MiB registrations per endpoint). Wait until every owner has mounted
   all of its segments before starting the client.
@@ -288,7 +295,7 @@ QPs of one Store client went to the ERR state while their peers stayed in
 RTS, and the client retried on the same endpoint instead of rebuilding the
 connection, so that path stayed broken until the process restarted. There is
 no upstream fix yet. Watch the P logs for `error: -800` during the run.
-c2048 had none.
+c256, c512 and c2048 had none.
 
 ### PRs used and how to configure them
 
@@ -344,8 +351,10 @@ from their versions in that branch.
 
 - **`MC_TRANSFER_TIMEOUT=300` on P and D.** Mooncake's sync-write timeout is
   30 s when unset; the latest-stack points set 300.
-- **Store placement and size.** Put the Store on a host that runs no P or D,
-  and split it into owners of at most 512 GiB, one per NIC. On one NIC, the
+- **Store placement and size.** The c512-c2048 points put the Store on a
+  host that runs no P or D, which InferenceX submissions do not allow (see
+  [Mooncake Store placement](#mooncake-store-placement)). Split it into
+  owners of at most 512 GiB, one per NIC. On one NIC, the
   Store's registration plus the KV registrations of several ranks above about
   2 TiB fails with `EINVAL`, which surfaces as empty responses; a 1 TiB owner
   on a host with a large page cache failed to allocate (ENOMEM). The
@@ -377,12 +386,29 @@ from their versions in that branch.
 - **Known issue: Store `-800`.** See
   [Latest stack](#latest-stack-c512-c2048).
 
+### Mooncake Store placement
+
+For InferenceX submissions the KV DRAM pool (here the Mooncake Store) must
+run on a server that also runs inference workers (P or D). The per-server
+allowance on MI355X is 3 TB x (GPUs used on that server / 8); a dedicated
+Store node is not allowed (InferenceX `MODELS.md`, InferenceX PR #5207).
+
+- The c512, c768, c1280 and c2048 points used a dedicated Store host, so
+  they do not follow this rule as measured.
+- The c256 point ran its Store (256 GiB) on the P node, which used 4 GPUs
+  (allowance 1.5 TB). The 11-26 and Mono-branch points (c1-c64) also ran
+  a 256 GiB Store on the P node.
+- To conform at c768 and above, put the Store on the P or D node within that
+  node's allowance; a 2 TiB Store does not fit a P node that uses only 4
+  GPUs (1.5 TB), but fits an 8-GPU D node (3 TB). A co-located Store at
+  these concurrencies has not been measured in this recipe.
+
 ### Software stack
 
 Three stacks are in use; every point's section names its own. All use the
 same image, `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37`.
 
-**11-26 stack (c2, c4, c8, c16, c256; P and D identical).**
+**11-26 stack (c2, c4, c8, c16, and the superseded 11-26 c256; P and D identical).**
 
 - **ATOM**: bind-mounted at `/app/ATOM` on P and D (`$ATOM_TREE` below). The
   tree is `lirzhang/agentx-v41-curves-20261124` @ `5fcdbb6ee` (MegaMoE #3187
@@ -428,7 +454,7 @@ same image, `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab93984061012
 - **MegaMoE quantization**: A8W4 (the default; `ATOM_MEGA_MOE_QUANT` does not
   exist on this branch).
 
-**Latest stack (c512, c768, c1280, c2048).** See
+**Latest stack (c256, c512, c768, c1280, c2048).** See
 [Latest stack (c512-c2048)](#latest-stack-c512-c2048).
 
 **Router, encoding ingress and AgentX client** (every point): an atomesh
@@ -1830,11 +1856,38 @@ mean is 281 ms. The stall is on P and was not fixed in this tree.
 
 ### c256
 
-**Result.** x = 257.7 tok/s/user, y = 151,919 tok/s/GPU (total 1,823,027 tok/s over 12 GPUs, output 12,199 tok/s; span of the records 3,623.7 s). TTFT mean / P50 / P90 / P99 = 407 / 323 / 666 / 1,942 ms. ITL mean / P50 / P90 / P99 = 3.696 / 3.713 / 3.880 / 4.443 ms. 43,463 requests, 0 errors. Window 2026-11-25 20:01:55 - 21:07:25 UTC (3,930 s). Compiles inside the window: P 0, D 0. D batch per rank 5.67.
+**Result (latest stack).** x = 265.8 tok/s/user (P90 ITL 3.763 ms), y = 152,884 tok/s/GPU (total 1,834,607 tok/s over 12 GPUs, record span 3,624 s; aiperf `total_token_throughput` / 12 = 140,984). TTFT mean / P50 / P90 / P99 = 314 / 237 / 504 / 1,536 ms. ITL mean / P50 / P90 / P99 = 3.573 / 3.592 / 3.763 / 4.226 ms. 43,654 requests, 0 errors. aiperf window 2026-12-02 10:12:41 - 11:18:11 UTC (3,930 s including the cancel-drain). Compiles inside the window: P0, P1, D 0. D batch per rank 5.5, D step 12.72 ms. No Store `-800`. Against the 11-26 c256 point (257.7 / 151,919, below): x +3.1%, y +0.6%, TTFT mean 314 ms against 407 ms (-23%).
 
-**Status.** This is the 11-26 stack's c256 point and remains the c256 configuration. A c256 point on the [latest stack](#latest-stack-c512-c2048) has not been measured yet (it is scheduled after c512). At about 6-7 requests per D rank the latest stack's D changes (large MegaMoE route in graphs, #4064) are expected to matter little; that is an expectation, not a measurement.
+At 5.5 requests per D rank the latest stack's D changes (large MegaMoE route
+in graphs, #4064) have little to work on: D's step went from about 12.9 ms to
+12.72 ms. Both P instances were nearly idle (about 0.23 of measured prefill
+capacity, 0.2 requests waiting on average). Which change accounts for the
+lower TTFT was not separated.
 
-**Nodes and GPUs.** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (DEP8 MegaMoE, `--max-num-seqs 128`, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_dep8`.
+**Layout.** 2P1D: P0 DEP2 (GPUs 0-1, Store NICs `rdma0,rdma1`) + P1 DEP2
+(GPUs 2-3, `rdma2,rdma3`) on the P node, D DEP8 on the D node, 12 GPUs. Store
+256 GiB (four 64 GiB owners on `rdma4`-`rdma7`, `OWNER_GIB=64`) on the **P
+node**, not on a dedicated host: run the
+[Latest-stack setup](#latest-stack-setup-c512-c2048) Store commands on the P
+node with `STORE_HOST=$P_HOST`. The router, ingress and AgentX client ran on
+the D node (bind them to `$D_HOST`; the router's `--prefill` URLs still point
+at the P node). D is the latest-stack D command **without**
+`--api-server-count 4` (one API server). Everything else is as
+[c512](#c512).
+
+```bash
+STORE_HOST=$P_HOST   # then the Store commands of Latest-stack setup on the P node, with OWNER_GIB=64
+start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+start_p 1 2 3-4 rdma2,rdma3 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
+wait_p 0 2; wait_p 1 2
+# then D (D node, one API server), start_router 2, the ingress, the warm-up and the client with --concurrency 256
+```
+
+**11-26 c256 point (superseded).** The commands below are the 11-26 stack's
+c256 point (P DEP4 + D DEP8). They are kept because other sections reuse its
+ingress and client commands. Result: x = 257.7 tok/s/user, y = 151,919 tok/s/GPU (total 1,823,027 tok/s over 12 GPUs, output 12,199 tok/s; span of the records 3,623.7 s). TTFT mean / P50 / P90 / P99 = 407 / 323 / 666 / 1,942 ms. ITL mean / P50 / P90 / P99 = 3.696 / 3.713 / 3.880 / 4.443 ms. P90 E2E interactivity 133.3. 43,463 requests, 0 errors. Window 2026-11-25 20:01:55 - 21:07:25 UTC (3,930 s). Compiles inside the window: P 0, D 0. D batch per rank 5.67.
+
+**Nodes and GPUs (11-26 point).** P node: P (DEP4) on GPUs 0-3, plus the Mooncake Store, router, ingress and AgentX client. D node: D (DEP8 MegaMoE, `--max-num-seqs 128`, 1 API server) on GPUs 0-7. Mooncake Store 256 GiB. 12 GPUs. Ports as defined above (base 30400). Driver segment name: `4p8d_dep8`.
 
 **Mooncake Store.**
 
@@ -2056,7 +2109,9 @@ These four points share the commands below; each point's section gives only
 its layout, Store size and the calls. The stack is described in
 [Latest stack (c512-c2048)](#latest-stack-c512-c2048). Every P instance of a
 point runs on one P node (which also runs the router, ingress and AgentX
-client), D DEP8 on a D node, and the Store on a third, dedicated host.
+client), D DEP8 on a D node, and the Store on a third, dedicated host. The
+c256 point differs in placement (Store on the P node; router, ingress and
+client on the D node; see [c256](#c256)).
 
 Variables, in addition to [Setup](#setup-once-per-node-pair) (the Setup port
 constants are not used here; these points use a port base per node):
@@ -2078,8 +2133,8 @@ GPU_UUID_ORDER=$(python3 -c "import subprocess,re; o=subprocess.check_output(['r
 
 **Mooncake Store (Store host).** A master and four owners, one per NIC
 `rdma4`-`rdma7`, all with `MC_RDMA_NOTIFY_ENABLED=0`, using the templates of
-[Setup](#setup-once-per-node-pair). `OWNER_GIB` is 64 at c512 and 512 at
-c768, c1280 and c2048.
+[Setup](#setup-once-per-node-pair). `OWNER_GIB` is 64 at c256 and c512 and
+512 at c768, c1280 and c2048.
 
 ```bash
 OWNER_GIB=512
@@ -2302,13 +2357,21 @@ start_router() {  # start_router NUM_P
 
 ### c512
 
-**Result.** Pending: the 3600 s run of this configuration was in progress
-when this revision was written. The 11-26 c512 point (P DEP4 + D DEP8,
-203.6 / 273,135) is in the superseded table under [Points](#points).
+**Result.** x = 224.7 tok/s/user (P90 ITL 4.451 ms), y = 282,778 tok/s/GPU (total 3,393,334 tok/s over 12 GPUs, record span 3,625 s; aiperf `total_token_throughput` / 12 = 260,811). TTFT mean / P50 / P90 / P99 = 559 / 374 / 880 / 4,002 ms. ITL mean / P50 / P90 / P99 = 4.259 / 4.248 / 4.451 / 5.215 ms. 83,568 requests, 0 errors. aiperf window 2026-12-02 08:07:31 - 09:13:01 UTC (3,930 s including the cancel-drain). Compiles inside the window: P0 0, P1 0, D 1. D batch per rank 12.8, D step 15.11 ms. No Store `-800` on any P. Against the 11-26 c512 point (P DEP4 + D DEP8, 203.6 / 273,135, TTFT mean 1.17 s; in the superseded table under [Points](#points)): x +10.4%, y +3.5%, TTFT mean -52%.
+
+P load: both P instances at about 0.47 of their measured prefill capacity
+(0.48 / 0.46), busy 99% of the time with 1.4 requests waiting on average; D
+is far from full at 12.8 rows per rank. At this fixed concurrency the gain
+shows in x and TTFT rather than in y.
 
 **Layout.** 2P1D: P0 DEP2 (GPUs 0-1, Store NICs `rdma0,rdma1`) + P1 DEP2
 (GPUs 2-3, `rdma2,rdma3`) on the P node, D DEP8 on the D node, 12 GPUs.
-Store 256 GiB: four 64 GiB owners on the Store host (`OWNER_GIB=64`).
+Store 256 GiB: four 64 GiB owners on the dedicated Store host
+(`OWNER_GIB=64`). The client started only after the Store master reported
+the full 256 GiB with all four owners ready. The run's launch spec still
+carried a stale template note describing a 2 TiB Store; the Store that ran
+was 256 GiB (at the end 237.6 GB of 274.9 GB in use, with normal LRU
+eviction).
 
 ```bash
 start_p 0 2 1-2 rdma0,rdma1 32 $AITER_P_DEP2 AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1
@@ -2400,8 +2463,10 @@ rank of 128.
   section names its stack. The latest stack and the Mono branch depend on
   open PRs and local changes listed in [Software stack](#software-stack) and
   [Latest stack](#latest-stack-c512-c2048).
-- c512's result is pending, and c256 has not been measured on the latest
-  stack. c768 and c1280 carry the Store `-800` issue described in
+- c512-c2048 used a dedicated Store host, which InferenceX submissions do
+  not allow (see [Mooncake Store placement](#mooncake-store-placement));
+  c256 ran its Store on the P node. c768 and c1280 carry the Store `-800`
+  issue described in
   [Latest stack](#latest-stack-c512-c2048); their TTFT and y are
   conservative.
 - The 11-26 low-concurrency points did not each run on a fresh stack. c16,
@@ -2410,7 +2475,7 @@ rank of 128.
   other points ran on freshly started stacks.
 - Points ran on several MI355X node pairs of the same type.
 - P selects its GPUs by UUID (`ROCR_VISIBLE_DEVICES`) at c1, c32, c64 and
-  c512-c2048, with the local UUID patch everywhere except c1; the 11-26
+  c256-c2048, with the local UUID patch everywhere except c1; the 11-26
   points used `HIP_VISIBLE_DEVICES`.
 
 ## Earlier multi-P measurements at c1280 and c2048 (superseded)
