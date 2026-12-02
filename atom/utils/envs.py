@@ -259,6 +259,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
+    # P/D decode session placement (atom/model_engine/dp_balance.py): a request's
+    # context term equals its fixed term at this many context tokens (default:
+    # the MiniMax-M3.1 DP4 step fit, ~480K); the request-equivalents by which a
+    # session's owner must out-weigh the lightest rank before a turn moves; the
+    # seconds before a moved session may move again.
+    "ATOM_DP_BALANCE_CTX_TOKENS_PER_REQUEST": lambda: _finite_float_env(
+        "ATOM_DP_BALANCE_CTX_TOKENS_PER_REQUEST", 491520.0, allow_zero=False
+    ),
+    "ATOM_DP_BALANCE_MOVE_MARGIN": lambda: _finite_float_env(
+        "ATOM_DP_BALANCE_MOVE_MARGIN", 1.0, allow_zero=True
+    ),
+    "ATOM_DP_BALANCE_MOVE_COOLDOWN_S": lambda: _finite_float_env(
+        "ATOM_DP_BALANCE_MOVE_COOLDOWN_S", 60.0, allow_zero=True
+    ),
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),

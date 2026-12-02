@@ -10,9 +10,16 @@ context token's index key on every layer). So a rank's load is
     load = requests + sum(context tokens) / CTX_TOKENS_PER_REQUEST
 
 with a request's context term equal to its fixed term at
-``CTX_TOKENS_PER_REQUEST`` tokens. The indexer's HBM floor is ~0.25 us per 1K
-context tokens against ~17 us of per-request PA + activations, which crosses
-at ~68K tokens (`mono_c4/pd/d_cost_model.md`, §1 / §3).
+``CTX_TOKENS_PER_REQUEST`` tokens. The default is measured, not derived: on the
+MiniMax-M3.1 1P1D decode (MI455X, DP4 / EP4, DSpark K=7, AgentX C192), a fit of
+the per-second decode step against the busiest rank's requests and context
+(798 busy seconds) gives ~0.27 ms a request and ~0.56 ms per 1M context tokens
+(rmse 0.26 ms, against 0.34 ms for requests alone), so a request weighs as much
+as ~480K context tokens. The earlier indexer-floor estimate (~68K) weighted
+context ~7x too heavily and left the request-count imbalance that sets the
+lockstep step. To refit on another model or tray: fit step_ms ~ a +
+b * busiest_requests + c * busiest_context_tokens over a run's decode-census
+seconds; CTX_TOKENS_PER_REQUEST = b / c.
 
 Strict session affinity keeps each session on the rank that holds its prefix
 KV. On a P/D decode that prefix is only a push saving: a turn that lands on a
@@ -28,14 +35,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# A request's context term equals its fixed term at this many context tokens.
-CTX_TOKENS_PER_REQUEST = 65536
+from atom.utils import envs
+
+# A request's context term equals its fixed term at this many context tokens
+# (ATOM_DP_BALANCE_CTX_TOKENS_PER_REQUEST; default from the step fit above).
+CTX_TOKENS_PER_REQUEST = int(envs.ATOM_DP_BALANCE_CTX_TOKENS_PER_REQUEST)
 # Request-equivalents by which the owner must out-weigh the lightest rank
-# before a turn moves: one move then closes a gap the next turns cannot
-# immediately reopen in the other direction.
-MOVE_MARGIN = 2.0
-# Seconds a moved session stays on its new rank before it may move again.
-MOVE_COOLDOWN_S = 60.0
+# before a turn moves (ATOM_DP_BALANCE_MOVE_MARGIN). One request: under the
+# calibrated load a one-request surplus already costs the lockstep step its
+# per-request time, and a move only re-pushes the prompt the producer has.
+MOVE_MARGIN = envs.ATOM_DP_BALANCE_MOVE_MARGIN
+# Seconds a moved session stays on its new rank before it may move again
+# (ATOM_DP_BALANCE_MOVE_COOLDOWN_S).
+MOVE_COOLDOWN_S = envs.ATOM_DP_BALANCE_MOVE_COOLDOWN_S
 
 
 @dataclass
