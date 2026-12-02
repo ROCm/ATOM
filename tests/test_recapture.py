@@ -186,6 +186,7 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
             "graphs": "captured",
             "capture_s": 3.1,
             "error": None,
+            "restart_required": False,
         },
     }
     assert not sched.running, "what was running was preempted, as for any KV change"
