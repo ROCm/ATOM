@@ -18,9 +18,18 @@ from typing import Any
 
 logger = logging.getLogger("atom")
 
-# Skips that are about pressure on blocks or slots; every other skip is a
+# Skips that are about pressure on blocks or slots (KV blocks, `max_num_seqs`
+# slots, Active Slots, room kept for a request ahead); every other skip is a
 # condition the request does not meet.
-LIMIT_REASONS = ("watermark", "max_frac", "pool_full", "seq_slots")
+LIMIT_REASONS = (
+    "watermark",
+    "max_frac",
+    "pool_full",
+    "seq_slots",
+    "state_watermark",
+    "state_max_frac",
+    "room_reserved",
+)
 
 
 class EarlyLoadState:
@@ -38,6 +47,11 @@ class EarlyLoadState:
         self.settled: set[Any] = set()
         # Requests to retry only at this tick (a pressure skip).
         self.retry_at: dict[Any, int] = {}
+        # Requests refused for room (the KV pool, or the early loads' share of
+        # it): seq id -> [blocks it needs, blocks early loads behind it took
+        # since]. A request behind one is loaded early only while the second is
+        # below the first, so it cannot be passed for good.
+        self.room_waiters: dict[Any, list[int]] = {}
         # (seq id, reason) pairs already counted: a request counts once per
         # reason however many ticks it is skipped for it.
         self._counted: set[tuple[Any, str]] = set()
@@ -78,8 +92,18 @@ class EarlyLoadState:
 
     def note_submitted(self, seq: Any) -> None:
         self.entries[seq.id] = (seq, time.monotonic())
+        self.room_waiters.pop(seq.id, None)
         self.submitted += 1
         self.submitted_total += 1
+
+    def wait_for_room(self, seq_id: Any, need: int) -> None:
+        """`seq_id` was refused for room and needs `need` blocks; what early
+        loads behind it took since its first refusal is kept."""
+        waiter = self.room_waiters.get(seq_id)
+        if waiter is None:
+            self.room_waiters[seq_id] = [int(need), 0]
+        else:
+            waiter[0] = int(need)
 
     def note_prefill(self, seq_id: Any) -> None:
         """`seq_id` was put on a prefill batch: its early-load wait is over."""
@@ -95,14 +119,23 @@ class EarlyLoadState:
     def held_blocks(self) -> int:
         return sum(len(seq.block_table) for seq, _ in self.entries.values())
 
+    def held_state_slots(self) -> int:
+        """Active Slots the early-loaded requests hold (a hybrid's)."""
+        return sum(
+            len(getattr(seq, "state_slots", ())) for seq, _ in self.entries.values()
+        )
+
     def prune(self, waiting_ids: set) -> None:
         self.settled &= waiting_ids
         self.retry_at = {k: v for k, v in self.retry_at.items() if k in waiting_ids}
+        self.room_waiters = {
+            k: v for k, v in self.room_waiters.items() if k in waiting_ids
+        }
         self._counted = {k for k in self._counted if k[0] in waiting_ids}
 
     # -- reporting ------------------------------------------------------------
 
-    def maybe_log(self, total_blocks: int) -> None:
+    def maybe_log(self, total_blocks: int, total_slots: int = 0) -> None:
         now = time.monotonic()
         if now - self._last_log < self.LOG_INTERVAL_S:
             return
@@ -117,7 +150,8 @@ class EarlyLoadState:
         logger.info(
             "[EARLY-LOAD] last %.0fs: submitted=%d (total %d) "
             "skipped_by_limit=%s skipped_by_condition=%s aborted=%d "
-            "| held_blocks=%d (%.1f%% of %d) held_requests=%d "
+            "| held_blocks=%d (%.1f%% of %d) held_slots=%d of %d "
+            "held_requests=%d room_waiters=%d "
             "| to_prefill n=%d avg_wait=%.0fms",
             self.LOG_INTERVAL_S,
             self.submitted,
@@ -128,7 +162,10 @@ class EarlyLoadState:
             held,
             100.0 * frac,
             total_blocks,
+            self.held_state_slots(),
+            total_slots,
             len(self.entries),
+            len(self.room_waiters),
             self.wait_n,
             wait_ms,
         )

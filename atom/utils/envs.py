@@ -2399,6 +2399,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES": lambda: _flag_env(
         "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES", "1"
     ),
+    # umbp_store: early tier load. A waiting request's load (for Kimi-K3 both
+    # legs, KV and KDA image) starts as soon as its prefetched lookup has
+    # answered, on any scheduler tick and wherever it waits, instead of only
+    # when the admission pass reaches it with prefill budget to spare; it
+    # prefills at its turn. Bounded like the Mooncake Store's
+    # (ATOM_OFFLOAD_EARLY_LOAD_*). Needs umbp_store.lookup_threads > 0. On by
+    # default; 0 starts loads from the admission pass only, as before (A/B).
+    "ATOM_UMBP_EARLY_LOAD": lambda: _flag_env("ATOM_UMBP_EARLY_LOAD", "1"),
     # Chunks of computed prompts the miss accounting remembers, oldest dropped.
     "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS", 4_000_000

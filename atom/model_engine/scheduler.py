@@ -1417,6 +1417,7 @@ class Scheduler:
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
+        resume_over_budget = False
         for seq in self._waiting_prefills():
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
@@ -1457,9 +1458,16 @@ class Scheduler:
                 remaining, budget - pending, pending, history_len=cached, kind=kind
             )
             if chunk is None or (atomic and chunk < remaining):
+                if offload_resume:
+                    # Phase 2 passes over it, to what fits behind it; the
+                    # budget still stopped it.
+                    resume_over_budget = True
+                    continue
                 # What the batch budget has left cannot take this request.
                 return prefillable, pending, fresh, True
             if self._waits_below_resume(seq, cached, chunk, resume):
+                if offload_resume:
+                    continue  # Phase 2 passes over it, to what fits behind it.
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
@@ -1474,7 +1482,7 @@ class Scheduler:
                 return True, budget, fresh, False
             if slots == 0:
                 break
-        return prefillable, pending, fresh, False
+        return prefillable, pending, fresh, resume_over_budget
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -3085,8 +3093,14 @@ class Scheduler:
                 if chunk is None or self._waits_below_resume(
                     seq, start, chunk, seq.num_cached_tokens
                 ):
-                    self.waiting.appendleft(seq)
-                    break
+                    # Not this pass: what is left of the budget is below its
+                    # next aligned chunk (or would only recompute rows under
+                    # its resume point). It holds its blocks and keeps its
+                    # place, first in line next pass; the requests behind it
+                    # may still use what is left, as they may past a load in
+                    # flight. A request with less to compute fits in it.
+                    prefix_waiters.append(seq)
+                    continue
                 self._resume_prefill(seq, start, hit=replayed)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
                 self._assert_positive_prefill_chunk(
@@ -5012,6 +5026,38 @@ class Scheduler:
     # Ticks before a request skipped for KV pressure is looked at again.
     _EARLY_LOAD_RETRY_TICKS = 8
 
+    def _waiting_past_early_loads(self):
+        """`waiting` without the requests holding an early tier load (in
+        flight, or landed and not prefilled yet).
+
+        They keep their place in the queue (`_early_load_tier_prefixes`) and
+        hold their lookup's outcome, so the windows that bound a tick's work by
+        queue depth -- the lookup prefetch and the early-load scan -- walk past
+        them for free, as Phase 2 and the prefillable probe do. Otherwise the
+        early loads at the head fill both windows, no request behind them is
+        looked up, and early loading stops until Phase 2 prefills them.
+        """
+        entries = self._early_load.entries
+        return (seq for seq in self.waiting if seq.id not in entries)
+
+    def _early_load_room_waiter(
+        self, seq: Sequence, state: EarlyLoadState
+    ) -> list[int] | None:
+        """`seq`'s `EarlyLoadState.room_waiters` entry while it still waits for
+        room: unadmitted, and a request the early load may still take. A waiter
+        Phase 2 admitted or the early load gave up on is forgotten here."""
+        waiter = state.room_waiters.get(seq.id)
+        if waiter is None:
+            return None
+        if (
+            seq.status != SequenceStatus.WAITING
+            or seq.block_table
+            or seq.id in state.settled
+        ):
+            del state.room_waiters[seq.id]
+            return None
+        return waiter
+
     def _early_load_sweep(self, state: EarlyLoadState) -> None:
         """Drop early-load entries whose request is gone from `waiting`, and
         reclaim an aborted one at once: Phase 2 only pops it on a FIRE tick, and
@@ -5094,9 +5140,20 @@ class Scheduler:
         Bounded by KV pressure: no early allocation once the pool would pass
         `ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK`, nor once early-loaded requests
         would hold more than `ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC` of the pool.
-        Such a request is left to Phase 2, as before. So is anything the park
-        path cannot take (an unaligned HBM hit, a multimodal prompt, a load the
-        connector refuses after `allocate`, which is handed back unadmitted).
+        A request with per-request state (a hybrid's Active Slots) is bounded
+        the same way on the slot pool: a parked request holds its slots from
+        the park to the end of its prefill. Such a request is left to Phase 2,
+        as before. So is anything the park path cannot take (an unaligned HBM
+        hit, a multimodal prompt, a load the connector refuses after
+        `allocate`, which is handed back unadmitted).
+
+        A request refused for room -- the pool cannot take it now, or it would
+        pass the KV bounds -- does not stop the scan: a smaller one behind it
+        may fit, and Phase 2 already stops at it. So that the ones behind
+        cannot keep it out for good, it is passed over for at most its own
+        need in blocks (`EarlyLoadState.room_waiters`); after that the early
+        loads behind it wait until it is admitted, and the room that frees up
+        is its.
         """
         state = self._early_load
         bm = self.block_manager
@@ -5107,7 +5164,8 @@ class Scheduler:
         ):
             return 0
         total_blocks = int(bm.kv.num_usable_blocks) if bm is not None else 0
-        state.maybe_log(total_blocks)
+        total_slots = int(bm.state.num_slots) if bm is not None else 0
+        state.maybe_log(total_blocks, total_slots)
         state.tick += 1
         if state.entries:
             self._early_load_sweep(state)
@@ -5118,11 +5176,31 @@ class Scheduler:
 
         watermark = envs.ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK
         max_frac = envs.ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC
+        # The largest request the KV bounds could ever let in early: one
+        # larger is Phase 2's alone, and no room is kept for it.
+        early_share = min(watermark, max_frac) * total_blocks
         chunk = int(self.kv_connector.chunk_size or 0)
         hbs = bm.hash_block_size
         parked = 0
-        for seq in list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)):
+        # Room waiters ahead of the request at hand, in queue order.
+        ahead: list[list[int]] = []
+        previous = None
+        scan = itertools.islice(
+            self._waiting_past_early_loads(), 0, self._EARLY_LOAD_SCAN
+        )
+        for seq in list(scan):
+            if previous is not None:
+                waiter = self._early_load_room_waiter(previous, state)
+                if waiter is not None:
+                    ahead.append(waiter)
+            previous = seq
             if parked >= self._EARLY_LOAD_PER_TICK:
+                break
+            if any(passed >= need for need, passed in ahead):
+                # A request ahead was refused for room and early loads have
+                # passed it for as many blocks as it needs: what frees up next
+                # is its room.
+                state.skip(seq.id, "room_reserved")
                 break
             if not self._early_load_candidate(seq, state):
                 continue
@@ -5131,6 +5209,18 @@ class Scheduler:
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
                 break
+            if seq.has_per_req_cache and total_slots > 0:
+                # Every request behind needs as many slots, so a refusal here
+                # stops the scan, and the first request in line is the first
+                # to get a slot that frees up.
+                need_slots = bm.state_slots_per_req
+                used_slots = total_slots - bm.state.num_free()
+                if (used_slots + need_slots) / total_slots > watermark:
+                    state.skip(seq.id, "state_watermark")
+                    break
+                if (state.held_state_slots() + need_slots) / total_slots > max_frac:
+                    state.skip(seq.id, "state_max_frac")
+                    break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
                 state.skip(seq.id, "detach_no_load")
@@ -5138,9 +5228,12 @@ class Scheduler:
                 continue  # no load possible: it prefills when a FIRE admits it
             needs_remote_load = self._query_connector_prefill_match(seq, skip=False)
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
+            need = bm.num_pool_blocks(len(seq))
             if hbm_probe.num_cached_blocks < 0:
-                state.skip(seq.id, "pool_full")
-                break  # the pool cannot take it now; neither could Phase 2
+                # It does not fit now; one behind it may (a shorter prompt, a
+                # longer HBM hit).
+                self._early_load_refused_room(seq, "pool_full", need, early_share)
+                continue
             if not (needs_remote_load or seq.replay_kv_load):
                 state.skip(seq.id, "no_tier_load")
                 state.settled.add(seq.id)
@@ -5166,23 +5259,27 @@ class Scheduler:
                 continue
             # KV pressure. Counted only for a request that would load: one that
             # would not load never reached here.
-            need = bm.num_pool_blocks(len(seq))
             if total_blocks > 0:
                 if (bm.kv.num_used + need) / total_blocks > watermark:
-                    state.skip(seq.id, "watermark")
-                    state.retry_at[seq.id] = state.tick + self._EARLY_LOAD_RETRY_TICKS
+                    self._early_load_refused_room(seq, "watermark", need, early_share)
                     continue
                 if (state.held_blocks() + need) / total_blocks > max_frac:
-                    state.skip(seq.id, "max_frac")
-                    state.retry_at[seq.id] = state.tick + self._EARLY_LOAD_RETRY_TICKS
+                    self._early_load_refused_room(seq, "max_frac", need, early_share)
                     continue
             admitted = self._early_load_admit(seq, hbm_probe, needs_remote_load)
             if admitted is None:
                 continue  # held for a state verdict; retried later
-            if admitted:
-                parked += 1
-            else:
-                break  # the pool refused the allocation
+            if not admitted:
+                # The pool refused the allocation: as a request that does not
+                # fit, one behind it may.
+                self._early_load_refused_room(seq, "pool_full", need, early_share)
+                continue
+            parked += 1
+            # The blocks it holds now (none if it was taken back) are taken
+            # past every room waiter ahead of it.
+            taken = len(seq.block_table)
+            for waiter in ahead:
+                waiter[1] += taken
         if parked:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
@@ -5190,14 +5287,35 @@ class Scheduler:
     def _prefetch_waiting_lookups(self) -> None:
         """Submit the async tier lookups of the head of `waiting`, once per
         tick, with that tick's early tier load (`_schedule`, unless the pass
-        already ran ahead of it: `EarlyLoadState.take_tick_pass`)."""
+        already ran ahead of it: `EarlyLoadState.take_tick_pass`). The window
+        walks past requests holding an early load
+        (`_waiting_past_early_loads`)."""
         if self.kv_connector is None or not self.waiting:
             return
         prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            prefetch(
+                itertools.islice(
+                    self._waiting_past_early_loads(),
+                    0,
+                    envs.OFFLOAD_ASYNC_LOOKUP_DEPTH,
+                )
+            )
+
+    def _early_load_refused_room(
+        self, seq: Sequence, reason: str, need: int, early_share: float
+    ) -> None:
+        """`seq` was refused for room (`reason`); look at it again after
+        `_EARLY_LOAD_RETRY_TICKS`, and keep its place for room
+        (`EarlyLoadState.room_waiters`) unless it needs more blocks than the KV
+        bounds could ever let in early."""
+        state = self._early_load
+        state.skip(seq.id, reason)
+        state.retry_at[seq.id] = state.tick + self._EARLY_LOAD_RETRY_TICKS
+        if 0 < need <= early_share:
+            state.wait_for_room(seq.id, need)
 
     def _early_load_admit(
         self,

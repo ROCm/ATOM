@@ -264,7 +264,8 @@ class _ServerLookup(StoreLookupBase):
     def submit(self, seq: Any, lookup_id: str) -> bool:
         """Prefetch ``seq``'s per-chunk answer on a lookup thread; False when
         nothing was sent (no threads, a paused server, an empty prompt, or a
-        prefetch of it already in flight or answered)."""
+        prefetch of it already in flight or answered within the TTL). An
+        answer past the TTL is asked again; the new one replaces it."""
         if self._threads <= 0 or time.monotonic() < self.paused_until:
             return False
         sid = str(lookup_id)
@@ -279,8 +280,11 @@ class _ServerLookup(StoreLookupBase):
         placeholder: Future = Future()
         placeholder.set_result(None)
         with self._lock:
-            if sid in self._inflight or sid in self._answers:
+            if sid in self._inflight or self._fresh_answer_locked(sid):
                 return False
+            # A stale answer goes now, so that no reader takes it while the
+            # new one is in flight (`_take_answer` waits for that one).
+            self._answers.pop(sid, None)
             self._inflight[sid] = placeholder
         try:
             future = self._executor().submit(
@@ -298,8 +302,13 @@ class _ServerLookup(StoreLookupBase):
         return True
 
     def pending_ids(self):
+        """The prefetches in flight or answered within the TTL. One whose
+        answer is older is not pending: the chunked base's prefetch asks again
+        (`prefetch_lookups`)."""
         with self._lock:
-            return set(self._inflight) | set(self._answers)
+            return set(self._inflight) | {
+                sid for sid in self._answers if self._fresh_answer_locked(sid)
+            }
 
     def is_pending(self, lookup_id) -> bool:
         with self._lock:
@@ -344,6 +353,20 @@ class _ServerLookup(StoreLookupBase):
     def answered(self, lookup_id) -> bool:
         with self._lock:
             return str(lookup_id) in self._answers
+
+    def usable(self, lookup_id) -> bool:
+        """Whether an answer a lookup takes without asking the server again
+        (`_take_answer`) is held: within the TTL, and not a failed prefetch.
+        For any other answer the lookup asks the server synchronously, on the
+        scheduler thread (`UMBPStoreOffloadScheduler.lookup_ready`)."""
+        sid = str(lookup_id)
+        with self._lock:
+            return self._fresh_answer_locked(sid) and self._answers[sid][2] is not None
+
+    def _fresh_answer_locked(self, sid: str) -> bool:
+        """Whether ``sid`` has an answer within the TTL; under ``_lock``."""
+        entry = self._answers.get(sid)
+        return entry is not None and time.monotonic() - entry[3] <= _ANSWER_TTL_S
 
     def pump(self) -> None:
         """Drop answers nobody consumed."""
@@ -610,7 +633,14 @@ def _weak(seq: Any):
 class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
     """Chunked offload scheduling with a UMBP standalone server as the tier
     (``save_policy: eager``: every computed prompt chunk is put after its
-    prefill)."""
+    prefill).
+
+    Early tier load (``ATOM_UMBP_EARLY_LOAD``, on by default, with lookup
+    threads): a waiting request whose prefetched lookup answered is admitted
+    and parked for its load on any tick, wherever it waits
+    (`Scheduler._early_load_tier_prefixes`), and prefills at its turn once the
+    load has landed -- for Kimi-K3 both legs (`_JointPark`).
+    """
 
     LABEL = "UMBP offload"
 
@@ -658,6 +688,52 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
                 cfg.chunk_tokens,
                 f"umbp_store save_policy={cfg.save_policy}",
             )
+        # The early tier load (`Scheduler._early_load_tier_prefixes`) starts a
+        # load only on an answer the scheduler reads without a round trip
+        # (`lookup_ready`): a prefetched one, so not with synchronous lookups.
+        self.supports_early_load = bool(envs.ATOM_UMBP_EARLY_LOAD) and (
+            int(cfg.lookup_threads) > 0
+        )
+        self._log_early_load(int(cfg.lookup_threads))
+
+    def _log_early_load(self, lookup_threads: int) -> None:
+        """One INFO line: whether a GPU run has the early tier load armed."""
+        if self.supports_early_load:
+            logger.info(
+                "UMBP offload: early tier load on (ATOM_UMBP_EARLY_LOAD=1): a "
+                "waiting request's load starts once its prefetched lookup "
+                "answers, on any tick; bounded by "
+                "ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK=%.2f and "
+                "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC=%.2f of the KV pool and of "
+                "the Active Slots",
+                envs.ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK,
+                envs.ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC,
+            )
+        elif not envs.ATOM_UMBP_EARLY_LOAD:
+            logger.info(
+                "UMBP offload: early tier load off (ATOM_UMBP_EARLY_LOAD=0): "
+                "loads start from the admission pass only"
+            )
+        else:
+            logger.info(
+                "UMBP offload: early tier load off: umbp_store.lookup_threads "
+                "is %d and it needs prefetched lookups; loads start from the "
+                "admission pass only",
+                lookup_threads,
+            )
+
+    def lookup_ready(self, seq: Any) -> bool:
+        """Whether `seq`'s answer can be consumed without a round trip: held
+        from a lookup already taken, or prefetched within the TTL
+        (`_ServerLookup.usable`). The early tier load starts a load only on
+        such an answer; a stale or failed prefetch is not one -- its lookup
+        would ask the server on the scheduler thread -- and is asked again by
+        the next prefetch (`_ServerLookup.pending_ids`)."""
+        sid = str(seq.id)
+        held = self._lookup_results.get(sid)
+        if held is not None:
+            return held[0] is seq
+        return self._lookup_client.usable(sid)
 
     def build_connector_meta(self):
         # A request admitted without its lookup's answer (`detach_lookup`) is
