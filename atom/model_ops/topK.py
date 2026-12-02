@@ -35,12 +35,15 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # layout (set by the vLLM plugin under DP+EP); disable it there.
     if dp_size > 1 and config.moe_ep_flatten_tp_across_dp:
         return False
-    # Only the selected MoRI transport needs this switch; the TP fusion is a
-    # different mechanism, and an explicitly selected RCCL/none backend must
+    # Only the selected MoRI transport needs this switch. EP runs on it
+    # whenever it exchanges tokens across DP ranks, with or without DP
+    # attention (``FusedMoEParallelConfig.use_mori_kernels``). The TP fusion is
+    # a different mechanism, and an explicitly selected RCCL/none backend must
     # not be inferred from the mere presence of the ``mori`` Python package.
-    # EPLB always fuses: its shared expert is an ordinary routed expert.
+    # On a layer EPLB places, the shared expert is an ordinary routed expert.
     # Otherwise it is a LOCAL_REPLICA, fused when the env asks and the
-    # selected dispatch takes its rows.
+    # selected dispatch takes its rows; under EPLB, FusedMoE checks a layer
+    # EPLB does not place against the dispatch.
     requested_all2all = getattr(config, "moe_all2all_backend", "auto")
     mori_selected = (
         requested_all2all in {"auto", "mori"}
@@ -50,7 +53,6 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     if (
         dp_size > 1
         and mori_selected
-        and config.enable_dp_attention
         and config.enable_expert_parallel
         and not config.eplb_enable
         and not (

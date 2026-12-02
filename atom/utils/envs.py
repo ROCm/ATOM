@@ -1254,8 +1254,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
-    # (MoRI v2 DP+EP, stage 1 not fused) without EPLB, where the shared MLP stays
-    # separate: that dispatch gives wrong output for LOCAL_REPLICA rows
+    # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
+    # stays separate: that dispatch gives wrong output for LOCAL_REPLICA rows
     # (ROCm/aiter#8734). Under a global EPLB the switch is not read, and a
     # layer EPLB does not place is refused on that dispatch.
     "ATOM_FUSE_SHARED_EXPERT": lambda: (

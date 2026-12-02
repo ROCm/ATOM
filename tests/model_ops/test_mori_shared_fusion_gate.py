@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Whether DP attention + EP over MoRI fuses the shared expert into the routed
-MoE. CPU only: `topK` is imported against the AITER stand-ins where AITER
+"""Whether DP + EP over MoRI fuses the shared expert into the routed MoE.
+CPU only: `topK` is imported against the AITER stand-ins where AITER
 cannot run."""
 
 from types import SimpleNamespace
@@ -23,7 +23,17 @@ def impl():
         )
 
 
-def _fused(monkeypatch, impl, *, eplb, switch, transport, backend="auto", ep=True):
+def _fused(
+    monkeypatch,
+    impl,
+    *,
+    eplb,
+    switch,
+    transport,
+    backend="auto",
+    ep=True,
+    dp_attention=True,
+):
     topk = impl.topk
     monkeypatch.setattr(topk.envs, "ATOM_FUSE_SHARED_EXPERT", switch)
     monkeypatch.setattr(topk.envs, "ATOM_DISABLE_MORI_EP", False)
@@ -37,7 +47,7 @@ def _fused(monkeypatch, impl, *, eplb, switch, transport, backend="auto", ep=Tru
         parallel_config=SimpleNamespace(data_parallel_size=8),
         eplb_enable=eplb,
         moe_all2all_backend=backend,
-        enable_dp_attention=True,
+        enable_dp_attention=dp_attention,
         enable_expert_parallel=ep,
     )
     monkeypatch.setattr(topk, "get_current_atom_config", lambda: config)
@@ -60,17 +70,25 @@ def _fused(monkeypatch, impl, *, eplb, switch, transport, backend="auto", ep=Tru
         (False, True, "v2 mori", False),
     ],
 )
+# Plain DP + EP exchanges tokens over MoRI too: the same answers.
+@pytest.mark.parametrize("dp_attention", [True, False])
 def test_mori_shared_expert_fusion(
-    monkeypatch, impl, eplb, switch, transport, expected
+    monkeypatch, impl, eplb, switch, transport, expected, dp_attention
 ):
-    fused = _fused(monkeypatch, impl, eplb=eplb, switch=switch, transport=transport)
+    fused = _fused(
+        monkeypatch,
+        impl,
+        eplb=eplb,
+        switch=switch,
+        transport=transport,
+        dp_attention=dp_attention,
+    )
     assert fused is expected
 
 
 @pytest.mark.parametrize("backend, ep", [("rccl", True), ("auto", False)])
 def test_gate_is_only_for_mori_ep(monkeypatch, impl, backend, ep):
-    """RCCL, or DP attention without EP, keeps fusing on MoRI v2 with the
-    switch off."""
+    """RCCL, or DP without EP, keeps fusing on MoRI v2 with the switch off."""
     fused = _fused(
         monkeypatch,
         impl,
