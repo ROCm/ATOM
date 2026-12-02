@@ -125,4 +125,4 @@ docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4 --target trainer -t 
 
 - FP8 numerics: {doc}`/examples/fp8_training` and {doc}`/advance/fp8_quantization`
 - Algorithm details: {doc}`/advance/algorithms` and {doc}`/api/algorithms`
-- NeMo-RL GRPO parity on MI355X (GRPOPerf) is in review: {doc}`/roadmap`
+- GRPO performance optimization on MI355X (GRPOPerf, benchmarked on NeMo-RL v0.8's GRPO cases) is in progress: {doc}`/roadmap`
