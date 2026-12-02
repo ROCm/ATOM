@@ -4060,7 +4060,9 @@ class FusedMoE(torch.nn.Module):
             # describe the converted layer's activations.
             a_quant_dtype = None
         else:
-            a_quant_dtype = declared_input_quant_dtype(config, atom_config.hf_config)
+            a_quant_dtype = declared_input_quant_dtype(
+                config, getattr(atom_config, "hf_config", None)
+            )
 
         moe = FusedMoEConfig(
             num_experts=self.global_num_experts,
