@@ -103,6 +103,16 @@ class PagedAttentionImpl(nn.Module):
         self.per_token_quant = True
         self.sinks = sinks
         self.sliding_window = sliding_window if sliding_window is not None else -1
+        # Keys left of the current one the CK varlen prefill attends under a
+        # sliding window. The decode kernels attend `sliding_window` keys in
+        # all (the current one included); this prefill is given the window
+        # itself as its left extent, one key wider, unless the model asks for
+        # the decode kernels' extent (`prefill_window_left`, e.g. Ergo's
+        # sliding_window - 1).
+        prefill_window_left = kwargs.get("prefill_window_left")
+        self.prefill_window_left = (
+            self.sliding_window if prefill_window_left is None else prefill_window_left
+        )
         # Fall back to Triton/Gluon for layouts unsupported by AITer PA ASM.
         self.use_triton_attn = (
             envs.ATOM_FORCE_ATTN_TRITON
@@ -1012,7 +1022,7 @@ class PagedAttentionImpl(nn.Module):
             return o if o.dtype == output_dtype else o.to(output_dtype)
 
         sliding_window = (
-            (self.sliding_window, 0, 0) if self.sliding_window > 0 else (-1, -1, 0)
+            (self.prefill_window_left, 0, 0) if self.sliding_window > 0 else (-1, -1, 0)
         )
         o = aiter.flash_attn_varlen_func(
             q,

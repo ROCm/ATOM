@@ -466,5 +466,17 @@
     "accuracy_baseline": 0.95,
     "accuracy_baseline_model": "deepseek-ai/DeepSeek-V4-Pro",
     "_baseline_note": "Mixed prefill/decode without TBO. Threshold follows the existing V4 target baseline. This nightly entry is not exercised by the default PR accuracy jobs; validation results in the PR identify the tested source and configuration. Results from another revision do not establish equivalence for a later revision."
+  },
+  {
+    "model_name": "Ergo-MXFP4",
+    "model_path": "Amazon-FMR/Ergo",
+    "extraArgs": "--kv_cache_dtype fp8 -tp 4",
+    "env_vars": "",
+    "runner": "linux-atom-do-mi350x-8",
+    "test_level": "nightly",
+    "accuracy_threshold": 0.9,
+    "accuracy_baseline": 0.9272,
+    "accuracy_baseline_model": "Amazon-FMR/Ergo",
+    "_baseline_note": "MI355X TP4, FP8 KV: full eval (1319 samples) 3-shot flexible-extract = 0.9272 +- 0.0072 (BF16 KV 0.9227 +- 0.0074). 626 GB MXFP4 checkpoint, hence nightly."
   }
 ]

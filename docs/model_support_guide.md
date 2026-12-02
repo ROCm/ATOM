@@ -46,6 +46,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `KimiK3ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Hybrid architecture: MLA full attention + KDA linear attention, SiTU activation, MXFP4 latent MoE, MoonViT3d vision tower |
 | `KimiK31ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Original MXFP4/BF16 weights; NoPE DSA on the MLA layers, FP8 index cache and BF16 MLA KV; initial TP8 text path, see recipe for validation limits |
 | `DeepseekV41ForCausalLM` | `atom.models.deepseek_v41` | `DeepseekV41ForCausalLM` | Yes | Yes | CSA2 topology, Single-Pass mHC, Engram n-gram memory, FP8 or FP4 index plane with a paged scorer, native W4A8/FP4 weights, vision tower, native DSpark speculation |
+| `ErgoForCausalLM` | `atom.models.ergo` | `ErgoForCausalLM` | Yes | No | Text-only Amazon Ergo: sliding-window (512, GPT-J RoPE) and global NoPE attention, QK norm, FP32 residual stream with gated pre/post norms, 256 non-gated ReLU² MXFP4 experts with a learned RMSNorm per expert before the weighted sum, sigmoid top-8 routing, shared expert; MXFP8 activations on AITER `moe_gemm_a8w4` |
 
 **Note:** `DeepSeekMTP` (`atom.models.deepseek_mtp.DeepSeekMTP`), `Qwen3NextMTP` (`atom.models.qwen3_next_mtp.Qwen3NextMTP`), and `Qwen3_5MTP` (`atom.models.qwen3_5_mtp.Qwen3_5MTP`) are not in the registry — they are used exclusively as speculative draft models and are loaded separately via `EagleProposer`.
 
@@ -176,6 +177,15 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 - **Graphs:** `CUDAGraphMode.FULL` captures the whole decode forward, one graph per `(batch size, query bucket)`; `TR_HYBRID` records token graphs with attention eager between their segments. `torch.compile` is not supported.
 - **Speculation:** Native DSpark proposes five tokens from the checkpoint's three draft stages. Implemented and tested, with quality acceptance still open — see [the DSpark guide](deepseek_v41_dspark.md).
 - **Guides:** [runtime](deepseek_v41_runtime.md), [cache format and graphs](deepseek_v41_performance.md), [protocol](deepseek_v41_protocol.md), [image requests](deepseek_v41_vision.md), [DSpark](deepseek_v41_dspark.md), [recipe](../recipes/DeepSeek-V4.1-Flash.md).
+
+### Amazon Ergo (`ErgoForCausalLM`)
+
+- **Architecture:** 64 layers, hidden size 8192, 64 query and 8 KV heads of 128. Every 4th layer is global attention with no position embedding (NoPE); the others are sliding-window (512 keys including the current one) with GPT-J (interleaved) RoPE over the whole head. QK RMSNorm with FP32 weights. The residual stream stays FP32: each branch has an FP32 pre-norm (rounded to BF16 for the branch), an FP32 post-norm and a learned residual gate.
+- **MoE:** Layer 0 is a dense ReLU² MLP. The others route sigmoid top-8 of 256 experts with the score-correction bias, renormalised and scaled by 2√2. The experts are non-gated ReLU² MLPs. Each route's output is RMS-normed with its expert's learned FP32 scale before the weighted sum, so experts are expert parallel within TP: a split expert could not be normed. A shared ReLU² expert, tensor parallel, has its own output RMSNorm. The two expert GEMMs are AITER's Triton `moe_gemm_a8w4` (MXFP8 activations x the checkpoint's MXFP4 weights). The second GEMM skips its scatter reduction, and `expert_rmsnorm_weighted_sum` (`atom/model_ops/ergo_moe.py`) does the per-route norm and the weighted sum.
+- **Checkpoint:** `Amazon-FMR/Ergo`, MXFP4 routed experts as stored (packed E2M1, E8M0 per 32), everything else BF16 or FP32 as stored; ATOM loads it under the checkpoint's own tensor names. `model_type: ergo` loads without transformers' `ErgoConfig` (`atom/models/ergo_config.py`).
+- **Attention:** The sliding layers ask the CK varlen prefill for the decode kernels' window (`prefill_window_left=sliding_window - 1`), opt in, so other models' prefill is unchanged.
+- **Scope:** Validated at TP4 on MI355X with an FP8 or BF16 KV cache and CUDA graphs; text only. Not supported yet: PP, the DSpark drafter (`Amazon-FMR/Ergo-dspark`), the reasoning and tool-call parsers, `torch.compile` of the model.
+- **Guide:** [Amazon Ergo recipe](../recipes/Amazon-Ergo.md) gives the launch command and the validation.
 
 ### Qwen3.5 MTP (`Qwen3_5MTP`)
 
