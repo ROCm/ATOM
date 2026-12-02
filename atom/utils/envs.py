@@ -793,6 +793,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
     # router + latent projections, "gate" the KDA verify's f_b_proj inside the
     # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    # K2-DP's token rows a TDM pipeline: 64 (default) or 80 (a 160-row step in
+    # two groups, its weights read twice rather than three times).
+    "ATOM_KIMI_MONO_DP_GROUP_ROWS": lambda: int(
+        os.getenv("ATOM_KIMI_MONO_DP_GROUP_ROWS", "64")
+    ),
     "ATOM_KIMI_MONO_DP_PARTS": lambda: frozenset(
         part
         for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")

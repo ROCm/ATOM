@@ -17,14 +17,14 @@ ROWS = [1, 7, 8, 16, 40, 63, 64, 65, 120, 128, 152, 160, 177, 200, 256, 511, 512
 BF16 = torch.bfloat16
 
 
-@pytest.fixture(scope="module")
-def kernels():
+@pytest.fixture(scope="module", params=[64, 80], ids=["groups64", "groups80"])
+def kernels(request):
     chip_info = pytest.importorskip("aiter.jit.utils.chip_info")
     if chip_info.get_gfx() != "gfx1250":
         pytest.skip("K2-DP's kernels are gfx1250's")
     from atom.models.kimi_k3.mono.k2_dp import K2DpKernels
 
-    return K2DpKernels()
+    return K2DpKernels(request.param)
 
 
 def _weights(rows, cols, seed):
