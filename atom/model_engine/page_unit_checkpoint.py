@@ -216,6 +216,8 @@ class CheckpointRecord:
     unit_ids: tuple[int, ...]
     state: str = COPYING
     pin_count: int = 0
+    # Times restored (`begin_restore`), not distinct requests: a shared
+    # prefix, or one conversation again after a preemption or a fallback.
     restores: int = 0
     # The image the storing request resumed from, or -1. Demoted the first
     # time this one is restored; see
@@ -478,8 +480,8 @@ class PageUnitCheckpointStore:
 
     def demote(self, prefix_hash: int) -> bool:
         """Make `prefix_hash`'s READY image the first to evict; False if it is
-        no longer held, or if more than one request has resumed from it (a
-        shared prefix, not one conversation's superseded turn).
+        no longer held, or if it has been restored more than once (a shared
+        prefix, or one conversation again after a preemption or a fallback).
 
         Not released: a request that shares the prefix may still restore it,
         and `begin_restore` then moves it back to the warm end.

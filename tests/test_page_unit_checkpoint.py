@@ -1005,7 +1005,7 @@ class TestRerankCheckpoints:
 
         assert c.store._lru[c.store.lookup(11)] != float("-inf")
         assert c.checkpoints_demoted == 0
-        # 11 has now been resumed from twice: a shared prefix, never demoted
+        # 11 has now been restored twice (turn 3 fell back to it): never demoted
         self.resume(c, _seq(3), 22)
         assert c.checkpoints_demoted == 0
 
