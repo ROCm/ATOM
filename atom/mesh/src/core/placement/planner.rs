@@ -75,6 +75,8 @@ pub struct DefaultPlanner {
     workers: Arc<dyn WorkerSource>,
     policies: Arc<dyn PolicySource>,
     prefill_on_decode_rank: bool,
+    /// The decodes whose prefill idx2idx moves to their DP rank.
+    rank_mapped: fn(&dyn Worker) -> bool,
 }
 
 impl DefaultPlanner {
@@ -83,6 +85,7 @@ impl DefaultPlanner {
             workers,
             policies,
             prefill_on_decode_rank: false,
+            rank_mapped: |_| true,
         }
     }
 
@@ -91,6 +94,13 @@ impl DefaultPlanner {
     /// request runs on.
     pub fn with_prefill_on_decode_rank(mut self, enabled: bool) -> Self {
         self.prefill_on_decode_rank = enabled;
+        self
+    }
+
+    /// Keep the prefill on the decode's rank only for the decodes `rank_mapped` names, the
+    /// ones whose pairs the router maps (the gRPC router, ATOM pairs alone).
+    pub fn with_rank_mapped_decodes(mut self, rank_mapped: fn(&dyn Worker) -> bool) -> Self {
+        self.rank_mapped = rank_mapped;
         self
     }
 
@@ -162,8 +172,10 @@ impl DefaultPlanner {
             None
         };
         let prefill_candidates = match &decode_first {
-            Some(decode) => on_decode_rank(prefill_candidates, decode.worker.as_ref()),
-            None => prefill_candidates,
+            Some(decode) if (self.rank_mapped)(decode.worker.as_ref()) => {
+                on_decode_rank(prefill_candidates, decode.worker.as_ref())
+            }
+            _ => prefill_candidates,
         };
         let prefill = apply_policy(
             &prefill_candidates,
@@ -219,23 +231,32 @@ impl PdPlanner for DefaultPlanner {
             }
         }
 
-        let regular_pool = self.workers.workers_filtered(
-            req.model_id,
-            Some(WorkerType::Regular),
-            conn_mode.clone(),
-        );
-        let prefill_pool = self.workers.workers_filtered(
-            req.model_id,
-            Some(WorkerType::Prefill {
-                bootstrap_port: None,
-            }),
-            conn_mode.clone(),
-        );
-        let decode_pool = self.workers.workers_filtered(
-            req.model_id,
-            Some(WorkerType::Decode),
-            conn_mode.clone(),
-        );
+        // A chat goes only to the workers that serve the template its prompt rendered
+        // with; a pool that has none of them refuses it, to be retried.
+        let mut template_refused = false;
+        let mut pool = |worker_type| {
+            let pool =
+                self.workers
+                    .workers_filtered(req.model_id, Some(worker_type), conn_mode.clone());
+            let Some(template) = req.chat_template else {
+                return pool;
+            };
+            let had_workers = !pool.is_empty();
+            let pool: Vec<_> = pool
+                .into_iter()
+                .filter(|worker| template.served_by(worker.as_ref()))
+                .collect();
+            template_refused |= had_workers && pool.is_empty();
+            pool
+        };
+        let regular_pool = pool(WorkerType::Regular);
+        let prefill_pool = pool(WorkerType::Prefill {
+            bootstrap_port: None,
+        });
+        let decode_pool = pool(WorkerType::Decode);
+        if template_refused {
+            return Err(PlacementError::ChatTemplateChanged);
+        }
 
         if !regular_pool.is_empty() {
             self.plan_single(req, regular_pool).await

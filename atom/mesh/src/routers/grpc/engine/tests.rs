@@ -55,6 +55,8 @@ mod a_payload_to_proto {
             log_metrics: false,
             dp_session_id: None,
             dp_parent_session_id: None,
+            chat_template: None,
+            tokenizer_id: None,
         }
     }
 
@@ -821,6 +823,8 @@ mod e_engine_dispatch {
             log_metrics: false,
             dp_session_id: None,
             dp_parent_session_id: None,
+            chat_template: None,
+            tokenizer_id: None,
         }
     }
 

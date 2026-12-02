@@ -6,6 +6,8 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
+#[cfg(feature = "grpc-client")]
+use super::engine::atom::pair::AtomPairs;
 use super::engine::{Dispatcher, GrpcEngine};
 use crate::{
     app_context::AppContext,
@@ -16,7 +18,7 @@ use crate::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
-        AttachedBody, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
+        AttachedBody, RuntimeType, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
     policies::PolicyRegistry,
@@ -132,27 +134,48 @@ impl Pipeline {
             worker_registry,
             policy_registry,
             metrics_labels::BACKEND_REGULAR,
+            false,
         )
     }
 
+    /// With `prefill_on_decode_rank`, decode is planned first and an ATOM decode's prefill
+    /// on its DP rank (`DefaultPlanner::with_prefill_on_decode_rank`), as `AtomPairs` maps it.
     pub fn new_pd(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        Self::with_label(worker_registry, policy_registry, metrics_labels::BACKEND_PD)
+        Self::with_label(
+            worker_registry,
+            policy_registry,
+            metrics_labels::BACKEND_PD,
+            prefill_on_decode_rank,
+        )
+    }
+
+    /// Runs ATOM pairs through `pairs` rather than the dual dispatch.
+    #[cfg(feature = "grpc-client")]
+    pub(crate) fn with_atom_pairs(self, pairs: AtomPairs) -> Self {
+        Self {
+            engine: Arc::new(GrpcEngine::with_atom_pairs(pairs)),
+            ..self
+        }
     }
 
     fn with_label(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         backend_label: &'static str,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        let planner: Arc<dyn PdPlanner> = Arc::new(DefaultPlanner::new(
+        let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
             Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-        ));
+        )
+        .with_prefill_on_decode_rank(prefill_on_decode_rank)
+        .with_rank_mapped_decodes(|decode| decode.metadata().runtime_type == RuntimeType::Atom);
         Self {
-            planner,
+            planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
             atom_output: None,
@@ -204,11 +227,11 @@ impl Pipeline {
             Err(e) => return self.record_chat_err(&model, start, e),
         };
         self.read_as_atom(&mut resp_ctx);
-        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx, &components).await {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let guards = self.load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch_with_tokenizer(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -264,11 +287,11 @@ impl Pipeline {
                 Err(e) => return self.record_generate_err(&model_for_metric, start, e),
             };
         self.read_as_atom(&mut resp_ctx);
-        let mut placement = match self.plan_for(&payload, &resp_ctx).await {
+        let mut placement = match self.plan_for(&payload, &resp_ctx, &components).await {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let guards = self.load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch_with_tokenizer(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -318,8 +341,8 @@ impl Pipeline {
         }
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
-        let mut placement = self.plan_for(&payload, &resp_ctx).await?;
-        let _guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let mut placement = self.plan_for(&payload, &resp_ctx, &components).await?;
+        let _guards = self.load_guards(&mut placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
             .dispatch_with_tokenizer(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -329,10 +352,25 @@ impl Pipeline {
         render::chat_aggregator::process_typed(stream, resp_ctx).await
     }
 
+    /// The loads held until the response ends; none when dispatch holds them.
+    fn load_guards(
+        &self,
+        plan: &mut PlacementPlan,
+        headers: Option<&HeaderMap>,
+    ) -> Vec<WorkerLoadGuard> {
+        if self.engine.holds_load(plan) {
+            return Vec::new();
+        }
+        make_load_guards(plan, headers)
+    }
+
+    /// The request's placement, refused once the tokenizer that encoded its prompt has
+    /// left (`GenerationPayload::tokenizer_id`).
     async fn plan_for(
         &self,
         payload: &GenerationPayload,
         resp_ctx: &ResponseContext,
+        components: &AppContext,
     ) -> Result<PlacementPlan, Response> {
         let tokens = if payload.token_ids.is_empty() {
             None
@@ -349,11 +387,19 @@ impl Pipeline {
             // Image routing keys are HTTP chat only: this path routes on
             // the text and tokens alone.
             media_count: 0,
+            chat_template: payload.chat_template.as_ref(),
         };
-        self.planner
-            .plan(&descriptor)
-            .await
-            .map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
+        let plan = self.planner.plan(&descriptor).await;
+        // Checked after planning read the workers: one admitted once the tokenizer left
+        // may serve another checkpoint, or another template than a chat's fallback file.
+        let registry = &components.tokenizer_registry;
+        let left = (payload.tokenizer_id.as_ref()).is_some_and(|id| !registry.contains_id(id));
+        let plan = if left {
+            Err(PlacementError::TokenizerChanged)
+        } else {
+            plan
+        };
+        plan.map_err(|e| placement_err_to_response_log(e, resp_ctx.model_id.as_deref()))
     }
 
     fn record_chat_err(&self, model: &str, _start: Instant, resp: Response) -> Response {

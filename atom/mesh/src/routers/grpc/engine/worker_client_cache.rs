@@ -116,6 +116,22 @@ impl GrpcClient {
         }
     }
 
+    /// Why this router refuses the worker: an ATOM worker's `atom.grpc.v1` protocol
+    /// version differs from the router's. SGLang and vLLM workers report none.
+    pub async fn protocol_refusal(
+        &self,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(feature = "grpc-client")]
+        if let Self::Atom(client) = self {
+            let version = client.get_server_info().await?.protocol_version;
+            let current = crate::atom_engine::grpc::ProtocolVersion::Current as u32;
+            return Ok((version != current).then(|| {
+                format!("its atom.grpc.v1 protocol version is {version}, this router's {current}")
+            }));
+        }
+        Ok(None)
+    }
+
     pub async fn get_model_info(
         &self,
     ) -> Result<ModelInfo, Box<dyn std::error::Error + Send + Sync>> {
@@ -204,6 +220,21 @@ impl ModelInfo {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        // ATOM names its own formats; the parsers atomesh reads them with.
+        #[cfg(feature = "grpc-client")]
+        if let ModelInfo::Atom(info) = self {
+            use crate::routers::grpc::engine::atom::{reasoning_parser, tool_call_parser};
+            let format = info.tool_call_format.as_deref();
+            let end_marker = info.reasoning_end_marker.as_deref();
+            for (key, parser) in [
+                ("tool_call_parser", format.and_then(tool_call_parser)),
+                ("reasoning_parser", end_marker.and_then(reasoning_parser)),
+            ] {
+                if let Some(parser) = parser {
+                    labels.insert(key.to_string(), parser.to_string());
                 }
             }
         }

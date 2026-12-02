@@ -19,7 +19,11 @@ mod a_pipeline_construction {
     #[test]
     fn test_new_pd_sets_backend_label() {
         let ctx = shared();
-        let p = Pipeline::new_pd(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        let p = Pipeline::new_pd(
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            false,
+        );
         let _ = p;
     }
 }
@@ -258,6 +262,161 @@ mod b_execute_chat {
         }
         let p = pipeline_regular();
         _assert_signature(&p);
+    }
+
+    /// A chat goes only to the ATOM workers that serve the template its prompt rendered
+    /// with, here beside one registered with another; with none of them, a retryable 503.
+    #[tokio::test]
+    async fn test_a_chat_is_placed_only_on_workers_serving_its_template() {
+        use crate::core::{
+            placement::{
+                planner::DefaultPlanner,
+                registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
+            },
+            BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker,
+        };
+
+        let ctx = shared();
+        let loaded = ctx.tokenizer_registry.get_by_name("m").unwrap().id;
+        ctx.tokenizer_inline_templates
+            .write()
+            .insert(loaded, "old".into());
+        for (url, template) in [("grpc://atom:1", "old"), ("grpc://atom:2", "new")] {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc { port: None })
+                    .runtime_type(RuntimeType::Atom)
+                    .model_id("m")
+                    .label("chat_template", template)
+                    .build(),
+            );
+            ctx.worker_registry.register(worker);
+        }
+        let planner = DefaultPlanner::new(
+            Arc::new(WorkerRegistryAdapter::new(ctx.worker_registry.clone())),
+            Arc::new(PolicyRegistryAdapter::new(ctx.policy_registry.clone())),
+        );
+        let dispatcher = Arc::new(test_mocks::MockDispatcher::repeat_with_stream(|| {
+            Ok(synthetic_single_stream(scripted_chunks()))
+        }));
+        let p = test_mocks::pipeline_with(
+            Arc::new(planner),
+            dispatcher.clone(),
+            metrics_labels::BACKEND_REGULAR,
+        );
+        let chat = || p.execute_chat(chat_req(false), None, Some("m".to_string()), ctx.clone());
+        for _ in 0..8 {
+            assert_eq!(chat().await.status(), StatusCode::OK);
+        }
+        let placed: Vec<_> = dispatcher
+            .calls()
+            .into_iter()
+            .map(|c| c.worker_url)
+            .collect();
+        assert_eq!(placed, vec!["grpc://atom:1"; 8]);
+
+        ctx.worker_registry.remove_by_url("grpc://atom:1");
+        let resp = chat().await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("chat_template_changed"), "{body}");
+    }
+
+    /// A request gets the retryable 503 when, before it is placed, its model's last worker
+    /// leaves with the tokenizer and another registers, which may serve another checkpoint:
+    /// a chat rendered with the first's own template file (the successor, advertising another
+    /// template with no file of its own, matches its fallback), one rendered with its
+    /// model's encoder (`ChatControls`), and a completion.
+    #[tokio::test]
+    async fn test_a_request_whose_tokenizer_left_before_placement_is_refused() {
+        use async_trait::async_trait;
+
+        use crate::core::{
+            placement::{
+                planner::DefaultPlanner,
+                registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
+                PdPlanner, PlacementPlan, RequestDescriptor,
+            },
+            steps::tokenizer_registration::drop_tokenizer,
+            BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker,
+        };
+        use crate::routers::prepare::chat_render::ChatControls;
+
+        fn atom_worker(url: &str, own_file: Option<&str>) -> Arc<dyn Worker> {
+            let mut worker = BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc { port: None })
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+                .label("chat_template", "new");
+            if let Some(file) = own_file {
+                worker = worker.chat_template(file);
+            }
+            Arc::new(worker.build())
+        }
+
+        /// Replaces the model's worker, and so its tokenizer, before planning.
+        struct ReplacedBeforePlanning(Arc<AppContext>, DefaultPlanner);
+
+        #[async_trait]
+        impl PdPlanner for ReplacedBeforePlanning {
+            async fn plan(
+                &self,
+                req: &RequestDescriptor<'_>,
+            ) -> Result<PlacementPlan, PlacementError> {
+                let ReplacedBeforePlanning(ctx, planner) = self;
+                ctx.worker_registry.remove_by_url("grpc://atom:1");
+                drop_tokenizer(ctx, "m");
+                ctx.worker_registry
+                    .register(atom_worker("grpc://atom:2", None));
+                planner.plan(req).await
+            }
+        }
+
+        for (controls, chat) in [
+            (None, true),
+            (Some(ChatControls::DeepseekV41), true),
+            (None, false),
+        ] {
+            let ctx = shared();
+            let loaded = ctx.tokenizer_registry.get_by_name("m").unwrap().id;
+            ctx.tokenizer_template_files
+                .write()
+                .insert(loaded.clone(), "old.jinja".into());
+            if let Some(controls) = controls {
+                ctx.chat_controls.write().insert(loaded, controls);
+            }
+            ctx.worker_registry
+                .register(atom_worker("grpc://atom:1", Some("old.jinja")));
+            let planner = DefaultPlanner::new(
+                Arc::new(WorkerRegistryAdapter::new(ctx.worker_registry.clone())),
+                Arc::new(PolicyRegistryAdapter::new(ctx.policy_registry.clone())),
+            );
+            let dispatcher = Arc::new(test_mocks::MockDispatcher::repeat_with_stream(|| {
+                Ok(synthetic_single_stream(scripted_chunks()))
+            }));
+            let p = test_mocks::pipeline_with(
+                Arc::new(ReplacedBeforePlanning(ctx.clone(), planner)),
+                dispatcher.clone(),
+                metrics_labels::BACKEND_REGULAR,
+            );
+            let model = Some("m".to_string());
+            let resp = if chat {
+                p.execute_chat(chat_req(false), None, model, ctx.clone())
+                    .await
+            } else {
+                let completion = serde_json::json!({"text": "hi", "model": "m"});
+                let completion = Arc::new(serde_json::from_value(completion).unwrap());
+                p.execute_generate(completion, None, model, ctx.clone())
+                    .await
+            };
+            let case = format!("controls {controls:?}, chat {chat}");
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(body.contains("tokenizer_changed"), "{case}: {body}");
+            assert!(dispatcher.calls().is_empty(), "{case}");
+        }
     }
 }
 

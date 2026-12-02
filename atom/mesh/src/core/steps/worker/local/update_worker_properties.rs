@@ -1,14 +1,31 @@
 //! Step to update worker properties.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use tracing::{debug, info};
-use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
+use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
-use crate::core::{
-    steps::workflow_data::WorkerUpdateWorkflowData, BasicWorkerBuilder, HealthConfig, Worker,
+use crate::{
+    core::{
+        steps::workflow_data::WorkerUpdateWorkflowData, BasicWorkerBuilder, HealthConfig, Worker,
+    },
+    routers::prepare::chat_template::render_settings,
 };
+
+/// Whether merging `update` into a worker's `labels` changes what its chats render with:
+/// its advertised template, default template kwargs or reasoning toggle.
+fn changes_rendering(labels: &HashMap<String, String>, update: &HashMap<String, String>) -> bool {
+    let mut updated = labels.clone();
+    updated.extend(update.clone());
+    let rendering = |labels: &HashMap<String, String>| {
+        (
+            labels.get("chat_template").cloned(),
+            render_settings(labels),
+        )
+    };
+    rendering(&updated) != rendering(labels)
+}
 
 /// Step to update worker properties.
 ///
@@ -40,6 +57,21 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             "Updating properties for {} worker(s)",
             workers_to_update.len()
         );
+
+        // Registration admits these (`admit_model_template`); an update must not change them.
+        let changed = (request.labels.as_ref()).and_then(|update| {
+            (workers_to_update.iter()).find(|w| changes_rendering(&w.metadata().labels, update))
+        });
+        if let Some(worker) = changed {
+            return Err(WorkflowError::StepFailed {
+                step_id: StepId::new("update_worker_properties"),
+                message: format!(
+                    "Refused to update {}: its chat template, default chat template kwargs \
+                     and reasoning toggle labels change only by redeploying it",
+                    worker.url()
+                ),
+            });
+        }
 
         let mut updated_workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_update.len());
 

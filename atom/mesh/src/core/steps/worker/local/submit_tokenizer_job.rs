@@ -40,6 +40,8 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
             .actual_workers
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
+        let worker_ids = (context.data.worker_ids.as_ref())
+            .ok_or_else(|| WorkflowError::ContextValueNotFound("worker_ids".to_string()))?;
 
         // Get job queue
         let job_queue = match app_context.worker_job_queue.get() {
@@ -57,11 +59,16 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
             .chat_template
             .clone()
             .or_else(|| app_context.router_config.chat_template.clone());
+        // Without one, the worker's own template (an ATOM worker's GetModelInfo label)
+        let inline_chat_template = match chat_template {
+            Some(_) => None,
+            None => labels.get("chat_template").cloned(),
+        };
 
         // Get cache config from router config
         let cache_config = app_context.router_config.tokenizer_cache.to_option();
 
-        for worker in workers.iter() {
+        for (worker, worker_id) in workers.iter().zip(worker_ids) {
             let model_id = worker.model_id().to_string();
 
             // Get tokenizer path with fallback chain:
@@ -113,6 +120,8 @@ impl StepExecutor<LocalWorkerWorkflowData> for SubmitTokenizerJobStep {
                 name: model_id.clone(),
                 source: tokenizer_path,
                 chat_template_path: chat_template.clone(),
+                inline_chat_template: inline_chat_template.clone(),
+                worker_id: Some(worker_id.clone()),
                 cache_config: cache_config.clone(),
                 fail_on_duplicate: false,
             };
