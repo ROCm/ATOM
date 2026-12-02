@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Check Insight's Ray integration on a local, CPU-only Ray cluster.
+
+The unit tests stand in for Ray. This runs the real thing without a GPU:
+
+- A launch hook's patch reaches a ``RayWorkerGroup`` actor's environment,
+  including a ``${VAR}`` prepend that Ray expands from the inherited value.
+- A graceful-exit budget lets an actor run its exit handlers, which is how
+  rocm-trace-lite writes its last records; ``ray.kill`` alone skips them.
+- ``EngineStatsPollMixin`` never waits, keeps one request per replica, and the
+  engine collector counts a hung replica's timeout once.
+- A clock probe through an actor calibrates to an offset near zero.
+
+Usage:
+    python atomrl/tests/integration/run_insight_ray_cpu_check.py
+"""
+
+from __future__ import annotations
+
+import atexit
+import functools
+import logging
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import ray
+from atomrl.controller.ray_cluster import ResourcePool
+from atomrl.controller.ray_worker_group import RayWorkerGroup
+from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
+from atomrl.insight.api.engine import BOUNDARIES, COUNTER_KEYS, GAUGE_KEYS
+from atomrl.insight.api.launch import EMPTY_PATCH, LaunchPatch, WorkerSpec
+from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
+from atomrl.insight.core.clock import calibrate
+from atomrl.insight.integration.callback import clock_probe
+from atomrl.insight.plugins.collectors.engine import EngineCollector
+
+logger = logging.getLogger(__name__)
+
+ENV = "INSIGHT_CHECK_ENV"
+PATH_LIST = "INSIGHT_CHECK_PATH"
+EXIT_BUDGET_S = 10.0
+HANG_S = 60.0
+
+
+class CheckWorker:
+    """A worker that reports its environment and leaves a mark when it exits."""
+
+    def __init__(self, rank: int, world_size: int, marker_dir: str) -> None:
+        self.rank = rank
+        marker = Path(marker_dir) / f"exited-r{rank}"
+        atexit.register(marker.write_text, "exit handlers ran")
+
+    def env(self) -> dict[str, str | None]:
+        return {name: os.environ.get(name) for name in (ENV, PATH_LIST)}
+
+    def wall_time_ns(self) -> int:
+        return time.time_ns()
+
+
+class RankZeroHook:
+    """Patches rank 0 only, so one actor is traced and one isn't."""
+
+    def prepare_worker(self, spec: WorkerSpec) -> LaunchPatch:
+        if spec.rank != 0:
+            return EMPTY_PATCH
+        return LaunchPatch(
+            launch_id="a0l0",
+            env={ENV: f"{spec.role}-r{spec.rank}"},
+            env_prepend={PATH_LIST: "/front"},
+            graceful_exit_s=EXIT_BUDGET_S,
+        )
+
+
+@ray.remote(num_cpus=0, max_concurrency=4)
+class StatsServer:
+    """A replica whose statistics take ``delay_s`` to read."""
+
+    def __init__(self, replica: int, delay_s: float) -> None:
+        self.replica = replica
+        self.delay_s = delay_s
+        self.requests = 0
+
+    def engine_stats(self) -> dict[str, Any]:
+        self.requests += 1
+        time.sleep(self.delay_s)
+        return {
+            "replica": self.replica,
+            "instance": "check",
+            "read_wall_ns": time.time_ns(),
+            "resolution_s": 1.0,
+            "boundary": None,
+            **{key: None for key in COUNTER_KEYS + GAUGE_KEYS},
+            BOUNDARIES: [],
+        }
+
+    def request_count(self) -> int:
+        return self.requests
+
+
+class Replicas(EngineStatsPollMixin):
+    def __init__(self, servers: list[Any]) -> None:
+        self.servers = servers
+
+
+class NullObserver:
+    enabled = True
+
+    def emit(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+def _wait_for(predicate, timeout_s: float) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
+    pool = ResourcePool(name="insight_check", num_gpus=0, process_on_nodes=[2])
+    group = RayWorkerGroup(
+        CheckWorker,
+        pool,
+        2,
+        worker_kwargs={"marker_dir": marker_dir},
+        role="actor",
+        launch_hook=RankZeroHook(),
+    )
+    group.start()
+    patched, plain = ray.get([actor.env.remote() for actor in group.actors])
+    logger.info("rank 0 environment: %s", patched)
+    logger.info("rank 1 environment: %s", plain)
+    probe = clock_probe(functools.partial(group.call_single_async, 0, "wall_time_ns"))
+    estimate = calibrate(probe)
+    logger.info(
+        "clock probe through an actor: offset %.3f ms, uncertainty %.3f ms",
+        estimate.offset_ns / 1e6,
+        estimate.uncertainty_ns / 1e6,
+    )
+    group.stop()
+    marker = Path(marker_dir)
+    graceful = _wait_for((marker / "exited-r0").exists, EXIT_BUDGET_S)
+    time.sleep(1.0)
+    killed_clean = not (marker / "exited-r1").exists()
+    logger.info(
+        "exit handlers: rank 0 (10 s budget) ran=%s, rank 1 (ray.kill) ran=%s",
+        graceful,
+        not killed_clean,
+    )
+    return {
+        "patch reaches the patched actor": patched[ENV] == "actor-r0",
+        "${VAR} prepend keeps the inherited value": patched[PATH_LIST]
+        == "/front:/base",
+        "an unpatched actor is unchanged": plain == {ENV: None, PATH_LIST: "/base"},
+        "clock offset on one machine is near zero": abs(estimate.offset_ns) < 50e6,
+        "graceful exit runs exit handlers": graceful,
+        "ray.kill skips exit handlers": killed_clean,
+    }
+
+
+def check_polling() -> dict[str, bool]:
+    servers = [StatsServer.remote(0, 0.0), StatsServer.remote(1, HANG_S)]
+    replicas = Replicas(servers)
+    collector = EngineCollector({"interval_s": 3600.0, "timeout_s": 1.0})
+    collector.start(
+        None,
+        RuntimeServices(observer=NullObserver(), named={ENGINE_STATS_SOURCE: replicas}),
+    )
+    longest_poll_s = 0.0
+    for _ in range(15):
+        started = time.perf_counter()
+        collector.poll_once()
+        longest_poll_s = max(longest_poll_s, time.perf_counter() - started)
+        time.sleep(0.2)
+    collector.stop()
+    requests = ray.get([server.request_count.remote() for server in servers])
+    health = collector.health()
+    logger.info(
+        "polling: longest poll %.1f ms, requests per replica %s, health %s",
+        longest_poll_s * 1e3,
+        requests,
+        health,
+    )
+    for server in servers:
+        ray.kill(server)
+    return {
+        "poll never waits on a replica": longest_poll_s < 0.25,
+        "a healthy replica is polled repeatedly": requests[0] >= 10,
+        "a hung replica gets no second request": requests[1] == 1,
+        "the hung replica's timeout counts once": health["timeouts"] == 1
+        and health["timed_out_now"] == 1,
+    }
+
+
+def main() -> int:
+    """Run the checks on a fresh local Ray cluster and log each result."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    os.environ[PATH_LIST] = "/base"  # inherited by the cluster's workers
+    ray.init(num_cpus=4, include_dashboard=False, log_to_driver=False)
+    try:
+        with tempfile.TemporaryDirectory() as marker_dir:
+            results = check_launch_hook_and_graceful_exit(marker_dir)
+        results.update(check_polling())
+    finally:
+        ray.shutdown()
+    for name, passed in results.items():
+        logger.info("%s  %s", "PASS" if passed else "FAIL", name)
+    return 0 if all(results.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

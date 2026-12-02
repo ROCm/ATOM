@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import threading
 import time
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -248,6 +252,69 @@ def test_clock_probes_emit_calibrations(tmp_path) -> None:
     clock = next(e for e in events if e.kind == "clock")
     assert clock.attrs["host"] == "host-b"
     assert abs(clock.attrs["offset_ns"] - 5_000_000) < 1_000_000
+
+
+def _manifest_of(manager) -> dict:
+    return json.loads((manager.attempt_dir / "manifest.json").read_text())
+
+
+def _until(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.02)
+
+
+def test_a_host_added_during_a_calibration_is_calibrated_promptly(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    calibrating = threading.Event()
+
+    def slow() -> int:
+        calibrating.set()
+        time.sleep(0.05)
+        return time.time_ns()
+
+    manager.add_clock_probe("host-a", slow)
+    assert calibrating.wait(5.0)
+    manager.add_clock_probe("host-b", time.time_ns)
+    _until(lambda: set(_manifest_of(manager).get("clocks", {})) == {"host-a", "host-b"})
+    started = time.monotonic()
+    manager.close("complete")
+    assert time.monotonic() - started < 5.0
+
+
+def test_a_failing_clock_probe_is_counted_and_warned_about_once(
+    tmp_path, caplog
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="atomrl.insight.core.manager")
+    manager = _manager(tmp_path)
+
+    def busy() -> int:
+        raise TimeoutError("worker busy")
+
+    manager.add_clock_probe("host-x", busy)
+    _until(lambda: _manifest_of(manager).get("clock_probe_failures", {}).get("host-x"))
+    manager._calibrate_all()
+    manager.close("complete")
+    assert _manifest_of(manager)["clock_probe_failures"]["host-x"] == 2
+    warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "host-x" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_a_relative_output_dir_is_made_absolute(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    manager = InsightManager(
+        InsightSettings.from_mapping({"output_dir": "rel/insight", "sinks": {}})
+    )
+    manager.open()
+    manager.close("complete")
+    attempt = manager.context.attempt_dir
+    assert os.path.isabs(attempt)
+    assert Path(attempt).resolve().is_relative_to(tmp_path.resolve())
 
 
 def test_dataset_hashes_are_recorded(tmp_path) -> None:

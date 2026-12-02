@@ -37,6 +37,8 @@ DROP_QUEUE_FULL = "queue_full"
 DROP_SINK_ERROR = "sink_error"
 DROP_NOT_RUNNING = "not_running"
 DROP_UNDELIVERED = "undelivered_at_close"
+# The batch an abandoned sink was still writing; it may or may not have landed.
+DROP_IN_FLIGHT = "in_flight_at_close"
 
 
 class SinkChannel:
@@ -70,6 +72,7 @@ class SinkChannel:
         self._flush_interval_s = max(0.01, flush_interval_s)
         self._queue: deque[tuple[InsightEvent, int]] = deque()
         self._queued_bytes = 0
+        self._in_flight: list[InsightEvent] = []
         self._cond = threading.Condition()
         self._closing = False
         self._state = STATE_RUNNING
@@ -125,6 +128,7 @@ class SinkChannel:
                 event, size = self._queue.popleft()
                 self._queued_bytes -= size
                 batch.append(event)
+            self._in_flight = batch
             finished = self._closing and not self._queue
             return batch, finished
 
@@ -143,20 +147,30 @@ class SinkChannel:
         while True:
             batch, finished = self._take_batch()
             if batch:
+                error: Exception | None = None
                 try:
                     self._sink.write_batch(batch)
-                    self._written += len(batch)
-                    self._failures = 0
                 except Exception as exc:  # noqa: BLE001 -- isolate the sink
-                    with self._cond:
+                    error = exc
+                with self._cond:
+                    self._in_flight = []
+                    # join() has already counted an abandoned thread's batch.
+                    abandoned = self._state == STATE_ABANDONED
+                    if not abandoned and error is None:
+                        self._written += len(batch)
+                        self._failures = 0
+                    elif not abandoned:
                         for event in batch:
                             self._drop_locked(event.kind, DROP_SINK_ERROR)
-                    self._failures += 1
+                        self._failures += 1
+                if abandoned:
+                    break
+                if error is not None:
                     logger.warning(
-                        "Insight sink %s failed to write: %s", self.name, exc
+                        "Insight sink %s failed to write: %s", self.name, error
                     )
                     if self._failures >= MAX_CONSECUTIVE_FAILURES:
-                        self._fail(exc)
+                        self._fail(error)
                         break
             now = time.monotonic()
             if finished or now - last_flush >= self._flush_interval_s:
@@ -185,8 +199,9 @@ class SinkChannel:
     def join(self, timeout_s: float) -> bool:
         """Wait for the delivery thread. Returns whether it finished.
 
-        A thread still running is marked abandoned, and what it hadn't
-        delivered is counted as dropped.
+        A thread still running is marked abandoned. What it hadn't delivered
+        is counted as dropped: the batch it was writing as in flight, since it
+        may or may not have been written, and the rest as undelivered.
         """
         if self._thread.is_alive():
             self._thread.join(max(0.0, timeout_s))
@@ -195,6 +210,8 @@ class SinkChannel:
         with self._cond:
             self._state = STATE_ABANDONED
             self._reason = "still delivering at the shutdown deadline"
+            for event in self._in_flight:
+                self._drop_locked(event.kind, DROP_IN_FLIGHT)
             for event, _ in self._queue:
                 self._drop_locked(event.kind, DROP_UNDELIVERED)
             self._queue.clear()
@@ -210,6 +227,7 @@ class SinkChannel:
                 "written": self._written,
                 "queued": len(self._queue),
                 "queued_bytes": self._queued_bytes,
+                "in_flight": len(self._in_flight),
                 "dropped": dict(self._dropped),
                 "dropped_by_kind": dict(self._dropped_kinds),
             }

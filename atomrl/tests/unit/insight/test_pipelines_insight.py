@@ -14,7 +14,7 @@ import torch
 from atomrl.insight.api.identity import GROUP_ID_COLUMN, RESPONSE_ID_COLUMN
 from atomrl.insight.api.observer import NULL_OBSERVER
 from atomrl.insight.api.stages import SPAN_SYNC_DRAIN, SPAN_SYNC_PAUSE
-from atomrl.trainer import rl_trainer
+from atomrl.trainer import fully_async_rollout, rl_trainer
 from atomrl.trainer.fully_async_rollout import StreamingRollout
 from atomrl.trainer.one_step_off_policy import OneStepOffPolicyRollout
 from atomrl.trainer.rl_trainer import RLTrainer
@@ -125,6 +125,78 @@ def test_dropped_groups_are_reported(recorder) -> None:
     rollout.close()
     kept = {e["group_id"]: e["kept"] for e in recorder.of("group")}
     assert kept[0] is True and kept[1] is False and kept[2] is True
+
+
+class GatedBackend(Backend):
+    """Holds ``finish`` for prompt 0 until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def finish(self, handle):
+        if handle == 0:
+            self.entered.set()
+            self.release.wait()
+        return super().finish(handle)
+
+
+class NeverFinishes(Backend):
+    def wait(self, handles, timeout):
+        time.sleep(min(timeout, 0.005))
+        return []
+
+
+def _closed(recorder) -> dict:
+    [closed] = recorder.of("rollout_state", "closed")
+    return closed
+
+
+def test_groups_finishing_while_close_joins_are_counted_as_expired(recorder) -> None:
+    backend = GatedBackend()
+    rollout = _rollout(backend, recorder)
+    _eventually(backend.entered.is_set)
+    closer = threading.Thread(target=rollout.close)
+    closer.start()
+    time.sleep(0.05)
+    backend.release.set()
+    closer.join(15.0)
+    kinds = [kind for kind, name, _, _ in recorder.events if kind != "rollout_state"]
+    groups = recorder.of("group")
+    closed = _closed(recorder)
+    assert groups and kinds == ["group"] * len(groups)
+    last_group = max(i for i, e in enumerate(recorder.events) if e[0] == "group")
+    closed_at = next(i for i, e in enumerate(recorder.events) if e[1] == "closed")
+    assert last_group < closed_at
+    assert closed["groups_expired"] == len(groups)
+    assert closed["tokens_expired"] == sum(g["response_tokens"] for g in groups)
+    assert closed["groups_cancelled"] == closed["groups_unresolved"] == 0
+
+
+def test_groups_still_running_when_close_gives_up_are_unresolved(
+    recorder, monkeypatch
+) -> None:
+    monkeypatch.setattr(fully_async_rollout, "CLOSE_TIMEOUT_S", 0.1)
+    backend = GatedBackend()
+    rollout = _rollout(backend, recorder)
+    _eventually(backend.entered.is_set)
+    rollout.close()
+    closed = _closed(recorder)
+    assert closed["groups_unresolved"] == closed["groups_in_flight"] >= 1
+    assert closed["groups_cancelled"] == 0
+    backend.release.set()
+    time.sleep(0.2)
+    assert recorder.of("group") == []
+
+
+def test_groups_an_exited_rollout_left_running_are_cancelled(recorder) -> None:
+    rollout = _rollout(NeverFinishes(), recorder)
+    _eventually(lambda: recorder.of("rollout_state"))
+    rollout.close()
+    closed = _closed(recorder)
+    assert closed["groups_cancelled"] == closed["groups_in_flight"] >= 1
+    assert closed["groups_unresolved"] == 0 and closed["groups_expired"] == 0
 
 
 def test_batches_and_submissions_are_the_same_with_insight_off(recorder) -> None:

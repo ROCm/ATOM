@@ -124,6 +124,10 @@ class VLLMRayServer:
 
         return {"replica": self.replica_rank, **process_info(attempt_dir)}
 
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
+
     def engine_stats(self) -> dict[str, Any]:
         """Insight's snapshot. vLLM's statistics come later, so every value is None."""
         return {

@@ -11,6 +11,7 @@ import time
 
 from atomrl.insight.api.events import SCHEMA_VERSION, InsightEvent
 from atomrl.insight.core.event_bus import (
+    DROP_IN_FLIGHT,
     DROP_QUEUE_FULL,
     DROP_UNDELIVERED,
     EventBus,
@@ -165,3 +166,57 @@ def test_shutdown_is_bounded_and_marks_a_stuck_sink_abandoned() -> None:
     assert snapshot["state"] == STATE_ABANDONED
     assert snapshot["dropped"][DROP_UNDELIVERED] >= 1
     sink.release.set()
+
+
+def test_the_batch_being_written_when_abandoned_is_counted_once() -> None:
+    sink = BlockingSink()
+    channel = _channel(sink)
+    for seq in range(3):
+        channel.offer(_event(seq), 10)
+    _wait(sink.entered.is_set)
+    in_flight = channel.snapshot()["in_flight"]
+    assert 1 <= in_flight <= 3
+    channel.offer(_event(99), 10)
+    channel.begin_close()
+    assert not channel.join(0.1)
+    dropped = {DROP_IN_FLIGHT: in_flight, DROP_UNDELIVERED: 3 - in_flight + 1}
+    snapshot = channel.snapshot()
+    assert snapshot["dropped"] == dropped and snapshot["written"] == 0
+    sink.release.set()
+    _wait(lambda: sink.closed)
+    after = channel.snapshot()
+    assert after["dropped"] == dropped and after["written"] == 0
+    assert after["state"] == STATE_ABANDONED and after["in_flight"] == 0
+
+
+class SlowSink(RecordingSink):
+    def write_batch(self, events) -> None:
+        time.sleep(0.002)
+        super().write_batch(events)
+
+
+def test_sustained_overload_keeps_the_bounds_and_accounts_for_every_event() -> None:
+    sink = SlowSink()
+    channel = _channel(sink, max_events=200, max_bytes=20_000)
+    offered = 20_000
+
+    def produce(first: int) -> None:
+        for seq in range(first, offered, 4):
+            channel.offer(_event(seq, kind="step" if seq % 10 == 0 else "span"), 100)
+
+    producers = [threading.Thread(target=produce, args=(i,)) for i in range(4)]
+    for producer in producers:
+        producer.start()
+    peak_events = peak_bytes = 0
+    while any(producer.is_alive() for producer in producers):
+        snapshot = channel.snapshot()
+        peak_events = max(peak_events, snapshot["queued"])
+        peak_bytes = max(peak_bytes, snapshot["queued_bytes"])
+    for producer in producers:
+        producer.join()
+    channel.begin_close()
+    assert channel.join(10.0)
+    snapshot = channel.snapshot()
+    assert peak_events <= 200 and peak_bytes <= 20_000
+    assert snapshot["written"] + sum(snapshot["dropped"].values()) == offered
+    assert len(sink.events) == snapshot["written"] > 0

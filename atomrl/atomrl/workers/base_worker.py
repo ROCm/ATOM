@@ -128,6 +128,7 @@ if _torch.cuda.is_available():
 del _setup_gpu_visibility_early
 
 import logging
+import time
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -232,6 +233,10 @@ class BaseWorker(ABC):
         from atomrl.utils.process_info import process_info
 
         return {"rank": self.rank, **process_info(attempt_dir)}
+
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
 
     def setup_distributed(
         self,

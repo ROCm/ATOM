@@ -105,16 +105,17 @@ class EngineCollector:
             self._polls += 1
         for snapshot in snapshots:
             self._ingest(snapshot)
-        outstanding = self._source.outstanding()
+        # Recomputed from the requests' ages each time: a request that completed
+        # has been replaced by a new one, so its replica drops out until the
+        # new request also runs late, which counts as another timeout.
+        late = {
+            replica
+            for replica, age_s in self._source.outstanding().items()
+            if age_s > self._options["timeout_s"]
+        }
         with self._lock:
-            for replica, age_s in outstanding.items():
-                if (
-                    age_s > self._options["timeout_s"]
-                    and replica not in self._timed_out
-                ):
-                    self._timed_out.add(replica)
-                    self._timeouts += 1
-            self._timed_out &= set(outstanding)
+            self._timeouts += len(late - self._timed_out)
+            self._timed_out = late
 
     def _ingest(self, snapshot: Mapping[str, Any]) -> None:
         if "error" in snapshot:

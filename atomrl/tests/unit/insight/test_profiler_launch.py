@@ -341,6 +341,27 @@ def test_worker_groups_apply_the_hook_and_exit_gracefully(monkeypatch) -> None:
     assert group._actors == [] and group._graceful_exit_s == []
 
 
+def test_spawned_views_keep_the_role_hook_and_exit_budgets(monkeypatch) -> None:
+    pool = SimpleNamespace(world_size=2, detached=False, name="actor_pool")
+    fused = rwg.RayWorkerGroup(object, pool, 2, role="actor+ref", launch_hook=Hook())
+    fused._actors.extend(["w0", "w1"])
+    fused._graceful_exit_s.extend([30.0, 30.0])
+    views = fused.spawn(["actor", "ref"])
+    for view in views.values():
+        assert view.role == "actor+ref" and view.launch_hook is fused.launch_hook
+        assert view.actors is fused.actors
+    stopped: list = []
+    monkeypatch.setattr(
+        rwg,
+        "stop_actors",
+        lambda actors, budgets: stopped.append((list(actors), list(budgets))),
+    )
+    views["actor"].stop()
+    views["ref"].stop()
+    assert stopped == [(["w0", "w1"], [30.0, 30.0]), ([], [])]
+    assert fused.actors == []
+
+
 def test_replica_managers_stop_their_servers_gracefully(monkeypatch) -> None:
     monkeypatch.setattr(ray, "get", lambda refs: None)
     for module, cls in (

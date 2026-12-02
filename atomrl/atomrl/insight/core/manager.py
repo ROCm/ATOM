@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -63,7 +64,7 @@ from atomrl.insight.core.manifest import (
     sha256_file,
 )
 from atomrl.insight.core.registry import PluginRegistry, builtin_registry
-from atomrl.insight.core.schema import estimate_bytes, freeze_attrs
+from atomrl.insight.core.schema import freeze_and_measure
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +112,7 @@ class EmittingObserver:
         if self._closed:
             return
         try:
-            frozen = freeze_attrs(attrs)
+            frozen, size = freeze_and_measure(attrs)
             if not kind:
                 raise ValueError("an event needs a kind")
             wall, mono = time.time_ns(), time.monotonic_ns()
@@ -133,7 +134,7 @@ class EmittingObserver:
             )
             self.emitted_events += 1
             self._last = (kind, name, event.step, wall)
-            self._publish(event, estimate_bytes(frozen))
+            self._publish(event, size)
         except Exception as exc:  # noqa: BLE001 -- emit never raises
             self.invalid_events += 1
             if self.invalid_events == 1:
@@ -235,6 +236,9 @@ class InsightManager:
         self._housekeeping: threading.Thread | None = None
         self._clock_thread: threading.Thread | None = None
         self._clock_probes: dict[str, Callable[[], int]] = {}
+        self._clock_pending: set[str] = set()
+        self._clock_wake = threading.Event()
+        self._clock_failures: dict[str, int] = {}
         self._background: list[threading.Thread] = []
         self._paths: AttemptPaths | None = None
         self._context: RunContext | None = None
@@ -251,7 +255,10 @@ class InsightManager:
         A sink that can't be created or opened is recorded as failed; the
         others still run.
         """
-        self._paths = open_attempt(self._settings.output_dir, self._run_id)
+        # Absolute, because a worker resolves a relative path against its own
+        # working directory. Symlinks are kept, as shared mounts are named.
+        output_dir = os.path.abspath(os.path.expanduser(self._settings.output_dir))
+        self._paths = open_attempt(output_dir, self._run_id)
         self._context = RunContext(
             run_id=self._run_id,
             attempt_id=self._paths.attempt_id,
@@ -499,26 +506,39 @@ class InsightManager:
 
         ``probe`` returns the remote host's wall time in nanoseconds. Probes
         run on their own thread, so a slow one never delays the health record.
+        A host added while that thread runs is calibrated straight away.
         """
         with self._lock:
             self._clock_probes[host] = probe
+            self._clock_pending.add(host)
             start = self._clock_thread is None
             if start:
                 self._clock_thread = threading.Thread(
                     target=self._clock_loop, name="insight-clock", daemon=True
                 )
+        self._clock_wake.set()
         if start:
             assert self._clock_thread is not None
             self._clock_thread.start()
 
     def _calibrate_all(self) -> None:
         with self._lock:
-            probes = dict(self._clock_probes)
+            hosts = list(self._clock_probes)
+        self._calibrate(hosts)
+
+    def _calibrate(self, hosts: list[str]) -> None:
+        with self._lock:
+            probes = {host: self._clock_probes[host] for host in hosts}
         for host, probe in probes.items():
             try:
                 estimate = calibrate(probe)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Insight clock probe of %s failed: %s", host, exc)
+                # A busy worker can miss every recalibration; say so once.
+                failures = self._clock_failures.get(host, 0) + 1
+                self._clock_failures[host] = failures
+                self._manifest_set("clock_probe_failures", host, failures)
+                log = logger.warning if failures == 1 else logger.debug
+                log("Insight clock probe of %s failed: %s", host, exc)
                 continue
             record = dataclasses.asdict(estimate)
             self.observer.emit(KIND_CLOCK, host=host, **record)
@@ -527,10 +547,17 @@ class InsightManager:
             self._write_manifest()
 
     def _clock_loop(self) -> None:
-        while True:
-            self._calibrate_all()
-            if self._stop.wait(CALIBRATION_INTERVAL_S):
-                return
+        next_round = time.monotonic()
+        while not self._stop.is_set():
+            self._clock_wake.clear()
+            with self._lock:
+                hosts = sorted(self._clock_pending)
+                self._clock_pending.clear()
+                if time.monotonic() >= next_round:
+                    hosts = sorted(self._clock_probes)
+                    next_round = time.monotonic() + CALIBRATION_INTERVAL_S
+            self._calibrate(hosts)
+            self._clock_wake.wait(max(0.0, next_round - time.monotonic()))
 
     # -- collectors -----------------------------------------------------
 
@@ -660,6 +687,7 @@ class InsightManager:
         observer.emit(KIND_RUN, NAME_ENDED, state=state)
         observer.close()
         self._stop.set()
+        self._clock_wake.set()
         if self._housekeeping is not None:
             self._housekeeping.join(timeout=2.0)
         finished = self._bus.close(self._settings.shutdown_timeout_s)

@@ -23,7 +23,6 @@ from atomrl.insight.api.events import (
 
 HEADER_KEY = "insight_header"
 
-_SCALARS = (bool, int, float, str, type(None))
 _EVENT_FIELDS = (
     "kind",
     "name",
@@ -42,29 +41,56 @@ class PayloadError(ValueError):
     """An event's attributes break the payload limits."""
 
 
-def _check_scalar(key: str, value: Any) -> Any:
-    if not isinstance(value, _SCALARS):
+# What an event is charged against the queues' byte bounds, at or above what
+# CPython holds: the event with its fixed fields and attribute mapping, and for
+# each value a reference plus a small object (a str's header alone is 49
+# bytes), then each string's characters.
+_EVENT_BYTES = 512
+_VALUE_BYTES = 56
+_OTHER_SCALARS = (bool, int, float, type(None))
+
+
+def _not_scalar(key: str, value: Any) -> PayloadError:
+    return PayloadError(
+        f"attribute {key!r}: {type(value).__name__} isn't a number, boolean, "
+        "None or string"
+    )
+
+
+def _text_bytes(key: str, text: str) -> int:
+    """Check a string's length; return its characters' bytes."""
+    if len(text) > MAX_STRING_LENGTH:
         raise PayloadError(
-            f"attribute {key!r}: {type(value).__name__} isn't a number, boolean, "
-            "None or string"
-        )
-    if isinstance(value, str) and len(value) > MAX_STRING_LENGTH:
-        raise PayloadError(
-            f"attribute {key!r}: string of {len(value)} characters exceeds "
+            f"attribute {key!r}: string of {len(text)} characters exceeds "
             f"{MAX_STRING_LENGTH}"
         )
-    return value
+    # CPython stores up to four bytes a character for text that isn't ASCII.
+    return len(text) if text.isascii() else 4 * len(text)
 
 
-def _freeze_sequence(key: str, value: Any) -> tuple[Any, ...]:
+def _scalar_bytes(key: str, value: Any) -> int:
+    if isinstance(value, str):
+        return _VALUE_BYTES + _text_bytes(key, value)
+    if not isinstance(value, _OTHER_SCALARS):
+        raise _not_scalar(key, value)
+    return _VALUE_BYTES
+
+
+def _freeze_sequence(key: str, value: Any) -> tuple[tuple[Any, ...], int]:
     if len(value) > MAX_SEQUENCE_LENGTH:
         raise PayloadError(
             f"attribute {key!r}: {len(value)} items exceed {MAX_SEQUENCE_LENGTH}"
         )
-    return tuple(_check_scalar(key, item) for item in value)
+    size = _VALUE_BYTES * (len(value) + 1)
+    for item in value:
+        if isinstance(item, str):
+            size += _text_bytes(key, item)
+        elif not isinstance(item, _OTHER_SCALARS):
+            raise _not_scalar(key, item)
+    return tuple(value), size
 
 
-def _freeze_value(key: str, value: Any) -> Any:
+def _freeze_value(key: str, value: Any) -> tuple[Any, int]:
     if isinstance(value, (list, tuple)):
         return _freeze_sequence(key, value)
     if isinstance(value, Mapping):
@@ -73,54 +99,55 @@ def _freeze_value(key: str, value: Any) -> Any:
                 f"attribute {key!r}: {len(value)} entries exceed {MAX_SEQUENCE_LENGTH}"
             )
         frozen: dict[str, Any] = {}
+        size = _VALUE_BYTES * (len(value) + 1)
         for sub_key, sub_value in value.items():
             name = f"{key}.{sub_key}"
             if not isinstance(sub_key, str):
                 raise PayloadError(f"attribute {name!r}: keys must be strings")
-            frozen[sub_key] = (
-                _freeze_sequence(name, sub_value)
-                if isinstance(sub_value, (list, tuple))
-                else _check_scalar(name, sub_value)
-            )
-        return MappingProxyType(frozen)
-    return _check_scalar(key, value)
+            if isinstance(sub_value, (list, tuple)):
+                frozen[sub_key], sub_size = _freeze_sequence(name, sub_value)
+            else:
+                frozen[sub_key], sub_size = sub_value, _scalar_bytes(name, sub_value)
+            size += len(sub_key) + sub_size
+        return MappingProxyType(frozen), size
+    return value, _scalar_bytes(key, value)
 
 
-def freeze_attrs(attrs: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Validate attributes and return a deep, read-only copy.
+def freeze_and_measure(attrs: Mapping[str, Any]) -> tuple[Mapping[str, Any], int]:
+    """Validate attributes; return a deep, read-only copy and its size.
 
     Values are scalars, flat lists of scalars, or dictionaries whose values
     are scalars or flat lists. Lists become tuples and dictionaries become
     read-only mappings, so a caller that later changes its own containers
-    can't change what a sink writes.
+    can't change what a sink writes. The size, for the queues' byte bounds,
+    counts strings' characters wherever they are, so the bound holds for
+    text-heavy payloads; it's computed in the same pass as the copy.
 
     Raises:
         PayloadError: If a value breaks the payload limits.
     """
     if len(attrs) > MAX_ATTRS:
         raise PayloadError(f"{len(attrs)} attributes exceed {MAX_ATTRS}")
-    return MappingProxyType(
-        {key: _freeze_value(key, value) for key, value in attrs.items()}
-    )
+    frozen: dict[str, Any] = {}
+    size = _EVENT_BYTES + _VALUE_BYTES * (len(attrs) + 1)
+    for key, value in attrs.items():
+        frozen[key], value_size = _freeze_value(key, value)
+        size += len(key) + value_size
+    return MappingProxyType(frozen), size
+
+
+def freeze_attrs(attrs: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate attributes and return a deep, read-only copy.
+
+    Raises:
+        PayloadError: If a value breaks the payload limits.
+    """
+    return freeze_and_measure(attrs)[0]
 
 
 def estimate_bytes(attrs: Mapping[str, Any]) -> int:
-    """Cheaply estimate an event's encoded size, for the queues' byte bounds."""
-    size = 160  # the fixed fields
-    for key, value in attrs.items():
-        size += len(key) + 4
-        if isinstance(value, str):
-            size += len(value) + 2
-        elif isinstance(value, (tuple, list)):
-            size += 12 * len(value) + 2
-        elif isinstance(value, Mapping):
-            size += sum(
-                len(k) + (12 * len(v) if isinstance(v, (tuple, list)) else 12)
-                for k, v in value.items()
-            )
-        else:
-            size += 12
-    return size
+    """The size ``freeze_and_measure`` charges for these attributes."""
+    return freeze_and_measure(attrs)[1]
 
 
 def _plain(value: Any) -> Any:
@@ -167,8 +194,14 @@ def decode_event(record: Mapping[str, Any], header: Mapping[str, Any]) -> Insigh
     """Rebuild an event from a decoded JSONL record and its file's header.
 
     Raises:
+        TypeError: If the record or its attributes aren't a JSON object.
         ValueError: If the record is from a newer schema or lacks a field.
     """
+    if not isinstance(record, Mapping):
+        raise TypeError(f"a record is a JSON object, not {type(record).__name__}")
+    attrs = record.get("attrs", {})
+    if not isinstance(attrs, Mapping):
+        raise TypeError(f"attrs is a JSON object, not {type(attrs).__name__}")
     version = record.get("schema_version")
     if not accepts_schema(version):
         raise ValueError(f"unsupported schema version {version!r}")
@@ -189,7 +222,7 @@ def decode_event(record: Mapping[str, Any], header: Mapping[str, Any]) -> Insigh
         start_ns=record.get("start_ns"),
         end_ns=record.get("end_ns"),
         clock=record.get("clock"),
-        attrs=freeze_attrs(record.get("attrs", {})),
+        attrs=freeze_attrs(attrs),
     )
 
 
@@ -224,7 +257,11 @@ def read_events_file(
     if not complete:
         raise ValueError(f"{path}: no header line")
     header = json.loads(complete[0])
-    if header.get(HEADER_KEY) != 1 or not accepts_schema(header.get("schema_version")):
+    if (
+        not isinstance(header, Mapping)
+        or header.get(HEADER_KEY) != 1
+        or not accepts_schema(header.get("schema_version"))
+    ):
         raise ValueError(f"{path}: not an Insight events file of a supported version")
     for line in complete[1:]:
         if not line:

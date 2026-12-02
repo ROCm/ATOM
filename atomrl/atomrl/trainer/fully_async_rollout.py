@@ -45,6 +45,9 @@ STATE_INFLIGHT_CAP = "inflight_cap"
 STATE_PAUSED = "paused"
 STATE_CLOSED = "closed"
 
+# How long close() waits for the rollout thread to exit.
+CLOSE_TIMEOUT_S = 10.0
+
 
 class GroupBackend(Protocol):
     """How the rollout starts, collects and scores prompt groups."""
@@ -235,6 +238,9 @@ class StreamingRollout:
         tokens = int((stats or {}).get("response_tokens") or 0)
         with self._cv:
             version, submitted_at, index = self._inflight.pop(handle)
+            # A group that finishes after the closed state was published is one
+            # of that state's unresolved groups, and gets no event of its own.
+            late = self._state == STATE_CLOSED
             finished_at = time.time()
             finished_version = self._version
             self._finished += 1
@@ -262,7 +268,7 @@ class StreamingRollout:
                     )
                 )
             self._cv.notify_all()
-        if self._observer.enabled:
+        if self._observer.enabled and not late:
             self._observer.emit(
                 KIND_GROUP,
                 group_id=index,
@@ -373,18 +379,24 @@ class StreamingRollout:
     def close(self) -> None:
         with self._cv:
             self._stop = True
-            if self._observer.enabled:
-                # Retained groups never consumed have expired; groups still
-                # generating are cancelled, their tokens unknown.
-                self._publish_state(
-                    STATE_CLOSED,
-                    groups_expired=len(self._ready),
-                    tokens_expired=self._queued_tokens,
-                    groups_cancelled=len(self._inflight),
-                )
-                self._state = STATE_CLOSED
             self._cv.notify_all()
-        self._thread.join(timeout=10.0)
+        self._thread.join(timeout=CLOSE_TIMEOUT_S)
+        if not self._observer.enabled:
+            return
+        with self._cv:
+            # Counted after the join, so a group that finished meanwhile is in
+            # them. Retained groups never consumed have expired. Groups an exited
+            # thread left generating are cancelled, their tokens unknown; a
+            # thread still running may finish some, so its groups are unresolved.
+            unresolved = len(self._inflight) if self._thread.is_alive() else 0
+            self._publish_state(
+                STATE_CLOSED,
+                groups_expired=len(self._ready),
+                tokens_expired=self._queued_tokens,
+                groups_cancelled=len(self._inflight) - unresolved,
+                groups_unresolved=unresolved,
+            )
+            self._state = STATE_CLOSED
 
 
 class BackgroundValidation:

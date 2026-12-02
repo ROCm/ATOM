@@ -250,6 +250,19 @@ def test_timeouts_are_counted_once_per_outstanding_request(collector) -> None:
     assert health["timeouts"] == 2 and health["timed_out_now"] == 1
 
 
+def test_a_replacement_request_that_runs_late_counts_again(collector) -> None:
+    collector, source = collector
+    source.ages = {0: 6.0}
+    collector.poll_once()
+    source.ages = {0: 0.01}  # completed, and poll() sent the next request
+    collector.poll_once()
+    assert collector.health()["timed_out_now"] == 0
+    source.ages = {0: 5.5}
+    collector.poll_once()
+    health = collector.health()
+    assert health["timeouts"] == 2 and health["timed_out_now"] == 1
+
+
 def test_errors_are_counted(collector) -> None:
     collector, source = collector
     source.batches = [[{"replica": 0, "error": "RuntimeError: died"}]]

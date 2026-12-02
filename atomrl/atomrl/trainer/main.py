@@ -191,11 +191,14 @@ def main() -> None:
         logger.exception("Training failed.")
         sys.exit(1)
     finally:
-        insight.stop_collectors()
-        trainer.cleanup()
-        if torch.distributed.is_initialized():
-            torch.distributed.destroy_process_group()
-        insight.close(run_state)
+        try:
+            insight.stop_collectors()
+            trainer.cleanup()
+            if torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
+        finally:
+            # A failing teardown must not leave the attempt unclosed.
+            insight.close(run_state)
 
     logger.info("AtomRL finished.")
 

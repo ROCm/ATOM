@@ -128,7 +128,7 @@ class RayWorkerGroup:
 
         if self.detached and self._worker_names:
             self._actors = [ray.get_actor(name) for name in self._worker_names]
-            self._graceful_exit_s = [0.0] * len(self._actors)
+            self._graceful_exit_s[:] = [0.0] * len(self._actors)
             return
 
         if self.pool.num_gpus <= 0:
@@ -429,7 +429,9 @@ class RayWorkerGroup:
     def spawn(self, prefixes: list[str]) -> dict[str, RayWorkerGroup]:
         """Create prefixed logical views over this worker group.
 
-        Spawned groups share the same actor handles and differ only by method prefix.
+        Spawned groups share the same actor handles and differ only by method
+        prefix. They keep the launch role and share the graceful-exit budgets,
+        so whichever view stops the shared actors lets patched ones exit first.
         """
         spawned: dict[str, RayWorkerGroup] = {}
         for prefix in prefixes:
@@ -445,8 +447,11 @@ class RayWorkerGroup:
                 detached=self.detached,
                 worker_names=self._worker_names,
                 method_prefix=prefix,
+                role=self.role,
+                launch_hook=self.launch_hook,
             )
             child._actors = self._actors
+            child._graceful_exit_s = self._graceful_exit_s
             self._spawned_groups[prefix] = _SpawnSpec(prefix=prefix, group=child)
             spawned[prefix] = child
         return spawned

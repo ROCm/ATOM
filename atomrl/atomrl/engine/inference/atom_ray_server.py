@@ -192,6 +192,10 @@ class ATOMRayServer:
         """This server's process, host and GPU identity, for Insight's manifest."""
         return {"replica": self.replica_rank, **process_info(attempt_dir)}
 
+    def wall_time_ns(self) -> int:
+        """This process's wall clock, for Insight's cross-host clock calibration."""
+        return time.time_ns()
+
     def _insight_snapshot(self, boundary: str | None = None) -> dict[str, Any]:
         stats: dict[str, Any] = {}
         if self.engine is not None:
