@@ -57,11 +57,19 @@ def mxfp4_act_mul_quant_fuse(
     return x, x_scale
 
 
-@functools.cache
+@torch.compiler.assume_constant_result
 def silu_and_mul_mxfp8_available() -> bool:
     """Whether AITER's ``silu_and_mul_mxfp8`` (``module_activation``) runs
     here: its MXFP8 output is built for gfx950 alone (AITER refuses other
-    archs), and older AITER lacks the op; the unfused path runs otherwise."""
+    archs), and older AITER lacks the op; the unfused path runs otherwise.
+
+    A constant to Dynamo: the arch probe behind it is not traceable (an older
+    AITER's ``get_gfx_runtime`` stats files), and the answer does not change."""
+    return _silu_and_mul_mxfp8_available()
+
+
+@functools.cache
+def _silu_and_mul_mxfp8_available() -> bool:
     import aiter
     from aiter.jit.utils.chip_info import get_gfx_runtime
 

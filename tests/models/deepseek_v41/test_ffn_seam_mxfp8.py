@@ -153,6 +153,30 @@ def test_which_shared_experts_fuse_silu_and_mul_and_w2s_quant(
     assert expert.w2_takes_silu_and_mul_mxfp8() is expected
 
 
+def test_silu_and_mul_mxfp8_availability_is_a_constant_to_dynamo(monkeypatch):
+    """`Expert.forward` asks it inside the compiled region; the arch probe
+    behind it stats files on an older AITER, which Dynamo cannot trace (a
+    graph break). It is evaluated outside the trace, as a constant."""
+    from atom.model_ops import activation
+
+    calls = []
+
+    def probe():
+        calls.append(os.stat(os.getcwd()))
+        return True
+
+    monkeypatch.setattr(activation, "_silu_and_mul_mxfp8_available", probe)
+    torch._dynamo.reset()
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def step(x):
+        return x + 1 if activation.silu_and_mul_mxfp8_available() else x - 1
+
+    assert torch.equal(step(torch.zeros(2)), torch.ones(2))
+    assert calls
+    torch._dynamo.reset()
+
+
 def test_the_dense_shared_expert_runs_silu_and_mul_mxfp8_into_w2(monkeypatch):
     """Where w2 takes it, one silu_and_mul_mxfp8 launch makes w2's input pair; a
     gated call (``weights``) keeps silu_and_mul and w2's own quant."""
