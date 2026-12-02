@@ -118,6 +118,11 @@ impl Pipeline {
     fn read_as_atom(&self, ctx: &mut ResponseContext) {
         if let Some(atom) = &self.atom_output {
             ctx.stop_decoder = atom.stop_decoder(ctx);
+            // Ids the request was sent run in place of the render, so the
+            // reply's channel is the one they open, as on the OpenAI server.
+            if let Some(ids) = crate::routers::atom_bridge::sent_prompt_token_ids() {
+                ctx.prompt_opener = prepare::chat_render::prompt_ids_opener(&ids, &*ctx.tokenizer);
+            }
         }
     }
 }

@@ -177,6 +177,15 @@ const RAW_KEYS: [&[u8]; 4] = [
     b"\"prompt_token_ids",
 ];
 
+/// The prompt ids the request in hand was sent (`RequestExtras`), which run
+/// in place of its render; None outside a bridge request.
+pub(crate) fn sent_prompt_token_ids() -> Option<Arc<Vec<u32>>> {
+    REQUEST_EXTRAS
+        .try_with(|extras| extras.prompt_token_ids.clone())
+        .ok()
+        .flatten()
+}
+
 tokio::task_local! {
     /// What a request carries besides its typed body, for the dispatcher.
     /// Set around each request's pipeline, which dispatches on the same task.
