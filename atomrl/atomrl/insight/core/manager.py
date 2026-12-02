@@ -32,6 +32,7 @@ from atomrl.insight.api.plugins import (
     CATEGORY_COLLECTOR,
     CATEGORY_PROFILER,
     CATEGORY_SINK,
+    StillRunning,
 )
 from atomrl.insight.api.services import RuntimeServices
 from atomrl.insight.core.artifact_store import (
@@ -617,6 +618,8 @@ class InsightManager:
             )
             if outcome.abandoned:
                 handle.set_state(STATE_ABANDONED, "still stopping at the deadline")
+            elif isinstance(outcome.error, StillRunning):
+                handle.set_state(STATE_ABANDONED, str(outcome.error))
             elif outcome.error is not None:
                 handle.set_state(STATE_FAILED, f"stop raised {outcome.error!r}")
             else:

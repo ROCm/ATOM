@@ -30,7 +30,7 @@ from atomrl.insight.api.engine import (
     RESOLUTION_S,
 )
 from atomrl.insight.api.events import KIND_ENGINE
-from atomrl.insight.api.plugins import PLUGIN_API_VERSION
+from atomrl.insight.api.plugins import PLUGIN_API_VERSION, StillRunning
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
 from atomrl.insight.core.config import OptionError, validate_options
 
@@ -220,12 +220,20 @@ class EngineCollector:
         The drain picks up what the last poll missed, such as the boundary a
         final weight load left. Replicas that don't answer in time are
         counted in ``final_drain`` rather than waited for.
+
+        Raises:
+            StillRunning: The polling thread is still inside a poll after
+                ``STOP_TIMEOUT_S``. Draining then would race that poll, so
+                there's no final drain.
         """
         self._stop.set()
         if self._thread is not None:
             self._thread.join(STOP_TIMEOUT_S)
             if self._thread.is_alive():
-                return  # still inside a poll; draining now would race it
+                raise StillRunning(
+                    f"polling thread still running after {STOP_TIMEOUT_S:g} s; "
+                    "no final drain"
+                )
         drain = getattr(self._source, "drain", None)
         if not callable(drain):
             return

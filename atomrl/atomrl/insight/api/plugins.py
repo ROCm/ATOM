@@ -56,6 +56,13 @@ class EventSink(Protocol):
         """Flush and release resources."""
 
 
+class StillRunning(RuntimeError):
+    """Raised by a plugin's ``stop`` when its own thread is still running.
+
+    The manager then records the plugin as abandoned, not stopped.
+    """
+
+
 @runtime_checkable
 class Collector(Protocol):
     """Fetches statistics from a component and publishes them as events.
@@ -68,7 +75,10 @@ class Collector(Protocol):
         """Start collecting, on the collector's own thread."""
 
     def stop(self) -> None:
-        """Stop collecting, within a bounded time."""
+        """Stop collecting, within a bounded time.
+
+        Raises ``StillRunning`` if the collector's thread outlives that time.
+        """
 
 
 @dataclass(frozen=True)

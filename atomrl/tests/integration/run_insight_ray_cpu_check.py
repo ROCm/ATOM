@@ -263,6 +263,25 @@ def check_polling() -> dict[str, bool]:
     }
 
 
+def check_drain_after_a_late_request() -> dict[str, bool]:
+    server = StatsServer.remote(0, 0.5)
+    replicas = Replicas([server])
+    replicas.poll()  # still running when the drain starts
+    snapshots = replicas.drain(5.0)
+    requests = ray.get(server.request_count.remote())
+    logger.info(
+        "drain after a late request: %d snapshots, %d requests",
+        len(snapshots),
+        requests,
+    )
+    ray.kill(server)
+    return {
+        "a request from before the drain is followed by a fresh one": requests == 2
+        and len(snapshots) == 2
+        and not replicas.outstanding(),
+    }
+
+
 def main() -> int:
     """Run the checks on a fresh local Ray cluster and log each result."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -272,6 +291,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as marker_dir:
             results = check_launch_hook_and_graceful_exit(marker_dir)
         results.update(check_polling())
+        results.update(check_drain_after_a_late_request())
     finally:
         ray.shutdown()
     for name, passed in results.items():

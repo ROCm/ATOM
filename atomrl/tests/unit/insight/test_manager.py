@@ -18,7 +18,7 @@ import pytest
 from atomrl.insight.api.artifacts import TraceArtifact
 from atomrl.insight.api.capabilities import ProfilerCapabilities
 from atomrl.insight.api.launch import EMPTY_PATCH, LaunchPatch, WorkerSpec, apply_patch
-from atomrl.insight.api.plugins import PreflightResult
+from atomrl.insight.api.plugins import PreflightResult, StillRunning
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE
 from atomrl.insight.core.config import InsightSettings
 from atomrl.insight.core.manager import InsightManager
@@ -63,6 +63,11 @@ class FakeCollector:
 
     def health(self):
         return {"polls": 1}
+
+
+class StuckCollector(FakeCollector):
+    def stop(self) -> None:
+        raise StillRunning("polling thread still running after 1 s; no final drain")
 
 
 class FakeProfiler:
@@ -124,6 +129,7 @@ def _registry() -> PluginRegistry:
     registry = builtin_registry()
     registry.register("sink", "memory", MemorySink)
     registry.register("collector", "fake", FakeCollector)
+    registry.register("collector", "stuck", StuckCollector)
     registry.register("profiler", "fake", FakeProfiler)
     registry.register("profiler", "tracing", TracingProfiler)
     registry.register("analyzer", "fake", lambda options: object())
@@ -217,6 +223,16 @@ def test_collectors_get_runtime_services_and_are_stopped(tmp_path) -> None:
     assert health["collectors"] == {"fake": {"polls": 1}}
     manager.close("complete")
     assert collector.stopped
+
+
+def test_a_collector_whose_thread_outlives_stop_is_abandoned(tmp_path) -> None:
+    manager = _manager(tmp_path, collectors={"stuck": {"enabled": True}})
+    manager.start_collectors({ENGINE_STATS_SOURCE: object()})
+    manager.close("complete")
+    manifest = json.loads((manager.attempt_dir / "manifest.json").read_text())
+    [stuck] = [p for p in manifest["plugins"] if p["name"] == "stuck"]
+    assert stuck["state"] == "abandoned"
+    assert stuck["reason"].endswith("no final drain")
 
 
 def test_profiler_patches_compose_and_respect_the_launcher(tmp_path) -> None:

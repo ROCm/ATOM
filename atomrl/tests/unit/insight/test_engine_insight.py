@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +14,10 @@ from atomrl.engine.inference.atom_ray_server import ATOMRayServer
 from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
 from atomrl.engine.inference.vllm_ray_server import VLLMRayServer
 from atomrl.insight.api.engine import COUNTER_KEYS, GAUGE_KEYS
+from atomrl.insight.api.plugins import StillRunning
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
 from atomrl.insight.core.config import OptionError
+from atomrl.insight.plugins.collectors import engine as engine_collector
 from atomrl.insight.plugins.collectors.engine import (
     STEP_KV_USAGE_MAX,
     STEP_PREEMPTIONS,
@@ -81,20 +84,31 @@ def test_vllm_snapshot_is_all_none_until_p3() -> None:
 
 
 class Ref:
-    def __init__(self, replica: int, n: int, fail: bool, answers: bool) -> None:
-        self.replica, self.n, self.fail, self.answers = replica, n, fail, answers
+    def __init__(self, server: Server) -> None:
+        self.replica, self.n = server.replica, server.calls
+        self.fail, self.answers, self.late = server.fail, server.answers, server.late
 
 
 class Server:
-    """A replica; with ``answers`` set, its requests complete straight away."""
+    """A replica; with ``answers`` set, its requests complete straight away.
 
-    def __init__(self, replica: int, fail: bool = False, answers: bool = False) -> None:
-        self.replica, self.fail, self.answers, self.calls = replica, fail, answers, 0
+    With ``late`` set, they complete only while someone waits for them.
+    """
+
+    def __init__(
+        self,
+        replica: int,
+        fail: bool = False,
+        answers: bool = False,
+        late: bool = False,
+    ) -> None:
+        self.replica, self.fail, self.answers, self.late = replica, fail, answers, late
+        self.calls = 0
         self.engine_stats = SimpleNamespace(remote=self._remote)
 
     def _remote(self) -> Ref:
         self.calls += 1
-        return Ref(self.replica, self.calls, self.fail, self.answers)
+        return Ref(self)
 
 
 class Manager(EngineStatsPollMixin):
@@ -109,7 +123,7 @@ def fake_ray(monkeypatch):
     ready: set[Ref] = set()
 
     def wait(refs, num_returns=1, timeout=0):
-        done = [r for r in refs if r in ready or r.answers]
+        done = [r for r in refs if r in ready or r.answers or (r.late and timeout)]
         return done, [r for r in refs if r not in done]
 
     def get(ref):
@@ -162,6 +176,18 @@ def test_drain_collects_what_is_left_and_one_fresh_snapshot(fake_ray) -> None:
     assert drained == [{"replica": 0, "n": 1}, {"replica": 0, "n": 2}]
     assert [s.calls for s in servers] == [2, 1]
     assert set(manager.outstanding()) == {1}
+
+
+def test_a_request_from_before_the_drain_is_followed_by_a_fresh_one(fake_ray) -> None:
+    servers = [Server(0, late=True)]
+    manager = Manager(servers)
+    manager.poll()
+    drained = manager.drain(1.0)
+    # The first request was sent before the drain, so its snapshot may predate
+    # a final weight load; the second was sent during it and isn't repeated.
+    assert drained == [{"replica": 0, "n": 1}, {"replica": 0, "n": 2}]
+    assert servers[0].calls == 2
+    assert manager.outstanding() == {}
 
 
 class FakeSource:
@@ -320,6 +346,34 @@ def test_a_source_without_drain_still_stops(recorder) -> None:
     )
     collector.stop()
     assert collector.health()["final_drain"] is None
+
+
+def test_a_poll_still_running_at_stop_is_reported_and_not_drained(
+    monkeypatch, recorder
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    class Stuck(FakeSource):
+        def poll(self):
+            entered.set()
+            release.wait(5.0)
+            return []
+
+    source = Stuck()
+    source.drained = [_snap()]
+    monkeypatch.setattr(engine_collector, "STOP_TIMEOUT_S", 0.05)
+    collector = EngineCollector({"interval_s": 0.01})
+    collector.start(
+        None, RuntimeServices(observer=recorder, named={ENGINE_STATS_SOURCE: source})
+    )
+    try:
+        assert entered.wait(1.0)
+        with pytest.raises(StillRunning, match="no final drain"):
+            collector.stop()
+        assert source.drained, "the drain would have raced the poll"
+        assert collector.health()["final_drain"] is None
+    finally:
+        release.set()
 
 
 def test_errors_are_counted(collector) -> None:

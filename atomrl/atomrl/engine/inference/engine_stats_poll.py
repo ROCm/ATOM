@@ -70,26 +70,44 @@ class EngineStatsPollMixin:
         """At shutdown: what's outstanding, then one fresh snapshot per replica.
 
         The fresh request picks up boundary snapshots taken since the last
-        poll, such as a final weight load. Waits at most ``timeout_s`` and
-        sends nothing afterwards; a request that hasn't completed by then
-        stays in ``outstanding()``.
+        poll, such as a final weight load. A replica whose request was sent
+        before the drain gets its fresh one when that answers. Waits at most
+        ``timeout_s`` and sends nothing afterwards; a request that hasn't
+        completed by then stays in ``outstanding()``.
         """
         import ray
 
-        deadline = time.monotonic() + max(0.0, timeout_s)
+        started = time.monotonic()
+        deadline = started + max(0.0, timeout_s)
         results = self.poll()
         pending = self._stats_pending()
-        waiting = {entry[0]: replica for replica, entry in pending.items()}
-        if waiting:
-            ready, _ = ray.wait(
-                list(waiting),
-                num_returns=len(waiting),
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
+        # request -> (replica, whether it was sent during the drain)
+        waiting = {
+            entry[0]: (replica, entry[1] >= started)
+            for replica, entry in pending.items()
+        }
+        while waiting:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            ready, _ = ray.wait(list(waiting), num_returns=1, timeout=timeout)
+            if not ready:
+                break
             for ref in ready:
-                replica = waiting[ref]
-                pending.pop(replica)
+                replica, fresh = waiting.pop(ref)
+                server = pending.pop(replica)[2]
                 results.append(self._harvest(replica, ref))
+                if fresh:
+                    continue
+                try:
+                    request = server.engine_stats.remote()
+                except Exception as exc:  # noqa: BLE001 -- report, don't raise
+                    results.append(
+                        {"replica": replica, "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    continue
+                pending[replica] = (request, time.monotonic(), server)
+                waiting[request] = (replica, True)
         return results
 
     def outstanding(self) -> dict[int, float]:

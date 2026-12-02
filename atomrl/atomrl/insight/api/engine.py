@@ -59,6 +59,8 @@ class EngineStatsSource(Protocol):
     def drain(self, timeout_s: float) -> list[dict[str, Any]]:
         """At shutdown: what's outstanding, then one fresh snapshot per replica.
 
-        Waits at most ``timeout_s`` and sends nothing afterwards. A request
-        that hasn't completed by then stays in ``outstanding()``.
+        A fresh snapshot is one requested during the drain, so it includes
+        everything the replica recorded before the drain began. Waits at
+        most ``timeout_s`` and sends nothing afterwards. A request that
+        hasn't completed by then stays in ``outstanding()``.
         """
