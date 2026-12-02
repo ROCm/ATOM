@@ -1271,9 +1271,6 @@ impl PDRouter {
         let mori_headers =
             (self.backend == BackendType::Vllm && self.vllm_kv_connector.is_moriio()).then(|| {
                 let mut headers = headers.cloned().unwrap_or_default();
-                if self.vllm_kv_connector == VllmKvConnector::MoriioWrite {
-                    headers.remove("x-data-parallel-rank");
-                }
                 let id = self.adapter.correlation_id(&ctx).expect("MoRI transfer ID");
                 headers.insert(
                     "x-request-id",
@@ -2295,10 +2292,7 @@ impl PDRouter {
                     correlation_for_log,
                     e
                 );
-                return error::bad_gateway(
-                    "prefill_server_error",
-                    format!("Prefill server error: {}", e),
-                );
+                return PrefillError::transport(e).into_response();
             }
         };
 
