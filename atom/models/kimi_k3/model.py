@@ -38,6 +38,10 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_sigmoid_gating_delta_rule,
 )
 from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
+from atom.model_ops.fused_moe.expert_layout import (
+    load_expert_relabel,
+    relabel_rows_on_load,
+)
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import (
     ColumnParallelLinear,
@@ -356,6 +360,12 @@ class KimiSparseMoeBlock(nn.Module):
         self.gate.e_score_correction_bias = atom_parameter(
             torch.empty(config.num_experts, dtype=torch.float32)
         )
+        relabel = load_expert_relabel(
+            envs.ATOM_EXPERT_PLACEMENT, prefix, config.num_experts
+        )
+        if relabel is not None:
+            relabel_rows_on_load(self.gate.weight, relabel)
+            relabel_rows_on_load(self.gate.e_score_correction_bias, relabel)
         self.experts = FusedMoE(
             num_experts=config.num_experts,
             top_k=config.num_experts_per_token,
@@ -375,6 +385,7 @@ class KimiSparseMoeBlock(nn.Module):
             # inter=3072/TP8=384 is a 128-multiple; pad to 128 (not the 256
             # default) to avoid padding the MXFP4 MoE intermediate up to 512.
             pad_align=128,
+            expert_relabel=relabel,
         )
         if getattr(config, "num_shared_experts", 0):
             self.shared_experts = KimiMLP(

@@ -295,6 +295,12 @@ Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
 |----------|------|---------|-------------|
 | **ATOM_EPLB_MAX_REBALANCES** | int | 0 (no limit) | Stop periodic rebalancing once this many rebalances have run, and serve with that expert placement for the rest of the process: balance on early traffic, then pay no further migrations. Only rebalances that run count; an interval the balancedness gate skips does not, nor does one whose load window is empty (only dummy or warm-up steps ran since startup). The limit is checked after a rebalance's last migration chunk commits, on every rank in lockstep; after it, the manager also stops reducing the per-step has-prefill flag. Load recording continues (its buffers are fixed for CUDA graphs) but is no longer read. `0` or a negative value keeps rebalancing for the life of the process. Read when the EPLB manager is built, so set it before the server starts. |
 
+## Static expert placement
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_EXPERT_PLACEMENT** | path | unset | Kimi-K3: an `.npz` of `layers` [n] (checkpoint layer indices) and `relabel` [n, experts]. Checkpoint expert e of layer `layers[i]` loads as expert `relabel[i, e]`, so the EP rank that owns that id (id // experts per rank) serves it; the router's gate rows and `e_score_correction_bias` move alike, so the model is unchanged. A layer the file does not name keeps the checkpoint ids. Applied at load time, no runtime cost; not combinable with `--enable-eplb`. |
+
 ## Fusion passes
 
 ### RMSNorm

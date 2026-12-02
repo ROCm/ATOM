@@ -12,9 +12,12 @@ Deliberately pure ``torch`` — no AITER, no ``atom.config`` — so the model
 loader's unit tests can exercise the real layout on a plain CPU runner.
 """
 
+import functools
+import re
 from dataclasses import dataclass
 from enum import Enum, auto
 
+import numpy as np
 import torch
 
 # Which dimension of a single expert slot a shard is sharded along, before the
@@ -200,6 +203,42 @@ def physical_expert_id(
     if num_fused_shared_experts and expert_id >= num_logical:
         return global_num_experts + (expert_id - num_logical)
     return expert_id
+
+
+@functools.cache
+def _placement_file(path: str) -> dict[int, torch.Tensor]:
+    z = np.load(path)
+    return {
+        int(layer): torch.from_numpy(row.astype(np.int64))
+        for layer, row in zip(z["layers"], z["relabel"])
+    }
+
+
+def load_expert_relabel(
+    path: str | None, prefix: str, num_experts: int
+) -> torch.Tensor | None:
+    """New ids of a layer's routed experts from a static placement file, or
+    None to keep the checkpoint's.
+
+    `path` is an ``.npz`` of ``layers`` [n] (checkpoint layer indices) and
+    ``relabel`` [n, num_experts]: checkpoint expert e of layer ``layers[i]``
+    becomes expert ``relabel[i, e]`` and is served by the EP rank owning that
+    id. The router's rows and every expert weight must move alike.
+    """
+    m = re.search(r"layers\.(\d+)\.", prefix)
+    relabel = _placement_file(path).get(int(m.group(1))) if path and m else None
+    if relabel is not None and not torch.equal(
+        relabel.sort().values, torch.arange(num_experts, device=relabel.device)
+    ):
+        raise ValueError(f"{path}: layer {m.group(1)} is not a permutation")
+    return relabel
+
+
+def relabel_rows_on_load(param: torch.nn.Parameter, relabel: torch.Tensor) -> None:
+    """Make `param` (one row per checkpoint expert) load row e at relabel[e]."""
+    load = getattr(param, "weight_loader", None) or (lambda p, w: p.data.copy_(w))
+    order = torch.argsort(relabel)  # row p holds checkpoint row order[p]
+    param.weight_loader = lambda p, w: load(p, w[order.to(w.device)])
 
 
 def expert_shard_dim(shard_id: str, is_transposed: bool = False) -> int:

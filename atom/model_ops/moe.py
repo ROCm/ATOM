@@ -3758,6 +3758,9 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
+    # Set in __init__ for a static placement: checkpoint expert e loads as
+    # expert expert_relabel[e]; the caller relabels the router's rows alike.
+    expert_relabel: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -3790,10 +3793,12 @@ class FusedMoE(torch.nn.Module):
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
         enable_eplb: bool = True,
+        expert_relabel: torch.Tensor | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
         self.prefix = prefix
+        self.expert_relabel = expert_relabel
         layer_quant_config = (
             quant_config.get_layer_quant_config(prefix, check_children=True)
             if quant_config
@@ -3882,6 +3887,10 @@ class FusedMoE(torch.nn.Module):
             if eplb_enabled
             else 0
         )
+        if expert_relabel is not None and eplb_enabled:
+            raise NotImplementedError(
+                "static expert relabel and EPLB both place experts"
+            )
         self.expert_layout = MoEExpertLayout.make(
             num_routed=num_experts,
             num_fused_shared_experts=num_fused_shared_experts,
@@ -5074,6 +5083,8 @@ class FusedMoE(torch.nn.Module):
             expert_data.copy_(loaded_weight)
 
     def _map_global_expert_id_to_local_expert_id(self, expert_id: int) -> int:
+        if self.expert_relabel is not None and expert_id < len(self.expert_relabel):
+            expert_id = int(self.expert_relabel[expert_id])
         if self.expert_map is None:
             return expert_id
         return self.expert_map[
