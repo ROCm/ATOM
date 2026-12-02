@@ -41,6 +41,7 @@ from atom.entrypoints.openai.serving_chat import (
     normalize_chat_tools,
     validate_chat_tools,
 )
+from atom.entrypoints.openai.streaming_dispatch import call_soon_unless_closed
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
@@ -109,10 +110,7 @@ class StepOutputs:
             return
         self._local.step = None
         for loop, outputs in step.items():
-            try:
-                loop.call_soon_threadsafe(_deliver, outputs)
-            except RuntimeError:  # closed: the server stopped after its calls ended
-                pass
+            call_soon_unless_closed(loop, _deliver, outputs)
 
 
 def _deliver(outputs: list[tuple[Callable, Callable | None, RequestOutput]]) -> None:
