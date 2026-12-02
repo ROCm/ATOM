@@ -50,7 +50,9 @@ class CaptureVote:
         self.group, self.label = group, label
         self.failure: str | None = None  # why this rank, or a peer, failed
         self.stopped = False  # a vote said no: nothing more runs
-        self.finished = False  # the capture's last vote is behind: no peer waits for one
+        self.finished = (
+            False  # the capture's last vote is behind: no peer waits for one
+        )
         self.votes = 0
         self.seconds = 0.0  # what the votes took
 
@@ -112,7 +114,8 @@ class CaptureVote:
     def announce(self, reason: str) -> None:
         """A rank failed outside a `guard` (before the capture reached its steps, or in
         what runs between them): tell the peers at their next vote, which is the one
-        they are about to call, and stop. Nothing to tell once the last vote is behind."""
+        they are about to call, and stop. Nothing to tell once the last vote is behind.
+        """
         if self.failure is None:
             self.failure = reason
         if not self.stopped and not self.finished:
