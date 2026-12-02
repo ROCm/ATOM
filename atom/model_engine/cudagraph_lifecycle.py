@@ -85,12 +85,14 @@ def recapture_cudagraphs(runner):
     eagerly, where the dropped buckets would raise ``KeyError`` on the next decode,
     and raises. A recapture that succeeds clears the degraded state.
     """
+    # The capture runs as at startup: with the graphs on (a runner that serves eagerly
+    # because an earlier capture failed must not record under that state).
+    runner.graphs_failed = None
     try:
         result = runner.capture_cudagraph()
     except Exception as exc:
         degrade_cudagraphs(runner, repr(exc))
         raise
-    runner.graphs_failed = None
     _forget_backup_keys(runner)
     return result
 
