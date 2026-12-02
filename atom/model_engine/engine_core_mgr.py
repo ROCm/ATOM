@@ -25,6 +25,7 @@ import zmq.asyncio
 from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -49,7 +50,10 @@ from atom.model_engine.dp_routing.route import (
     PREFIX_OWNER,
     Route,
 )
-from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+from atom.model_engine.dp_routing.share_cache import (
+    LOCKSTEP_TIERS,
+    ShareCacheRouter,
+)
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
     shared_prefix_routing_enabled,
@@ -439,8 +443,10 @@ class CoreManager:
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
         # a request on the rank holding its prompt's prefix unless that rank
         # has a prefill backlog and another is about to idle) or `share_cache`
-        # (`dp_routing/share_cache.py`: the same index balanced on each rank's
-        # reported prefill backlog, tracked by the ledger). Created only when
+        # (`dp_routing/share_cache.py`: the same index, placing by each rank's
+        # reported prefill backlog, tracked by the ledger, plus the request's
+        # work and in-flight requests, or with --dp-share-cache-lockstep by the
+        # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
         sharing = KVConnectorFactory.pool_sharing(config)
@@ -1284,7 +1290,16 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        return ShareCacheRouter(tier, self._dp_lb_req_equiv)
+        if (
+            getattr(config, "dp_share_cache_lockstep", False)
+            and disaggregated_kv_role(config) is None
+            and tier.loading_tiers & LOCKSTEP_TIERS
+        ):
+            # Opt-in: the lockstep costs were fitted on an aggregated engine
+            # (it runs both halves of a request) loading a Mooncake Store. An
+            # offload tier alone is not P/D.
+            return ShareCacheRouter(tier)
+        return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 
     @property
     def _routable_engine_count(self) -> int:

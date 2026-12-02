@@ -124,13 +124,16 @@ class DSparkProposer(Drafter):
         length, which is what the table staged for this step holds, published
         with the step's `sampling` inputs. Only where every request of the batch
         has a table (`ScheduledBatch.block_tables` skips those without one), so
-        the rows line up with the scheduled requests in order."""
+        the rows line up with the scheduled requests in order. Written through
+        the runner's `forward_vars`, the slot `group` uploads and the fused
+        branch reads: under PP each ring slot holds its own copy of the buffer
+        (`ModelRunner._init_forward_vars_ring`)."""
         if not self._fused_meta:
             return
         tables = batch.block_tables
         published = bs if len(tables) == bs else 0
         if published:
-            self.metadata_buffers["draft_alloc_pages"].np[:bs] = [
+            self.runner.forward_vars["draft_alloc_pages"].np[:bs] = [
                 len(table) for table in tables
             ]
         group.set_counts({"draft_alloc_pages": published or None})

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """The shared DSpark draft base, `atom/models/dspark_draft.py`, on CPU.
 
 - `AllocationCap`, the allocation staging the paged block drafts share
@@ -18,6 +19,7 @@ run on the CPU-only CI job.
 import types
 
 import pytest
+from aiter_stub import atom_without_aiter
 from conftest import gpu_stack_import
 
 
@@ -577,14 +579,16 @@ def test_a_draft_ignores_the_targets_quantization():
     """The draft atom config is a copy of the target's; its quant config, and
     the online re-quantization it carries, must not reach the draft. Only the
     draft's own `quantization_config` counts, and only a pair it accepts."""
-    from atom.models.dspark_draft import draft_quant_config
+    # A quant config reads AITER's `QuantType`.
+    with atom_without_aiter() as load:
+        draft_quant_config = load("atom.models.dspark_draft").draft_quant_config
 
-    bf16 = types.SimpleNamespace(quantization_config=None)
-    qc = draft_quant_config(bf16, draft="test")
-    assert qc.quant_method == "" and qc.online_quant is False
+        bf16 = types.SimpleNamespace(quantization_config=None)
+        qc = draft_quant_config(bf16, draft="test")
+        assert qc.quant_method == "" and qc.online_quant is False
 
-    fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
-    with pytest.raises(ValueError, match="test draft does not support"):
-        draft_quant_config(fp8, draft="test")
-    accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
-    assert accepted.quant_method == "fp8"
+        fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
+        with pytest.raises(ValueError, match="test draft does not support"):
+            draft_quant_config(fp8, draft="test")
+        accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
+        assert accepted.quant_method == "fp8"
