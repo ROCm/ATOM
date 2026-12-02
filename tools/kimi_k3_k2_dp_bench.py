@@ -14,6 +14,10 @@ layer finds its weights in L2; each measurement is a CUDA graph of all of them,
 replayed ``--iters`` times. Also prints the largest difference between the two
 paths' outputs (they sum K in different orders).
 
+K2-DP runs the build its width policy picks for each width (``-`` where the
+policy keeps production); ``--group-rows 64`` / ``80`` forces one build at every
+width, which is how the policy was measured.
+
     python3 tools/kimi_k3_k2_dp_bench.py --rows 8,64,128,160,192,256
 """
 
@@ -42,10 +46,18 @@ def _timed(fn, iters):
     return start.elapsed_time(end) * 1e3 / iters
 
 
+def _cell(prod, dp, total_bytes, width):
+    """``K2-DP's time, its speed-up, its TB/s``; dashes where production serves."""
+    if dp is None:
+        return f"{'-':>{width}} {'-':>5} {'-':>5}"
+    return f"{dp:{width - 1}.1f}u {prod / dp:5.2f} {total_bytes / dp / 1e6:5.1f}"
+
+
 def _measure(rows, args, tgemm, kernels, routers, downs, ups, front_bytes, up_bytes):
     """One step width: both paths timed over every layer copy, and their outputs
-    compared."""
+    compared where K2-DP serves the width."""
     stream = torch.cuda.current_stream
+    front_kernel, up_kernel = kernels.front_for(rows), kernels.up_for(rows)
     x = torch.randn(rows, HIDDEN, device="cuda").to(BF16)
     n = torch.randn(rows, LATENT, device="cuda").to(BF16)
     logits = torch.empty(rows, EXPERTS, device="cuda", dtype=BF16)
@@ -60,7 +72,7 @@ def _measure(rows, args, tgemm, kernels, routers, downs, ups, front_bytes, up_by
 
     def front_dp():
         for layer in range(args.layers):
-            kernels.front.launcher(
+            front_kernel.launcher(
                 x.data_ptr(),
                 routers[layer].data_ptr(),
                 downs[layer].data_ptr(),
@@ -76,7 +88,7 @@ def _measure(rows, args, tgemm, kernels, routers, downs, ups, front_bytes, up_by
 
     def up_dp():
         for layer in range(args.layers):
-            kernels.up.launcher(
+            up_kernel.launcher(
                 n.data_ptr(),
                 ups[layer].data_ptr(),
                 routed.data_ptr(),
@@ -84,23 +96,27 @@ def _measure(rows, args, tgemm, kernels, routers, downs, ups, front_bytes, up_by
                 stream=stream(),
             )
 
+    served = {front_dp: front_kernel is not None, up_dp: up_kernel is not None}
     t = [
-        _timed(fn, args.iters) / args.layers
+        (_timed(fn, args.iters) / args.layers if served.get(fn, True) else None)
         for fn in (front_prod, front_dp, up_prod, up_dp)
     ]
     # both paths' last layer, after the timed replays
-    for fn in (front_prod, front_dp, up_prod, up_dp):
-        fn()
+    pairs = []
+    if front_kernel is not None:
+        front_prod(), front_dp()
+        pairs += [(outs["logits"], logits), (outs["latent"], latent)]
+    if up_kernel is not None:
+        up_prod(), up_dp()
+        pairs.append((outs["routed"], routed))
     torch.cuda.synchronize()
     diff = max(
-        (outs["logits"].float() - logits.float()).abs().max().item(),
-        (outs["latent"].float() - latent.float()).abs().max().item(),
-        (outs["routed"].float() - routed.float()).abs().max().item(),
+        ((want.float() - got.float()).abs().max().item() for want, got in pairs),
+        default=0.0,
     )
     print(
-        f"{rows:5d} | {t[0]:9.1f}u {t[1]:10.1f}u {t[0] / t[1]:5.2f} "
-        f"{front_bytes / t[1] / 1e6:5.1f} | {t[2]:7.1f}u {t[3]:7.1f}u "
-        f"{t[2] / t[3]:5.2f} {up_bytes / t[3] / 1e6:5.1f} | {diff:.3g}"
+        f"{rows:5d} | {t[0]:9.1f}u {_cell(t[0], t[1], front_bytes, 11)} "
+        f"| {t[2]:7.1f}u {_cell(t[2], t[3], up_bytes, 8)} | {diff:.3g}"
     )
 
 
@@ -109,7 +125,12 @@ def main():
     parser.add_argument(
         "--rows", default="8,16,32,64,96,120,128,144,160,176,192,256,320,512"
     )
-    parser.add_argument("--group-rows", type=int, default=None, help="64 or 80")
+    parser.add_argument(
+        "--group-rows",
+        type=int,
+        default=0,
+        help="64 or 80 forces that build at every width; 0 the width policy",
+    )
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--iters", type=int, default=50)
     args = parser.parse_args()
@@ -118,7 +139,7 @@ def main():
 
     from atom.models.kimi_k3.mono.k2_dp import K2DpKernels
 
-    kernels = K2DpKernels(args.group_rows)
+    kernels = K2DpKernels(args.group_rows or None)
 
     def weights(rows, cols):
         return [

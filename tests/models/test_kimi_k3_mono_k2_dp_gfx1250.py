@@ -3,7 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """K2-DP's launches on a gfx1250 GPU against an f32 matmul rounded to bf16 once,
 at every row count the step-row groups split differently (one row to the
-buffers' 512), and with the rows past the step's left untouched."""
+buffers' 512), and with the rows past the step's left untouched: each build
+forced at every width, and the width policy's builds at the widths they
+serve."""
 
 import pytest
 import torch
@@ -52,7 +54,7 @@ def test_front_is_router_and_latent_down(kernels, rows):
     # one row past the step's, which the launch must not write
     logits = torch.full((rows + 1, EXPERTS), float("nan"), device="cuda", dtype=BF16)
     latent = torch.full((rows + 1, LATENT), float("nan"), device="cuda", dtype=BF16)
-    kernels.front.launcher(
+    kernels.front_for(rows).launcher(
         x.data_ptr(),
         router.data_ptr(),
         down.data_ptr(),
@@ -72,7 +74,7 @@ def test_up_is_latent_up(kernels, rows):
     x = _weights(rows, LATENT, rows)
     up = _weights(HIDDEN, LATENT, 3)
     routed = torch.full((rows + 1, HIDDEN), float("nan"), device="cuda", dtype=BF16)
-    kernels.up.launcher(
+    kernels.up_for(rows).launcher(
         x.data_ptr(),
         up.data_ptr(),
         routed.data_ptr(),
@@ -95,7 +97,7 @@ def test_front_replays_in_a_graph(kernels):
     latent = torch.empty(rows, LATENT, device="cuda", dtype=BF16)
 
     def launch():
-        kernels.front.launcher(
+        kernels.front_for(rows).launcher(
             x.data_ptr(),
             router.data_ptr(),
             down.data_ptr(),
@@ -115,3 +117,28 @@ def test_front_replays_in_a_graph(kernels):
     torch.cuda.synchronize()
     _close(logits, _reference(x, router))
     _close(latent, _reference(x, down))
+
+
+@pytest.fixture(scope="module")
+def policy_kernels():
+    chip_info = pytest.importorskip("aiter.jit.utils.chip_info")
+    if chip_info.get_gfx() != "gfx1250":
+        pytest.skip("K2-DP's kernels are gfx1250's")
+    from atom.models.kimi_k3.mono.k2_dp import K2DpKernels
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("ATOM_KIMI_MONO_DP_GROUP_ROWS", "0")
+        return K2DpKernels()
+
+
+@pytest.mark.parametrize("rows", [1, 32, 33, 64, 65, 80, 81, 128, 129, 144, 160, 161])
+def test_policy_builds_serve_their_widths(policy_kernels, rows):
+    from atom.models.kimi_k3.mono.k2_dp import width_plan
+
+    front, up = width_plan(rows)
+    assert (policy_kernels.front_for(rows) is None) == (front is None)
+    assert (policy_kernels.up_for(rows) is None) == (up is None)
+    if front is not None:
+        test_front_is_router_and_latent_down(policy_kernels, rows)
+    if up is not None:
+        test_up_is_latent_up(policy_kernels, rows)

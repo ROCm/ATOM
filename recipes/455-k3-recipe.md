@@ -202,7 +202,8 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #              draft with exact-match acceptance (default 1 at c192, else 0; P, a producer, ignores it)
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   D_MONO_DP  1: D's partial mono (LLM-Booster #879): the MoE layers' router + latent projections as fused
-#              launches (K2-DP) and the KDA verify's f_b_proj inside its fused conv kernel (default 0)
+#              launches (K2-DP, at the step widths it beats production: c192's 129-160 rows among them) and
+#              the KDA verify's f_b_proj inside its fused conv kernel (default 0)
 #   D_MONO_DP_PARTS  which of them: k2,gate (default both)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
