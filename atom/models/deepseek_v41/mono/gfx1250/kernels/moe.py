@@ -1230,7 +1230,10 @@ def dn_row(c, s):
             nun = hx.lload(sm + O_NUNI, I32)
             ua = ((hx.lload(sm + O_UNI + l * 4, I32) == e) & (l < nun)).select(l, I32(-1))
             ub = ((hx.lload(sm + O_UNI + fx.min(l + 32, I32(NEX - 1)) * 4, I32) == e) & (l + 32 < nun)).select(l + 32, I32(-1))
-            ui = ufl(_rv_wmax(fx.max(ua, ub)))
+            uh = fx.max(ua, ub)
+            for cu_ in range_constexpr(2, (c["NP"] + NOV + 3 + 31) // 32):   # (c4) a union of more than 64 entries (TR > 16: NP 108..): one more lane chunk each
+                uh = fx.max(uh, ((hx.lload(sm + O_UNI + fx.min(l + 32 * cu_, I32(NEX - 1)) * 4, I32) == e) & (l + 32 * cu_ < nun)).select(l + 32 * cu_, I32(-1)))
+            ui = ufl(_rv_wmax(uh))
             ne_ = hx.lload(sm + O_CNT + e * 4, I32)
             pa = ((hx.lload(sm + O_LST + (e * MAXTOK + l % 16) * 4, I32) == p) & (l % 16 < ne_)).select(l % 16, I32(-1))
             pos = ufl(_rv_wmax(pa))
