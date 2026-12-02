@@ -249,9 +249,12 @@ def test_a_failed_receive_is_held_too():
 
 
 @pytest.mark.parametrize("waiter_newer", [True, False])
-def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candidate(waiter_newer):
+def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candidate(
+    waiter_newer,
+):
     """Under pressure the mixed scheduler reclaims the newest settled waiter before a running prompt; a landed receive
-    held by a drain is not one: it is neither resolved (which starts its first decode) nor preempted."""
+    held by a drain is not one: it is neither resolved (which starts its first decode) nor preempted.
+    """
     sched = scheduler(pages=4, width=1)
     older = decode(sched)
     held = receive(sched)  # landed: the pages it holds are the pressure
@@ -268,7 +271,9 @@ def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candid
     batch, _ = sched.schedule()
 
     assert older.id in batch.req_ids and held.id not in batch.req_ids
-    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and held in sched.waiting
+    assert (
+        held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and held in sched.waiting
+    )
     assert list(held.block_table) == held_pages and held not in sched.running
     assert not prompt.block_table, "the running candidate gave its pages up instead"
     assert sched.total_preemptions == 1
