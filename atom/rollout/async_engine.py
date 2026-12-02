@@ -51,6 +51,7 @@ class AsyncLLMEngine(LLMEngine):
         args: tuple = (),
         kwargs: dict | None = None,
         barrier: bool = False,
+        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every model runner across all DP and TP ranks.
 
@@ -70,9 +71,11 @@ class AsyncLLMEngine(LLMEngine):
         Note this stalls the affected DP rank's scheduling for the call's
         duration, since the handler runs in the EngineCore busy loop. That is
         wanted for a weight swap; it is not free for anything else. A target
-        must not perform a cross-DP collective: engines enter this handler
-        independently, while peers may already be in the busy loop's DP state
-        all-reduce, and the two collectives would deadlock.
+        must not perform a cross-DP collective unless ``dp_sync=True``: engines
+        enter the handler independently, while peers may already be in the busy
+        loop's DP state all-reduce, and the two collectives would deadlock.
+        ``dp_sync=True`` runs it on every DP engine in the same round of their
+        busy loops (see `CoreManager.collective_rpc`).
         """
         return self.core_mgr.collective_rpc(
             method,
@@ -80,6 +83,7 @@ class AsyncLLMEngine(LLMEngine):
             kwargs=kwargs,
             barrier=barrier,
             timeout=300.0 if timeout is None else timeout,
+            dp_sync=dp_sync,
         )
 
     def get_capabilities(self, timeout: float = 60.0) -> EngineCapabilities:
@@ -161,7 +165,14 @@ class AsyncLLMEngine(LLMEngine):
             tags = ["weights", "kv_cache"]
 
         logger.info(f"AsyncLLMEngine wake_up: tags={tags}")
-        self.core_mgr.broadcast_utility_command_sync("resume_memory", tags=tags)
+        # Every DP engine resumes in the same round of its loop: the resume
+        # re-allocates the KV pool (ending in a barrier over the whole world) and
+        # records the graphs again, which runs the model's collectives across the DP
+        # engines. Left to each engine's own loop, one of them is in the DP vote
+        # waiting for peers that are already inside those collectives.
+        self.core_mgr.broadcast_utility_command_sync(
+            "resume_memory", tags=tags, dp_sync=True
+        )
         logger.info("AsyncLLMEngine wake_up: completed")
 
     def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:

@@ -261,9 +261,25 @@ memory release/resume, its profiler, KV allocation, graph capture, dummy
 forwards -- has EngineCore state around it that a direct call would bypass.
 Pipeline-parallel and prefill/decode-disaggregated engines are also rejected
 because their engine processes are not one-to-one DP ranks.
-RPC targets must not perform cross-DP collectives: each EngineCore dequeues
-control work independently, so another DP engine may already be waiting in the
-busy loop's state all-reduce.
+RPC targets must not perform cross-DP collectives, unless the command is sent
+with `dp_sync=True`: each EngineCore dequeues control work independently, so
+another DP engine may already be waiting in the busy loop's state all-reduce.
+
+A `dp_sync` command (`CoreManager.collective_rpc(..., dp_sync=True)`, or any
+utility command sent with it: `AsyncLLMEngine.wake_up` does so for
+`resume_memory`, whose KV re-allocation ends in a barrier over the whole world
+and whose graph recapture runs the model's collectives) is numbered by
+`CoreManager` (`dp_seq`). Each DP engine holds it back
+(`EngineCore.defer_to_dp_round`), oldest number first, and the busy loop's DP
+vote carries it: the same all-reduce as the other flags carries each rank's
+oldest number and whether its deadline has passed
+(`_dp_round_head_vote`). When every rank has the same oldest number, all of
+them run the command in that round, before the step, held or not
+(`_run_dp_round`); the deadline is decided by the group, so a command that is
+past it before every engine had it fails on all of them and runs on none. A lone
+engine has no group and just runs it.
+Under pipeline parallelism the engines are the stages of one replica, not a DP group, and a KV-moving
+command goes head first: `CoreManager` sends it without `dp_sync` there.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears
