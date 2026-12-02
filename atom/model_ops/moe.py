@@ -1508,6 +1508,26 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 _iod_placement_logged = False
+# aiter re-lays a weight in place only when its storage starts on a 64 KiB
+# boundary (whole 32 KiB granule pairs from a page's first pair on).
+_IOD_ALIGN = 64 << 10
+
+
+def _iod_aligned(t: torch.Tensor) -> torch.Tensor:
+    """``t``, or a copy of it that starts on a 64 KiB boundary.
+
+    The caching allocator hands out blocks at 512 B granularity, so whether a
+    shuffled weight or scale happens to land on a 64 KiB boundary is luck of the
+    load order. A misaligned one stays unplaced, which leaves that layer's GEMM
+    reading both IODs (Kimi-K3 W13 scales, 12-02: some layers of a run)."""
+    if t.data_ptr() % _IOD_ALIGN == 0:
+        return t
+    nbytes = t.numel() * t.element_size()
+    buf = torch.empty(nbytes + _IOD_ALIGN, dtype=torch.uint8, device=t.device)
+    start = -buf.data_ptr() % _IOD_ALIGN
+    out = buf[start : start + nbytes].view(t.dtype).view(t.shape)
+    out.copy_(t)
+    return out
 
 
 def _place_moe_weights_iod(layer: torch.nn.Module, num_experts: int) -> None:
@@ -1517,7 +1537,8 @@ def _place_moe_weights_iod(layer: torch.nn.Module, num_experts: int) -> None:
 
     aiter keys a placed weight by its address, and from then on only its gfx1250
     grouped MoE (MegaMoE and its S1F stage 1 included) reads it. A weight aiter
-    cannot place keeps its layout, and aiter warns why.
+    cannot place keeps its layout, and aiter warns why. A weight or scale off a
+    64 KiB boundary is first moved onto one (``_iod_aligned``).
     """
     global _iod_placement_logged
     try:
@@ -1527,6 +1548,14 @@ def _place_moe_weights_iod(layer: torch.nn.Module, num_experts: int) -> None:
     mode = iod_locality.mode()
     if not mode:
         return
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        tensor = getattr(layer, name)
+        aligned = _iod_aligned(tensor.data)
+        if aligned is not tensor.data:
+            if isinstance(tensor, torch.nn.Parameter):
+                tensor.data = aligned
+            else:
+                setattr(layer, name, aligned)
     w13 = iod_locality.place_w13(layer.w13_weight, layer.w13_weight_scale, num_experts)
     w2 = iod_locality.place_w2(layer.w2_weight, layer.w2_weight_scale, num_experts)
     if not _iod_placement_logged:
