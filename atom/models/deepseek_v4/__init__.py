@@ -44,8 +44,16 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.batched_gemm_op_a8w8 import (
     batched_gemm_a8w8_mxscale,
     batched_gemm_a8w8_mxscale_bpreshuffle,
-    batched_gemm_a8w8_mxscale_bpreshuffle_quant,
 )
+
+try:
+    from aiter.ops.batched_gemm_op_a8w8 import (
+        batched_gemm_a8w8_mxscale_bpreshuffle_quant,
+    )
+except ImportError:
+    # An aiter without this entry must still load the model. wo_b then
+    # quantizes its own input (see `_fuse_wo_b_quant_into_wo_a`).
+    batched_gemm_a8w8_mxscale_bpreshuffle_quant = None
 from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
 from aiter.ops.triton.fusions.fused_clamp_act_mul import (
     fused_clamp_act_mul,
@@ -2400,7 +2408,8 @@ class DeepseekV4Attention(nn.Module):
     def _fuse_wo_b_quant_into_wo_a(self) -> bool:
         """True when wo_a can write wo_b's input already quantized.
 
-        Both must hold:
+        All must hold:
+        - aiter has `batched_gemm_a8w8_mxscale_bpreshuffle_quant`;
         - wo_a runs `batched_gemm_a8w8_mxscale_bpreshuffle` (fp8 weight,
           preshuffled), the only wo_a GEMM with a `_quant` version;
         - wo_b, given bf16, would quantize it to exactly what that version
@@ -2410,7 +2419,8 @@ class DeepseekV4Attention(nn.Module):
         """
         wo_b = self.wo_b
         return (
-            self._wo_a_mxscale
+            batched_gemm_a8w8_mxscale_bpreshuffle_quant is not None
+            and self._wo_a_mxscale
             and self._is_preshuffle
             and wo_b.native_a8_group_rows is None
             and wo_b.quant_type.value == QuantType.per_1x128.value
