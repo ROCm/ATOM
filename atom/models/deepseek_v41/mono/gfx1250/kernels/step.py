@@ -287,7 +287,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     TRD = TR if trd is None else trd
     LD = smem_layout(TRD)
     # (hbsw) the helpers' wake word: 16 B past the body's dynamic LDS (the launch's smem: HWOFF + 16)
-    HWOFF = -(-max(L["LDS"], ST.HEAD_LDS if ndr else 0, FRONT_LDS_OFF + max(FS.FRONT_LDS, MS.MOE_LDS), RKOFF + FS.RK_BYTES) // 16) * 16
+    HWOFF = -(-max(L["LDS"], ST.head_lds(max(TR, TRD)) if ndr else 0, FRONT_LDS_OFF + max(FS.FRONT_LDS, MS.MOE_LDS), RKOFF + FS.RK_BYTES) // 16) * 16
 
     @flyc.kernel(known_block_size=[BLOCK, 1, 1])
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,

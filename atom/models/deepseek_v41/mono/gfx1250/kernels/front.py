@@ -1335,7 +1335,7 @@ def xh_out(c, TR):
             if l == 0:
                 hx.lstore(sm + 6144 + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
-    assert TR <= 16   # (x8pre) the MXFP8 rows sit past 16 bf16 rows of the head input
+    X8O = HF.x8off(TR)   # (x8pre) the MXFP8 rows sit past the head input's 16 (TR > 16: 32) bf16 rows
     for it in range_constexpr((TR * 40 + 255) // 256):
         i = t + it * 256
         ic = fx.min(i, I32(TR * 40 - 1))   # (x8pre) every lane computes: 4 adjacent lanes share a 32-column block's amax
@@ -1360,7 +1360,7 @@ def xh_out(c, TR):
             q8.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
         if i < TR * 40:
             hx.stx_dev(c["xh"] + i64(rr * H + cc) * 2, fx.Vector.from_elements(o8, BF16))
-            hx.stx_dev(c["xh"] + i64(HF.X8OFF) + i64(rr * H + cc), fx.Vector.from_elements(q8, I32))
+            hx.stx_dev(c["xh"] + i64(X8O) + i64(rr * H + cc), fx.Vector.from_elements(q8, I32))
             if (ic % 4) == 0:
-                hx.gstore(c["xh"] + i64(HF.X8OFF + 16 * H) + i64(rr * (H // 32) + cc // 32), code.to(fx.Int8), scope="agent", align=1)
+                hx.gstore(c["xh"] + i64(X8O + 16 * ((TR + 15) // 16) * H) + i64(rr * (H // 32) + cc // 32), code.to(fx.Int8), scope="agent", align=1)
     hx.wait_storecnt0()

@@ -56,7 +56,12 @@ SOFF2_C1 = SOFF_C1 + 4 * 4 * 48 * SF.UNITS * 16
 # UNITS units), before the Markov words
 assert CX.CX_OFF_C1 >= SOFF_C1 + 4 * 4 * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF_C1 + CX.TPR * CX.CX_SRC <= SOFF2_C1
 CX_TAG_LAYER = hx.LAYER_SLOTS - 1   # (ctx TP) the exchange's tag slot: past every layer's (target + draft + entries)
-HEAD_LDS = max(HF.LDS8, 2 * 2 * 32 * 32 * 4)   # (h8) LDS the MXFP8 head needs (launch smem >= this)
+HEAD_LDS = max(HF.LDS8, 2 * 2 * 32 * 32 * 4)   # (h8) LDS the MXFP8 head needs at <= 16 rows (launch smem >= this)
+
+
+def head_lds(rows):
+    """(c4) The head's LDS for `rows` x rows (past 16: a second x-row group)."""
+    return max(HF.head_geom(rows)[3], 2 * 2 * 32 * 32 * 4)
 
 
 def i64(x):

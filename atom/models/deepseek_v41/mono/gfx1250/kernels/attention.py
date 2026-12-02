@@ -1480,23 +1480,41 @@ def stage_F3(c):
               for s in range(4)]
         hx.wait_flags(c["eflag"], NEF, c["etag"], w, l, 8)
         hx.bar()
-        lr = fx.min(l % 16, I32(TR - 1))   # (rows past TR: the last row again, cached)
-        arow = c["y8"] + i64(lr * NWOA + kq * 512)
-        # (f3r) A: all 4 K steps of y8 in flight from the flag's exit (mx_loop's ring)
-        acc = mx_loop(4, lambda s: (ld_op(arow, s * 128, l),
-                                    hx.gload(c["ys"] + i64(lr * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)),
-                      lambda s: (Bw[s], Bs[s]), D=4)
-        # (S3 f3q) the wave's K-quarter partial of rows < TR (lanes 0..15 hold rows 0..7, lanes 16..31 rows 8..15) -> LDS
-        # [w][16][TR] f32 at sm + F3Q_BASE(TR); tp3_push sums the 4 quarters itself (no reduce pass, one barrier).
-        # (c2: the base is 0 up to 8 rows -- below FRONT_LDS -- and 8192, the F3 partials' scratch, past it: 512 TR B)
-        PB = F3Q_BASE(TR)
-        if l < 16:
-            for i in range_constexpr(min(TR, 8)):
-                hx.lstore(sm + PB + ((w * 16 + l) * TR + i) * 4, acc[i])
-        if fx.const_expr(TR > 8):
-            if l >= 16:
-                for i in range_constexpr(TR - 8):
-                    hx.lstore(sm + PB + ((w * 16 + (l - 16)) * TR + 8 + i) * 4, acc[i])
+        if fx.const_expr(TR <= 16):
+            lr = fx.min(l % 16, I32(TR - 1))   # (rows past TR: the last row again, cached)
+            arow = c["y8"] + i64(lr * NWOA + kq * 512)
+            # (f3r) A: all 4 K steps of y8 in flight from the flag's exit (mx_loop's ring)
+            acc = mx_loop(4, lambda s: (ld_op(arow, s * 128, l),
+                                        hx.gload(c["ys"] + i64(lr * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)),
+                          lambda s: (Bw[s], Bs[s]), D=4)
+            # (S3 f3q) the wave's K-quarter partial of rows < TR (lanes 0..15 hold rows 0..7, lanes 16..31 rows 8..15) -> LDS
+            # [w][16][TR] f32 at sm + F3Q_BASE(TR); tp3_push sums the 4 quarters itself (no reduce pass, one barrier).
+            # (c2: the base is 0 up to 8 rows -- below FRONT_LDS -- and 8192, the F3 partials' scratch, past it: 512 TR B)
+            PB = F3Q_BASE(TR)
+            if l < 16:
+                for i in range_constexpr(min(TR, 8)):
+                    hx.lstore(sm + PB + ((w * 16 + l) * TR + i) * 4, acc[i])
+            if fx.const_expr(TR > 8):
+                if l >= 16:
+                    for i in range_constexpr(TR - 8):
+                        hx.lstore(sm + PB + ((w * 16 + (l - 16)) * TR + 8 + i) * 4, acc[i])
+
+        else:   # (c4) TR > 16: a second 16-row M group (MT = 2): the wave's K-quarter partials of rows 16.. as well; the weights Bw / Bs are reused
+            PB = F3Q_BASE(TR)
+            for mi in range_constexpr((TR + 15) // 16):
+                lr_m = fx.min(l % 16 + 16 * mi, I32(TR - 1))
+                arow_m = c["y8"] + i64(lr_m * NWOA + kq * 512)
+                acc_m = mx_loop(4, lambda s, lr_m=lr_m, arow_m=arow_m: (ld_op(arow_m, s * 128, l),
+                                                  hx.gload(c["ys"] + i64(lr_m * (NWOA // 32) + (kq * 512 + s * 128) // 32), I32, align=4)),
+                                lambda s: (Bw[s], Bs[s]), D=4)
+                n_lo = min(8, TR - 16 * mi)   # rows 16 mi .. 16 mi + 7 sit in lanes 0..15
+                if l < 16:
+                    for i in range_constexpr(n_lo):
+                        hx.lstore(sm + PB + ((w * 16 + l) * TR + 16 * mi + i) * 4, acc_m[i])
+                if fx.const_expr(TR - 16 * mi > 8):   # rows 16 mi + 8 .. in lanes 16..31
+                    if l >= 16:
+                        for i in range_constexpr(min(8, TR - 16 * mi - 8)):
+                            hx.lstore(sm + PB + ((w * 16 + (l - 16)) * TR + 16 * mi + 8 + i) * 4, acc_m[i])
         hx.bar()
 
 

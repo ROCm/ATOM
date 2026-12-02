@@ -349,7 +349,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "mchist": M.MC_BYTES,   # (c1 layout + the 16-row layout)
         "englook": 2 * 64 * 8,
         # step tail
-        "xh": T * HF.HID * 2,
+        "xh": T * HF.HID * 2 + HF.HID * 2,
         "logits": T * HF.VR * 4,
         "s0": T * 5 * 24,  # sample records
         "s1": T * 5 * 256 * 4,
@@ -360,7 +360,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "outtok": T * 4,
         "verdict": 24 * 4,
         "anc": 8 * 4,
-        "dh": T * HF.HID * 2,
+        "dh": T * HF.HID * 2 + HF.HID * 2,
         "dlog": T * HF.VR * 4,
         "mids": TD_MAX * 4,
         "mids64": TD_MAX * 8,
