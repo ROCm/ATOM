@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 
 from atom.entrypoints.grpc import frames
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
+from atom.entrypoints.openai.protocol import resolve_prompt_token_ids
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 
@@ -133,7 +134,7 @@ class Session:
                     seq_id=request.seq_id,
                     completion_token_ids=[],
                     leave_reason=ABORTED,
-                    num_prompt_tokens=len(request.prompt_token_ids),
+                    num_prompt_tokens=_prompt_length(request),
                     arrive_time=received,
                     leave_time=now,
                     external_request_id=request.request_id,
@@ -249,3 +250,14 @@ def _completed_or_rejected(completion: frames.Completion) -> list[bytes]:
         code = v1.RejectedRequest.INTERNAL
         refused = frames.Rejection(completion.seq_id, str(error), code)
         return frames.encode_rejected([refused])
+
+
+def _prompt_length(request: frames.SubmitRequest) -> int:
+    """Its prompt's length as its admission reads it; 0 for one admission refuses."""
+    try:
+        prompt = resolve_prompt_token_ids(
+            request.prompt_token_ids or None, request.kv_transfer_params
+        )
+    except ValueError:
+        return 0
+    return len(prompt or ())

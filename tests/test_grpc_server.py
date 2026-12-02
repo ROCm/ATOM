@@ -1506,13 +1506,22 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
     engine.release.clear()  # A holds the cap in preprocess; B waits for it
     servicer = serve(engine)
     ended = asyncio.Event()
+    # B's prompt is only in its kv_transfer_params, as a P/D decode leg's may be.
+    batch = _submit_batch((3, "a", [1]), (4, "b", []))
+    envelope = v1.Envelope.FromString(batch[0])
+    kv = envelope.submit.requests[1].kv_transfer_params.map_value.entries.add()
+    kv.key.string_value = "prompt_token_ids"
+    kv.value.list_value.items.add(int_value=2)
+    kv.value.list_value.items.add(int_value=2)
+    batch[0] = envelope.SerializeToString()
 
     async def client():
-        yield pb.Frames(frames=_submit_batch((3, "a", [1]), (4, "b", [2, 2])))
+        yield pb.Frames(frames=batch)
         await _until(lambda: engine.preprocessed)
         abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
         abort.abort.seq_ids.append(4)
         yield pb.Frames(frames=[abort.SerializeToString()])
+        yield pb.Frames(frames=_submit_batch((4, "b2", [7])))  # B's seq_id again
         await ended.wait()
 
     async def abort_b_while_it_waits():
@@ -1520,8 +1529,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
         await anext(call)  # Ready
         message = await asyncio.wait_for(anext(call), 5)  # while A holds the cap
         engine.release.set()
-        await _until(lambda: engine.submitted)
-        await asyncio.sleep(0.2)  # time for B to be admitted, were it still waiting
+        await _until(lambda: len(engine.submitted) == 2)
         ended.set()
         await call.aclose()
         return _envelope(message.frames)
@@ -1533,9 +1541,20 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
         "b",
     )
     assert done.num_prompt_tokens == 2
-    # B never reached preprocess or the engine.
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1]]
-    assert len(engine.submitted) == 1
+    # B never reached preprocess or the engine, and its seq_id was free again at once.
+    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [7]]
+
+
+def test_an_unstarted_submission_admission_would_refuse_counts_no_prompt(serve):
+    session = serve(FakeEngine()).sessions.open()
+    two_prompts = replace(
+        _submit(prompt=(1,)), kv_transfer_params={"prompt_token_ids": [2]}
+    )
+    session.admitting[two_prompts.seq_id] = two_prompts
+    session.end_unstarted([(two_prompts, 0.0)])
+    (done,) = _envelope(session.outbox.get_nowait()).completions.items
+    assert (done.seq_id, done.num_prompt_tokens) == (1, 0)
+    assert session.admitting == {}
 
 
 def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(serve):
