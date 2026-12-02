@@ -1,7 +1,7 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, FastokensConfig,
-    HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig, RetryConfig, RouterConfig,
-    RoutingMode, TokenizerCacheConfig,
+    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
+    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
+    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
 };
 use crate::core::ConnectionMode;
 
@@ -65,6 +65,7 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy: None,
             decode_policy: None,
+            encode: EncodeConfig::default(),
         };
         self
     }
@@ -82,6 +83,7 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy,
             decode_policy,
+            encode: EncodeConfig::default(),
         };
         self
     }
