@@ -57,7 +57,7 @@ logger = logging.getLogger("atom")
 
 def _make_block_stored(
     hashes: list[int],
-    tokens: list[int],
+    tokens: list[int] | msgspec.Raw,
     parent: int | None,
     block_size: int,
     medium: str = MEDIUM_GPU,
@@ -86,9 +86,10 @@ def _make_block_stored(
     # msgspec has no encoding for an array. The publisher counts encode
     # failures rather than raising, so an array here takes the event stream
     # down without stopping anything.
-    assert isinstance(
-        tokens, (list, msgspec.Raw)
-    ), f"BlockStored.token_ids must be a list, got {type(tokens).__name__}"
+    assert isinstance(tokens, (list, msgspec.Raw)), (
+        "BlockStored.token_ids must be a list or the encoded array "
+        f"(pack_token_ids), got {type(tokens).__name__}"
+    )
     extra_keys = None
     if cache_seed != -1:
         extra_keys = [((format(cache_seed & (2**64 - 1), "016x"), 0),)] * len(hashes)

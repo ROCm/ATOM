@@ -194,8 +194,9 @@ def test_a_kv_event_refuses_to_carry_an_array():
 def test_every_event_a_publish_path_emits_reaches_the_wire(seq_factory):
     """The boundary assert only fires on a path a test actually walks.
 
-    `publish_loaded_prefix` is the one BlockStored site fed straight from
-    `_hash_block_tokens`, and it emits nothing unless KV events are on -- so
+    `publish_loaded_prefix` reports a load's blocks from a slice of
+    `seq.token_ids`, encoded by `pack_token_ids`, and it emits nothing unless
+    KV events are on -- so
     the suite drove it for its return value and never looked at what it put in
     the log. Encoding the whole batch is what makes the type load-bearing.
     """
