@@ -467,12 +467,15 @@ def test_run_phase_sets_tbo_and_comm(sp, load, monkeypatch, tbo):
         ubatching, "tbo_get_ubatch_tp_comm", {1: ubatch_comm}.__getitem__
     )
     monkeypatch.setattr(ubatching, "tbo_get_comm_stream", lambda: comm_stream)
-    monkeypatch.setattr(ubatching, "tbo_on_comm", lambda fn: fn())
+    handed = []
+    monkeypatch.setattr(ubatching, "tbo_on_comm", lambda fn: handed.append(fn) or fn())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: "current")
     coll = sp._run_phase(lambda c: c)
     assert coll.tbo is tbo
     assert coll.comm is (ubatch_comm if tbo else pynccl)
     assert coll.stream is (comm_stream if tbo else "current")
+    # under TBO the phase is a hand-off: it yields and runs on the comm stream
+    assert len(handed) == int(tbo)
 
 
 def test_seq_shard_pads_the_last_rank(sp):
