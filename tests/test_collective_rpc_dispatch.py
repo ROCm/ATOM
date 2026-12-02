@@ -854,7 +854,7 @@ def test_releasing_only_the_kv_pool_holds_the_engine_until_it_is_resumed():
     """A step with no pool to write fails (V4.1: "CSA2 cache must be allocated
     before serving"), and a KV-only release held nothing: the engine went on
     scheduling the requests that were waiting."""
-    h, mgr, out = _handler(replies=_counts(True, True))
+    h, _, out = _handler(replies=_counts(True, True))
     engine = _Engine()
     assert not engine._kv_pool_released
 
