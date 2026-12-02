@@ -9,6 +9,7 @@ use async_trait::async_trait;
 
 use crate::core::{HashRing, Worker};
 
+mod agentic;
 mod cache_aware;
 mod dp_sticky;
 mod factory;
@@ -19,6 +20,7 @@ mod registry;
 mod round_robin;
 pub mod tree;
 pub(crate) mod utils;
+pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
 pub use dp_sticky::DpStickyPolicy;
 pub use factory::PolicyFactory;
@@ -40,9 +42,13 @@ pub struct RouteDecision {
     pub match_ratio: Option<f64>,
     /// Expected prefix cache hit ratio on the selected worker, reconciled with the
     /// cached tokens its response reports. `cache_aware`'s tree branches set it only
-    /// when the selected worker is the best candidate, its KV event branches always;
-    /// other policies leave it None.
+    /// when the selected worker is the best candidate, its KV event branch unless the
+    /// store the worker loads from does not answer; `agentic` sets it when it knows the
+    /// selected worker's hit; other policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
+    /// Prompt tokens the selected worker still has to prefill, for policies that
+    /// estimate its cache reuse. `None` charges the whole prompt.
+    pub prefill_tokens: Option<usize>,
 }
 
 impl RouteDecision {
@@ -51,6 +57,7 @@ impl RouteDecision {
             branch,
             match_ratio: None,
             estimated_hit_ratio: None,
+            prefill_tokens: None,
         }
     }
 }
@@ -103,6 +110,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         _headers: Option<&http::HeaderMap>,
         _worker: &Arc<dyn Worker>,
     ) {
+        // Default: no-op for policies that do not track sessions
+    }
+
+    /// Called when a request sent to `worker` fails with a server error or
+    /// never gets a response. Client errors are not failures. The HTTP and PD
+    /// routers and the ext_proc ingress report it; the gRPC routers do not.
+    /// `worker` is the worker the request was sent to, after DP rank mapping.
+    /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
+    /// the decode policy for the decode worker, although the decode was never
+    /// sent.
+    ///
+    /// A response body that breaks after a successful status is not reported by
+    /// the HTTP and PD routers. The worker still records that failure for its
+    /// circuit breaker, and a worker that died fails the session's next
+    /// request, which is reported. The ext_proc ingress also reports an
+    /// upstream reset or timeout after the response started.
+    fn on_dispatch_failed(&self, _headers: Option<&http::HeaderMap>, _worker: &Arc<dyn Worker>) {
         // Default: no-op for policies that do not track sessions
     }
 
