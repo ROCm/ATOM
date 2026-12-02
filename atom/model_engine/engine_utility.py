@@ -1026,7 +1026,7 @@ class EngineUtilityHandler:
         try:
             replies = self.runner_mgr.utility_rpc("graph_status", payload, timeout=30.0)
             reasons = [
-                reply.value if reply.ok else f"TP rank {reply.tp_rank}: {reply.error}"
+                str(reply.value) if reply.ok else f"TP rank {reply.tp_rank}: {reply.error}"
                 for reply in replies
                 if not reply.ok or reply.value
             ]
