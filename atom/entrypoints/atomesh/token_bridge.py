@@ -408,8 +408,11 @@ class TokenBridge:
         CoreManager refuses a call with a ``ValueError`` (a DP rank out of
         range, a grammar it cannot hold) before it routes or sends any of it,
         so the requests then go again one by one, and only the one at fault
-        fails. Any other error may come after some were sent: it fails them
-        all, as it failed the one request a call used to carry."""
+        fails. Any other error may come after some were sent (CoreManager
+        rolls back only the DP ranks it had not sent to yet): it fails them
+        all, as it failed the one request a call used to carry, and aborts
+        them, so none that reached an engine keeps generating and holding its
+        KV for a client that was told it failed."""
         failure = None
         try:
             with self._engine_lock:
@@ -431,9 +434,8 @@ class TokenBridge:
                     continue
                 except Exception as exc:  # noqa: BLE001 - goes to its own client
                     error = exc
-            with self._lock:
-                self._seq_ids.pop(key, None)
-            self._forget([seq.id for seq in seqs])
+            # Also forgets it; a sequence no engine took is a no-op there.
+            self.abort([key])
             results[index] = error
 
     def _kv_transfer_params(self, sent: str | None) -> dict[str, Any] | None:

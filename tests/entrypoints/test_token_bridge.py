@@ -241,10 +241,22 @@ def test_a_request_core_manager_refuses_in_a_batch_fails_alone():
 
 
 def test_a_batch_core_manager_cannot_take_fails_every_request():
+    """A failure other than a refusal may come after some ranks were sent
+    their requests: every request fails, and every one is aborted, so none
+    that reached an engine keeps generating for a client told it failed."""
     bridge = _bridge(_Engine(fail_add=True))
     results = bridge.submit_batch([(7, [1, 2], {}, None), (8, [3], {}, None)])
     assert all(isinstance(r, RuntimeError) for r in results)
     assert bridge._seq_ids == {} and bridge.engine.io_processor.requests == {}
+    assert len(bridge.engine.aborted) == 2
+
+
+def test_a_refused_request_is_aborted_too_and_the_rest_are_not():
+    bridge = _bridge(_Engine(refuse=lambda seq: seq.num_prompt_tokens == 3))
+    bridge.submit_batch([(7, [1, 2], {}, None), (8, [1, 2, 3], {}, None)])
+    (refused,) = bridge.engine.aborted
+    assert refused not in [seq.id for seqs in bridge.engine.added for seq in seqs]
+    assert sorted(bridge._seq_ids) == [7]
 
 
 @pytest.mark.parametrize("affinity", ["1", "0"])
