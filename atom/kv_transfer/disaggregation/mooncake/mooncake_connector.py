@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
@@ -1257,7 +1258,6 @@ class MooncakeConnector(KVConnectorBase):
         # By default, register only with the GPU's PCIe-local NIC. Alternate-HCA
         # mode registers a single engine on multiple NICs. On rail-isolated fabrics,
         # matched-rail mode instead selects a single-HCA engine per request.
-        mooncake_hca.configure_transport(self.protocol)
         configured_ib_device = (
             kv_transfer_config.get("ib_device", "") or envs.ATOM_MOONCAKE_IB_DEVICE
         )
@@ -1500,13 +1500,14 @@ class MooncakeConnector(KVConnectorBase):
     def _init_transfer_engine(self, ib_device: str) -> None:
         # The device filter independently selects the RDMA data path; the
         # server name below is also advertised in consumer/notification metadata.
-        self.transfer_engine = TransferEngine()
-        ret = self.transfer_engine.initialize(
-            self.local_ip,
-            "P2PHANDSHAKE",
-            self.protocol,
-            ib_device,
-        )
+        with mooncake_hca.transfer_engine_env(self.protocol):
+            self.transfer_engine = TransferEngine()
+            ret = self.transfer_engine.initialize(
+                self.local_ip,
+                "P2PHANDSHAKE",
+                self.protocol,
+                ib_device,
+            )
         if ret != 0:
             raise RuntimeError(
                 f"Mooncake TransferEngine.initialize() failed (ret={ret}) "

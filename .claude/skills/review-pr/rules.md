@@ -13,7 +13,11 @@ evidenced; deleting them is a separate decision from pretending they are cited.
 
 The bar for ADDING one is unchanged and stricter: a merged ATOM fix of that exact
 shape, or it does not go in. "Carried from aiter" is a description of history, never
-a licence.
+a licence. One body entered short of it, and says so: J1 is an iron rule the user
+decided on 2026-12-01, anchored on a real defect in merged ATOM code whose failure was
+observed on ATOM's own suite, but whose fix was not yet merged when the rule was
+written. Its body names the branch; when the fix lands, the citation is to be replaced
+by the merged sha.
 
 ## Descent from `references/rule-catalog.md`
 
@@ -23,9 +27,10 @@ mean the same thing in both. The catalog is the human-facing authority; this fil
 what `triage.py expand` injects. Where they differ, they differ on purpose, and the
 two divergences are recorded here so neither reads as drift:
 
-**This file carries 22 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
+**This file carries 23 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
 extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants) and `T` (Triton kernel review) are new families; `N1-N6` are distilled
+invariants), `J` (process environment invariants) and `T` (Triton kernel review) are
+new families; `N1-N6` are distilled
 from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
 reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
 `HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
@@ -524,6 +529,22 @@ Real example (fix PR #1423, "content-addressed paged SWA fixes prefix-cache corr
 Real example (follow-up PR #1573, "fix sglang/vllm plugin SWA after paged-SWA migration (#1417/#1423)", merged): the sglang/vllm plugin bridges had drifted from the new paged-SWA layout and needed a separate fix — the same invariant, a second consumer that had not yet caught up.
 Independent confirmation: `docs/scheduling_kv_cache_guide.md` (~line 320) states the invariant on its own terms, with no reference to this bug: "Neither the GDN recurrent state nor the V4 compressor ring can be rebuilt from cached KV blocks — the cache holds the compressor's *output*, the state is its rolling *input* window. So for a stateful model a prefix-cache hit is only resumable at a boundary where some earlier request saved its state" — the `StateCache`/`resumable_hit`/`checkpoint` protocol the guide documents is the generalization ATOM built after #1417/#1423.
 → `🔴 [per-request state] lives outside the content-addressed cache — a cross-request prefix-cache hit reuses the shared KV but still reads stale [state] from [slot]; fold the state into the cache or pair the hit with an explicit state copy`
+
+---
+
+### J — Process Environment Invariants
+_"The process environment is state every library in the process reads; product code borrows it and gives it back."_
+
+**J1 — product code leaves the process environment changed** 🔴 (iron rule)
+Decided by the user on 2026-12-01, blocking: code under `atom/` must not leave the process environment different from how it found it. Scope: `atom/plugin/` is out of it. Plugin code runs inside a host engine's process (vLLM, SGLang), which ATOM does not own and has no entrypoint in; what such code does to that host's environment is the host's business, not ATOM's, so neither the trigger below nor `tests/test_process_env_rule.py` looks there. Three forms are allowed, and all live in `atom/process_env.py`:
+1. `scoped_env(**values)` — sets the values on entry and restores the previous ones (absence included) on exit, around just the call into a library that reads only the environment: FlyDSL's `COMPILE_ONLY` / `FLYDSL_GPU_ARCH` at a compile, NCCL's `TORCH_NCCL_ASYNC_ERROR_HANDLING` at group build.
+2. One entrypoint setup function per kind of process, called only from that process's entrypoint (the server's `main`, a spawned worker's entry function), for a library that reads the environment throughout the process's life: aiter's `AITER_*`, torch.distributed's `MASTER_ADDR` / `MASTER_PORT`.
+3. One named exception, `set_compile_cache_dirs`, called only by `compiler_inferface.InductorAdaptor.initialize_cache`: the Inductor / Triton cache dirs are known only once a compile has hashed what it traced, and torch (2.9) takes them only from the environment (`torch._inductor.runtime.cache_dir_utils`, its compile workers' env, its Triton heuristics' `os.getenv`), so neither an entrypoint nor a scope can carry them. A new exception needs the same kind of evidence that no other interface exists; revisit this one when torch grows a config setting.
+A child process gets its environment explicitly — `subprocess`'s `env=`, or for a multiprocessing `spawn` worker through the worker's arguments, applied by that worker's entrypoint setup; where the child reads the value as its interpreter starts, before any entrypoint of its own runs (the diffusion workers' `ATOM_LOG_LEVEL` in `atom/diffusion/engine/core_manager.py`, the API server's `LD_PRELOAD`), the spawn runs inside `scoped_env`, around just the spawn — never by otherwise changing this process before the spawn. Everything else is the defect, in any module other than `process_env.py`: `os.environ[...] = x`, `os.environ.setdefault` / `update` / `pop` / `clear`, `del os.environ[...]`, `os.putenv` / `os.unsetenv` — a hand-rolled save-and-restore around a call included: that is `scoped_env` written a second time, and it goes through `scoped_env`. Why 🔴 rather than a P-style convention: a leaked variable changes what an unrelated library computes later in the same process — another arch, another cache, another compile mode — far from the line that set it, and the failure moves with import and test order, so a serial run can pass because of the leak and a parallel one fail without it.
+Trigger: an added or changed line under `atom/`, outside `atom/process_env.py` and `atom/plugin/`, that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — comment lines and trailing comments excluded. The trigger reads the `os.` spelling only: a write through an alias (`env = os.environ`, `from os import environ`) passes it, and the tree's CPU test `tests/test_process_env_rule.py`, which enforces this rule on every module, is what catches those. A reviewer seeing an alias write should flag it under this rule all the same. Measured on 2026-12-01: the trigger derives J1 on all 41 writes of the `origin/main` sweep below that are outside `atom/plugin/` (the sweep's other 2 are plugin code), and on 8 of the last 300 non-merge commits on `origin/main` -- every one of them a real write.
+Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
+How this instance meets the bar at the top of this file: the defect is in merged ATOM code and its failure was observed on ATOM's own test suite, not carried from aiter or sglang. The "merged fix" half is not met yet, which is why the line above says so, as A3 does for its unmerged commit.
+→ `🔴 [file]:[line] writes [VAR] into the process environment and leaves it changed — wrap just the library call in process_env.scoped_env(...), or move it into this process's entrypoint setup; a child gets it through env= or its spawn arguments`
 
 ---
 

@@ -18,7 +18,6 @@ import numpy as np
 import torch
 
 from atom.kv_transfer.disaggregation.pd_producer import STAGING_SLOT_BYTES
-from atom.utils import mooncake_hca
 
 READY, SAVED, STOP = "ready", "saved", "stop"
 # What the stage's config and registration set for the send path; the rest is
@@ -115,7 +114,6 @@ def _connector_class():
 
         def serve(self) -> threading.Thread:
             """Engine, staging (its only registered memory), warm gathers, listener."""
-            mooncake_hca.configure_transport(self.protocol)
             self._init_transfer_engine(",".join(self.ib_devices))
             device = next(iter(self._kv_source_views.values())).device
             staging = self._alloc_kv_staging(STAGING_SLOT_BYTES, device)

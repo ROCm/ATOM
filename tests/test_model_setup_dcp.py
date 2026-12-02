@@ -35,7 +35,9 @@ def _source_function(relative, name, namespace):
     return namespace[name]
 
 
-def _initialize(pp, dcp, pp_rank=0):
+def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
+    """``managed_environ``: the process environment of a managed-store launch
+    (None: not one); what AITER's setter is asked to write is recorded."""
     calls = []
     logger = SimpleNamespace(info=lambda *a, **k: None, debug=lambda *a, **k: None)
     pp_namespace = {
@@ -56,13 +58,23 @@ def _initialize(pp, dcp, pp_rank=0):
     namespace = {
         "init_pp_aware_dist_env": pp_init,
         "logger": logger,
-        "os": SimpleNamespace(environ={}),
+        "os": SimpleNamespace(
+            environ={} if managed_environ is None else managed_environ
+        ),
         "torch": SimpleNamespace(
             device=lambda name: name,
             cuda=SimpleNamespace(
                 device_count=lambda: 8, set_device=lambda device: None
             ),
+            distributed=SimpleNamespace(
+                is_initialized=lambda: False,
+                init_process_group=lambda **kwargs: None,
+            ),
         ),
+        "update_environment_variables": lambda values: calls.append(
+            ("aiter_env", values)
+        ),
+        "managed_store_client": lambda config: None,
         "set_current_atom_config": lambda config: None,
         "sp_is_enabled": lambda: False,
         "reject_simulated_tp": lambda *args: None,
@@ -92,8 +104,9 @@ def _initialize(pp, dcp, pp_rank=0):
             decode_context_parallel_size=1,
             data_parallel_master_ip="127.0.0.1",
             data_parallel_base_port=0,
-            _managed_distributed_store=False,
+            _managed_distributed_store=managed_environ is not None,
         ),
+        is_multinode_tp=False,
     )
     init(config, rank=0)
     return calls
@@ -106,3 +119,13 @@ def _initialize(pp, dcp, pp_rank=0):
 )
 def test_model_initialization_preserves_dcp_width(pp, dcp, pp_rank, route):
     assert _initialize(pp, dcp, pp_rank) == [(route, dcp)]
+
+
+def test_a_managed_store_sets_the_device_list_through_aiter_when_unset():
+    """The group ATOM preinitializes skips AITER's own setup, which names the
+    world's devices when HIP_VISIBLE_DEVICES is unset; ATOM asks AITER's setter
+    for the same, and for nothing when the variable is set."""
+    unset = _initialize(1, 1, managed_environ={})
+    assert unset[0] == ("aiter_env", {"HIP_VISIBLE_DEVICES": "0,1,2,3"})
+    already = _initialize(1, 1, managed_environ={"HIP_VISIBLE_DEVICES": "4,5,6,7"})
+    assert all(call[0] != "aiter_env" for call in already)
