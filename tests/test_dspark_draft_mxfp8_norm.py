@@ -5,8 +5,11 @@
 linears take one (`mxfp8_input_config`), which quant configs put
 `GemmaRMSNorm` in its per_1x32 FP8 mode, how `DSparkGQADecoderLayer` hands
 the quantized input on (`x_scale`), and when several linears' rows concatenate
-into one GEMM (`concat_row_shards`, the draft's context K/V). CPU."""
+into one GEMM (`concat_row_shards`, the draft's context K/V), and that the
+MiniMax-M3.1 draft layer, built through its own `__init__`, wires its norms and
+`qkv_proj` that way. CPU."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +28,11 @@ def m():
             QuantType=layernorm.aiter.QuantType,
             quant_spec=load("atom.quant_spec"),
             draft=load("atom.models.dspark_draft"),
+            config=load("atom.config"),
+            linear=load("atom.model_ops.linear"),
+            blockscale=load("atom.model_ops.blockscale"),
+            m3_mlp=load("atom.models.minimax_m3.model"),
+            m3=load("atom.models.minimax_m3.dspark"),
         )
 
 
@@ -150,6 +158,102 @@ def test_the_draft_layer_hands_the_quantized_input_on(m, fused, first):
         assert a_scale is not None and m_scale is not None
     else:
         assert a_scale is None and m_scale is None
+
+
+_M3_CONFIG = SimpleNamespace(
+    num_attention_heads=4,
+    num_key_value_heads=1,
+    head_dim=64,
+    hidden_size=256,
+    rms_norm_eps=1e-6,
+    max_position_embeddings=4096,
+    rope_theta=5e6,
+    dspark_ffn_hidden_size=128,
+    sliding_window=0,
+)
+
+
+def _m3_layer(m, monkeypatch, native_mxfp8):
+    """`M3DSparkDecoderLayer` through its own `__init__` at TP 1, on a native
+    1x32 FP8 checkpoint config or an unquantized one. Only the TP size and the
+    rope (which build no linear or norm) are stood in."""
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
+    for mod in (m.m3, m.m3_mlp):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
+    qc = None
+    if native_mxfp8:
+        qc = m.config.QuantizationConfig()
+        qc.global_spec = m.quant_spec.LayerQuantConfig(
+            quant_type=m.QuantType.per_1x32,
+            quant_dtype=E4M3,
+            weight_block_size=(1, 32),
+        )
+    atom_config = SimpleNamespace(kv_cache_dtype="fp8", kv_transfer_config={})
+    return m.m3.M3DSparkDecoderLayer(
+        atom_config, _M3_CONFIG, qc, layer_num=0, prefix="layers.0"
+    )
+
+
+@pytest.mark.parametrize("native_mxfp8", [True, False])
+def test_the_m31_draft_layer_builds_its_norms_for_the_linear_they_feed(
+    m, monkeypatch, native_mxfp8
+):
+    layer = _m3_layer(m, monkeypatch, native_mxfp8)
+    attn_in = m.draft.mxfp8_input_config(layer.self_attn.qkv_proj)
+    mlp_in = m.draft.mxfp8_input_config(layer.mlp.gate_up_proj)
+    assert (attn_in is not None, mlp_in is not None) == (native_mxfp8,) * 2
+    for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+        assert norm.mxfp8_quant == native_mxfp8
+        assert norm.use_fused_quant == native_mxfp8
+
+
+def test_the_m31_draft_attention_runs_its_qkv_proj_on_the_mxfp8_input(m, monkeypatch):
+    """The block pass hands `x_scale` to the real `qkv_proj`, whose native
+    1x32 GEMM then takes the norm's E4M3 rows and scales as they are."""
+    layer = _m3_layer(m, monkeypatch, native_mxfp8=True)
+    attn = layer.self_attn
+    calls = []
+
+    def gemm(x, weight, weight_scale, x_scale=None, **_):
+        calls.append((weight, x, x_scale))
+        return torch.zeros(x.shape[0], weight.shape[0], dtype=torch.bfloat16)
+
+    monkeypatch.setattr(m.blockscale, "native_quant_linear", gemm)
+    monkeypatch.setattr(attn, "_bound_cache", lambda: None)  # warmup: no pool
+    rows, hidden = 3, _M3_CONFIG.hidden_size
+    xq = torch.zeros(rows, hidden, dtype=E4M3)
+    xs = torch.ones(rows, hidden // 32, dtype=torch.uint8)
+    out = attn(torch.arange(rows), xq, x_scale=xs)
+    assert out.shape == (rows, hidden)
+    weight, x, x_scale = calls[0]
+    assert weight is attn.qkv_proj.weight
+    assert x is xq and x_scale is xs
+
+
+def test_a_pcp_stripe_gathers_before_the_one_gemm_context_kv(m, monkeypatch):
+    """With ``pcp_num_tokens`` the taps are this rank's stripe: they go to
+    the gather (`write_split_context_kv`), not to the one-GEMM K/V, which
+    would write the stripe's rows at the full prefill's positions."""
+    ctx = SimpleNamespace(context=SimpleNamespace(is_dummy_run=False))
+    monkeypatch.setattr(m.m3, "get_forward_context", lambda: ctx)
+    forward_context = importlib.import_module("atom.utils.forward_context")
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: ctx)
+    model = m.m3.MiniMaxM3DSpark.__new__(m.m3.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(model)
+    attn = SimpleNamespace(kv=SimpleNamespace(bound=True))
+    model.layers = [SimpleNamespace(self_attn=attn)]
+    gathered = []
+
+    def one_gemm():
+        raise AssertionError("the one-GEMM K/V ran on a PCP stripe")
+
+    model._context_kv_weight = one_gemm
+    model.write_split_context_kv = lambda *args: gathered.append(args)
+    taps, positions, slots = [torch.zeros(2, 8)], torch.arange(4), torch.arange(4)
+    model.write_context_kv(taps, positions, slots, pcp_num_tokens=4)
+    assert gathered == [(taps, positions, 4, slots)]
 
 
 def _shard(rows=4, **kw):

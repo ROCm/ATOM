@@ -675,7 +675,13 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
         """The context K/V of every layer from one GEMM over one quantized
-        ``hidden_norm(fc(taps))`` (see ``_context_kv_weight``)."""
+        ``hidden_norm(fc(taps))`` (see ``_context_kv_weight``).
+
+        After a PCP split prefill the taps are this rank's stripe only:
+        ``super()`` gathers them (``write_split_context_kv``) and calls back
+        here with every row and ``pcp_num_tokens=None``, which this GEMM then
+        serves. The clause below routes the stripe to that gather; it is not a
+        fallback."""
         kv_weight = None
         if (
             pcp_num_tokens is None
