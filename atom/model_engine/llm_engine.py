@@ -307,7 +307,9 @@ class LLMEngine:
             "drained": drain,
             "phases": {
                 "drain_s": drained - started,
-                "capture_s": max((e.get("capture_s", 0.0) for e in engines), default=0.0),
+                "capture_s": max(
+                    (e.get("capture_s", 0.0) for e in engines), default=0.0
+                ),
                 "total_s": time.perf_counter() - started,
             },
             "engines": engines,

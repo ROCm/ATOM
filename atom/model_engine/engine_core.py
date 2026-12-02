@@ -1743,7 +1743,6 @@ class DPEngineCoreProc(EngineCore):
             self._shutting_down = True
             return local_has_unfinished, True, local_held, None
 
-
     def agree_across_dp(self, ok: bool) -> bool:
         try:
             verdict = torch.tensor([int(ok)], dtype=torch.int64, device="cpu")

@@ -4507,9 +4507,11 @@ class ModelRunner:
             drop_cudagraphs(self)
             torch.cuda.empty_cache()  # the graph pool goes back before the next one
             recapture_cudagraphs(self)
-        except Exception as exc:  # noqa: BLE001 - reported; the runner is degraded
+        except Exception as exc:
             logger.exception(f"[{self.rank_name}] recapture of the CUDA graphs failed")
-            if self.graphs_failed is None:  # failed before the capture: drop what is left
+            if (
+                self.graphs_failed is None
+            ):  # failed before the capture: drop what is left
                 degrade_cudagraphs(self, repr(exc))
         return {
             "graphs": "captured" if self.graphs_failed is None else "failed",

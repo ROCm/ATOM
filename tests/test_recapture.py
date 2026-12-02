@@ -158,7 +158,9 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
 def test_a_rank_whose_graphs_could_not_be_recorded_degrades_the_whole_engine():
     sched, _ = _running(1)
     engine = _engine(sched)
-    runners = _Runners(_rank(), _rank(graphs="failed", graph_error="RuntimeError('oom')"))
+    runners = _Runners(
+        _rank(), _rank(graphs="failed", graph_error="RuntimeError('oom')")
+    )
 
     result = _recapture(engine, runners)["result"]
 
