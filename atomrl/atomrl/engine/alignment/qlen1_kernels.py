@@ -136,6 +136,7 @@ def row_prefix_attention_inplace(
 # schedules its second half of Q tiles differently and loses that equality.
 CAUSAL_CHUNK = 256
 
+
 # Split-KV: a row with more than SPLIT_KEYS keys attends to each SPLIT_KEYS
 # block of its prefix, counted from the sequence's first key, in its own batch
 # entry; ``_merge_partials`` combines the blocks in order. A row with at most
@@ -144,7 +145,16 @@ CAUSAL_CHUNK = 256
 # A multiple of CAUSAL_CHUNK, so no chunk straddles a block boundary.
 # ATOMRL_ALIGN_SPLIT_KEYS changes it; the trainer and every ATOM worker must
 # read the same value, or their logprobs stop matching.
-SPLIT_KEYS = int(os.environ.get("ATOMRL_ALIGN_SPLIT_KEYS", "1024") or 1024)
+def _env_int(name: str, default: int) -> int:
+    """``int($name)``, or ``default`` when unset or empty; a bad value names itself."""
+    raw = os.environ.get(name) or str(default)
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r} is not an integer") from None
+
+
+SPLIT_KEYS = _env_int("ATOMRL_ALIGN_SPLIT_KEYS", 1024)
 if SPLIT_KEYS <= 0 or SPLIT_KEYS % CAUSAL_CHUNK:
     raise ValueError(
         f"ATOMRL_ALIGN_SPLIT_KEYS={SPLIT_KEYS} must be a positive multiple of {CAUSAL_CHUNK}"

@@ -437,6 +437,9 @@ def _split_residual(hidden_states):
 def _layer_forward(layer):
     # The residual rides in the layer output, the next layer's positional
     # input, so activation checkpointing saves and replays it with the layer.
+    # The output stays one plain tensor, so HF's decoder loop treats it as any
+    # hidden state; only these patched layers and the final norm read it, via
+    # _split_residual.
     def forward(
         hidden_states,
         attention_mask=None,
