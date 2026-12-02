@@ -448,6 +448,8 @@ fn dispatch_moriio_mode(
             HeaderValue::from_static("caller-legacy-mori-address"),
         );
         headers.insert("x-session-id", HeaderValue::from_static("session"));
+        // Not forwarded to workers (not in the request-header whitelist).
+        headers.insert("x-data-parallel-rank", HeaderValue::from_static("7"));
         router
             .execute_reserved(Some(&headers), body, context, placement)
             .await
@@ -485,6 +487,7 @@ async fn moriio_relays_chat_completions_sse_and_tools_after_prefill() {
                 let headers = server.headers.lock();
                 assert_eq!(headers[0]["x-request-id"], id);
                 assert_eq!(headers[0]["x-session-id"], "session");
+                assert!(headers[0].get("x-data-parallel-rank").is_none());
             }
             let mut expected = original;
             expected["request_id"] = prefill["kv_transfer_params"]["transfer_id"].clone();
