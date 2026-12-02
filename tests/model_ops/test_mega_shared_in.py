@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The shared expert a Mega target layer hands to its routed call (AITER's
-``shared_in``, ROCm/aiter#8491).
+``shared_in``, ROCm/aiter#8878).
 
 CPU only, through ``atom_under_stubs``: AITER's ``SharedExpertInput`` is stood
 in by its constructor and dense fallback; the GPU kernels are not exercised.
@@ -31,7 +31,7 @@ def modules():
 
 
 class _SharedExpertInput:
-    """ROCm/aiter#8491's constructor and dense fallback."""
+    """ROCm/aiter#8878's constructor and dense fallback."""
 
     def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale, dense):
         self.x_fp8, self.x_scale = x_fp8, x_scale

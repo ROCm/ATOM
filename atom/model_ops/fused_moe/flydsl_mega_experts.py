@@ -38,9 +38,11 @@ expert-major views in place.
 
 A target layer whose shared expert runs apart (DeepSeek-V4.1's MXFP8 one, not
 fused into the routed experts) can hand it to the routed call
-(``attach_mega_shared_expert``): with ``shared_in`` (ROCm/aiter#8491) AITER
-computes it inside the small-input kernel where that kernel can, and otherwise
-runs it dense on the caller's stream; the call returns ``routed + shared``.
+(``attach_mega_shared_expert``): with ``shared_in`` (ROCm/aiter#8878) AITER
+computes it inside the small-input kernel, or (large-input route) runs its
+dense FP8 chain first and lets the combine add the routed result to it, and
+otherwise runs it dense on the caller's stream; the call returns
+``routed + shared``.
 
 Memory: MegaMoEV2 instances are shared across all MoE layers (process-level
 cache keyed by shape/quant/mtpr); the capacities are built in the same order
