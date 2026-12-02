@@ -825,12 +825,17 @@ def _alloc_emit(
 
 
 # Which selector serves a row, by width (in 128-blocks), phase and emission.
-# The aiter route is topk_per_row_small_k_wave_s8, plus
+# The aiter route is aiter's topk_per_row_small_k, plus
 # _emit_sparse_block_table_kernel when the call emits; the Triton route is the
-# one fused launch (_topk_index_packed_kernel) that also emits. Complete-path
-# device us, aiter/Triton, gfx950 (MI355X), torch.profiler median of 50 iters
-# after 20 warmup, heads=1 topk=16 pages_per_block=8, R = selector rows; the two
-# routes' outputs (ids, emitted table, sparse ctx) were bit-exact in every cell:
+# one fused launch (_topk_index_packed_kernel) that also emits. Measured against
+# aiter d22923bbe (it carries ROCm/aiter#8581), whose dispatch picked the build
+# per cell: wave_s4 at W128-256, wave_s8 at W320-512, wave_s16 at W640-1024,
+# wave_s26 at W1536-2048 for prefill of >= 1024 rows, and the chunked
+# k16_n2048_wave64_blk512 build for decode at W1536-2048 and prefill of <= 512
+# rows at W2048. Complete-path device us, aiter/Triton, gfx950 (MI355X),
+# torch.profiler median of 50 iters after 20 warmup, heads=1 topk=16
+# pages_per_block=8, R = selector rows; the two routes' outputs (ids, emitted
+# table, sparse ctx) were bit-exact in every cell:
 #
 #   PREFILL   R     W512       W640       W768       W1024      W1536       W2048
 #   emit=ON   4K    9.8/13.5   10.5/22.7  10.4/22.6  10.4/22.7  12.0/43.7   16.3/45.3
