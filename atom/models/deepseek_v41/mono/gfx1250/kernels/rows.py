@@ -9,12 +9,12 @@ its argument for pass 0, not ``x + 0``)."""
 
 def TGx(TR):
     """Token group width of the front: 8 up to 8 rows, else 16 (the WMMA tile's 16 rows; rows past TR stay zero)."""
-    return 8 if TR <= 8 else 16
+    return 8 if TR <= 8 else 16 if TR <= 16 else 32
 
 
 def PASSES(TR):
     """Passes of a wave = row (or thread = row x column) mapping: 1 up to 8 rows, else 2 (row = w + 8 * pass)."""
-    return 1 if TR <= 8 else 2
+    return (TR + 7) // 8   # (c4: 3 passes at 17..24 rows; 1 / 2 up to 16, the c1 / c2 values)
 
 
 def MRW(TR):
@@ -36,7 +36,7 @@ def X8LS(TR):
 def RSTR(TR):
     """Row stride of the router's LDS scratch (per-wave square sums, per-(wave, expert) partial dots): 8 up to 8 rows, else 16
     (a stride of 8 let rows 8.. overwrite the next wave's / expert's rows 0..)."""
-    return 8 if TR <= 8 else 16
+    return 8 if TR <= 8 else 16 if TR <= 16 else 32
 
 
 def X8RS(TR):
