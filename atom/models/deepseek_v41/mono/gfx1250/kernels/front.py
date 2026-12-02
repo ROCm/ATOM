@@ -629,7 +629,11 @@ def _score(lg):
 GL_OFF = 8192            # (past the owner post's 4096 + 2 KB sums: the gate rows land during the owner post) LDS: the CTA's EPR gate rows (bf16, row stride GL_STR), after a 4 KB reduction scratch
 GL_STR = H * 2 + 16
 XN_OFF = GL_OFF + EPR * GL_STR   # LDS: the rows' normed x (bf16 [TR][GL_STR / 2]) when the router normalizes x1 itself
-RS_OFF = 2048                    # LDS: per (wave, row) square sums, then per row rstd
+RS_OFF = 2048                    # LDS: per (wave, row) square sums, then per row rstd (TR > 16: rs_off(TR), past the scores' 32-row stride)
+
+
+def rs_off(TR):
+    return 2048 if TR <= 16 else 4096
 KW = H // 32 // 8        # 20 K steps of 32 a wave
 
 
@@ -721,7 +725,7 @@ def router_v2(c, TR):
             for o in range_constexpr(5):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
-                hx.lstore(sm + RS_OFF + (w * RSTR(TR) + r_) * 4, s)
+                hx.lstore(sm + rs_off(TR) + (w * RSTR(TR) + r_) * 4, s)
             for j in range_constexpr(3):
                 hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, XR[j], align=16)
         hx.bar()
@@ -751,7 +755,7 @@ def router_v2(c, TR):
         if fx.const_expr(SELFN):   # (rnf) the row's rstd (the 8 waves' square sums, the same order as before)
             ss = F32(0.0)
             for ww in range_constexpr(8):
-                ss = ss + hx.lload(sm + RS_OFF + (ww * RSTR(TR) + r_) * 4, F32)
+                ss = ss + hx.lload(sm + rs_off(TR) + (ww * RSTR(TR) + r_) * 4, F32)
             s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
         sc = _score(bf(s).to(F32))
         if e0 + e < NE_:   # (the draft's 128 experts: 2 a CTA, the CTAs past them none)
