@@ -764,8 +764,8 @@ def test_engine_compatibility_refuses_what_phase_one_does_not_move():
     cfg = parse_mooncake_store_config(_extra())
     check_engine_compatibility(cfg, _config())
     state_owning = _config()
-    state_owning.hf_config.model_type = "kimi_linear"
-    with pytest.raises(ValueError, match="M3 PAGE layout, and V4.1's replay PAGEs"):
+    state_owning.hf_config.model_type = "qwen3_next"
+    with pytest.raises(ValueError, match="this model resolves to 'qwen'"):
         check_engine_compatibility(cfg, state_owning)
     with pytest.raises(ValueError, match="decode context parallelism"):
         check_engine_compatibility(cfg, _config(decode_context_parallel_size=4))
@@ -2244,7 +2244,13 @@ def test_save_requests_carry_digests_not_tokens(cluster, make_worker):
     clock = scheduler_mod.monotonic_clock_id()
     assert clock is not None and first.dispatch_clock == clock
     worker, _ = make_worker()
-    assert worker._dispatch_time(first, time.monotonic()) == first.dispatched_at
+    received_at = time.monotonic()
+    assert (
+        worker._dispatch_time(
+            first.dispatched_at, first.dispatch_clock, received_at, "first"
+        )
+        == first.dispatched_at
+    )
     scheduler.save_finished(first.save_operation)
     seq.num_cached_tokens = 30
     [second] = scheduler.build_connector_meta().requests
