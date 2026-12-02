@@ -55,7 +55,7 @@ def aiter_groups(monkeypatch):
 
 
 def test_every_capture_runs_on_the_same_stream(aiter_groups):
-    log, made = aiter_groups
+    made = aiter_groups[1]
 
     with capture_stream.graph_capture() as first:
         pass
@@ -67,7 +67,7 @@ def test_every_capture_runs_on_the_same_stream(aiter_groups):
 
 
 def test_the_groups_are_entered_in_aiters_order_with_the_one_context(aiter_groups):
-    log, made = aiter_groups
+    log = aiter_groups[0]
 
     with capture_stream.graph_capture() as context:
         log.append(("body",))
@@ -80,7 +80,6 @@ def test_the_groups_are_entered_in_aiters_order_with_the_one_context(aiter_group
 
 
 def test_each_device_has_its_own_stream(aiter_groups, monkeypatch):
-    log, made = aiter_groups
     device = [0]
     monkeypatch.setattr(torch.cuda, "current_device", lambda: device[0])
 
