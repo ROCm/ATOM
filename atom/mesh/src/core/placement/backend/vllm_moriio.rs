@@ -112,8 +112,12 @@ impl BackendAdapter for VllmMoriioAdapter {
         // The producer returns transferable blocks only on FINISHED_LENGTH_CAPPED.
         body["min_tokens"] = 1.into();
         body["ignore_eos"] = true.into();
-        body.as_object_mut().unwrap().remove("stop");
-        body.as_object_mut().unwrap().remove("stop_token_ids");
+        let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
+        // A caller's DP rank is dropped on both legs, as in WRITE: the router
+        // places P and D, and P's actual rank reaches D in the READ metadata.
+        for key in ["stop", "stop_token_ids", "data_parallel_rank"] {
+            obj.remove(key);
+        }
         Ok(())
     }
 
@@ -121,6 +125,7 @@ impl BackendAdapter for VllmMoriioAdapter {
         let ctx = downcast(ctx)?;
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
         obj.remove("kv_transfer_params");
+        obj.remove("data_parallel_rank");
         obj.insert("request_id".into(), ctx.transfer_id.clone().into());
         Ok(())
     }
@@ -223,7 +228,8 @@ mod tests {
         let original = json!({"messages": [{"role":"user","content":"test"}],
             "tools": [{"type":"function"}], "stream": true, "stream_options": {"include_usage":true},
             "max_tokens": 100, "max_completion_tokens": 100, "min_tokens": 10,
-            "stop": ["end"], "stop_token_ids": [2], "kv_transfer_params": {"untrusted":true}});
+            "stop": ["end"], "stop_token_ids": [2], "kv_transfer_params": {"untrusted":true},
+            "data_parallel_rank": 3});
         let mut p = original.clone();
         let mut d = original.clone();
         adapter.inject_prefill_fields(&mut p, &context()).unwrap();
@@ -236,13 +242,14 @@ mod tests {
         assert!(p.get("stream_options").is_none());
         assert!(p.get("stop").is_none());
         assert!(p.get("stop_token_ids").is_none());
+        assert!(p.get("data_parallel_rank").is_none());
         assert_eq!(p["kv_transfer_params"]["transfer_id"], "xfer-test");
         let mut expected = original;
         expected["request_id"] = json!("xfer-test");
-        expected
-            .as_object_mut()
-            .unwrap()
-            .remove("kv_transfer_params");
+        let obj = expected.as_object_mut().unwrap();
+        obj.remove("kv_transfer_params");
+        // The caller's DP rank is dropped on both legs, as in WRITE.
+        obj.remove("data_parallel_rank");
         assert_eq!(d, expected);
         assert!(adapter
             .inject_batch_prefill_fields(&mut p, &context(), 2)
