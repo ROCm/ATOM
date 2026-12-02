@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
 from atom.model_engine import cudagraph_lifecycle as lifecycle
 from atom.utils import graph_holders
 from atom.utils.forward_context import ForwardMode
