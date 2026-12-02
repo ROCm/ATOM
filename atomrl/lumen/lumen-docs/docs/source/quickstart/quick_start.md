@@ -66,11 +66,10 @@ See {doc}`/api/ops` for the stateless functional API backed by AITER kernels.
 
 ## Training Backends
 
-Lumen integrates with two distributed training backends:
+| Backend | Use case |
+|---------|----------|
+| **FSDP / FSDP2** | Hugging Face ecosystem, LoRA SFT, medium scale |
+| **Megatron-LM** | Large-scale pretraining, TP / PP / EP |
+| **VeOmni** | Diffusion models |
 
-| Backend | Use case | Documentation |
-|---------|----------|---------------|
-| **FSDP / FSDP2** | HuggingFace ecosystem, medium scale | {doc}`/advance/distributed` |
-| **Megatron-LM** | Large-scale pre-training, TP/PP/EP | {doc}`/advance/distributed` |
-
-See {doc}`/examples/llama2_sft` and {doc}`/examples/llama31_pretrain` for end-to-end training examples.
+See {doc}`/about/backends`. To run a recipe end to end, start with {doc}`/environment/single_node` and the {doc}`/examples/runbook`.

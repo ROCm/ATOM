@@ -1,4 +1,4 @@
-# Diffusion models on VeOmni
+# Diffusion Models on VeOmni
 
 Lumen accelerates diffusion-model training on [VeOmni](https://github.com/ByteDance-Seed/VeOmni) without modifying VeOmni or the installed AITER. Reusable optimizations are switched on through `LumenConfig`; `veomni_patches/` keeps only VeOmni-specific workarounds. Source: [`examples/perf-veomni`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/perf-veomni) ([English report](https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/perf-veomni/README_EN.md)).
 

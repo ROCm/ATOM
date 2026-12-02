@@ -1,15 +1,17 @@
-# Installation
+# Installation and Prerequisites
+
+Lumen ships in ATOM as the `atomrl.lumen` package of the separate `atomrl` distribution; it is not installed as a standalone package. For the examples, the simplest route is a prebuilt image; see {doc}`/containers/docker`.
 
 ## Requirements
 
 | Requirement | Version |
 |-------------|---------|
 | Python | >= 3.10 |
-| PyTorch | >= 2.4 |
-| ROCm | >= 6.2 |
-| Hardware | AMD Instinct MI300X (CDNA3) |
+| PyTorch | ROCm build matching the host or container ROCm |
+| ROCm | The examples' images use ROCm 7 |
+| Hardware | AMD Instinct gfx942 (MI300X / MI308X / MI325X) or gfx950 (MI350X / MI355X); MXFP4 training needs gfx950 |
 
-## User Install (recommended)
+## User Install
 
 ```bash
 git clone https://github.com/ROCm/ATOM.git
@@ -50,9 +52,11 @@ Python/Triton runtime fallbacks.
 
 ```python
 import atomrl.lumen
-print(atomrl.lumen.__version__)
-
-import atomrl.lumen.quantize as quant
+from atomrl.lumen import LumenConfig
 from atomrl.lumen.quantize import QuantConfig, QuantFormat, ScalingType
+
+print("atomrl", atomrl.lumen.__version__)
 print("Lumen ready.")
 ```
+
+`__version__` is the installed `atomrl` distribution's version.

@@ -1,23 +1,17 @@
-# Welcome to Lumen
+# Overview
 
-**Lumen**: Light Unified Model Engine for AITER.
+**Lumen** (Light Unified Model Engine for AITER) is an AMD GPU model-training optimization engine built on [AITER](https://github.com/ROCm/aiter). It combines AITER-optimized training kernels with model-level integrations for quantized pretraining, fine-tuning and post-training. Lumen manages the **quantized training lifecycle** — the path a low-precision tensor takes through forward, backward, optimizer and communication — and delegates optimizer execution, data loading and distributed orchestration to the training backend. It ships inside ATOM as the `atomrl.lumen` package ([`ROCm/ATOM/atomrl/lumen`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen)) and is the training engine of [AtomRL](https://rocm.github.io/ATOM/atomrl/).
 
-Lumen is an **AMD GPU model-training optimization engine built on [AITER](https://github.com/ROCm/aiter)**. It combines AITER-optimized training kernels with model-level integrations for quantized pretraining, fine-tuning, and post-training. Lumen ships inside ATOM as the `atomrl.lumen` package ([`ROCm/ATOM/atomrl/lumen`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen)) and is the training-side engine of [AtomRL](https://rocm.github.io/ATOM/atomrl/).
+## What you can expect
 
-Lumen manages the **quantized training lifecycle** — the vertical path a low-precision tensor takes through forward, backward, optimizer, and communication — and delegates optimizer execution, data loading, and distributed orchestration to the training backend.
+- **One-line enablement**: `LumenConfig(...).enable(model)` patches an existing model for quantized training without changing model code, the training loop or the checkpoint format.
+- **Low-precision training**: FP8 (E4M3, E5M2, hybrid, MXFP8) with delayed, dynamic, per-token and blockwise scaling, and MXFP4 on gfx950.
+- **AMD-native kernels and communication**: fused [AITER](https://github.com/ROCm/aiter) operators with ASM → CK → Triton fallback, and [MORI](https://github.com/ROCm/mori) RDMA collectives with FP8 parameter all-gather.
+- **Backend-agnostic**: the same configuration works on Megatron-LM, PyTorch FSDP / FSDP2 and VeOmni.
+- **Faster than the reference stack**: 10% faster than TransformerEngine for Qwen3-8B FP8 Megatron pretraining, and an FP8 LoRA SFT recipe 4.9× faster than its baseline with bit-identical validation loss.
+- **Reproducible recipes**: one-command launchers for Llama, Qwen3, DeepSeek-V4 and diffusion models, with a 13-row runbook of reference results.
 
-Lumen is **non-invasive** with:
-
-- **One-line enablement** — `LumenConfig(...).enable(model)` patches an existing model for quantized training without changing model code or checkpoint format.
-- **Unified `LumenConfig`** — A single configuration object governs format, scaling strategy, amax algorithm, activation/gradient quantization, AITER kernel routing, model patches, and distributed features.
-- **Backend-agnostic** — The same quantization semantics work across **FSDP**, **FSDP2**, and **Megatron-LM** backends, so switching parallelism strategies does not require re-engineering precision paths. RL training (GRPO, PPO, DAPO, FlowGRPO) runs through AtomRL with ATOM, vLLM or SGLang rollout on ROCm.
-
-Lumen is **fast** with:
-
-- **FP8 formats** — FP8 E4M3, E5M2, MXFP8, and Hybrid precision with up to **2× peak FLOPS** over BF16 on AMD Instinct MI300X.
-- **MXFP4 training** — 4-bit Linear forward, dgrad and wgrad on gfx950 (MI350 / MI355), with optional packed-FP4 parameter all-gather under FSDP2. See {doc}`advance/mxfp4_training`.
-- **[AITER kernels](https://github.com/ROCm/aiter)** — High-performance fused operators for attention, GEMM, normalization, RoPE, MoE, MLP, convolution, cross-entropy, and quantization with ASM → CK → Triton fallback.
-- **[MORI communication](https://github.com/ROCm/mori)** — Optional native RDMA + GPU communication with FP8 parameter all-gather (~2× bandwidth saving) and compute–communication overlap.
+For measured results see {doc}`about/performance`; for the design, see {doc}`architecture`.
 
 ```python
 from atomrl.lumen import LumenConfig
@@ -40,40 +34,38 @@ lumencfg.enable(model)
 - **[2026/11]** **MXFP4 training** on gfx950: Megatron pretrain and FSDP2 LoRA SFT / full-parameter pretrain for Qwen3-8B, with packed-FP4 all-gather. See {doc}`advance/mxfp4_training`.
 - **[2026/11]** **VeOmni DiT/VAE** patches for Qwen-Image and Wan2.1: AITER convolutions, efficient SDPA, fused RMSNorm and a local-shard AdamW. See {doc}`examples/veomni`.
 - **[2026/11]** **DeepSeek-V4** native Megatron training: a 4-layer GRPO smoke on one node and the 43-layer DeepSeek-V4-Flash model on two nodes (TP4 / PP4 / EP4). See {doc}`examples/dsv4`.
-- **[2026/11]** A 13-row single-node {doc}`examples/runbook` covering Llama2, Llama 3.1 and Qwen3 in BF16, FP8 and MXFP4.
-- **In review:** DeepSpeed ZeRO-1/2/3, train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See the {doc}`roadmap`.
+- **[2026/11]** A 13-row single-node {doc}`examples/runbook` covering Llama 2, Llama 3.1 and Qwen3 in BF16, FP8 and MXFP4.
+- **In review:** DeepSpeed ZeRO-1/2/3, train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See {doc}`about/features` and the {doc}`roadmap`.
 
-## Model coverage
+## Releases
 
-| Model | Backends | Precision | Page |
-|---|---|---|---|
-| Llama2 7B / 70B | Megatron, FSDP | BF16, FP8 (incl. FP8 attention), LoRA | {doc}`examples/llama2_sft` |
-| Llama 3.1 8B | Megatron, FSDP | BF16, FP8 hybrid, FP8 blockwise, MXFP8 attention | {doc}`examples/llama31_pretrain` |
-| Qwen3-8B | Megatron, FSDP / FSDP2 | BF16, FP8 delayed / blockwise2d, MXFP4, LoRA | {doc}`examples/qwen3` |
-| Qwen3-30B-A3B (MoE) | FSDP2 (DP×EP), Megatron | BF16, FP8 blockwise2d | {doc}`examples/qwen3` |
-| DeepSeek-V4-Flash (4-layer and full 43-layer) | Megatron, TP4 / PP4 / EP4 | BF16 (opt-in FP8 linear via `LUMEN_DSV4_LINEAR_FP8=1`) | {doc}`examples/dsv4` |
-| Qwen-Image, Wan2.1 (DiT + VAE) | VeOmni FSDP2 | BF16 | {doc}`examples/veomni` |
-
----
+Lumen is released with ATOM as part of the `atomrl` distribution. The fixed image for the runbook is `rocm/atom-dev:lumen-examples-runbook-gfx950-rocm7.14.0-261107`, and AtomRL's release image includes Lumen. See {doc}`containers/docker`.
 
 ```{toctree}
-:maxdepth: 2
-:caption: Getting Started
+:hidden:
+:caption: About
 
-quickstart/install
+Overview <self>
+about/performance
+about/model_support
+about/features
+about/backends
 quickstart/quick_start
+quickstart/install
+roadmap
 ```
 
 ```{toctree}
-:maxdepth: 2
-:caption: Architecture
+:hidden:
+:caption: Environment Start
 
-architecture
+environment/single_node
+environment/multi_node
 ```
 
 ```{toctree}
-:maxdepth: 2
-:caption: Examples
+:hidden:
+:caption: E2E Examples
 
 examples/runbook
 examples/llama2_sft
@@ -84,8 +76,8 @@ examples/veomni
 ```
 
 ```{toctree}
-:maxdepth: 2
-:caption: Advanced Features
+:hidden:
+:caption: Guides
 
 advance/fp8_training
 advance/mxfp4_training
@@ -96,17 +88,32 @@ advance/patch_registry
 ```
 
 ```{toctree}
-:maxdepth: 2
+:hidden:
+:caption: Containers
+
+containers/docker
+```
+
+```{toctree}
+:hidden:
+:caption: Development
+
+development/testing
+development/documentation
+```
+
+```{toctree}
+:hidden:
+:caption: Design Docs
+
+architecture
+```
+
+```{toctree}
+:hidden:
 :caption: API Reference
 
 api/quantize
 api/modules
 api/ops
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: Project
-
-roadmap
 ```

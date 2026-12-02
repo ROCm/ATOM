@@ -1,4 +1,4 @@
-# LLaMA-2 SFT
+# Llama 2 SFT
 
 This example demonstrates supervised fine-tuning (SFT) of LLaMA-2 models (7B–70B) with Lumen's FP8 quantized training on AMD Instinct MI300X.
 

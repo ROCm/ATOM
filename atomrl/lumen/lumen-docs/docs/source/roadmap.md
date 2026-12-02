@@ -1,4 +1,4 @@
-# Roadmap and work in review
+# Roadmap
 
 This page lists Lumen work that is **open or in draft and not merged into `main`**. Descriptions and numbers are as reported in each pull request and may change during review. Last updated: 2026-12-02.
 
