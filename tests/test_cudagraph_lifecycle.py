@@ -12,10 +12,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from aiter_stub import stubbed_aiter
+
 from atom.model_engine import cudagraph_lifecycle as lifecycle
 from atom.utils import graph_holders
 from atom.utils.forward_context import ForwardMode
 from atom.utils.graph_holders import register_graph_holder
+
+with stubbed_aiter():
+    from atom.model_engine.model_runner import ModelRunner
 
 
 @pytest.fixture(autouse=True)
@@ -63,10 +68,15 @@ class _Runner:
     def __init__(self, *, req=(), drafts=(), fail=None):
         self.label = "test"
         self.enforce_eager = False
+        self.graphs_failed = None
         self.req_graph = _Buckets(*req) if req else None
         self.drafter = SimpleNamespace(draft_graphs=[_DraftPass(n) for n in drafts])
         self.fail = fail
         self.captures = 0
+
+    @property
+    def graphs_off(self):
+        return ModelRunner.graphs_off.fget(self)
 
     def capture_cudagraph(self):
         if self.fail is not None:
@@ -125,7 +135,7 @@ def _decode_uses_a_graph(runner):
         batch=batch,
         dp_size=1,
         dp_group=None,
-        enforce_eager=runner.enforce_eager,
+        enforce_eager=runner.graphs_off,
         step_needs_eager=False,
         capture_sizes=np.asarray([1, 2, 4, 8], dtype=np.int32),
         is_block_drafter=False,
@@ -137,7 +147,7 @@ def _decode_uses_a_graph(runner):
     return mode.use_cudagraph
 
 
-def test_a_failed_recapture_leaves_the_runner_really_eager():
+def test_a_failed_recapture_degrades_the_runner_and_leaves_the_users_setting():
     runner = _Runner(req=(1, 2), fail=RuntimeError("capture faulted"))
     assert _decode_uses_a_graph(runner), "before: the decode replays a graph"
     lifecycle.drop_cudagraphs(runner)
@@ -145,7 +155,54 @@ def test_a_failed_recapture_leaves_the_runner_really_eager():
     with pytest.raises(RuntimeError, match="capture faulted"):
         lifecycle.recapture_cudagraphs(runner)
 
-    # The next decode runs eagerly instead of replaying a bucket that is gone.
-    assert runner.enforce_eager is True and runner.req_graph is None
-    assert not _decode_uses_a_graph(runner)
+    # The next decode runs eagerly instead of replaying a bucket that is gone ...
+    assert runner.graphs_off and not _decode_uses_a_graph(runner)
+    assert runner.req_graph is None and "capture faulted" in runner.graphs_failed
+    # ... and what the user configured is untouched, so nothing is permanently off.
+    assert runner.enforce_eager is False
     assert not hasattr(runner, "_graphs_backup_keys")
+
+
+def test_a_failed_capture_drops_what_it_recorded_of_the_set():
+    holder = _TokenHolder(3)
+    runner = _Runner(req=(1,), drafts=(2,), fail=RuntimeError("faulted halfway"))
+
+    with pytest.raises(RuntimeError):
+        lifecycle.recapture_cudagraphs(runner)
+
+    assert holder.graphs == 0 and runner.drafter.draft_graphs[0].graphs == 0
+
+
+def test_a_later_recapture_records_again_and_clears_the_degraded_state():
+    runner = _Runner(req=(1, 2), fail=RuntimeError("capture faulted"))
+    with pytest.raises(RuntimeError):
+        lifecycle.recapture_cudagraphs(runner)
+    assert runner.graphs_off
+
+    runner.fail = None
+    lifecycle.recapture_cudagraphs(runner)
+
+    assert runner.graphs_failed is None and not runner.graphs_off
+    assert _decode_uses_a_graph(runner)
+
+
+def test_a_runner_the_user_started_eager_stays_off_either_way():
+    runner = _Runner()
+    runner.enforce_eager = True
+
+    assert runner.graphs_off and not _decode_uses_a_graph(runner)
+    runner.graphs_failed = "x"
+    lifecycle.degrade_cudagraphs(runner, "peer failed")
+    assert runner.graphs_off and runner.graphs_failed == "peer failed"
+
+
+def test_a_runner_whose_capture_worked_degrades_with_its_peers():
+    holder = _TokenHolder(2)
+    runner = _Runner(req=(1, 2), drafts=(1,))
+
+    lifecycle.degrade_cudagraphs(runner, "a peer engine failed")
+
+    assert runner.graphs_off and runner.req_graph is None
+    assert holder.graphs == 0 and runner.drafter.draft_graphs[0].graphs == 0
+    assert not _decode_uses_a_graph(runner)
+    assert ModelRunner.graph_status(runner) == "a peer engine failed"

@@ -8,6 +8,11 @@ recordings after it: a graph replays the addresses it captured, so when what it 
 moves or is freed (the weights, the base of the KV pool), the graphs must go and be
 recorded again over the new ones. `atom.rollout.memory_manager` calls these for
 sleep / wake; they know nothing of sleep.
+
+A capture that fails leaves the runner *degraded*, not eager by configuration:
+``runner.graphs_failed`` says why, ``runner.graphs_off`` is true and steps run
+eagerly, and ``runner.enforce_eager`` stays what the user set, so the next
+recapture (a wake, a recapture command) tries again and clears it on success.
 """
 
 import logging
@@ -76,19 +81,29 @@ def recapture_cudagraphs(runner):
     """Record the graphs `drop_cudagraphs` dropped, over the weights and KV pool
     *runner* holds now; returns what ``capture_cudagraph`` returns.
 
-    A failed recapture leaves the runner serving eagerly (``enforce_eager``, no
-    request graphs: ``ForwardMode.decide`` then replays nothing, where the dropped
-    buckets would raise ``KeyError`` on the next decode), and raises.
+    A failed recapture leaves the runner degraded (`degrade_cudagraphs`): it serves
+    eagerly, where the dropped buckets would raise ``KeyError`` on the next decode,
+    and raises. A recapture that succeeds clears the degraded state.
     """
     try:
         result = runner.capture_cudagraph()
-    except Exception:
-        runner.enforce_eager = True
-        runner.req_graph = None
-        _forget_backup_keys(runner)
+    except Exception as exc:
+        degrade_cudagraphs(runner, repr(exc))
         raise
+    runner.graphs_failed = None
     _forget_backup_keys(runner)
     return result
+
+
+def degrade_cudagraphs(runner, reason: str) -> None:
+    """Leave *runner* without graphs, serving eagerly, until a recapture succeeds:
+    whatever a failed capture recorded is dropped (a partial set is none: the
+    scheduler pads to the buckets it finds), and ``graphs_failed`` says why.
+    ``enforce_eager`` is the user's setting and is not touched."""
+    drop_cudagraphs(runner)
+    runner.req_graph = None
+    runner.graphs_failed = reason
+    _forget_backup_keys(runner)
 
 
 def _forget_backup_keys(runner) -> None:

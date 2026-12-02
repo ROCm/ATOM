@@ -231,6 +231,9 @@ class EngineUtilityHandler:
         self.scheduler = scheduler
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
+        # Why this engine's runners serve without their graphs (None: they have them,
+        # or were started eager): what they said after the last resume or recapture.
+        self.graphs_failed: str | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -975,8 +978,25 @@ class EngineUtilityHandler:
             timeout=_remaining_timeout(args, 300.0),
         )
         logger.info(f"{self.label}: resume_memory completed, tags={tags}")
+        if "kv_cache" in tags and "error" not in reply:
+            self.ask_graph_status()  # the resume records the graphs again
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
+
+    def ask_graph_status(self) -> None:
+        """Learn from the runners whether they serve with their graphs, for the metrics
+        and the replies that say so. A runner that cannot be asked counts as degraded."""
+        payload = RpcPayload(request_id=f"graph_status-{uuid.uuid4().hex}")
+        try:
+            replies = self.runner_mgr.utility_rpc("graph_status", payload, timeout=30.0)
+            reasons = [
+                reply.value if reply.ok else f"TP rank {reply.tp_rank}: {reply.error}"
+                for reply in replies
+                if not reply.ok or reply.value
+            ]
+        except Exception as exc:  # noqa: BLE001 - recorded as the reason
+            reasons = [repr(exc)]
+        self.graphs_failed = "; ".join(reasons) or None
 
     def _handle_clear_kv_cache(self, args: dict) -> dict:
         """Handle KV cache clear command."""
@@ -1231,6 +1251,7 @@ class EngineUtilityHandler:
                 "mtp": mtp,
                 "cache": cache,
                 "offload": offload,
+                "graphs_degraded": int(self.graphs_failed is not None),
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

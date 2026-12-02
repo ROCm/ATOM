@@ -44,7 +44,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     i.e. to releasing: a host that defines neither gets the behaviour every
     caller had before this option existed.
     """
-    if getattr(runner, "enforce_eager", True):
+    if getattr(runner, "enforce_eager", True) or getattr(runner, "graphs_failed", None):
         return False
     return bool(
         getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False)
@@ -365,7 +365,12 @@ class MemoryManagerMixin:
         """
         if getattr(self, "enforce_eager", True):
             return
-        if not getattr(self, "_graphs_released_for_sleep", False):
+        # Released for sleep, or a capture that failed (the runner serves eagerly
+        # until one succeeds): both are recorded again here.
+        if not (
+            getattr(self, "_graphs_released_for_sleep", False)
+            or getattr(self, "graphs_failed", None)
+        ):
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
@@ -379,15 +384,19 @@ class MemoryManagerMixin:
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
-            # `recapture_cudagraphs` left the runner eager rather than crashing.
+            # `recapture_cudagraphs` left the runner degraded (`graphs_failed`),
+            # serving eagerly rather than crashing; a later wake or recapture
+            # records the graphs again.
             self._graphs_released_for_sleep = False
-            logger.warning(f"{self.label}: Falling back to enforce_eager=True")
-            # `sleep_keeps_memory_resident` reads `enforce_eager` first and
-            # answers False for an eager runner, which is right -- there are no
-            # graphs left to keep valid -- but it means an operator who set the
-            # option now silently gets the release-and-restore behaviour it was
-            # set to avoid. Say which of the two states we are in, because from
-            # here the option's log lines never appear again.
+            logger.warning(
+                f"{self.label}: serving eagerly until the graphs are recorded again "
+                f"(the next wake or recapture tries)"
+            )
+            # `sleep_keeps_memory_resident` answers False for a runner with no
+            # graphs, which is right -- there are none left to keep valid -- but it
+            # means an operator who set the option now silently gets the
+            # release-and-restore behaviour it was set to avoid. Say which of the
+            # two states we are in.
             if getattr(
                 getattr(self, "config", None), "sleep_keeps_memory_resident", False
             ):
@@ -395,6 +404,6 @@ class MemoryManagerMixin:
                     f"{self.label}: Config.sleep_keeps_memory_resident is set "
                     f"but now inert: with no captured graphs there is nothing "
                     f"to keep valid, so sleep releases and restores the "
-                    f"weights and the KV pool as it would without the option. "
-                    f"Restart to recapture."
+                    f"weights and the KV pool as it would without the option, "
+                    f"until the graphs are recorded again."
                 )
