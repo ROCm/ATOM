@@ -312,6 +312,12 @@ Decode DEP8 over two 4-GPU nodes and prefill DEP4:
 
 Optional fields default to the single-node form: `dp_size_local` = `dp_size`,
 `dp_start_rank` = 0, `pp_size` = 1 (`pp_size` only sizes the port range).
+For a worker described by one entry without `dp_size_local`/`dp_start_rank`
+(the original single-node form) the router sends no `remote_hosts`, so a
+`remote_hosts`/`remote_dp_size_local` pair in the peer's vLLM
+`kv_connector_extra_config` still applies. A pool that spans nodes must be
+described by one entry per node (or by that serve config); a single entry for
+it would address every rank on its one host.
 vLLM addresses rank `r` of a pool at `hosts[r / dp_size_local]`, port
 `base + (r % dp_size_local) * tp_size + tp_rank`, with one base port pair for
 all nodes. Every node entry of a worker must therefore declare the same ports,

@@ -2202,7 +2202,9 @@ async fn moriio_write_prefill_dep4_pins_prefill_rank_header_and_decode_notify_ta
     );
     assert_eq!(dkv["remote_dp_rank"], rank);
     assert_eq!(dkv["remote_dp_size"], 4);
-    assert_eq!(dkv["remote_hosts"], json!(["10.0.0.1"]));
+    // The prefill's legacy single entry leaves its pods to vLLM's serve config.
+    assert!(dkv.get("remote_hosts").is_none());
+    assert_eq!(dkv["remote_host"], "10.0.0.1");
     assert_eq!(dkv["is_request_leader"], true);
     assert_eq!(pkv["remote_hosts"], json!(["10.0.0.2", "10.0.0.3"]));
     assert_eq!(pkv["remote_dp_size"], 8);
