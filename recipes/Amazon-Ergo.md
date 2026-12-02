@@ -19,7 +19,7 @@ MI355X, TP4, CUDA graphs, `rocm/atom-dev:nightly_202612011644`:
 
 | KV cache | gsm8k, 3-shot, flexible-extract (1319) | strict-match |
 |---|---|---|
-| FP8 | 0.9257 +- 0.0072 | 0.9249 |
+| FP8 | 0.9310 +- 0.0070 | 0.9287 |
 | BF16 | 0.9340 +- 0.0068 | 0.9318 |
 
 The same as CI's accuracy job: `lm_eval --model local-completions --tasks gsm8k --num_fewshot 3`. A long-context

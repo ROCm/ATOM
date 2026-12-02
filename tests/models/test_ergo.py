@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Ergo's config (without transformers' ErgoConfig) and its checkpoint names."""
+"""Ergo's config (without transformers' ErgoConfig), its checkpoint names and its router."""
 
 from aiter_stub import atom_under_stubs
 
@@ -80,3 +80,23 @@ def test_checkpoint_names():
     }
     for ckpt, param in expect.items():
         assert rewriter.rewrite(ckpt) == param, ckpt
+
+
+def test_router_matches_the_reference():
+    import torch
+
+    with atom_under_stubs() as load:
+        ergo_route = load("atom.models.ergo").ergo_route
+    gen = torch.Generator().manual_seed(1)
+    logits = torch.randn(33, 256, generator=gen)
+    bias = torch.randn(256, generator=gen) * 0.1
+    w, ids = ergo_route(logits, bias, 8, 8**0.5)
+    # transformers' ErgoTopkRouter.forward
+    scores = logits.sigmoid()
+    ref_ids = (scores + bias).topk(8, sorted=False).indices
+    ref_w = scores.gather(1, ref_ids)
+    ref_w = ref_w / (ref_w.sum(-1, keepdim=True) + 1e-20) * 8**0.5
+    ref_w = ref_w.to(torch.bfloat16).float()
+    order, ref_order = ids.long().sort(-1).indices, ref_ids.sort(-1).indices
+    assert torch.equal(ids.long().gather(1, order), ref_ids.gather(1, ref_order))
+    torch.testing.assert_close(w.gather(1, order), ref_w.gather(1, ref_order))

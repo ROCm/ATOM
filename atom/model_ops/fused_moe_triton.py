@@ -18,10 +18,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import dataclass
 from math import prod
 
 import torch
 import triton
+import triton.language as tl
 from aiter import ActivationType
 from aiter.ops.triton.fusions.fused_clamp_act_mul import fused_clamp_act_mul
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -583,6 +585,209 @@ def _fused_experts_silu_gugu(
     )
 
 
+@dataclass(frozen=True)
+class RouteNorm:
+    """An RMSNorm on each route before the router-weighted sum.
+
+    GEMM2 then leaves one row per (token, route) instead of reducing them, and
+    ``route_rmsnorm_weighted_sum`` combines them:
+    ``out[t] = sum_k w[t, k] * bf16(rmsnorm_fp32(row(t, k)) * scale[e(t, k)])``.
+    Amazon Ergo's experts, whose learned norm per expert sits between the
+    expert and the sum, use it.
+    """
+
+    scale: torch.Tensor  # [E_local, K] fp32: each local expert's norm weight
+    eps: float
+    topk_ids: torch.Tensor  # [M, topk] global expert ids, as routed
+    topk_weights: torch.Tensor  # [M, topk] the router's weights
+
+
+# Adapted from vLLM's Ergo MoE finalize (vllm-project/vllm#71117,
+# vllm/models/ergo/nvidia/ops/moe.py): it reads its rows through the scatter
+# index of the triton routing instead of vLLM's permute map, and skips the
+# routes another expert-parallel rank owns through the routing's gate-valid mask.
+@triton.jit
+def _route_rmsnorm_weighted_sum_kernel(
+    rows_ptr,
+    rows_stride,
+    row_index_ptr,
+    valid_ptr,
+    topk_ids_ptr,
+    expert_map_ptr,
+    weights_ptr,
+    scales_ptr,
+    scales_stride,
+    out_ptr,
+    out_stride,
+    hidden_size,
+    eps,
+    TOP_K: tl.constexpr,
+    HAS_VALID: tl.constexpr,
+    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < hidden_size
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for slot in range(TOP_K):
+        gate = token * TOP_K + slot
+        live = True
+        if HAS_VALID:
+            live = tl.load(valid_ptr + gate) != 0
+        if live:
+            row = tl.load(row_index_ptr + gate).to(tl.int64)
+            expert = tl.load(topk_ids_ptr + gate)
+            if HAS_EXPERT_MAP:
+                expert = tl.load(expert_map_ptr + expert)
+            expert = expert.to(tl.int64)
+            x = tl.load(rows_ptr + row * rows_stride + cols, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden_size + eps)
+            scale = tl.load(scales_ptr + expert * scales_stride + cols, mask=mask)
+            normed = (x * rstd * scale).to(tl.bfloat16).to(tl.float32)
+            weight = tl.load(weights_ptr + gate).to(tl.float32)
+            acc += normed * weight
+    tl.store(out_ptr + token * out_stride + cols, acc, mask=mask)
+
+
+def route_rmsnorm_weighted_sum(
+    rows: torch.Tensor,
+    row_index: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    scales: torch.Tensor,
+    eps: float,
+    *,
+    gate_valid: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``out[t] = sum_k w[t,k] * bf16(rmsnorm(rows[row_index[t,k]]) * scales[e])``
+    in fp32 [T, H], where ``e`` is ``expert_map[topk_ids[t,k]]`` (the id itself
+    without a map) and a route whose ``gate_valid`` is 0 is skipped.
+
+    ``rows`` [R, H] bf16; ``row_index`` / ``gate_valid`` / ``topk_ids`` /
+    ``topk_weights`` flat in gate order (``t * k + slot``); ``scales`` [E_local,
+    H] fp32."""
+    T, top_k = topk_ids.shape
+    H = rows.shape[-1]
+    if out is None:
+        out = torch.empty(T, H, dtype=torch.float32, device=rows.device)
+    if T == 0:
+        return out
+    assert rows.stride(-1) == 1 and scales.stride(-1) == 1 and out.stride(-1) == 1
+    topk_ids = topk_ids.contiguous()
+    topk_weights = topk_weights.float().contiguous()
+    _route_rmsnorm_weighted_sum_kernel[(T,)](
+        rows,
+        rows.stride(0),
+        row_index,
+        gate_valid if gate_valid is not None else row_index,
+        topk_ids,
+        expert_map if expert_map is not None else topk_ids,
+        topk_weights,
+        scales,
+        scales.stride(0),
+        out,
+        out.stride(0),
+        H,
+        eps,
+        TOP_K=top_k,
+        HAS_VALID=gate_valid is not None,
+        HAS_EXPERT_MAP=expert_map is not None,
+        BLOCK=triton.next_power_of_2(H),
+        num_warps=8,
+    )
+    return out
+
+
+def _fused_experts_relu2(
+    hidden_states: torch.Tensor,
+    w1,
+    w2,
+    routing_data,
+    gather_indx,
+    scatter_indx,
+    *,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    act_quant: MoEActivationQuant,
+    gate_valid: torch.Tensor | None,
+    expert_map: torch.Tensor | None,
+    route_norm: RouteNorm | None,
+) -> torch.Tensor:
+    """Non-gated experts, ``down(relu(x @ up)^2)``: ``w1`` is the up projection
+    alone, [E, K, N] as the a8w4 GEMM reads it, and both GEMMs take MXFP8
+    activations. Without ``route_norm`` GEMM2 reduces the routes, weighted, into
+    [M, K]. With it GEMM2 keeps one row per route and
+    ``route_rmsnorm_weighted_sum`` combines them (fp32 [M, K])."""
+    if act_quant != MoEActivationQuant.FP8:
+        raise NotImplementedError(
+            "ActivationType.Relu2 experts run on MXFP8 activations "
+            f"(act_quant FP8) only, not {act_quant}"
+        )
+    # Imported here rather than under the module's ATOM_USE_TRITON_* gate: a
+    # model whose experts only this path runs must not depend on that flag.
+    from aiter.ops.triton.moe.moe_op_gemm_a8w4 import moe_gemm_a8w4
+    from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp
+
+    if hidden_states.shape[0] == 0:
+        return hidden_states.new_zeros(
+            0,
+            hidden_states.shape[-1],
+            dtype=torch.float32 if route_norm is not None else hidden_states.dtype,
+        )
+    x_fp8, x_scale = downcast_to_mxfp(
+        hidden_states.contiguous(), torch.float8_e4m3fn, axis=-1
+    )
+    # GEMM1: one bf16 row per route, in expert-sorted order.
+    interm = moe_gemm_a8w4(
+        x_fp8,
+        w1,
+        x_scale,
+        w13_scale,
+        routing_data=routing_data,
+        gather_indx=gather_indx,
+        out_dtype=torch.bfloat16,
+    )
+    # relu(x)^2 in fp32, rounded to bf16, then MXFP8 for GEMM2.
+    interm = torch.relu(interm.float()).square_().to(torch.bfloat16)
+    interm_fp8, interm_scale = downcast_to_mxfp(interm, torch.float8_e4m3fn, axis=-1)
+    if route_norm is None:
+        return moe_gemm_a8w4(
+            interm_fp8,
+            w2,
+            interm_scale,
+            w2_scale,
+            routing_data=routing_data,
+            scatter_indx=scatter_indx,
+            gammas=routing_data.gate_scal,
+            gate_valid=gate_valid,
+            out_dtype=torch.bfloat16,
+        )
+    # GEMM2 without its scatter reduction: the route rows stay sorted.
+    rows = moe_gemm_a8w4(
+        interm_fp8,
+        w2,
+        interm_scale,
+        w2_scale,
+        routing_data=routing_data,
+        out_dtype=torch.bfloat16,
+    )
+    return route_rmsnorm_weighted_sum(
+        rows,
+        scatter_indx,
+        route_norm.topk_ids,
+        route_norm.topk_weights,
+        route_norm.scale,
+        route_norm.eps,
+        gate_valid=gate_valid,
+        expert_map=expert_map,
+    )
+
+
 # This is a triton implementation of the fused_experts function
 def triton_kernel_fused_experts(
     output_tensor: torch.Tensor,
@@ -640,8 +845,33 @@ def triton_kernel_fused_experts(
     # GUGU only. The e8m0 rows of `hidden_states` when it arrived already
     # MXFP4 (a4w4) or MXFP8 (a8w4); None: bf16, quantized here.
     x_scale: torch.Tensor | None = None,
+    # ActivationType.Relu2 only. Normalize each route before the weighted sum
+    # (see RouteNorm); GEMM2 then skips its reduction.
+    route_norm: RouteNorm | None = None,
 ) -> torch.Tensor:
     _check_activations(hidden_states, x_scale)
+    if activation == ActivationType.Relu2:
+        # Non-gated experts: `w1` has no gate half, and `output_tensor` is not
+        # used. The arguments of the gated paths below do not apply.
+        assert not use_triton_gfx1250_silu and x_scale is None
+        assert y_out is None and ep_scatter is None
+        assert w1_bias is None and w2_bias is None
+        assert not apply_router_weight_on_input
+        return _fused_experts_relu2(
+            hidden_states,
+            w1,
+            w2,
+            routing_data,
+            gather_indx,
+            scatter_indx,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
+            act_quant=act_quant,
+            gate_valid=gate_valid,
+            expert_map=expert_map,
+            route_norm=route_norm,
+        )
+    assert route_norm is None, "route_norm is wired through ActivationType.Relu2 only"
     assert w1_bias is None or w1_bias.dtype == torch.float32
     assert w2_bias is None or w2_bias.dtype == torch.float32
 

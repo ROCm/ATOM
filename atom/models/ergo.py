@@ -15,8 +15,9 @@ Follows transformers' ``models/ergo/modeling_ergo.py`` and SGLang's
 - layer 0 has a dense ReLU^2 MLP; the others a MoE: sigmoid top-8 routing with
   the score-correction bias, renormalised and scaled, 256 non-gated ReLU^2
   MXFP4 experts on MXFP8 activations whose every route is RMS-normed with its
-  expert's learned scale before the weighted sum (``atom.model_ops.ergo_moe``),
-  plus a shared ReLU^2 expert followed by its own RMSNorm;
+  expert's learned scale before the weighted sum (``fused_moe_triton``'s
+  ``ActivationType.Relu2`` experts with a ``RouteNorm``), plus a shared ReLU^2
+  expert followed by its own RMSNorm;
 - fp32 embeddings, router logits and LM-head logits.
 
 Under TP the attention, the dense MLP and the shared expert are tensor
@@ -37,6 +38,7 @@ from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import ActivationType
 from aiter.dist.parallel_state import get_pp_group, get_tp_group
 from aiter.rotary_embedding import RotaryEmbedding
 from aiter.tuned_gemm import tgemm
@@ -46,15 +48,49 @@ from atom.config import Config
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.base_attention import Attention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
-from atom.model_ops.ergo_moe import ergo_experts, ergo_route_torch, make_expert_map
+from atom.model_ops.fused_moe_triton import (
+    RouteNorm,
+    routing_from_dispatched,
+    triton_kernel_fused_experts,
+)
 from atom.model_ops.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
+from atom.model_ops.moe import MoEActivationQuant
 from atom.model_ops.utils import atom_parameter
 from atom.models.ergo_config import ergo_layer_is_dense, ergo_layer_is_global
 from atom.models.utils import make_layers, maybe_prefix
+
+
+def ergo_route(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    top_k: int,
+    routed_scaling_factor: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sigmoid top-k routing with the score-correction bias (selection only),
+    renormalised and scaled, the weights rounded to bf16 as the reference does.
+    Returns (weights fp32 [T, k], expert ids int32 [T, k])."""
+    scores = router_logits.float().sigmoid()
+    ids = (scores + correction_bias.float()).topk(top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, ids)
+    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    weights = weights * routed_scaling_factor
+    return weights.to(torch.bfloat16).float(), ids.to(torch.int32)
+
+
+def local_expert_map(
+    num_experts: int, first_local: int, num_local: int, device
+) -> torch.Tensor:
+    """int32 [E + 1]: global expert id -> local slot (-1 off this rank), and the
+    trailing -1 sentinel ``routing_from_dispatched`` expects."""
+    expert_map = torch.full((num_experts + 1,), -1, dtype=torch.int32)
+    expert_map[first_local : first_local + num_local] = torch.arange(
+        num_local, dtype=torch.int32
+    )
+    return expert_map.to(device)
 
 
 def relu2(x: torch.Tensor) -> torch.Tensor:
@@ -297,7 +333,7 @@ class ErgoMoE(nn.Module):
         self.expert_output_norm.scale.weight_loader = self._load_local_experts
         self.register_buffer(
             "expert_map",
-            make_expert_map(
+            local_expert_map(
                 self.num_experts,
                 self.first_local_expert,
                 n_local,
@@ -345,21 +381,42 @@ class ErgoMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         router_logits = x.float() @ self.gate_kernel.t()
-        topk_weights, topk_ids = ergo_route_torch(
+        topk_weights, topk_ids = ergo_route(
             router_logits, self.router_bias, self.top_k, self.routed_scaling_factor
         )
-        routed = ergo_experts(
-            x,
-            topk_weights,
-            topk_ids,
-            self.up_proj,
-            self.up_proj_scale,
-            self.down_proj,
-            self.down_proj_scale,
-            self.expert_map,
-            self.expert_output_norm.scale,
-            self.eps,
-        )
+        if x.shape[0] == 0:
+            routed = torch.zeros(0, x.shape[-1], dtype=torch.float32, device=x.device)
+        else:
+            routing_data, gather_idx, scatter_idx, gate_valid, _ = (
+                routing_from_dispatched(
+                    topk_weights,
+                    topk_ids,
+                    self.expert_map,
+                    self.num_local_experts,
+                    None,
+                )
+            )
+            # This rank's experts: routes to other ranks' are left out (gate_valid),
+            # and the ranks' partial sums are all-reduced below.
+            routed = triton_kernel_fused_experts(
+                None,
+                x,
+                self.up_proj.transpose(-2, -1),
+                self.down_proj.transpose(-2, -1),
+                routing_data,
+                gather_idx,
+                scatter_idx,
+                self.top_k,
+                activation=ActivationType.Relu2,
+                w13_scale=self.up_proj_scale.transpose(-2, -1),
+                w2_scale=self.down_proj_scale.transpose(-2, -1),
+                act_quant=MoEActivationQuant.FP8,
+                gate_valid=gate_valid,
+                expert_map=self.expert_map,
+                route_norm=RouteNorm(
+                    self.expert_output_norm.scale, self.eps, topk_ids, topk_weights
+                ),
+            )
         if self.tp_size > 1:
             routed = get_tp_group().all_reduce(routed)
         shared = self.shared_down_proj(relu2(self.shared_up_proj(x)))
