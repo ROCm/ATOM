@@ -237,6 +237,11 @@ class KVPoolMemory(ABC):
     #: parts takes them all from one `allocate` then.
     single_allocation: bool = True
 
+    #: Whether this memory is offered only so a transport gets the kind it
+    #: moves. Under `multi` the pool another sub provides is used instead, and
+    #: that transport checks at registration that it can move it.
+    transport_only: bool = False
+
     @abstractmethod
     def allocate(self, nbytes: int, device: torch.device) -> torch.Tensor:
         """A zero-filled `uint8` buffer of `nbytes` on `device`."""
