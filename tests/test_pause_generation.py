@@ -453,6 +453,36 @@ def test_one_hold_state_a_second_caller_is_refused_in_either_mode():
     assert engine._generation_paused and engine._pause_id == "A"
 
 
+@pytest.mark.parametrize("hold", ["_is_rl_weights_offloaded", "_weight_sync_fenced"])
+def test_a_resume_reopens_only_its_own_hold_the_others_keep_the_engine_held(hold):
+    # pause(wait) -> a sleep (or a weight sync) -> resume_generation -> the wake. The
+    # engine is held until every hold is gone, whichever order they are lifted in:
+    # the pause id owns only the pause (the KV-pool release holds the same way).
+    engine, handler, out, _, state = _waiting_engine()
+    _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1")
+    state["idle"] = True
+    engine._service_pause_wait(time.monotonic())
+    assert engine._generation_paused and engine._is_engine_held()
+    _replies(engine)
+
+    setattr(engine, hold, True)  # the sleep / sync that follows the pause
+    assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
+
+    assert not engine._generation_paused
+    assert engine._is_engine_held(), "resuming generation must not wake the sleep"
+    setattr(engine, hold, False)  # the wake
+    assert not engine._is_engine_held()
+
+
+def test_a_wait_is_refused_while_asleep_a_keep_is_not():
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    engine._is_rl_weights_offloaded = True  # asleep
+
+    assert "held already" in _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait"})["error"]
+    assert "error" not in _run(engine, PAUSE_GENERATION_CMD, {"mode": "keep"})
+    assert engine._generation_paused and engine._is_rl_weights_offloaded
+
+
 def test_a_wait_is_refused_where_the_engine_is_held_already():
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
     engine._weight_sync_fenced = True
