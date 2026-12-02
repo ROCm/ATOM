@@ -27,7 +27,7 @@ Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequen
 | --- | --- | --- |
 | Dense BF16 training | Yes | Yes |
 | Dense FP8 training | Yes | Yes |
-| MoE training | Limited | Yes (validated: Qwen3-30B-A3B EP=8, DeepSeek-V4-Flash TP4/PP4/EP4) |
+| MoE training | Limited | Yes (validated: Qwen3-30B-A3B EP=8; DeepSeek-V4-Flash TP4/PP4/EP4 is a long-run recipe with no recorded pass) |
 | FP8 rollout (ATOM) | Yes | Yes |
 | R3 router replay | Yes | Yes |
 | FSDP parameter sharding | Yes | No (Megatron FSDP and FSDP2 for this engine are in review; see {doc}`/roadmap`) |
@@ -36,7 +36,7 @@ Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequen
 | Multi-node, training–inference separation | Yes | Yes |
 
 ```{note}
-Validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8) and DeepSeek-V4-Flash (Megatron). Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.
+The validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8). DeepSeek-V4-Flash (Megatron) ships as a three-node long-run recipe with no recorded pass yet. Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.
 ```
 
 ## Training and rollout placement

@@ -1,6 +1,6 @@
 # DeepSeek-V4
 
-Native Megatron training for DeepSeek-V4 with Lumen's `get_dsv4_spec` and a GRPO policy loss on MI308X. The model implementation is `atomrl/lumen/models/dsv4/`. Source: [`examples/dsv4`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/dsv4).
+Native Megatron training for DeepSeek-V4 with Lumen's `get_dsv4_spec` and a GRPO policy loss on MI308X. The model implementation is `lumen/models/dsv4/`. Source: [`examples/dsv4`](https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/dsv4).
 
 ## Training paths
 

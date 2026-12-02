@@ -7,10 +7,12 @@ AtomRL has two layers of tests: pytest suites that run in minutes, and the examp
 Run inside the development or release image, from `ATOM/atomrl`:
 
 ```bash
-python3 -m pytest tests/unit atomrl/tests -q -p no:cacheprovider -rfE
+python3 -m pytest tests/unit tests/atomrl -q -p no:cacheprovider -rfE
 ```
 
-`tests/unit` covers algorithms, architecture, engines, MoE, quantization, utilities and workers; `tests/integration`, `tests/e2e` and `tests/lumen` hold the slower suites. The same unit-test command is the `unit-tests` example, so the harness can run it in the release image and judge it on the pytest summary:
+From the ATOM repository root, the CPU job in CI runs `python -m pytest atomrl/tests/unit`.
+
+`tests/unit` covers algorithms, architecture, engines, MoE, quantization, utilities and workers; `tests/atomrl` holds the GPU tests (for example fused MoE expert weight sync); `tests/integration`, `tests/e2e` and `tests/lumen` hold the slower suites. The `unit-tests` example runs the unit tests in the release image and judges them on the pytest summary:
 
 ```bash
 bash examples/run.sh unit-tests

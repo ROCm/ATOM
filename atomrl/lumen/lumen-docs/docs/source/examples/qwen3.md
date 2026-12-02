@@ -6,9 +6,11 @@ Qwen3-8B recipes cover FSDP / FSDP2 LoRA SFT with FP8 blockwise2d, MXFP4 SFT and
 
 LoRA SFT on 8 GPUs with PyTorch FSDP for sharding and Lumen FP8 **blockwise2d** (128×128 tiles) on the linears; attention and norm stay BF16. The data is alpaca-style jsonl `{instruction, input, output}` rendered through the Qwen3 chat template with an answer-only loss mask.
 
+From `atomrl/lumen/`:
+
 ```bash
-python scripts/download_model.py   --model_name Qwen/Qwen3-8B --output_dir /data/Qwen3-8B
-python scripts/download_dataset.py --dataset_name tatsu-lab/alpaca --output_dir /data/alpaca
+python examples/qwen3/scripts/download_model.py   --model_name Qwen/Qwen3-8B --output_dir /data/Qwen3-8B
+python examples/qwen3/scripts/download_dataset.py --dataset_name tatsu-lab/alpaca --output_dir /data/alpaca
 
 HOST_MODEL=/data/Qwen3-8B HOST_DATA=/data/alpaca \
 TRAIN_FILE=train.jsonl VAL_FILE=validation.jsonl \

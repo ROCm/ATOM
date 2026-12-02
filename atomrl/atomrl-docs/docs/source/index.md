@@ -9,7 +9,7 @@
 - **Low-precision end to end**: FP8 rollout and FP8 training through Lumen and [AITER](https://github.com/ROCm/aiter) kernels, with rollout correction to keep training stable; Lumen also trains in MXFP4 on gfx950.
 - **Scale with Megatron-Core or FSDP2**: TP / PP / EP / CP for MoE models such as Qwen3-30B-A3B and DeepSeek-V4-Flash.
 - **Integration with existing frameworks**: verl and vime can use the AtomRL engines and ATOM rollout through in-tree plugins.
-- **Reproducibility**: every example runs with one command in a published release image and is judged against recorded references.
+- **Reproducibility**: each example runs with one command in a published release image; 15 examples and the unit tests pass against recorded references there.
 
 For measured results see {doc}`about/performance`; for the design, see {doc}`architecture`.
 
@@ -25,7 +25,7 @@ For measured results see {doc}`about/performance`; for the design, see {doc}`arc
 
 ## News
 
-- **[2026/11]** AtomRL ships inside [ROCm/ATOM](https://github.com/ROCm/ATOM) (`atomrl/`, [ROCm/ATOM#3355](https://github.com/ROCm/ATOM/pull/3355)) with a published release image and one-command reproduction of every example. See {doc}`examples/catalog`.
+- **[2026/11]** AtomRL ships inside [ROCm/ATOM](https://github.com/ROCm/ATOM) (`atomrl/`, [ROCm/ATOM#3355](https://github.com/ROCm/ATOM/pull/3355)) with a published release image and a one-command launcher for each example. See {doc}`examples/catalog`.
 - **[2026/11]** ATOM rollout can **pause and resume generation** around a weight update and **receive trained weights over RCCL** into resident GPU memory ([ROCm/ATOM#3059](https://github.com/ROCm/ATOM/pull/3059), [ROCm/ATOM#3058](https://github.com/ROCm/ATOM/pull/3058)). See {doc}`advance/weight_sync`.
 - **[2026/11]** **One-step off-policy and fully async training** on the Ray controller path: 2.7× faster on Qwen3-30B-A3B DAPO at matching accuracy. See {doc}`advance/async_training`.
 - **[2026/11]** **Diffusion RL**: Qwen-Image full-parameter FlowGRPO on 8× MI350X reaches validation reward 0.978; Lumen actor patches cut actor time by 8%. See {doc}`examples/flowgrpo_training`.
