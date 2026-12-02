@@ -174,7 +174,7 @@ Checked on Qwen3-14B, Qwen3.5-35B-A3B and DeepSeek-V4.1-Flash (with DSpark, DP a
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) the runners, the weight-cache ranks and the API server load, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
+| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) the model runners load, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
 
 ## Kernel / backend selection
 

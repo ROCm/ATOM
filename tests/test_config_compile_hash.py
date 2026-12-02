@@ -83,7 +83,7 @@ def no_extension_state(monkeypatch):
 
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
-    monkeypatch.setattr(extensions, "_keyed", set())
+    monkeypatch.setattr(extensions, "_keyed", False)
     return extensions
 
 
@@ -121,16 +121,16 @@ def test_hash_follows_the_loaded_extensions_and_their_factors(
     extensions._loaded["ext"] = "1.1"  # another version of it
     assert _hash() not in (base, with_ext)
     extensions._loaded["ext"] = "1.0"
-    extensions._factors["ext"] = ("recipe-a", extensions.SCOPES)  # as set_cache_factor
+    extensions._factors["ext"] = "recipe-a"  # as set_compile_cache_factor
     a = _hash()
     assert a not in (base, with_ext)
-    extensions._factors["ext"] = ("recipe-b", extensions.SCOPES)
+    extensions._factors["ext"] = "recipe-b"
     assert _hash() not in (base, with_ext, a)
 
 
 def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
-    no_extension_state._factors["ext"] = ("recipe-a", ("compile", "weights"))
+    no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
 
 

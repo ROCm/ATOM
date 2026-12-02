@@ -29,40 +29,25 @@ This differs from aiter's `AITER_PLUGINS`, which *disables* aiter's kernel plugi
 when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called `0`
 and refuses the start.
 
-Processes are spawned and share only the environment, so each loads the extensions
-itself: a model runner (`ModelRunner.__init__`) and, for now, a weight-cache rank
-(`_serve_rank`). The API server's processes (its main process, its front-end workers)
-and the engine core processes load none: an extension acts on the model and the runner,
-and is controlled from outside ATOM over HTTP (the API server's generic endpoints), not
-through a route it adds to the server. An extension is installed on every node that runs
-a rank.
+Processes are spawned and share only the environment, so the process that builds the model loads the extensions itself: a model runner (`ModelRunner.__init__`), and nothing else. The API server's processes, the engine core processes and a weight-cache daemon load none: an extension acts on the model and the runner, after the model was built and its weights mapped, so the daemon (which builds and holds the weights) is none of its business, and it is controlled from outside ATOM over HTTP, not through a route it adds to the server. An extension is installed on every node that runs a rank.
 
 ## Keys
 
-Two caches are keyed on an extension: the compile cache (`Config.compute_hash`, scope
-`"compile"`) and the weight cache (`weight_cache/key.py: compute_key`, scope
-`"weights"`). Each adds `atom.extensions.cache_key(scope)`: the loaded extensions, always,
-and the *factors* the extensions supplied for that scope. Without either there is no entry,
-so the keys of a run without extensions are what they were.
+The compile cache (`Config.compute_hash`) is keyed on an extension: it adds
+`atom.extensions.compile_cache_key()`, the loaded extensions by name and version (an
+extension's code may be traced), always, and the *factors* the extensions supplied. Without
+either there is no entry, so the hash of a run without extensions is what it was.
 
-The loaded extensions are keyed by name and version in the compile cache (an extension's
-code may be traced), and by name only in the weight cache: rebuilding or upgrading an
-extension does not change the weights a [weight-cache daemon](environment_variables.md)
-holds and must not replace it. A different model or draft class is already refused by the
-daemon's structure check, and an extension that changes what is loaded declares a
-weights-scope factor (below).
+The weight cache is not keyed on extensions: a daemon builds and holds the weights without
+loading any, an extension acts after the weights are mapped, and a class an extension swaps
+is not one the daemon's weights depend on (the structure check in `client.py` refuses a
+daemon whose modules differ from the server's model). An extension that changes the weights
+themselves is not served by a weight-cache daemon.
 
 An extension whose own configuration (its env var or file, read in `load()`) changes
-what ATOM builds supplies a factor: `atom.extensions.set_cache_factor(name, digest,
-scope=("compile", "weights"))`, a digest of that configuration.
+what ATOM compiles supplies a factor: `atom.extensions.set_compile_cache_factor(name,
+digest)`, a digest of that configuration (a kernel backend, a graph shape, a decode path).
 
-- The default scope is both. A recipe that changes only what is traced or captured (a
-  kernel backend, a graph shape, a decode path) names `scope=("compile",)`: the weights a
-  [weight-cache daemon](environment_variables.md) holds are as they were, and a daemon
-  must not be replaced for it. A factor that changes the model's weights, or what the
-  daemon loads, takes the default or `("weights",)`.
-- Call it from `load()` and only there. A key is computed once per scope and fixes it (the
-  compile key also fixes the compile-cache directory: artifacts are found by (shape,
-  graph index) in it, not by the graph's content), so a factor that would change a
-  scope's key after that raises `RuntimeError`. A scope whose key has not been computed
-  yet may still change; the check is per scope.
+- Call it from `load()` and only there. The key is computed once and fixes the compile-cache
+  directory too (artifacts are found by (shape, graph index) in it, not by the graph's
+  content), so a factor that would change it afterwards raises `RuntimeError`.

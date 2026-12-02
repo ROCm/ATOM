@@ -16,7 +16,6 @@ import os
 
 from torch import nn
 
-from atom import extensions
 from atom.model_loader.weight_cache.values import _fp, _json
 from atom.model_loader.weight_iterator import _MAX_SAFETENSORS_HEADER_BYTES
 from atom.model_loader.weight_utils import local_model_dir
@@ -143,7 +142,7 @@ def compute_key(config, rank: int) -> dict:
     pc = config.parallel_config
     spec = config.speculative_config
     quant = config.quant_config
-    key = {
+    return {
         "checkpoint": _checkpoint_digest(local_model_dir(config.model)),
         # The daemon holds this drafter's weights too.
         "draft": (
@@ -172,12 +171,6 @@ def compute_key(config, rank: int) -> dict:
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
     }
-    # The extensions loaded in this process and the factors they supply (the daemon
-    # and the server compute this after loading them); absent, so the key is
-    # unchanged, when there are none.
-    if (extension_key := extensions.cache_key("weights")) is not None:
-        key["extensions"] = extension_key
-    return key
 
 
 def _diff_key(daemon: dict, client: dict, prefix: str = "") -> list[str]:

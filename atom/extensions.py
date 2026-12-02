@@ -19,25 +19,20 @@ extension that is not installed, a name two packages provide and a ``load`` that
 raises refuse the start (`ExtensionLoadError`): ATOM never runs without an
 extension that was asked for.
 
-``load_extensions`` is idempotent and is called by the processes that build the
-model: a model runner (``ModelRunner.__init__``) and, for now, a weight-cache rank
-(``_serve_rank``). Processes are spawned and share only the environment. The API
-server's processes and the engine core processes load none: an extension acts on the
-model and its runner, and is controlled from outside ATOM (over HTTP).
+``load_extensions`` is idempotent and is called by the process that builds the
+model: a model runner (``ModelRunner.__init__``). Processes are spawned and share only
+the environment. The API server's processes, the engine core processes and a
+weight-cache daemon load none: an extension acts on the model and its runner, after the
+model was built and its weights mapped (so a weight-cache daemon, which builds and holds
+the weights, is none of its business), and is controlled from outside ATOM (over HTTP).
 
-Caching. An extension may change what ATOM builds (the traced graph, the model that
-fills a weight-cache daemon). Two caches are keyed on it: the compile cache
-(`Config.compute_hash`, scope ``"compile"``) and the weight cache
-(`weight_cache.key.compute_key`, scope ``"weights"``). Each adds `cache_key(scope)`:
-the loaded extensions (name and version for the compile cache; the names only for the
-weights, so that rebuilding an extension does not replace a weight-cache daemon), always,
-and the *factors* the extensions supplied for that scope with `set_cache_factor`: a digest of the configuration the
-extension itself reads (its own env var or file) that changes what is built. A recipe
-that changes only what is compiled or captured names ``scope=("compile",)``, so that it
-does not invalidate a weight-cache daemon whose weights it leaves as they are; the
-default is both. A run without extensions has no entry, so its keys are what they were.
-Factors are set from ``load()`` only: a key computed once is fixed for the process, and a
-factor that would change it afterwards raises.
+Caching. An extension may change what ATOM compiles (the traced graph). The compile cache
+(`Config.compute_hash`) adds `compile_cache_key()`: the loaded extensions (name and
+version: its code may be traced), always, and the *factors* the extensions supplied with
+`set_compile_cache_factor`: a digest of the configuration the extension itself reads (its
+own env var or file) that changes what is compiled. A run without extensions has no entry,
+so its hash is what it was. Factors are set from ``load()`` only: the key is fixed once it
+was computed, and a factor that would change it afterwards raises.
 """
 
 from __future__ import annotations
@@ -51,10 +46,8 @@ ENTRY_POINT_GROUP = "atom.extensions"
 
 _lock = threading.RLock()
 _loaded: dict[str, str] = {}  # entry point name -> version of its distribution
-SCOPES = ("compile", "weights")  # the caches a factor can key
-# extension name -> (digest of what it changes, the scopes it keys)
-_factors: dict[str, tuple[str, tuple[str, ...]]] = {}
-_keyed: set[str] = set()  # the scopes a cache key has been computed for
+_factors: dict[str, str] = {}  # extension name -> digest of what it changes
+_keyed = False  # whether the compile cache key was computed in this process
 
 
 class ExtensionLoadError(RuntimeError):
@@ -114,60 +107,26 @@ def loaded_extensions() -> dict[str, str]:
     return dict(_loaded)
 
 
-def set_cache_factor(name: str, value: str, scope: tuple[str, ...] = SCOPES) -> None:
-    """Key the caches in ``scope`` (``"compile"``, ``"weights"``; default both) on
-    ``value``, a digest of the configuration the extension ``name`` reads that changes
-    what is built there. A recipe that changes only the traced or captured graph names
-    ``("compile",)``, so a weight-cache daemon whose weights it does not change stays
-    valid. Call it from ``load()``. Raises if it would change what a scope's key holds
-    after that key was computed in this process (the key, and the compile-cache
-    directory derived from it, are fixed then); a scope not keyed yet may still change.
-    """
-    scope = tuple(sorted(set(scope)))
-    if not scope or not set(scope) <= set(SCOPES):
-        raise ValueError(
-            f"cache factor scope is a non-empty subset of {SCOPES}: {scope}"
-        )
-    held = _factors.get(name)
-    changed = {s for s in scope if held is None or s not in held[1] or held[0] != value}
-    if held is not None:
-        changed |= {s for s in held[1] if s not in scope}
-    if changed & _keyed:
+def set_compile_cache_factor(name: str, value: str) -> None:
+    """Key the compile cache on ``value``, a digest of the configuration the extension
+    ``name`` reads that changes what is compiled. Call it from ``load()``. Raises if it
+    would change the key after it was computed in this process (the key, and the
+    compile-cache directory derived from it, are fixed then)."""
+    if _factors.get(name) != value and _keyed:
         raise RuntimeError(
-            f"extension {name!r}: the cache factor changes the {sorted(changed & _keyed)} "
-            "key after it was computed in this process; set factors from load()"
+            f"extension {name!r}: the compile cache factor changes after the key was "
+            "computed in this process; set factors from load()"
         )
-    _factors[name] = (value, scope)
+    _factors[name] = value
 
 
-def cache_factors(scope: str | None = None) -> dict[str, str]:
-    """``{name: digest}`` of the factors the extensions loaded here supplied for
-    ``scope`` (None: every one)."""
-    return {
-        name: digest
-        for name, (digest, scopes) in _factors.items()
-        if scope is None or scope in scopes
-    }
-
-
-def cache_key(scope: str) -> dict | None:
-    """What the extensions add to the key of the cache ``scope`` names (``"compile"`` for
-    `Config.compute_hash`, ``"weights"`` for `compute_key`):
-    ``{"loaded": ..., "factors": {name: digest}}`` (sorted), or None when there are
-    neither loaded extensions nor factors for it. Computing it fixes the scope's
-    factors (`set_cache_factor`).
-
-    ``loaded`` is ``{name: version}`` for ``"compile"`` and the sorted names only for
-    ``"weights"``: rebuilding or upgrading an extension changes what is compiled (its
-    code may be traced), not the weights a weight-cache daemon holds, and must not
-    replace that daemon. An extension that changes what is loaded declares a
-    weights-scope factor (`set_cache_factor`); a different model or draft class is
-    already refused by the daemon's structure check."""
-    if scope not in SCOPES:
-        raise ValueError(f"cache scope is one of {SCOPES}: {scope!r}")
-    _keyed.add(scope)
-    factors = cache_factors(scope)
-    if not _loaded and not factors:
+def compile_cache_key() -> dict | None:
+    """What the extensions add to the compile cache key (`Config.compute_hash`):
+    ``{"loaded": {name: version}, "factors": {name: digest}}`` (sorted), or None when
+    there are neither loaded extensions nor factors. Computing it fixes the factors
+    (`set_compile_cache_factor`)."""
+    global _keyed
+    _keyed = True
+    if not _loaded and not _factors:
         return None
-    loaded = sorted(_loaded) if scope == "weights" else dict(sorted(_loaded.items()))
-    return {"loaded": loaded, "factors": dict(sorted(factors.items()))}
+    return {"loaded": dict(sorted(_loaded.items())), "factors": dict(sorted(_factors.items()))}

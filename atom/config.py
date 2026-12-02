@@ -4040,7 +4040,7 @@ class Config:
         # is appended without either, so a run without extensions keeps its key.
         from atom import extensions
 
-        if (extension_key := extensions.cache_key("compile")) is not None:
+        if (extension_key := extensions.compile_cache_key()) is not None:
             factors.append(("extensions", extension_key))
 
         hash_str = hashlib.md5(

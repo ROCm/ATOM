@@ -19,7 +19,7 @@ def _clean(monkeypatch):
     monkeypatch.delenv("ATOM_EXTENSIONS", raising=False)
     monkeypatch.setattr(extensions, "_loaded", {})
     monkeypatch.setattr(extensions, "_factors", {})
-    monkeypatch.setattr(extensions, "_keyed", set())
+    monkeypatch.setattr(extensions, "_keyed", False)
 
 
 def _point(name, load, value=None, version="1.0"):
@@ -157,115 +157,66 @@ def _body(func):
 def test_the_processes_that_run_extended_code_load_the_extensions():
     runner = _function("model_engine/model_runner.py", "ModelRunner.__init__")
     assert ast.unparse(_body(runner)[0]) == "extensions.load_extensions()"
-    rank = _function("model_loader/weight_cache/daemon.py", "_serve_rank")
-    assert "extensions.load_extensions()" in ast.unparse(rank)
-    # The API server's processes and the engine core processes load none: an extension
-    # acts on the model and the runner and is controlled from outside, over HTTP.
+    # Nothing else loads them: an extension acts on the model and the runner, after the
+    # model was built and its weights mapped (the weight-cache daemon builds and holds
+    # them and knows nothing of it), and is controlled from outside, over HTTP.
     for path in (
         "entrypoints/openai/api_server.py",
         "model_engine/engine_core.py",
         "model_engine/engine_utility.py",
+        "model_loader/weight_cache/daemon.py",
     ):
         assert "load_extensions" not in (ROOT / path).read_text(encoding="utf-8"), path
 
 
-# -- cache factors ------------------------------------------------------------------
+# -- the compile cache key ----------------------------------------------------------
 
 
 def test_nothing_loaded_and_no_factor_means_no_cache_key_entry():
-    assert extensions.cache_key("compile") is None
-    assert extensions.cache_key("weights") is None
+    assert extensions.compile_cache_key() is None
 
 
-def test_the_cache_key_holds_the_loaded_extensions_and_their_factors(monkeypatch):
-    _installed(monkeypatch, _point("a", lambda: extensions.set_cache_factor("a", "x")))
-    monkeypatch.setenv("ATOM_EXTENSIONS", "a")
-    extensions.load_extensions()
-
-    assert extensions.cache_factors() == {"a": "x"}
-    # the default scope is both; the compile key has the version, the weights key not
-    assert extensions.cache_key("compile") == {
-        "loaded": {"a": "1.0"},
-        "factors": {"a": "x"},
-    }
-    assert extensions.cache_key("weights") == {"loaded": ["a"], "factors": {"a": "x"}}
-
-
-def test_a_new_version_is_in_the_compile_key_and_not_in_the_weights_key(monkeypatch):
-    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0"})
-    old = (extensions.cache_key("compile"), extensions.cache_key("weights"))
-    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0"})  # rebuilt, upgraded
-    new = (extensions.cache_key("compile"), extensions.cache_key("weights"))
-
-    assert new[0] != old[0], "its code may be traced"
-    assert new[1] == old[1], "the daemon's weights are what they were"
-
-
-def test_a_different_set_of_extensions_changes_both_keys(monkeypatch):
-    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0"})
-    one = (extensions.cache_key("compile"), extensions.cache_key("weights"))
-    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0", "b": "1.0"})
-    two = (extensions.cache_key("compile"), extensions.cache_key("weights"))
-
-    assert one[0] != two[0] and one[1] != two[1]
-
-
-def test_a_factor_keys_only_the_scopes_it_names():
-    extensions.set_cache_factor("graph", "g1", scope=("compile",))
-    extensions.set_cache_factor("model", "m1", scope=("weights",))
-    extensions.set_cache_factor("both", "b1")
-
-    assert extensions.cache_key("compile")["factors"] == {"graph": "g1", "both": "b1"}
-    assert extensions.cache_key("weights")["factors"] == {"model": "m1", "both": "b1"}
-    assert extensions.cache_factors("compile") == {"graph": "g1", "both": "b1"}
-
-
-def test_loaded_extensions_are_in_every_scope_whatever_their_factors(monkeypatch):
+def test_the_key_holds_the_loaded_extensions_with_their_versions_and_their_factors(
+    monkeypatch,
+):
     _installed(
         monkeypatch,
-        _point("a", lambda: extensions.set_cache_factor("a", "x", scope=("compile",))),
+        _point("a", lambda: extensions.set_compile_cache_factor("a", "x")),
     )
     monkeypatch.setenv("ATOM_EXTENSIONS", "a")
     extensions.load_extensions()
 
-    assert extensions.cache_key("weights") == {"loaded": ["a"], "factors": {}}
-    assert extensions.cache_key("compile")["factors"] == {"a": "x"}
+    assert extensions.compile_cache_key() == {
+        "loaded": {"a": "1.0"},
+        "factors": {"a": "x"},
+    }
 
 
-@pytest.mark.parametrize("scope", [(), ("graph",), ("compile", "graph")])
-def test_a_scope_must_be_a_subset_of_the_known_ones(scope):
-    with pytest.raises(ValueError, match="scope"):
-        extensions.set_cache_factor("a", "x", scope=scope)
-    with pytest.raises(ValueError, match="scope"):
-        extensions.cache_key("graph")
+def test_a_new_version_or_another_set_of_extensions_changes_the_key(monkeypatch):
+    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0"})
+    old = extensions.compile_cache_key()
+    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0"})  # rebuilt, upgraded
+    new = extensions.compile_cache_key()
+    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0", "b": "1.0"})
+
+    assert old != new != extensions.compile_cache_key()
 
 
-def test_a_factor_may_not_change_once_its_scopes_key_was_computed():
-    extensions.set_cache_factor("a", "x")
-    extensions.set_cache_factor("a", "y")  # nothing keyed yet: still being set up
-    extensions.cache_key("compile")
+def test_a_factor_alone_changes_the_key():
+    extensions.set_compile_cache_factor("a", "x")
+    one = extensions.compile_cache_key()
 
-    extensions.set_cache_factor("a", "y")  # the same value is not a change
-    with pytest.raises(RuntimeError, match="after it was computed"):
-        extensions.set_cache_factor("a", "z")
-    with pytest.raises(RuntimeError, match="after it was computed"):
-        extensions.set_cache_factor("b", "z")  # a new factor changes the key too
-    assert extensions.cache_factors() == {"a": "y"}
+    assert one == {"loaded": {}, "factors": {"a": "x"}}
 
 
-def test_immutability_is_per_scope():
-    extensions.set_cache_factor("a", "x", scope=("compile",))
-    extensions.cache_key("compile")  # the compile key is fixed, the weights key is not
+def test_a_factor_may_not_change_once_the_key_was_computed():
+    extensions.set_compile_cache_factor("a", "x")
+    extensions.set_compile_cache_factor("a", "y")  # nothing keyed yet: still setting up
+    extensions.compile_cache_key()
 
-    with pytest.raises(RuntimeError, match="compile"):
-        extensions.set_cache_factor("a", "y", scope=("compile",))
-    # a factor for the scope that is still open may change, and so may a new one
-    extensions.set_cache_factor("w", "1", scope=("weights",))
-    extensions.set_cache_factor("w", "2", scope=("weights",))
-    assert extensions.cache_key("weights")["factors"] == {"w": "2"}
-    # once the weights key was computed it is fixed too
-    with pytest.raises(RuntimeError, match="weights"):
-        extensions.set_cache_factor("w", "3", scope=("weights",))
-    # widening a compile-only factor to both would change the weights key
-    with pytest.raises(RuntimeError, match="weights"):
-        extensions.set_cache_factor("a", "x")
+    extensions.set_compile_cache_factor("a", "y")  # the same value is not a change
+    with pytest.raises(RuntimeError, match="after the key was computed"):
+        extensions.set_compile_cache_factor("a", "z")
+    with pytest.raises(RuntimeError, match="after the key was computed"):
+        extensions.set_compile_cache_factor("b", "z")  # a new factor changes it too
+    assert extensions._factors == {"a": "y"}
