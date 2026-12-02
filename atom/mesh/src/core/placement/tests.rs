@@ -739,7 +739,7 @@ mod d_pd_planning {
     use super::super::test_support::*;
     use super::super::traits::{PdPlanner, PolicySource, WorkerSource};
     use super::super::types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor};
-    use crate::core::{DPAwareWorkerBuilder, Worker, WorkerType};
+    use crate::core::{ConnectionMode, DPAwareWorkerBuilder, RuntimeType, Worker, WorkerType};
     use crate::policies::{LoadBalancingPolicy, RandomPolicy, RoundRobinPolicy};
 
     fn make_planner(src: MockWorkerSource, policies: MockPolicySource) -> DefaultPlanner {
@@ -1337,6 +1337,97 @@ mod d_pd_planning {
             },
             other => panic!("expected Pair, got {:?}", other),
         }
+    }
+    fn encode_worker(url: &str, healthy: bool, connection_mode: ConnectionMode) -> Arc<dyn Worker> {
+        make_worker(
+            url,
+            WorkerType::Encode,
+            healthy,
+            Some("m"),
+            None,
+            connection_mode,
+            RuntimeType::Sglang,
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_encode_selects_a_healthy_http_encode_worker_of_the_model() {
+        let src = one_p_one_d_http("m")
+            .add_worker(encode_worker(
+                "http://e-down:8000",
+                false,
+                ConnectionMode::Http,
+            ))
+            .add_worker(encode_worker(
+                "http://e-grpc:8000",
+                true,
+                ConnectionMode::Grpc { port: None },
+            ))
+            .add_worker(make_worker(
+                "http://e-other:8000",
+                WorkerType::Encode,
+                true,
+                Some("other"),
+                None,
+                ConnectionMode::Http,
+                RuntimeType::Sglang,
+            ))
+            .add_worker(encode_worker("http://e:8000", true, ConnectionMode::Http));
+        let planner = make_planner(src, MockPolicySource::new());
+        let req = RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let encode = planner.plan_encode(&req).await.unwrap();
+            assert_eq!(encode.url(), "http://e:8000");
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_encode_without_an_available_encode_worker_has_none() {
+        let req = RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        };
+        for src in [
+            one_p_one_d_http("m"),
+            one_p_one_d_http("m").add_worker(encode_worker(
+                "http://e-down:8000",
+                false,
+                ConnectionMode::Http,
+            )),
+        ] {
+            let planner = make_planner(src, MockPolicySource::new());
+            assert_eq!(
+                planner.plan_encode(&req).await.unwrap_err(),
+                PlacementError::NoEncodeWorkers
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_encode_uses_the_encode_policy() {
+        let src = one_p_one_d_http("m")
+            .add_worker(encode_worker("http://e1:8000", true, ConnectionMode::Http))
+            .add_worker(encode_worker("http://e2:8000", true, ConnectionMode::Http));
+        let encode = Arc::new(RecordingPolicy::round_robin());
+        let calls = encode.calls.clone();
+        let mut policies = MockPolicySource::new();
+        policies.encode = encode;
+        let planner = make_planner(src, policies);
+        let req = RequestDescriptor {
+            model_id: Some("m"),
+            protocol: Some(Protocol::Http),
+            media_count: 1,
+            ..Default::default()
+        };
+        planner.plan_encode(&req).await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }
 
@@ -2130,6 +2221,65 @@ mod f_atom_adapter {
         let mut kv = json!({});
         let err = adapter.enrich_decode_kv(&mut kv, &wrong).unwrap_err();
         assert_eq!(err, AdapterError::CtxTypeMismatch);
+    }
+    fn pair_ctx(carries_media: bool) -> super::super::backend::PairCtx {
+        Box::new(AtomPairCtx {
+            transfer_id: "id".into(),
+            prefill_url: "http://p:8000".into(),
+            prefill_dp_size: 1,
+            prefill_dp_rank: None,
+            decode_url: "http://d:8000".into(),
+            decode_dp_rank: None,
+            carries_media,
+        })
+    }
+
+    #[test]
+    fn atom_encode_request_is_a_non_streaming_chat_with_media() {
+        let adapter = AtomAdapter::new(Arc::default());
+        let body = json!({
+            "messages": [], "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let encode = adapter
+            .encode_request(&body, "/v1/chat/completions?x=1", 1)
+            .unwrap();
+        assert_eq!(encode, json!({"messages": [], "stream": false}));
+        assert!(adapter
+            .encode_request(&body, "/v1/chat/completions", 0)
+            .is_none());
+        assert!(adapter
+            .encode_request(&body, "/v1/completions", 1)
+            .is_none());
+    }
+
+    #[test]
+    fn atom_encode_output_reaches_prefill_and_never_decode() {
+        let adapter = AtomAdapter::new(Arc::default());
+        let params = json!({"kind": "atom.ec_transfer"});
+        let mut body = json!({"messages": []});
+        adapter
+            .inject_encode_output(&mut body, params.clone())
+            .unwrap();
+        assert_eq!(body["ec_transfer_params"], params);
+        let mut decode = body.clone();
+        adapter
+            .inject_decode_fields(&mut decode, &pair_ctx(true))
+            .unwrap();
+        assert!(decode.get("ec_transfer_params").is_none(), "{decode}");
+    }
+
+    #[test]
+    fn other_backends_run_no_encode_step() {
+        use super::super::backend::{sglang::SglangAdapter, vllm::VllmAdapter};
+        let body = json!({"messages": []});
+        let adapters: [&dyn BackendAdapter; 2] =
+            [&SglangAdapter, &VllmAdapter::new(Arc::default())];
+        for adapter in adapters {
+            assert!(adapter
+                .encode_request(&body, "/v1/chat/completions", 1)
+                .is_none());
+        }
     }
 }
 

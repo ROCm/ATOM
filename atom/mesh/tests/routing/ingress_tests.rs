@@ -545,6 +545,31 @@ async fn pd_candidates_exclude_encode_workers() {
 }
 
 #[tokio::test]
+async fn pd_body_drops_a_client_ec_transfer_params() {
+    let (_pool, app, _router) =
+        preparation_test_router(true, crate::config::PolicyConfig::RoundRobin).await;
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "test"}],
+        "ec_transfer_params": {"remote_addr": "client-chosen"},
+    });
+    let request = InferenceEnvelope::parse(
+        "/v1/chat/completions".parse().unwrap(),
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        &app,
+    )
+    .await
+    .unwrap();
+    let (_, _, forwarding) = request.into_pd_parts().unwrap();
+    assert!(
+        forwarding.get("ec_transfer_params").is_none(),
+        "{forwarding}"
+    );
+    assert_eq!(forwarding["messages"], body["messages"]);
+}
+
+#[tokio::test]
 async fn regular_cached_tokens_are_reconciled_against_the_estimate() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();

@@ -395,6 +395,15 @@ impl RoutingMode {
             _ => main_policy,
         }
     }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
+    }
 }
 
 /// Policy configuration for routing

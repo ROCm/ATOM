@@ -249,4 +249,23 @@ impl PdPlanner for DefaultPlanner {
             Err(PlacementError::NoAvailableWorkers)
         }
     }
+
+    async fn plan_encode(
+        &self,
+        req: &RequestDescriptor<'_>,
+    ) -> Result<Arc<dyn Worker>, PlacementError> {
+        route_trace::record_media_count(req.media_count);
+        let policy = self.policies.encode_policy();
+        let candidates = health_filter(self.workers.workers_filtered(
+            req.model_id,
+            Some(WorkerType::Encode),
+            self.connection_mode(req),
+        ));
+        if candidates.is_empty() {
+            report_no_candidates(metrics_labels::WORKER_ENCODE, policy.as_ref());
+            return Err(PlacementError::NoEncodeWorkers);
+        }
+        let hash_ring = self.hash_ring_for(req.model_id);
+        apply_policy(&candidates, policy.as_ref(), req, hash_ring).await
+    }
 }

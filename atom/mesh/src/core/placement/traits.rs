@@ -25,6 +25,7 @@ pub trait PolicySource: Send + Sync {
     fn regular_policy(&self, model_id: Option<&str>) -> Arc<dyn LoadBalancingPolicy>;
     fn prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy>;
     fn decode_policy(&self) -> Arc<dyn LoadBalancingPolicy>;
+    fn encode_policy(&self) -> Arc<dyn LoadBalancingPolicy>;
 
     fn pd_needs_request_text(&self) -> bool {
         self.prefill_policy().needs_request_text() || self.decode_policy().needs_request_text()
@@ -34,4 +35,14 @@ pub trait PolicySource: Send + Sync {
 #[async_trait]
 pub trait PdPlanner: Send + Sync {
     async fn plan(&self, req: &RequestDescriptor<'_>) -> Result<PlacementPlan, PlacementError>;
+
+    /// The encode worker that runs `req`'s vision encoder ahead of prefill.
+    /// Separate from [`Self::plan`]: E runs once per request, while `plan`
+    /// reruns on every P/D retry. A planner without encode workers has none.
+    async fn plan_encode(
+        &self,
+        _req: &RequestDescriptor<'_>,
+    ) -> Result<Arc<dyn Worker>, PlacementError> {
+        Err(PlacementError::NoEncodeWorkers)
+    }
 }

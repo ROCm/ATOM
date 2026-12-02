@@ -57,6 +57,8 @@ pub enum PlacementError {
     NoPrefillWorkers,
     #[error("no decode workers available")]
     NoDecodeWorkers,
+    #[error("no encode workers available")]
+    NoEncodeWorkers,
     #[error("policy returned None")]
     PolicyReturnedNone,
     #[error("model not found: {model_id}")]
