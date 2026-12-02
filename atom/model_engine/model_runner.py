@@ -4846,6 +4846,11 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
+        # Entering `graph_capture()` agrees the custom all-reduce's capture path across the
+        # ranks (a collective), so a rank that failed before this point says so first: the
+        # peers' first vote is this one.
+        if not vote.proceed():
+            vote.finish()  # raises on every rank
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
             for max_q_len in q_buckets:
                 capture_range = (
