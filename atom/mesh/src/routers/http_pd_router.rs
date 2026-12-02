@@ -1479,8 +1479,8 @@ impl PDRouter {
     /// carried over. Every failure is logged with `request_id`. Shared by the
     /// serial relay and the concurrent (late-kv) dispatch.
     ///
-    /// An NDJSON early handoff (P answered at DP dispatch and is still
-    /// prefilling) also returns its `PrefillEnd`: P's load stays reserved
+    /// An NDJSON early handoff (P answered before its prefill finished)
+    /// also returns its `PrefillEnd`: P's load stays reserved
     /// until P reports the prefill's end on line 2.
     async fn atom_prefill_kv(
         &self,
@@ -1717,8 +1717,8 @@ impl PDRouter {
         let flow_pair = Arc::clone(&placement);
         let prefill_url = prefill.url().to_string();
         let mut prefill_flow = Box::pin(async move {
-            // An early-handoff P answers at DP dispatch, so line 2 reaches D
-            // while P still prefills; its `PrefillEnd` comes back with it.
+            // Early-handoff params can reach D while P is still prefilling;
+            // the separate completion line yields its `PrefillEnd`.
             let answer = match self
                 .atom_prefill_kv(
                     prefill_post,
