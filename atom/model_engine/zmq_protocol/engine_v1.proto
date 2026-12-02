@@ -358,6 +358,7 @@ message Completion {
   uint32 num_prompt_tokens = 4;
   // Prompt tokens whose KV the Core holds: the whole prompt once prefill is
   // done. Not the prefix-cache hit -- that is StreamBatch.num_cached_tokens.
+  // The Session (atom/entrypoints/grpc/session.py) sends its last nonzero hit.
   uint32 num_cached_tokens = 5;
   double arrive_time = 6;
   double first_token_time = 7;
