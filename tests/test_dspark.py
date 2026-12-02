@@ -2399,6 +2399,9 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         kv_cache_dtype="bf16",
         kv_transfer_config={},
         speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+        # M3.1's constructor reads `atom_config.dspark` unconditionally
+        # (`MiniMaxM3DSpark.emits_confidence`); the K3 GQA draft ignores it.
+        dspark=types.SimpleNamespace(confidence_schedule=False),
     )
     return getattr(mod, cls_name)(atom_config), hf
 
@@ -2495,6 +2498,8 @@ def _paged_proposer(
             kv_cache_dtype="bf16",
             decode_context_parallel_size=dcp,
             kv_cache_block_size=block_size,
+            # `draft_kv_builder` sizes the pool at the dtype `Config` settles.
+            speculative_config=types.SimpleNamespace(draft_kv_dtype="bf16"),
         ),
         drafter=p,
         forward_vars={
