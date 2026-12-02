@@ -12,6 +12,8 @@ requests through the router like any client, or read `/metrics`, `/health`, logs
 | `pd_sampler.py` | during a run | A read-only time series of P and D: queues, P's requests awaiting the hand-off, D's KV use and preemptions, decode batch and step time, DSpark acceptance, `/health` latency, and GPU power per tray. |
 | `pd_sampler_report.py` | after a run | Turns the samples into rates and a summary over a time range. |
 | `p_log_report.py` | after a run | From P's stage-0 log: micro-batches, new tokens per micro-batch, cached prefix per request, the KDA state-slot occupancy (`[Pool Pressure]`) and the prefix hit, per minute. |
+| `request_log_report.py` | after a run with `D_REQ_LOG` (`ATOM_REQUEST_LOG`) | DSpark acceptance and tokens per forward by context-length bin, from D's per-request log (LLM-Booster #878). |
+| `pd_timeline_report.py` | after a run with `D_REQ_LOG` and `ATOM_MORIIO_TRANSFER_STATS=1` on P and D | Where a request's wait for its KV goes: P's per-stage push `queue_ms` / `wait_ms` / `write_ms`, D's per-receive `gate_ms` / `report_ms` / `pickup_ms`, and each request's `park_ms` / `kv_ms` / `ttft_ms` (LLM-Booster #883). |
 
 ```bash
 # checks through the router (DATA = mlperf_agentic_inference_dataset.jsonl)
