@@ -1,21 +1,38 @@
 # Installation
 
-This page covers hardware and software requirements, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.
+This page covers hardware and software requirements, the published release image, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.
+
+AtomRL and Lumen are a separate `atomrl` distribution inside the ATOM repository. They are not part of the root `atom` wheel, and their Ray/OmegaConf dependencies are intentionally not installed by `pip install -e .` at the repository root.
 
 ## Requirements
 
 | Component | Version / hardware |
 | --- | --- |
 | Python | >= 3.10 |
-| PyTorch | >= 2.4 (ROCm build recommended) |
-| ROCm | >= 6.2 |
-| GPU | AMD Instinct MI250 / MI300 / MI350 series |
+| PyTorch | ROCm build matching the container's ROCm |
+| ROCm | 7.2 in the release image |
+| GPU | AMD Instinct MI300 / MI350 series; the release image is validated on MI350X / MI355X (gfx950) |
 
 ```{note}
 Match your PyTorch wheel to the ROCm version on the host or inside the container. Mismatched userspace stacks are the most common source of runtime failures on AMD clusters.
 ```
 
-## Docker install (recommended)
+## Published release image (recommended for the examples)
+
+The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in {doc}`/examples/catalog` is validated in it:
+
+```bash
+git clone https://github.com/ROCm/ATOM.git
+cd ATOM/atomrl
+docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
+export DATA_ROOT=/path/to/data
+bash examples/run.sh prepare 1
+bash examples/run.sh 1
+```
+
+`run.sh` mounts the checkout into the image, so code changes take effect on the next run without a rebuild. How the image is built and validated: [`release/VALIDATION.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md).
+
+## Docker install (build from source)
 
 The repository Docker build installs the root ATOM package and the separate
 AtomRL distribution together, including Ray/OmegaConf and optional Lumen
@@ -30,12 +47,14 @@ bash atomrl/docker/build.sh
 Start the resulting image:
 
 ```bash
-docker run -it --network=host \
+docker run --rm -it \
   --device=/dev/kfd --device=/dev/dri \
-  --group-add video --cap-add=SYS_PTRACE \
+  --group-add video --ipc=host --network=host \
   --security-opt seccomp=unconfined \
-  --shm-size=16G -v "$PWD":/workspace/ATOM \
-  -w /workspace/ATOM/atomrl atomrl:latest
+  --shm-size=256g \
+  -v "$PWD":/workspace/ATOM \
+  -w /workspace/ATOM/atomrl \
+  atomrl:latest
 ```
 
 Inside the container, verify the installation:
@@ -53,18 +72,28 @@ remain available.
 
 ## Developer install
 
-On a ROCm host with compatible PyTorch already available:
+Build the development image (pytest, Ruff and MyPy included) from the ATOM repository root:
 
 ```bash
 git clone https://github.com/ROCm/ATOM.git
 cd ATOM
-git checkout main
-
-# Build the same supported development image from the ATOM monorepo root.
 bash atomrl/docker/build.sh --dev
+
+# Equivalent direct build
+docker build --pull --no-cache \
+  --build-arg BASE_IMAGE=rocm/atom-dev:vllm-latest \
+  -f atomrl/docker/Dockerfile.dev -t atomrl:latest .
 ```
 
-If you iterate on Ray workers or configs, keep the editable install so local changes are picked up without reinstalling.
+The development layer extends the published ATOM vLLM image `rocm/atom-dev:vllm-latest`. Megatron workflows use a fixed ROCm Megatron-LM revision, while AITER and the Lumen HIP extensions are built from their latest source revisions in the container.
+
+For a package-only editable install of AtomRL (this does not install the root `atom` package):
+
+```bash
+cd ATOM/atomrl
+pip install -e .
+python -c "import atomrl; print(atomrl.__file__)"
+```
 
 ## Third-party libraries
 
