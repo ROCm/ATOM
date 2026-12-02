@@ -892,11 +892,13 @@ class MiniMaxM3Model(nn.Module):
         return self.embed_tokens(input_ids)
 
     def post_load(self) -> None:
-        """Bind aiter's chain row predicate when some layer can take the QKV chain
-        (`run_post_load_hooks`, before the layers' own hooks)."""
+        """Bind aiter's chain row predicate when some layer did enable the QKV chain
+        (`run_post_load_hooks`, after the layers' own hooks: an eligible layer whose
+        weight is not preshuffled stays off, and alone it must not make a capture
+        run the eager forward, `runs_eager`)."""
         self._qkv_chain_rows = None
         if any(
-            getattr(self.layers[i].self_attn, "qkv_chain_eligible", False)
+            getattr(self.layers[i].self_attn, "qkv_chain", False)
             for i in range(self.start_layer, self.end_layer)
         ):
             from atom.model_ops.minimax_m3 import qkv_chain

@@ -638,7 +638,8 @@ def run_post_load_hooks(model: nn.Module) -> int:
     ``process_weights_after_loading``. Never inside the daemon's load: its
     process changes would be exported to every client."""
     n = 0
-    for mod in model.modules():
+    # children first: a parent's hook sees what its children's hooks decided
+    for mod in reversed(list(model.modules())):
         if callable(getattr(type(mod), "post_load", None)):
             mod.post_load()
             n += 1

@@ -308,18 +308,24 @@ def test_the_decoder_layer_hands_the_decision_to_its_attention(monkeypatch, m):
     assert got["qkv_chain"] is True
 
 
-@pytest.mark.parametrize("eligible", [False, True])
-def test_the_model_binds_the_row_window_only_with_a_chain_layer(
-    monkeypatch, m, eligible
+@pytest.mark.parametrize(
+    "eligible, enabled, want",
+    [
+        (False, False, False),
+        (True, False, False),  # eligible, weight not preshuffled: post_load left it off
+        (True, True, True),
+    ],
+)
+def test_the_model_binds_the_row_window_only_with_an_enabled_chain_layer(
+    monkeypatch, m, eligible, enabled, want
 ):
     model = _m3_model(m, rows="stale")
     model.start_layer, model.end_layer = 0, 2
-    model.layers = [
-        SimpleNamespace(self_attn=SimpleNamespace(qkv_chain_eligible=False)),
-        SimpleNamespace(self_attn=SimpleNamespace(qkv_chain_eligible=eligible)),
-    ]
+    off = SimpleNamespace(qkv_chain_eligible=False, qkv_chain=False)
+    on = SimpleNamespace(qkv_chain_eligible=eligible, qkv_chain=enabled)
+    model.layers = [SimpleNamespace(self_attn=off), SimpleNamespace(self_attn=on)]
     m.model.MiniMaxM3Model.post_load(model)
-    assert model._qkv_chain_rows is (m.qkv_chain.chain_supported if eligible else None)
+    assert model._qkv_chain_rows is (m.qkv_chain.chain_supported if want else None)
 
 
 @pytest.mark.parametrize(
@@ -431,6 +437,38 @@ def test_run_post_load_hooks_calls_every_module_hook(m):
     root = torch.nn.Sequential(Hooked(), torch.nn.Linear(1, 1), Hooked())
     assert m.export.run_post_load_hooks(root) == 2
     assert root[0].ran == root[2].ran == 1
+
+
+def test_run_post_load_hooks_runs_children_before_their_parent(m):
+    order = []
+
+    class Hooked(torch.nn.Module):
+        def __init__(self, name, *children):
+            super().__init__()
+            self.name = name
+            self.kids = torch.nn.ModuleList(children)
+
+        def post_load(self):
+            order.append(self.name)
+
+    root = Hooked("model", Hooked("layer0", Hooked("attn0")), Hooked("layer1"))
+    m.export.run_post_load_hooks(root)
+    assert order.index("attn0") < order.index("layer0") < order.index("model")
+    assert order.index("layer1") < order.index("model")
+
+
+def test_the_sglang_sparse_forward_takes_the_decoder_layers_qkv_chain(m):
+    """SGLang replaces the sparse attention's forward; the decoder layer passes
+    ``qkv_chain`` to it on every step (False under a plugin host)."""
+    with atom_without_aiter() as load:
+        sglang_m3 = load("atom.plugin.sglang.models.minimax_m3")
+        layer = _layer(m, chain=False)
+        layer.attn = lambda q, k, v, positions, qkv: q
+        layer.o_proj = lambda x: x
+        out = sglang_m3._sparse_forward_native_for_sglang(
+            layer, torch.zeros(2), torch.zeros(2, 8), None, qkv_chain=False
+        )
+    assert out.shape == (2, 8) and len(layer.qkv_proj.calls) == 1
 
 
 class _Stop(Exception):
