@@ -84,8 +84,10 @@ class PreflightResult:
 class Profiler(Protocol):
     """Arranges kernel or execution capture and describes its artifacts.
 
-    A profiler may also define ``health() -> dict``; the manager adds its
-    result to every health record.
+    Two optional members: ``health() -> dict``, added to every health record,
+    and ``artifact_dir``, the attempt subdirectory the profiler writes. With
+    ``artifact_dir`` set, launches on hosts that can't see the attempt
+    directory are listed at close as artifacts that weren't gathered.
     """
 
     def capabilities(self) -> ProfilerCapabilities:

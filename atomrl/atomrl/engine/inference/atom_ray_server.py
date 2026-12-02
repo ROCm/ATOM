@@ -27,12 +27,19 @@ from uuid import uuid4
 import torch
 import zmq
 
+from atomrl.controller.graceful_exit import stop_actors
 from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
 from atomrl.insight.api.engine import (
     BOUNDARIES,
     BOUNDARY_PAUSE,
     BOUNDARY_RESUME,
     BOUNDARY_WEIGHTS_LOADED,
+)
+from atomrl.insight.api.launch import (
+    NULL_LAUNCH_HOOK,
+    LaunchHook,
+    WorkerSpec,
+    apply_patch,
 )
 from atomrl.utils.process_info import process_info
 
@@ -1073,6 +1080,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         *,
         max_concurrency: int = 64,
         base_seed: int | None = None,
+        launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
@@ -1081,6 +1089,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.base_seed = base_seed
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
+        self.launch_hook = launch_hook
+        self._graceful_exit_s: list[float] = []
         # Retained rather than recomputed in create(): the RDMA rank striding
         # needs both, and a replica running DP internally contributes
         # tp * dp ranks to the group, not tp.
@@ -1172,6 +1182,16 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                     engine_kwargs.get("runner_qualname", "default"),
                 )
 
+            patch = self.launch_hook.prepare_worker(
+                WorkerSpec(
+                    role="rollout",
+                    rank=r,
+                    engine="atom",
+                    spawns_children=True,
+                    env=dict(env_vars),
+                )
+            )
+            self._graceful_exit_s.append(patch.graceful_exit_s)
             server = remote_cls.options(
                 num_gpus=0,
                 num_cpus=1,
@@ -1180,7 +1200,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=node_id, soft=False
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=apply_patch({"env_vars": env_vars}, patch),
             ).remote(
                 model_name=self.model_name,
                 engine_kwargs=engine_kwargs,
@@ -1511,9 +1531,6 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         # Actor teardown can surface backend exceptions through Ray wrappers.
         except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
             pass
-        for s in self.servers:
-            try:
-                ray.kill(s)
-            except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
-                pass
+        stop_actors(self.servers, self._graceful_exit_s)
         self.servers = []
+        self._graceful_exit_s = []

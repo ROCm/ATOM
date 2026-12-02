@@ -170,6 +170,7 @@ def main() -> None:
     # its callback runs first so W&B sees the step metrics it adds.
     insight = bootstrap(config)
     trainer.observer = insight.observer
+    trainer.launch_hook = insight.launch_hook
     if insight.callback is not None:
         trainer.callbacks.insert(0, insight.callback)
 

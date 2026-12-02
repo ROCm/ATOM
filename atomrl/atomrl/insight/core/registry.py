@@ -96,4 +96,7 @@ def builtin_registry() -> PluginRegistry:
         "engine",
         "atomrl.insight.plugins.collectors.engine:EngineCollector",
     )
+    registry.register(
+        "profiler", "rtl", "atomrl.insight.plugins.profilers.rtl:RtlProfiler"
+    )
     return registry

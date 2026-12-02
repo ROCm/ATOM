@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""The RTL plugin's safety policy, launch patches, graceful exit and annotations."""
+
+from __future__ import annotations
+
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import ray
+from atomrl.controller import graceful_exit
+from atomrl.controller import ray_worker_group as rwg
+from atomrl.core.config import InsightConfig
+from atomrl.engine.inference import atom_ray_server, vllm_ray_server
+from atomrl.insight.api.context import RunContext
+from atomrl.insight.api.launch import LaunchPatch, WorkerSpec
+from atomrl.insight.api.markers import ANNOTATIONS_ENV
+from atomrl.insight.core.artifact_store import not_gathered, scan
+from atomrl.insight.core.config import InsightSettings
+from atomrl.insight.core.health import HEALTH_FILE
+from atomrl.insight.core.manager import InsightManager
+from atomrl.insight.core.manifest import MANIFEST_FILE, read_json
+from atomrl.insight.plugins.annotations import roctx
+from atomrl.insight.plugins.profilers import rtl
+from atomrl.workers.actor_worker import AtomActorWorker
+from atomrl.workers.ref_worker import RefPolicyWorker
+
+
+@pytest.fixture
+def rtl_env(monkeypatch, tmp_path):
+    """RTL "installed" as a stub library, ROCm 7.2, and a probe that writes a trace."""
+    library = tmp_path / "lib" / "librtl.so"
+    library.parent.mkdir()
+    library.write_bytes(b"")
+    monkeypatch.setattr(rtl, "locate_rtl", lambda: library)
+    monkeypatch.setattr(rtl, "rocm_version", lambda: "7.2.3")
+    outcome = {"returncode": 0, "kernels": 1, "write": True}
+
+    def fake_run(cmd, env, **kwargs):
+        assert env["HSA_TOOLS_LIB"] == str(library)
+        assert env["LD_PRELOAD"].startswith(str(library))
+        if outcome["write"]:
+            database = Path(env["RTL_OUTPUT"].replace("%p", "4242"))
+            with sqlite3.connect(database) as connection:
+                connection.execute("CREATE TABLE rocpd_op (id INTEGER)")
+                connection.executemany(
+                    "INSERT INTO rocpd_op VALUES (?)",
+                    [(i,) for i in range(outcome["kernels"])],
+                )
+        return subprocess.CompletedProcess(cmd, outcome["returncode"], "", "boom")
+
+    monkeypatch.setattr(rtl.subprocess, "run", fake_run)
+    return SimpleNamespace(library=library, outcome=outcome, tmp=tmp_path)
+
+
+def _context(tmp_path, steps=10) -> RunContext:
+    attempt = tmp_path / "attempt"
+    attempt.mkdir(exist_ok=True)
+    return RunContext("run", 0, str(attempt), options={"num_training_steps": steps})
+
+
+def _profiler(**options) -> rtl.RtlProfiler:
+    return rtl.RtlProfiler({"force": True, "max_trace_gb": 0.0, **options})
+
+
+def test_rtl_must_be_installed(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(rtl, "locate_rtl", lambda: None)
+    result = _profiler().preflight(_context(tmp_path))
+    assert not result.ok and "isn't installed" in result.reason
+
+
+def test_full_mode_needs_rocm_7_13_even_when_forced(rtl_env) -> None:
+    result = _profiler(mode="full").preflight(_context(rtl_env.tmp))
+    assert not result.ok and "7.13" in result.reason
+
+
+def test_unvalidated_long_and_low_disk_runs_need_force(rtl_env, monkeypatch) -> None:
+    strict = {"force": False, "max_trace_gb": 0.0}
+    result = rtl.RtlProfiler({**strict, "max_steps": 5}).preflight(
+        _context(rtl_env.tmp, steps=6)
+    )
+    assert not result.ok and "max_steps" in result.reason
+    result = rtl.RtlProfiler(strict).preflight(_context(rtl_env.tmp))
+    assert not result.ok and "no validated environment" in result.reason
+    monkeypatch.setattr(
+        rtl,
+        "VALIDATED_ENVIRONMENTS",
+        (rtl.ValidatedEnvironment("training", "lite", (7, 0), (7, 9)),),
+    )
+    assert rtl.RtlProfiler(strict).preflight(_context(rtl_env.tmp)).ok
+    monkeypatch.setattr(
+        rtl.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e9)
+    )
+    result = rtl.RtlProfiler({**strict, "max_trace_gb": 100.0}).preflight(
+        _context(rtl_env.tmp)
+    )
+    assert not result.ok and "GB free" in result.reason
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"returncode": 3}, "no GPU"),
+        ({"returncode": 1}, "exited with 1"),
+        ({"write": False}, "wasn't written"),
+        ({"kernels": 0}, "no kernel"),
+    ],
+)
+def test_preflight_failures(rtl_env, change, reason) -> None:
+    rtl_env.outcome.update(change)
+    result = _profiler().preflight(_context(rtl_env.tmp))
+    assert not result.ok and reason in result.reason
+
+
+def test_a_passing_preflight_and_the_worker_patch(rtl_env) -> None:
+    profiler = _profiler(roles=["actor"], ranks=[0], mode="standard")
+    context = _context(rtl_env.tmp)
+    result = profiler.preflight(context)
+    assert result.ok and result.details["forced"] == "True"
+    patch = profiler.prepare_worker(
+        WorkerSpec(role="actor+ref", rank=0, launch_id="a0l3")
+    )
+    assert patch.env["HSA_TOOLS_LIB"] == str(rtl_env.library)
+    assert patch.env["RTL_OUTPUT"].endswith("profilers/rtl/actor+ref-r0-a0l3-%p.db")
+    assert patch.env["RTL_MODE"] == "standard"
+    assert patch.env[ANNOTATIONS_ENV] == "atomrl.insight.plugins.annotations.roctx"
+    assert patch.env_prepend == {"LD_PRELOAD": str(rtl_env.library)}
+    assert patch.graceful_exit_s == rtl.GRACEFUL_EXIT_S
+    assert profiler.prepare_worker(WorkerSpec(role="actor", rank=1)) is None
+    assert profiler.prepare_worker(WorkerSpec(role="ref", rank=0)) is None
+    assert profiler.capabilities().supports_collective_trace is True
+
+
+def test_rollout_servers_need_force(rtl_env) -> None:
+    rollout = WorkerSpec(role="rollout", rank=0, spawns_children=True, launch_id="a0l0")
+    profiler = rtl.RtlProfiler(
+        {"force": False, "roles": ["rollout"], "max_trace_gb": 0.0}
+    )
+    profiler._library, profiler._context = rtl_env.library, _context(rtl_env.tmp)
+    assert profiler.prepare_worker(rollout) is None
+    forced = _profiler(roles=["rollout"])
+    assert forced.preflight(_context(rtl_env.tmp)).ok
+    assert forced.prepare_worker(rollout) is not None
+
+
+def test_a_validated_rollout_entry_lifts_the_rollout_skip(rtl_env, monkeypatch) -> None:
+    monkeypatch.setattr(
+        rtl,
+        "VALIDATED_ENVIRONMENTS",
+        (rtl.ValidatedEnvironment("rollout", "lite", (7, 2)),),
+    )
+    profiler = rtl.RtlProfiler(
+        {"force": False, "roles": ["rollout"], "max_trace_gb": 0.0}
+    )
+    assert profiler.preflight(_context(rtl_env.tmp)).ok
+    rollout = WorkerSpec(role="rollout", rank=0, spawns_children=True, launch_id="a0l0")
+    assert profiler.prepare_worker(rollout) is not None
+
+
+def test_count_kernels_reads_paths_with_uri_characters(tmp_path) -> None:
+    folder = tmp_path / "run?a#b %20"
+    folder.mkdir()
+    database = folder / "actor-r0-a0l0-1.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE rocpd_op (id INTEGER)")
+        connection.executemany("INSERT INTO rocpd_op VALUES (?)", [(1,), (2,)])
+        connection.commit()
+    assert rtl.count_kernels([database, database]) == 4
+
+
+def test_config_defaults_match_the_plugin() -> None:
+    options = dict(InsightConfig().profilers["rtl"])
+    assert options.pop("enabled") is False
+    assert options == rtl.DEFAULTS
+
+
+def test_capabilities_per_mode() -> None:
+    lite, full = rtl.capabilities_for("lite"), rtl.capabilities_for("full")
+    assert lite.requires_preload and lite.records_annotations
+    assert not lite.supports_collective_trace and not lite.supports_graph_trace
+    assert full.supports_graph_trace and not full.supports_hardware_counters
+    with pytest.raises(ValueError):
+        rtl.RtlProfiler({"mode": "turbo"})
+
+
+def test_artifacts_and_trace_budget(rtl_env) -> None:
+    profiler = _profiler()
+    context = _context(rtl_env.tmp)
+    assert profiler.preflight(context).ok
+    trace_dir = Path(context.attempt_dir) / rtl.ARTIFACT_DIR
+    (trace_dir / "actor-r0-a0l0-123.db").write_bytes(b"x" * 10)
+    (trace_dir / "actor-r0-a0l0-123.db-wal").write_bytes(b"y")
+    [artifact] = profiler.artifacts()
+    assert (artifact.role, artifact.rank, artifact.launch_id, artifact.pid) == (
+        "actor",
+        0,
+        "a0l0",
+        123,
+    )
+    assert artifact.metadata["mode"] == "lite"
+    assert profiler.health() == {"trace_bytes": 11, "over_budget": True}
+
+
+def test_artifacts_left_on_hosts_without_the_directory(tmp_path) -> None:
+    manifest = {
+        "launches": {
+            "a0l0": {"role": "actor", "rank": 0, "plugins": ["rtl"]},
+            "a0l1": {"role": "actor", "rank": 1, "plugins": ["rtl"]},
+            "a0l2": {"role": "ref", "rank": 0, "plugins": []},
+        },
+        "sources": {
+            "actor-r0": {"host": "a", "attempt_dir_visible": True},
+            "actor-r1": {"host": "b", "attempt_dir_visible": False},
+        },
+    }
+    [missing] = not_gathered(manifest, "rtl", "profilers/rtl")
+    assert missing.host == "b" and not missing.gathered and missing.launch_id == "a0l1"
+    assert scan(tmp_path, "profilers/rtl", "rtl", ".db") == []
+
+
+def test_the_manager_routes_the_rtl_patch(rtl_env) -> None:
+    settings = InsightSettings.from_mapping(
+        {
+            "output_dir": str(rtl_env.tmp / "out"),
+            "sinks": {},
+            "profilers": {"rtl": {"enabled": True, "force": True, "max_trace_gb": 0.0}},
+        }
+    )
+    manager = InsightManager(settings, context_options={"num_training_steps": 10})
+    manager.open()
+    patch = manager.launch_hook.prepare_worker(WorkerSpec(role="actor", rank=0))
+    assert patch.launch_id == "a0l0" and "-a0l0-%p.db" in patch.env["RTL_OUTPUT"]
+    conflict = manager.launch_hook.prepare_worker(
+        WorkerSpec(role="actor", rank=0, env={"HSA_TOOLS_LIB": "/other/tool.so"})
+    )
+    assert conflict.empty
+    manager.add_source(
+        "actor-r0",
+        {"role": "actor", "rank": 0, "host": "far", "attempt_dir_visible": False},
+    )
+    manager.close("complete")
+    manifest = read_json(manager.attempt_dir / MANIFEST_FILE)
+    assert manifest["launches"]["a0l1"]["conflicts"] == [
+        {"plugin": "rtl", "variables": "HSA_TOOLS_LIB"}
+    ]
+    [left] = manifest["artifacts"]
+    assert (left["launch_id"], left["host"], left["gathered"]) == ("a0l0", "far", False)
+    health = read_json(manager.attempt_dir / HEALTH_FILE)
+    assert health["profilers"]["rtl"] == {"trace_bytes": 0, "over_budget": False}
+
+
+class FakeFunction:
+    def __init__(self, calls, name) -> None:
+        self.calls, self.name = calls, name
+
+    def __call__(self, *args):
+        self.calls.append((self.name, args))
+        return 0
+
+
+def test_roctx_backend_calls_the_library() -> None:
+    calls: list = []
+    library = SimpleNamespace(
+        roctxRangePushA=FakeFunction(calls, "push"),
+        roctxRangePop=FakeFunction(calls, "pop"),
+    )
+    backend = roctx.RoctxBackend(library)
+    backend.push("rl.stage.update_actor")
+    backend.pop()
+    assert calls == [("push", (b"rl.stage.update_actor",)), ("pop", ())]
+    with pytest.raises(OSError):
+        roctx.load_library(("/no/such/libroctx.so",))
+
+
+class Actor:
+    def __init__(self, log, name, fail=False) -> None:
+        self.log, self.name, self.fail = log, name, fail
+        self.__ray_terminate__ = SimpleNamespace(remote=self._terminate)
+
+    def _terminate(self):
+        if self.fail:
+            raise RuntimeError("gone")
+        self.log.append(("terminate", self.name))
+        return self.name
+
+
+def test_stop_actors_lets_patched_actors_exit_first(monkeypatch) -> None:
+    log: list = []
+    monkeypatch.setattr(
+        graceful_exit.ray,
+        "wait",
+        lambda refs, num_returns, timeout: log.append(("wait", tuple(refs), timeout)),
+    )
+    monkeypatch.setattr(
+        graceful_exit.ray, "kill", lambda actor: log.append(("kill", actor.name))
+    )
+    actors = [Actor(log, "a"), Actor(log, "b"), Actor(log, "c", fail=True)]
+    graceful_exit.stop_actors(actors, [30.0, 0.0, 5.0])
+    assert log == [
+        ("terminate", "a"),
+        ("wait", ("a",), 30.0),
+        ("kill", "a"),
+        ("kill", "b"),
+        ("kill", "c"),
+    ]
+    log.clear()
+    graceful_exit.stop_actors(actors[:2])
+    assert log == [("kill", "a"), ("kill", "b")]
+
+
+class Hook:
+    def prepare_worker(self, spec):
+        return LaunchPatch(
+            env={"RTL_MODE": f"{spec.role}-{spec.rank}"}, graceful_exit_s=30.0
+        )
+
+
+def test_worker_groups_apply_the_hook_and_exit_gracefully(monkeypatch) -> None:
+    pool = SimpleNamespace(world_size=2, detached=False, name="actor_pool")
+    group = rwg.RayWorkerGroup(object, pool, 2, role="actor", launch_hook=Hook())
+    assert group._launch_options(1) == {
+        "runtime_env": {"env_vars": {"RTL_MODE": "actor-1"}}
+    }
+    plain = rwg.RayWorkerGroup(object, pool, 2)
+    assert plain.role == "object" and plain._launch_options(0) == {}
+    seen = {}
+    monkeypatch.setattr(
+        rwg,
+        "stop_actors",
+        lambda actors, budgets: seen.update(actors=list(actors), budgets=list(budgets)),
+    )
+    group._actors = ["w1"]
+    group.stop()
+    assert seen == {"actors": ["w1"], "budgets": [30.0]}
+    assert group._actors == [] and group._graceful_exit_s == []
+
+
+def test_replica_managers_stop_their_servers_gracefully(monkeypatch) -> None:
+    monkeypatch.setattr(ray, "get", lambda refs: None)
+    for module, cls in (
+        (atom_ray_server, atom_ray_server.ATOMReplicaManager),
+        (vllm_ray_server, vllm_ray_server.VLLMReplicaManager),
+    ):
+        seen: dict = {}
+        monkeypatch.setattr(
+            module,
+            "stop_actors",
+            lambda actors, budgets, seen=seen: seen.update(budgets=list(budgets)),
+        )
+        manager = object.__new__(cls)
+        manager.servers = [
+            SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: None))
+        ]
+        manager._graceful_exit_s = [30.0]
+        manager.rdma_group_name = None
+        manager._rdma_capabilities = None
+        manager.shutdown()
+        assert seen == {"budgets": [30.0]} and manager.servers == []
+
+
+def test_worker_entry_points_carry_stage_markers() -> None:
+    for method in (
+        AtomActorWorker.compute_log_probs,
+        AtomActorWorker.update_policy,
+        AtomActorWorker.send_weights_rdma,
+        AtomActorWorker.update_weights_ipc_send,
+        AtomActorWorker.export_state_dict_safetensors,
+        RefPolicyWorker.compute_log_probs,
+    ):
+        assert hasattr(method, "__wrapped__"), method.__name__

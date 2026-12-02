@@ -60,10 +60,15 @@ class InsightCallback(Callback):
         attempt_dir = str(self._manager.attempt_dir)
         seen: set[int] = set()
         unshared: set[str] = set()
-        for role, group in (("actor", trainer._actor_wg), ("ref", trainer._ref_wg)):
+        for default_role, group in (
+            ("actor", trainer._actor_wg),
+            ("ref", trainer._ref_wg),
+        ):
             if group is None or id(group) in seen:
                 continue
             seen.add(id(group))
+            # The group's own role, such as actor+ref, matches its launches.
+            role = str(getattr(group, "role", default_role))
             try:
                 infos = group.execute_all_sync("get_process_info", attempt_dir)
             except Exception as exc:  # noqa: BLE001 -- identity is best-effort

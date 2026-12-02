@@ -1065,14 +1065,28 @@ def _insight_collectors() -> dict[str, Any]:
     }
 
 
+def _insight_profilers() -> dict[str, Any]:
+    return {
+        "rtl": {
+            "enabled": False,
+            "roles": ["actor"],
+            "ranks": [0],  # an empty list traces every rank of the roles
+            "mode": "lite",  # lite, standard or hip; full only on ROCm 7.13+
+            "force": False,  # allow an environment that isn't validated
+            "max_steps": 50,
+            "max_trace_gb": 20.0,
+            "preflight_timeout_s": 180.0,
+        }
+    }
+
+
 @dataclass
 class InsightConfig:
     """AtomRL Insight: RL observability, off by default.
 
-    Each plugin section is keyed by the plugin's name, so one override switches
-    a plugin: ``insight.collectors.engine.enabled=false``. Analyzers and
-    reporters run offline and are chosen on ``python -m atomrl.insight``'s
-    command line.
+    Each plugin section is keyed by the plugin's name, so one override enables
+    a plugin: ``insight.profilers.rtl.enabled=true``. Analyzers and reporters
+    run offline and are chosen on ``python -m atomrl.insight``'s command line.
     """
 
     enabled: bool = False
@@ -1081,7 +1095,7 @@ class InsightConfig:
     event_bus: InsightEventBusConfig = field(default_factory=InsightEventBusConfig)
     sinks: dict[str, Any] = field(default_factory=_insight_sinks)
     collectors: dict[str, Any] = field(default_factory=_insight_collectors)
-    profilers: dict[str, Any] = field(default_factory=dict)
+    profilers: dict[str, Any] = field(default_factory=_insight_profilers)
 
 
 @dataclass

@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+from atomrl.insight.api.launch import NULL_LAUNCH_HOOK, LaunchHook
 from atomrl.insight.api.observer import NULL_OBSERVER, Observer
 from atomrl.insight.core.config import InsightSettings
 from atomrl.insight.core.manager import InsightManager
@@ -81,6 +82,7 @@ class InsightSession:
     """What ``main.py`` wires into the trainer; inert when Insight is off."""
 
     observer: Observer = NULL_OBSERVER
+    launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     callback: InsightCallback | None = None
     manager: InsightManager | None = None
 
@@ -155,6 +157,7 @@ def bootstrap(config: Any) -> InsightSession:
                 },
                 "provenance": provenance(config),
             },
+            context_options={"num_training_steps": int(config.num_training_steps)},
         )
         manager.open()
     except Exception as exc:  # noqa: BLE001 -- Insight must never stop training
@@ -173,6 +176,7 @@ def bootstrap(config: Any) -> InsightSession:
     logger.info("Insight: writing %s", manager.attempt_dir)
     return InsightSession(
         observer=manager.observer,
+        launch_hook=manager.launch_hook,
         callback=InsightCallback(manager),
         manager=manager,
     )

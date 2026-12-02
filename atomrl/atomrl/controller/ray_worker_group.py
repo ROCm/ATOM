@@ -18,9 +18,16 @@ from atomrl.controller.dispatch import (
     collect_with_mask,
     dispatch_proto,
 )
+from atomrl.controller.graceful_exit import stop_actors
 from atomrl.controller.ray_cluster import ResourcePool
 from atomrl.controller.worker_group_factory import resolve_worker_class
 from atomrl.core.protocol import DataProto
+from atomrl.insight.api.launch import (
+    NULL_LAUNCH_HOOK,
+    LaunchHook,
+    WorkerSpec,
+    apply_patch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,10 +81,16 @@ class RayWorkerGroup:
         detached: bool | None = None,
         worker_names: list[str] | None = None,
         method_prefix: str = "",
+        role: str = "",
+        launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
     ) -> None:
         if role_key is not None:
             worker_cls = resolve_worker_class(role_key)
         self.worker_cls = worker_cls
+        # Insight labels the workers by role, and its hook may add launch settings.
+        self.role = role or worker_cls.__name__
+        self.launch_hook = launch_hook
+        self._graceful_exit_s: list[float] = []
         self.pool = pool
         self.num_workers = num_workers if num_workers > 0 else pool.world_size
         self.worker_kwargs = worker_kwargs or {}
@@ -100,6 +113,14 @@ class RayWorkerGroup:
             list(self._dp_rank_mapping) if self._dp_rank_mapping is not None else None
         )
 
+    def _launch_options(self, rank: int) -> dict[str, Any]:
+        """The launch hook's settings for one worker, as actor options."""
+        patch = self.launch_hook.prepare_worker(WorkerSpec(role=self.role, rank=rank))
+        self._graceful_exit_s.append(patch.graceful_exit_s)
+        if patch.empty:
+            return {}
+        return {"runtime_env": apply_patch(None, patch)}
+
     def start(self) -> None:
         """Create and start all workers in this group."""
         if self._actors:
@@ -107,6 +128,7 @@ class RayWorkerGroup:
 
         if self.detached and self._worker_names:
             self._actors = [ray.get_actor(name) for name in self._worker_names]
+            self._graceful_exit_s = [0.0] * len(self._actors)
             return
 
         if self.pool.num_gpus <= 0:
@@ -152,7 +174,7 @@ class RayWorkerGroup:
 
         for rank in range(self.num_workers):
             actor_name = f"{self.pool.name}:{self.worker_cls.__name__}:{rank}"
-            options_kwargs: dict[str, Any] = {}
+            options_kwargs: dict[str, Any] = self._launch_options(rank)
             if self.detached:
                 options_kwargs["name"] = actor_name
                 options_kwargs["lifetime"] = "detached"
@@ -233,6 +255,7 @@ class RayWorkerGroup:
                         placement_group=pg,
                         placement_group_bundle_index=local_rank,
                     ),
+                    **self._launch_options(rank),
                 }
                 if self.detached:
                     options_kwargs["name"] = actor_name
@@ -248,14 +271,15 @@ class RayWorkerGroup:
                 rank += 1
 
     def stop(self) -> None:
-        """Stop all workers."""
+        """Stop all workers; a worker with a graceful-exit budget exits normally first."""
         if self.detached:
             logger.info("Skip killing detached workers for pool '%s'.", self.pool.name)
             self._actors.clear()
+            self._graceful_exit_s.clear()
             return
-        for actor in self._actors:
-            ray.kill(actor)
+        stop_actors(self._actors, self._graceful_exit_s)
         self._actors.clear()
+        self._graceful_exit_s.clear()
 
     def is_alive(self) -> bool:
         """Best-effort liveness check for all workers."""

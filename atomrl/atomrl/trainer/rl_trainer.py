@@ -42,7 +42,7 @@ from atomrl.core.config import AtomRLConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
-from atomrl.insight.api import NULL_OBSERVER, Observer
+from atomrl.insight.api import NULL_LAUNCH_HOOK, NULL_OBSERVER, LaunchHook, Observer
 from atomrl.insight.api import stages as insight_stages
 from atomrl.insight.api.events import (
     KIND_BATCH,
@@ -314,6 +314,7 @@ class RLTrainer:
     # Insight: main.py replaces these when it's on; the defaults do nothing.
     # Class attributes, so a trainer built without __init__ has them too.
     observer: Observer = NULL_OBSERVER
+    launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     _insight_sync_id: int = 0
 
     def __init__(self, config: AtomRLConfig) -> None:
@@ -786,6 +787,7 @@ class RLTrainer:
             start_http=bool(vcfg.ray_http_start_server),
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
+            launch_hook=self.launch_hook,
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -900,6 +902,7 @@ class RLTrainer:
             engine_kwargs,
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
+            launch_hook=self.launch_hook,
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1643,6 +1646,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
+                role="actor+ref",
+                launch_hook=self.launch_hook,
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -1664,6 +1669,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
+                role="actor",
+                launch_hook=self.launch_hook,
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -1709,6 +1716,8 @@ class RLTrainer:
                 worker_kwargs={"config": cfg_dict},
                 dispatch_mode=DispatchMode(ref_role.dispatch_mode),
                 detached=ref_role.detached,
+                role="ref",
+                launch_hook=self.launch_hook,
             )
             self._ref_wg.start()
             self._rendezvous_ray_group(self._ref_wg)

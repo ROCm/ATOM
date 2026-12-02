@@ -33,6 +33,7 @@ from atomrl.insight.api.plugins import (
     CATEGORY_SINK,
 )
 from atomrl.insight.api.services import RuntimeServices
+from atomrl.insight.core.artifact_store import not_gathered
 from atomrl.insight.core.clock import CALIBRATION_INTERVAL_S, calibrate
 from atomrl.insight.core.config import InsightSettings
 from atomrl.insight.core.event_bus import EventBus, SinkChannel
@@ -715,3 +716,8 @@ class InsightManager:
                     except OSError as exc:
                         record["error"] = str(exc)
                 self._manifest.add_artifact(record)
+            subdir = getattr(handle.plugin, "artifact_dir", None)
+            if subdir:
+                snapshot = self._manifest.snapshot()
+                for artifact in not_gathered(snapshot, handle.name, subdir):
+                    self._manifest.add_artifact(artifact.to_dict())

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from atomrl.core.config import AtomRLConfig
+from atomrl.insight.api.launch import NULL_LAUNCH_HOOK
 from atomrl.insight.api.observer import NULL_OBSERVER
 from atomrl.insight.core.schema import read_events_file
 from atomrl.insight.integration.bootstrap import bootstrap
@@ -42,10 +43,14 @@ def test_plugin_sections_are_keyed_by_name(config_file, tmp_path) -> None:
         tmp_path,
         "insight.enabled=true",
         "insight.collectors.engine.interval_s=0.5",
+        "insight.profilers.rtl.enabled=true",
+        "insight.profilers.rtl.ranks=[0,1]",
         "insight.event_bus.max_queue_mb=8",
     )
     assert config.insight.enabled is True
     assert config.insight.collectors["engine"]["interval_s"] == 0.5
+    assert config.insight.profilers["rtl"]["enabled"] is True
+    assert config.insight.profilers["rtl"]["ranks"] == [0, 1]
     assert config.insight.event_bus.max_queue_mb == 8.0
     assert AtomRLConfig.from_yaml(config_file).insight.enabled is False
 
@@ -53,7 +58,7 @@ def test_plugin_sections_are_keyed_by_name(config_file, tmp_path) -> None:
 def test_disabled_insight_is_inert(config_file, tmp_path) -> None:
     threads = threading.active_count()
     session = bootstrap(_config(config_file, tmp_path))
-    assert session.observer is NULL_OBSERVER
+    assert session.observer is NULL_OBSERVER and session.launch_hook is NULL_LAUNCH_HOOK
     assert session.callback is None and not session.enabled
     session.stop_collectors()
     session.close("complete")

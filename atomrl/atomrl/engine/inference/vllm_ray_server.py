@@ -36,8 +36,15 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from atomrl.controller.graceful_exit import stop_actors
 from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
 from atomrl.insight.api.engine import BOUNDARIES, COUNTER_KEYS, GAUGE_KEYS
+from atomrl.insight.api.launch import (
+    NULL_LAUNCH_HOOK,
+    LaunchHook,
+    WorkerSpec,
+    apply_patch,
+)
 
 logger = logging.getLogger(__name__)
 # A Ray actor configures no logging at all, so records fall through to
@@ -583,10 +590,13 @@ class VLLMReplicaManager(EngineStatsPollMixin):
         max_concurrency: int = 64,
         base_seed: int | None = None,
         tensor_parallel_size: int = 1,
+        launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
+        self.launch_hook = launch_hook
+        self._graceful_exit_s: list[float] = []
         self.base_port = int(base_port)
         self.start_http = bool(start_http)
         self.max_concurrency = int(max_concurrency)
@@ -675,6 +685,16 @@ class VLLMReplicaManager(EngineStatsPollMixin):
                 "LUMEN_RAY_JOB_ID": str(job_id),
             }
             _copy_vllm_runtime_env(env_vars)
+            patch = self.launch_hook.prepare_worker(
+                WorkerSpec(
+                    role="rollout",
+                    rank=r,
+                    engine="vllm",
+                    spawns_children=True,
+                    env=dict(env_vars),
+                )
+            )
+            self._graceful_exit_s.append(patch.graceful_exit_s)
             server = remote_cls.options(
                 num_gpus=0,  # pinned manually via CUDA_VISIBLE_DEVICES; no Ray GPU slot
                 num_cpus=tp,  # the mp executor forks one worker process per TP rank
@@ -683,7 +703,7 @@ class VLLMReplicaManager(EngineStatsPollMixin):
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=node_id, soft=False
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=apply_patch({"env_vars": env_vars}, patch),
             ).remote(
                 model_name=self.model_name,
                 engine_kwargs=self._engine_kwargs_for_replica(r, str(job_id)),
@@ -957,9 +977,6 @@ class VLLMReplicaManager(EngineStatsPollMixin):
         # Actor teardown can surface backend exceptions through Ray wrappers.
         except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
             pass
-        for s in self.servers:
-            try:
-                ray.kill(s)
-            except Exception:  # noqa: BLE001,S110 -- best-effort cleanup boundary
-                pass
+        stop_actors(self.servers, self._graceful_exit_s)
         self.servers = []
+        self._graceful_exit_s = []
