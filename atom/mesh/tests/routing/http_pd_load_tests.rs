@@ -1201,6 +1201,44 @@ async fn vllm_prefill_failure_reports_transport_error() {
     wait_load(&d.worker, 0).await;
 }
 
+/// A 200 response whose body breaks after its first chunk. `flushed` fires
+/// once the server asks the body for its next chunk, which it does after
+/// writing the headers and the first chunk; the body then fails when `broken`
+/// is sent. On the test's single-threaded runtime the server flushes those
+/// bytes before the test runs again, so the client sees a body-read error
+/// rather than a transport error.
+fn response_broken_after_headers() -> (Response, Arc<Notify>, oneshot::Sender<()>) {
+    let flushed = Arc::new(Notify::new());
+    let (broken, broken_rx) = oneshot::channel::<()>();
+    let signal = flushed.clone();
+    let body = futures_util::stream::unfold(
+        (0, Some(broken_rx), signal),
+        |(step, broken_rx, signal)| async move {
+            match step {
+                0 => Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"{\"choices\":")),
+                    (1, broken_rx, signal),
+                )),
+                1 => {
+                    signal.notify_one();
+                    let _ = broken_rx?.await;
+                    Some((
+                        Err(std::io::Error::other("prefill body interrupted")),
+                        (2, None, signal),
+                    ))
+                }
+                _ => None,
+            }
+        },
+    );
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(body))
+        .unwrap();
+    (response, flushed, broken)
+}
+
 /// A 200 means P finished and its KV waits for D's pull: a body-read error
 /// after it does not fail the request.
 #[tokio::test]
@@ -1209,16 +1247,12 @@ async fn vllm_prefill_body_read_error_after_success_keeps_decode() {
     let task = dispatch(DispatchKind::Vllm, &p, &d, false);
     p.wait_entered().await;
     d.wait_entered().await;
-    let (response, tx) = stream_response(StatusCode::OK);
+    let (response, flushed, broken) = response_broken_after_headers();
     p.respond(response);
-    // Headers and a first chunk arrive, then the body breaks. Without the pause
-    // the server may reset the connection before it sends the headers, which is
-    // a transport error, not a body-read error.
-    tx.send(Ok(Bytes::from_static(b"{\"choices\":"))).unwrap();
-    sleep(Duration::from_millis(200)).await;
-    tx.send(Err(std::io::Error::other("prefill body interrupted")))
-        .unwrap();
-    drop(tx);
+    timeout(Duration::from_secs(5), flushed.notified())
+        .await
+        .expect("P's headers were not sent");
+    broken.send(()).unwrap();
     wait_load(&p.worker, 0).await;
     d.respond(axum::Json(json!({"choices": []})).into_response());
     let response = result(task).await;

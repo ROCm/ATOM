@@ -427,11 +427,119 @@ struct PrefillEnd {
 }
 
 /// Cancel prefill on dispatch errors; successful streams can detach its drain.
-struct PrefillTask(Option<tokio::task::JoinHandle<()>>);
+/// A failed prefill leg and the client response it maps to: the one place
+/// that turns a prefill transport error or error status into a response.
+#[derive(Debug)]
+struct PrefillError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl PrefillError {
+    /// P could not be reached or did not answer.
+    fn transport(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code: "prefill_server_error",
+            message: format!("Prefill server error: {error}"),
+        }
+    }
+
+    /// P answered with an error status: its status and body reach the client.
+    /// Reading the body also records the worker's outcome.
+    async fn from_response(response: WorkerResponse) -> Self {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "Unknown prefill error".to_string());
+        Self {
+            status,
+            code: "prefill_error",
+            message: format!("Prefill server error ({status}): {body}"),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        error::create_error(self.status, self.code, self.message)
+    }
+
+    /// The SSE frame that ends a stream whose headers were already sent.
+    fn sse_event(&self) -> bytes::Bytes {
+        error::sse_error_event(self.status, self.code, &self.message)
+    }
+}
+
+/// A prefill leg running beside its decode: the spawned task and the failure
+/// it reports. A successful P reports nothing, so it never interrupts D.
+struct PrefillTask {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    failed: futures_util::future::Fuse<tokio::sync::oneshot::Receiver<PrefillError>>,
+}
 
 impl PrefillTask {
+    /// Spawns `work`, which ends in P's failure or success. An explicit
+    /// cancellation of the reservation aborts it; dropping the reservation
+    /// does not, since an HTTP prefill may still be draining after decode ends.
+    fn spawn(
+        work: impl std::future::Future<Output = Result<(), PrefillError>> + Send + 'static,
+        mut canceled: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        let (failed_tx, failed) = tokio::sync::oneshot::channel();
+        let work = crate::observability::route_trace::carry(async move {
+            if let Err(error) = work.await {
+                let _ = failed_tx.send(error);
+            }
+        });
+        let handle = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = async {
+                    if canceled.wait_for(|value| *value).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
+                _ = work => {},
+            }
+        });
+        Self {
+            handle: Some(handle),
+            failed: futures_util::FutureExt::fuse(failed),
+        }
+    }
+
+    /// Runs `fut` unless P fails first.
+    async fn race<T>(
+        &mut self,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, PrefillError> {
+        tokio::select! {
+            biased;
+            Ok(error) = &mut self.failed => Err(error),
+            value = fut => Ok(value),
+        }
+    }
+
+    /// Lets P finish on its own (an HTTP prefill may still be draining) and
+    /// returns its failure, which never resolves if P succeeds.
+    fn detach(mut self) -> impl std::future::Future<Output = PrefillError> + Send + 'static {
+        self.handle.take();
+        let failed = std::mem::replace(&mut self.failed, futures_util::future::Fuse::terminated());
+        async move {
+            match failed.await {
+                Ok(error) => error,
+                Err(_) => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Waits briefly for P's drain, then drops (and aborts) the task.
     async fn finish(mut self) {
-        match tokio::time::timeout(Duration::from_secs(5), self.0.as_mut().unwrap()).await {
+        let Some(handle) = self.handle.as_mut() else {
+            return;
+        };
+        match tokio::time::timeout(Duration::from_secs(5), handle).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(%error, "prefill task failed"),
             Err(_) => warn!("prefill response drain timed out; canceling task"),
@@ -439,18 +547,34 @@ impl PrefillTask {
     }
 }
 
-impl PrefillTask {
-    fn detach(mut self) {
-        self.0.take();
-    }
-}
-
 impl Drop for PrefillTask {
     fn drop(&mut self) {
-        if let Some(task) = &self.0 {
+        if let Some(task) = &self.handle {
             task.abort();
         }
     }
+}
+
+/// `stream`, ended with P's error frame as soon as `failure` resolves; D's
+/// stream is dropped then, including while it is waiting for KV.
+fn abort_stream_on<E: Send + 'static>(
+    stream: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    failure: impl std::future::Future<Output = PrefillError> + Send + 'static,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send {
+    futures_util::stream::unfold(
+        (Some(stream.boxed()), Box::pin(failure)),
+        |(stream, mut failure)| async move {
+            let mut stream = stream?;
+            tokio::select! {
+                biased;
+                error = &mut failure => {
+                    drop(stream);
+                    Some((Ok(error.sse_event()), (None, failure)))
+                }
+                chunk = stream.next() => chunk.map(|chunk| (chunk, (Some(stream), failure))),
+            }
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -1192,84 +1316,42 @@ impl PDRouter {
         let prefill_router = self.clone();
         let prefill_headers = headers.cloned();
         let correlation_for_log = correlation_id.unwrap_or_else(|| "unknown".to_string());
-        let mut canceled = placement.canceled.subscribe();
-        // A failed prefill (its status and P's body, or a transport error)
-        // ends D: D would otherwise wait for KV that never comes.
-        let (failure_tx, failure_rx) = tokio::sync::oneshot::channel();
-        let mut prefill_failure = Box::pin(async move {
-            match failure_rx.await {
-                Ok(error) => error,
-                // Successful P completion must not interrupt D or its response body.
-                Err(_) => std::future::pending::<(StatusCode, &'static str, String)>().await,
-            }
-        });
+        // A failed prefill (its status and P's body, or a transport error) ends
+        // D: D would otherwise wait for KV that never comes.
         let work = async move {
             let _prefill_guard = prefill_guard;
-            match prefill_router
+            let res = prefill_router
                 .send_worker(prefill_post, prefill_worker, prefill_headers.as_ref())
                 .await
-            {
-                Ok(res) => {
-                    let status = res.status();
-                    if status.is_success() {
-                        debug!(
-                            "vLLM prefill {} request_id={} status={}",
-                            prefill_url_for_log, correlation_for_log, status
-                        );
-                    } else {
-                        // Read P's body, as handle_prefill_error_response does: it
-                        // reaches the client and records the worker's outcome.
-                        let body = res
-                            .text()
-                            .await
-                            .unwrap_or_else(|_| "Unknown prefill error".to_string());
-                        warn!(
-                            "vLLM prefill {} request_id={} returned non-success status={} body={}",
-                            prefill_url_for_log, correlation_for_log, status, body
-                        );
-                        let status = StatusCode::from_u16(status.as_u16())
-                            .unwrap_or(StatusCode::BAD_GATEWAY);
-                        let _ = failure_tx.send((
-                            status,
-                            "prefill_error",
-                            format!("Prefill server error ({status}): {body}"),
-                        ));
-                        return;
-                    }
-                    // Drain body so the connection can be reused. A 200 means P
-                    // finished (`max_tokens=1`) and its KV waits for D's pull, so a
-                    // body-read error here does not fail the request.
-                    if let Err(error) = res.drain().await {
-                        warn!(%error, "failed to drain prefill response");
-                    }
-                }
-                Err(e) => {
+                .map_err(|e| {
                     error!(
                         "vLLM prefill {} request_id={} failed: {}",
                         prefill_url_for_log, correlation_for_log, e
                     );
-                    let _ = failure_tx.send((
-                        StatusCode::BAD_GATEWAY,
-                        "prefill_server_error",
-                        format!("Prefill server error: {e}"),
-                    ));
-                }
+                    PrefillError::transport(e)
+                })?;
+            let status = res.status();
+            if !status.is_success() {
+                let failure = PrefillError::from_response(res).await;
+                warn!(
+                    "vLLM prefill {} request_id={} returned status={}: {}",
+                    prefill_url_for_log, correlation_for_log, status, failure.message
+                );
+                return Err(failure);
             }
+            debug!(
+                "vLLM prefill {} request_id={} status={}",
+                prefill_url_for_log, correlation_for_log, status
+            );
+            // Drain body so the connection can be reused. A 200 means P finished
+            // (`max_tokens=1`) and its KV waits for D's pull, so a body-read
+            // error here does not fail the request.
+            if let Err(error) = res.drain().await {
+                warn!(%error, "failed to drain prefill response");
+            }
+            Ok(())
         };
-        let work = crate::observability::route_trace::carry(work);
-        let prefill_task = PrefillTask(Some(tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = async {
-                    if canceled.wait_for(|value| *value).await.is_err() {
-                        // Dropping a reservation is not explicit cancellation:
-                        // an HTTP prefill may still be draining after decode ends.
-                        std::future::pending::<()>().await;
-                    }
-                } => {},
-                _ = work => {},
-            }
-        })));
+        let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe());
 
         // D request: client sees the streamed (or buffered) response from D.
         let decode_post = match self
@@ -1286,12 +1368,12 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
-        let decode_result = tokio::select! {
-            biased;
-            (status, code, message) = &mut prefill_failure => {
-                return error::create_error(status, code, message);
-            }
-            result = self.send_worker(decode_post, decode.clone(), headers) => result,
+        let decode_result = match prefill_task
+            .race(self.send_worker(decode_post, decode.clone(), headers))
+            .await
+        {
+            Ok(result) => result,
+            Err(failure) => return failure.into_response(),
         };
         events::RequestReceivedEvent {}.emit();
 
@@ -1312,9 +1394,7 @@ impl PDRouter {
             }
         };
 
-        let status = StatusCode::from_u16(res.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
+        let status = res.status();
         if !status.is_success() {
             error!(
                 "vLLM decode {} returned error status={}",
@@ -1326,28 +1406,12 @@ impl PDRouter {
                 .await;
         }
 
+        let response_headers = header_utils::preserve_response_headers(res.headers());
         if context.is_stream {
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-            let stream = futures_util::stream::unfold(
-                (Some(res.bytes_stream().boxed()), prefill_failure),
-                |(stream, mut failure)| async move {
-                    let mut stream = stream?;
-                    tokio::select! {
-                        biased;
-                        (status, code, message) = &mut failure => {
-                            // Drop D immediately, including while it is waiting for KV.
-                            drop(stream);
-                            let payload = json!(error::payload(status, code, &message));
-                            let chunk = bytes::Bytes::from(format!("data: {payload}\n\ndata: [DONE]\n\n"));
-                            Some((Ok(chunk), (None, failure)))
-                        }
-                        chunk = stream.next() => {
-                            chunk.map(|chunk| (chunk, (Some(stream), failure)))
-                        }
-                    }
-                },
-            );
-            let response = self.create_streaming_response(
+            // P keeps draining on its own; its failure still ends D's stream.
+            // Execution leases can cancel P through the reservation's signal.
+            let stream = abort_stream_on(res.bytes_stream(), prefill_task.detach());
+            self.create_streaming_response(
                 stream,
                 status,
                 None,
@@ -1355,29 +1419,18 @@ impl PDRouter {
                 None,
                 Some(response_headers),
                 decode_guard,
-            );
-            // Preserve detached HTTP prefill draining. Execution leases can
-            // still cancel the task through the reservation's cancellation signal.
-            prefill_task.detach();
-            response
+            )
         } else {
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-            let body = tokio::select! {
-                biased;
-                (status, code, message) = &mut prefill_failure => {
-                    return error::create_error(status, code, message);
-                }
-                body = res.bytes() => body,
-            };
-            match body {
-                Ok(decode_body) => {
+            match prefill_task.race(res.bytes()).await {
+                Err(failure) => failure.into_response(),
+                Ok(Ok(decode_body)) => {
                     prefill_task.finish().await;
                     let mut response = Response::new(Body::from(decode_body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
                     response
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     error!("Failed to read vLLM decode response: {}", e);
                     error::internal_error("read_response_failed", "Failed to read response")
                 }
@@ -1565,32 +1618,20 @@ impl PDRouter {
                     request_id,
                     e
                 );
-                error::bad_gateway(
-                    "prefill_server_error",
-                    format!("Prefill server error: {}", e),
-                )
+                PrefillError::transport(e).into_response()
             })?;
 
         let prefill_status = prefill_resp.status();
         if !prefill_status.is_success() {
-            let body_text = prefill_resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<unreadable>".to_string());
+            let failure = PrefillError::from_response(prefill_resp).await;
             error!(
-                "ATOM prefill {} request_id={} status={} body={}",
+                "ATOM prefill {} request_id={} status={}: {}",
                 prefill.url(),
                 request_id,
                 prefill_status,
-                body_text
+                failure.message
             );
-            let code = StatusCode::from_u16(prefill_status.as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return Err(error::create_error(
-                code,
-                "prefill_error",
-                format!("Prefill server error ({}): {}", prefill_status, body_text),
-            ));
+            return Err(failure.into_response());
         }
 
         let (prefill_body, prefill_end) = if Self::is_ndjson_early_handoff(prefill_resp.headers()) {
@@ -2054,13 +2095,9 @@ impl PDRouter {
                 let response = self
                     .send_prefill(p, &placement, headers)
                     .await
-                    .map_err(|e| error::bad_gateway("prefill_server_error", e.to_string()))?;
+                    .map_err(|e| PrefillError::transport(e).into_response())?;
                 if !response.status().is_success() {
-                    return Err(error::create_error(
-                        response.status(),
-                        "prefill_error",
-                        "Chunked prefill failed",
-                    ));
+                    return Err(PrefillError::from_response(response).await.into_response());
                 }
                 response
                     .drain()
@@ -2483,20 +2520,12 @@ impl PDRouter {
         response: WorkerResponse,
         prefill_url: &str,
     ) -> Response {
-        let status = response.status();
-        let error_msg = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown prefill error".to_string());
+        let failure = PrefillError::from_response(response).await;
         error!(
-            "Prefill server returned error status prefill_url={} status={} body={}",
-            prefill_url, status, error_msg
+            "Prefill server returned error status prefill_url={} status={}: {}",
+            prefill_url, failure.status, failure.message
         );
-        error::create_error(
-            status,
-            "prefill_error",
-            format!("Prefill server error ({}): {}", status, error_msg),
-        )
+        failure.into_response()
     }
 
     // Helper to process prefill response and extract body if needed for logprobs
@@ -2517,18 +2546,11 @@ impl PDRouter {
                 );
 
                 // Return error immediately - don't wait for decode to timeout
-                return Err(error::bad_gateway(
-                    "prefill_server_error",
-                    format!(
-                        "Prefill server error: {}. This will cause decode timeout.",
-                        e
-                    ),
-                ));
+                return Err(PrefillError::transport(e).into_response());
             }
         };
 
-        let prefill_status = StatusCode::from_u16(prefill_response.status().as_u16())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let prefill_status = prefill_response.status();
 
         // Check if prefill succeeded
         if !prefill_status.is_success() {
