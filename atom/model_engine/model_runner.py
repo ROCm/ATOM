@@ -5234,7 +5234,7 @@ class ModelRunner:
             # and to capture again (`fail` would need the owner rebuilt).
             try:
                 self.h2d_owner.abort()
-            except BaseException:
+            except Exception:  # noqa: BLE001 - the owner is then failed, as it was
                 self.h2d_owner.fail()
             raise
         return built
