@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextlib
 import logging
+import threading
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -120,7 +122,37 @@ from atom.utils.forward_context import get_forward_context, pass_scheduled_token
 from atom.utils.tbo.ubatch_splitting import NUM_TBO_UBATCHES
 from atom.utils.tbo.ubatching import tbo_enabled, tbo_on_comm
 
+try:  # aiter with the router GEMM + top-k in one launch (ROCm/aiter#8431)
+    from aiter.ops.flydsl.moe_front_gfx1250 import (
+        flydsl_moe_router_topk,
+        flydsl_moe_router_topk_supported,
+    )
+except ImportError:  # older aiter: the router GEMM and the top-k stay separate
+    flydsl_moe_router_topk = flydsl_moe_router_topk_supported = None
+
 logger = logging.getLogger("atom")
+
+_AFTER_ROUTER_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def moe_after_router_hook(fn: Callable[[], None]):
+    """Run `fn` once, right after the router launch of the routed MoE called
+    inside the block (`forward_impl_fused_router`; eager callers only, e.g.
+    the dual-stream op). A caller that sees `fn` not run runs it itself."""
+    prev = getattr(_AFTER_ROUTER_TLS, "fn", None)
+    _AFTER_ROUTER_TLS.fn = fn
+    try:
+        yield
+    finally:
+        _AFTER_ROUTER_TLS.fn = prev
+
+
+def _run_after_router_hook() -> None:
+    fn = getattr(_AFTER_ROUTER_TLS, "fn", None)
+    if fn is not None:
+        _AFTER_ROUTER_TLS.fn = None
+        fn()
 
 
 class MoEActivationQuant(Enum):
@@ -3734,6 +3766,25 @@ moe_forward_op = direct_register_custom_op(
 )
 
 
+def moe_forward_fused_router(
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    atom_config = get_current_atom_config()
+    self = atom_config.compilation_config.static_forward_context[layer_name]
+    return self.forward_impl_fused_router(hidden_states, gate_weight)
+
+
+moe_forward_fused_router_op = direct_register_custom_op(
+    op_name="moe_forward_fused_router",
+    op_func=moe_forward_fused_router,
+    mutates_args=["hidden_states"],
+    fake_impl=moe_forward_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 @FusedMoEDecoratorForPluginMode
 class FusedMoE(torch.nn.Module):
     """FusedMoE layer for MoE models.
@@ -5697,6 +5748,59 @@ class FusedMoE(torch.nn.Module):
             self.layer_name,
         )
 
+    def supports_fused_router(self) -> bool:
+        """Whether `forward_fused_router` may stand in for `forward(x, gate(x))`
+        with an unquantized gate: aiter has the fused router, and this layer
+        routes with the plain biased-sigmoid top-k it reproduces (no grouped,
+        custom or fused-shared routing, no fake-EPLB logits).
+        `flydsl_moe_router_topk_supported` then decides per call."""
+        return (
+            flydsl_moe_router_topk is not None
+            and self.scoring_func == "sigmoid"
+            and not self.use_grouped_topk
+            and self.custom_routing_function is None
+            and self.num_fused_shared_experts == 0
+            and self.balance_router_logits is None
+        )
+
+    def forward_fused_router(
+        self, hidden_states: torch.Tensor, gate_weight: torch.Tensor
+    ) -> torch.Tensor:
+        """`forward(hidden_states, tgemm.mm(hidden_states, gate_weight))`, the
+        router GEMM and the top-k in one aiter launch where aiter takes the
+        call (`supports_fused_router` must hold)."""
+        return moe_forward_fused_router_op(hidden_states, gate_weight, self.layer_name)
+
+    def forward_impl_fused_router(
+        self, hidden_states: torch.Tensor, gate_weight: torch.Tensor
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        # The routing `select_experts` runs for this layer, as `topk_gating`'s
+        # arguments (no routed scale: it is applied outside the MoE).
+        args = (
+            hidden_states,
+            gate_weight,
+            self.top_k,
+            self.e_score_correction_bias,
+            self.renormalize,
+            1.0,
+            self.scoring_func,
+        )
+        num_valid_rows = pass_scheduled_tokens_gpu(rows)
+        if (
+            (self.sp_mega_moe is None or not self.sp_mega_moe.runs(rows))
+            and get_dp_group().world_size == 1
+            and flydsl_moe_router_topk_supported(*args, num_valid_rows=num_valid_rows)
+        ):
+            routing = flydsl_moe_router_topk(*args, num_valid_rows=num_valid_rows)
+            _run_after_router_hook()
+            return self.forward_impl(hidden_states, None, routing=routing)
+        from aiter.tuned_gemm import tgemm
+
+        router_logits = tgemm.mm(hidden_states, gate_weight, None, otype=dtypes.bf16)
+        _run_after_router_hook()
+        return self.forward_impl(hidden_states, router_logits)
+
     def combine_accepts_shared(self, rows: int) -> bool:
         """Whether this layer's routed combine adds a shared-expert output
         (`forward_maybe_comm_fused`'s ``shared_ready``) on a `rows`-row step:
@@ -5955,11 +6059,15 @@ class FusedMoE(torch.nn.Module):
     def forward_impl(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        routing: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
-        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
+        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`.
+        `routing`: the `(topk_weights, topk_ids)` `select_experts` would return,
+        already computed (`forward_impl_fused_router`, which hands it only to
+        the local path below: no SP MegaMoE, DP 1)."""
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
@@ -5979,9 +6087,11 @@ class FusedMoE(torch.nn.Module):
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
         # forward_impl_graph. Dropped again below.
-        topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
-        )
+        if routing is None:
+            routing = self.quant_method.select_experts(
+                self, hidden_states, router_logits
+            )
+        topk_weights, topk_ids = routing
         dp_repeat = self.moe_parallel_config.dp_logical_ratio
         local_rows = hidden_states.shape[0]
         if dp_repeat > 1:
