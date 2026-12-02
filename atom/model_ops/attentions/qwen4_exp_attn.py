@@ -143,6 +143,24 @@ class Qwen4ExpPLEMetadata:
     checkpoint_targets: dict | None = None
 
 
+def attach_ple_checkpoints(attn_metadata, *, has_ple: bool) -> None:
+    """Attach every published GDN checkpoint to its required PLE window write.
+
+    Native and RTP metadata must enforce the same handoff: a checkpoint
+    published without the model's PLE windows is findable but incorrect.
+    """
+    gdn = attn_metadata.gdn_metadata
+    targets = None if gdn is None else gdn.ssm_checkpoints
+    if targets is None or not has_ple:
+        return
+    if attn_metadata.ple_metadata is None:
+        raise RuntimeError(
+            "GDN state checkpoints reserved on a step without PLE metadata; "
+            "nothing would write their PLE windows"
+        )
+    attn_metadata.ple_metadata.checkpoint_targets = targets
+
+
 class Qwen4ExpBackend(GDNAttentionBackend):
     @staticmethod
     def validate_config(config) -> None:
@@ -755,24 +773,7 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         )
 
     def _attach_ple_checkpoints(self, attn_metadata) -> None:
-        """Have the PLE layer write the windows of the step's state checkpoints.
-
-        The GDN layers write conv and SSM state for every target in
-        `ssm_checkpoints`, interior or at a row's end; each of those slots is
-        published after the forward, so it must hold the PLE windows of the
-        same position too. Raises when there is no PLE metadata to carry them:
-        a checkpoint published without them is findable and wrong.
-        """
-        gdn = attn_metadata.gdn_metadata
-        targets = None if gdn is None else gdn.ssm_checkpoints
-        if targets is None or not self._ple_planes:
-            return
-        if attn_metadata.ple_metadata is None:
-            raise RuntimeError(
-                "GDN state checkpoints reserved on a step without PLE metadata; "
-                "nothing would write their PLE windows"
-            )
-        attn_metadata.ple_metadata.checkpoint_targets = targets
+        attach_ple_checkpoints(attn_metadata, has_ple=bool(self._ple_planes))
 
     @staticmethod
     def _prefill_runs_qsa(batch) -> bool:

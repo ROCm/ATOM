@@ -225,3 +225,117 @@ def test_the_ple_layer_writes_the_windows_of_the_step_checkpoints(
     metadata.num_accepted_tokens = torch.ones(1)
     with pytest.raises(RuntimeError, match="speculative step"):
         layer.forward_with_state(hidden, ids, metadata)
+
+
+@pytest.mark.parametrize("checkpoints", [False, True])
+@pytest.mark.parametrize("has_ple", [False, True])
+@pytest.mark.parametrize("ple_metadata", [False, True])
+def test_rtp_bind_hands_checkpoints_to_ple_or_rejects_missing_windows(
+    monkeypatch, qwen_modules, checkpoints, has_ple, ple_metadata
+):
+    """Execute RTP's actual bind method without importing its optional runtime.
+
+    The CPU stand-ins cover unrelated QSA/cache operations. The source method
+    and shared handoff are real: deleting RTP's attach call breaks this test.
+    """
+    import ast
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "atom/plugin/rtpllm/utils/qwen4_exp_context.py"
+    )
+    module = ast.parse(source.read_text())
+    context = next(
+        node
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == "RTPQwen4ExpContext"
+    )
+    bind = next(
+        node
+        for node in context.body
+        if isinstance(node, ast.FunctionDef) and node.name == "bind"
+    )
+    context.bases = [ast.Name(id="BaseContext", ctx=ast.Load())]
+    context.body = [bind]
+    isolated = ast.parse("from __future__ import annotations")
+    isolated.body.append(context)
+    ast.fix_missing_locations(isolated)
+
+    class BaseContext:
+        @classmethod
+        @contextmanager
+        def bind(cls, **kwargs):
+            yield
+
+    class QSA:
+        indexer = SimpleNamespace(compress_ratio=4)
+
+    targets = {"rows": torch.tensor([0]), "slots": torch.tensor([5])}
+    gdn = SimpleNamespace(num_prefills=1, ssm_checkpoints=None)
+    ple = SimpleNamespace(checkpoint_targets=None) if ple_metadata else None
+    metadata = SimpleNamespace(
+        gdn_metadata=gdn,
+        plugin_metadata=SimpleNamespace(rtp_cu_seqlens_q=torch.tensor([0, 1])),
+        context_lens=torch.tensor([1]),
+        max_seqlen_k=1,
+    )
+    namespace = {
+        "BaseContext": BaseContext,
+        "contextmanager": contextmanager,
+        "torch": torch,
+        "get_forward_context": lambda: SimpleNamespace(
+            attn_metadata=metadata, kv_cache_data=None
+        ),
+        "Qwen4ExpAttention": QSA,
+        "Qwen4ExpQSAMetadata": qwen_modules.attn.Qwen4ExpQSAMetadata,
+        "qsa_compressed_slots": lambda slots, logical, ratio, compressed: compressed.fill_(
+            -1
+        ),
+        "attach_ple_checkpoints": qwen_modules.attn.attach_ple_checkpoints,
+    }
+    # This executes trusted repository code, isolated from the optional RTP runtime.
+    exec(compile(isolated, str(source), "exec"), namespace)  # noqa: S102
+    cls = namespace["RTPQwen4ExpContext"]
+    cls._prefill_state_checkpoints = lambda *args: targets if checkpoints else None
+    cls._configure_gdn_backends = lambda *args: None
+    cls._bind_qsa_caches = lambda *args: None
+    cls._resolve_qsa_block_table = lambda *args: torch.tensor([[0]])
+    cls._build_slot_mapping = lambda **kwargs: torch.tensor([0])
+    cls._build_batch_id_per_q_token = lambda **kwargs: torch.tensor([0])
+    cls._ple_metadata = lambda *args: ple
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    runtime = SimpleNamespace(
+        _rtp_model_config=SimpleNamespace(atom_qwen4_exp_prefix_cache_enabled=True),
+        kv_cache=SimpleNamespace(
+            get_seq_size_per_block=lambda tag: 64,
+            get_kernel_seq_size_per_block=lambda tag: 64,
+        ),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(linear_conv_kernel_dim=4),
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(ple=object() if has_ple else None)]
+        ),
+    )
+    inputs = SimpleNamespace(
+        attention_inputs=None, attention_inputs_by_tag={"full": object()}
+    )
+    bound = cls.bind(
+        model=model,
+        runtime=runtime,
+        inputs=inputs,
+        positions=torch.tensor([0]),
+        layer_maps=({}, {0: QSA()}),
+    )
+    if checkpoints and has_ple and not ple_metadata:
+        with pytest.raises(RuntimeError, match="without PLE metadata"), bound:
+            pytest.fail("RTP published checkpoints without their required PLE windows")
+    else:
+        with bound:
+            if ple is not None:
+                assert ple.checkpoint_targets is (
+                    targets if checkpoints and has_ple else None
+                )
+    assert gdn.ssm_checkpoints is (targets if checkpoints else None)

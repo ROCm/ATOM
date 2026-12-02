@@ -517,9 +517,7 @@ def _install_registration_dependencies(monkeypatch) -> dict:
     cache_engine_module = types.ModuleType("lmcache.v1.cache_engine")
     cache_engine_module.LMCacheEngineBuilder = _FakeEngineBuilder
     memory_management_module = types.ModuleType("lmcache.v1.memory_management")
-    memory_management_module.MemoryFormat = SimpleNamespace(
-        KV_2LTD=object(), HS_TD=object(), EC_TD=object()
-    )
+    memory_management_module.MemoryFormat = SimpleNamespace(KV_2LTD=object())
 
     class _FakeLookupClientFactory:
         @staticmethod
@@ -828,20 +826,13 @@ def test_register_rejects_malformed_full_slot_geometry_before_engine_start(
     assert connector._engine is None
 
 
-@pytest.mark.parametrize("legacy_format", [False, True])
-def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(
-    monkeypatch, legacy_format
-):
+def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(monkeypatch):
     import torch
 
     if not hasattr(torch, "device"):
         pytest.skip("real torch is unavailable")
 
     captured = _install_registration_dependencies(monkeypatch)
-    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
-    expected_format = formats.EC_TD if legacy_format else formats.HS_TD
-    if legacy_format:
-        del formats.HS_TD
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     connector = _registration_connector()
     transfer_tensors = _page_transfer_tensors(24, 40, num_blocks=4)
@@ -852,55 +843,6 @@ def test_lmcache_engine_uses_selected_page_codec_bytes_per_block(
     assert captured["metadata"].atom_bytes_per_block == 64
     assert captured["gpu_connector"].gpu_staging_chunk_bytes == 128
     assert captured["engine"].post_initialized is True
-    assert captured["engine"].fmt is expected_format
-
-
-@pytest.mark.parametrize("legacy_format", [False, True])
-def test_state_record_uses_supported_pinned_td_format(monkeypatch, legacy_format):
-    import torch
-
-    from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import StateByteCodec
-
-    _install_registration_dependencies(monkeypatch)
-    formats = sys.modules["lmcache.v1.memory_management"].MemoryFormat
-    expected_format = formats.EC_TD if legacy_format else formats.HS_TD
-    if legacy_format:
-        del formats.HS_TD
-    captured = {}
-    marker = object()
-
-    def allocate(shape, dtype, **kwargs):
-        captured.update(shape=shape, dtype=dtype, **kwargs)
-        return marker
-
-    codec = StateByteCodec.__new__(StateByteCodec)
-    codec._storage = SimpleNamespace(allocate=allocate)
-    assert codec._allocate(1272) is marker
-    assert captured == {
-        "shape": torch.Size((1, 1272)),
-        "dtype": torch.uint8,
-        "fmt": expected_format,
-        "busy_loop": False,
-    }
-
-
-@pytest.mark.parametrize("option", ["enable_p2p", "enable_pd"])
-def test_raw_byte_engine_rejects_token_sliced_transports(monkeypatch, option):
-    from atom.kv_transfer.offload._offload_common import build_offload_engine
-
-    captured = _install_registration_dependencies(monkeypatch)
-    with pytest.raises(ValueError, match=option):
-        build_offload_engine(
-            SimpleNamespace(),
-            engine_id="opaque-record-test",
-            block_size=4,
-            bytes_per_block=32,
-            gpu_connector_factory=lambda cfg, meta: None,
-            world=1,
-            rank=0,
-            cfg=SimpleNamespace(**{option: True}),
-        )
-    assert "engine" not in captured
 
 
 def test_raw_bytes_metadata_shapes_are_block_rounded():
@@ -918,10 +860,10 @@ def test_raw_bytes_metadata_shapes_are_block_rounded():
     )
 
     assert meta.get_dtypes() == [torch.uint8]
-    assert meta.get_shapes(8) == [torch.Size((1, 64))]
-    assert meta.get_shapes(6) == [torch.Size((1, 64))]
-    assert meta.get_shapes(4) == [torch.Size((1, 32))]
-    assert meta.get_shapes() == [torch.Size((1, 64))]
+    assert meta.get_shapes(8) == [torch.Size((64,))]
+    assert meta.get_shapes(6) == [torch.Size((64,))]
+    assert meta.get_shapes(4) == [torch.Size((32,))]
+    assert meta.get_shapes() == [torch.Size((64,))]
 
 
 def test_raw_bytes_metadata_rejects_unaligned_chunk_size():

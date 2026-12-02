@@ -358,19 +358,17 @@ class StateByteCodec:
         return None
 
     def _allocate(self, nbytes: int) -> Any:
-        from atom.kv_transfer.offload.metadata import raw_bytes_memory_format
+        from lmcache.v1.memory_management import MemoryFormat
 
-        # One indivisible state record, with its bytes on the trailing axis.
-        # The selected TD format uses pinned memory and makes get_num_tokens()
-        # (used by LocalCPU.clear) count this record, not bytes or prefix tokens.
-        # The byte codec flattens the tensor without changing its layout.
-        # `busy_loop=False` because this is a *store*: LMCache warns
+        # `fmt` is inert (shape/dtype force a flat blob); passed only because
+        # `MixedMemoryAllocator.allocate` rejects anything outside its tensor
+        # formats. `busy_loop=False` because this is a *store*: LMCache warns
         # busy_loop "should only be used for retrieve" (concurrent stores
         # deadlock), yet defaults it True -- under which a full pool spins
         # forever instead of returning the None this caller handles.
         return self._storage.allocate(
-            torch.Size([1, nbytes]),
+            torch.Size([nbytes]),
             torch.uint8,
-            fmt=raw_bytes_memory_format(),
+            fmt=MemoryFormat.KV_2LTD,
             busy_loop=False,
         )

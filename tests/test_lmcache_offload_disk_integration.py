@@ -17,10 +17,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     decode_checkpoint,
     encode_checkpoint,
 )
-from atom.kv_transfer.offload.metadata import (
-    ATOMRawBytesLMCacheMetadata,
-    raw_bytes_memory_format,
-)
+from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
 
 torch = pytest.importorskip(
     "torch",
@@ -32,6 +29,7 @@ _LMCACHE_AVAILABLE = importlib.util.find_spec("lmcache") is not None
 if _LMCACHE_AVAILABLE:
     from lmcache.v1.cache_engine import LMCacheEngineBuilder
     from lmcache.v1.config import LMCacheEngineConfig
+    from lmcache.v1.memory_management import MemoryFormat
     from lmcache.v1.metadata import LMCacheMetadata
 
 pytestmark = pytest.mark.skipif(
@@ -60,7 +58,7 @@ class _CPUBytesConnector:
                 .remainder(256)
                 .to(torch.uint8)
             )
-            memory_obj.tensor.reshape(-1).copy_(payload)
+            memory_obj.tensor.copy_(payload)
             self.expected.append(payload.clone())
 
     def batched_to_gpu(self, memory_objs, starts, ends, **kwargs) -> None:
@@ -68,7 +66,7 @@ class _CPUBytesConnector:
         self.retrieved = []
         for memory_obj in memory_objs:
             assert memory_obj.tensor is not None
-            self.retrieved.append(memory_obj.tensor.reshape(-1).detach().cpu().clone())
+            self.retrieved.append(memory_obj.tensor.detach().cpu().clone())
 
 
 def _wait_for_disk_chunks(
@@ -146,7 +144,7 @@ def test_lmcache_local_disk_round_trip_without_cpu_hot_cache(tmp_path: Path):
         lambda obj, source: obj,
     )
     try:
-        engine.fmt = raw_bytes_memory_format()
+        engine.fmt = MemoryFormat.KV_2LTD
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
@@ -216,7 +214,7 @@ def test_slot_sidecar_aos1_round_trip_through_real_lmcache_disk(tmp_path: Path):
     )
 
     try:
-        engine.fmt = raw_bytes_memory_format()
+        engine.fmt = MemoryFormat.KV_2LTD
         engine.post_init()
         assert engine.storage_manager is not None
         assert "LocalDiskBackend" in engine.storage_manager.list_backends()
