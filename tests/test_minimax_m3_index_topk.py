@@ -575,8 +575,8 @@ def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     [
         (m._AITER_MIN_PREFILL_WIDTH, False, False),
         (m._AITER_MIN_PREFILL_WIDTH + 252, False, False),
-        (m._AITER_MIN_WIDTH_WITH_EMIT, True, False),
         (640, True, True),
+        (m._AITER_MIN_WIDTH_WITH_EMIT, True, True),
     ],
 )
 def test_the_prefill_selectors_agree_where_the_dispatch_switches(
@@ -588,10 +588,10 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
     the Triton fallback -- the dispatch's only claim is that the cheaper one
     computes the same answer. Each gate is tested with the emission it governs:
     ``_AITER_MIN_PREFILL_WIDTH`` (512, and a ragged width past it) without
-    emission, and with emission both ``_AITER_MIN_WIDTH_WITH_EMIT`` (2048) on a
-    few rows and W640 on a chunk whose rows * width passes
-    ``_AITER_MIN_CELLS_PER_CU`` per CU (~6.6K rows on 256 CUs) -- an emitting
-    prefill below both stays on Triton, so comparing it there would be vacuous.
+    emission, and with emission W640 and W2048 on a chunk whose rows * width
+    just passes ``_AITER_MIN_CELLS_PER_CU`` per CU (~6.6K / ~2K rows on 256
+    CUs) -- an emitting prefill at or below that work stays on Triton at any
+    width, so comparing it there would be vacuous.
     Ragged prefixes, and the page-16 SHUFFLE emitted table
     (``pages_per_block=8``, ``block_page_stride=8`` -- the
     ``minimax_m3_index_topk`` defaults).
