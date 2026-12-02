@@ -79,14 +79,13 @@ def _step(requests, seed):
 
 
 def _run(conv_op, step, fused: bool):
+    # clone() copies whatever the layout (the conv state's [slots, width, lines]
+    # view keeps its lines-major storage); every run starts from the step's state
     mutated = {
         name: step[name].clone()
         for name in ("conv_state", "ckpt", "buf_k", "buf_u", "buf_g")
     }
-    # keep the conv state's channels-contiguous view through the clone
-    mutated["conv_state"] = (
-        step["conv_state"].transpose(1, 2).contiguous().transpose(1, 2)
-    )
+    assert mutated["conv_state"].stride() == step["conv_state"].stride()
     rows = step["x"].shape[0]
     out = step["x"].new_empty(rows, HEADS, DIM)
     gate = (step["f_a"].float() @ step["f_b"].float().T).to(BF16)
