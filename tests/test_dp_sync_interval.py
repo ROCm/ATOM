@@ -97,7 +97,6 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             _dp_group_hidden_work=False,
             _dp_round_heap=[],
             _dp_round_expired=set(),
-            output_queue=queue.Queue(),
             skew=skew.get(rank, 0.0),
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
@@ -185,6 +184,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             return True
 
         engine.pull_and_process_input_queue = pull
+        engine.output_queue = queue.Queue()  # where a failed dp_sync command answers
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue,
             push_metrics=lambda: None,
