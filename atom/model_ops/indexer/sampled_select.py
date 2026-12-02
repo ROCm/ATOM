@@ -23,11 +23,13 @@ try:
 except ImportError:  # an aiter without the sampled kernels
     top_k_per_row_prefill_sampled = topk_sampled_supports = None
 
-# The smallest band it takes: below either bound the one-block kernel was as
-# fast or faster (MI355X, k=2048, causal rows), and the sampled plan follows
-# the pitch, not where rows end.
-MIN_ROWS = 384
-MIN_WIDTH = 81920
+# The smallest band it takes (MI355X, k=2048, causal rows, aiter 479bba3b0):
+# from 320 rows over 64K columns up, the stable sampled select took 0.53-0.84x
+# of the one-block kernel's time; at 256 rows it was 0.92-1.04x up to 96K
+# columns. Narrower bands were not measured. The sampled plan follows the
+# pitch, not where rows end.
+MIN_ROWS = 320
+MIN_WIDTH = 65536
 
 # The stable emit needs aiter's `stable` sampled mode; an aiter without it
 # keeps the one-block kernel.

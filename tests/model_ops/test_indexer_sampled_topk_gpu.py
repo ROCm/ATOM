@@ -24,7 +24,12 @@ def _permute_scales(scale):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
 @pytest.mark.parametrize(
     "ctx,new,taken",
-    [(90112, 512, True), (90112, 256, False), (60000, 512, False)],
+    [
+        (90112, 512, True),
+        (65536, 320, True),
+        (90112, 256, False),
+        (60000, 512, False),
+    ],
 )
 def test_sampled_prefill_topk_keeps_the_one_block_ids(monkeypatch, ctx, new, taken):
     from aiter.jit.utils.chip_info import get_gfx
