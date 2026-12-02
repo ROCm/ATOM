@@ -129,4 +129,7 @@ def compile_cache_key() -> dict | None:
     _keyed = True
     if not _loaded and not _factors:
         return None
-    return {"loaded": dict(sorted(_loaded.items())), "factors": dict(sorted(_factors.items()))}
+    return {
+        "loaded": dict(sorted(_loaded.items())),
+        "factors": dict(sorted(_factors.items())),
+    }
