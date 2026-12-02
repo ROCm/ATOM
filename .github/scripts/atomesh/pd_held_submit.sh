@@ -124,8 +124,10 @@ held_release_lease() {
       return 0
     fi
     # gpool refuses while the GPUs still hold memory; the containers are gone,
-    # the driver frees the memory a little later.
-    sleep "${ATOMESH_HELD_RELEASE_RETRY_SECONDS:-20}"
+    # the driver frees the memory a little later. Waited for in the
+    # background: a cancel must not sit out the sleep (see held_on_signal).
+    sleep "${ATOMESH_HELD_RELEASE_RETRY_SECONDS:-20}" &
+    wait "$!" || true
   done
   echo "WARNING: could not release pool lease ${HELD_LEASE}; release it by hand: gpool release ${HELD_LEASE}" >&2
 }
@@ -176,6 +178,11 @@ held_stop_workers() {
   done
 }
 
+# bash runs a trap only between foreground commands, so whatever can take
+# seconds in the submitter (the lease queue, an ssh to a node, the release
+# retry) runs in the background and is waited for: `wait` returns at once on
+# a signal.
+#
 # A cancelled workflow gives the step about ten seconds before it kills its
 # process tree; stopping the workers over ssh and waiting for the GPU memory
 # to go takes longer, and a submitter killed halfway keeps the lease (run
@@ -219,7 +226,10 @@ held_submit() {
   held_acquire_lease || return $?
 
   for node in "${NODE_ARRAY[@]}"; do
-    ip="$("${HELD_SSH[@]}" "${node}" "ip route get 1.1.1.1 | awk '/src/ {print \$7; exit}'" 2>/dev/null)" || ip=""
+    "${HELD_SSH[@]}" "${node}" "ip route get 1.1.1.1 | awk '/src/ {print \$7; exit}'" \
+      > "${SLURM_STATUS_DIR}/held-address-${node}" 2>/dev/null &
+    wait "$!" || true
+    ip="$(cat "${SLURM_STATUS_DIR}/held-address-${node}" 2>/dev/null)"
     if [[ -z "${ip}" ]]; then
       echo "ERROR: cannot reach ${node} by ssh or resolve its address" >&2
       held_release_lease "not started: ${node} unreachable"
@@ -240,9 +250,13 @@ held_submit() {
 
   echo "=== held job ${JOB_ID}: GPU preflight on ${NODE_LIST} ==="
   for idx in "${!NODE_ARRAY[@]}"; do
-    "${HELD_SSH[@]}" "${NODE_ARRAY[$idx]}" \
-      "${remote}; SPUR_TASK_OFFSET=${idx} bash $(printf '%q' "${JOB_SCRIPT}") --spur-preflight" \
-      2>&1 | sed -u "s/^/[held:preflight:${idx}] /" || preflight_rc=$?
+    (
+      set -o pipefail
+      "${HELD_SSH[@]}" "${NODE_ARRAY[$idx]}" \
+        "${remote}; SPUR_TASK_OFFSET=${idx} bash $(printf '%q' "${JOB_SCRIPT}") --spur-preflight" \
+        2>&1 | sed -u "s/^/[held:preflight:${idx}] /"
+    ) &
+    wait "$!" || preflight_rc=$?
   done
   if [[ "${preflight_rc}" -ne 0 ]]; then
     echo "=== held job ${JOB_ID}: GPU preflight failed; busy: $(ls "${SLURM_STATUS_DIR}/gpu-busy" 2>/dev/null | paste -sd, -) ===" >&2
@@ -290,7 +304,8 @@ held_submit() {
     done
     if (( worker_rc != 0 && stopped == 0 && done_ranks < NUM_NODES )); then
       echo "=== held job ${JOB_ID}: a rank failed rc=${worker_rc}; stopping the others ===" >&2
-      held_stop_workers
+      held_stop_workers &
+      wait "$!" || true
       stopped=1
     fi
     if (( done_ranks < NUM_NODES )); then
