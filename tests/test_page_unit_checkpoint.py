@@ -155,7 +155,7 @@ def test_empty_batch_does_not_complete_a_queued_restore():
         enabled=True,
     )
     checkpoint_id, _ = ready(coordinator.store, 101)
-    assert coordinator.begin_restore(101, dst_slot=4)
+    assert coordinator.begin_restore(101, _seq(4))
 
     coordinator.complete_previous_batch()
     assert coordinator.store.records[checkpoint_id].pin_count == 1
@@ -967,7 +967,7 @@ class TestRerankCheckpoints:
 
     @staticmethod
     def resume(c, seq, h):
-        assert c.begin_restore(h, seq.state_slot, seq)
+        assert c.begin_restore(h, seq)
         c.take_checkpoint_ops()
         c.complete_previous_batch()
 

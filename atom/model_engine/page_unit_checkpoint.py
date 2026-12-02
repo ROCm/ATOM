@@ -1360,11 +1360,10 @@ class PagedStateCheckpointCoordinator:
         """
         return self.store.restore_queued_for(dst_slot)
 
-    def begin_restore(self, h: int, dst_slot: int, seq: Sequence | None = None) -> bool:
-        if self.store.begin_restore(h, dst_slot) is None:
+    def begin_restore(self, h: int, seq: Sequence) -> bool:
+        if self.store.begin_restore(h, seq.state_slot) is None:
             return False
-        if seq is not None:
-            self._resumed_from[id(seq)] = h
+        self._resumed_from[id(seq)] = h
         predecessor = self.store.take_predecessor(h)
         if predecessor not in (-1, h) and self.store.demote(predecessor):
             self.checkpoints_demoted += 1

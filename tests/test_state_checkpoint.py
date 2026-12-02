@@ -80,7 +80,7 @@ def test_mixed_batch_carries_current_state_maintenance():
     operation = checkpoints.store.begin_store(33, src_slot=decode.state_slots[0])
     assert operation is not None
     checkpoints.store.complete_inflight()
-    assert checkpoints.begin_restore(33, dst_slot=decode.state_slots[0])
+    assert checkpoints.begin_restore(33, decode)
 
     batch, _ = sched.schedule()
     assert batch.is_mixed
@@ -1252,7 +1252,7 @@ class TestPagedCopyCheckpoint:
         seed = checkpoints.store.begin_store(33, src_slot=0)
         assert seed is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=2)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=2))
         publisher = stateful_seq(list(range(BLOCK)))
         publisher.state_slot = 1
         checkpoints.checkpoint(publisher, boundary_blocks=1, h=13)
@@ -4301,7 +4301,7 @@ class TestTheCacheCannotStarveLiveKv:
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
         if pin:
-            assert checkpoints.begin_restore(33, dst_slot=1)
+            assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         assert bm.kv.num_free == 0, "the pool is meant to have nothing spare"
         return bm, checkpoints.store
 
@@ -4366,7 +4366,7 @@ class TestTheCacheCannotStarveLiveKv:
         checkpoints = scheduler.block_manager.paged_state_checkpoints
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=1)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         scheduler.block_manager.take_state_maintenance_ops()
         assert not checkpoints.store.has_available_units(1)
         assert (
