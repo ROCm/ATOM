@@ -87,7 +87,9 @@ impl AtomPairs {
     }
 
     /// One attempt on the planned pair (P by the rank mapping), each leg through `calls`. Both
-    /// loads are taken first, as `ReservedPair` takes them; P's ends when P completes.
+    /// loads are taken first, as `ReservedPair` takes them, P's with the `prefill_tokens`
+    /// the plan charges it: what a token-aware prefill policy (agentic) weighs the
+    /// next request against. P's ends when P completes.
     pub(crate) async fn dispatch(
         &self,
         calls: &AtomCalls,
@@ -95,11 +97,13 @@ impl AtomPairs {
         decode: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         tokenizer: &dyn Tokenizer,
+        prefill_tokens: usize,
     ) -> Result<TokenHandle, EngineError> {
         let started = Instant::now();
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, prefill.clone(), decode);
-        let prefill_load = WorkerLoadGuard::new(prefill.clone(), None);
+        let prefill_load =
+            WorkerLoadGuard::new(prefill.clone(), None).with_prefill_tokens(prefill_tokens);
         let decode_load = WorkerLoadGuard::new(decode.clone(), None);
         RequestPDSentEvent {
             prefill_url: prefill.url(),

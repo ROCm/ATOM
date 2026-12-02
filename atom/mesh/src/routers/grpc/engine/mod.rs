@@ -115,6 +115,7 @@ impl GrpcEngine {
                     decode,
                     payload,
                     tokenizer.as_ref(),
+                    placement.prefill_tokens(),
                 )
                 .await;
         }
