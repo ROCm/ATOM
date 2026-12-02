@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use futures::{Stream, StreamExt};
+use futures::{Future, Stream, StreamExt};
 use http::StatusCode;
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 use tracing::error;
 
 use super::request::generate_request;
@@ -23,7 +24,8 @@ use crate::atom_engine::grpc::{
 };
 use crate::config::types::AtomPdRankMappingPolicy;
 use crate::core::placement::backend::atom::{
-    apply_atom_pd_rank_mapping_policy, parse_atom_prefill_info, AtomAdapter, AtomPrefillInfo,
+    apply_atom_pd_rank_mapping_policy, offers_early_handoff, parse_atom_prefill_info, AtomAdapter,
+    AtomChunkedReceive, AtomPrefillInfo,
 };
 use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
@@ -52,6 +54,10 @@ pub(crate) struct AtomPairs {
     /// Per instance, held while its GetServerInfo is read, so concurrent first pairs of
     /// its ranks read it once; it keeps a failed read's error, and when.
     reading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Failed>>>>>,
+    /// Per decode instance (its base URL), what its GetServerInfo says about receiving
+    /// from a prefill that answered early, read on its first pair with such a prefill
+    /// and again once the worker it was read for has left.
+    decode_receive: Mutex<HashMap<String, ReadReceive>>,
     mapping: AtomPdRankMappingPolicy,
     workers: Arc<WorkerRegistry>,
 }
@@ -68,6 +74,10 @@ pub(crate) struct PairLoad {
 
 /// The worker a URL's info was read for, and its instance's base URL.
 type ReadFor = (Weak<dyn Worker>, String);
+
+/// The decode worker an instance's `chunked_receive` was read for, and what it said;
+/// None for one without a usable v1 answer, which keeps the relay.
+type ReadReceive = (Weak<dyn Worker>, Option<AtomChunkedReceive>);
 
 /// A failed GetServerInfo read: when, and the error each pair that waited for it gets.
 type Failed = (Instant, StatusCode, String);
@@ -91,6 +101,7 @@ impl AtomPairs {
             info: RwLock::new(Arc::new(info)),
             read_for: RwLock::new(read_for),
             reading: Mutex::default(),
+            decode_receive: Mutex::default(),
             mapping,
             workers,
         })
@@ -190,6 +201,9 @@ impl AtomPairs {
                     .chunked_transfer
                     .insert(base.clone(), template.clone());
             }
+            if info.early_handoff.contains(&base) {
+                learned.early_handoff.insert(base.clone());
+            }
         }
         let read_instance = !learned.tp_sizes.contains_key(&base);
         learn(&mut learned, prefill).await?;
@@ -219,15 +233,20 @@ impl AtomPairs {
                     .tp_sizes
                     .insert(rank.clone(), learned.tp_sizes[&base]);
                 if let Some(template) = learned.chunked_transfer.get(&base).cloned() {
-                    learned.chunked_transfer.insert(rank, template);
+                    learned.chunked_transfer.insert(rank.clone(), template);
+                }
+                if learned.early_handoff.contains(&base) {
+                    learned.early_handoff.insert(rank);
                 }
             }
         }
         for url in learned.tp_sizes.keys() {
             merged.chunked_transfer.remove(url);
+            merged.early_handoff.remove(url);
         }
         merged.tp_sizes.extend(learned.tp_sizes);
         merged.chunked_transfer.extend(learned.chunked_transfer);
+        merged.early_handoff.extend(learned.early_handoff);
         if read_instance {
             read_for.insert(base.clone(), (this.clone(), base.clone()));
         }
@@ -236,6 +255,9 @@ impl AtomPairs {
         merged
             .chunked_transfer
             .retain(|url, _| read_for.contains_key(url));
+        merged
+            .early_handoff
+            .retain(|url| read_for.contains_key(url));
         *info = Arc::new(merged);
         // The gates no first pair is waiting on.
         self.reading
@@ -272,14 +294,15 @@ impl AtomPairs {
             decode_url: decode.url(),
         }
         .emit();
-        let stream = self
+        let opened = self
             .run(calls, &prefill, decode, payload, tokenizer, prefill_load)
             .await
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
             })?;
         Ok(TokenHandle::new(DecodeStream {
-            stream,
+            stream: opened.stream,
+            prefill_end: opened.prefill_end,
             _load: decode_load,
             started,
         }))
@@ -293,8 +316,9 @@ impl AtomPairs {
         payload: &GenerationPayload,
         tokenizer: Option<&dyn Tokenizer>,
         prefill_load: WorkerLoadGuard,
-    ) -> Result<AtomStream, EngineError> {
-        let adapter = &self.adapter_for(prefill).await?;
+    ) -> Result<Opened, EngineError> {
+        let adapter = self.adapter_for(prefill).await?;
+        let adapter = &self.with_decode_receive(adapter, prefill, decode).await;
         let ctx = adapter
             .prepare_pair(prefill.as_ref(), decode.as_ref())
             .map_err(internal)?;
@@ -330,19 +354,98 @@ impl AtomPairs {
                 },
                 open_decode(calls, decode, &decode_client, decode_request),
             )?;
-            return Ok(stream);
+            return Ok(Opened::after_prefill(stream));
         }
-        let complete = run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
-        // P has completed; D's stream must not keep P loaded.
-        drop(prefill_load);
-        let kv = complete
-            .kv_transfer_params_json
-            .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
+        // P answers its handoff: at once when it took the early handoff asked of it,
+        // else with its Complete, when the prefill has ended.
+        let (kv, prefill_end) =
+            match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
+                PrefillAnswer::Early(kv, rest) => {
+                    (kv, Some(PrefillEnd::follow(rest, prefill_load)))
+                }
+                PrefillAnswer::Done(complete) => {
+                    // P has completed; D's stream must not keep P loaded.
+                    drop(prefill_load);
+                    (complete.kv_transfer_params_json, None)
+                }
+            };
+        let kv =
+            kv.ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
         let mut kv: Value = serde_json::from_str(&kv)
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
-        open_decode(calls, decode, &decode_client, decode_request).await
+        let Some(mut prefill_end) = prefill_end else {
+            let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
+            return Ok(Opened::after_prefill(stream));
+        };
+        // D receives while P still prefills. P failing first ends the pair with P's
+        // error; leaving here drops `prefill_end`, which hangs up on P.
+        let opening = open_decode(calls, decode, &decode_client, decode_request);
+        tokio::pin!(opening);
+        let stream = loop {
+            tokio::select! {
+                opened = &mut opening => break opened?,
+                failed = prefill_end.failed() => {
+                    if let Some(error) = failed {
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        Ok(Opened {
+            stream,
+            prefill_end: Some(prefill_end),
+        })
+    }
+
+    /// `adapter` with what `decode`'s instance says about receiving from a prefill that
+    /// answered early, when `prefill` offers to: the adapter asks P for an early handoff
+    /// only for a decode that accepts one. Never fails: a decode that cannot be read
+    /// keeps the relay.
+    async fn with_decode_receive(
+        &self,
+        adapter: AtomAdapter,
+        prefill: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+    ) -> AtomAdapter {
+        if !adapter.prefill_info.early_handoff.contains(prefill.url()) {
+            return adapter;
+        }
+        let base = base_url(decode);
+        let known = {
+            let cache = self.decode_receive.lock().unwrap();
+            cache.get(&base).and_then(|(read_for, receive)| {
+                let registered = read_for.upgrade().is_some_and(|w| {
+                    self.workers
+                        .get_by_url(w.url())
+                        .is_some_and(|r| Arc::ptr_eq(&r, &w))
+                });
+                registered.then(|| receive.clone())
+            })
+        };
+        let receive = match known {
+            Some(receive) => receive,
+            None => {
+                let receive = match kv_transfer_info(decode).await {
+                    Ok(data) => AtomChunkedReceive::from_kv_transfer_info(&data),
+                    Err(e) => {
+                        error!(decode = decode.url(), error = %e, "Cannot read the decode's chunked_receive; it keeps the relay");
+                        None
+                    }
+                };
+                let read = (Arc::downgrade(decode), receive.clone());
+                self.decode_receive.lock().unwrap().insert(base, read);
+                receive
+            }
+        };
+        let Some(receive) = receive else {
+            return adapter;
+        };
+        let mut info = AtomPrefillInfo::clone(&adapter.prefill_info);
+        info.decode_receive
+            .insert(decode.url().to_string(), receive);
+        AtomAdapter::new(Arc::new(info))
     }
 }
 
@@ -403,11 +506,17 @@ async fn learn(info: &mut AtomPrefillInfo, worker: &Arc<dyn Worker>) -> Result<(
         if let Some(template) = chunked {
             info.chunked_transfer.insert(base_url.clone(), template);
         }
+        if offers_early_handoff(&data) {
+            info.early_handoff.insert(base_url.clone());
+        }
     }
     let url = worker.url().to_string();
     info.tp_sizes.insert(url.clone(), info.tp_sizes[&base_url]);
     if let Some(template) = info.chunked_transfer.get(&base_url).cloned() {
-        info.chunked_transfer.insert(url, template);
+        info.chunked_transfer.insert(url.clone(), template);
+    }
+    if info.early_handoff.contains(&base_url) {
+        info.early_handoff.insert(url);
     }
     Ok(())
 }
@@ -445,14 +554,103 @@ fn take_view(request: &mut GenerateRequest, view: &Value) {
     }
 }
 
-/// P's call up to its Complete. Failures that are not ATOM's own GenerateError
-/// take the 502 ATOM's HTTP P/D router answers them with.
-async fn run_prefill(
+/// D's stream once it is open, and the rest of a prefill that answered early.
+struct Opened {
+    stream: AtomStream,
+    prefill_end: Option<PrefillEnd>,
+}
+
+impl Opened {
+    /// D's stream of a pair whose prefill has ended.
+    fn after_prefill(stream: AtomStream) -> Self {
+        Self {
+            stream,
+            prefill_end: None,
+        }
+    }
+}
+
+/// How a prefill answered its handoff.
+enum PrefillAnswer {
+    /// Early, before the prefill ended: its handoff (kv_transfer_params) and the rest
+    /// of its call, whose Complete or error says how the prefill ended.
+    Early(Option<String>, super::Responses),
+    /// With its Complete, the prefill ended.
+    Done(GenerateComplete),
+}
+
+/// The rest of an early-handoff prefill after its handoff: P's load, held until the
+/// prefill ends, and P's failure, if it fails. Dropping it hangs up on P, which
+/// aborts the prefill, unless the pair has completed (`detach`).
+struct PrefillEnd {
+    /// Ok(error) when the prefill failed; closed without one when it ended well.
+    failed: Option<oneshot::Receiver<EngineError>>,
+    following: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PrefillEnd {
+    fn follow(mut rest: super::Responses, load: WorkerLoadGuard) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let following = tokio::spawn(async move {
+            let _load = load;
+            if let Err(error) = prefill_complete(&mut rest).await {
+                let _ = tx.send(error);
+            }
+        });
+        Self {
+            failed: Some(rx),
+            following: Some(following),
+        }
+    }
+
+    /// Waits for the prefill's end: its error when it failed, None when it ended well.
+    /// Pending for ever once the end has been read.
+    async fn failed(&mut self) -> Option<EngineError> {
+        match self.failed.as_mut() {
+            Some(failed) => {
+                let ended = failed.await.ok();
+                self.failed = None;
+                ended
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The prefill's failure, if it has failed by now, as a stream polls for it.
+    fn poll_failed(&mut self, cx: &mut Context<'_>) -> Option<EngineError> {
+        let failed = self.failed.as_mut()?;
+        match Pin::new(failed).poll(cx) {
+            Poll::Pending => None,
+            Poll::Ready(ended) => {
+                self.failed = None;
+                ended.ok()
+            }
+        }
+    }
+
+    /// The pair has completed: P's call ends by itself, not hung up on.
+    fn detach(&mut self) {
+        self.following.take();
+    }
+}
+
+impl Drop for PrefillEnd {
+    fn drop(&mut self) {
+        if let Some(following) = &self.following {
+            following.abort();
+        }
+    }
+}
+
+/// P's call up to its handoff: an early one's chunk, or its Complete. Failures that
+/// are not ATOM's own GenerateError take the 502 ATOM's HTTP P/D router answers them
+/// with.
+async fn start_prefill(
     calls: &AtomCalls,
     prefill: &Arc<dyn Worker>,
     client: &AtomClient,
     request: GenerateRequest,
-) -> Result<GenerateComplete, EngineError> {
+) -> Result<PrefillAnswer, EngineError> {
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -460,6 +658,37 @@ async fn run_prefill(
             EngineError::Transport(s) => bad_gateway(format!("Prefill server error: {s}")),
             e => e,
         })?;
+    loop {
+        match stream.next().await {
+            Some(Ok(GenerateResponse { response })) => match response {
+                Some(Response::Complete(complete)) => return Ok(PrefillAnswer::Done(complete)),
+                Some(Response::Error(error)) => return Err(http_error(error)),
+                Some(Response::Chunk(chunk)) if chunk.kv_transfer_params_json.is_some() => {
+                    return Ok(PrefillAnswer::Early(chunk.kv_transfer_params_json, stream));
+                }
+                Some(Response::Chunk(_)) | None => {}
+            },
+            None => return Err(bad_gateway("Prefill stream ended without Complete".into())),
+            Some(Err(s)) => return Err(bad_gateway(format!("Prefill read error: {s}"))),
+        }
+    }
+}
+
+/// P's call up to its Complete.
+async fn run_prefill(
+    calls: &AtomCalls,
+    prefill: &Arc<dyn Worker>,
+    client: &AtomClient,
+    request: GenerateRequest,
+) -> Result<GenerateComplete, EngineError> {
+    match start_prefill(calls, prefill, client, request).await? {
+        PrefillAnswer::Done(complete) => Ok(complete),
+        PrefillAnswer::Early(_, mut rest) => prefill_complete(&mut rest).await,
+    }
+}
+
+/// The rest of P's call: its Complete, or how it failed.
+async fn prefill_complete(stream: &mut super::Responses) -> Result<GenerateComplete, EngineError> {
     loop {
         match stream.next().await {
             Some(Ok(GenerateResponse { response })) => match response {
@@ -511,6 +740,8 @@ fn internal(error: impl std::fmt::Display) -> EngineError {
 /// D's stream, holding D's load until the handle drops.
 struct DecodeStream {
     stream: AtomStream,
+    /// A prefill that answered early and may still run: its failure ends the stream.
+    prefill_end: Option<PrefillEnd>,
     _load: WorkerLoadGuard,
     /// When the pair began, so the TTFT a renderer measures includes P's part.
     started: Instant,
@@ -520,12 +751,20 @@ impl Stream for DecodeStream {
     type Item = Result<TokenChunk, EngineError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(error) = self.prefill_end.as_mut().and_then(|p| p.poll_failed(cx)) {
+            // Its drop hangs up on D, which waits for a KV that will not come.
+            self.prefill_end = None;
+            return Poll::Ready(Some(Err(error)));
+        }
         self.stream.poll_next_unpin(cx)
     }
 }
 
 impl TokenSource for DecodeStream {
     fn mark_completed(&mut self) {
+        if let Some(prefill_end) = self.prefill_end.as_mut() {
+            prefill_end.detach();
+        }
         self.stream.mark_completed();
     }
 
