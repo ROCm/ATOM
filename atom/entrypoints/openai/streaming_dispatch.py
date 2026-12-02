@@ -362,6 +362,16 @@ def enable_delta_reuse(
     return _DELTA_REUSE.enabled
 
 
+def call_soon_unless_closed(loop: AbstractEventLoop, callback, *args) -> None:
+    """`loop.call_soon_threadsafe(callback, *args)`, dropped once `loop` has closed: a
+    stopped gRPC server's loop, whose aborted seqs' last outputs no one reads."""
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
 def merge_chunk(into: dict, new: dict) -> None:
     """Fold ``new`` into the chunk already waiting. ``into`` is modified.
 
@@ -635,7 +645,7 @@ class StreamBatchDispatcher:
             by_loop.setdefault(item.loop, []).append(item)
 
         for loop, items in by_loop.items():
-            loop.call_soon_threadsafe(self._deliver, items)
+            call_soon_unless_closed(loop, self._deliver, items)
 
     def _deliver(self, items: list[_BufferedChunk]) -> None:
         """Run on the target event loop and hand a whole step to its collectors.

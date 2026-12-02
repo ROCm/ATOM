@@ -461,10 +461,21 @@ class EngineArgs:
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
             "'share_cache': with an offload tier every rank shares "
-            "(mooncake_store, lmcache_mp), route to the rank with the least "
-            "prefill left as the ranks report it, charging a request only what "
-            "it will compute (prompt minus the prefix any rank already put in "
-            "the tier); needs --enable_prefix_caching and "
+            "(mooncake_store, lmcache_mp) or a pool the ranks share "
+            "(umbp_pool), route by what the request will compute on each rank "
+            "(prompt minus the prefix any rank already put in the tier). When "
+            "the ranks load from a Mooncake Store (kv_role offload or kv_both, "
+            "alone or inside multi) on an aggregated (non-P/D) engine, pick "
+            "the rank where the request adds the least lockstep step time: "
+            "the rise of the busiest rank's reported prefill backlog by that "
+            "work, the rise of the widest rank's in-flight requests, and its "
+            "own wait (tier load and the prefill queued on that rank; costs "
+            "fitted on DeepSeek-V4.1-Flash with a "
+            "Mooncake Store). Otherwise (lmcache_mp, umbp_pool or another "
+            "tier alone, or a P/D prefill or decode engine) keep the backlog "
+            "rule: the least backlog plus that work plus ATOM_DP_LB_REQ_EQUIV "
+            "per in-flight request. Needs "
+            "--enable_prefix_caching and "
             "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
             "prefix unless that rank has a prefill backlog and another is "
@@ -802,7 +813,11 @@ class EngineArgs:
             "'adaptive' fires once the held requests' accumulated cost reaches "
             "the fixed prefill cost times the decode batch, fitted from measured "
             "step times; on DP=1, PP=1 it enables the delayer as a positive "
-            "interval does.",
+            "interval does. With a positive interval or 'adaptive', "
+            "ATOM_PREFILL_INITIAL_RAMP=1 (off by default) releases prefill while "
+            "every rank fills a chunk with fresh requests into free seq slots, "
+            "until a rank cannot or KV reaches the high watermark, and re-arms "
+            "once the group has no decode.",
         )
         parser.add_argument(
             "--mark-trace",

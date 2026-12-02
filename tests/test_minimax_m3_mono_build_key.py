@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Every K4 build parameter reaches FlyDSL's JIT cache key: a build that differs
 in any one field is compiled anew, not served another build's binary (the four TP
 ranks once all ran rank 3's kernel). Compile-only for gfx950, no GPU launch."""
@@ -70,6 +71,7 @@ def _entries(cache: pathlib.Path) -> set:
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     return tmp_path
 

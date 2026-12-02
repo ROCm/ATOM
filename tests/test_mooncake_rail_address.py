@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Keep matched-rail control addresses independent of the selected HCA."""
 
 import subprocess
@@ -6,8 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from aiter_stub import atom_without_aiter
 
 from atom.utils import mooncake_hca
+
+with atom_without_aiter() as load:
+    mc = load("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
 
 
 @pytest.mark.parametrize(
@@ -19,8 +25,6 @@ from atom.utils import mooncake_hca
 def test_matched_rail_rpc_uses_host_address_and_preserves_hca_selection(
     monkeypatch, netdev_ip, primary_device
 ):
-    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
-
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(mc, "get_tp_group", lambda: group)
     monkeypatch.setattr(mc, "get_dp_group", lambda: group)
