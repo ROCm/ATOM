@@ -200,6 +200,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             is_finished=lambda e=engine: not work(e.rank, e.tick),
             close_admission=lambda e=engine: e.admission.append("close"),
             open_admission=lambda e=engine: e.admission.append("open"),
+            has_running_decode=lambda: False,
             engine_stats=SimpleNamespace(
                 note_busy=lambda now: None,
                 note_idle=lambda now: None,

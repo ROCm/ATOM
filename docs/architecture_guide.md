@@ -152,7 +152,8 @@ is specific to one model, and a model that uses neither runs exactly as before.
   `prepare_model`): `tokenIDProcessor.prepare_input_ids` then builds the step
   from zero rejected / bonus counts and the runner takes the status
   (`take_deferred_spec_status`) right after the target's launch, where
-  `postprocess` needs it.
+  `postprocess` needs it. A prefill defers it the same way: it carries no
+  request over, so nothing before its launch reads the status.
 
 DeepSeek-V4.1's metadata builder also takes a model's decode round
 (`atom/model_engine/model_hooks.py`, `DecodeRound`, handed over by the model's
@@ -415,7 +416,7 @@ Each attention backend provides its own `prepare_mtp_decode()` implementation:
 | `atom/model_engine/model_runner.py` | `ModelRunner` per-GPU execution (model loading, CUDA graph capture, forward pass), `tokenIDProcessor` deferred output handling |
 | `atom/model_engine/model_hooks.py` | `DecodeRound`, the decode round a model's install may give DeepSeek-V4.1's metadata builder |
 | `atom/model_engine/dp_routing/prefix_spread.py` | `PrefixSpreadRouter`: the `--dp-load-balance prefix_spread` prefix index and placement rule `CoreManager` calls under its load-balancing lock |
-| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index, balanced on each rank's reported prefill backlog |
+| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index. Default: the backlog rule with `ATOM_DP_LB_REQ_EQUIV` (`SharedWorkPlacement`). With `--dp-share-cache-lockstep` and a loading Mooncake Store on an aggregated engine (`LOCKSTEP_TIERS`): the rank where a request adds the least lockstep step time (reported prefill backlog, in-flight requests, the request's own wait: tier load and the prefill queued on that rank; `LockstepCostPlacement`) |
 | `atom/model_engine/dp_routing/backlog.py` | `BacklogLedger`: per-rank prefill backlog as `CoreManager` sees it (reports plus the charges they do not cover yet) |
 | `atom/model_engine/dp_routing/policies.py` | Stateless, session-affinity, prefix-spread and share-cache placement policies with common request lifecycle hooks |
 | `atom/model_engine/dp_routing/route.py` | Placement rank, prefix credit, moved tokens and routing counter/label names |
