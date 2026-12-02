@@ -50,7 +50,7 @@ logger = logging.getLogger("atom")
 
 # The TileRT-structured step (kernels/step.py: one row cluster a request, the mix partials' [8]-row layout) is the
 # c1 shape: one request (6 rows). Wider steps take the production path.
-MAX_STEP_ROWS = 6
+MAX_STEP_ROWS = 12   # (c2: two requests; one request is the c1 width 6)
 
 
 def _base_model(model):
