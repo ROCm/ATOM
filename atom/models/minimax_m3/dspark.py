@@ -460,10 +460,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             if getattr(config, "enable_confidence_head", False)
             else None
         )
-        # Only a confidence-scheduled verify reads the head (the proposer drops
-        # it otherwise), so the block skips its GEMM.
-        self.emit_confidence = self.confidence_head is not None and bool(
-            atom_config.dspark.confidence_schedule
+        self.emit_confidence = self.emits_confidence(
+            self.confidence_head, atom_config.dspark
         )
 
         # Bound by share_with_target(); the checkpoint ships neither.
@@ -588,6 +586,14 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             ctx_rows = self._ctx_rows_kv[: rows * H]
         attn_metadata.dspark_bt16_rows = bt_rows
         attn_metadata.dspark_ctx_rows = ctx_rows
+
+    @staticmethod
+    def emits_confidence(confidence_head, dspark_config) -> bool:
+        """Whether the block computes the confidence head: only a
+        confidence-scheduled verify reads it (the proposer drops it otherwise),
+        so without the schedule the block skips its GEMM and may take the
+        sharded greedy path (`_sharded_markov_sample`)."""
+        return confidence_head is not None and bool(dspark_config.confidence_schedule)
 
     def _sharded_markov_sample(self) -> bool:
         """Whether the block is sampled off this rank's vocab shard: the ranks
