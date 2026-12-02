@@ -328,7 +328,8 @@ def test_the_flag_makes_create_engine_build_the_engine_that_can_sleep(monkeypatc
         lambda self: {"enable_sleep_mode": self.enable_sleep_mode},
     )
 
-    arg_utils.EngineArgs(model="m").create_engine()
-    arg_utils.EngineArgs(model="m", enable_sleep_mode=True).create_engine()
+    with stubbed_aiter():
+        arg_utils.EngineArgs(model="m").create_engine()
+        arg_utils.EngineArgs(model="m", enable_sleep_mode=True).create_engine()
 
     assert built == [("LLMEngine", "m", False), ("AsyncLLMEngine", "m", True)]
