@@ -99,6 +99,7 @@ def test_exported_metrics_keep_physical_id_bounds_and_usable_totals():
     )
     handler = object.__new__(EngineUtilityHandler)
     handler.scheduler = scheduler
+    handler.graphs_failed = None
 
     metrics = handler.collect_metrics()
 

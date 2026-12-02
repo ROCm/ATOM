@@ -132,6 +132,7 @@ def _runner(monkeypatch, slots):
     runner.max_bs = 8
     runner.arange_np = np.arange(32, dtype=np.int32)
     runner.enforce_eager = True
+    runner.graphs_off = True
     runner.use_mrope = False
     runner.config = SimpleNamespace(
         pipeline_parallel_size=slots,
@@ -314,6 +315,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner._verify_spans = lambda batch: None
     runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
     runner.enforce_eager = True
+    runner.graphs_off = True
     runner.capture_sizes_np = np.array([], dtype=np.int32)
     runner.running_tokens_per_dp_rank = None
     runner.tbo_decode_graphs = False

@@ -61,6 +61,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.model_engine.cudagraph_lifecycle import degrade_cudagraphs, graphs_are_off
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -797,7 +798,7 @@ class tokenIDProcessor:
         # sits between two captured buckets on most steps -- a 65-request batch
         # replays the 128 graph. The kernel zeroes the difference.
         fill_to = total_tokens_decode
-        if not is_mixed and not self.runner.enforce_eager:
+        if not is_mixed and not self.runner.graphs_off:
             gbs = next(
                 (g for g in reversed(self.runner.capture_sizes) if g >= bs), None
             )
@@ -924,6 +925,10 @@ class ModelRunner:
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self.enforce_eager = config.enforce_eager
+        # Why a capture failed and the graphs are gone (None: they are not): the runner
+        # serves eagerly meanwhile, and the next recapture tries again
+        # (`cudagraph_lifecycle`). `enforce_eager` stays what the user set.
+        self.graphs_failed: str | None = None
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
         # tp_world_size: how many of those shards have a process.
@@ -2845,7 +2850,7 @@ class ModelRunner:
         #     running_tokens, bucketed from the scheduled tokens' real sum, so a
         #     long-tail seq no longer inflates the batch row count.
         buckets = resolve_q_buckets(self.config.dspark.ragged_graph_sizes, full_q)
-        if self.enforce_eager or batch.is_mixed:
+        if self.graphs_off or batch.is_mixed:
             # Eager: no graph → capacity == exact Σ (no bucket). Scalar = batch max
             # real len (positions/attn bound); layout is pure flat Σ.
             q_eff = int(new_len.max()) if scheduled_bs > 0 else full_q
@@ -3114,7 +3119,7 @@ class ModelRunner:
             batch=batch,
             dp_size=dp_size,
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
-            enforce_eager=self.enforce_eager,
+            enforce_eager=self.graphs_off,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
@@ -4455,6 +4460,24 @@ class ModelRunner:
             )
         else:
             self.capture_profiler = nullcontext()
+
+    @property
+    def graphs_off(self) -> bool:
+        """Whether steps run without a recorded graph: the user asked for eager
+        (``enforce_eager``), or a capture failed and has not been redone
+        (``graphs_failed``)."""
+        return graphs_are_off(self)
+
+    def graph_status(self) -> str | None:
+        """``graphs_failed``, for the engine to ask (None: serving with its graphs, or
+        eager because the user said so)."""
+        return self.graphs_failed
+
+    def degrade_graphs(self, reason: str) -> None:
+        """Drop the graphs and serve eagerly until a recapture succeeds: for a runner
+        whose own capture worked while a peer's failed, so that every rank of a
+        group runs alike (`cudagraph_lifecycle.degrade_cudagraphs`)."""
+        degrade_cudagraphs(self, reason)
 
     @torch.inference_mode()
     def _tr_hybrid_active(self) -> bool:

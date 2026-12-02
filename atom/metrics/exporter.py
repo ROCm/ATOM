@@ -120,6 +120,11 @@ class _AtomMetricsCollector:
                 snapshot.get("kv_blocks_indexed", 0),
             ),
             (
+                "atom:cudagraph_degraded_engines",
+                "Engines serving eagerly because recording their CUDA graphs failed.",
+                snapshot.get("graphs_degraded_engines", 0),
+            ),
+            (
                 "atom:kv_cache_usage_ratio",
                 "Fraction of KV-cache blocks currently allocated.",
                 snapshot.get("kv_cache_usage_ratio", 0),
