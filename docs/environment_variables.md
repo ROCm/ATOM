@@ -596,6 +596,11 @@ rank: `backend`, the UMBP server's `address`, the share `group` as the pools
 derive it when the setting is empty, `share_ratio` and `fetch`. Ranks on one
 node that report one `address` and `group`, with `fetch` on, copy the prefix
 they miss from each other's pools: a router counts what a rank's group holds.
+The report carries no identity of the UMBP server itself, so a router takes one
+server a node and `address`: engines on one node that reach different servers
+at the same `address` (separate containers on the host network, each with its
+own server at the same socket path) must set different `group`s, or the router
+reads them as one share group.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

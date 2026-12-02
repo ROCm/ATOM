@@ -340,7 +340,8 @@ async fn a_shared_lane_holds_what_the_rank_shares_and_holds() {
     let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
     let status = Arc::new(Mutex::new(SourceStatus::default()));
     let holder = partition.hold(status.clone()).unwrap().sharing();
-    let lanes = [holder.shared_lane()];
+    // The lane is taken with the first event of the shared tier.
+    assert!(holder.shared_lane().is_none());
     let seq: Vec<u32> = (0..13).collect();
     let hashes = |blocks: std::ops::Range<usize>| -> Vec<EngineHash> {
         blocks
@@ -362,6 +363,8 @@ async fn a_shared_lane_holds_what_the_rank_shares_and_holds() {
     // Of its three blocks, the rank shares the first two, and one it does not hold.
     let stores = vec![shared(hashes(0..2)), shared(vec![EngineHash(7)])];
     (holder.write(false, vec![stored(0, &seq, 0..3, 4)], stores)).await;
+    let lanes = [holder.shared_lane()];
+    assert!(lanes[0].is_some());
     settles(match_holders, &seq, &lanes, &[Some(8)]).await;
     holder.write(false, vec![], vec![removed(1..2)]).await;
     settles(match_holders, &seq, &lanes, &[Some(4)]).await;
@@ -403,6 +406,44 @@ async fn a_shared_lane_holds_what_the_rank_shares_and_holds() {
     unshared.write(false, vec![], vec![removed(0..1)]).await;
     let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
     until(|| other.lock().dropped_events == dropped).await;
+}
+
+/// A rank that shares part of its pool takes one lane until it reports a block it
+/// shares, and a second from then on: 64 such ranks fit a partition while none reports
+/// the tier, and a rank that then finds no lane left keeps its own and drops the tier.
+#[tokio::test]
+async fn a_sharing_rank_takes_its_second_lane_with_its_first_shared_event() {
+    let ttl = Duration::from_secs(120);
+    let partition = Partition::start(4, ttl, &tokio::runtime::Handle::current());
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let mut holders: Vec<_> = (0..64)
+        .map(|_| partition.hold(status.clone()).unwrap().sharing())
+        .collect();
+    assert!(partition.hold(status.clone()).is_none());
+    assert!(holders.iter().all(|holder| holder.shared_lane().is_none()));
+    let shared = || KvEvent::Stored {
+        parent: None,
+        blocks: vec![StoredBlock {
+            hash: EngineHash(7),
+            tokens: Arc::from([]),
+        }],
+    };
+    // All 64 lanes are taken: the tier of a rank that reports it now is dropped.
+    holders[0].write(false, vec![], vec![shared()]).await;
+    assert!(holders[0].shared_lane().is_none());
+    let dropped = BTreeMap::from([(DropReason::Tier, 1)]);
+    until(|| status.lock().dropped_events == dropped).await;
+    // With a lane given back, the next rank to report the tier takes it.
+    drop(holders.pop());
+    for _ in 0..200 {
+        holders[1].write(false, vec![], vec![shared()]).await;
+        if holders[1].shared_lane().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(holders[1].shared_lane().is_some());
+    assert!(partition.hold(status.clone()).is_none());
 }
 
 async fn until(done: impl Fn() -> bool) {

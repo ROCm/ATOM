@@ -120,13 +120,14 @@ impl Subscription {
     }
 
     /// The rank's share group, its lane and the lane of the blocks its group copies from it,
-    /// all of them unless it keeps some private, while its stream is followed.
-    fn shared(&self) -> Option<(&str, Lane, Lane)> {
+    /// while its stream is followed: its own lane unless it keeps some blocks private, and
+    /// then the lane of those it has reported shared, None while it has reported none.
+    fn shared(&self) -> Option<(&str, Lane, Option<Lane>)> {
         let (lane, _) = self.events()?;
         let shared = if self.shares_part {
-            self.holder.as_ref()?.shared_lane()?
+            self.holder.as_ref()?.shared_lane()
         } else {
-            lane.clone()
+            Some(lane.clone())
         };
         Some((self.share.as_deref()?, lane, shared))
     }
@@ -218,16 +219,19 @@ impl KvEventMonitor {
         }
         let holder = holder.map(Arc::new);
         match &holder {
-            Some(holder) => {
+            Some(_) => {
                 let mut status = status.lock();
                 status.indexed_blocks = Some(0);
-                status.shared_blocks = holder.shared_lane().map(|_| 0);
+                // A rank that shares part of its pool takes its shared lane with the
+                // first event of that tier.
+                status.shared_blocks = shares_part.then_some(0);
             }
             None => warn!(
                 worker,
                 model_id,
                 pool,
-                "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
+                "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken \
+                 (one a rank, and one more for a rank that reports blocks it shares in part)"
             ),
         }
         let task = self
@@ -399,30 +403,28 @@ impl KvEventMonitor {
         if self.shared_ranks.load(Ordering::Relaxed) < 2 {
             return None;
         }
-        let ranks: Vec<(String, String, Lane, Lane)> = (self.subscriptions.iter())
+        let ranks: Vec<(String, String, Lane, Option<Lane>)> = (self.subscriptions.iter())
             .filter_map(|s| {
                 let (share, lane, shared) = s.shared()?;
                 Some((s.key().clone(), share.to_string(), lane, shared))
             })
             .collect();
-        // The lanes each group's followed ranks share, a group's ranks in one partition, and
-        // each rank's group.
-        let mut groups: Vec<(&str, Vec<Lane>)> = Vec::new();
+        // The lanes each group's followed ranks share, a group's ranks in one partition,
+        // how many ranks it has, and each rank's group. A rank that has reported no block
+        // it shares is of its group and adds no lane.
+        let mut groups: Vec<(&str, &Lane, Vec<Lane>, usize)> = Vec::new();
         let mut group_of = Vec::with_capacity(ranks.len());
-        for (_, share, _, shared) in &ranks {
-            let same = |(key, lanes): &(&str, Vec<Lane>)| {
-                key == share && Arc::ptr_eq(&lanes[0].0, &shared.0)
+        for (_, share, lane, shared) in &ranks {
+            let same = |(key, first, ..): &(&str, &Lane, Vec<Lane>, usize)| {
+                key == share && Arc::ptr_eq(&first.0, &lane.0)
             };
-            group_of.push(match groups.iter().position(same) {
-                Some(g) => {
-                    groups[g].1.push(shared.clone());
-                    g
-                }
-                None => {
-                    groups.push((share.as_str(), vec![shared.clone()]));
-                    groups.len() - 1
-                }
+            let g = groups.iter().position(same).unwrap_or_else(|| {
+                groups.push((share.as_str(), lane, Vec::new(), 0));
+                groups.len() - 1
             });
+            groups[g].2.extend(shared.clone());
+            groups[g].3 += 1;
+            group_of.push(g);
         }
         // The workers whose rank shares its group with another, each with its own lane and
         // those its group shares.
@@ -431,8 +433,8 @@ impl KvEventMonitor {
             let Some(rank) = ranks.iter().position(|(url, ..)| url == worker.url()) else {
                 continue;
             };
-            let group = &groups[group_of[rank]].1;
-            if group.len() > 1 {
+            let (_, _, group, members) = &groups[group_of[rank]];
+            if *members > 1 {
                 asked.push(i);
                 lanes.push([group.as_slice(), &[ranks[rank].2.clone()]].concat());
             }

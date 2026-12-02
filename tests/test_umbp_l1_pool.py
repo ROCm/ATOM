@@ -837,3 +837,39 @@ class TestBackgroundFetch:
         self.wait(b, "s")
         assert b.lookup(1) == -1 and b.lookup(2) == -1
         assert b.num_used == 0 and b.num_indexed == 0
+
+
+def test_a_copy_split_by_a_block_computed_meanwhile_is_reported_as_two_runs():
+    """A copy that starts past a local hit and is interrupted by a block this
+    rank computed while it ran is two `BlockStored`: each with the chain hash
+    before it as parent and its own token offset, or the router would drop the
+    second run as of an unknown parent, or place it at the wrong depth."""
+    from types import SimpleNamespace
+
+    from atom.model_engine.block_manager import chained_block_hashes
+    from atom.model_engine.sequence import Sequence
+    from atom.sampling_params import SamplingParams
+
+    cfg = MockConfig(
+        num_kvcache_blocks=32,
+        kv_cache_block_size=4,
+        enable_prefix_caching=True,
+        kv_events_config=SimpleNamespace(enable=True),
+    )
+    bm = BlockManager(cfg)
+    seq = Sequence(list(range(100, 130)), 4, sampling_params=SamplingParams())
+    chain = chained_block_hashes(
+        seq.token_ids, bm.hash_block_size, 0, 6, seq.cache_seed
+    )
+    # Block 0 was a local hit. Of the copy's blocks 1 to 5 the copy indexed
+    # 1, 2, 4 and 5: block 3 was computed here before it landed.
+    bm._record_fetched(seq, 1, chain, [0, 1, 3, 4])
+    events = bm.take_events()
+    assert [(e.block_hashes, e.parent_block_hash, e.token_offset) for e in events] == [
+        (chain[1:3], chain[0], 4),
+        (chain[4:6], chain[3], 16),
+    ]
+    assert [list(e.token_ids) for e in events] == [
+        list(seq.token_ids[4:12]),
+        list(seq.token_ids[16:24]),
+    ]

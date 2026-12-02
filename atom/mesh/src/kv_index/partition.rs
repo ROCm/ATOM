@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -117,7 +117,9 @@ impl Partition {
     pub(crate) fn hold(self: &Arc<Self>, status: Arc<Mutex<SourceStatus>>) -> Option<Holder> {
         take(&self.lanes).map(|id| Holder {
             id,
-            shared: None,
+            shares_part: false,
+            shared: OnceLock::new(),
+            crowded: AtomicBool::new(false),
             partition: self.clone(),
             status,
         })
@@ -151,9 +153,15 @@ fn take(lanes: &Mutex<u64>) -> Option<HolderId> {
 /// A rank's lane, held while the rank is followed.
 pub(crate) struct Holder {
     id: HolderId,
-    /// The lane of the blocks the rank's pool shares with its share group, where it keeps
-    /// the rest private.
-    shared: Option<HolderId>,
+    /// The rank's pool shares part of its blocks with its share group and keeps the rest
+    /// private.
+    shares_part: bool,
+    /// The lane of the blocks such a rank shares, taken with the first event of its
+    /// shared tier: a rank whose engine never reports the tier costs its partition one
+    /// lane, not two.
+    shared: OnceLock<HolderId>,
+    /// The shared lane was wanted and all 64 were taken, which warns once.
+    crowded: AtomicBool,
     partition: Arc<Partition>,
     status: Arc<Mutex<SourceStatus>>,
 }
@@ -163,14 +171,38 @@ impl Holder {
         (self.partition.clone(), self.id)
     }
 
-    /// The holder with a lane for the blocks its rank shares, unless all 64 are taken.
+    /// The holder of a rank that shares part of its pool: it takes a lane for the blocks
+    /// the rank shares once the rank reports one.
     pub(crate) fn sharing(mut self) -> Self {
-        self.shared = take(&self.partition.lanes);
+        self.shares_part = true;
         self
     }
 
+    /// The lane of the blocks the rank shares; None until it has reported one, and when
+    /// all 64 lanes were taken by then.
     pub(crate) fn shared_lane(&self) -> Option<Lane> {
-        Some((self.partition.clone(), self.shared?))
+        Some((self.partition.clone(), *self.shared.get()?))
+    }
+
+    /// Takes the shared lane for the first batch that carries the shared tier.
+    fn shared_for(&self, shared: &[KvEvent]) -> Option<HolderId> {
+        if !self.shares_part || shared.is_empty() || self.shared.get().is_some() {
+            return self.shared.get().copied();
+        }
+        match take(&self.partition.lanes) {
+            Some(id) => {
+                if self.shared.set(id).is_err() {
+                    let partition = &self.partition;
+                    release(&partition.runtime, &partition.writes, Write::Release(id));
+                }
+            }
+            None if !self.crowded.swap(true, Ordering::Relaxed) => warn!(
+                "Not indexing what a rank shares with its share group: \
+                 the 64 lanes of its model and pool are taken"
+            ),
+            None => {}
+        }
+        self.shared.get().copied()
     }
 
     /// Queues an admitted batch, waiting while the writer is behind: `events` of the rank's
@@ -178,7 +210,7 @@ impl Holder {
     pub(crate) async fn write(&self, reset: bool, events: Vec<KvEvent>, shared: Vec<KvEvent>) {
         let batch = Write::Batch {
             holder: self.id,
-            shared: self.shared,
+            shared: self.shared_for(&shared),
             reset,
             events,
             shared_events: shared,
@@ -194,7 +226,7 @@ impl Holder {
 impl Drop for Holder {
     fn drop(&mut self) {
         let partition = &self.partition;
-        for id in std::iter::once(self.id).chain(self.shared) {
+        for id in std::iter::once(self.id).chain(self.shared.get().copied()) {
             release(&partition.runtime, &partition.writes, Write::Release(id));
         }
     }
@@ -343,7 +375,10 @@ async fn write(
                 };
                 let mut status = status.lock();
                 status.indexed_blocks = Some(indexed);
-                status.shared_blocks = shared_blocks;
+                // Without a shared lane the count stays what attach gave the rank.
+                if shared_blocks.is_some() {
+                    status.shared_blocks = shared_blocks;
+                }
                 for reason in dropped {
                     *status.dropped_events.entry(reason).or_default() += 1;
                 }
