@@ -1606,7 +1606,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         """M3 QKV chain: QKV MXFP8 GEMM + q / k / index norm + RoPE + NVFP4 K / V /
         index-K insert (aiter ``qkv_chain_insert``) on the codes this layer's qkv
         front parked (`park_qkv_chain_codes`); ``q`` / ``k`` / ``v`` are views of
-        an uncomputed qkv and are not read."""
+        an uncomputed qkv and are not read.
+
+        Slot contract, narrower than `fused_qknorm_idxrqknorm`'s (any distinct
+        slots): the fused insert writes the rows whose slots share one 8-slot
+        octet as ONE run of consecutive slots starting at the first row's slot
+        (aiter#8607, ``aiter/ops/gemm_a8w8_qkv_front.py``). A gapped mapping
+        inside an octet (rows to slots 0 and 2), or one octet reached by two
+        separate runs, puts a row in the wrong slot with no error. Slot -1 (a
+        padding row) is skipped. ATOM decode meets this: each request's rows
+        take consecutive slots of its own blocks and padding rows are -1. A
+        slot layout that breaks it must not take the chain (`takes_chain`)."""
         from atom.model_ops.minimax_m3.qkv_chain import qkv_chain_insert
         from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
 
