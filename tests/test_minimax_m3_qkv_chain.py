@@ -6,6 +6,7 @@ decision, the M3 layer's qkv front (chain: quantize + park on its attention impl
 impl's rope_cache consuming / ignoring parked codes, the ``qkv_chain_insert`` call and the post-load warm-up.
 """
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -150,6 +151,7 @@ def _layer(m, chain=True):
     layer.q_size, layer.kv_size, layer.index_q_size, layer.idx_head_dim = 8, 2, 2, 2
     layer.qkv_width = 16
     layer.qkv_proj = _Linear(16)
+    layer._qkv_linear = layer.qkv_proj.__call__  # as post_load binds it
     layer.attn = SimpleNamespace(impl=_Impl())
     layer.qkv_chain = chain
     layer.qkv_chain_scale = torch.full((1,), 3.0)
@@ -175,36 +177,56 @@ def test_qkv_front_on_a_chain_step_parks_codes_and_skips_the_linear(monkeypatch,
 def test_qkv_front_off_a_chain_step_runs_the_linear(monkeypatch, m):
     layer = _layer(m)
     layer._takes_chain = lambda rows: False
+    seen = []
+    # the linear as post_load bound it (a plain attribute: no submodule lookup)
+    layer._qkv_linear = lambda x, x_scale=None: seen.append(x) or torch.ones(3, 16)
     x = torch.zeros(3, 8)
     assert torch.equal(layer.qkv_front(x), torch.ones(3, 16))
-    assert len(layer.qkv_proj.calls) == 1 and layer.attn.impl.parked == []
+    assert seen == [x] and layer.attn.impl.parked == []
 
 
-@pytest.mark.parametrize(
-    "step, chain, x_scale, via_op",
-    [
-        (True, True, None, True),
-        (False, True, None, False),  # a step that cannot take it: no op
-        (True, False, None, False),
-        (True, True, torch.ones(1), False),
-    ],
-)
-def test_forward_routes_a_chain_layer_through_qkv_front(
-    monkeypatch, m, step, chain, x_scale, via_op
+@pytest.mark.parametrize("compiling, scaled", [(True, False), (False, True)])
+def test_qkv_front_while_compiling_or_prequantized_runs_the_linear_unasked(
+    monkeypatch, m, compiling, scaled
 ):
-    layer = _layer(m, chain)
+    """Compiled code (traced once, it serves every step) holds no chain, and a
+    pre-quantized input keeps its linear: neither even asks the step."""
+    layer = _layer(m)
+    asked = []
+    layer._takes_chain = lambda rows: asked.append(rows) or True
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    x, x_scale = torch.zeros(3, 8), (torch.ones(1) if scaled else None)
+    assert torch.equal(layer.qkv_front(x, x_scale=x_scale), torch.ones(3, 16))
+    assert layer.qkv_proj.calls == [(x, x_scale)] and asked == []
+    assert layer.attn.impl.parked == []
+
+
+@pytest.mark.parametrize("x_scale", [None, torch.ones(1)])
+def test_forward_calls_the_bound_qkv_projection_with_mains_arguments(m, x_scale):
+    """`forward` calls whatever `post_load` bound as `project_qkv`, with the
+    linear's own arguments; it takes no per-step argument of its own."""
+    layer = _layer(m)
     seen = []
-
-    def front(x):
-        seen.append("front")
-        return torch.ones((x.shape[0], 16))
-
-    layer.qkv_front = front
+    layer.project_qkv = lambda x, x_scale=None: seen.append((x, x_scale)) or (
+        torch.ones((x.shape[0], 16))
+    )
     layer.attn = lambda q, k, v, positions, qkv: q
     layer.o_proj = lambda x: x
-    layer.forward(torch.zeros(2), torch.zeros(2, 8), x_scale, qkv_chain=step)
-    assert seen == (["front"] if via_op else [])
-    assert len(layer.qkv_proj.calls) == (0 if via_op else 1)
+    x = torch.zeros(2, 8)
+    layer.forward(torch.zeros(2), x, x_scale)
+    assert seen == [(x, x_scale)] and layer.qkv_proj.calls == []
+
+
+def test_the_sparse_layer_starts_on_its_qkv_linear(monkeypatch, m):
+    """Built, before any load: `project_qkv` is the qkv linear itself (main's call)
+    and not a registered submodule (no second name for its weights)."""
+    src = inspect.getsource(m.model.MiniMaxM3SparseAttention.__init__)
+    assert "self.project_qkv = self.qkv_proj.__call__" in src
+    layer = _layer(m, chain=False)
+    layer.qkv_proj = torch.nn.Linear(8, 16)
+    layer.project_qkv = layer.qkv_proj.__call__
+    assert [name for name, _ in layer.named_modules()] == ["", "qkv_proj"]
+    assert list(layer.state_dict()) == ["qkv_proj.weight", "qkv_proj.bias"]
 
 
 @pytest.mark.parametrize(
@@ -215,6 +237,8 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     monkeypatch, m, eligible, shuffled, want
 ):
     layer = _layer(m, chain=True)  # e.g. restored by a weight-cache hit
+    layer.project_qkv = layer.qkv_front  # likewise restored
+    layer._qkv_linear = None
     layer.qkv_chain_eligible = eligible
     layer.qkv_chain_scale = None
     layer.qkv_proj.weight.is_shuffled = shuffled
@@ -224,7 +248,11 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     layer.post_load()
     assert layer.qkv_chain is want
     assert warmed == ([(layer.qkv_proj.weight, "chain-scale")] if want else [])
+    # the route each layer's forward calls: qkv_front only where the chain is on
+    want_route = layer.qkv_front if want else layer.qkv_proj.__call__
+    assert layer.project_qkv == want_route
     if want:  # bound once, not imported per call
+        assert layer._qkv_linear == layer.qkv_proj.__call__
         assert layer._takes_chain is m.qkv_chain.takes_chain
         assert layer._quant_activation is m.qkv_chain.quant_activation
 
@@ -236,32 +264,13 @@ def _m3_model(m, rows=None):
     return model
 
 
-@pytest.mark.parametrize(
-    "rows_fn, compiling, flag, rows_ok, want",
-    [
-        (False, False, True, True, False),  # no chain layer: nothing is read
-        (True, True, True, True, False),  # compiled code never holds the chain
-        (True, False, True, True, True),
-        (True, False, False, True, False),  # prefill / token graph
-        (True, False, True, False, False),  # rows aiter does not serve
-    ],
-)
-def test_the_model_decides_the_chain_once_per_step_and_never_compiled(
-    monkeypatch, m, rows_fn, compiling, flag, rows_ok, want
-):
-    reads = []
-    monkeypatch.setattr(m.model, "qkv_chain_step", lambda: reads.append(1) or flag)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
-    model = _m3_model(m, (lambda r: rows_ok) if rows_fn else None)
-    assert model._qkv_chain_step(7) is want
-    assert len(reads) == (1 if rows_fn and not compiling else 0)
-
-
-def test_the_model_forward_hands_one_decision_to_every_layer(monkeypatch, m):
-    model = _m3_model(m)
-    seen, decided = [], []
+def test_the_model_forward_calls_every_layer_as_main_does(monkeypatch, m):
+    """No per-step argument is threaded through the layers (each keyword on an
+    nn.Module call costs host time on every eager step of every M3 model), and
+    the model forward reads no chain flag: a chain layer's qkv_front does."""
+    model = _m3_model(m, rows=lambda r: True)
     monkeypatch.setattr(
-        type(model), "_qkv_chain_step", lambda self, rows: decided.append(rows) or True
+        m.model, "qkv_chain_step", lambda: pytest.fail("forward read the step flag")
     )
     monkeypatch.setattr(
         m.model,
@@ -271,21 +280,22 @@ def test_the_model_forward_hands_one_decision_to_every_layer(monkeypatch, m):
     monkeypatch.setattr(
         m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
     )
+    calls = []
 
-    def layer(positions, h, residual, qkv_chain=False, capture_aux=False):
-        seen.append(qkv_chain)
-        return h, residual
+    def layer(*args, **kwargs):
+        calls.append((len(args), kwargs))
+        return (args[1], args[2]) if not kwargs else (args[1], args[2], args[1])
 
     model.start_layer, model.end_layer = 0, 3
     model.layers = [layer, layer, layer]
-    model.aux_hidden_state_layers = ()
+    model.aux_hidden_state_layers = (1,)
     model.norm = None
     model.get_input_embeddings = lambda ids: torch.zeros(ids.shape[0], 4)
     m.model.MiniMaxM3Model.forward(model, torch.zeros(5, dtype=torch.long), None)
-    assert decided == [5] and seen == [True, True, True]
+    assert calls == [(3, {}), (3, {"capture_aux": True}), (3, {})]
 
 
-def test_the_decoder_layer_hands_the_decision_to_its_attention(monkeypatch, m):
+def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):
     layer = object.__new__(m.model.MiniMaxM3DecoderLayer)
     torch.nn.Module.__init__(layer)
     got = {}
@@ -304,8 +314,23 @@ def test_the_decoder_layer_hands_the_decision_to_its_attention(monkeypatch, m):
     monkeypatch.setattr(
         m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
     )
-    layer.forward(torch.zeros(2), torch.zeros(2, 4), None, qkv_chain=True)
-    assert got["qkv_chain"] is True
+    layer.forward(torch.zeros(2), torch.zeros(2, 4), None)
+    assert set(got) == {"positions", "hidden_states", "hidden_states_scale"}
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        "MiniMaxM3Model.forward",
+        "MiniMaxM3DecoderLayer.forward",
+        "MiniMaxM3Attention.forward",
+        "MiniMaxM3SparseAttention.forward",
+    ],
+)
+def test_no_layer_forward_takes_a_qkv_chain_argument(m, fn):
+    cls, meth = fn.split(".")
+    params = inspect.signature(getattr(getattr(m.model, cls), meth)).parameters
+    assert "qkv_chain" not in params
 
 
 @pytest.mark.parametrize(
@@ -329,29 +354,31 @@ def test_the_model_binds_the_row_window_only_with_an_enabled_chain_layer(
 
 
 @pytest.mark.parametrize(
-    "rows_fn, in_hipgraph, step, want",
+    "rows_fn, in_hipgraph, flag, rows_ok, want",
     [
-        (False, True, True, False),  # no chain layer
-        (True, False, True, False),  # not a capture: the compiled code runs
-        (True, True, False, False),  # a capture the chain does not take
-        (True, True, True, True),  # a captured chain decode step: eager forward
+        (False, True, True, True, False),  # no chain layer: nothing is read
+        (True, False, True, True, False),  # not a capture: the compiled code runs
+        (True, True, False, True, False),  # a capture the step flag refuses
+        (True, True, True, False, False),  # rows aiter does not serve
+        (True, True, True, True, True),  # a captured chain decode step: eager forward
     ],
 )
 def test_only_a_captured_chain_decode_step_runs_the_eager_forward(
-    monkeypatch, m, rows_fn, in_hipgraph, step, want
+    monkeypatch, m, rows_fn, in_hipgraph, flag, rows_ok, want
 ):
-    model = _m3_model(m, (lambda r: True) if rows_fn else None)
-    asked = []
+    rows_asked, reads = [], []
+    model = _m3_model(
+        m, (lambda r: rows_asked.append(r) or rows_ok) if rows_fn else None
+    )
     monkeypatch.setattr(
         m.model,
         "get_forward_context",
         lambda: SimpleNamespace(in_hipgraph=in_hipgraph),
     )
-    monkeypatch.setattr(
-        type(model), "_qkv_chain_step", lambda self, rows: asked.append(rows) or step
-    )
-    assert model.runs_eager(torch.zeros(6), torch.zeros(6)) is want
-    assert asked == ([6] if rows_fn and in_hipgraph else [])
+    monkeypatch.setattr(m.model, "qkv_chain_step", lambda: reads.append(1) or flag)
+    assert bool(model.runs_eager(torch.zeros(6), torch.zeros(6))) is want
+    assert len(reads) == (1 if rows_fn and in_hipgraph else 0)
+    assert rows_asked == ([6] if rows_fn and in_hipgraph and flag else [])
 
 
 @pytest.mark.parametrize("eager", [False, True])
@@ -457,16 +484,21 @@ def test_run_post_load_hooks_runs_children_before_their_parent(m):
     assert order.index("layer1") < order.index("model")
 
 
-def test_the_sglang_sparse_forward_takes_the_decoder_layers_qkv_chain(m):
-    """SGLang replaces the sparse attention's forward; the decoder layer passes
-    ``qkv_chain`` to it on every step (False under a plugin host)."""
+def test_the_sglang_sparse_forward_keeps_mains_signature(m):
+    """SGLang replaces the sparse attention's forward (no QKV chain under a plugin
+    host); the decoder layer calls it exactly as it calls ATOM's."""
     with atom_without_aiter() as load:
         sglang_m3 = load("atom.plugin.sglang.models.minimax_m3")
+        fwd = sglang_m3._sparse_forward_native_for_sglang
+        assert "qkv_chain" not in inspect.signature(fwd).parameters
         layer = _layer(m, chain=False)
         layer.attn = lambda q, k, v, positions, qkv: q
         layer.o_proj = lambda x: x
-        out = sglang_m3._sparse_forward_native_for_sglang(
-            layer, torch.zeros(2), torch.zeros(2, 8), None, qkv_chain=False
+        out = fwd(
+            layer,
+            positions=torch.zeros(2),
+            hidden_states=torch.zeros(2, 8),
+            hidden_states_scale=None,
         )
     assert out.shape == (2, 8) and len(layer.qkv_proj.calls) == 1
 

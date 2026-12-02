@@ -649,7 +649,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `required_channel.py` | `DeviceChannel` and the pure-torch twins of the channel kernels — `tool_choice="required"` channel mask (Kimi-K3) |
 | `triton_required_channel.py` | `constrain_logits`, `advance_states` — the channel mask kernels |
 | `base_config.py` | `QuantizeMethodBase` abstract class |
-| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call row check (`takes_chain`; the per-step decision is `MiniMaxM3Model._qkv_chain_step`), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front` / `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
+| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call check (`takes_chain`: the step's sparse-metadata flag, then aiter's row window), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front`, bound as its `project_qkv` by `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
 | `utils.py` | Helper utilities: `shuffle_weights`, `normalize_e4m3fn_to_e4m3fnuz`, `per_tensor_dequantize`, etc. |
 
 ### `atom/spec_decode/` (lossless sampling)

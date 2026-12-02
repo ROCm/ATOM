@@ -455,7 +455,6 @@ class MiniMaxM3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
-        qkv_chain: bool = False,  # no QKV chain on a dense layer
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -607,6 +606,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
+        # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
+        # call, nothing added per step), or `qkv_front` where `post_load` enables the
+        # chain. A plain attribute (a bound method), not a submodule: no second name
+        # for the weights, and no nn.Module.__getattr__ lookup per call.
+        self.project_qkv = self.qkv_proj.__call__
         self.qkv_chain_scale: torch.Tensor | None = None
         self.qkv_width = (
             self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
@@ -633,8 +637,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         """Once every weight is final, on either load path (`run_post_load_hooks`):
         the chain's weight scale and its warm-up (outside any graph capture).
         Decided afresh on every load: a weight-cache hit restores the exporting
-        process's `qkv_chain`, which this layer may not be eligible for."""
+        process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
+        for."""
         self.qkv_chain = False
+        self.project_qkv = self.qkv_proj.__call__
         if not self.qkv_chain_eligible:
             return
         from atom.model_ops.minimax_m3 import qkv_chain
@@ -656,38 +662,46 @@ class MiniMaxM3SparseAttention(nn.Module):
         # FlyDSL, which a deployment without an NVFP4 cache must not need)
         self._takes_chain = qkv_chain.takes_chain
         self._quant_activation = qkv_chain.quant_activation
+        # the linear as a plain attribute too: a step that does not take the chain
+        # skips nn.Module.__getattr__ (a submodule lookup) on its way to it
+        self._qkv_linear = self.qkv_proj.__call__
         self.qkv_chain = True
+        self.project_qkv = self.qkv_front
 
-    def qkv_front(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The qkv projection of a chain layer on an eager step the model let take
-        the chain: if this call's rows take it, only the activation's quant, the
-        codes parked on this layer's attention impl, whose rope_cache runs the
-        chain; the returned qkv is then not computed (nothing reads it). Otherwise
-        the qkv linear."""
-        m = hidden_states.shape[0]
-        if self._takes_chain(m):
-            codes, scales = self._quant_activation(hidden_states)
-            self.attn.impl.park_qkv_chain_codes(
-                QkvChainCodes(codes, scales, self.qkv_proj.weight, self.qkv_chain_scale)
-            )
-            return hidden_states.new_empty((m, self.qkv_width), dtype=torch.bfloat16)
-        return self.qkv_proj(hidden_states)
+    def qkv_front(
+        self, hidden_states: torch.Tensor, x_scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """The qkv projection of a chain layer (`project_qkv`). Eagerly, on a step
+        whose sparse metadata allows the chain and whose rows aiter serves
+        (`takes_chain`): only the activation's quant, the codes parked on this
+        layer's attention impl, whose rope_cache runs the chain; the returned qkv
+        is then not computed (nothing reads it). In compiled code (traced once, it
+        serves every step: it holds no chain), with a pre-quantized input, or on
+        any other step: the qkv linear."""
+        if x_scale is None and not torch.compiler.is_compiling():
+            m = hidden_states.shape[0]
+            if self._takes_chain(m):
+                codes, scales = self._quant_activation(hidden_states)
+                self.attn.impl.park_qkv_chain_codes(
+                    QkvChainCodes(
+                        codes, scales, self.qkv_proj.weight, self.qkv_chain_scale
+                    )
+                )
+                return hidden_states.new_empty(
+                    (m, self.qkv_width), dtype=torch.bfloat16
+                )
+        return self._qkv_linear(hidden_states, x_scale=x_scale)
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
-        qkv_chain: bool = False,
     ) -> torch.Tensor:
-        """``qkv_chain``: this step may take the QKV chain (`MiniMaxM3Model.forward`
-        decides once per step, eagerly only: compiled code never takes the chain)."""
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        if qkv_chain and self.qkv_chain and hidden_states_scale is None:
-            qkv = self.qkv_front(hidden_states)
-        else:
-            qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
+        # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
+        qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -759,7 +773,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         capture_aux: bool = False,
-        qkv_chain: bool = False,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -796,7 +809,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             hidden_states_scale=hidden_states_scale,
-            qkv_chain=qkv_chain,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         if fuse_post_attention_ar_rmsnorm_quant:
@@ -876,8 +888,8 @@ class MiniMaxM3Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
-        # aiter's chain row predicate, bound by `post_load` when a layer can take the
-        # QKV chain; None leaves every step on the qkv linear at no per-layer cost
+        # aiter's chain row predicate, bound by `post_load` when a layer enabled the
+        # QKV chain; None: no step asks the chain anything (`runs_eager`)
         self._qkv_chain_rows = None
 
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
@@ -905,23 +917,15 @@ class MiniMaxM3Model(nn.Module):
 
             self._qkv_chain_rows = qkv_chain.chain_supported
 
-    def _qkv_chain_step(self, rows: int) -> bool:
-        """Once per step: may this forward's chain layers take the QKV chain. Never
-        in compiled code (traced once, it serves every step: it holds no chain);
-        eagerly -- an eager deployment, or a captured decode step (`runs_eager`) --
-        the step's sparse-metadata flag and aiter's row window."""
-        chain_rows = self._qkv_chain_rows
-        if chain_rows is None or torch.compiler.is_compiling():
-            return False
-        return qkv_chain_step() and chain_rows(rows)
-
     def runs_eager(self, input_ids, positions, *args, **kwargs) -> bool:
-        """`support_torch_compile`: a CUDA-graph capture of a decode step the QKV
-        chain takes records the eager forward (the chain is not in the compiled
-        code); every other compiled step runs the compiled code."""
-        if self._qkv_chain_rows is None or not get_forward_context().in_hipgraph:
+        """`support_torch_compile` (asked outside compilation only): a CUDA-graph
+        capture of a decode step the QKV chain takes -- the step's sparse-metadata
+        flag and aiter's row window -- records the eager forward (the chain is not
+        in the compiled code); every other compiled step runs the compiled code."""
+        chain_rows = self._qkv_chain_rows
+        if chain_rows is None or not get_forward_context().in_hipgraph:
             return False
-        return self._qkv_chain_step(positions.shape[-1])
+        return qkv_chain_step() and chain_rows(positions.shape[-1])
 
     def forward(
         self,
@@ -943,20 +947,15 @@ class MiniMaxM3Model(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states: list[torch.Tensor] = []
-        qkv_chain = self._qkv_chain_step(hidden_states.shape[0])
         for idx in range(self.start_layer, self.end_layer):
             if idx in self.aux_hidden_state_layers:
                 hidden_states, residual, aux_hidden_state = self.layers[idx](
-                    positions,
-                    hidden_states,
-                    residual,
-                    capture_aux=True,
-                    qkv_chain=qkv_chain,
+                    positions, hidden_states, residual, capture_aux=True
                 )
                 aux_hidden_states.append(aux_hidden_state)
             else:
                 hidden_states, residual = self.layers[idx](
-                    positions, hidden_states, residual, qkv_chain=qkv_chain
+                    positions, hidden_states, residual
                 )
 
         if not get_pp_group().is_last_rank:

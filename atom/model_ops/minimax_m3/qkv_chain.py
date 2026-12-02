@@ -8,11 +8,12 @@ Scope: the eager forward only -- an eager deployment's decode steps and the CUDA
 (``MiniMaxM3Model.runs_eager`` makes ``support_torch_compile`` record the eager forward there). Compiled code holds no
 chain: a compiled step runs the qkv linear and pays nothing for it.
 
-The M3 sparse attention layer owns the path (``MiniMaxM3SparseAttention.qkv_front``): on a step the model lets take
-the chain (``MiniMaxM3Model._qkv_chain_step``, once per step: ``MiniMaxM3SparseMetadata.qkv_chain``, decode only, and
-aiter's ``chain_supported``), its qkv front only quantizes the activation (``quant_activation``) and parks the codes on
-the layer's own attention impl, whose ``rope_cache`` runs the chain on them. Every other step runs the qkv linear
-unchanged.
+The M3 sparse attention layer owns the path: ``post_load`` binds its ``project_qkv`` to ``qkv_front`` where the chain
+is enabled (to the qkv linear everywhere else, so a model or layer without the chain calls exactly main's linear). On
+an eager step whose sparse metadata allows the chain (``MiniMaxM3SparseMetadata.qkv_chain``, decode only) and whose rows
+aiter serves (``chain_supported``), ``qkv_front`` only quantizes the activation (``quant_activation``) and parks the
+codes on the layer's own attention impl, whose ``rope_cache`` runs the chain on them. Every other step runs the qkv
+linear unchanged.
 
 Static eligibility (``layer_ok`` / ``linear_ok``) is the kernel's TP4 head layout, NVFP4 K / V and index caches (which
 ``minimax_m3/config.py`` accepts on gfx950 only) and a native 1x32 MXFP8 qkv weight; the weight also has to be the

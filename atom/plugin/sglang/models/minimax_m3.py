@@ -149,7 +149,6 @@ def _sparse_forward_native_for_sglang(
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
     hidden_states_scale: torch.Tensor | None = None,
-    qkv_chain: bool = False,  # the decoder layer's; no QKV chain under SGLang
 ) -> torch.Tensor:
     qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
     if isinstance(qkv, tuple):
