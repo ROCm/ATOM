@@ -548,7 +548,7 @@ mod d_pd_stream_merge {
     }
 
     #[tokio::test]
-    async fn pd_merge_t1_skip_prefill_when_no_input_logprobs() {
+    async fn pd_merge_t1_prefill_drained_beside_decode_when_no_input_logprobs() {
         let (prefill, prefill_poll_count) = scripted_stream_with_poll_counter(vec![
             ScriptedItem::Ok(partial(1)),
             ScriptedItem::Ok(complete_with_input_logprobs(None)),
@@ -568,8 +568,8 @@ mod d_pd_stream_merge {
         assert_eq!(yielded.len(), 4, "3 Partial + 1 Complete from decode only");
         assert_eq!(
             prefill_poll_count.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "prefill must NOT be polled when need_input_logprobs=false"
+            2,
+            "prefill is drained to its Complete, and no further"
         );
     }
 
@@ -773,7 +773,7 @@ mod e_engine_dispatch {
 
     use crate::core::placement::types::PlacementPlan;
     use crate::core::worker::WorkerType;
-    use crate::routers::grpc::engine::{DispatchContext, Dispatcher, GrpcEngine};
+    use crate::routers::grpc::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
     use crate::routers::prepare::generation_payload::{
         GenerationPayload, LogprobConfig, SamplingParams, StopConfig,
     };
@@ -838,7 +838,15 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
+        match Dispatcher::dispatch(
+            &e,
+            &plan,
+            PlanLoads::reserve(&plan, None),
+            &mut basic_payload(),
+            context(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -854,7 +862,15 @@ mod e_engine_dispatch {
             decode_policy: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
+        match Dispatcher::dispatch(
+            &e,
+            &plan,
+            PlanLoads::reserve(&plan, None),
+            &mut basic_payload(),
+            context(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -870,7 +886,12 @@ mod e_engine_dispatch {
             prefill_tokens: 0,
         };
         let _s = mock
-            .dispatch(&plan, &mut basic_payload(), context())
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
             .await
             .unwrap();
         let calls = mock.calls();
@@ -896,7 +917,12 @@ mod e_engine_dispatch {
             prefill_tokens: 0,
         };
         let _s = mock
-            .dispatch(&plan, &mut basic_payload(), context())
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
             .await
             .unwrap();
         let calls = mock.calls();
@@ -913,10 +939,77 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match mock.dispatch(&plan, &mut basic_payload(), context()).await {
+        match mock
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
+            .await
+        {
             Ok(_) => panic!("expected RequestBuildFailed"),
             Err(err) => assert!(matches!(err, EngineError::RequestBuildFailed(_))),
         }
+    }
+
+    /// A dual dispatch's P load ends at P's Complete, while D has given nothing yet.
+    #[tokio::test]
+    async fn a_dual_dispatch_ends_p_s_load_at_p_s_complete() {
+        use futures::StreamExt;
+
+        use crate::routers::grpc::engine::{pd_stream_merge::merge_pd_streams, PrefillLeg};
+        use crate::routers::token_handle::test_support::single_from_receiver;
+        use crate::routers::token_handle::token_chunk::{
+            FinishReason, TokenChunk, Usage, WorkerMeta,
+        };
+        use crate::routers::token_handle::token_handle::TokenHandle;
+
+        let prefill = mock_grpc_worker(
+            "http://p:8000",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = mock_grpc_worker("http://d:8000", WorkerType::Decode);
+        let plan = PlacementPlan::Pair {
+            prefill: prefill.clone(),
+            decode: decode.clone(),
+            prefill_policy: "rr",
+            decode_policy: "rr",
+            prefill_tokens: 7,
+        };
+        let (prefill_load, loads) = PlanLoads::reserve(&plan, None).take_prefill();
+        assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
+        let complete = TokenChunk::Complete {
+            token_ids: vec![],
+            finish_reason: FinishReason::Length,
+            matched_stop: None,
+            usage: Usage {
+                prompt_tokens: 7,
+                completion_tokens: 1,
+                total_tokens: 8,
+            },
+            logprobs: None,
+            input_logprobs: None,
+            meta: WorkerMeta {
+                request_id: "r".to_string(),
+                weight_version: None,
+                cached_tokens: 0,
+                timing: None,
+            },
+        };
+        let leg = TokenHandle::new(PrefillLeg {
+            handle: synthetic_single_stream(vec![Ok(complete)]),
+            load: prefill_load,
+        });
+        let (_decode_tx, decode_rx) = tokio::sync::mpsc::channel(1);
+        let merged = merge_pd_streams(leg, single_from_receiver(decode_rx), false);
+        let mut merged = loads.held_by(merged);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), merged.next());
+        assert!(waited.await.is_err(), "D has given nothing");
+        assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
+        assert_eq!(decode.load(), 1);
     }
 
     #[test]
