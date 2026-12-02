@@ -83,8 +83,8 @@ record) or `"failed"`. Errors, as `{"detail": reason}`: 400 malformed body; 409 
 above** when a capture failed: `recaptured` is false, each engine's `status` is `"degraded"` (the
 graphs are not back, this engine's or a peer's; `error` says whose) or `"failed"` (a runner
 raised), and every engine of the DP group serves eagerly together; `enforce_eager` is not touched,
-the state is `graphs_failed`. The service continues. Call `POST /recapture` again (or wake a
-slept engine) to record them again; success clears the state.
+the state is `graphs_failed`. The service continues. Call `POST /recapture` again to record them
+again; success clears the state (sleep / wake has its own graph handling and does not read it).
 `atom:cudagraph_degraded_engines` counts the engines that serve eagerly because of it.
 
 Two failures cannot be recovered in process, and the report says `restart_required: true`:
