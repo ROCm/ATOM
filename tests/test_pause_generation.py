@@ -332,13 +332,6 @@ def _new_seq():
     return Sequence([1, 2, 3, 4, 5], 4, SamplingParams(max_tokens=8))
 
 
-def _progressed_seq():
-    """A waiting request that has produced a token (what a preempted one looks like)."""
-    seq = Sequence([1, 2, 3, 4, 5, 6], 4, SamplingParams(max_tokens=8))
-    seq.num_prompt_tokens = 5
-    return seq
-
-
 def _wait(engine, pause_id="p1"):
     reply = _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait", "pause_id": pause_id})
     assert reply == {"cmd": PAUSE_GENERATION_CMD}
@@ -370,19 +363,22 @@ def test_a_wait_closes_admission_a_new_request_queues_and_starts_after_the_resum
     assert new.id in active
 
 
-def test_a_request_that_has_produced_tokens_is_scheduled_while_admission_is_closed():
-    sched, _ = _running(1)
-    sched.running.clear()
+def test_a_preempted_request_that_has_produced_tokens_finishes_while_admission_is_closed():
+    sched, (victim,) = _running(1)
+    victim.num_placeholder_tokens = 0  # the token the step produced is a committed one
+    sched.running.remove(victim)
+    assert sched.preempt(victim)  # back to waiting, to recompute its context
+    assert victim.num_tokens > victim.num_prompt_tokens
     engine = _engine(sched)
     _wait(engine)
-    new, progressed = _new_seq(), _progressed_seq()
-    sched.add(new)
-    sched.add(progressed)  # behind a request that has not started: it is not skipped
+    new = _new_seq()
+    sched.add(new)  # arrives behind it
+    sched.waiting.appendleft(new)  # and, as the worst case, in front of it
 
-    assert not engine.is_drained(), "it still has to finish"
+    assert not engine.is_drained(), "the preempted request still has to finish"
     _, active = sched.schedule()
 
-    assert progressed.id in active and new.id not in active
+    assert victim.id in active and new.id not in active
     assert list(sched.waiting) == [new], "the held request keeps its place"
 
 
