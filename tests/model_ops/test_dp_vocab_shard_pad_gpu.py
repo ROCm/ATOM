@@ -20,6 +20,8 @@ if not torch.cuda.is_available() or torch.version.hip is None:
 
 pytest.importorskip("aiter")
 
+from thread_all_gather import run_ranks
+
 from atom.model_ops import dp_vocab_shard_pad as pad_mod
 from atom.model_ops.embed_head import ParallelLMHead
 
@@ -36,6 +38,9 @@ def head():
     head.local_logits = functools.partial(ParallelLMHead.local_logits, head)
     head._vocab_shard_logits = functools.partial(
         ParallelLMHead._vocab_shard_logits, head
+    )
+    head._dp_gathered_shard_logits = functools.partial(
+        ParallelLMHead._dp_gathered_shard_logits, head
     )
     return head
 
@@ -68,36 +73,6 @@ def test_a_measured_pad_is_exact_on_other_rows(head, batch):
             ]
         )
         assert torch.equal(got, ref), f"rank {rank} differs at pad {pad}"
-
-
-class _ThreadGroup:
-    """DP ranks as threads on this one GPU: an all-gather through a barrier.
-    Every thread launches on the same stream, so a rank's copy is ordered
-    before any peer's read of it."""
-
-    def __init__(self, world):
-        import threading
-
-        self.world = world
-        self.slots = [None] * world
-        self.barrier = threading.Barrier(world)
-
-    def rank(self, rank):
-        shared = self
-
-        class Group:
-            world_size = shared.world
-            rank_in_group = rank
-
-            def all_gather(self, t, dim=0, use_custom=True):
-                shared.barrier.wait()
-                shared.slots[rank] = t.clone()
-                shared.barrier.wait()
-                out = torch.cat(shared.slots, dim)
-                shared.barrier.wait()
-                return out
-
-        return Group()
 
 
 @pytest.mark.parametrize("batch", [1, 4, 9, 23, 45, 51])
@@ -140,25 +115,15 @@ def test_the_dp_block_drafts_the_replicated_heads_ids(head, monkeypatch, batch):
         )
         for _ in range(DP)
     ]
-    group, local = _ThreadGroup(DP), threading.local()
+    local = threading.local()
     monkeypatch.setattr(dspark, "get_dp_group", lambda: local.group)
-    got, errors = [None] * DP, []
 
-    def rank_main(rank):
-        local.group = group.rank(rank)
-        try:
-            ids, _ = cls._head_and_sample_dp(model, *inputs[rank], pad)
-            got[rank] = (ids, seen[threading.get_ident()][-1])
-        except Exception as e:  # noqa: BLE001 -- surfaced below
-            errors.append(e)
-            group.barrier.abort()
+    def rank_main(rank, group):
+        local.group = group
+        ids, _ = cls._head_and_sample_dp(model, *inputs[rank], pad)
+        return ids, seen[threading.get_ident()][-1]
 
-    threads = [threading.Thread(target=rank_main, args=(i,)) for i in range(DP)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert not errors, errors
+    got = run_ranks(DP, rank_main)
     for rank in range(DP):
         ref_ids, _ = cls._head_and_sample(model, *inputs[rank])
         ref_embeds = seen[threading.get_ident()][-1]

@@ -45,9 +45,14 @@ def shard_gemm_pad(head, rows: int, rank: int, world: int, cpu_group) -> int | N
     gathered rows bit-identical to its replicated ``[rows, V]`` GEMM, or None.
 
     Every rank of ``cpu_group`` must call this at the same point with the
-    same ``rows``: a first call per shape runs one collective. Under a stream
-    capture an unmeasured shape answers None without caching, so the capture
-    records the replicated head and the next eager pass measures it.
+    same ``rows``: a first call per shape runs one collective.
+
+    It cannot measure inside a stream capture, so there an unmeasured shape
+    answers None (uncached) and the capture records the replicated head. A
+    captured shape is then replayed and never runs eagerly again, so that
+    graph keeps the replicated head for good. What makes the captured draft
+    shapes sharded is the order: ``DraftGraph.warmup`` runs each shape
+    eagerly (measuring its pad here) before it records it.
     """
     weight = head.weight
     key = (world, rows, *weight.shape, weight.dtype, weight.device)

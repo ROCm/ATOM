@@ -12,7 +12,6 @@ from aiter.dist.parallel_state import get_dp_group, get_tp_group
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
-from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.blockscale import (
     native_quant_linear,
@@ -211,6 +210,36 @@ class DraftBlock(Block):
             self.confidence_head = DSparkConfidenceHead(
                 config.hidden_size, config.dspark_markov_rank
             )
+
+
+def _markov_pick_block(markov, base_logits, anchor_ids, vocab_start, group):
+    """The greedy block picked position by position off a vocab shard:
+    `dspark_markov_argmax_tp` over ``group`` on this rank's ``base_logits``
+    ``[B, T, V / n]`` (its vocab from ``vocab_start``) -> the ids ``[B, T]``
+    and the ``W1[x_{k-1}]`` rows ``[B, T, r]`` each position read, which the
+    confidence head takes. The TP and DP shards of the block both pick here."""
+    B, T, _ = base_logits.shape
+    use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+    # Position k's id lands in column k and is position k + 1's previous
+    # id; position 0 reads the anchors where they are, not a copy of them.
+    out_ids = anchor_ids.new_empty(B, T)
+    # Each step writes its W1[x] rows into its column of this block, so
+    # the confidence head reads them without a stack.
+    markov_w1 = markov.markov_w1.weight
+    markov_embeds = markov_w1.new_empty(B, T, markov_w1.shape[1])
+    for k in range(T):
+        dspark_markov_argmax_tp(
+            base_logits[:, k],
+            anchor_ids if k == 0 else out_ids[:, k - 1],
+            markov_w1,
+            markov.markov_w2.weight,
+            out_ids[:, k],
+            vocab_start,
+            group,
+            use_custom=use_custom,
+            embed_out=markov_embeds[:, k],
+        )
+    return out_ids, markov_embeds
 
 
 class DeepseekV41DSpark(DSparkDraftModel):
@@ -859,14 +888,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
         head = self.head
         if head is None or head.bias is not None or not self._fused_markov():
             return None
-        if sp_is_enabled():
-            return None
         if not head._can_use_dp_sharded_argmax(get_forward_context().context):
             return None
         # The anchors ride the hidden gather as one extra row.
-        if anchor_ids.numel() * anchor_ids.element_size() > (
-            normed.shape[1] * normed.element_size()
-        ):
+        if not head.payload_fits_row(normed, anchor_ids):
             return None
         dp = get_dp_group()
         return shard_gemm_pad(
@@ -879,55 +904,26 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
         One all-gather brings every rank's ``[B * T, dim]`` rows and anchors;
         each rank projects all of them onto its ``V / dp`` slice (``pad`` zero
-        rows appended, see `shard_gemm_pad`) and the block is picked position
-        by position with `dspark_markov_argmax_tp` over the DP group, which
-        exchanges only ``[dp * B, 2]`` per position. Each rank keeps its rows.
+        rows appended, see `shard_gemm_pad`) -- both the head's
+        `_dp_gathered_shard_logits` -- and the block is picked over the DP
+        group (`_markov_pick_block`), which exchanges only ``[dp * B, 2]`` per
+        position. Each rank keeps its rows.
         """
         B, T, _ = hc_hidden.shape
         head, last = self.head, self.mtp[-1]
-        markov = last.markov_head
         dp = get_dp_group()
         world, rank = dp.world_size, dp.rank_in_group
         vshard = head.num_embeddings // world
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        rows, dim = normed.shape
-        # One collective: the anchors' bytes ride as row `rows`, copied as
-        # bytes so no id is ever read as a (possibly NaN) float.
-        anchor_bytes = anchor_ids.contiguous().view(torch.uint8)
-        nbytes = anchor_bytes.numel()
-        send = normed.new_zeros(rows + 1, dim)
-        send[:rows].copy_(normed)
-        send[rows].view(torch.uint8)[:nbytes].copy_(anchor_bytes)
-        gathered = dp.all_gather(send, dim=0, use_custom=use_custom)
-        gathered = gathered.view(world, rows + 1, dim)
-        anchors = (
-            gathered[:, rows]
-            .contiguous()
-            .view(torch.uint8)[:, :nbytes]
-            .contiguous()
-            .view(anchor_ids.dtype)
-            .reshape(world * B)
+        base_logits, anchors = head._dp_gathered_shard_logits(
+            normed, dp, pad=pad, payload=anchor_ids
         )
-        x = normed.new_empty(world * rows + pad, dim)
-        x[world * rows :].zero_()
-        x[: world * rows].view(world, rows, dim).copy_(gathered[:, :rows])
-        base_logits = head._vocab_shard_logits(x, rank, world)[: world * rows]
-        base_logits = base_logits.view(world * B, T, vshard)
-        out_ids = anchors.new_empty(world * B, T)
-        markov_w1 = markov.markov_w1.weight
-        markov_embeds = markov_w1.new_empty(world * B, T, markov_w1.shape[1])
-        for k in range(T):
-            dspark_markov_argmax_tp(
-                base_logits[:, k],
-                anchors if k == 0 else out_ids[:, k - 1],
-                markov_w1,
-                markov.markov_w2.weight,
-                out_ids[:, k],
-                rank * vshard,
-                dp,
-                use_custom=use_custom,
-                embed_out=markov_embeds[:, k],
-            )
+        out_ids, markov_embeds = _markov_pick_block(
+            last.markov_head,
+            base_logits.view(world * B, T, vshard),
+            anchors.reshape(world * B),
+            rank * vshard,
+            dp,
+        )
         own = slice(rank * B, (rank + 1) * B)
         confidence = last.confidence_head(hc_hidden, markov_embeds[own])
         return out_ids[own], confidence
@@ -938,26 +934,12 @@ class DeepseekV41DSpark(DSparkDraftModel):
         B, T, _ = hc_hidden.shape
         head, last = self.head, self.mtp[-1]
         base_logits = tgemm.mm(normed, head.weight).view(B, T, -1)  # [B, T, V/tp]
-        tp_group = get_tp_group()
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        # Position k's id lands in column k and is position k + 1's previous
-        # id; position 0 reads the anchors where they are, not a copy of them.
-        out_ids = anchor_ids.new_empty(B, T)
-        # Each step writes its W1[x] rows into its column of this block, so
-        # the confidence head reads them without a stack.
-        markov_w1 = last.markov_head.markov_w1.weight
-        markov_embeds = markov_w1.new_empty(B, T, markov_w1.shape[1])
-        for k in range(T):
-            dspark_markov_argmax_tp(
-                base_logits[:, k],
-                anchor_ids if k == 0 else out_ids[:, k - 1],
-                last.markov_head.markov_w1.weight,
-                last.markov_head.markov_w2.weight,
-                out_ids[:, k],
-                head.vocab_start_idx,
-                tp_group,
-                use_custom=use_custom,
-                embed_out=markov_embeds[:, k],
-            )
+        out_ids, markov_embeds = _markov_pick_block(
+            last.markov_head,
+            base_logits,
+            anchor_ids,
+            head.vocab_start_idx,
+            get_tp_group(),
+        )
         confidence = last.confidence_head(hc_hidden, markov_embeds)
         return out_ids, confidence
