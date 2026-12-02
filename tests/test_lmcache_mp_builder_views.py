@@ -128,10 +128,7 @@ def mla_builder_cls():
     aiter.__path__ = []
     replacements = {
         "aiter": aiter,
-        "triton": _module(
-            "triton", next_power_of_2=lambda value: value, jit=lambda fn: fn
-        ),
-        "triton.language": _module("triton.language", constexpr=object),
+        "triton": _module("triton", next_power_of_2=lambda value: value),
         "atom.distributed.dcp_utils": _module(
             "atom.distributed.dcp_utils",
             NONPS_MAX_Q_ROWS=32768,
@@ -234,6 +231,11 @@ def mla_builder_cls():
             HEADS=128,
             SparsePrefillHeadGroups=noop,
             sparse_prefill_kv_granularity=noop,
+        ),
+        "atom.model_ops.sparse_mla_work_plan": _module(
+            "atom.model_ops.sparse_mla_work_plan",
+            plan_whole_rows=noop,
+            whole_row_plan_rows_per_cu=noop,
         ),
         "atom.model_ops.attentions.selection_pack": _module(
             "atom.model_ops.attentions.selection_pack", pack_row_selections=noop
