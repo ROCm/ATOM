@@ -371,6 +371,13 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 kind, items = frames.decode_client(message.frames)
                 received = time.time()  # its requests' arrival, as HTTP's starts
                 if kind == "abort":
+                    aborted = set(items)
+                    unstarted = [w for w in waiting if w[0].seq_id in aborted]
+                    if unstarted:  # never admitted: they end now, nothing of them ran
+                        kept = [w for w in waiting if w[0].seq_id not in aborted]
+                        waiting.clear()
+                        waiting.extend(kept)
+                        session.end_unstarted(unstarted)
                     session.abort(items)
                     continue
                 refused = []

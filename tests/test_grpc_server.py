@@ -1498,6 +1498,46 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
     assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [2], [3], [4]]
 
 
+def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
+    serve, monkeypatch
+):
+    monkeypatch.setattr(grpc_server, "SESSION_ADMISSIONS", 1)
+    engine = FakeEngine()
+    engine.release.clear()  # A holds the cap in preprocess; B waits for it
+    servicer = serve(engine)
+    ended = asyncio.Event()
+
+    async def client():
+        yield pb.Frames(frames=_submit_batch((3, "a", [1]), (4, "b", [2, 2])))
+        await _until(lambda: engine.preprocessed)
+        abort = v1.Envelope(protocol_version=frames.PROTOCOL_VERSION)
+        abort.abort.seq_ids.append(4)
+        yield pb.Frames(frames=[abort.SerializeToString()])
+        await ended.wait()
+
+    async def abort_b_while_it_waits():
+        call = servicer.Session(client(), SimpleNamespace())
+        await anext(call)  # Ready
+        message = await asyncio.wait_for(anext(call), 5)  # while A holds the cap
+        engine.release.set()
+        await _until(lambda: engine.submitted)
+        await asyncio.sleep(0.2)  # time for B to be admitted, were it still waiting
+        ended.set()
+        await call.aclose()
+        return _envelope(message.frames)
+
+    (done,) = asyncio.run(abort_b_while_it_waits()).completions.items
+    assert (done.seq_id, done.leave_reason, done.external_request_id) == (
+        4,
+        "aborted",
+        "b",
+    )
+    assert done.num_prompt_tokens == 2
+    # B never reached preprocess or the engine.
+    assert [prompt for prompt, *_ in engine.preprocessed] == [[1]]
+    assert len(engine.submitted) == 1
+
+
 def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(serve):
     engine = FakeEngine([([5], None)])
     servicer = serve(engine)

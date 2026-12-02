@@ -6,6 +6,7 @@ engine step one StreamBatch per Session, then an id-free item per request it end
 
 import asyncio
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, replace
 
@@ -21,6 +22,7 @@ WINDOWS = 127  # window k's engine ids are worker_seq_ids(k)'s; 127 stay inside 
 # Messages a client may leave unread; one more fails its Session, which bounds the
 # memory a client that stops reading holds in the API process.
 OUTBOX = 4096
+ABORTED = "aborted"  # the engine's finish reason for an aborted request
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
 
@@ -119,6 +121,26 @@ class Session:
             elif client_id in self.requests:
                 seq_id = self.requests[client_id].seq.id
                 self.api.cleanup_stream(seq_id, aborted=True)
+
+    def end_unstarted(self, waited) -> None:
+        """Ends (request, received) submissions aborted before their admission began,
+        each with its Completions item as an engine-aborted request ends."""
+        now, done = time.time(), []
+        for request, received in waited:
+            del self.admitting[request.seq_id]
+            done.append(
+                frames.Completion(
+                    seq_id=request.seq_id,
+                    completion_token_ids=[],
+                    leave_reason=ABORTED,
+                    num_prompt_tokens=len(request.prompt_token_ids),
+                    arrive_time=received,
+                    leave_time=now,
+                    external_request_id=request.request_id,
+                )
+            )
+        if self.open:
+            self.send(frames.encode_completions(done))
 
     def close(self) -> None:
         """The call has ended: every request in flight is aborted."""
