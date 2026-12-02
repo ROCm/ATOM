@@ -293,6 +293,13 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         and shape.q_lora in (1024, 1536, 2048)
         and kix.dual_score_device(device)
     )
+    dc1 = kix.dc1_default(shape)
+    if not dc1:
+        logger.info(
+            "mono DSA indexer: kernel options off for %s (checked on %s only)",
+            shape.tag,
+            kix.DC1_SHAPE.tag,
+        )
     return IndexerBinding(
         indexers,
         shape,
@@ -301,7 +308,7 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         replicated,
         dual_score=dual,
         short_gemm=short_gemm,
-        dc1=kix.dc1_default(shape),
+        dc1=dc1,
     )
 
 

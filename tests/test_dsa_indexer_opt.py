@@ -12,17 +12,18 @@ import pytest
 pytest.importorskip("flydsl", reason="the indexer's build keys import FlyDSL")
 pytest.importorskip("aiter", reason="the binding imports aiter.dist")
 
+from atom.mono.dsa_indexer import build
 from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.dsa_indexer.bind import IndexerBinding
-from atom.mono.dsa_indexer.plan import IndexerShape
 
-SHAPE = IndexerShape(32, 128, 2048, 1536, "bf16", "fp4", 64, 0)  # Kimi-K3's
+SHAPE = build.DC1_SHAPE  # Kimi-K3.1's, the one the options were checked on
 MAX_CTX = 1048576
 MASK = kix.DC1_DEFAULT
 
 
 def test_the_default_is_every_option():
     assert MASK == kix.DC1_ALL == 3315
+    assert kix.dc1_default(SHAPE) == MASK
 
 
 def _binding(dc1, replicated=False):
