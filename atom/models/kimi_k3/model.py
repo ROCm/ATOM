@@ -89,14 +89,16 @@ from atom.utils.region_graph import (
 
 
 @lru_cache(maxsize=32)
-def _log_kda_wave_bound(tp_size, max_seqs, num_heads, fused):
+def _log_kda_wave_bound(tp_size, max_seqs, num_heads, capacity):
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
-    if fused:
+    if capacity:
         log.info(
-            "Fused KDA one-wave guard: at most %d padded requests per step "
-            "(tp=%d, local_heads=%d); larger batches use the split fallback.",
+            "Fused KDA one-wave guard: at most %d padded requests per step and "
+            "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
+            "the split fallback.",
             max_seqs,
+            capacity,
             tp_size,
             num_heads,
         )
@@ -1372,7 +1374,7 @@ class KimiKDAAttention(nn.Module):
                 self.tp_size,
                 self._fused_kda_max_seqs,
                 self.num_local_heads,
-                capacity > 0,
+                capacity,
             )
         # Parent post-load precedes f_b's online quantization. First use sees
         # its final weight; weak references do not retain replaced allocations.

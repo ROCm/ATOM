@@ -357,8 +357,9 @@ def test_route_is_logged_once_after_pool_qualification(
         expected = {
             "fused": [
                 (
-                    "Fused KDA one-wave guard: at most 3 padded requests per step "
-                    "(tp=2, local_heads=2); larger batches use the split fallback."
+                    "Fused KDA one-wave guard: at most 3 padded requests per step and "
+                    "8 rows per verify window (tp=2, local_heads=2); other steps use "
+                    "the split fallback."
                 )
             ],
             "wave": [],
@@ -393,10 +394,14 @@ def test_static_checks_are_not_repeated_after_pool_qualification(modules, monkey
     def no_device_query():
         raise AssertionError("device constants must be cached before serving")
 
+    def no_route_log(*args):
+        raise AssertionError("the route is logged on qualification, not per step")
+
     monkeypatch.setattr(torch.Tensor, "is_contiguous", count_contiguous)
     monkeypatch.setattr(torch.Tensor, "stride", count_stride)
     monkeypatch.setattr(modules.kimi, "get_gfx_runtime", no_device_query)
     monkeypatch.setattr(modules.kimi, "get_cu_num", no_device_query)
+    monkeypatch.setattr(modules.kimi, "_log_kda_wave_bound", no_route_log)
     c.attn._forward_impl(c.hidden)
     assert len(c.calls.fused) == 2
     # One validation remains at the public fused-kernel API boundary.
