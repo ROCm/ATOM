@@ -1503,6 +1503,8 @@ class TestSchedule:
             id=2,
             status=SequenceStatus.RUNNING,
             is_partial_prefill=True,
+            # Parking stamps when it parked (the per-request log).
+            pd_park_time=0.0,
         )
         sched.running = deque([keep, ready])
 

@@ -291,6 +291,10 @@ class MoRIIOConnector(KVConnectorBase):
         self._page_consumer_indices: list[int] | None = None
         self._page_views: list[Any] | None = None
         self._transfer_stats = envs.ATOM_MORIIO_TRANSFER_STATS
+        # Write mode, consumer side, under ATOM_MORIIO_TRANSFER_STATS: per
+        # request, when its write was gated, asked for and fully reported
+        # (monotonic), logged once the step picks it up (`_log_write_timeline`).
+        self._write_timeline: dict[ReqId, list[float]] = {}
         # Read mode: (posted, bytes, blocks, segments) per request in flight.
         self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
@@ -1105,6 +1109,10 @@ class MoRIIOConnector(KVConnectorBase):
 
                 event = torch.cuda.Event()
                 event.record(torch.cuda.current_stream())
+                if self._transfer_stats:
+                    gated = time.monotonic()
+                    for req_id in metadata.reqs_to_recv:
+                        self._write_timeline[req_id] = [gated, 0.0, 0.0]
                 self._gated_writes.append((event, list(metadata.reqs_to_recv.items())))
                 self._request_gated_writes()
             return
@@ -1250,6 +1258,7 @@ class MoRIIOConnector(KVConnectorBase):
     def _fail_before_transfer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Fail a receive that moved nothing, and let the producer release it."""
         self._failed_before_read.add(req_id)
+        self._write_timeline.pop(req_id, None)
         self._notify_producer(req_id, meta)
 
     def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
@@ -1417,6 +1426,8 @@ class MoRIIOConnector(KVConnectorBase):
                 return
             self._write_reports_expected.pop(req_id, None)
             self._write_reports[req_id] = all_ok
+            if self._transfer_stats and req_id in self._write_timeline:
+                self._write_timeline[req_id][2] = time.monotonic()
             if expected == 1 and verify:
                 if state_digest is not None:
                     self._write_state_digests[req_id] = state_digest
@@ -1486,6 +1497,28 @@ class MoRIIOConnector(KVConnectorBase):
             )
             return True
         return False
+
+    def _log_write_timeline(self, req_id: ReqId, ok: bool) -> None:
+        """Write mode, consumer side: one line per receive, as the step picks up
+        its report. ``gate_ms``: from the step that scheduled it to the write
+        request going out (the forwards queued before it had to finish);
+        ``report_ms``: from then to the last producer stage's report;
+        ``pickup_ms``: from then to this engine step taking it."""
+        marks = self._write_timeline.pop(req_id, None)
+        if not marks or not marks[1] or not marks[2]:
+            return
+        gated, asked, reported = marks
+        logger.info(
+            "MoRIIO write timeline: req=%s ok=%s gate_ms=%.3f report_ms=%.3f "
+            "pickup_ms=%.3f total_ms=%.3f dp=%d",
+            req_id,
+            ok,
+            (asked - gated) * 1e3,
+            (reported - asked) * 1e3,
+            (time.monotonic() - reported) * 1e3,
+            (time.monotonic() - gated) * 1e3,
+            self.dp_rank,
+        )
 
     def _request_gated_writes(self) -> None:
         """Ask for the pushes whose step's earlier forwards have finished."""
@@ -1815,6 +1848,8 @@ class MoRIIOConnector(KVConnectorBase):
             self._fail_before_transfer(req_id, meta)
             return
         self._awaiting_write[req_id] = (deadline, meta)
+        if self._transfer_stats and req_id in self._write_timeline:
+            self._write_timeline[req_id][1] = time.monotonic()
 
     def merge_contiguous_blocks(
         self,
@@ -2151,22 +2186,30 @@ class MoRIIOConnector(KVConnectorBase):
         ok: bool,
         stats: tuple[float, int, int, int],
         waited_s: float,
+        queued_s: float = 0.0,
     ) -> None:
+        """One line per transfer. ``queue_ms``: a write request's time from
+        arriving to the write service taking it; ``wait_ms``: from then to the
+        push being posted; ``write_ms``: from then to the push being found
+        done (in write mode without the write thread, at an engine step)."""
         posted, nbytes, blocks, segments = stats
         write_ms = (time.monotonic() - posted) * 1e3
         logger.info(
             "MoRIIO transfer stats: req=%s protocol=fabric-%s ok=%s blocks=%d "
-            "bytes=%d wait_ms=%.3f write_ms=%.3f gbps=%.1f segments=%d tp=%d",
+            "bytes=%d queue_ms=%.3f wait_ms=%.3f write_ms=%.3f gbps=%.1f "
+            "segments=%d tp=%d stage=%d",
             req,
             mode,
             ok,
             blocks,
             nbytes,
+            queued_s * 1e3,
             waited_s * 1e3,
             write_ms,
             nbytes / max(write_ms, 1e-6) / 1e6,
             segments,
             self.tp_rank,
+            self.pp_rank,
         )
 
     def _page_digests(self, block_ids: list[int]) -> list[Any]:
@@ -3111,12 +3154,14 @@ class MoRIIOConnector(KVConnectorBase):
         self._sending_writes.pop(key, None)
         stats = request.get("_page_stats")
         if self._transfer_stats and stats is not None:
+            accepted = request.get("_accepted_at", stats[0])
             self._log_transfer_stats(
                 transfer_id,
                 "write",
                 ok,
                 stats,
-                stats[0] - request.get("_accepted_at", stats[0]),
+                stats[0] - accepted,
+                queued_s=accepted - request.get("_arrived_at", accepted),
             )
         finished = time.monotonic()
         self._write_ids[key] = finished
@@ -3201,6 +3246,8 @@ class MoRIIOConnector(KVConnectorBase):
             if awaited is None:
                 logger.warning("Write report for req %s, which is not waiting", req_id)
                 continue
+            if self._transfer_stats:
+                self._log_write_timeline(req_id, ok)
             if ok:
                 done_recving.add(req_id)
             else:
@@ -3221,6 +3268,7 @@ class MoRIIOConnector(KVConnectorBase):
                     hold_s,
                 )
                 del self._awaiting_write[req_id]
+                self._write_timeline.pop(req_id, None)
                 with self._write_reports_lock:
                     self._write_reports_expected.pop(req_id, None)
                     self._write_report_counts.pop(req_id, None)
@@ -3309,7 +3357,11 @@ class MoRIIOConnector(KVConnectorBase):
                 elif msg == MoRIIOConstants.WRITE_REQ:
                     # Only queued; the write service owns the transfer engine.
                     try:
-                        self._write_requests.put(msgpack.loads(parts[2]))
+                        request = msgpack.loads(parts[2])
+                        # How long it then waits for the service: the stats'
+                        # queue_ms (under ATOM_MORIIO_TRANSFER_STATS).
+                        request["_arrived_at"] = time.monotonic()
+                        self._write_requests.put(request)
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_REQ")
                     self._write_wakeup.set()

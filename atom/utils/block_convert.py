@@ -225,6 +225,80 @@ def kv_indices_generate_triton(
 
 
 @triton.jit
+def kv_indices_generate_window_kernel(
+    block_tables_ptr,
+    output_ptr,
+    kv_indptr_convert_ptr,
+    kv_first_ptr,
+    n_cols: tl.constexpr,
+    ratio: tl.constexpr,
+    BLOCKS_PER_TILE: tl.constexpr,
+    RATIO_PAD: tl.constexpr,
+):
+    """`kv_indices_generate_kernel` for a window: row b's indices are its
+    tokens [first[b], first[b] + len[b]), len from the indptr."""
+    batch_idx = tl.program_id(1)
+    tile_idx = tl.program_id(0)
+
+    out_start = tl.load(kv_indptr_convert_ptr + batch_idx)
+    ctx_len = tl.load(kv_indptr_convert_ptr + batch_idx + 1) - out_start
+    first = tl.load(kv_first_ptr + batch_idx)
+
+    block_start = tile_idx * BLOCKS_PER_TILE
+    block_cols = block_start + tl.arange(0, BLOCKS_PER_TILE)
+    load_mask = block_cols < n_cols
+
+    table_idx = batch_idx * n_cols + block_cols
+    vals = tl.load(block_tables_ptr + table_idx, mask=load_mask, other=0)
+
+    sub = tl.arange(0, RATIO_PAD)
+    expanded_vals = vals[:, None] * ratio + sub[None, :]
+    out_pos = block_cols[:, None] * ratio + sub[None, :] - first
+
+    store_mask = (
+        load_mask[:, None]
+        & (sub[None, :] < ratio)
+        & (out_pos >= 0)
+        & (out_pos < ctx_len)
+    )
+    tl.store(output_ptr + out_start + out_pos, expanded_vals, mask=store_mask)
+
+
+def kv_indices_generate_window_triton(
+    block_tables, kv_indices_convert, kv_indptr_convert, kv_first, ratio, max_ctx_len
+):
+    """`kv_indices_generate_triton` over a window of each row's tokens.
+
+    Args:
+        kv_first: [bs] int32, each row's first token; the row's indptr span is
+            how many tokens it reads from there.
+        max_ctx_len: max of first + length across the batch (the grid must
+            reach a row's LAST token, not just cover its length).
+    """
+    bs = block_tables.shape[0]
+    n_cols = block_tables.shape[1]
+
+    ratio_pad = triton.next_power_of_2(ratio)
+    blocks_per_tile = max(1, 4096 // ratio_pad)
+    max_num_blocks = (max_ctx_len + ratio - 1) // ratio
+
+    grid = (triton.cdiv(max_num_blocks, blocks_per_tile), bs)
+
+    kv_indices_generate_window_kernel[grid](
+        block_tables,
+        kv_indices_convert,
+        kv_indptr_convert,
+        kv_first,
+        n_cols,
+        ratio,
+        BLOCKS_PER_TILE=blocks_per_tile,
+        RATIO_PAD=ratio_pad,
+    )
+
+    return kv_indices_convert
+
+
+@triton.jit
 def mtp_prepare_decode_mla_kernel(
     kv_indptr_ptr,  # int32 [bs+1] in/out: += cu_seqlens_q
     cu_seqlens_q_ptr,  # int32 [bs+1] in
