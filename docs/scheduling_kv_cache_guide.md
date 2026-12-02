@@ -939,6 +939,12 @@ the prefill spans independently in its private bank.
 ### Startup memory profiling
 
 Dummy warmup does not exercise V4 attention because KV has not been bound.
+With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
+batch before KV sizing, even with mixed disabled. Its dummy attention needs no
+KV pool, while the LM head and sampler execute their decode path. Prefill and
+decode share one peak-memory measurement. The head's eligibility checks still
+determine whether the DP-sharded collective is selected. This includes ordinary
+DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
 Mixed startup therefore binds a temporary KV pool and runs real forwards
 before the serving pool is sized. It samples prefill-heavy, balanced, and
 decode-heavy shapes within the configured token and sequence limits, at
@@ -948,8 +954,8 @@ KV work instead of multiplying the context limit by maximum concurrency.
 Both sweeps retain the full scheduled token and sequence shapes; the persistent
 decode logits workspace is already included in the memory baseline.
 Mixed DSpark shapes cover both full-width verification and q=1, retaining the
-full draft width in both cases. With DPA, both sweeps also run a DP-unified
-pure decode batch on every rank. This covers the DP-sharded LM head and its
+full draft width in both cases. With multiple DP ranks, both sweeps also run a
+DP-unified pure decode batch on every rank. This covers the DP-sharded LM head and its
 collective buffers when the head's own eligibility checks pass: native mode,
 head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
 by a DP group larger than one. Enabling DPA alone does not select that head.

@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_under_stubs
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import _batch, mixed_profile_shapes
@@ -21,7 +21,7 @@ from atom.model_engine.mixed_profile import _batch, mixed_profile_shapes
 
 @pytest.fixture
 def runner_module():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load("atom.model_engine.model_runner")
 
 
@@ -160,10 +160,10 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 
 @pytest.mark.parametrize("fail_unsplit", [False, True])
 @pytest.mark.parametrize("confidence", [False, True])
-@pytest.mark.parametrize("dp_attention", [False, True])
+@pytest.mark.parametrize("dp_attention,dp_size", [(False, 1), (False, 2), (True, 2)])
 @pytest.mark.parametrize("token_budget", [17, 64])
 def test_profile_budgets_reserved_peak_and_releases_scratch(
-    monkeypatch, fail_unsplit, confidence, dp_attention, token_budget
+    monkeypatch, fail_unsplit, confidence, dp_attention, dp_size, token_budget
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
@@ -180,6 +180,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             SimpleNamespace(use_dspark=lambda: True) if confidence else None
         ),
         enable_dp_attention=dp_attention,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
@@ -246,7 +247,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
-        if fail_unsplit and (pure_decode or not dp_attention):
+        if fail_unsplit and (pure_decode or dp_size == 1):
             raise RuntimeError("unsplit forward failed")
         allocated, reserved = (148, 170) if pure_decode else (128, 140)
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
@@ -287,14 +288,14 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             mixed_profile.profile_mixed_memory(runner)
     else:
         # Include the unsplit reserved peak, excluding the temporary pool.
-        reserved_peak = 170 if dp_attention else 140
+        reserved_peak = 170 if dp_size > 1 else 140
         assert mixed_profile.profile_mixed_memory(runner) == (
             80 + (reserved_peak - 100),
-            13 if dp_attention else 7,
+            13 if dp_size > 1 else 7,
         )
-        # Both context sweeps reach pure decode, and neither does without DPA.
+        # Both context sweeps reach pure decode for ordinary DP and DPA alike.
         max_context = 16377 if confidence else 16384
-        assert decode_contexts == ([8192, max_context] if dp_attention else [])
+        assert decode_contexts == ([8192, max_context] if dp_size > 1 else [])
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed
@@ -304,7 +305,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
 @pytest.fixture(scope="module")
 def builder_cls():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load(
             "atom.model_ops.attentions.deepseek_v4_attn"
         ).DeepseekV4AttentionMetadataBuilder

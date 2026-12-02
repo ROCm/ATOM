@@ -1623,6 +1623,43 @@ class ModelRunner:
         )
         self.forward(dummy_batch)
         self.tokenID_processor.clean()
+        if dp_size > 1:
+            # A DP-unified decode can use a different LM-head collective from
+            # prefill, with ordinary DP as well as DP attention. Profile it
+            # before KV sizing, including when mixed is off.
+            # Dummy attention needs no KV pool; the head and sampler still run.
+            width = 1 + (spec_config.num_speculative_tokens if spec_config else 0)
+            decode_bs = min(self.config.max_num_seqs, warmup_max_tokens // width)
+            if decode_bs:
+                decode_seqs = {}
+                for _ in range(decode_bs):
+                    seq = Sequence([0] * (width + 1), block_size=self.block_size)
+                    seq.type = SequenceType.DECODE
+                    seq.num_cached_tokens = 1
+                    decode_seqs[seq.id] = seq
+                decode_batch = ScheduledBatch(
+                    seqs=decode_seqs,
+                    num_scheduled_tokens=[width] * decode_bs,
+                    total_tokens_num=decode_bs * width,
+                    total_tokens_num_decode=decode_bs * width,
+                    total_seqs_num=decode_bs,
+                    total_seqs_num_decode=decode_bs,
+                    num_spec_step=width - 1,
+                    scheduled_spec_decode_tokens={
+                        rid: np.zeros(width - 1, dtype=np.int32) for rid in decode_seqs
+                    },
+                    is_dummy_run=True,
+                )
+                try:
+                    self.forward(decode_batch)
+                finally:
+                    self.tokenID_processor.clean()
+                logger.info(
+                    "%s: DP decode warmup %d reqs x %d tokens before KV sizing",
+                    self.label,
+                    decode_bs,
+                    width,
+                )
         torch.cuda.empty_cache()
         logger.info(
             f"{self.label}: warmup_model {time.time() - start_time:.2f} seconds with {num_seqs} reqs {total_tokens_num} tokens"

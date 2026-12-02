@@ -156,7 +156,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
             runner.config.max_model_len - _profile_lookahead(runner),
         )
     ]
-    if runner.config.enable_dp_attention:
+    if runner.config.parallel_config.data_parallel_size > 1:
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
         # profiles the DP-sharded head when its own eligibility checks pass.

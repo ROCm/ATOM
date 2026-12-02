@@ -1,20 +1,27 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The warmup forward is a prefill, read off the batch's own sequences."""
+"""Pre-KV warmup covers prefill and the DP-unified decode head."""
 
 from types import SimpleNamespace
 
 import pytest
+from aiter_stub import atom_under_stubs
 from conftest import require_gpu_stack
 
 require_gpu_stack("aiter")
 
-from atom.model_engine import model_runner as runner_module
+
+@pytest.fixture
+def runner_module():
+    with atom_under_stubs() as load:
+        yield load("atom.model_engine.model_runner")
 
 
 @pytest.mark.parametrize("max_model_len,warmup_tokens", [(4096, 16384), (8192, 4096)])
-def test_warmup_batch_is_a_prefill(monkeypatch, max_model_len, warmup_tokens):
+def test_warmup_batch_is_a_prefill(
+    runner_module, monkeypatch, max_model_len, warmup_tokens
+):
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(
         max_model_len=max_model_len,
@@ -38,12 +45,79 @@ def test_warmup_batch_is_a_prefill(monkeypatch, max_model_len, warmup_tokens):
 
     runner.warmup_model()
 
-    (batch,) = seen
+    batch, decode = seen
     assert batch.has_prefill
     assert batch.total_tokens_num == sum(batch.num_scheduled_tokens)
+    assert not decode.has_prefill
+    assert decode.total_seqs_num_decode == 256
 
 
-def test_every_stage_warms_up_on_the_rows_the_last_stage_does(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("dp_attention", [False, True])
+@pytest.mark.parametrize("dp_size", [1, 2])
+@pytest.mark.parametrize(
+    "width,tokens,dpa_rows,plain_dp_rows", [(1, 16, 4, 4), (8, 16, 2, 1), (8, 7, 0, 0)]
+)
+def test_dp_decode_warmup_independent_of_mixed(
+    runner_module,
+    monkeypatch,
+    mixed,
+    dp_attention,
+    dp_size,
+    width,
+    tokens,
+    dpa_rows,
+    plain_dp_rows,
+):
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=4,
+        enable_dp_attention=dp_attention,
+        enable_mixed_prefill_decode=mixed,
+        max_num_batched_tokens=tokens,
+        prefill_context_parallel_size=1,
+        speculative_config=(
+            SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=width - 1)
+            if width > 1
+            else None
+        ),
+    )
+    runner.block_size, runner.label = 16, "test"
+    seen, events = [], []
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: events.append("clean"))
+    runner.forward = lambda batch: (seen.append(batch), events.append("forward"))
+    monkeypatch.setattr(
+        runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=dp_size)
+    )
+    monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        runner_module.torch.cuda,
+        "reset_peak_memory_stats",
+        lambda: events.append("reset"),
+    )
+    runner.warmup_model()
+    rows = (dpa_rows if dp_attention else plain_dp_rows) if dp_size > 1 else 0
+    assert len(seen) == 1 + int(rows > 0)
+    # Keep the prefill peak when decode executes: no intervening reset.
+    assert events == ["reset"] + ["forward", "clean"] * len(seen)
+    if rows:
+        batch = seen[-1]
+        assert not batch.has_prefill and batch.is_dummy_run
+        assert batch.total_seqs_num_decode == rows
+        assert batch.total_tokens_num == rows * width <= runner.warmup_max_tokens()
+        assert batch.num_spec_step == width - 1
+        assert batch.num_scheduled_tokens.tolist() == [width] * rows
+        assert batch.context_lens.tolist() == [width + 1] * rows
+        if width > 1:
+            assert batch.scheduled_spec_decode_tokens.shape == (rows, width - 1)
+        else:
+            assert batch.scheduled_spec_decode_tokens is None
+
+
+def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
+    runner_module, monkeypatch
+):
     """A block drafter warms up on >= 2 sequences. Read off the drafter, a
     stage without one sent 1 x 5000 rows to a last stage expecting 2 x 4096."""
     monkeypatch.setattr(runner_module.torch.cuda, "empty_cache", lambda: None)
@@ -76,6 +150,7 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(monkeypatch):
 
 
 def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
+    runner_module,
     monkeypatch,
 ):
     """``--max-num-seqs 1``: the step's buffers hold one sequence, so the
