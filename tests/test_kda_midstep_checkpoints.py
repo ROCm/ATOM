@@ -150,6 +150,7 @@ def k3_modules():
             model=load("atom.models.kimi_k3.model"),
             writer=load("atom.model_ops.fla_ops.state_checkpoint"),
             initial=load("atom.model_ops.kimi_k3"),
+            glm=load("atom.models.glm5_next"),
         )
 
 
@@ -444,12 +445,15 @@ def test_the_forward_writes_heads_ends_and_conv_windows(cpu_checkpoint_writer):
     assert not conv_state[:, :, 3].any()
 
 
+@pytest.mark.parametrize("glm", [False, True], ids=["kimi", "glm"])
 @pytest.mark.parametrize("kind", ["none", "end", "mixed"])
 def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
-    kind, monkeypatch, k3_modules, cpu_checkpoint_writer
+    kind, glm, monkeypatch, k3_modules, cpu_checkpoint_writer
 ):
+    """GLM-5.3-Flash's KDA runs the same forward, on the row conv kernel."""
     model = k3_modules.model
-    layer = object.__new__(model.KimiKDAAttention)
+    cls = k3_modules.glm.Glm5NextKDAAttention if glm else model.KimiKDAAttention
+    layer = object.__new__(cls)
     torch.nn.Module.__init__(layer)
     layer.layer_name, layer.layer_num = "layer_0", 0
     layer.local_proj_size, layer.num_local_heads, layer.head_dim = 2, 1, 2
@@ -521,9 +525,13 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     monkeypatch.setattr(
         torch.ops.aiter, "kda_attention_with_output", model.kda_attention_with_output
     )
-    monkeypatch.setattr(
-        model, "causal_conv1d_fn", lambda x, *a, **kw: x.T.split(2, dim=-1)
-    )
+    token_tiles = []
+
+    def conv1d(x, *a, **kw):
+        token_tiles.append(kw["token_tiles"])
+        return x.T.split(2, dim=-1)
+
+    monkeypatch.setattr(model, "causal_conv1d_fn", conv1d)
     monkeypatch.setattr(
         k3_modules.initial,
         "gather_kda_initial_state",
@@ -545,6 +553,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
             layer, "_prefill_kda", lambda *a: pytest.fail("unneeded prefill wrapper")
         )
     output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    assert token_tiles == [not glm]
     assert len(calls) == 1
     q, initial, offsets = calls[0]
     selected = [*range(9), 4, 5, 6] if kind == "mixed" else list(range(9))
@@ -556,6 +565,17 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
     torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
+
+
+def test_glm_keeps_the_gathered_state_where_kimi_runs_paged(k3_modules):
+    """GLM-5.3-Flash's KDA keeps main's prefill: a step Kimi-K3 runs on the
+    paged state (no fork, fp32 pool, no checkpoint heads) gathers there."""
+    meta = SimpleNamespace(has_state_fork=False, ssm_checkpoints=None)
+    pool = torch.zeros(2, 1, 2, 2)
+    kimi = object.__new__(k3_modules.model.KimiKDAAttention)
+    glm = object.__new__(k3_modules.glm.Glm5NextKDAAttention)
+    assert kimi._paged_prefill(meta, pool)
+    assert not glm._paged_prefill(meta, pool)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashKDA needs a GPU")

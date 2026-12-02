@@ -54,21 +54,12 @@ def blocks(plan):
     return [(b.start, b.end, b.bounds, b.targets) for b in plan.blocks]
 
 
-def chunk_indices(cu, chunk=32):
-    """FlashKDA's `prepare_chunk_indices`."""
-    lens = torch.diff(torch.tensor(cu))
-    indices = torch.cat([torch.arange(-(-int(n) // chunk)) for n in lens])
-    return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).tolist()
-
-
 def test_a_prompt_end_anchor_cuts_one_row_in_two(k3):
     """KGAP's 1K cell: 1025 tokens after a 128K context, anchored at 1024."""
     plan = k3.split.plan_checkpoint_split(
         [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     )
     assert blocks(plan) == [(0, 1024, ((0, 1024),), 1), (1024, 1025, ((0, 1),), 0)]
-    chunks = plan.values.pop("split_chunks")
-    assert chunks == [v for c in range(32) for v in (0, c)] + [0, 0]
     assert plan.values == {
         "split_slots": [10, 10],
         "split_init": [1, 1],
@@ -174,7 +165,7 @@ def test_a_scheduled_prompt_cuts_at_its_anchor(k3):
     assert plan.values["split_ck_runtime"] == [seq.state_slot]
 
 
-def test_each_block_carries_flash_kdas_bounds_and_chunk_indices(k3):
+def test_each_block_carries_its_bounds(k3):
     targets = [(1, 7, 50, 0, 11), (2, 8, 70, 0, 12)]
     plan = k3.split.plan_checkpoint_split(targets, step([100, 100, 100, 100]))
     assert blocks(plan) == [
@@ -185,11 +176,6 @@ def test_each_block_carries_flash_kdas_bounds_and_chunk_indices(k3):
     assert plan.values["split_cu"] == [0, 100, 150, 0, 50, 120, 0, 30, 130]
     assert plan.values["split_slots"] == [10, 11, 11, 12, 12, 13]
     assert plan.values["split_init"] == [0, 0, 1, 0, 1, 0]
-    got = torch.tensor(plan.values["split_chunks"]).view(-1, 2).tolist()
-    want = []
-    for b in plan.blocks:
-        want += chunk_indices([0, *(e for _, e in b.bounds)])
-    assert got == want
 
 
 @pytest.mark.parametrize(
@@ -207,47 +193,15 @@ def test_the_heads_stay_where_the_blocks_cannot_run_in_place(targets, batch, k3)
     assert k3.split.plan_checkpoint_split(targets, batch) is None
 
 
-def flash_kda(route=lambda segmented, width, seqs, heads: False, **kw):
-    """The FlashKDA names `kda_ckpt_split` reads."""
-    calls = []
-
-    def seq_bounds(cu):
-        calls.append("bounds")
-        return "flash_kda's bounds"
-
-    fk = SimpleNamespace(
-        FLASH_KDA_CHUNK=32,
-        _SEG_MIN_CHUNKS=64,
-        _k2c_gluon_usable=route,
-        _seq_bounds=seq_bounds,
-        prepare_chunk_indices=chunk_indices_reader(calls, "flash_kda"),
-        calls=calls,
-    )
-    fk.__dict__.update(kw)
-    return fk
-
-
-def chunk_indices_reader(calls, module):
-    def prepare_chunk_indices(cu, chunk_size):
-        calls.append(f"{module} chunks")
-        return f"{module}'s chunks"
-
-    return prepare_chunk_indices
+def flash_kda(**kw):
+    """The FlashKDA name `kda_ckpt_split` reads."""
+    return SimpleNamespace(**{"FLASH_KDA_CHUNK": 32, **kw})
 
 
 @pytest.fixture
-def fake_aiter(monkeypatch, k3):
-    """FlashKDA and `chunk_delta_attn_fwd`'s module, as `kda_ckpt_split` sees
-    them, with the hook not yet installed."""
-    fk = flash_kda()
-    chunk_fwd = SimpleNamespace(
-        prepare_chunk_indices=chunk_indices_reader(fk.calls, "chunk_fwd")
-    )
-    monkeypatch.setattr(k3.split, "_flash_kda", lambda: fk)
-    monkeypatch.setattr(k3.split, "_chunk_fwd", lambda: chunk_fwd)
-    k3.split.install_host_bounds.cache_clear()
-    yield fk, chunk_fwd
-    k3.split.install_host_bounds.cache_clear()
+def chunk32(monkeypatch, k3):
+    """FlashKDA's chunk is the split's, so a planned split runs."""
+    monkeypatch.setattr(k3.split, "_flash_kda", flash_kda)
 
 
 def bound(k3, targets, batch):
@@ -270,34 +224,11 @@ def test_a_split_runs_on_flash_kdas_chunk(targets, scheduled, monkeypatch, k3):
     assert bound(k3, targets, step(scheduled)).runs()
 
 
-def test_no_split_runs_on_another_chunk(monkeypatch, k3):
-    monkeypatch.setattr(k3.split, "_flash_kda", lambda: flash_kda(FLASH_KDA_CHUNK=64))
+@pytest.mark.parametrize("fk", [flash_kda(FLASH_KDA_CHUNK=64), SimpleNamespace()])
+def test_no_split_runs_on_another_or_a_renamed_chunk(fk, monkeypatch, k3):
+    monkeypatch.setattr(k3.split, "_flash_kda", lambda: fk)
     split = bound(k3, [(0, 7, 1024, 0, 10)], step([1025]))
     assert not split.runs()
-
-
-def test_flash_kda_takes_the_bounds_off_a_blocks_cu_seqlens(fake_aiter, k3):
-    fk, chunk_fwd = fake_aiter
-    k3.split.install_host_bounds()
-    k3.split.install_host_bounds()
-    split = bound(k3, [(1, 7, 50, 0, 11)], step([100, 100]))
-    cu = split.blocks[0].cu_seqlens
-    assert fk._seq_bounds(cu) == ((0, 100), (100, 150))
-    for module in (fk, chunk_fwd):
-        got = module.prepare_chunk_indices(cu, 32)
-        assert got.tolist() == chunk_indices([0, 100, 150])
-    assert fk.calls == []
-    plain = torch.tensor([0, 100, 150], dtype=torch.int32)
-    assert fk._seq_bounds(plain) == "flash_kda's bounds"
-    assert fk.prepare_chunk_indices(plain, 32) == "flash_kda's chunks"
-    assert chunk_fwd.prepare_chunk_indices(plain, 32) == "chunk_fwd's chunks"
-    assert chunk_fwd.prepare_chunk_indices(cu, 64) == "chunk_fwd's chunks"
-    assert fk.calls == [
-        "bounds",
-        "flash_kda chunks",
-        "chunk_fwd chunks",
-        "chunk_fwd chunks",
-    ]
 
 
 def call_builder(k3, targets, batch, monkeypatch):
@@ -305,7 +236,8 @@ def call_builder(k3, targets, batch, monkeypatch):
     transfers, make_tensor = [], torch.tensor
 
     def record(values, **kwargs):
-        transfers.append(len(values))
+        if "device" in kwargs:
+            transfers.append(len(values))
         return make_tensor(values, **kwargs)
 
     monkeypatch.setattr(torch, "tensor", record)
@@ -350,13 +282,9 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
     assert first.cu_seqlens.tolist() == [0, 512, 1536]
     assert second.cu_seqlens.tolist() == [0, 1]
     assert first.cu_seqlens.dtype == torch.int32
-    assert first.cu_seqlens._atom_seq_bounds == ((0, 512), (512, 1536))
-    assert second.cu_seqlens._atom_seq_bounds == ((0, 1),)
     for block in split.blocks:
-        assert block.cu_seqlens._atom_chunk_indices.tolist() == chunk_indices(
-            block.cu_seqlens.tolist()
-        )
-        assert block.cu_seqlens._atom_chunk_indices.dtype == torch.int32
+        assert torch.equal(block.cu_seqlens_cpu, block.cu_seqlens)
+        assert block.cu_seqlens_cpu.device.type == "cpu"
     assert first.state_indices.tolist() == [3, 4]
     assert second.state_indices.tolist() == [4]
     assert first.has_initial_state.tolist() == [False, True]
@@ -366,7 +294,7 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
     assert [t.tolist() for t in second.checkpoints] == [[0], [8], [512], [1], [3]]
     int32 = [got["rows"], first.cu_seqlens, first.state_indices]
     int32 += [*first.checkpoints, *second.checkpoints, second.state_indices]
-    int32 += [first.cu_seqlens._atom_chunk_indices, second.cu_seqlens]
+    int32 += [second.cu_seqlens]
     assert len({t.untyped_storage().data_ptr() for t in int32}) == 1
 
 
@@ -461,7 +389,7 @@ CASES = {
 
 @pytest.mark.parametrize("case", CASES)
 def test_the_split_leaves_what_the_heads_leave(
-    case, monkeypatch, k3, cpu_writer, fake_aiter
+    case, monkeypatch, k3, cpu_writer, chunk32
 ):
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":

@@ -38,11 +38,6 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_sigmoid_gating_delta_rule,
 )
 from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
-from atom.model_ops.kimi_k3.flash_kda_tuning import (
-    apply_flash_kda_schedules,
-    balanced_chunks_per_seg,
-    check_flash_kda_names,
-)
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import (
     ColumnParallelLinear,
@@ -1080,6 +1075,11 @@ def _kda_recurrence(
 
 
 class KimiKDAAttention(nn.Module):
+    #: Kimi-K3's prefill paths: the token-tiled conv, FlashKDA on the paged
+    #: state and the checkpoint split (`_paged_prefill`). Measured on Kimi-K3.1
+    #: only; a subclass for another model sets it False to keep the gather path.
+    k3_prefill = True
+
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1223,9 +1223,6 @@ class KimiKDAAttention(nn.Module):
         in_proj_type, _ = effective_layer_quant(quant_config, f"{prefix}.in_proj")
         self.fuse_input_norm_quant = in_proj_type in _RMS_FUSABLE_QUANT_TYPES
         self.input_quant_prefix = f"{prefix}.in_proj"
-        # The prefill reaches into private FlashKDA names: fail here, naming
-        # the missing one, rather than at the first prefill.
-        check_flash_kda_names()
 
         # f_a is a column slice of the fused in_proj output, so it needs a
         # row-contiguous copy before f_b_proj's GEMM. When f_b_proj runs
@@ -1343,39 +1340,9 @@ class KimiKDAAttention(nn.Module):
         )
 
     def _chunk_kda(self, **kwargs):
-        """``chunk_kimi_delta_attn`` under the gfx950 FlashKDA schedules
-        (`apply_flash_kda_schedules`). A multi-sequence FlashKDA call goes
-        straight to ``flash_kda_fwd`` at `balanced_chunks_per_seg`'s segment
-        length, which the wrapper does not forward."""
+        """``chunk_kimi_delta_attn``, the prefill's one FlashKDA entry."""
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
-        apply_flash_kda_schedules()
-        cu = kwargs["cu_seqlens"]
-        if cu is not None and cu.shape[0] > 2:
-            from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
-
-            q, v = kwargs["q"], kwargs["v"]
-            flags = (
-                "use_qk_l2norm_in_kernel",
-                "use_gate_in_kernel",
-                "use_beta_sigmoid_in_kernel",
-            )
-            if flash_kda.AITER_FDA_ENABLE and flash_kda.flash_kda_supported(
-                q=q,
-                v=v,
-                chunk_size=flash_kda.FLASH_KDA_CHUNK,
-                safe_gate=kwargs["safe_gate"],
-                lower_bound=kwargs["lower_bound"],
-                A_log=kwargs["A_log"],
-                **{f: kwargs[f] for f in flags},
-            ):
-                cps = balanced_chunks_per_seg(cu, q.shape[2], v.shape[-1])
-                if cps is not None:
-                    for f in (*flags, "safe_gate"):
-                        del kwargs[f]
-                    return flash_kda.flash_kda_fwd(
-                        scale=q.shape[-1] ** -0.5, chunks_per_seg=cps, **kwargs
-                    )
         return chunk_kimi_delta_attn(**kwargs)
 
     def _paged_prefill(self, kda_metadata, ssm_state) -> bool:
@@ -1389,7 +1356,8 @@ class KimiKDAAttention(nn.Module):
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
         split = (ckpt or {}).get("kda_split")
         if (
-            getattr(kda_metadata, "has_state_fork", True)
+            not self.k3_prefill
+            or getattr(kda_metadata, "has_state_fork", True)
             or (
                 ckpt is not None
                 and "kda_tokens" in ckpt
@@ -1401,7 +1369,9 @@ class KimiKDAAttention(nn.Module):
             return False
         from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
 
-        return bool(flash_kda.AITER_FDA_ENABLE)
+        # A private aiter flag: if it is renamed, gather (main's path) rather
+        # than fail.
+        return bool(getattr(flash_kda, "AITER_FDA_ENABLE", False))
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
         """`_run_kda` with the state read from and written back to
@@ -1639,7 +1609,7 @@ class KimiKDAAttention(nn.Module):
                 k_dim_size=self.local_proj_size,
                 v_dim_size=self.local_proj_size,
                 metadata=kda_metadata,
-                token_tiles=True,
+                token_tiles=self.k3_prefill,
             )
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -1955,7 +1925,7 @@ class KimiKDAAttention(nn.Module):
             k_dim_size=self.local_proj_size,
             v_dim_size=self.local_proj_size,
             metadata=kda_metadata,
-            token_tiles=True,
+            token_tiles=self.k3_prefill,
         )
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)

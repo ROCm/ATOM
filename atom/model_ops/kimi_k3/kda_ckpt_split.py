@@ -15,10 +15,9 @@ that ends at a cut, the checkpoints there are copied out of those slots by the
 shared writer's end-target path, conv window and all. The recurrence runs each
 token once, and nothing is gathered or scattered.
 
-Every block is a varlen call. FlashKDA reads a call's sequence bounds and chunk
-indices back from ``cu_seqlens`` behind one-entry caches, so a step's blocks
-would sync the host on every call; the builder knows both, attaches them to
-each block's ``cu_seqlens``, and `install_host_bounds` makes FlashKDA take them.
+Every block is a varlen call. FlashKDA would read each call's sequence bounds
+back from ``cu_seqlens`` (a host sync per block), so the builder hands it the
+bounds it planned as ``cu_seqlens_cpu``.
 
 The blocks give the head path's bits when no call is segmented, every cut is on
 FlashKDA's chunk grid and the pass-C route is the same for both; elsewhere the
@@ -31,7 +30,6 @@ token recurrence KDA decode uses instead of FlashKDA.
 
 from __future__ import annotations
 
-import functools
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -45,14 +43,11 @@ CHUNK = 32
 #: it only wins up to 6-7 tokens. Its fp32 state is also closer to an fp32
 #: reference (tail-block error 4.40e-3 -> 3.36e-3 at 8193 tokens).
 TAIL_RECURRENT_MAX = 6
-_BOUNDS = "_atom_seq_bounds"
-_CHUNKS = "_atom_chunk_indices"
 #: Keys of the int32 lists `plan_checkpoint_split` adds to the step's transfer.
 _LISTS = (
     "split_slots",
     "split_init",
     "split_cu",
-    "split_chunks",
     "split_ck_rows",
     "split_ck_slots",
     "split_ck_offs",
@@ -67,41 +62,6 @@ def _flash_kda():
     return flash_kda
 
 
-def _chunk_fwd():
-    from aiter.ops.triton._triton_kernels.kimi_delta_attn import chunk_fwd
-
-    return chunk_fwd
-
-
-def _host_chunk_indices(chunk_indices):
-    def host_chunk_indices(cu_seqlens, chunk_size):
-        chunks = getattr(cu_seqlens, _CHUNKS, None)
-        if chunks is None or chunk_size != CHUNK:
-            return chunk_indices(cu_seqlens, chunk_size)
-        return chunks
-
-    return host_chunk_indices
-
-
-@functools.cache
-def install_host_bounds() -> None:
-    """Make FlashKDA read a block's sequence bounds and chunk indices off the
-    attributes the builder attached to its ``cu_seqlens``; any other tensor
-    takes FlashKDA's own (cached, host-syncing) path. ``chunk_delta_attn_fwd``
-    builds the chunk indices before it calls FlashKDA, under its own name for
-    the function. Once per process."""
-    fk = _flash_kda()
-    seq_bounds = fk._seq_bounds
-
-    def host_seq_bounds(cu_seqlens):
-        bounds = getattr(cu_seqlens, _BOUNDS, None)
-        return seq_bounds(cu_seqlens) if bounds is None else bounds
-
-    fk._seq_bounds = host_seq_bounds
-    for module in (fk, _chunk_fwd()):
-        module.prepare_chunk_indices = _host_chunk_indices(module.prepare_chunk_indices)
-
-
 class SplitBlock:
     """One FlashKDA call: tokens ``[start, end)`` of the step."""
 
@@ -110,6 +70,7 @@ class SplitBlock:
         start,
         end,
         cu_seqlens,
+        cu_seqlens_cpu,
         state_indices,
         has_initial_state,
         checkpoints,
@@ -120,6 +81,8 @@ class SplitBlock:
         #: the token recurrence (`TAIL_RECURRENT_MAX`), else None.
         self.tail = tail
         self.cu_seqlens = cu_seqlens
+        #: ``cu_seqlens`` on the host, for FlashKDA to plan from.
+        self.cu_seqlens_cpu = cu_seqlens_cpu
         self.state_indices = state_indices
         self.has_initial_state = has_initial_state
         #: `write_state_checkpoints`' rows, slots, offs, is_end, runtime_slots
@@ -133,23 +96,19 @@ class CheckpointSplit:
 
     def runs(self) -> bool:
         """Whether the forward takes the blocks rather than the heads: the
-        builder's cuts assume FlashKDA's chunk."""
-        return _flash_kda().FLASH_KDA_CHUNK == CHUNK
+        builder's cuts assume FlashKDA's chunk (a private aiter name: if it is
+        renamed, the heads run)."""
+        return getattr(_flash_kda(), "FLASH_KDA_CHUNK", None) == CHUNK
 
 
 class _HostBlock(NamedTuple):
     start: int
     end: int
-    #: Each row's ``(start, end)`` within the block, as FlashKDA's
-    #: ``_seq_bounds`` gives them.
+    #: Each row's ``(start, end)`` within the block.
     bounds: tuple[tuple[int, int], ...]
     targets: int
     #: The longest row when the block runs on the token recurrence, else 0.
     tail: int = 0
-
-    @property
-    def chunks(self) -> int:
-        return sum(-(-(e - s) // CHUNK) for s, e in self.bounds)
 
 
 class CheckpointSplitPlan:
@@ -161,9 +120,8 @@ class CheckpointSplitPlan:
 
     def bind(self, tensors: dict[str, torch.Tensor]) -> CheckpointSplit:
         init = tensors["split_init"] != 0
-        chunk_indices = tensors["split_chunks"].view(-1, 2)
-        ck = [tensors[name] for name in _LISTS[4:]]
-        blocks, row, chunk, target, tail_at = [], 0, 0, 0, 0
+        ck = [tensors[name] for name in _LISTS[3:]]
+        blocks, row, target, tail_at = [], 0, 0, 0
         for b in self.blocks:
             tail = None
             if b.tail:
@@ -173,13 +131,15 @@ class CheckpointSplitPlan:
             rows = slice(row, row + len(b.bounds))
             targets = slice(target, target + b.targets)
             cu_seqlens = tensors["split_cu"][row + len(blocks) :][: len(b.bounds) + 1]
-            setattr(cu_seqlens, _BOUNDS, b.bounds)
-            setattr(cu_seqlens, _CHUNKS, chunk_indices[chunk : chunk + b.chunks])
+            cu_seqlens_cpu = torch.tensor(
+                [0, *(e for _, e in b.bounds)], dtype=torch.int32
+            )
             blocks.append(
                 SplitBlock(
                     start=b.start,
                     end=b.end,
                     cu_seqlens=cu_seqlens,
+                    cu_seqlens_cpu=cu_seqlens_cpu,
                     state_indices=tensors["split_slots"][rows],
                     has_initial_state=init[rows],
                     checkpoints=(tuple(t[targets] for t in ck) if b.targets else None),
@@ -187,7 +147,6 @@ class CheckpointSplitPlan:
                 )
             )
             row += len(b.bounds)
-            chunk += b.chunks
             target += b.targets
         return CheckpointSplit(blocks)
 
@@ -229,9 +188,6 @@ def plan_checkpoint_split(targets, batch) -> CheckpointSplitPlan | None:
             (max(lo, starts[r]) - lo, min(hi, starts[r + 1]) - lo) for r in rows
         )
         values["split_cu"] += [0, *(e for _, e in bounds)]
-        for i, (s, e) in enumerate(bounds):
-            for c in range(-(-(e - s) // CHUNK)):
-                values["split_chunks"] += [i, c]
         resumes = [int(cached[r] > 0 or lo > starts[r]) for r in rows]
         for r, resume in zip(rows, resumes):
             values["split_slots"].append(slots[r])
@@ -284,7 +240,6 @@ def run_checkpoint_split(
     )
     from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
 
-    install_host_bounds()
     out = torch.empty_like(v)
     beta = beta.float()
     query_start_loc = kda_metadata.non_spec_query_start_loc
@@ -325,6 +280,7 @@ def run_checkpoint_split(
                 safe_gate=layer._kda_gate_lower_bound is not None,
                 lower_bound=layer._kda_gate_lower_bound,
                 cu_seqlens=block.cu_seqlens,
+                cu_seqlens_cpu=block.cu_seqlens_cpu,
                 state_v_first=True,
                 out=out[:, rows],
                 state_cache=ssm_state,
