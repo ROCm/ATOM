@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Backward-compatible entry point for the ATOM OpenAI API server.
 
@@ -8,9 +9,9 @@ Usage:
 """
 
 if __name__ == "__main__":
-    from atom.metrics.prometheus import initialize_metrics
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
 
 from atom.utils import envs, set_ulimit
 

@@ -1,20 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Building a FlyDSL launcher without launching it, what its binary asks of the
 GPU, and its hand-offs traced while it builds (``plan.check`` holds them to the
 contract)."""
 
-import os
 import re
-from contextlib import contextmanager
 
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, recording
-
-# FlyDSL's compile-only switch (flydsl.utils.env CompileEnvManager.compile_only),
-# read at every call: a launcher called under it compiles, keeps the binary in its
-# in-memory cache and returns without launching
-_COMPILE_ONLY = "COMPILE_ONLY"
+from atom.process_env import scoped_env
 
 # the code object's kernel metadata (msgpack): a key, then its value. The
 # spill counts are absent from older code objects
@@ -31,18 +26,13 @@ _SYMBOL_KEY = b".symbol"
 _MANGLED = re.compile(r"_ZN((?:\d+\w+?)+)E")
 
 
-@contextmanager
 def compile_only():
-    """Launcher calls inside this block compile and do not run."""
-    before = os.environ.get(_COMPILE_ONLY)
-    os.environ[_COMPILE_ONLY] = "1"
-    try:
-        yield
-    finally:
-        if before is None:
-            del os.environ[_COMPILE_ONLY]
-        else:
-            os.environ[_COMPILE_ONLY] = before
+    """Launcher calls inside this block compile and do not run: FlyDSL's
+    compile-only switch (flydsl.utils.env CompileEnvManager.compile_only), read
+    at every call, makes a launcher compile, keep the binary in its in-memory
+    cache and return without launching. A ``scoped_env``, so for one thread at
+    a time: threads that compile together share one block around all of them."""
+    return scoped_env(COMPILE_ONLY="1")
 
 
 def compile_kernels(kernels) -> list:

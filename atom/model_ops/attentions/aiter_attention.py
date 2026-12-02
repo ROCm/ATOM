@@ -49,6 +49,21 @@ from .token_layout.slots import slot_mapping
 logger = logging.getLogger("atom")
 
 
+def _dense_decode_metadata_read(model_runner) -> bool:
+    """Whether a decode step's dense-attention metadata, `kv_indices` and the
+    FlyDSL work plan, has a reader.
+
+    The model and its drafter each say (`reads_dense_decode_metadata`): a model
+    whose attention layers all find their pages another way, or a drafter that
+    builds its own, says no. One that does not say reads them.
+    """
+    model = getattr(model_runner, "model", None)
+    drafter = getattr(model_runner, "drafter", None)
+    return getattr(model, "reads_dense_decode_metadata", True) or (
+        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    )
+
+
 def cdiv(a, b):
     return (a + b - 1) // b
 
@@ -213,6 +228,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
+        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
+        if not self._dense_decode_metadata_read:
+            logger.info(
+                "decode steps build no kv_indices / FlyDSL work plan: neither "
+                "the model nor its drafter reads them"
+            )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
         # `CommonAttentionBuilder` holds it to dividing the scheduler's.
@@ -1104,16 +1125,17 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            max_seqlen_k,
-        )
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens
-        )
+        if self._dense_decode_metadata_read:
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                max_seqlen_k,
+            )
+            attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
+                attn_metadata.context_lens
+            )
         if self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
@@ -1159,7 +1181,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
+        # The base's work is the micro-batch's kv_indices, built only for a
+        # reader (`_dense_decode_metadata_read`).
+        if self._dense_decode_metadata_read:
+            super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):
             self.set_aiter_persistent_worker_buffers(

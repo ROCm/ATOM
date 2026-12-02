@@ -34,9 +34,10 @@ through the per-row ASM / Gluon decode the target's sparse layers run and a
 page-16 table ``prepare_paged_block`` builds outside the graph; the block's own K/V
 are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
-captured like the other drafts. The per-row decode takes one KV head per rank,
-so the draft needs TP >= its KV head count (4) to draft; a P/D producer only
-writes context K/V, so it may hold several (all four on a TP1 PP stage).
+captured like the other drafts. The per-row decode takes one KV head a row: a
+rank that holds several (all 4 at TP1, e.g. under DP + EP; 2 at TP2) decodes
+each block position as one row per KV head. The draft runs at any TP that
+divides its 64 attention heads (TP1: 4 KV heads a rank, TP2: 2, TP >= 4: one).
 
 Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
   language_model.model.dspark.fc.weight                       [6144, 5 * 6144]
@@ -60,7 +61,6 @@ from aiter.rotary_embedding import get_rope
 from torch import nn
 
 from atom.config import QuantizationConfig
-from atom.kv_transfer.disaggregation import kv_config_has_producer
 from atom.model_ops.layernorm import GemmaRMSNorm
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -120,12 +120,13 @@ def _window_rows(
     bt16_flat: torch.Tensor,  # [(rb + 1) * P] request tables, then P of slack
     ctx_eff: torch.Tensor,  # [rb] keys each request can read
     positions: torch.Tensor,  # [rb * T] each row's own position
-    row_req: torch.Tensor,  # [rb * T] the request each row belongs to
+    row_req: torch.Tensor,  # [rb * T * H] the request each (row, KV head) belongs to
     window: int,  # 0: attend the whole context
     real_rows: int,  # rows past this are padding
-    start16: torch.Tensor,  # [rb * T] int64 scratch
-    out_tables: torch.Tensor,  # [rb * T, P]
-    out_lens: torch.Tensor,  # [rb * T]
+    start16: torch.Tensor,  # [rb * T * H] int64 scratch
+    out_tables: torch.Tensor,  # [rb * T * H, P]
+    out_lens: torch.Tensor,  # [rb * T * H]
+    kv_heads: torch.Tensor | None = None,  # [H] = arange(H), when H > 1
 ) -> None:
     """Each block row's page-16 table and length under the sliding window.
 
@@ -136,19 +137,32 @@ def _window_rows(
     the P-wide window of its request's table from that page on, taken from
     the flat buffer; its length ends it within its own request's columns,
     so what that window runs into past them is never read.
+
+    With H > 1 KV heads a rank, every row is written once per KV head,
+    position-major, its pages KV-head encoded (page p of head h is
+    ``p * H + h``, what the target's fused top-k emits), straight into the
+    ``[rows * H, P]`` tables ``sparse_pa_per_row`` reads.
     """
     P = out_tables.shape[1]
+    rows = positions.numel()
+    H = out_tables.shape[0] // rows
     if window:
-        torch.sub(positions, window - 1, out=start16)
+        torch.sub(
+            positions.view(rows, 1).expand(rows, H),
+            window - 1,
+            out=start16.view(rows, H),
+        )
         start16.clamp_(min=0).div_(ASM_PAGE_SIZE, rounding_mode="floor")
         # Pad rows read one page.
-        start16[real_rows:].zero_()
+        start16[real_rows * H :].zero_()
     else:
         start16.zero_()
     torch.index_select(ctx_eff, 0, row_req, out=out_lens)
     out_lens.sub_(start16, alpha=ASM_PAGE_SIZE)
     start16.add_(row_req, alpha=P)  # each row's first entry in the flat buffer
     torch.index_select(bt16_flat.unfold(0, P, 1), 0, start16, out=out_tables)
+    if H > 1:
+        out_tables.view(rows, H, P).mul_(H).add_(kv_heads.view(1, H, 1))
 
 
 class M3DSparkAttention(nn.Module):
@@ -171,15 +185,6 @@ class M3DSparkAttention(nn.Module):
             raise ValueError(
                 f"DSpark draft has {self.total_num_heads} attention heads, which "
                 f"is not divisible by TP size {tp_size}."
-            )
-        # A P/D producer never runs the block pass
-        # (`Drafter.context_kv_only`); it only writes context K/V.
-        producer = kv_config_has_producer(atom_config.kv_transfer_config)
-        if self.total_num_kv_heads > tp_size and not producer:
-            raise ValueError(
-                "The MiniMax-M3.1 DSpark draft decodes its block per row with one "
-                f"KV head per rank, so it needs TP >= {self.total_num_kv_heads} "
-                f"(its KV head count); got TP {tp_size}."
             )
         self.num_heads = self.total_num_heads // tp_size
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
@@ -287,13 +292,6 @@ class M3DSparkAttention(nn.Module):
         page another request owns (under prefix caching, a shared prefix) --
         then decode per row.
         """
-        if self.num_kv_heads != 1:
-            # Before any K/V is written: only a P/D producer, which never
-            # drafts, is built with more than one KV head per rank.
-            raise RuntimeError(
-                f"The block pass decodes one KV head per rank; this rank holds "
-                f"{self.num_kv_heads} of {self.total_num_kv_heads}"
-            )
         qkv = linear_out(self.qkv_proj(hidden_states))
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         cache = self._bound_cache()
@@ -322,7 +320,10 @@ class M3DSparkAttention(nn.Module):
         (``dspark_bt16_rows`` / ``dspark_ctx_rows``, sliding window applied
         there), through the same per-row ASM / Gluon decode the target's sparse
         layers run -- no host sync, fixed shapes, so the block can be captured.
-        The context is read once per block position, one KV head per rank.
+        The context is read once per block position and KV head: with several
+        KV heads on the rank the tables hold a row per (position, KV head), which
+        `sparse_pa_per_row` folds into the row dimension as the target's sparse
+        layers do.
         """
         k16, v16, ks16, vs16 = cache  # page-16 views, see _bound_cache
         rows = q.shape[0]
@@ -452,6 +453,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             ]
         )
         self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
+        self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
         # 0 or absent: every block row attends the whole context.
         self.sliding_window = int(getattr(config, "sliding_window", 0) or 0)
@@ -483,16 +486,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             (max_bs + 1) * P, dtype=torch.int32, device=device
         )
         self._bt16 = self._bt16_flat[: max_bs * P].view(max_bs, P)
-        self._bt16_rows = torch.zeros(max_bs * T, P, dtype=torch.int32, device=device)
-        self._ctx_rows = torch.zeros(max_bs * T, dtype=torch.int32, device=device)
+        # A row per (block position, KV head), as `sparse_pa_per_row` reads them.
+        H = self.kv_heads_per_rank
+        rows = max_bs * T * H
+        self._bt16_rows = torch.zeros(rows, P, dtype=torch.int32, device=device)
+        self._ctx_rows = torch.zeros(rows, dtype=torch.int32, device=device)
         self._row_req = torch.arange(
             max_bs, dtype=torch.int64, device=device
-        ).repeat_interleave(T)
+        ).repeat_interleave(T * H)
         self._sub_pages = torch.arange(
             PAGES_PER_SPARSE_BLOCK, dtype=torch.int32, device=device
         )
-        self._start16 = torch.zeros(max_bs * T, dtype=torch.int64, device=device)
+        self._start16 = torch.zeros(rows, dtype=torch.int64, device=device)
         self._ctx_eff = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        self._kv_heads = torch.arange(H, dtype=torch.int32, device=device)
 
     def prepare_paged_block(
         self,
@@ -539,7 +546,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             # A pad row reads one page: page 0.
             bt16[scheduled_bs:, :PAGES_PER_SPARSE_BLOCK].copy_(self._sub_pages)
 
-        rows = running_bs * T
+        rows = running_bs * T * self.kv_heads_per_rank
         _window_rows(
             self._bt16_flat,
             ctx_eff,
@@ -550,6 +557,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._start16[:rows],
             self._bt16_rows[:rows],
             self._ctx_rows[:rows],
+            self._kv_heads,
         )
         attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
         attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]

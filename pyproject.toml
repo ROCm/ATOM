@@ -26,6 +26,16 @@ diffusion = ["av", "pillow", "torchaudio"]
 # plugin, gfx942): mori CCO SDMA with the MI308X engine balancing
 # (ROCm/mori#921, #944). Not needed otherwise; the ATOM images ship it.
 qwen38-tp-sdma = ["amd-mori-nightly>=1.2.6.dev20261116"]
+# The non-GPU unit tests (.github/scripts/run_unit_tests.sh, which runs them on
+# pytest-xdist workers). requests is imported by tests/ only: datasets>=5.1
+# stopped pulling it in, and one failed import at collection aborts the whole
+# run. av, pillow and httpx are the atom/diffusion tests' (without them those
+# tests self-skip via importorskip and the subsystem gets no coverage); not
+# `diffusion` itself, whose torchaudio would pull a torch of its own. einops is
+# a base dependency already. grpcio-tools is the protoc that wrote the
+# committed *_pb2 modules: test_grpc_proto.py regenerates them and fails on any
+# difference from the protos (it also needs the `grpc` extra).
+test = ["pytest", "pytest-xdist", "msgpack", "quart", "requests", "av", "pillow", "httpx", "grpcio-tools==1.78.0"]
 
 [project.urls]
 Homepage = "https://github.com/ROCm/ATOM"
