@@ -28,6 +28,7 @@ that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
 )
@@ -48,6 +49,11 @@ def v41_record_tbo_expert_output(output: torch.Tensor) -> None:
 
     if tbo_active():
         output.record_stream(torch.cuda.current_stream())
+
+
+def _text_only_step() -> bool:
+    """No image rows this step: `MoE._topk` routes with the one bias."""
+    return getattr(get_forward_context().attn_metadata, "image_mask", None) is None
 
 
 class MoE(V4MoE):
@@ -79,6 +85,14 @@ class MoE(V4MoE):
         )
 
         self.experts.custom_routing_function = self._topk
+        # `_topk` on a text-only step (its bias and scaling factor), in one
+        # launch with the placement.
+        self.experts.fused_route = FusedRoute.for_layer(
+            self.experts,
+            self.gate.e_score_correction_bias,
+            self.routed_scaling_factor,
+            applies=_text_only_step,
+        )
 
     def _topk(self, hidden_states, gating_output, topk, renormalize):
         image_mask = getattr(get_forward_context().attn_metadata, "image_mask", None)
