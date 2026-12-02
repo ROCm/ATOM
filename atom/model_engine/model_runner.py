@@ -4854,9 +4854,7 @@ class ModelRunner:
                     else self.capture_sizes
                 )
                 for bs in capture_range:
-                    if not vote.proceed():
-                        break  # a rank failed: every rank stops here, paired
-                    with vote.guard():
+                    with vote.guard():  # the host side of the bucket: no collective yet
                         if self.rank == 0:
                             capture_range.set_description(
                                 f"Capturing {bs=}, {max_q_len=}"
@@ -4900,6 +4898,12 @@ class ModelRunner:
                             in_hipgraph=True,
                         )
 
+                    # The warmup runs the model's collectives: every rank must be here,
+                    # and a rank that failed above (or in the last bucket's recording)
+                    # says so now, before any peer enters them.
+                    if not vote.proceed():
+                        break  # every rank stops here, paired
+                    with vote.guard():
                         # Warmup
                         model_positions = (
                             self._mrope_positions_view(running_tokens)
@@ -5110,23 +5114,27 @@ class ModelRunner:
         )
         vote = self.capture_vote
         for running_tokens in sizes:
-            if not vote.proceed():  # the warmup pass runs the model's collectives
+            # Every rank records this bucket at once and replays it only
+            # together, a decoding rank included (`ForwardMode.
+            # _pad_to_token_graph`), so the recording's collectives -- the
+            # MoE's DP exchange among them -- are sized for every rank at it.
+            with vote.guard():
+                self.running_tokens_per_dp_rank.fill(running_tokens)
+            # A fresh step for each pass: a replaying forward spends its
+            # step's indptrs on the tail (`rows_of`).
+            for mode in (None, "record"):
+                step = None
+                with vote.guard():
+                    step = self._build_capture(
+                        builder.build_for_token_graph_capture, running_tokens
+                    )
+                if mode is None and not vote.proceed():
+                    break  # the warmup pass runs the model's collectives
+                with vote.guard():
+                    self._run_capture_prefill(*step, mode)
+            if vote.stopped:
                 break
             with vote.guard():
-                # Every rank records this bucket at once and replays it only
-                # together, a decoding rank included (`ForwardMode.
-                # _pad_to_token_graph`), so the recording's collectives -- the
-                # MoE's DP exchange among them -- are sized for every rank at it.
-                self.running_tokens_per_dp_rank.fill(running_tokens)
-                # A fresh step for each pass: a replaying forward spends its
-                # step's indptrs on the tail (`rows_of`).
-                for mode in (None, "record"):
-                    self._run_capture_prefill(
-                        *self._build_capture(
-                            builder.build_for_token_graph_capture, running_tokens
-                        ),
-                        mode,
-                    )
                 torch.cuda.synchronize()
         if sizes and self.rank == 0 and vote.failure is None:
             logger.info(
@@ -5146,17 +5154,24 @@ class ModelRunner:
         variants = (True, False) if dp > 1 else (True,)
         vote = self.capture_vote
         for running_bs in sizes:
-            if not vote.proceed():  # the warmup pass runs the model's collectives
-                break
-            with vote.guard():
-                for finishing in variants:
-                    for mode in (None, "record_req"):
-                        attn_metadata, context = self._build_capture(
+            for finishing in variants:
+                for mode in (None, "record_req"):
+                    step = None
+                    with vote.guard():
+                        step = self._build_capture(
                             builder.build_for_req_graph_capture, running_bs, finishing
                         )
                         # Every rank records the same synthetic step.
-                        self.running_tokens_per_dp_rank.fill(context.scheduled_tokens)
-                        self._run_capture_prefill(attn_metadata, context, mode)
+                        self.running_tokens_per_dp_rank.fill(step[1].scheduled_tokens)
+                    if mode is None and not vote.proceed():
+                        break  # the warmup pass runs the model's collectives
+                    with vote.guard():
+                        self._run_capture_prefill(*step, mode)
+                if vote.stopped:
+                    break
+            if vote.stopped:
+                break
+            with vote.guard():
                 torch.cuda.synchronize()
         if sizes and self.rank == 0 and vote.failure is None:
             logger.info("Prefill request graphs recorded for running_bs %s", sizes)

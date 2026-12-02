@@ -10,7 +10,7 @@ in host code between two collectives (a model-code exception, an allocation that
 op that is not legal under capture, an extension's error) and leaves the capture leaves its
 peers waiting in the next collective, for ever.
 
-So the ranks agree before each step that executes collectives: ``proceed()`` is one
+So the ranks agree before each step that executes collectives, after the host-side work that precedes it (building and staging the step: where most failures are): ``proceed()`` is one
 all-reduce (MIN) on the world's CPU (gloo) group, "is every rank fine so far?". A rank that
 raises inside ``guard()`` does not leave: it records the failure and brings it to its next
 vote. If any rank failed, every rank stops at that vote, with the collective sequences still

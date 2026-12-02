@@ -412,9 +412,7 @@ class Drafter(abc.ABC):
         )  # every rank agrees before each warmup (`capture_vote`)
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
-                if not vote.proceed():  # the pass's warmup runs the model's collectives
-                    return  # a rank failed: every rank stops here, paired
-                with vote.guard():
+                with vote.guard():  # the host side of the warmup: no collective yet
                     attn_metadata, context = build_context(bs=bs)
                     context.is_draft = True
                     # Every warmed pass is decode-shaped and DP-uniform: the graphs
@@ -439,6 +437,9 @@ class Drafter(abc.ABC):
                         running_tokens_are_unified=True,
                         scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
                     )
+                if not vote.proceed():  # the pass's warmup runs the model's collectives
+                    return  # a rank failed: every rank stops here, paired
+                with vote.guard():
                     pass_.warmup(bs)
                     if end_trace is not None:
                         step = pass_.name.rsplit(".", 1)[-1].lstrip("_")

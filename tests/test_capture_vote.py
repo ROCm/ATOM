@@ -231,3 +231,29 @@ def test_a_failure_after_the_last_vote_has_nobody_to_tell(monkeypatch):
     vote.announce("late")
 
     assert vote.failure == "late" and vote.votes == 0
+
+
+def test_a_failure_in_the_host_part_of_a_bucket_is_voted_before_anyone_warms_up(world):
+    """The vote sits between a bucket's host side (building and staging its step) and its
+    warmup, which runs the collectives: a rank that fails in the host side must stop its
+    peers before they enter the warmup, not after."""
+
+    def capture(rank, vote, log):
+        for k in range(6):
+            with vote.guard():
+                if k == 3 and rank == 2:
+                    raise RuntimeError("building the step failed")
+                log.append(("host", k))
+            if not vote.proceed():
+                break
+            with vote.guard():
+                log.append(("warmup", k))  # runs collectives
+
+    logs, outcomes = _run(world(4), 4, capture)
+
+    for rank in range(4):
+        assert ("warmup", 3) not in logs[rank], "nobody warmed up bucket 3"
+        assert ("warmup", 2) in logs[rank]
+    assert ("host", 3) in logs[0] and ("host", 4) not in logs[0]
+    assert "building the step failed" in outcomes[2][0]
+    assert len({o[1] for o in outcomes}) == 1
