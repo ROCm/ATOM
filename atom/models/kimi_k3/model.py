@@ -683,7 +683,7 @@ class KimiSparseMoeBlock(nn.Module):
         """``_apply_routed_norm_and_up_proj``, its up-projection K2-DP's launch
         where that serves the call. Eager only, like ``k2_dp_front``."""
         k2_dp = self.k2_dp
-        if k2_dp is None or not k2_dp.serves_rows(routed_output.shape[0]):
+        if k2_dp is None or not k2_dp.serves_up_rows(routed_output.shape[0]):
             return self._apply_routed_norm_and_up_proj(routed_output)
         normed = self.routed_expert_norm(routed_output)
         if k2_dp.serves_up(normed):

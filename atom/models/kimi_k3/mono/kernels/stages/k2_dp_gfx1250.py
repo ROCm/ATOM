@@ -53,8 +53,8 @@ ROWS = 16
 # Token rows one TDM pipeline holds: four M16 tiles by default, the widest
 # ``gemv_tdm.project`` is measured for. 80 (five) still fits its LDS with both
 # token slabs and every weight stage, and walks a 160-row step in two groups,
-# reading the weights twice rather than three times
-# (ATOM_KIMI_MONO_DP_GROUP_ROWS).
+# reading the weights twice rather than three times. The host builds the sizes
+# its width policy uses (``mono.k2_dp.WIDTH_POLICY``).
 GROUP_ROWS = 64
 GROUP_ROWS_CHOICES = (64, 80)
 # The widest step the buffers are sized for (a DP rank's rows: running requests
@@ -114,7 +114,11 @@ def _overlay_lds(group_rows: int):
 
 
 def _group_rows(group_rows: int | None) -> int:
-    rows = envs.ATOM_KIMI_MONO_DP_GROUP_ROWS if group_rows is None else group_rows
+    """``group_rows``, else ``ATOM_KIMI_MONO_DP_GROUP_ROWS`` where it forces one
+    (0 leaves the choice to the host's width policy), else ``GROUP_ROWS``."""
+    if group_rows is None:
+        group_rows = envs.ATOM_KIMI_MONO_DP_GROUP_ROWS or GROUP_ROWS
+    rows = group_rows
     if rows not in GROUP_ROWS_CHOICES:
         raise ValueError(f"K2-DP group rows {rows}: not one of {GROUP_ROWS_CHOICES}")
     return rows
