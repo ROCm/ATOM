@@ -1,0 +1,17 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261202-r2",
+ "digest": "sha256:d90e82740ea3b9cb0ec2cf9f2735553206bb02279ad03ab51e1002682f34b403",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261202",
+ "note": "same-session rebuild after ROCm/aiter#8889 merged; used for DeepSeek-V4-Pro only",
+ "atom": {
+  "commit": "8ccfdb0aeb0f960c22167ef11a8ebed3813f5ec9",
+  "date": "2026-12-02",
+  "title": "[P/D] Early handoff: answer when P schedules the prefill; default on (follow-up to #3773) (#3976)"
+ },
+ "aiter": {
+  "commit": "1eb4d689bc1c15c228749f64c802a4870cf63779",
+  "date": "2026-12-02",
+  "title": "[Triton/Gluon] gfx1250 96cu gemm_a16w16: GPT-OSS TP2 decode M 129..256 (#8859)"
+ },
+ "dependency_changes": []
+}
