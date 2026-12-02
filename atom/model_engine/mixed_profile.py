@@ -157,9 +157,9 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         )
     ]
     if runner.config.enable_dp_attention:
-        # Only DP-unified pure decode runs the sharded LM head and its
-        # collective buffers. Use full verification width for its maximum
-        # row count, charging each request its complete scheduled draft span.
+        # Cover DP-unified pure decode at its maximum schedulable row count,
+        # charging each request its complete scheduled draft span. This also
+        # profiles the DP-sharded head when its own eligibility checks pass.
         decode_bs = min(runner.config.max_num_seqs, runner.warmup_max_tokens() // width)
         if decode_bs:
             shapes.append((0, decode_bs, width))
