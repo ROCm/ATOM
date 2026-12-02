@@ -278,6 +278,8 @@ them run the command in that round, before the step, held or not
 (`_run_dp_round`); the deadline is decided by the group, so a command that is
 past it before every engine had it fails on all of them and runs on none. A lone
 engine has no group and just runs it.
+Under pipeline parallelism the engines are the stages of one replica, not a DP group, and a KV-moving
+command goes head first: `CoreManager` sends it without `dp_sync` there.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears
