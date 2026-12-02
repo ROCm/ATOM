@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter, stubbed_aiter
+from aiter_stub import atom_under_stubs, stubbed_aiter
 from conftest import MockConfig
 
 with stubbed_aiter():
@@ -40,7 +40,7 @@ from atom.sampling_params import SamplingParams
 
 @pytest.fixture(scope="module")
 def model_runner():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load("atom.model_engine.model_runner")
 
 
