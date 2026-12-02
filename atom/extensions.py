@@ -19,12 +19,11 @@ extension that is not installed, a name two packages provide and a ``load`` that
 raises refuse the start (`ExtensionLoadError`): ATOM never runs without an
 extension that was asked for.
 
-``load_extensions`` is idempotent and is called by each process that runs code an
-extension extends: a model runner (``ModelRunner.__init__``), a weight-cache rank
-(``_serve_rank``) and the API server, both its main process and each front-end
-worker (``api_server``). Processes are spawned and share only the environment. The
-engine core processes load none. A program that uses ``LLMEngine`` without the API
-server calls it itself.
+``load_extensions`` is idempotent and is called by the processes that build the
+model: a model runner (``ModelRunner.__init__``) and, for now, a weight-cache rank
+(``_serve_rank``). Processes are spawned and share only the environment. The API
+server's processes and the engine core processes load none: an extension acts on the
+model and its runner, and is controlled from outside ATOM (over HTTP).
 
 Caching. An extension may change what ATOM builds (the traced graph, the model that
 fills a weight-cache daemon). Two caches are keyed on it: the compile cache

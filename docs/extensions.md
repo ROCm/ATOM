@@ -30,12 +30,12 @@ when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called
 and refuses the start.
 
 Processes are spawned and share only the environment, so each loads the extensions
-itself: a model runner (`ModelRunner.__init__`), a weight-cache rank (`_serve_rank`)
-and the API server, its main process and each front-end worker
-(`atom/entrypoints/openai/api_server.py`; a route an extension adds to `app` is
-served there). The engine core processes load none. A program that uses `LLMEngine`
-without the API server calls `atom.extensions.load_extensions()` itself. An extension
-is installed on every node that runs a rank.
+itself: a model runner (`ModelRunner.__init__`) and, for now, a weight-cache rank
+(`_serve_rank`). The API server's processes (its main process, its front-end workers)
+and the engine core processes load none: an extension acts on the model and the runner,
+and is controlled from outside ATOM over HTTP (the API server's generic endpoints), not
+through a route it adds to the server. An extension is installed on every node that runs
+a rank.
 
 ## Keys
 

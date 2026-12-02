@@ -159,12 +159,14 @@ def test_the_processes_that_run_extended_code_load_the_extensions():
     assert ast.unparse(_body(runner)[0]) == "extensions.load_extensions()"
     rank = _function("model_loader/weight_cache/daemon.py", "_serve_rank")
     assert "extensions.load_extensions()" in ast.unparse(rank)
-    for name in ("main", "_frontend_worker_main"):
-        func = _function("entrypoints/openai/api_server.py", name)
-        assert ast.unparse(func).count("extensions.load_extensions()") == 1, name
-    # The engine core processes load none.
-    for path in ("model_engine/engine_core.py", "model_engine/engine_utility.py"):
-        assert "load_extensions" not in (ROOT / path).read_text(encoding="utf-8")
+    # The API server's processes and the engine core processes load none: an extension
+    # acts on the model and the runner and is controlled from outside, over HTTP.
+    for path in (
+        "entrypoints/openai/api_server.py",
+        "model_engine/engine_core.py",
+        "model_engine/engine_utility.py",
+    ):
+        assert "load_extensions" not in (ROOT / path).read_text(encoding="utf-8"), path
 
 
 # -- cache factors ------------------------------------------------------------------
