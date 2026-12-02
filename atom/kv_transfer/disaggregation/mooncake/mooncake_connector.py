@@ -1311,6 +1311,9 @@ class MooncakeConnector(KVConnectorBase):
                 # Every engine uses the reachable control address. Each
                 # engine's device filter independently selects its RDMA rail.
                 local_ip_for_device=lambda _device: self.local_ip,
+                # Same thread setup as the send workers that used to run
+                # this registration (_make_send_executor).
+                thread_initializer=lambda: torch.cuda.set_device(self._cuda_device),
             )
             logger.info(
                 "Mooncake matched rails enabled: primary=%s rails=%s",
@@ -1792,6 +1795,10 @@ class MooncakeConnector(KVConnectorBase):
 
         if self._rail_pool is not None:
             self._rail_pool.set_regions(reg_ptrs, reg_sizes)
+            # Register every matched rail now, in parallel, before the producer
+            # serves, so no transfer waits on a rail's memory registration. A
+            # rail that fails stays failed; the primary and other rails serve.
+            self._rail_pool.initialize_rails()
         if self._landing is not None:
             # Registered and warmed up before any producer can learn its
             # address, and before CUDA graph capture.
