@@ -349,6 +349,8 @@ def project(
     x_cache_policy: int = 0,
     wide: bool = True,
     token_buffers: int = 2,
+    valid=None,
+    weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
 ):
     """``x[rows, k] @ w[task_rows[i]:+16, k]^T`` for each task, as v8 f32 WMMA
     accumulators ``[task][16-token tile]``. ``w`` has ``w_rows`` rows of ``k``
@@ -368,7 +370,14 @@ def project(
     a CU has in flight.
 
     ``token_buffers``: token slabs resident in LDS (``x_words`` grows with
-    it), so that many are in flight once ``x`` is first read."""
+    it), so that many are in flight once ``x`` is first read.
+
+    ``valid`` (rolled path only): how many of the ``rows`` token rows exist, a
+    runtime value; the rows past it are not copied, their LDS rows keep what
+    they held, and their outputs are meaningless. ``rows`` still sizes the LDS
+    and the accumulators, so one build serves every row count up to it.
+    ``weight_cache_policy``: the weight copies' cache policy (by default they
+    stream past the caches; a caller that rereads its weights keeps them)."""
 
     if k % SLAB:
         raise ValueError(f"TDM GEMV needs K divisible by {SLAB}, got {k}")
@@ -377,7 +386,12 @@ def project(
     if fp8 and slabs > GFX1250.wave_size:
         raise ValueError(f"FP8 TDM GEMV holds one slab's scales a lane, K={k}")
     tasks = len(task_rows)
-    if _ROLLED_UNROLL and wide and token_buffers == 2 and 1 + 2 * tasks <= WAVES:
+    rolled = _ROLLED_UNROLL and wide and token_buffers == 2 and 1 + 2 * tasks <= WAVES
+    if not rolled and (
+        valid is not None or weight_cache_policy != _WEIGHT_CACHE_POLICY
+    ):
+        raise ValueError("TDM GEMV: valid / weight_cache_policy need the rolled path")
+    if rolled:
         return _project_rolled(
             lds,
             x,
@@ -393,6 +407,8 @@ def project(
             depth,
             prologue,
             x_cache_policy,
+            valid,
+            weight_cache_policy,
         )
     tiles = (rows + ROWS - 1) // ROWS
     token_words = rows * ROW_STRIDE // 2
@@ -645,6 +661,8 @@ def _project_rolled(
     depth,
     prologue,
     x_cache_policy,
+    valid=None,
+    weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
 ):
     """``project`` (wide) with its slab loop a runtime loop. Wave 0 copies
     every token slab and waves ``1 + 2 t`` and ``2 + 2 t`` task ``t``'s
@@ -693,7 +711,7 @@ def _project_rolled(
             x + fx.Int64(slab) * fx.Int64(SLAB * 2),
             x_stride,
             lds + (slab % 2) * token_words,
-            rows,
+            rows if valid is None else valid,
             rows,
             _CLUSTER_MASK,
             cache_policy=x_cache_policy,
@@ -714,7 +732,7 @@ def _project_rolled(
                 WAVES,
                 WAVES,
                 padded=False,
-                cache_policy=_WEIGHT_CACHE_POLICY,
+                cache_policy=weight_cache_policy,
                 whole=True,
                 uniform=True,
             )
@@ -727,7 +745,7 @@ def _project_rolled(
                 destination,
                 fx.Int32(w_rows) - task_row,
                 ROWS,
-                cache_policy=_WEIGHT_CACHE_POLICY,
+                cache_policy=weight_cache_policy,
                 whole=True,
                 uniform=True,
             )

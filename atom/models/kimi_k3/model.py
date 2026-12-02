@@ -657,6 +657,38 @@ class KimiSparseMoeBlock(nn.Module):
         self._defer_shared_add = self.shared_experts is not None and (
             self.use_latent_moe or self.tp_size == 1
         )
+        # The fused router + latent projections of a TP 1 decode rank
+        # (``mono.k2_dp.K2DpLayer``), bound after load where they serve; None
+        # keeps the production GEMMs. Bound before any trace, so a traced path
+        # sees it as a constant (and calls the K2-DP ops, which fall back to the
+        # production modules per call).
+        self.k2_dp = None
+
+    def k2_dp_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(gate(x), routed_expert_down_proj(x))``: K2-DP's one launch where it
+        serves the call, else the two production GEMMs. Eager only: the traced
+        path reaches it through ``torch.ops.aiter.k3_k2dp_front``."""
+        k2_dp = self.k2_dp
+        if k2_dp is not None and k2_dp.serves(hidden_states):
+            return k2_dp.front(hidden_states)
+        return self.gate(hidden_states), self.routed_expert_down_proj(hidden_states)
+
+    def k2_dp_norm_up(self, routed_output: torch.Tensor) -> torch.Tensor:
+        """``_apply_routed_norm_and_up_proj``, its up-projection K2-DP's launch
+        where that serves the call. Eager only, like ``k2_dp_front``."""
+        k2_dp = self.k2_dp
+        if k2_dp is None or not k2_dp.serves_up_rows(routed_output.shape[0]):
+            return self._apply_routed_norm_and_up_proj(routed_output)
+        normed = self.routed_expert_norm(routed_output)
+        if k2_dp.serves_up(normed):
+            return k2_dp.up(normed)
+        if isinstance(normed, tuple):
+            # a quant-folding norm (K2-DP binds none): as the production path
+            normed, normed_scale = normed
+            return self.routed_expert_up_proj(normed, x_scale=normed_scale)
+        return self.routed_expert_up_proj(normed)
 
     def _apply_routed_norm_and_up_proj(
         self, routed_output: torch.Tensor
@@ -736,6 +768,15 @@ class KimiSparseMoeBlock(nn.Module):
         all-reduce (required before the nonlinear routed_expert_norm); the shared
         branch is handled by the caller. A caller that already ran the gate and
         the latent down-projection passes their outputs."""
+        if (
+            router_logits is None
+            and routed_input is None
+            and self.use_latent_moe
+            and self.k2_dp is not None
+        ):
+            router_logits, routed_input = torch.ops.aiter.k3_k2dp_front(
+                hidden_states, self.prefix
+            )
         if router_logits is None:
             router_logits = self.gate(hidden_states)
         if routed_input is None:
@@ -753,7 +794,12 @@ class KimiSparseMoeBlock(nn.Module):
             # routed_expert_norm/up_proj are replicated, so the result stays full.
             if self.tp_size > 1:
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
-            routed_output = self._apply_routed_norm_and_up_proj(routed_output)
+            if self.k2_dp is not None:
+                routed_output = torch.ops.aiter.k3_k2dp_norm_up(
+                    routed_output, self.prefix
+                )
+            else:
+                routed_output = self._apply_routed_norm_and_up_proj(routed_output)
         return routed_output
 
     def single_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -901,8 +947,7 @@ class KimiSparseMoeBlock(nn.Module):
         alt.wait_stream(current)
 
         if self.use_latent_moe:
-            router_logits = self.gate(hidden_states)
-            routed_input = self.routed_expert_down_proj(hidden_states)
+            router_logits, routed_input = self.k2_dp_front(hidden_states)
             routed_output = self.experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
@@ -917,7 +962,7 @@ class KimiSparseMoeBlock(nn.Module):
                 current.wait_stream(alt)
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
 
-            routed_output = self._apply_routed_norm_and_up_proj(routed_output)
+            routed_output = self.k2_dp_norm_up(routed_output)
 
             if self.tp_size == 1:
                 current.wait_stream(alt)
@@ -1531,6 +1576,12 @@ class KimiKDAAttention(nn.Module):
             and f_b_type == QuantType.per_1x128
             and f_b_dtype == dtypes.fp8
         )
+        # K1-DP (``mono.k2_dp.install_k1_dp_gate``): f_b_proj's weight as plain
+        # bf16 ``[heads * head_dim, head_dim]`` where a TP 1 decode rank runs the
+        # gate inside the fused conv + ReplaySSM verify kernel; None keeps the
+        # f_a quant and the f_b_proj GEMM. Read only inside the KDA custom op.
+        self.k1_dp_f_b = None
+        self.k1_dp_gate_stub = None
 
     def get_streaming_deferred_modules(self) -> tuple[nn.Module, ...]:
         """Children that must remain unquantized until KDA fuses their weights."""
@@ -1605,7 +1656,16 @@ class KimiKDAAttention(nn.Module):
         self._in_proj_fused = True
 
     def _spec_conv_replayssm_hip(
-        self, kda_metadata, mixed_qkv, conv_state, gate, beta, ssm_state, cache, out
+        self,
+        kda_metadata,
+        mixed_qkv,
+        conv_state,
+        gate,
+        beta,
+        ssm_state,
+        cache,
+        out,
+        f_a=None,
     ) -> bool:
         """Speculative verify under ReplaySSM with ATOM_REPLAYSSM_KDA_HIP=1: the
         short convolution and the recurrence as one aiter kernel, so q, k and v
@@ -1616,6 +1676,13 @@ class KimiKDAAttention(nn.Module):
             return False
         nsd = kda_metadata.num_spec_decodes
         state_indices_in = kda_metadata.spec_state_indices_in_tensor
+        # ``f_a`` (K1-DP): the kernel makes the gate of f_a and the bf16 f_b_proj
+        # weight; ``gate`` is then a stub of the gate's head shape, which only
+        # the kernel's support check reads.
+        fused_gate = {}
+        if f_a is not None:
+            gate = self.k1_dp_gate_stub
+            fused_gate = {"f_a": f_a, "f_b_weight": self.k1_dp_f_b}
         return replayssm_kda_conv_hip(
             mixed_qkv,
             conv_state,
@@ -1639,6 +1706,7 @@ class KimiKDAAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             lower_bound=self._kda_gate_lower_bound,
             fork_slots=kda_metadata.replayssm_fork_slots,
+            **fused_gate,
         )
 
     def _run_kda(
@@ -1778,9 +1846,22 @@ class KimiKDAAttention(nn.Module):
         hidden_states = hidden_states[:num_actual_tokens]
         if hidden_states_scale is not None:
             hidden_states_scale = hidden_states_scale[:num_actual_tokens]
-        mixed_qkv, out_gate, beta, gate = self._project_in(
-            hidden_states, hidden_states_scale
+        # K1-DP: a ReplaySSM verify computes the gate inside its fused conv
+        # kernel (f_b_proj of f_a, in bf16), skipping f_a's quant and the GEMM;
+        # where that kernel does not take the call the gate is made below.
+        f_a = None
+        fused_gate = (
+            self.k1_dp_f_b is not None
+            and kda_metadata.num_prefills <= 0
+            and kda_metadata.num_decodes <= 0
+            and kda_metadata.num_spec_decodes > 0
+            and getattr(kda_metadata, "replayssm", False)
         )
+        mixed_qkv, out_gate, beta, gate = self._project_in(
+            hidden_states, hidden_states_scale, gate=not fused_gate
+        )
+        if fused_gate:
+            f_a, gate = gate, None
         gate, beta = self._recurrence_gate_beta(gate, beta)
         # Prefill returns its own contiguous output. Allocate this buffer only
         # for decode/spec-decode, where the recurrence writes into it directly.
@@ -1882,12 +1963,15 @@ class KimiKDAAttention(nn.Module):
                     lower_bound=self._kda_gate_lower_bound,
                 )
         elif kda_metadata.num_spec_decodes > 0 and self._spec_conv_replayssm_hip(
-            kda_metadata, mixed_qkv, conv_state, gate, beta, ssm_state, cache, out
+            kda_metadata, mixed_qkv, conv_state, gate, beta, ssm_state, cache, out, f_a
         ):
             # Speculative verify done: conv + ReplaySSM ran as one aiter kernel
             # (ATOM_REPLAYSSM_KDA_HIP=1) and wrote `out` in place.
             pass
         elif kda_metadata.num_spec_decodes > 0:
+            if gate is None:
+                # the fused gate's kernel did not take the call: make it here
+                gate, _ = self._recurrence_gate_beta(self._gate_from_f_a(f_a), beta)
             # Speculative-decode pass
             spec_state_indices = kda_metadata.spec_state_indices_tensor
             spec_query_start_loc = kda_metadata.spec_query_start_loc
@@ -1991,7 +2075,11 @@ class KimiKDAAttention(nn.Module):
         """``gate`` [T, heads * head_dim] and ``beta`` [T, heads] as the
         recurrence takes them: [1, T, heads, head_dim] and [1, T, heads]."""
         return (
-            rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim),
+            (
+                None
+                if gate is None
+                else rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
+            ),
             beta.unsqueeze(0),
         )
 
@@ -1999,9 +2087,12 @@ class KimiKDAAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None,
+        gate: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """The mixer's input projections, ``[T, ...]`` each and sized by the
-        rows alone: ``(mixed_qkv, out_gate, beta, gate)``."""
+        rows alone: ``(mixed_qkv, out_gate, beta, gate)``. ``gate=False``: the
+        last is f_a, the gate's input, as a column view of the projection
+        (``_gate_from_f_a`` makes the gate of it)."""
         # Single fused in-proj GEMM producing [q | k | v | g]; slice out each
         # part. `out_gate` is the KDA output gate consumed at o_norm below
         # (computed here so it rides the same GEMM instead of a separate one
@@ -2040,6 +2131,13 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = tail[..., nlh : nlh + hd]
+        if not gate:
+            return mixed_qkv, out_gate, beta, f_a_view
+        return mixed_qkv, out_gate, beta, self._gate_from_f_a(f_a_view)
+
+    def _gate_from_f_a(self, f_a_view: torch.Tensor) -> torch.Tensor:
+        """f_b_proj of f_a (a column view of the fused projection): the gate
+        ``[T, heads * head_dim]``."""
         if self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
@@ -2063,7 +2161,7 @@ class KimiKDAAttention(nn.Module):
                 f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
             )
             gate = self.f_b_proj(f_a.copy_(f_a_view))
-        return mixed_qkv, out_gate, beta, gate
+        return gate
 
     def _prefill_recurrence(
         self, mixed_qkv, gate, beta, kda_metadata, conv_state, ssm_state, out=None

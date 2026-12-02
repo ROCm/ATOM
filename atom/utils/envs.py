@@ -784,6 +784,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # name in atom.models.glm52.mono.config.indexer_cp_refusal, and a refusal
     # leaves the fused indexer running exactly as it does with CP off.
     "ATOM_GLM52_INDEXER_CP": lambda: os.getenv("ATOM_GLM52_INDEXER_CP", "0") == "1",
+    # Kimi-K3 K2-DP (atom/models/kimi_k3/mono/k2_dp.py): on a TP 1 gfx1250 rank
+    # (the DP8 EP8 decode instance), the MoE layers' router + latent
+    # down-projection as one fused launch and the latent up-projection as
+    # another, in place of the production BF16 GEMMs. Independent of
+    # ATOM_MONO_ENABLE; default off.
+    "ATOM_KIMI_MONO_DP": lambda: os.getenv("ATOM_KIMI_MONO_DP", "0") == "1",
+    # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
+    # router + latent projections, "gate" the KDA verify's f_b_proj inside the
+    # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    # K2-DP's token rows a TDM pipeline: 0 (default) picks the build per step
+    # width (k2_dp.WIDTH_POLICY: 64- or 80-row groups where they beat the
+    # production GEMMs, production elsewhere); 64 or 80 forces that build at
+    # every step it can take (<= 512 rows), for A/B runs.
+    "ATOM_KIMI_MONO_DP_GROUP_ROWS": lambda: int(
+        os.getenv("ATOM_KIMI_MONO_DP_GROUP_ROWS", "0")
+    ),
+    "ATOM_KIMI_MONO_DP_PARTS": lambda: frozenset(
+        part
+        for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")
+        if part
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)
