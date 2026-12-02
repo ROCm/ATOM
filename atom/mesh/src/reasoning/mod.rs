@@ -53,12 +53,14 @@ pub fn register_marker_parser(factory: &ParserFactory, name: &str) {
 
 /// A `<x>` / `</x>` channel read as ATOM's `ReasoningFilter` reads it: a closer that starts
 /// a reply read outside reasoning is the model declining to think (MiniMax-M3's no-thinking
-/// turn), and is dropped; anywhere else it is the model's own words.
+/// turn), and is dropped, the rest all answer; anywhere else it is the model's own words.
 struct MarkerParser {
     base: BaseReasoningParser,
     end: String,
     /// The reply's start while it may still be that closer; None once decided.
     opening: Option<String>,
+    /// The reply declined to think: what follows is the answer, markers included.
+    declined: bool,
 }
 
 impl MarkerParser {
@@ -67,6 +69,7 @@ impl MarkerParser {
             base,
             end,
             opening: Some(String::new()),
+            declined: false,
         }
     }
 
@@ -83,7 +86,13 @@ impl MarkerParser {
             return None;
         }
         let held = self.opening.take()?;
-        Some(held.strip_prefix(&self.end).unwrap_or(&held).to_string())
+        match held.strip_prefix(&self.end) {
+            Some(answer) => {
+                self.declined = true;
+                Some(answer.to_string())
+            }
+            None => Some(held),
+        }
     }
 }
 
@@ -91,17 +100,21 @@ impl ReasoningParser for MarkerParser {
     /// A whole reply, its start at offset 0; stateless, as the base's, for pooled reuse.
     fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ParserResult, ParseError> {
         let declined = text.strip_prefix(&self.end);
-        let text = declined
-            .filter(|_| !self.base.is_in_reasoning())
-            .unwrap_or(text);
-        self.base.detect_and_parse_reasoning(text)
+        match declined.filter(|_| !self.base.is_in_reasoning()) {
+            Some(answer) => Ok(ParserResult::normal(answer.to_string())),
+            None => self.base.detect_and_parse_reasoning(text),
+        }
     }
 
     fn parse_reasoning_streaming_incremental(
         &mut self,
         text: &str,
     ) -> Result<ParserResult, ParseError> {
+        if self.declined {
+            return Ok(ParserResult::normal(text.to_string()));
+        }
         match self.past_opening(text) {
+            Some(text) if self.declined => Ok(ParserResult::normal(text)),
             Some(text) => self.base.parse_reasoning_streaming_incremental(&text),
             None => Ok(ParserResult::default()),
         }
@@ -110,6 +123,7 @@ impl ReasoningParser for MarkerParser {
     fn reset(&mut self) {
         self.base.reset();
         self.opening = Some(String::new());
+        self.declined = false;
     }
 
     fn model_type(&self) -> &str {
@@ -220,6 +234,20 @@ mod tests {
             }
             let r = parser(end).detect_and_parse_reasoning(&format!("a{end}b"));
             assert_eq!(r.unwrap().normal_text, format!("a{end}b"));
+            // Past a declined closer, markers are the answer's own words.
+            let answer = format!("Use {}x{end} tags", opener(end).unwrap());
+            let r = parser(end).detect_and_parse_reasoning(&format!("{end}{answer}"));
+            let r = r.unwrap();
+            let read = (r.reasoning_text.as_str(), r.normal_text.as_str());
+            assert_eq!(read, ("", answer.as_str()), "{end}");
+            let mut p = parser(end);
+            let mut normal = String::new();
+            for piece in [end, "Use ", &answer[4..]] {
+                let r = p.parse_reasoning_streaming_incremental(piece).unwrap();
+                assert_eq!(r.reasoning_text, "", "{end}");
+                normal.push_str(&r.normal_text);
+            }
+            assert_eq!(normal, answer, "{end}");
         }
     }
 

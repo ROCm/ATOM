@@ -14,8 +14,22 @@ use crate::{app_context::AppContext, core::Worker};
 /// The label with the template kwargs a worker renders chats with by default:
 /// ATOM's GetModelInfo `default_chat_template_kwargs_json`, a JSON object.
 const DEFAULT_TEMPLATE_KWARGS_LABEL: &str = "default_chat_template_kwargs_json";
+/// The label with an ATOM worker's reasoning toggle, `[name, off value, on value]`:
+/// GetModelInfo's `reasoning_toggle_json`.
+const REASONING_TOGGLE_LABEL: &str = "reasoning_toggle_json";
+/// The markers an ATOM worker lists as opening reasoning: GetModelInfo's
+/// `reasoning_open_markers`, a JSON list.
+const REASONING_OPEN_MARKERS_LABEL: &str = "reasoning_open_markers";
+/// GetModelInfo's `implicit_reasoning_opener`, as is.
+const IMPLICIT_REASONING_OPENER_LABEL: &str = "implicit_reasoning_opener";
 /// The labels a worker advertises its chats' rendering with, fixed while it is registered.
-pub(crate) const RENDERING_LABELS: [&str; 2] = ["chat_template", DEFAULT_TEMPLATE_KWARGS_LABEL];
+pub(crate) const RENDERING_LABELS: [&str; 5] = [
+    "chat_template",
+    DEFAULT_TEMPLATE_KWARGS_LABEL,
+    REASONING_TOGGLE_LABEL,
+    REASONING_OPEN_MARKERS_LABEL,
+    IMPLICIT_REASONING_OPENER_LABEL,
+];
 
 /// How a model's chats render, as its first registered worker advertised it.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,10 +37,19 @@ pub(crate) struct ModelRendering {
     /// The worker's template file, else the router's, else the template it advertises.
     pub template: Option<String>,
     pub default_kwargs: HashMap<String, Value>,
+    /// `[name, off value, on value]`.
+    pub toggle: Option<(String, Value, Value)>,
+    /// The markers that open reasoning where a prompt ends on one.
+    pub open_markers: Vec<String>,
+    /// The opener a reply starts after where its prompt ends on none.
+    pub implicit_opener: Option<String>,
+    /// Its workers are ATOM's, which read a chat's `thinking` and structured output.
+    pub atom: bool,
 }
 
 impl ModelRendering {
-    /// `worker`'s, under the router's `configured` template; None if it advertises none.
+    /// `worker`'s, under the router's `configured` template; None if it advertises none and
+    /// is not ATOM's.
     pub(crate) fn of(
         worker: &dyn Worker,
         configured: Option<&str>,
@@ -35,14 +58,40 @@ impl ModelRendering {
         let advertised = RENDERING_LABELS
             .iter()
             .any(|label| labels.contains_key(*label));
-        if !advertised {
+        if !advertised && !worker.is_atom() {
             return Ok(None);
         }
         let template = worker.chat_template().or(configured).map(str::to_string);
         Ok(Some(Self {
             template: template.or_else(|| labels.get("chat_template").cloned()),
             default_kwargs: parse_label(labels, DEFAULT_TEMPLATE_KWARGS_LABEL)?.unwrap_or_default(),
+            toggle: parse_label(labels, REASONING_TOGGLE_LABEL)?,
+            open_markers: parse_label(labels, REASONING_OPEN_MARKERS_LABEL)?.unwrap_or_default(),
+            implicit_opener: labels.get(IMPLICIT_REASONING_OPENER_LABEL).cloned(),
+            atom: worker.is_atom(),
         }))
+    }
+
+    /// The opener a reply starts after where its prompt ends on none, unless `kwargs` hold
+    /// the toggle's off value: `reasoning_channel` in ATOM's HTTP server.
+    pub(crate) fn unprompted_opener(&self, kwargs: &HashMap<String, Value>) -> Option<String> {
+        let toggle = self.toggle.as_ref();
+        let off =
+            toggle.is_some_and(|(name, off, _)| kwargs.get(name).is_some_and(|v| py_eq(v, off)));
+        self.implicit_opener.clone().filter(|_| !off)
+    }
+}
+
+/// `a == b` as ATOM's Python compares them: a bool equals the number it stands for.
+fn py_eq(a: &Value, b: &Value) -> bool {
+    let number = |v: &Value| match v {
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    };
+    match (number(a), number(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -79,6 +128,17 @@ impl ModelRenderings {
     }
 }
 
+#[cfg(test)]
+impl ModelRenderings {
+    /// `worker`'s model's rendering, set as its first worker sets it, a tokenizer the test
+    /// loaded left in place.
+    pub(crate) fn set(&self, worker: &dyn Worker, configured: Option<&str>) {
+        let rendering = ModelRendering::of(worker, configured).unwrap();
+        let model = worker.model_id().to_string();
+        self.by_model.write().insert(model, rendering.map(Arc::new));
+    }
+}
+
 pub(crate) struct RenderingsLock<'a> {
     by_model: RwLockWriteGuard<'a, HashMap<String, Option<Arc<ModelRendering>>>>,
 }
@@ -104,8 +164,9 @@ impl RenderingsLock<'_> {
             }
             Some(admitted) if admitted.as_deref() == rendering.as_ref() => Ok(()),
             Some(_) => Err(format!(
-                "Refused {}: its chat template or default chat template kwargs differ from \
-                 those of model {model}'s registered workers",
+                "Refused {}: its runtime, chat template, default chat template kwargs, reasoning \
+                 toggle or reasoning openers differ from those of model {model}'s registered \
+                 workers",
                 worker.url()
             )),
         }
@@ -139,4 +200,34 @@ fn brings_template(app: &AppContext, worker: &dyn Worker) -> bool {
         .chat_template()
         .filter(|file| Some(*file) != configured);
     own_file.is_some() || (labelled && configured.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The toggle's off value matches as ATOM's Python compares it: `0` is `False`.
+    #[test]
+    fn a_numeric_off_value_switches_a_boolean_toggle_off() {
+        let rendering = ModelRendering {
+            template: None,
+            default_kwargs: HashMap::new(),
+            toggle: Some(("thinking".into(), json!(false), json!(true))),
+            open_markers: Vec::new(),
+            implicit_opener: Some("<think>".into()),
+            atom: true,
+        };
+        let kwargs = |v: Value| HashMap::from([("thinking".to_string(), v)]);
+        for off in [json!(false), json!(0), json!(0.0)] {
+            assert_eq!(
+                rendering.unprompted_opener(&kwargs(off.clone())),
+                None,
+                "{off}"
+            );
+        }
+        let on = rendering.unprompted_opener(&kwargs(json!(1)));
+        assert_eq!(on.as_deref(), Some("<think>"));
+    }
 }
