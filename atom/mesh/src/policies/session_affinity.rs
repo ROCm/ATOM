@@ -1,8 +1,7 @@
 //! Session table around a load-balancing policy.
 //!
-//! The inner policy places a session's first request; for `dp_sticky` that is
-//! [`LeastSessionsPolicy`], which reads the live session counts the table
-//! passes in. Later requests stay on that worker until the idle TTL expires,
+//! The inner policy places a session's first request, reading the live session
+//! counts the table passes in when it needs them. Later requests stay on that worker until the idle TTL expires,
 //! the worker is unusable or not a candidate (another DP rank under idx2idx), or
 //! a request of the session fails on its bound worker. Under ATOM PD idx2idx
 //! rank mapping, a failed prefill also releases the decode binding, although
@@ -17,7 +16,7 @@ use std::{
 use async_trait::async_trait;
 use dashmap::DashMap;
 
-use super::{dp_sticky::LeastSessionsPolicy, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
+use super::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
 use crate::{
     core::Worker,
     observability::metrics::{
@@ -62,22 +61,72 @@ struct StickyAssignment {
     avoid: Vec<WorkerIdentity>,
 }
 
-#[derive(Default)]
+/// What the table holds for a session when a request arrives.
+enum Lookup {
+    /// The bound worker, at this index, serves the request.
+    Hit(usize),
+    /// The session is placed again: `new`, `rebind` or `expired`, away from
+    /// the workers in `avoid` while another one is healthy.
+    Miss {
+        result: &'static str,
+        avoid: Vec<WorkerIdentity>,
+    },
+}
+
+/// Session bindings and their transitions: a hit, a failure, a placement.
 pub(crate) struct SessionTable {
+    ttl: Duration,
     assignments: DashMap<String, StickyAssignment>,
 }
 
 impl SessionTable {
-    /// Bind `key` to `worker`. A rebound session
-    /// keeps where its last request was sent, so the next dispatch can tell
-    /// whether the worker changed.
-    fn assign(
-        &self,
-        key: &str,
-        worker: WorkerIdentity,
-        now: Instant,
-        reassigned: Option<&'static str>,
-    ) {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            assignments: DashMap::new(),
+        }
+    }
+
+    fn is_expired(&self, assignment: &StickyAssignment, now: Instant) -> bool {
+        now.saturating_duration_since(assignment.last_access) > self.ttl
+    }
+
+    /// A hit when the session is not idle for too long, no request failed
+    /// since it was placed, and its worker is usable; a hit forgets the
+    /// workers the session failed on. Otherwise the session result and the
+    /// workers to avoid when placing it again.
+    fn lookup(&self, key: &str, workers: &[Arc<dyn Worker>], now: Instant) -> Lookup {
+        let Some(mut assignment) = self.assignments.get_mut(key) else {
+            return Lookup::Miss {
+                result: AFFINITY_NEW,
+                avoid: Vec::new(),
+            };
+        };
+        if self.is_expired(&assignment, now) {
+            return Lookup::Miss {
+                result: AFFINITY_EXPIRED,
+                avoid: assignment.avoid.clone(),
+            };
+        }
+        let index = (!assignment.failed)
+            .then(|| available_index(workers, &assignment.worker))
+            .flatten();
+        let Some(index) = index else {
+            return Lookup::Miss {
+                result: AFFINITY_REBIND,
+                avoid: assignment.avoid.clone(),
+            };
+        };
+        assignment.last_access = now;
+        assignment.avoid.clear();
+        Lookup::Hit(index)
+    }
+
+    /// Bind `key` to `worker` as `result`. A rebound session keeps where its
+    /// last request was sent, so the next dispatch can tell whether the worker
+    /// changed.
+    fn bind(&self, key: &str, worker: WorkerIdentity, now: Instant, result: &'static str) {
+        let reassigned = (result != AFFINITY_NEW).then_some(result);
         if let Some(mut entry) = self.assignments.get_mut(key) {
             entry.worker = worker;
             entry.last_access = now;
@@ -131,19 +180,43 @@ impl SessionTable {
         moved.then_some(reason)
     }
 
-    fn live_counts(&self, now: Instant, ttl: Duration) -> HashMap<WorkerIdentity, usize> {
-        let mut live = HashMap::new();
+    /// Live sessions bound to each of `workers`, in their order.
+    fn counts_for(&self, workers: &[Arc<dyn Worker>], now: Instant) -> Vec<usize> {
+        let mut live: HashMap<WorkerIdentity, usize> = HashMap::new();
         for entry in self.assignments.iter() {
-            if now.saturating_duration_since(entry.last_access) <= ttl {
+            if !self.is_expired(&entry, now) {
                 *live.entry(entry.worker.clone()).or_insert(0) += 1;
             }
         }
-        live
+        workers
+            .iter()
+            .map(|worker| {
+                live.get(&WorkerIdentity::from_worker(worker))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn set_last_access(&self, key: &str, when: Instant) {
+        if let Some(mut entry) = self.assignments.get_mut(key) {
+            entry.last_access = when;
+        }
     }
 }
 
+/// What a composition of the session layer and an inner policy is: the name
+/// it reports, and whether a placement reports the session result (`new`,
+/// `rebind`, `expired`) instead of the inner policy's branch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionProfile {
+    pub name: &'static str,
+    pub result_as_branch: bool,
+}
+
 pub struct SessionAffinityPolicy {
-    ttl: Duration,
+    profile: SessionProfile,
     table: SessionTable,
     /// Places a session without a usable binding, and every request without a
     /// session key.
@@ -158,22 +231,18 @@ impl std::fmt::Debug for SessionAffinityPolicy {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SessionAffinityPolicy")
-            .field("ttl", &self.ttl)
+            .field("profile", &self.profile)
+            .field("ttl", &self.table.ttl)
             .field("inner", &self.inner.name())
             .finish_non_exhaustive()
     }
 }
 
 impl SessionAffinityPolicy {
-    /// `dp_sticky`: sessions keyed on `x-session-id`, placed by fewest live sessions.
-    pub(crate) fn dp_sticky() -> Self {
-        Self::new(Arc::new(LeastSessionsPolicy))
-    }
-
-    fn new(inner: Arc<dyn LoadBalancingPolicy>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn LoadBalancingPolicy>, profile: SessionProfile) -> Self {
         Self {
-            ttl: SESSION_REASSIGNMENT_IDLE_TIMEOUT,
-            table: SessionTable::default(),
+            profile,
+            table: SessionTable::new(SESSION_REASSIGNMENT_IDLE_TIMEOUT),
             inner,
             assign_lock: tokio::sync::Mutex::new(()),
         }
@@ -181,9 +250,7 @@ impl SessionAffinityPolicy {
 
     #[cfg(test)]
     pub(crate) fn set_last_access(&self, key: &str, when: Instant) {
-        if let Some(mut entry) = self.table.assignments.get_mut(key) {
-            entry.last_access = when;
-        }
+        self.table.set_last_access(key, when);
     }
 
     /// The table key for a request.
@@ -191,102 +258,43 @@ impl SessionAffinityPolicy {
         extract_sticky_routing_key(headers)
     }
 
-    fn is_expired(&self, assignment: &StickyAssignment, now: Instant) -> bool {
-        now.saturating_duration_since(assignment.last_access) > self.ttl
+    fn hit(index: usize) -> (Option<usize>, RouteDecision) {
+        (Some(index), RouteDecision::branch(AFFINITY_HIT))
     }
 
-    /// The bound worker serves the request when the session is not idle for
-    /// too long, no request failed since it was placed, and the worker is
-    /// usable. A hit forgets the workers the session failed on.
-    fn hit(
-        &self,
-        key: &str,
-        workers: &[Arc<dyn Worker>],
-        now: Instant,
-    ) -> Option<(Option<usize>, RouteDecision)> {
-        let mut assignment = self.table.assignments.get_mut(key)?;
-        if assignment.failed || self.is_expired(&assignment, now) {
-            return None;
-        }
-        let index = healthy_index(workers, &assignment.worker)?;
-        assignment.last_access = now;
-        assignment.avoid.clear();
-        Some((Some(index), RouteDecision::branch(AFFINITY_HIT)))
-    }
-
-    fn miss_result(&self, key: &str, now: Instant) -> &'static str {
-        match self.table.assignments.get(key) {
-            None => AFFINITY_NEW,
-            Some(assignment) if self.is_expired(&assignment, now) => AFFINITY_EXPIRED,
-            Some(_) => AFFINITY_REBIND,
-        }
-    }
-
-    /// Live sessions bound to each of `workers`, in their order.
-    fn session_counts(&self, workers: &[Arc<dyn Worker>], now: Instant) -> Vec<usize> {
-        let live = self.table.live_counts(now, self.ttl);
-        workers
-            .iter()
-            .map(|worker| {
-                live.get(&WorkerIdentity::from_worker(worker))
-                    .copied()
-                    .unwrap_or(0)
-            })
-            .collect()
-    }
-
-    fn record_placement(
-        &self,
-        key: &str,
-        worker_index: usize,
-        workers: &[Arc<dyn Worker>],
-        now: Instant,
-        result: &'static str,
-    ) {
-        let reassigned = (result != AFFINITY_NEW).then_some(result);
-        self.table.assign(
-            key,
-            WorkerIdentity::from_worker(&workers[worker_index]),
-            now,
-            reassigned,
-        )
-    }
-
-    /// Places `key` with the inner policy, away from the workers it failed on
-    /// since its last hit while another one is healthy. Caller holds `assign_lock`.
+    /// Places `key` with the inner policy, away from the workers in `avoid`
+    /// while another one is healthy. Caller holds `assign_lock`.
     async fn place(
         &self,
         key: &str,
         workers: &[Arc<dyn Worker>],
         info: &SelectWorkerInfo<'_>,
         now: Instant,
+        result: &'static str,
+        avoid: &[WorkerIdentity],
     ) -> (Option<usize>, RouteDecision) {
-        let avoid = self
-            .table
-            .assignments
-            .get(key)
-            .map(|assignment| assignment.avoid.clone())
-            .unwrap_or_default();
-        let others = excluding(workers, &avoid);
+        let keep = excluding(workers, avoid);
+        let others: Option<Vec<_>> = keep
+            .as_ref()
+            .map(|keep| keep.iter().map(|&index| workers[index].clone()).collect());
         let candidates = others.as_deref().unwrap_or(workers);
-        let counts = self.session_counts(candidates, now);
+        let counts = self.table.counts_for(candidates, now);
         let placing = SelectWorkerInfo {
             session_counts: Some(&counts),
             ..info.clone()
         };
         let (selected, decision) = self.inner.select_with_decision(candidates, &placing).await;
-        let selected = selected.and_then(|index| match &others {
-            Some(others) => workers
-                .iter()
-                .position(|worker| Arc::ptr_eq(worker, &others[index])),
-            None => Some(index),
-        });
+        let selected = selected.map(|index| keep.as_ref().map_or(index, |keep| keep[index]));
         let Some(selected) = selected else {
             return (None, decision);
         };
-        let result = self.miss_result(key, now);
-        self.record_placement(key, selected, workers, now, result);
-        let decision = if self.inner.reports_session_result() {
+        self.table.bind(
+            key,
+            WorkerIdentity::from_worker(&workers[selected]),
+            now,
+            result,
+        );
+        let decision = if self.profile.result_as_branch {
             RouteDecision::branch(result)
         } else {
             decision
@@ -295,44 +303,33 @@ impl SessionAffinityPolicy {
     }
 }
 
-/// `workers` without those in `avoid`, if one of the others is healthy.
-fn excluding(
-    workers: &[Arc<dyn Worker>],
-    avoid: &[WorkerIdentity],
-) -> Option<Vec<Arc<dyn Worker>>> {
+/// The indexes of `workers` not in `avoid`, if one of them is available.
+fn excluding(workers: &[Arc<dyn Worker>], avoid: &[WorkerIdentity]) -> Option<Vec<usize>> {
     if avoid.is_empty() {
         return None;
     }
-    let others: Vec<_> = workers
-        .iter()
-        .filter(|worker| !avoid.contains(&WorkerIdentity::from_worker(worker)))
-        .cloned()
+    let keep: Vec<usize> = (0..workers.len())
+        .filter(|&index| !avoid.contains(&WorkerIdentity::from_worker(&workers[index])))
         .collect();
-    others
-        .iter()
-        .any(|worker| worker.is_healthy() && worker.circuit_breaker().can_execute())
-        .then_some(others)
+    keep.iter()
+        .any(|&index| workers[index].is_available())
+        .then_some(keep)
 }
 
-fn healthy_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Option<usize> {
-    workers
-        .iter()
-        .enumerate()
-        .find(|(_, worker)| {
-            worker.url() == identity.url
-                && worker.dp_rank() == identity.dp_rank
-                && worker.is_healthy()
-                && worker.circuit_breaker().can_execute()
-        })
-        .map(|(index, _)| index)
+fn available_index(workers: &[Arc<dyn Worker>], identity: &WorkerIdentity) -> Option<usize> {
+    workers.iter().position(|worker| {
+        worker.url() == identity.url
+            && worker.dp_rank() == identity.dp_rank
+            && worker.is_available()
+    })
 }
 
 #[async_trait]
 impl LoadBalancingPolicy for SessionAffinityPolicy {
     /// A hit reports `hit`. A placement reports the inner policy's decision, or
-    /// the session result (`new`, `rebind`, `expired`) for a policy that asks
-    /// for it, like `dp_sticky`. A request without a session key is the inner
-    /// policy's alone.
+    /// the session result (`new`, `rebind`, `expired`) when the profile asks
+    /// for it, as `dp_sticky`'s does. A request without a session key is the
+    /// inner policy's alone.
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -342,15 +339,17 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
             return self.inner.select_with_decision(workers, info).await;
         };
         let now = Instant::now();
-        if let Some(hit) = self.hit(key, workers, now) {
-            return hit;
+        if let Lookup::Hit(index) = self.table.lookup(key, workers, now) {
+            return Self::hit(index);
         }
 
         let _assign_guard = self.assign_lock.lock().await;
-        if let Some(hit) = self.hit(key, workers, now) {
-            return hit;
+        match self.table.lookup(key, workers, now) {
+            Lookup::Hit(index) => Self::hit(index),
+            Lookup::Miss { result, avoid } => {
+                self.place(key, workers, info, now, result, &avoid).await
+            }
         }
-        self.place(key, workers, info, now).await
     }
 
     fn on_request_complete(&self, worker_url: &str, success: bool) {
@@ -392,7 +391,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
     }
 
     fn name(&self) -> &'static str {
-        self.inner.name()
+        self.profile.name
     }
 
     fn needs_request_text(&self) -> bool {
@@ -417,5 +416,139 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::BasicWorkerBuilder;
+
+    /// Records each trait call the session layer forwards to it.
+    #[derive(Debug, Default)]
+    struct Recording {
+        calls: parking_lot::Mutex<Vec<&'static str>>,
+    }
+
+    impl Recording {
+        fn record(&self, call: &'static str) {
+            self.calls.lock().push(call);
+        }
+    }
+
+    #[async_trait]
+    impl LoadBalancingPolicy for Recording {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            self.record("select_with_decision");
+            (
+                (!workers.is_empty()).then_some(0),
+                RouteDecision::branch("inner"),
+            )
+        }
+
+        fn on_request_complete(&self, _worker_url: &str, _success: bool) {
+            self.record("on_request_complete");
+        }
+
+        fn on_dispatch(
+            &self,
+            _pool: &'static str,
+            _headers: Option<&http::HeaderMap>,
+            _worker: &Arc<dyn Worker>,
+        ) {
+            self.record("on_dispatch");
+        }
+
+        fn on_dispatch_failed(
+            &self,
+            _headers: Option<&http::HeaderMap>,
+            _worker: &Arc<dyn Worker>,
+        ) {
+            self.record("on_dispatch_failed");
+        }
+
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn needs_request_text(&self) -> bool {
+            self.record("needs_request_text");
+            false
+        }
+
+        fn needs_tokens(&self) -> bool {
+            self.record("needs_tokens");
+            false
+        }
+
+        fn wants_tokens(&self) -> bool {
+            self.record("wants_tokens");
+            false
+        }
+
+        fn update_loads(&self, _loads: &HashMap<String, isize>) {
+            self.record("update_loads");
+        }
+
+        fn reset(&self) {
+            self.record("reset");
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The layer forwards every hook of the trait to its inner policy except
+    /// `name`, which the profile supplies, and `as_any`, which is the layer's.
+    #[tokio::test]
+    async fn the_session_layer_forwards_every_hook_to_its_inner_policy() {
+        let inner = Arc::new(Recording::default());
+        let policy = SessionAffinityPolicy::new(
+            inner.clone(),
+            SessionProfile {
+                name: "profiled",
+                result_as_branch: false,
+            },
+        );
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
+        let workers = [worker.clone()];
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "s".parse().unwrap());
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+        assert_eq!((selected, decision.branch), (Some(0), "inner"));
+        policy.on_request_complete(worker.url(), true);
+        policy.on_dispatch("regular", Some(&headers), &worker);
+        policy.on_dispatch_failed(Some(&headers), &worker);
+        policy.needs_request_text();
+        policy.needs_tokens();
+        policy.wants_tokens();
+        policy.update_loads(&HashMap::new());
+        policy.reset();
+
+        assert_eq!(
+            *inner.calls.lock(),
+            [
+                "select_with_decision",
+                "on_request_complete",
+                "on_dispatch",
+                "on_dispatch_failed",
+                "needs_request_text",
+                "needs_tokens",
+                "wants_tokens",
+                "update_loads",
+                "reset",
+            ]
+        );
+        assert_eq!(policy.name(), "profiled");
     }
 }

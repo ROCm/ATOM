@@ -14,17 +14,33 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{
-    get_healthy_worker_indices, LoadBalancingPolicy, RouteDecision, SelectWorkerInfo,
-    NO_HEALTHY_WORKERS,
+    get_healthy_worker_indices,
+    session_affinity::{SessionAffinityPolicy, SessionProfile},
+    LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
 use crate::core::Worker;
 
 const NO_SESSION: &str = "no_session";
-const LEAST_SESSIONS: &str = "least_sessions";
+
+impl SessionAffinityPolicy {
+    /// `dp_sticky`: sessions keyed on `x-session-id`, placed by fewest live
+    /// sessions, and a placement reported as `new`, `rebind` or `expired`.
+    pub(crate) fn dp_sticky() -> Self {
+        Self::new(
+            Arc::new(LeastSessionsPolicy),
+            SessionProfile {
+                name: "dp_sticky",
+                result_as_branch: true,
+            },
+        )
+    }
+}
 
 /// `dp_sticky`'s placement: the healthy worker with the fewest live sessions,
 /// then the lowest load. Without session counts, which the session table
-/// passes only when it places a session, the lowest load.
+/// passes only when it places a session, the lowest load: a request without a
+/// session key, reported as `no_session`. A placement's branch is the session
+/// layer's.
 #[derive(Debug, Default)]
 pub(crate) struct LeastSessionsPolicy;
 
@@ -40,21 +56,16 @@ impl LoadBalancingPolicy for LeastSessionsPolicy {
         let selected = get_healthy_worker_indices(workers)
             .into_iter()
             .min_by_key(|&index| (sessions(index).unwrap_or(0), workers[index].load()));
-        let branch = match (selected, counts) {
-            (None, _) => NO_HEALTHY_WORKERS,
-            (Some(_), None) => NO_SESSION,
-            (Some(_), Some(_)) => LEAST_SESSIONS,
+        let branch = if selected.is_some() {
+            NO_SESSION
+        } else {
+            NO_HEALTHY_WORKERS
         };
         (selected, RouteDecision::branch(branch))
     }
 
-    /// The session table reports `new`, `rebind` or `expired` instead.
-    fn reports_session_result(&self) -> bool {
-        true
-    }
-
     fn name(&self) -> &'static str {
-        "dp_sticky"
+        "least_sessions"
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
