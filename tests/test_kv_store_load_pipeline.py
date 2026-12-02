@@ -53,6 +53,7 @@ from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.tier_copy_stream import CopyReaper, TierCopyStream
 from atom.kv_transfer.offload.umbp_store import client as umbp_client
 from atom.kv_transfer.offload.umbp_store import taint
+from atom.kv_transfer.offload.umbp_store.state import UMBPStateCodec
 from atom.kv_transfer.offload.umbp_store.worker import (
     TransferSlotPool,
     UMBPStoreOffloadConnector,
@@ -779,6 +780,12 @@ def test_a_copy_stream_is_its_threads_current_stream(monkeypatch):
 
 
 def test_the_load_path_uploads_nothing_pageable():
-    """The prepared block ids go up pinned and non-blocking."""
+    """The prepared block ids go up pinned and non-blocking, and the image
+    copies never take the `_build_meta` path (pageable uploads)."""
     source = inspect.getsource(triton_kv_staging.prepare_chunk_major_groups)
     assert "pin_memory()" in source and "non_blocking=False" not in source
+    for name in ("_gather", "_scatter", "_copy_segments"):
+        code = inspect.getsource(getattr(UMBPStateCodec, name))
+        assert "fused_unpack_chunk_major" not in code
+        assert "fused_pack_chunk_major" not in code
+        assert ".item()" not in code and "synchronize" not in code

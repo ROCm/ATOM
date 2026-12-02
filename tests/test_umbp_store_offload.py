@@ -797,8 +797,8 @@ def test_a_put_answered_false_fails_its_save_and_frees_its_slots(server, make_wo
 
 
 def test_a_load_miss_fails_all_or_nothing(server, make_worker):
-    # Windows of 2 chunks: two a load thread.
-    worker, gpu = make_worker(load_slots=4)
+    # Windows of 2 chunks: two a thread for the four load threads.
+    worker, gpu = make_worker(load_slots=16)
     worker._do_save_req(_save_req(34, 40))
     request = _load_req(34, hbm=8, lmc=40, block_ids=list(range(100, 110)))
     del server.at()[_key(request.chunk_hashes, 3)]  # evicted
@@ -811,8 +811,8 @@ def test_a_load_miss_fails_all_or_nothing(server, make_worker):
 
 
 def test_a_get_that_raises_quarantines_its_slots_only(server, make_worker):
-    # Windows of 2 chunks: two a load thread.
-    worker, _ = make_worker(load_slots=4)
+    # Windows of 2 chunks: two a thread for the four load threads.
+    worker, _ = make_worker(load_slots=16)
     worker._do_save_req(_save_req(40, 16))
     server.raise_on = "get"
     load = _load_req(40, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])

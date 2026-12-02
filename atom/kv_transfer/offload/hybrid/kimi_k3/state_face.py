@@ -393,9 +393,12 @@ class K3StateTierWorkerMixin:
     def _start_state_loads(self, metadata) -> None:
         """Hand this step's state loads to the tier's executor.
 
-        No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        No producer fence, unlike the save path: a load writes the entry, and
+        the owning request is parked so no forward touches it. A codec that
+        copies into the entry off the forward's stream (`record_load_fence`,
+        UMBP's) is handed one event behind the forwards queued so far -- the
+        entry's previous owner's among them -- recorded here, on the thread
+        that queues them.
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
@@ -422,6 +425,19 @@ class K3StateTierWorkerMixin:
             )
             self._fail_state_loads(loads)
             return
+        fence = None
+        record_fence = getattr(self._state_tier.codec, "record_load_fence", None)
+        if callable(record_fence):
+            try:
+                fence = record_fence()
+            except Exception:  # without one the codec copies
+                # on the forward's stream, which orders the copy by itself
+                logger.warning(
+                    "%s: a state load fence could not be recorded; this step's "
+                    "images are copied on the forward's stream",
+                    self._state_tier_log,
+                    exc_info=True,
+                )
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False
@@ -429,7 +445,7 @@ class K3StateTierWorkerMixin:
             # the remaining loads or, via an escape past start_load_kv, the KV
             # legs super() still owes.
             try:
-                self._state_tier.submit_load(req_id, int(h), int(group))
+                self._state_tier.submit_load(req_id, int(h), int(group), fence)
             except Exception:
                 logger.exception(
                     "%s: submit_load failed for %s; failing it.",

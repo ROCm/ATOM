@@ -23,8 +23,14 @@ transfer pool (`StateStagingPool`): a stage's checkpoint store, and the
 per-request state on a prefill node with a MoRIIO fabric, may live in VMM
 memory the server cannot map. A store copies the image from its checkpoint
 store entry into a lane and puts the lane; a load gets into a lane and
-scatters it over the request's Active Slot. The copies run on the forward's
-stream, as the KV leg's do (`KVStoreOffloadConnector.STAGES_ON_FORWARD_STREAM`).
+scatters it over the request's Active Slot. The copies run where the worker's
+`TierCopyStream` puts the KV leg's unpacks: by default on a copy stream of
+the copying thread's own. A gather starts after its checkpoint was written
+(the tier host-waits the store's ready fence first) and is waited for before
+the put; a scatter is ordered after the step's load fence (the forwards that
+may still use the slot), and the lane goes back and the load reports only
+once it is done -- without holding the load thread, which moves on to its
+next image (`start_get`).
 
 What UMBP adds to the tier's contract (`StateOffloadTier` drives this codec
 as it drives LMCache's):
@@ -52,6 +58,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
+from functools import partial
 from typing import Any
 
 import torch
@@ -60,6 +67,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import probe_key
 from atom.kv_transfer.offload.kv_store.pool import SlotPoolExhausted
+from atom.kv_transfer.offload.tier_copy_stream import TierCopyStream
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -70,9 +78,6 @@ STATE_NAMESPACE_PREFIX = "atomumbp1s-"
 K3_STATE_CODEC_ID = "k3-state-image-v1"
 #: A lane starts on a page, as a transfer slot does.
 _LANE_ALIGN = 4096
-#: Lanes beyond this are left uncarved: the tier runs one store and one load
-#: at a time, plus the startup probe.
-_MAX_LANES = 8
 #: Seconds between two warnings of one kind.
 _WARNING_INTERVAL_S = 30.0
 _MIB = 1 << 20
@@ -106,15 +111,22 @@ def _round_up(value: int, multiple: int) -> int:
 
 
 class Lane:
-    """One image-sized piece of the registered staging memory."""
+    """One image-sized piece of the registered staging memory.
 
-    __slots__ = ("index", "leased", "ptr", "tensor")
+    ``segment_ptrs`` holds, per segment count, the pinned host and device
+    buffers a copy in or out of the lane uploads its segments' addresses
+    through: the lane's own, so a copy still queued behind its fence keeps
+    them until the lane is released, which is only once that copy is done.
+    """
+
+    __slots__ = ("index", "leased", "ptr", "segment_ptrs", "tensor")
 
     def __init__(self, index: int, tensor: torch.Tensor) -> None:
         self.index = index
         self.tensor = tensor
         self.ptr = int(tensor.data_ptr())
         self.leased = False
+        self.segment_ptrs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def __repr__(self) -> str:
         return f"Lane#{self.index}@{self.ptr:#x}"
@@ -134,15 +146,21 @@ class StateStagingPool:
         view: torch.Tensor,
         image_bytes: int,
         *,
+        lanes: int | None = None,
         setting: str = "umbp_store.state_staging_mib",
         label: str = "UMBP K3 offload",
     ) -> None:
+        """``lanes``: as many as the tier's image threads can hold at once
+        (one each), so none waits for another's; None carves every lane the
+        view holds. Two at least must fit -- a store and a load at once, and
+        the startup probe's two -- or this refuses."""
         self.image_bytes = int(image_bytes)
         if self.image_bytes <= 0:
             raise ValueError("a state image needs a positive size")
         self.label = label
         self.stride = _round_up(self.image_bytes, _LANE_ALIGN)
-        count = min(_MAX_LANES, int(view.numel()) // self.stride)
+        fit = int(view.numel()) // self.stride
+        count = fit if lanes is None else min(fit, max(2, int(lanes)))
         if count < 2:
             need = -(-2 * self.stride // _MIB)
             raise ValueError(
@@ -150,6 +168,19 @@ class StateStagingPool:
                 f"{self.image_bytes}-byte KDA state image; the state tier needs "
                 f"two (a store and a load at once): set {setting} to at least "
                 f"{need}"
+            )
+        self.wanted = count if lanes is None else max(2, int(lanes))
+        if count < self.wanted:
+            logger.warning(
+                "%s: %s holds %d lanes of this stage's %d-byte KDA state image "
+                "for %d image threads: they take turns at the lanes (counted "
+                "in lane_waits); %d MiB gives each its own",
+                label,
+                setting,
+                count,
+                self.image_bytes,
+                self.wanted,
+                -(-self.wanted * self.stride // _MIB),
             )
         self._lanes = [
             Lane(i, view[i * self.stride : i * self.stride + self.image_bytes])
@@ -266,15 +297,20 @@ def _host_digest(host: torch.Tensor) -> int:
 class UMBPStateCodec:
     """One stage's KDA checkpoint image as one UMBP object.
 
-    The surface `StateOffloadTier` drives (`put` / `get` / `touch`), plus
-    `touch_many`, which the worker asks once per step for all of a step's
-    touches. `put` reads the image's checkpoint store units
-    (`backend.page_unit_views`), `get` writes the request's Active Slot
+    The surface `StateOffloadTier` drives (`put` / `start_get` / `touch`),
+    plus `touch_many`, which the worker asks once per step for all of a
+    step's touches. `put` reads the image's checkpoint store units
+    (`backend.page_unit_views`), `start_get` writes the request's Active Slot
     (`backend.state_entry_views`); the two are one ordered byte stream.
     """
 
     #: `StateOffloadTier` hands `put` the worker's receipt time.
     takes_receipt_time = True
+    #: ... and `start_get` the step's load fence (`record_load_fence`).
+    takes_load_fence = True
+    #: A load reports through `start_get`'s ``on_done``, once its scatter is
+    #: done, after `start_get` may have returned.
+    completes_loads_later = True
 
     def __init__(
         self,
@@ -286,7 +322,7 @@ class UMBPStateCodec:
         rank: int,
         world: int,
         image_bytes: int,
-        stream_provider: Callable[[], Any] | None,
+        copies: TierCopyStream,
         read_window_s: float,
         label: str = "UMBP K3 offload",
     ) -> None:
@@ -301,7 +337,12 @@ class UMBPStateCodec:
             raise ValueError(
                 f"state lanes of {staging.image_bytes} B for {self.entry_bytes}-byte images"
             )
-        self._stream_provider = stream_provider
+        # Where the image copies run and what completes the loads' scatters:
+        # the worker's, shared with its KV leg.
+        self._copies = copies
+        # Kernel metadata per segment layout (`_segment_geometry`).
+        self._geometries: dict[tuple[int, ...], Any] = {}
+        self._geometry_lock = threading.Lock()
         self._read_window_s = float(read_window_s)
         self._label = label
         self._counts: Counter = Counter()
@@ -365,7 +406,7 @@ class UMBPStateCodec:
             )
             return False
         try:
-            self._gather(lane.tensor, self._backend.page_unit_views(unit_ids))
+            self._gather(lane, self._backend.page_unit_views(unit_ids))
         except BaseException:
             self._release_once_idle(lane, "a state image copy raised")
             raise
@@ -387,21 +428,58 @@ class UMBPStateCodec:
         self._count("stores_ok" if stored else "stores_refused")
         return bool(stored)
 
-    def get(self, prefix_hash: int, slot) -> bool:
-        """Load the image of `prefix_hash` into Active Slot `slot`; False on a
-        miss (evicted, never stored, another size) or a server this worker no
-        longer loads from."""
+    def record_load_fence(self) -> Any:
+        """The step's load fence (`TierCopyStream.dispatch_fence`): called
+        where the step's loads are dispatched, on the thread that queues the
+        forwards."""
+        return self._copies.dispatch_fence()
+
+    def get(self, prefix_hash: int, slot, *, fence: Any = None) -> bool:
+        """`start_get`, waited for: whether the image is in the slot."""
+        landed = threading.Event()
+        outcome: list[bool] = []
+
+        def done(ok: bool) -> None:
+            outcome.append(ok)
+            landed.set()
+
+        self.start_get(prefix_hash, slot, fence=fence, on_done=done)
+        landed.wait()
+        return outcome[0]
+
+    def start_get(
+        self,
+        prefix_hash: int,
+        slot,
+        *,
+        on_done: Callable[[bool], None],
+        fence: Any = None,
+    ) -> None:
+        """Load the image of `prefix_hash` into Active Slot `slot`, and call
+        ``on_done(ok)`` once it is there -- False on a miss (evicted, never
+        stored, another size) or a server this worker no longer loads from.
+
+        Returns once the scatter out of the lane is enqueued: after ``fence``
+        (the forwards that may still use the slot) on this thread's copy
+        stream, or on the forward's stream without one. The lane goes back
+        and ``on_done`` runs once the scatter is done (`TierCopyStream`'s
+        reaper), so this thread can take the next image meanwhile.
+
+        Raises what the client raises, before anything is handed off:
+        ``on_done`` is then never called.
+        """
         try:
-            return self._get(prefix_hash, slot)
+            self._start_get(prefix_hash, slot, fence, on_done)
         except BaseException:
             self._count("loads_failed")
             raise
 
-    def _get(self, prefix_hash: int, slot) -> bool:
+    def _start_get(self, prefix_hash, slot, fence, on_done) -> None:
         client = self._worker._client
         if client is None or self._worker._load_refusal(client) is not None:
             self._count("loads_refused")
-            return False
+            on_done(False)
+            return
         key = self.key(prefix_hash)
         lane = self._staging.acquire()
         try:
@@ -416,23 +494,40 @@ class UMBPStateCodec:
         if not read:
             self._staging.release(lane)
             self._count("loads_missed")
-            return False
-        returned = self._digest_of([lane.tensor]) if self._verify else None
-        try:
-            self._scatter(lane.tensor, self._backend.state_entry_views(slot))
-        except BaseException:
-            self._release_once_idle(lane, "a state image copy raised")
-            raise
-        self._staging.release(lane)
-        if self._verify:
-            self._check_restore(prefix_hash, returned, slot)
+            on_done(False)
+            return
         # And once after the get, as the KV leg does: a mark placed while it
         # ran is one the look before it missed.
         if self._worker._load_refusal(client) is not None:
+            self._staging.release(lane)
             self._count("loads_refused")
-            return False
-        self._count("loads_ok")
-        return True
+            on_done(False)
+            return
+        try:
+            stream = self._scatter(lane, self._backend.state_entry_views(slot), fence)
+            self._copies.complete_after(
+                stream, partial(self._get_landed, prefix_hash, slot, lane, on_done)
+            )
+        except BaseException:
+            self._release_once_idle(lane, "a state image copy raised")
+            raise
+
+    def _get_landed(self, prefix_hash, slot, lane, on_done, ok) -> None:
+        """A load's scatter is done (or its end could not be waited for): the
+        lane goes back -- once the device is idle if not -- and the load
+        reports. ATOM_UMBP_STATE_VERIFY reads the lane (what the server
+        returned; the scatter only read it) and the slot here, after the
+        scatter, so the load thread never waits for a digest."""
+        if ok:
+            if self._verify:
+                returned = self._digest_of([lane.tensor])
+                self._check_restore(prefix_hash, returned, slot)
+            self._staging.release(lane)
+            self._count("loads_ok")
+        else:
+            self._release_once_idle(lane, "a state image copy was not confirmed")
+            self._count("loads_failed")
+        on_done(ok)
 
     def touch(self, prefix_hash: int) -> TouchResult:
         return self.touch_many([prefix_hash])[int(prefix_hash)]
@@ -541,7 +636,7 @@ class UMBPStateCodec:
             raise
 
     # -- copies ------------------------------------------------------------------
-    def _gather(self, lane: torch.Tensor, segments: list[torch.Tensor]) -> None:
+    def _gather(self, lane: Lane, segments: list[torch.Tensor]) -> None:
         """The image's segments, in order, into `lane`; done when this returns."""
         segments = list(segments)
         sizes = [int(s.numel()) * s.element_size() for s in segments]
@@ -550,28 +645,29 @@ class UMBPStateCodec:
                 f"{self._label}: a state image's units hold {sum(sizes)} B, "
                 f"not {self.entry_bytes}"
             )
-        if lane.device.type != "cuda":
+        if lane.tensor.device.type != "cuda":
             at = 0
             for segment, size in zip(segments, sizes, strict=True):
-                lane[at : at + size].copy_(_as_bytes(segment))
+                lane.tensor[at : at + size].copy_(_as_bytes(segment))
                 at += size
             return
+        # The source is ready: the tier host-waited the store's ready fence
+        # before `put`. Waited for here, on this thread's stream's own event,
+        # before the put reads the lane.
+        self._copies.run(
+            lambda: self._copy_segments(lane, segments, sizes, into_lane=True)
+        )
 
-        def launch():
-            if len(segments) == 1:
-                lane.copy_(_as_bytes(segments[0]), non_blocking=True)
-                return
-            from atom.kv_transfer.offload.dense.triton_kv_staging import (
-                fused_pack_chunk_major,
-            )
+    def _scatter(
+        self, lane: Lane, segments: list[torch.Tensor], fence: Any = None
+    ) -> Any:
+        """Enqueue `lane` over the Active Slot's segments, in order. Returns
+        the stream it is on (None: done already, a host copy).
 
-            fused_pack_chunk_major(segments, sizes, [1], [0], lane)
-
-        self._on_forward_stream(lane.device, launch)
-
-    def _scatter(self, lane: torch.Tensor, segments: list[torch.Tensor]) -> None:
-        """`lane` over the Active Slot's segments, in order; done when this
-        returns."""
+        On this thread's copy stream after ``fence``, which orders it after
+        the forwards that may still use the slot; without a fence on the
+        forward's stream, which orders it by itself.
+        """
         segments = list(segments)
         sizes = [int(s.numel()) * s.element_size() for s in segments]
         if sum(sizes) != self.entry_bytes:
@@ -579,43 +675,78 @@ class UMBPStateCodec:
                 f"{self._label}: an Active Slot holds {sum(sizes)} B, "
                 f"not {self.entry_bytes}"
             )
-        if lane.device.type != "cuda":
+        if lane.tensor.device.type != "cuda":
             at = 0
             for segment, size in zip(segments, sizes, strict=True):
-                _as_bytes(segment).copy_(lane[at : at + size])
+                _as_bytes(segment).copy_(lane.tensor[at : at + size])
                 at += size
-            return
+            return None
 
-        def launch():
-            if len(segments) == 1:
-                _as_bytes(segments[0]).copy_(lane, non_blocking=True)
-                return
-            from atom.kv_transfer.offload.dense.triton_kv_staging import (
-                fused_unpack_chunk_major,
-            )
-
-            fused_unpack_chunk_major(lane, segments, sizes, [1], [0])
-
-        self._on_forward_stream(lane.device, launch)
-
-    def _on_forward_stream(self, device: torch.device, launch) -> None:
-        """Run `launch` on the forward's stream and wait for it.
-
-        The forward's stream, not a side stream: a copy kernel beside a
-        persistent kernel that needs every CU can deadlock with it (the KV
-        leg's `STAGES_ON_FORWARD_STREAM`). Ordered after every forward queued
-        before it, which a store's source (written by the copy of an earlier
-        batch) needs anyway.
-        """
-        stream = self._stream_provider() if self._stream_provider else None
-        with torch.cuda.device(device):
-            if stream is None:
-                stream = torch.cuda.current_stream(device)
+        copies = self._copies
+        if copies.dedicated and fence is not None:
+            stream = copies.stream()
+        else:
+            stream, fence = copies.forward_stream(), None
+        with torch.cuda.device(lane.tensor.device):
+            copies.order_after(stream, fence)
             with torch.cuda.stream(stream):
-                launch()
-                done = torch.cuda.Event()
-                done.record(stream)
-        done.synchronize()
+                self._copy_segments(lane, segments, sizes, into_lane=False)
+        return stream
+
+    def _copy_segments(
+        self, lane: Lane, segments: list[torch.Tensor], sizes, *, into_lane: bool
+    ) -> None:
+        """Enqueue one copy between `lane` and `segments` on the current
+        stream, uploading nothing from pageable memory and waiting for
+        nothing: a copy queued behind its fence holds no thread."""
+        if len(segments) == 1:
+            if into_lane:
+                lane.tensor.copy_(_as_bytes(segments[0]), non_blocking=True)
+            else:
+                _as_bytes(segments[0]).copy_(lane.tensor, non_blocking=True)
+            return
+        from atom.kv_transfer.offload.dense.triton_kv_staging import (
+            fused_pack_segments_at,
+            fused_unpack_segments_at,
+            stage_segment_ptrs,
+        )
+
+        geometry = self._segment_geometry(tuple(sizes), lane.tensor.device)
+        ptr_host, ptr_device = self._lane_segment_ptrs(lane, len(segments))
+        stage_segment_ptrs(ptr_host, ptr_device, [int(s.data_ptr()) for s in segments])
+        launch = fused_pack_segments_at if into_lane else fused_unpack_segments_at
+        launch(geometry, ptr_device, lane.tensor)
+
+    def _segment_geometry(self, sizes: tuple[int, ...], device: torch.device):
+        """The size-derived kernel metadata of an image's segments, built once
+        per layout on a stream of its own that nothing else waits behind."""
+        with self._geometry_lock:
+            geometry = self._geometries.get(sizes)
+            if geometry is None:
+                from atom.kv_transfer.offload.dense.triton_kv_staging import (
+                    prepare_segment_gather,
+                )
+
+                with torch.cuda.device(device):
+                    setup = torch.cuda.Stream(device=device)
+                    with torch.cuda.stream(setup):
+                        geometry = prepare_segment_gather(list(sizes), device)
+                    setup.synchronize()
+                self._geometries[sizes] = geometry
+            return geometry
+
+    @staticmethod
+    def _lane_segment_ptrs(lane: Lane, count: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """`lane`'s own pinned host and device address buffers of ``count``
+        segments (`Lane.segment_ptrs`)."""
+        buffers = lane.segment_ptrs.get(count)
+        if buffers is None:
+            buffers = (
+                torch.empty(count, dtype=torch.int64, pin_memory=True),
+                torch.empty(count, dtype=torch.int64, device=lane.tensor.device),
+            )
+            lane.segment_ptrs[count] = buffers
+        return buffers
 
     def _release_once_idle(self, lane: Lane, reason: str) -> None:
         """After a copy that raised: release the lane only once the device is
@@ -635,9 +766,11 @@ class UMBPStateCodec:
     # -- ATOM_UMBP_STATE_VERIFY ---------------------------------------------------
     def _digest_of(self, segments) -> int:
         """The digest of `segments`' bytes in order, copied to the host on the
-        forward's stream like `_gather` -- never on the legacy default stream,
-        which waits for every stream of the device, a PP send or receive in
-        flight included, and stalls the pipeline behind it."""
+        calling thread's stream like `_gather` -- never on the legacy default
+        stream, which waits for every stream of the device, a PP send or
+        receive in flight included, and stalls the pipeline behind it. Read
+        after the copy that wrote them is done (a restore's is checked from
+        its completion)."""
         flat = [_as_bytes(s) for s in segments]
         host = torch.empty(sum(int(t.numel()) for t in flat), dtype=torch.uint8)
         if flat[0].device.type != "cuda":
@@ -653,7 +786,7 @@ class UMBPStateCodec:
                 host[at : at + t.numel()].copy_(t)
                 at += t.numel()
 
-        self._on_forward_stream(flat[0].device, launch)
+        self._copies.run(launch)
         return _host_digest(host)
 
     def _remember_digest(self, prefix_hash: int, image: torch.Tensor) -> None:

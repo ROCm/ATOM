@@ -749,6 +749,62 @@ def fused_pack_segments(prepared: PreparedSegmentGather, ptrs, device_buf) -> No
     )
 
 
+def stage_segment_ptrs(ptr_host: torch.Tensor, ptr_device: torch.Tensor, ptrs) -> None:
+    """Upload segment addresses for `fused_pack_segments_at` /
+    `fused_unpack_segments_at`: through ``ptr_host`` (pinned) into
+    ``ptr_device``, non-blocking on the current stream. The caller owns both
+    buffers and refills them only once the launch reading them is done."""
+    host = ptr_host.numpy()
+    if len(ptrs) != host.size:
+        raise ValueError(f"segment buffers hold {host.size} addresses, got {len(ptrs)}")
+    host[:] = ptrs
+    ptr_device.copy_(ptr_host, non_blocking=True)
+
+
+def fused_pack_segments_at(
+    prepared: PreparedSegmentGather, ptr_device: torch.Tensor, device_buf
+) -> None:
+    """`fused_pack_segments` with the addresses in the caller's own device
+    buffer (`stage_segment_ptrs`), so launches need not be fenced apart."""
+    _launch_segments(_pack_chunk_major_kernel, prepared, ptr_device, device_buf)
+
+
+def fused_unpack_segments_at(
+    prepared: PreparedSegmentGather, ptr_device: torch.Tensor, device_buf
+) -> None:
+    """`device_buf` back over the raw segments whose addresses ``ptr_device``
+    holds, on the current stream: `fused_pack_segments_at` reversed, the
+    layout `fused_unpack_chunk_major` reads with one chunk of one block, with
+    no upload of its own."""
+    _launch_segments(_unpack_chunk_major_kernel, prepared, ptr_device, device_buf)
+
+
+def _launch_segments(kernel, prepared, ptr_device, device_buf) -> None:
+    if not device_buf.is_cuda or device_buf.device != prepared.device:
+        raise ValueError("device_buf must be on the gather's CUDA/HIP device")
+    if device_buf.dtype != torch.uint8 or not device_buf.is_contiguous():
+        raise TypeError("device_buf must be contiguous uint8")
+    if int(device_buf.numel()) < prepared.nbytes:
+        raise ValueError("device_buf is smaller than the gathered segments")
+    if int(ptr_device.numel()) != prepared.num_segments:
+        raise ValueError("ptr_device does not hold one address per segment")
+    kernel[(prepared.num_tiles,)](
+        device_buf,
+        ptr_device,
+        prepared.segment_block_bytes,
+        prepared.segment_prefix_bytes,
+        prepared.chunk_block_counts,
+        prepared.chunk_block_offsets,
+        prepared.chunk_output_bases,
+        prepared.block_ids,
+        prepared.tile_job,
+        prepared.tile_pos,
+        NUM_SEGMENTS=prepared.num_segments,
+        BLOCK_BYTES=_BLOCK_BYTES,
+        num_warps=_NUM_WARPS,
+    )
+
+
 def fused_unpack_chunk_major(
     device_buf,
     segment_tensors,

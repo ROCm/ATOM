@@ -31,16 +31,19 @@ Kimi-K3 adds its KDA state tier (`K3StateTierWorkerMixin`): one image object
 per boundary and PP stage, moved through image-sized lanes carved from the
 same registered pool (`umbp_store.state_staging_mib`; :mod:`.state`), so the
 worker still registers one region. Each stage puts and gets its images to the
-server its own process connects to.
+server its own process connects to, with ``umbp_store.state_load_workers``
+load threads and one lane per image thread.
 
-A load's unpacks and a save's packs run on copy streams of the copying
+A load's unpacks and the images' copies run on copy streams of the copying
 threads' own (`TierCopyStream`; ``ATOM_UMBP_COPY_STREAM=0`` puts them back on
-the forward's stream), a load's completed by one reaper per worker.
+the forward's stream), completed by one reaper per worker, shared by both
+legs.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from typing import Any
@@ -62,8 +65,11 @@ from atom.kv_transfer.offload.metadata import LMCacheReqMeta
 from atom.kv_transfer.offload.umbp_store import taint
 from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
 from atom.kv_transfer.offload.umbp_store.config import (
+    DEFAULT_STATE_LOAD_WORKERS,
     KEY_PREFIX,
+    STATE_STORE_WORKERS,
     UMBP_LAYOUTS,
+    UMBPStoreOffloadConfig,
     check_engine_compatibility,
     endpoint_key,
     parse_umbp_store_config,
@@ -104,20 +110,40 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
     LABEL = "UMBP offload"
     POOL_CLASS = TransferSlotPool
     _state_tier_log = "UMBP K3 offload"
-    # A load's unpacks and a save's packs run on a copy stream of the copying
-    # thread's own (`_tier_copy_streams`), ordered by events. On the forward's
-    # stream a load waited out the whole forward backlog of the moment, window
-    # after window, and its synchronous uploads and kernels, submitted from
-    # another thread, opened bubbles in a PP pipeline. A forward kernel that
-    # needs every CU co-resident (M3's mono decode) can now share the device
-    # with a copy kernel; a copy never waits for a forward kernel to finish,
-    # only for its fence, so it does not hold CUs such a kernel waits for.
-    # ``ATOM_UMBP_COPY_STREAM=0`` puts them back on the forward's stream
-    # (`STAGES_ON_FORWARD_STREAM`). The state images' copies stay there.
+    # Every copy -- a load's unpacks, a save's packs, the state images' --
+    # runs on a copy stream of the copying thread's own (`_tier_copy_streams`),
+    # ordered by events. On the forward's stream a load waited out the whole
+    # forward backlog of the moment, window after window, and its synchronous
+    # uploads and kernels, submitted from another thread, opened bubbles in a
+    # PP pipeline. A forward kernel that needs every CU co-resident (M3's mono
+    # decode) can now share the device with a copy kernel; a copy never waits
+    # for a forward kernel to finish, only for its fence, so it does not hold
+    # CUs such a kernel waits for. ``ATOM_UMBP_COPY_STREAM=0`` puts every copy
+    # back on the forward's stream (`STAGES_ON_FORWARD_STREAM`).
 
     @classmethod
     def _tier_copy_streams(cls) -> bool:
         return envs.ATOM_UMBP_COPY_STREAM
+
+    @classmethod
+    def _load_worker_count(cls, config: Any) -> int:
+        """``OFFLOAD_LOAD_WORKERS`` when set; else as many KV load threads as
+        image load threads (`_state_load_workers`): a Kimi-K3 tier hit is
+        released only once both legs land, so neither leg's concurrency
+        should cap the other's."""
+        if os.environ.get("OFFLOAD_LOAD_WORKERS", "").strip():
+            return envs.OFFLOAD_LOAD_WORKERS
+        kvc = getattr(config, "kv_transfer_config", {}) or {}
+        return cls._state_load_workers(cls._parse_store_config(kvc))
+
+    @staticmethod
+    def _state_load_workers(cfg: UMBPStoreOffloadConfig) -> int:
+        """Image load threads per stage: ``umbp_store.state_load_workers``,
+        else ``ATOM_UMBP_STATE_LOAD_WORKERS``, else the default."""
+        if cfg.state_load_workers is not None:
+            return cfg.state_load_workers
+        workers = envs.ATOM_UMBP_STATE_LOAD_WORKERS
+        return DEFAULT_STATE_LOAD_WORKERS if workers is None else workers
 
     # -- the backend ------------------------------------------------------
     @classmethod
@@ -126,11 +152,15 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
 
     @classmethod
     def _transfer_extra_bytes(cls, config: Any) -> int:
-        """Kimi-K3's state staging lanes, carved from the transfer pool."""
+        """Kimi-K3's state staging lanes, carved from the transfer pool: one
+        per image thread unless ``state_staging_mib`` says otherwise."""
         if offcfg.select_offload_layout(config) != "kimi_k3":
             return 0
         kvc = getattr(config, "kv_transfer_config", {}) or {}
-        return cls._parse_store_config(kvc).state_staging_bytes
+        cfg = cls._parse_store_config(kvc)
+        return cfg.state_staging_bytes(
+            cls._state_load_workers(cfg) + STATE_STORE_WORKERS
+        )
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -190,14 +220,21 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         return self._store_cfg.save_abandon_timeout_s
 
     def _make_state_tier(self, codec) -> StateOffloadTier:
-        return StateOffloadTier(codec, thread_name_prefix="umbp-state")
+        return StateOffloadTier(
+            codec,
+            load_workers=self._state_load_workers(self._store_cfg),
+            store_workers=STATE_STORE_WORKERS,
+            thread_name_prefix="umbp-state",
+        )
 
     def _make_state_codec(self, backend, spec, entry_bytes: int, rank: int, world: int):
-        """Lanes carved from the registered pool, the codec over them, and one
-        image's round trip through the server before the tier goes up."""
+        """Lanes carved from the registered pool, one per image thread, the
+        codec over them, and one image's round trip through the server before
+        the tier goes up."""
         staging = StateStagingPool(
             self._pool.extra_view(),
             entry_bytes,
+            lanes=self._state_load_workers(self._store_cfg) + STATE_STORE_WORKERS,
             setting=f"{KEY_PREFIX}state_staging_mib",
         )
         self._pool.add_extra_user(staging)
@@ -209,7 +246,7 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
             rank=rank,
             world=world,
             image_bytes=entry_bytes,
-            stream_provider=lambda: self._forward_stream,
+            copies=self._tier_copies(),
             read_window_s=self._source_read_window_s,
         )
         codec.probe(
@@ -239,7 +276,9 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         if now < self._next_state_stats_at:
             return
         self._next_state_stats_at = now + _STATE_STATS_INTERVAL_S
-        stats = tier.codec.stats()
+        # The tier's own wait (queued behind other loads) is apart from the
+        # lanes' (`lane_waits`): both are time added to a load's TTFT.
+        stats = {**tier.codec.stats(), **tier.load_wait_stats()}
         logger.info(
             "[OFFLOAD-STATE-STATS] rank=%s %s oldest_store_s=%.1f",
             self._rank,
@@ -249,14 +288,20 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
 
     def _log_state_tier_up(self, codec, entry_bytes: int, rank: int, layout_id: str):
         self._next_state_stats_at = time.monotonic() + _STATE_STATS_INTERVAL_S
+        tier = self._state_tier
         logger.info(
             "%s: state tier up, image=%.2f MiB rank=%d world=%d lanes=%d "
+            "(%d MiB) load_workers=%d store_workers=%d image_stream=%s "
             "state_namespace=%s layout=%s",
             self._state_tier_log,
             entry_bytes / (1 << 20),
             rank,
             self._world,
             codec._staging.capacity,
+            self._pool.extra_bytes >> 20,
+            tier.load_workers,
+            tier.store_workers,
+            codec._copies.mode,
             codec.namespace,
             layout_id,
         )

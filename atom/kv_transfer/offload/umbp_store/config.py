@@ -37,6 +37,16 @@ logger = logging.getLogger("atom")
 
 KEY_PREFIX = "umbp_store."
 _MIB = 1 << 20
+#: Kimi-K3: staging MiB a lane takes unless ``state_staging_mib`` says
+#: otherwise: the largest K3 PP8 stage image (36.6 MB), rounded up.
+STATE_LANE_MIB = 40
+#: Kimi-K3: image load threads per stage when neither
+#: ``umbp_store.state_load_workers`` nor ``ATOM_UMBP_STATE_LOAD_WORKERS`` sets
+#: it: enough that a burst of resumed requests' images is not served one at a
+#: time (U40's single lane made each wait 160-450 ms).
+DEFAULT_STATE_LOAD_WORKERS = 4
+#: Kimi-K3: image store threads per stage. Stores are off the TTFT path.
+STATE_STORE_WORKERS = 1
 # UMBP's own: no key of this connector is ever a Mooncake Store key.
 NAMESPACE_PREFIX = "atomumbp1-"
 
@@ -107,9 +117,13 @@ class UMBPStoreOffloadConfig:
     # Kimi-K3 only: MiB of the transfer pool's registered memory carved into
     # image-sized staging lanes (`StateStagingPool`), which every state image
     # passes through on its way to and from the server. At least two lanes
-    # (one store, one load) must fit the stage's image: 80 MiB holds two of
-    # the largest K3 PP8 image (36.6 MB).
-    state_staging_mib: int = 80
+    # (one store, one load) must fit the stage's image. None: one lane per
+    # image thread (the load threads and the store thread), STATE_LANE_MIB
+    # each -- 200 MiB at the default four load threads.
+    state_staging_mib: int | None = None
+    # Kimi-K3 only: threads per stage that load KDA state images. None:
+    # ATOM_UMBP_STATE_LOAD_WORKERS, else DEFAULT_STATE_LOAD_WORKERS.
+    state_load_workers: int | None = None
     # Under PP across nodes, where the PP head reaches each node's UMBP
     # standalone server for lookups: one address per node, in node order
     # (node k runs stages k * pp_size_local onwards). Every stage puts and
@@ -121,9 +135,11 @@ class UMBPStoreOffloadConfig:
     # whose server at ``address`` answers every lookup.
     lookup_addresses: tuple[str, ...] = ()
 
-    @property
-    def state_staging_bytes(self) -> int:
-        return self.state_staging_mib * _MIB
+    def state_staging_bytes(self, lanes: int) -> int:
+        """Bytes of image staging: ``state_staging_mib``, else ``lanes``
+        lanes of STATE_LANE_MIB."""
+        mib = self.state_staging_mib
+        return (int(lanes) * STATE_LANE_MIB if mib is None else mib) * _MIB
 
     @property
     def load_pool_bytes(self) -> int:
@@ -244,13 +260,18 @@ def parse_umbp_store_config(
         ),
         state_budget_gib=state_budget_gib(kv_transfer_config),
         state_verified_for_s=state_verified_for_s(kv_transfer_config),
-        state_staging_mib=offcfg._strict_integer(
-            f"{KEY_PREFIX}state_staging_mib",
-            values.get("state_staging_mib", 80),
-            minimum=1,
-        ),
+        state_staging_mib=_optional_count("state_staging_mib", values),
+        state_load_workers=_optional_count("state_load_workers", values),
         lookup_addresses=_lookup_addresses(values.get("lookup_addresses", ())),
     )
+
+
+def _optional_count(name: str, values: Mapping[str, Any]) -> int | None:
+    """``umbp_store.<name>``: a positive integer, or None when not given."""
+    value = values.get(name)
+    if value is None:
+        return None
+    return offcfg._strict_integer(f"{KEY_PREFIX}{name}", value, minimum=1)
 
 
 def _lookup_addresses(value: Any) -> tuple[str, ...]:
@@ -497,8 +518,11 @@ def _check_kimi_k3(cfg: UMBPStoreOffloadConfig, config: Any) -> None:
 
 
 __all__ = [
+    "DEFAULT_STATE_LOAD_WORKERS",
     "KEY_PREFIX",
     "SAVE_POLICIES",
+    "STATE_LANE_MIB",
+    "STATE_STORE_WORKERS",
     "UMBP_LAYOUTS",
     "UMBPStoreOffloadConfig",
     "check_engine_compatibility",

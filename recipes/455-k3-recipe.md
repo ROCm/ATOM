@@ -664,14 +664,21 @@ process connects to. A prefix is resumed from the tier only where every stage ho
     "umbp_store.address":"unix:///tmp/umbp/server.sock",
     "umbp_store.chunk_tokens":128,
     "umbp_store.save_policy":"lazy",
-    "umbp_store.state_staging_mib":80,
     "umbp_store.state_budget_gib":128}}]}'
 ```
 
 - `chunk_tokens` must equal the KV block (128); the state checkpoints and the prefix cache must be on (the P
   recipe's `--state-checkpoint-interval-tokens -1` anchor is what the tier stores). `save_policy lazy` stores an
   image beside its KV when HBM demotes it; `eager` stores both after the prefill.
-- `state_staging_mib` is HBM per stage for two image lanes; registration fails and names the size it needs.
+- Read-back: each stage loads images on `umbp_store.state_load_workers` threads (default 4,
+  `ATOM_UMBP_STATE_LOAD_WORKERS`) and its KV on as many (`OFFLOAD_LOAD_WORKERS` overrides). Unset,
+  `state_staging_mib` is one 40 MiB lane per image thread (200 MiB); a smaller explicit value makes the threads share
+  lanes (counted in `lane_waits`), and fewer than two lanes refuses to start. The load region holds the same number of
+  chunks on every stage (as many as stage 7's 589,824-B chunks fit in `load_pool_mib`), so every stage needs the same
+  windows for a request. Copies run on per-thread copy streams (`load_stream=copy` in the worker banner;
+  `ATOM_UMBP_COPY_STREAM=0` returns them to the forward's stream); `windows_overlapped` in `[OFFLOAD-LOAD-PROF]`
+  (`OFFLOAD_PROFILE=1`) and `load_windows_overlapped` in `[OFFLOAD-STORE-STATS]` count gets that ran while an earlier
+  unpack was still on the device.
 - **PP8 over two trays**: run one server per tray and give both trays the same config, plus
   `"umbp_store.lookup_addresses":["unix:///tmp/umbp/server.sock","<tray 2 IP>:50070"]`. Stages 4-7 put and get
   their rows and images on tray 2's server through the same socket path; only the PP head asks tray 2's lookup
