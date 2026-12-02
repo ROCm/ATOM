@@ -126,9 +126,14 @@ def register_backends(factory) -> None:
         offload=True,
         # The same 256-token chunks as mooncake_store, so the same floor.
         min_load_tokens=512,
-        # One UMBP standalone server per node, shared by every DP rank there
-        # (single-node DP only; `KVConnectorFactory.offload_tier`).
+        # One UMBP standalone server per node, shared by every DP rank there:
+        # shared-prefix DP routing is refused when DP spans nodes
+        # (`KVConnectorFactory.offload_tier`).
         shared_tier=True,
+        node_scoped_tier=True,
+        # Aggregated instances only: refused beside a P/D transport in a
+        # `multi` (`validate_multi_config`).
+        allows_pd_beside=False,
         chunk_tokens="atom.kv_transfer.offload.umbp_store.config:store_chunk_tokens",
         # Dense ignores the region map, the M3 PAGE layout reads it (its NSA
         # index cache included). Other layouts are refused at startup; see
