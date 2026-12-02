@@ -245,7 +245,7 @@ def test_a_release_that_failed_on_a_rank_still_holds_the_engine():
 
     engine, reply = _release(failed, ["weights"])
 
-    assert reply["refused_before_writing"] is False
+    assert "refused_before_writing" not in reply
     assert (
         engine._is_rl_weights_offloaded
     ), "a rank may have released: held until resumed"

@@ -944,9 +944,11 @@ class EngineUtilityHandler:
                 "error": "; ".join(
                     f"TP rank {reply.tp_rank}: {reply.error}" for reply in failed
                 ),
-                # Every failing rank refused before it did anything: nothing happened.
-                "refused_before_writing": all(
-                    reply.refused_before_writing for reply in failed
+                # Said only when every failing rank refused before it did anything.
+                **(
+                    {"refused_before_writing": True}
+                    if all(reply.refused_before_writing for reply in failed)
+                    else {}
                 ),
             }
         return {"cmd": cmd, "result": replies[0].value}
