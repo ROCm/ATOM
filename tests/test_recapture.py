@@ -21,6 +21,7 @@ with stubbed_aiter():
         EngineCore,
         PrefillEngineCore,
     )
+    from atom.model_engine.llm_engine import LLMEngine
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.model_engine import cudagraph_lifecycle
 from atom.model_engine.collective_rpc import (
@@ -32,7 +33,6 @@ from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     kv_change,
 )
-from atom.model_engine.llm_engine import LLMEngine
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
