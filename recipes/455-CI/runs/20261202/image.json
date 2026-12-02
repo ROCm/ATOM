@@ -1,0 +1,16 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261202",
+ "digest": "sha256:cba8d17e55515f685c449528fe555b6898547423c6de8b4987cae5868071a6bc",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261128",
+ "atom": {
+  "commit": "50a1bd2784f8844d53ed94a49210c0ade57e61a7",
+  "date": "2026-12-02",
+  "title": "perf(pd): fence a Mooncake decode's write requests with a stream event, not a device synchronize (#4064)"
+ },
+ "aiter": {
+  "commit": "a7752f188216a42aef7c669fe7e740f8f410e51f",
+  "date": "2026-12-02",
+  "title": "[FlyDSL] [Perf] Let the consumer finish a gfx1250 PTPC split-K GEMM (#7449)"
+ },
+ "dependency_changes": []
+}
