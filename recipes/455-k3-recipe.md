@@ -16,8 +16,10 @@
 > - R11b (full 2x613 window) gave interactivity 52.6 and 443 tok/s/GPU (12-01's R5b: 48.2 / 424).
 > - Two c192 defaults were added after it: `P_TRANSFER_SLOTS=0` (#883; D's KV wait 0.43 -> 0.16 s) and a 96K
 >   DSpark draft window (#878).
-> - With both, over the same first 549 s: +8.0% interactivity and TTFT p50 1.29 -> 0.86 s. A 1x613 run covers
->   only the early window and overstates c192, so compare full windows only. The full-window run with both is R11d.
+> - **With both, the full 2x613 window (R11d): interactivity 58.5 and 530 tok/s/GPU** (+11.2% / +19.6% vs R11b).
+>   - TTFT p50 1.30 -> 1.02 s; TPOT p90 23.5 -> 19.4 ms; D's KV wait p50 ~430 -> ~171 ms.
+>   - Draft acceptance past 128K 0.05-0.19 -> 0.33-0.41; late-window D ITL 20.3 -> 14.0 ms.
+>   - Compare full windows only: a 1x613 run covers only the early window and overstates c192.
 > - Code: ATOM `zejun/k3-455-dev-1201` @ `1785cd1` (this recipe's code plus an inert IOD hook).
 > - aiter `zejun/k3-455-dev-1201-heads-mla` @ `e5ea5d2af`: `k3-455-dev` 82eec1930 + ROCm/aiter#7345 (megakernel,
 >   off) + #8880 + LM / DSpark draft head BF16 tuning rows + an empty-row GEMM fix + q7/q8 MLA objects (off:
