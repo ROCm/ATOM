@@ -39,6 +39,7 @@ from atom.models.deepseek_v41.mono.gfx1250.config import (
 from atom.models.deepseek_v41.mono.gfx1250.inputs import StepInputs, sim_acc_words
 from atom.models.deepseek_v41.mono.gfx1250.tables import StepTables
 from atom.models.deepseek_v41.mono.gfx1250 import derived
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import TPTG
 from atom.mono.plan.build_key import source_digest
 from atom.mono.runtime.compile import compile_only
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -69,7 +70,7 @@ KERNELS = __package__ + ".kernels"
 # the receive regions: 4 TP regions x 4 sources x 40960 16-byte words, the sampling and Markov exchange after them
 # (tail SOFF / SOFF2), 2 MB-rounded, doubled for the step epoch
 RECV_BYTES = 2 * (
-    (16 * 40960 * 16 + 4 * 4 * 48 * 256 * 16 + (2 << 20) - 1) // (2 << 20) * (2 << 20)
+    (16 * TPTG() * 16 + 4 * 4 * 48 * 256 * 16 + (2 << 20) - 1) // (2 << 20) * (2 << 20)
 )
 
 
@@ -186,7 +187,7 @@ class SingleStepRunner(StepInputs):
         self.recv = [int(a) for a in self.peer.addresses.tolist()]
         # the STOP word, past the kernel's two parity halves (kernels.step.STOP_OFF; device.fail_ctx): zeroed once, never
         # a step; a kernel poll that times out writes it on every rank, and the host fails the run at the next launch
-        STOP_OFF = self.K["step"].STOP_OFF
+        STOP_OFF = self.K["step"].stop_off()
         if STOP_OFF + 4 > RECV_BYTES:
             raise MonoUnsupported("receive buffer too small for the STOP word")
         # the STOP word: zeroed before the first launch (the construction's collectives order it before any peer's

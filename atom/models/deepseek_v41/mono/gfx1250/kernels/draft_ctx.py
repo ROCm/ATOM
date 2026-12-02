@@ -25,6 +25,7 @@ from flydsl.expr import gpu, range_constexpr
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import TPTG
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import e8m0_of, inv_pow2, ld_op, q8words, rsq
 
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -400,7 +401,11 @@ TPR = 4
 CX_TILES = H // 16 // TPR                     # 80 N tiles a rank
 CX_TMAX = 8                                   # rows a step (c1: 6)
 CX_SRC = CX_TILES * CX_TMAX * 3 * 16          # 30720 bytes a source slot
-CX_OFF = 16 * 40960 * 16 + (512 << 10)        # bytes into a receive half (tail.SOFF + 512 KB)
+CX_OFF_C1 = 16 * 40960 * 16 + (512 << 10)     # bytes into a receive half at TR <= 16 (tail.SOFF + 512 KB)
+
+
+def cx_off():
+    return 16 * TPTG() * 16 + (512 << 10)
 CX_DEPTH = 6                                  # K steps in flight a wave (latency-bound: 4 took 5.1-5.6 us a tile)
 CX_STAGE = 8192                               # LDS bytes: a tile's [T][16] bf16, past _lds_sum_out's partials
 
@@ -412,7 +417,7 @@ def cx_src(T):
 
 
 def _cx_unit(base, src, tile, T, r, j):
-    return base + i64(CX_OFF) + i64(src * cx_src(T)) + (i64(tile * T + r) * 3 + i64(j)) * 16
+    return base + i64(cx_off()) + i64(src * cx_src(T)) + (i64(tile * T + r) * 3 + i64(j)) * 16
 
 
 @ASTRewriter.transform
@@ -539,7 +544,7 @@ def ctx_split(tab, t, b, T, cnt, e0, nc, kv_fp4=False, recv=None, rank=None, tag
     c.update(t=t, b=b - e0, w=t // 32, l=t % 32, sm=hx.lds_base(), roff0=hx.gload(ro, I32), roff1=hx.gload(ro + i64(4), I32),
              roff2=hx.gload(ro + i64(8), I32), kvfp4=kv_fp4)
     if recv is not None:
-        assert T <= 16 and CX_OFF + TPR * cx_src(T) <= (16 * 40960 * 16) + 4 * 4 * 48 * 96 * 16, T   # (c2: T <= 16; slots below the Markov words)
+        assert T <= 32 and cx_off() + TPR * cx_src(T) <= (16 * TPTG() * 16) + 4 * 4 * 48 * 96 * 16, T   # (c2: T <= 16; slots below the Markov words)
         c.update(recv=recv, rank=rank, rmine=recv[rank], cxtag=tag)
         stage_proj_tp(c, T, nc)
         stage_hnorm(c, T, tp=True)

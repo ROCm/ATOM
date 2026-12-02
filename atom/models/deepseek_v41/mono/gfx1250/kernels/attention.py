@@ -22,7 +22,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
-from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, rowoff
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, TPTG, rowoff
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 
 T, HID, QL, KVD = D.T_MAX, D.HID, D.Q_RANK, D.KV_DIM
@@ -746,11 +746,11 @@ def stage_C(c):
             c["stx"](c["q"] + i64(((l // 16) * 8 + i0 + k) * NQ + n0 + l % 16) * 2, rv_.to(BF16))
     else:
         if (w < 6) & (w % 3 < MT):
-            j = w // 3
+            j2 = w // 3
             mi = w % 3
-            n0 = (b + j * CTAS) * 16
+            n02 = (b + j2 * CTAS) * 16
             arow = c["qr8"] + i64(mi * 16 + l % 16) * QL
-            brow = c["wqb"] + i64(n0 + l % 16) * QL
+            brow = c["wqb"] + i64(n02 + l % 16) * QL
 
             def fa(i):
                 kb = i * 128
@@ -758,28 +758,28 @@ def stage_C(c):
 
             def fb(i):
                 kb = i * 128
-                return ld_op(brow, kb, l), hx.gload(c["wqb_s"] + i64(((n0 + l % 16) // 32) * (QL // 32) + kb // 32), I32, align=4)
+                return ld_op(brow, kb, l), hx.gload(c["wqb_s"] + i64(((n02 + l % 16) // 32) * (QL // 32) + kb // 32), I32, align=4)
 
-            if fx.const_expr(MT == 1):   # tile j's 4 quarter partials (waves 4 j .. 4 j + 3), in order
-                acc = hx.lload(c["sm"] + (((4 * j) * 32 + l) * 8) * 4, F32, 8)
+            if fx.const_expr(MT == 1):   # tile j2's 4 quarter partials (waves 4 j2 .. 4 j2 + 3), in order
+                acc = hx.lload(c["sm"] + (((4 * j2) * 32 + l) * 8) * 4, F32, 8)
                 for qq in range_constexpr(1, 4):
-                    rv = hx.lload(c["sm"] + (((4 * j + qq) * 32 + l) * 8) * 4, F32, 8)
+                    rv = hx.lload(c["sm"] + (((4 * j2 + qq) * 32 + l) * 8) * 4, F32, 8)
                     acc = fx.Vector.from_elements([acc[i] + rv[i] for i in range(8)], F32)
             else:
                 acc = mx_loop(QL // 128, fa, fb)
             cv = [acc[i] * rsq(ssv[i] / F32(QL) + F32(NORM_EPS)) for i in range(8)]
-            is_rope = n0 % HD >= HD - 64
-            fi = fx.max((n0 % HD + l % 16 - (HD - 64)) // 2, I32(0))
-            odd = (l & 1) == 1
+            is_rope2 = n02 % HD >= HD - 64
+            fi = fx.max((n02 % HD + l % 16 - (HD - 64)) // 2, I32(0))
+            odd2 = (l & 1) == 1
             res = []
             for i in range_constexpr(8):
                 r = mi * 16 + (l // 16) * 8 + i
                 x = cv[i].to(BF16).to(F32)
                 y = cv[i].shuffle_xor(1, 32).to(BF16).to(F32)
                 cs, sn = rcs[i]
-                res.append(is_rope.select(odd.select(y * sn + x * cs, x * cs - y * sn), cv[i]))
+                res.append(is_rope2.select(odd2.select(y * sn + x * cs, x * cs - y * sn), cv[i]))
             for i in range_constexpr(8):
-                c["stx"](c["q"] + i64((mi * 16 + (l // 16) * 8 + i) * NQ + n0 + l % 16) * 2, res[i].to(BF16))
+                c["stx"](c["q"] + i64((mi * 16 + (l // 16) * 8 + i) * NQ + n02 + l % 16) * 2, res[i].to(BF16))
     if fx.const_expr("a2flag" in c):   # (v3 e4) this CTA's two q tiles out
         hx.wait_storecnt0()
         hx.bar()
@@ -1393,7 +1393,7 @@ def tp_allreduce(c, region, tag):
     together (8-byte SCOPE_SYS loads, each checked on its own tag) and summed -> tpout and (device scope) row-major bf16
     [row][5120] at ytgt (the next front's input y)."""
     t, b, TR = c["t"], c["b"], c["TR"]
-    TP_TG = 40960
+    TP_TG = TPTG()
     TPG = (TR * 10 + 2) // 3   # (tpout's layout: TPG * 3 words a CTA)
     NWD = TR * 10
     TPG2 = (NWD + 1) // 2      # (LL words: 2 bf16-pair words a thread)
@@ -1510,7 +1510,7 @@ def _tp3_geom(c):
     TR = c["TR"]
     WPR = OWC // 2
     NWD = TR * WPR
-    return 40960, WPR, NWD, (NWD + 1) // 2   # TP_TG, words a row, words, LL threads (2 bf16-pair words a thread)
+    return TPTG(), WPR, NWD, (NWD + 1) // 2   # TP_TG, words a row, words, LL threads (2 bf16-pair words a thread)
 
 
 @ASTRewriter.transform

@@ -24,6 +24,7 @@ import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import TPTG
 from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as LY
 from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF
 from atom.models.deepseek_v41.mono.gfx1250.kernels import sample_common as SF
@@ -39,11 +40,21 @@ TPTRS = ['xh', 'hw', 'logits', 's0', 's1', 's2', 's3', 'sids', 'dids', 'outtok',
 # PROB_DRAFT + BLOCK_VERIFY), greedy rows the argmax match. qlog [8][5][32320] f32: this rank's draft logits of the step
 # (read by the next step's verification), qids [8][5] i32 the drafts it was kept for (both persistent across steps);
 # prow [48][8] f32 scratch.
-SOFF = 16 * 40960 * 16
-SOFF2 = SOFF + 4 * 4 * 48 * SF.UNITS * 16
+SOFF_C1 = 16 * 40960 * 16   # (TR <= 16; rows.TPTG: the TP slices are 65536 words past it)
+
+
+def soff():
+    return 16 * TPTG() * 16
+
+
+def soff2():
+    return soff() + 4 * 4 * 48 * SF.UNITS * 16
+
+
+SOFF2_C1 = SOFF_C1 + 4 * 4 * 48 * SF.UNITS * 16
 # (ctx TP) draft_ctx's main_proj exchange slots: past the sampling slots actually used (4 passes x 4 sources x ROWS rows x
 # UNITS units), before the Markov words
-assert CX.CX_OFF >= SOFF + 4 * 4 * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF + CX.TPR * CX.CX_SRC <= SOFF2
+assert CX.CX_OFF_C1 >= SOFF_C1 + 4 * 4 * SF.ROWS * SF.UNITS * 16 and CX.CX_OFF_C1 + CX.TPR * CX.CX_SRC <= SOFF2_C1
 CX_TAG_LAYER = hx.LAYER_SLOTS - 1   # (ctx TP) the exchange's tag slot: past every layer's (target + draft + entries)
 HEAD_LDS = max(HF.LDS8, 2 * 2 * 32 * 32 * 4)   # (h8) LDS the MXFP8 head needs (launch smem >= this)
 
@@ -95,7 +106,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
                             P['sids'], P['s2'], TR=T)
     else:
         SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
-                          [r + i64(SOFF) for r in recv], rank, (1 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 2), 0)), tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
+                          [r + i64(soff()) for r in recv], rank, (1 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 2), 0)), tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
                           tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
                           outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'], TR=T)
     # done: the verify's outputs reach the rest of this launch (one launch: the draft entry reads them); a launch that
@@ -110,5 +121,5 @@ def draft(tp, t, b, sm, tc, recv, rank, head_d=4, tep=None, TRD=5):
     HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.geom(TRD)[0])   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     MPF.head_local(t)   # (no DRAFT_HEAD_DONE all-CTA handoff: Markov CTA b reads only head CTA b's tiles)
     MPF.markov_once(P['dlog'], P['anc'], P['mw1'], P['mw2'], P['mids'], P['memb'], P['mbest'], tc + i64(LY.MARKOV),
-                    [r + i64(SOFF2) for r in recv], rank, (101 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 3), 0)), t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),
+                    [r + i64(soff2()) for r in recv], rank, (101 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 3), 0)), t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),
                     ids64=tptr(tp, 'mids64'))

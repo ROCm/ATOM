@@ -38,7 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import moe_plan as MP
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, e8m0_of, handoff, inv_pow2, rsq
-from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, X8LS as X8LS_FN
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, TPTG, X8LS as X8LS_FN
 
 H, I, TOPK, NE, CTAS = D.HID, D.MOE_I, D.TOPK, D.EXPERTS, D.CTAS
 UGU, NUG, DNU, NDN = 160, 18, 5, 320
@@ -1320,7 +1320,7 @@ def push_row(c, s, region, tag):
         v = fx.Vector.from_elements([w0, I32(tag), w1, I32(tag)], I32)
         slot = (r * NRC + s) * 32 + t
         for o in range_constexpr(4):
-            hx.gstore(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(slot)) * 16, v, nt=True)
+            hx.gstore(c["recv"][o] + (i64((region * 4) * TPTG()) + i64(rank * TPTG()) + i64(slot)) * 16, v, nt=True)
 
 
 @ASTRewriter.transform
@@ -1331,7 +1331,7 @@ def recv_owner(c, region, tag, TR):
         r = t // 8
         q = t % 8
         slot = (r * NRC + b // 4) * 32 + 8 * (b % 4) + q
-        gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(slot)) * 16 for o in range(4)]
+        gps = [c["recv"][rank] + (i64((region * 4) * TPTG()) + i64(o * TPTG()) + i64(slot)) * 16 for o in range(4)]
         t0 = hx.clock()
         got = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
         bad = I32(0)

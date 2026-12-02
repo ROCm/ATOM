@@ -35,6 +35,7 @@ from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int64
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import RECV_HALF_FOR, TPTG
 import sys
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import layout as LY
@@ -66,9 +67,13 @@ LKEYS = ("wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink fnh fnl hsc hb
          "afnh afnl ahsc ahbs anw mw13 ms13 mw2 ms2 rcos rsin shplane ksel knsel kring lflags iqw iqws iww cwkv cnw cape cwk cknw cplan wplan ccap wcap cmain crpp cprow cplane ckv cscore cstate btab bstride slots ibat ibound iplane irpp ilog ilw isel irow imain ibmax icand engw engws enggw engemb iscale kwd kws kmd kms gatef").split()   # ksel/knsel: the layer's topk owner's selection; kring: ring start row   # rcos/rsin: this layer's RoPE row table (window or global, by the layer's ratio)   # a*: the attention front at the END of layer Ly = layer Ly+1's weights (host fills)
 BLOCK = 2 * THREADS   # (16-wave CTA) the step body's launch: waves 0..7 the step, 8..15 the helpers (target_layer)
 WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_eu): caps its VGPRs at 256
-RECV_HALF = 16 * 40960 * 16 + (2 << 20)   # bytes a parity half of a receive buffer (TP regions + tail)
-STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
-assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
+RECV_HALF_C1 = 16 * 40960 * 16 + (2 << 20)   # bytes a parity half of a receive buffer at TR <= 16 (TP regions + tail; rows.RECV_HALF_FOR)
+STOP_OFF = 2 * RECV_HALF_C1   # (TR <= 16) a receive buffer's STOP word, past the two halves (never zeroed a step; runner: stop_off(rows))
+assert ES.LOOK_OFF_C1 >= ST.SOFF2_C1 + 4096 and ES.LOOK_END_C1 == RECV_HALF_C1   # (englook) its words past the tail's
+
+
+def stop_off(rows=None):
+    return 2 * RECV_HALF_FOR()
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts
 LCB = LY.LAYER_BYTES             # (+ 128..255: the TP1 / TP2 column-group counters, gpub / gwait)  # bytes of handoff counters a layer (16: the indexer layers' extra phases use 4, 44.., 60)
 IDX_LEVELS = 3        # selection-tree capacity (the index capacity buffers.ILW); actual passes depend on the current bound
@@ -129,12 +134,12 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
     dfront, at the last layer's LAYER_END handoff before the draft head / Markov pushes), and every step-e word for this
     rank lands before this rank leaves step e (it polls them all)."""
     ep = hx.gload(fptr(fp, "tpep"), fx.Int32)
-    half = i64(ep & 1) * RECV_HALF
-    other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF
+    half = i64(ep & 1) * RECV_HALF_FOR()
+    other = recv[rank] + i64((ep + 1) & 1) * RECV_HALF_FOR()
     t = hx.opaque_v(fx.thread_idx.x)
     b = hx.opaque_s(fx.block_idx.x)
     zv = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
-    n16 = RECV_HALF // 16
+    n16 = RECV_HALF_FOR() // 16
     if zero is None:   # (S3 epz, S1 939c) every handoff tag carries the epoch: each half cleared every 2^20 epochs only
         zero = (ep & fx.Int32((1 << 20) - 1)) <= fx.Int32(1)
     if zero & (t < THREADS):   # (the 16-wave CTA's helpers: none)
@@ -294,7 +299,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         recv = [recv0, recv1, recv2, recv3]
         recv, tep = tp_epoch_begin(recv, fp, rank, (lo == fx.Int32(0)) if split else None)
         # (failure closure) a poll timing out in this launch stops every rank's later polls; the host fails the run
-        stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(4)]   # (re-read in the slow path only)
+        stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(stop_off())) for o_ in range(4)]   # (re-read in the slow path only)
         hx.fail_ctx(stops[rank], stops, tep | fx.Int32(-2147483648))
         for si in range_constexpr(len(SEGS)):   # layer segments, each its own loop and body (kind 1: target, 4: draft)
             seg_lo, seg_hi, seg_kind = SEGS[si]
@@ -331,10 +336,10 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                         te = hx.opaque_v(fx.thread_idx.x)
                         def SL(sl):   # slot sl's row (ENG_ROWS[sl]) pointers, receive words and tag
                             Lk = (sl == fx.Int32(1)).select(fx.Int32(ENG_ROWS[1]), fx.Int32(ENG_ROWS[0]))
-                            eo = (i64(Lk % 2) * i64(2 * 4 * ES.ETP_TG) + i64(ES.eng_eoff(TR))) * i64(16)
-                            rv_ = [atab(fp, f"recv{o}")() + i64(tep & 1) * RECV_HALF + eo for o in range(4)]
+                            eo = (i64(Lk % 2) * i64(2 * 4 * TPTG()) + i64(ES.eng_eoff(TR))) * i64(16)
+                            rv_ = [atab(fp, f"recv{o}")() + i64(tep & 1) * RECV_HALF_FOR() + eo for o in range(4)]
                             # (englook) the rows' pushes: the 4 ranks' look bases in this step's receive half
-                            lb = [atab(fp, f"recv{o}")() + i64(tep & 1) * RECV_HALF + i64(ES.LOOK_OFF) for o in range(4)]
+                            lb = [atab(fp, f"recv{o}")() + i64(tep & 1) * RECV_HALF_FOR() + i64(ES.look_off()) for o in range(4)]
                             return dict(engw=ltab(fp, Lk, "engw")(), engws=ltab(fp, Lk, "engws")(), erecv=rv_,
                                         etag=hx.epoch32(tep, Lk, 3), lrecv=lb, lmine=lb[rank], ltag=hx.epoch32(tep, Lk, 4),
                                         englook=fptr(fp, "englook") + i64(sl * (ES.LW * 8)))
@@ -531,7 +536,7 @@ def plog_map(TR):
     the free gap below UGF 40960, so a c1 build keeps its addresses) while two parities of them fit that gap; past that they go
     past the (shifted) CRF region, and the gap below UGF becomes the score words' room. TR <= 18 (the MoE flags nuni <= 6 TR
     [18] x 8 B stay in their 16384 B)."""
-    assert TR <= 18
+    assert TR <= D.T_MAX
     pubf = max(36864, -(-(MS.SHACT + TR * 288 * 8) // 4096) * 4096)
     dstr = pubf + 4096
     sh = 2 * (dstr - 40960)
@@ -560,7 +565,7 @@ def plog_map(TR):
 
 def plog_extra(T):
     """(c2) Bytes the plog grows past its c1 size for a T-row step (buffers.py: allocated once at T_MAX; the widest build 18)."""
-    return plog_map(min(T, 18)).end - PLOG_C1
+    return plog_map(min(T, D.T_MAX)).end - PLOG_C1
 
 
 
@@ -680,7 +685,7 @@ def layer_part(E, Ly, part):
     engfl, engtg = flag(F_ENG, Ly)
 
     def engtp(rv, own=None):       # (engtp) the Engram kv shards' receive words: region par * 2 past tp3's
-        eo = i64((par * 2 * 4 * ES.ETP_TG + ES.eng_eoff(TR)) * 16)
+        eo = i64((par * 2 * 4 * TPTG() + ES.eng_eoff(TR)) * 16)
         d = dict(etag=hx.epoch32(tep, Ly, 3), rank=rank)
         if own is None:
             d["erecv"] = [r_ + eo for r_ in rv]
@@ -695,7 +700,7 @@ def layer_part(E, Ly, part):
     lz = {k: S.atab(fp, k) for k in ("tpout x8 xs kv sel qkv_part qkv qr8 qrs kvn q apart aml o8 y8 ys ypart out "
                                      "opart").split()}
     lz.update(os=S.atab(fp, "os_"), ss=S.atab(fp, "ss", i64(Ly) * (AS.SS_LAYER_F32 * 4)),
-              recv=(lambda: [S.atab(fp, f"recv{o}")() + i64(tep & 1) * S.RECV_HALF for o in range(4)]))
+              recv=(lambda: [S.atab(fp, f"recv{o}")() + i64(tep & 1) * RECV_HALF_FOR() for o in range(4)]))
     lz.update({k: ltab(fp, Ly, k) for k in "wqkv wqkv_s wqb wqb_s woa woa_s wob wob_s qnw kvnw sink rcos rsin".split()})
     Lx = smem_layout(TR)
     c = S.LazyC(lz, **dict(Lx, t=t, b=b, w=w, l=l, sm=sm, scale=E["scale"], stx=hx.stx_dev, rank=rank, xcpol=0, ifp4=E["ifp4"],

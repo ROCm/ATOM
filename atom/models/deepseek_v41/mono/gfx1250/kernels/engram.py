@@ -24,6 +24,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from flydsl.expr import gpu, rocdl
 from flydsl._mlir.dialects import llvm
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import TPTG
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import CTAS, T, e8m0_of, inv_pow2, ld_op, q8words
 
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -72,14 +73,14 @@ RS = KCH + 16          # padded LDS row of the A chunk (bank spread)
 # self-tagged LL words {rows 2p, 2p+1 | tag | rows 2p+2, 2p+3 | tag} (bf16, the same values it stores to its own engkv)
 ETL = HD5 // 16 // 4
 ENT = 5 * ETL
-ETP_TG = 40960         # words a source rank in a receive region (attention.tp3's TP_TG)
+ETP_TG = 40960         # words a source rank in a receive region at TR <= 16 (rows.TPTG: 65536 past it)
 
 
 def eng_eoff(TR):
     """Word offset of the Engram words in a source rank's slice of receive region par * 2 (past tp3's 256 x TPG words):
     ((TR + 7) // 8) row octets x ENT tiles x 16 cols x 2 words."""
     n = ((TR + 7) // 8) * ENT * 32
-    eo = ETP_TG - n
+    eo = TPTG() - n
     assert eo >= 256 * ((TR * 10 + 2) // 3), (TR, eo)
     return eo
 
@@ -179,7 +180,7 @@ def stage_engkv(c):
                         slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
                         for o in range_constexpr(4):
                             if o != c["rank"]:
-                                hx.gstore(c["erecv"][o] + i64(c["rank"] * ETP_TG + slot) * 16, v, nt=True)
+                                hx.gstore(c["erecv"][o] + i64(c["rank"] * TPTG() + slot) * 16, v, nt=True)
 
 
 @ASTRewriter.transform
@@ -191,7 +192,7 @@ def eng_fetch(c, b, r, cc, kvv):
     rem = ksrc != c["rank"]
     q0 = (cc - ksrc * (HD5 // 4)) // 16
     r8 = r % 8
-    eb = c["erecv"] + i64(ksrc * ETP_TG + ((r // 8) * ENT + q0) * 32 + (cc % 16) * 2 + r8 // 4) * 16
+    eb = c["erecv"] + i64(ksrc * TPTG() + ((r // 8) * ENT + q0) * 32 + (cc % 16) * 2 + r8 // 4) * 16
     gps = [eb + i64(h * ETL * 32 * 16) for h in range(5)]
     et0 = hx.clock()
     egot = [hx.gload(gp, I32, 4, nt=True) for gp in gps]
@@ -392,7 +393,7 @@ def stage_engkv_ent(c, e0, ncta, EDL, S):
                     slot = ((mi * 2 + l // 16) * ENT + q) * 32 + (l % 16) * 2 + u
                     for o in range_constexpr(4):
                         if o != rank:
-                            hx.gstore(erecv[o] + i64(rank * ETP_TG + slot) * 16, v, nt=True)
+                            hx.gstore(erecv[o] + i64(rank * TPTG() + slot) * 16, v, nt=True)
 
 
 # ---- (englook) the Engram rows' hash and host-table lookup in the target entry ------------------------------------------
@@ -408,8 +409,16 @@ HPR = NCOL // 4        # columns a TP rank (its host shard)
 LKW = 33               # LL words a (row, column): 32 code words of 8 B, then the 8 scale bytes
 LW = 64                # int64 words a slot in englook (runner._englook fills them once)
 LW_MULT, LW_SIZE, LW_OFF, LW_PAD, LW_ROW0, LW_WP, LW_SP, LW_SNAP = 0, 4, 28, 52, 53, 54, 55, 56
-LOOK_OFF = 16 * 40960 * 16 + 4 * 4 * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
-LOOK_END = 16 * 40960 * 16 + (2 << 20)                            # the half's end (step.RECV_HALF)
+LOOK_OFF_C1 = 16 * 40960 * 16 + 4 * 4 * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
+LOOK_END_C1 = 16 * 40960 * 16 + (2 << 20)                         # the half's end at TR <= 16 (step.RECV_HALF)
+
+
+def look_off():
+    return 16 * TPTG() * 16 + 4 * 4 * 48 * 96 * 16 + (64 << 10)   # bytes into a receive half: past tail.SOFF2's Markov words
+
+
+def look_end():
+    return 16 * TPTG() * 16 + (2 << 20)
 
 
 def look_words(TR):
@@ -419,7 +428,7 @@ def look_words(TR):
 
 def look_ok(TR):
     """The pushes of TR rows fit the receive half's free tail (TR <= 32: every served width, runner.MAX_STEP_ROWS = 6)."""
-    return LOOK_OFF + 4 * look_words(TR) * 16 <= LOOK_END
+    return look_off() + 4 * look_words(TR) * 16 <= look_end()
 
 
 @ASTRewriter.transform

@@ -50,3 +50,21 @@ def PAYB(TR):
     """First LDS byte past the TP payload ([TR][20] f32 = 80 TR B at sm + 0) for stages that start 'after the payload':
     roundup(80 TR + 32, 512) = 512 for TR <= 6 (c1 unchanged), 1024 at TR = 12, 1536 at TR = 16."""
     return -(-(80 * TR + 32) // 512) * 512
+
+
+# ---- receive-buffer geometry (c4). One value per serve configuration, not per build: every width built in one process shares
+# the receive buffer (its parity halves, the STOP word), so their layouts must agree. SERVE_MAX_ROWS is the widest step the
+# runner builds (runner.MAX_STEP_ROWS must not exceed it). Up to 16 rows the TP slices keep their c1 / c2 size (every constant
+# folds to the old number, TR <= 16 ELFs unchanged); past it they are 64K words (TR = 24: tp3 payload 256 x 80 words + Engram's
+# 3 row octets x 12800 = 58880). Raising it changes the receive constants of EVERY width, so it moves only with c4 serving.
+SERVE_MAX_ROWS = 12
+
+
+def TPTG(TR=None):
+    """Words (16 B each) a source rank's slice of a TP receive region."""
+    return 40960 if SERVE_MAX_ROWS <= 16 else 65536
+
+
+def RECV_HALF_FOR(TR=None):
+    """Bytes a parity half of the receive buffer: 16 TP slices + the tail's 2 MB (sampling, Markov, ctx, Engram look)."""
+    return 16 * TPTG() * 16 + (2 << 20)
