@@ -349,6 +349,8 @@ def test_a_drafter_warmup_mid_step_builds_metadata_without_the_chain(
             return lambda *a, **k: None
 
     monkeypatch.setattr(aa, "_mtp_prepare_decode_metadata_kernel", _Launch())
+    # the launch grid (a stand-in Triton on the CPU job)
+    monkeypatch.setattr(aa, "triton", SimpleNamespace(cdiv=lambda a, b: -(-a // b)))
     monkeypatch.setattr(
         aa, "make_sparse_decode_metadata", lambda **kw: built.update(kw) or "md"
     )
