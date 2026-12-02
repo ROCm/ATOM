@@ -564,6 +564,8 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         conn._send_on_socket = MagicMock()
         # Drive the write-request worker by hand: no thread, one round per call.
         conn._write_thread = object()
+        # The device-synchronize fallback; the event fence has its own tests.
+        monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
         meta = ConnectorMetadata._build_req_meta(
             req_id="r0",
             local_block_ids=[0],
@@ -584,6 +586,7 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         # write-request worker, and only after the device has drained.
         conn._send_on_socket.assert_not_called()
         assert len(conn._write_queue) == 1
+        assert conn._write_fences == [(1, None)]
         order = []
         conn._send_on_socket.side_effect = lambda *a: order.append("send")
         monkeypatch.setattr(
@@ -724,6 +727,47 @@ def test_consumer_posts_each_receive_before_taking_the_next_staging_row(
             conn._write_thread.join(5)
 
 
+def test_start_load_kv_fences_its_receives_with_one_compute_stream_event(
+    monkeypatch,
+):
+    """`start_load_kv` records one event on the runner's current stream before
+    it queues anything; the worker posts both receives once it completes and
+    never synchronizes the device."""
+    posted = []
+    both_posted = threading.Event()
+
+    def send(conn, addr):
+        posted.append(addr)
+        conn._staging_slots.release(0)
+        if len(posted) == 2:
+            both_posted.set()
+
+    conn = _one_row_staging_consumer(monkeypatch, send)
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+    log, made = [], []
+    stream = object()
+
+    def make_event():
+        made.append(_FakeFence(log, f"e{len(made)}", pending=1))
+        return made[-1]
+
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "1")
+    monkeypatch.setattr(mc.torch.cuda, "Event", make_event)
+    monkeypatch.setattr(mc.torch.cuda, "current_stream", lambda device=None: stream)
+    _no_device_sync(mc, monkeypatch)
+    try:
+        outcome = _receive_two(conn)
+        assert outcome["returned"] and "error" not in outcome
+        assert both_posted.wait(5), "write requests were never posted"
+        assert len(made) == 1 and made[0].recorded_on is stream
+        assert conn._write_request_error is None
+    finally:
+        conn.close()
+        if conn._write_thread is not None:
+            conn._write_thread.join(5)
+
+
 def test_a_failed_post_wakes_a_receive_waiting_for_a_staging_row(monkeypatch):
     """If the first request is never posted its row never comes back; the
     second receive must raise instead of blocking the engine thread."""
@@ -753,6 +797,7 @@ def _queue_only_consumer():
     conn.is_producer = False
     conn._cuda_device = 0
     conn._write_queue = []
+    conn._write_fences = []
     conn._write_cv = threading.Condition()
     conn._write_closed = False
     conn._write_thread = object()
@@ -761,6 +806,102 @@ def _queue_only_consumer():
     conn._has_slot_regions = False
     conn._staging_slots = mc.SlotPool()
     return mc, conn
+
+
+class _FakeFence:
+    """A compute-stream event that completes after `pending` polls."""
+
+    def __init__(self, log, name, pending=2):
+        self.log, self.name, self.pending = log, name, pending
+        self.recorded_on = None
+
+    def record(self, stream):
+        self.recorded_on = stream
+
+    def query(self):
+        self.log.append(("query", self.name))
+        if self.pending:
+            self.pending -= 1
+            return False
+        return True
+
+
+def _no_device_sync(mc, monkeypatch):
+    def refuse(*_):
+        raise AssertionError("a fenced write request must not synchronize the device")
+
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", refuse)
+    monkeypatch.setattr(mc, "WRITE_FENCE_POLL_S", 0.0)
+
+
+def test_fenced_write_requests_wait_for_their_event_not_the_device(monkeypatch):
+    """The decode stall: a whole-device synchronize on the write-request thread
+    waits for the device to go idle and holds up the runner's next launch. A
+    fenced batch polls its compute-stream events instead, then posts in order."""
+    mc, conn = _queue_only_consumer()
+    _no_device_sync(mc, monkeypatch)
+    log = []
+    conn._send_on_socket = lambda addr, parts: log.append(("send", parts[0]))
+    a, b = _FakeFence(log, "a"), _FakeFence(log, "b", pending=1)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"]), ("tcp://p:1", [b"r1"])], a)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r2"])], b)
+    assert conn._post_queued_write_requests()
+    sends = [x for x in log if x[0] == "send"]
+    assert sends == [("send", b"r0"), ("send", b"r1"), ("send", b"r2")]
+    # Nothing goes out before both events report done.
+    first_send = log.index(("send", b"r0"))
+    assert log[:first_send].count(("query", "a")) == 3
+    assert log[:first_send].count(("query", "b")) == 2
+    assert conn._write_fences == []
+
+
+def test_a_batch_with_an_unfenced_request_synchronizes_the_device(monkeypatch):
+    """Any request queued without an event (fence off, or recording failed)
+    keeps the old guarantee for the whole batch."""
+    mc, conn = _queue_only_consumer()
+    log = []
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: log.append("sync"))
+    conn._send_on_socket = lambda addr, parts: log.append(parts[0])
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])], _FakeFence(log, "a", 0))
+    conn._enqueue_write_requests([("tcp://p:1", [b"r1"])], None)
+    assert conn._post_queued_write_requests()
+    assert log == ["sync", b"r0", b"r1"]
+
+
+def test_close_while_waiting_on_a_fence_posts_nothing(monkeypatch):
+    mc, conn = _queue_only_consumer()
+    _no_device_sync(mc, monkeypatch)
+    sent = []
+    conn._send_on_socket = lambda addr, parts: sent.append(parts)
+
+    class NeverDone:
+        def query(self):
+            conn.close()  # teardown lands while the worker polls
+            return False
+
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])], NeverDone())
+    assert not conn._post_queued_write_requests()
+    assert sent == [] and conn._write_queue == [] and conn._write_fences == []
+
+
+def test_record_write_fence_uses_the_runner_threads_current_stream(monkeypatch):
+    mc, conn = _queue_only_consumer()
+    log = []
+    stream = object()
+    monkeypatch.setattr(mc.torch.cuda, "Event", lambda: _FakeFence(log, "e"))
+    monkeypatch.setattr(mc.torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "1")
+    fence = conn._record_write_fence()
+    assert isinstance(fence, _FakeFence) and fence.recorded_on is stream
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
+    assert conn._record_write_fence() is None
+
+    def broken(device=None):
+        raise RuntimeError("no device")
+
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "1")
+    monkeypatch.setattr(mc.torch.cuda, "current_stream", broken)
+    assert conn._record_write_fence() is None
 
 
 def test_one_synchronize_posts_every_request_queued_before_it(monkeypatch):

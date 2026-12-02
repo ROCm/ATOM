@@ -237,6 +237,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D consumer: order a write request after the forwards launched
+    # before its receive with an event on the compute stream, polled by the
+    # write-request thread, instead of a whole-device synchronize there. The
+    # device synchronize waits for the device to go idle and, while it waits,
+    # holds up the runner thread's next launch (a DP-wide decode stall).
+    # 0 restores the device synchronize.
+    "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
     # streams the chat request first and P's kv_transfer_params as a second
