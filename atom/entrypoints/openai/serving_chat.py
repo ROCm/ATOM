@@ -141,22 +141,30 @@ def _message_field(msg: Any, key: str) -> Any:
     return msg.get(key) if isinstance(msg, dict) else getattr(msg, key, None)
 
 
-def request_tools(request: ChatCompletionRequest) -> list:
-    """Every tool the request declares: the top-level list plus the tools
-    Kimi-K3 lets a message declare (dynamic tools), in order."""
-    messages = request.messages if request.messages is not None else request.prompt
-    declared = [_message_field(m, "tools") for m in messages or []]
+def _message_tools(messages: Any) -> list:
+    """The tools each message declares (Kimi-K3's dynamic tools), None where none."""
+    return [_message_field(m, "tools") for m in messages or []]
+
+
+def declared_tools(tools: Any, message_tools: list) -> list:
+    """Every tool a chat declares: the top-level `tools` plus the tools Kimi-K3
+    lets a message declare (dynamic tools, `message_tools`), in order."""
     return [
-        *(request.tools or []),
-        *(t for tools in declared if isinstance(tools, list) for t in tools),
+        *(tools or []),
+        *(t for each in message_tools if isinstance(each, list) for t in each),
     ]
 
 
-def _validate_message_tools(messages: Any) -> None:
+def request_tools(request: ChatCompletionRequest) -> list:
+    """Every tool the request declares, as `declared_tools` lists them."""
+    messages = request.messages if request.messages is not None else request.prompt
+    return declared_tools(request.tools, _message_tools(messages))
+
+
+def _validate_message_tools(message_tools: list) -> None:
     """Each message's dynamic tools pass the same shape check as top-level
     tools. Names are checked for duplicates within one declaration only."""
-    for i, msg in enumerate(messages or []):
-        tools = _message_field(msg, "tools")
+    for i, tools in enumerate(message_tools):
         if tools is None:
             continue
         try:
@@ -214,19 +222,37 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
     if request.top_logprobs is not None and not request.logprobs:
         raise ValueError("top_logprobs requires logprobs=true")
     validate_stream_options(request.stream, request.stream_options)
-    validate_tool_list(request.tools)
     messages = request.messages if request.messages is not None else request.prompt
-    _validate_message_tools(messages)
-    validate_history_tool_calls(messages)
+    validate_chat_tools(
+        request.tools,
+        _message_tools(messages),
+        request.tool_choice,
+        request.response_format,
+        history=messages,
+    )
 
-    tool_choice = request.tool_choice
+
+def validate_chat_tools(
+    tools: Any,
+    message_tools: list,
+    tool_choice: Any,
+    response_format: Any,
+    history: Any = None,
+) -> None:
+    """A chat's tools, the tools each of its messages declares (`message_tools`),
+    its tool_choice and response_format; `history`, its messages, for their tool
+    calls. Raises ``ValueError`` on the first that is malformed."""
+    validate_tool_list(tools)
+    _validate_message_tools(message_tools)
+    validate_history_tool_calls(history)
+
     if tool_choice is not None:
         if isinstance(tool_choice, str):
             if tool_choice not in TOOL_CHOICE_VALUES:
                 raise ValueError(
                     f"tool_choice string must be one of {sorted(TOOL_CHOICE_VALUES)}"
                 )
-            if tool_choice == "required" and not request_tools(request):
+            if tool_choice == "required" and not declared_tools(tools, message_tools):
                 raise ValueError("tool_choice 'required' needs a non-empty tools list")
         elif isinstance(tool_choice, dict):
             if tool_choice.get("type") != "function":
@@ -240,7 +266,7 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
             # declared in a message.
             names = {
                 qualified_tool_name(t)
-                for t in request_tools(request)
+                for t in declared_tools(tools, message_tools)
                 if isinstance(t, dict) and isinstance(t.get("function"), dict)
             }
             if qualified_tool_name(tool_choice) not in names:
@@ -248,7 +274,7 @@ def validate_chat_request(request: ChatCompletionRequest) -> None:
         else:
             raise ValueError("tool_choice must be a string or an object")
 
-    rf = request.response_format
+    rf = response_format
     if rf is not None:
         if not isinstance(rf, dict):
             raise ValueError("response_format must be an object")

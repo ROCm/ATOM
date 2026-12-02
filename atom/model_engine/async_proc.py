@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Asynchronous I/O process management for model runner workers.
@@ -29,7 +30,7 @@ import zmq
 import zmq.asyncio
 from aiter.dist.shm_broadcast import MessageQueue
 
-from atom.config import local_device_index
+from atom.config import local_device_index, quick_reduce_int4
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
 from atom.kv_transfer.progress_doorbell import KV_PROGRESS_DOORBELL
@@ -47,6 +48,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
+from atom.process_env import setup_model_runner_process
 from atom.utils import (
     envs,
     get_mp_context,
@@ -230,6 +232,14 @@ class AsyncIOProc:
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
 
+        config = args[0]
+        setup_model_runner_process(
+            master_addr=config.master_addr,
+            master_port=str(config.port),
+            quick_reduce_int4=quick_reduce_int4(config),
+            gluon_fused_ar=envs.ATOM_ENABLE_GLUON_FUSED_AR,
+            mono_poll_sleep_units=config.mono_poll_sleep_units,
+        )
         runner_class = resolve_obj_by_qualname(runner_qualname)
         self.runners: list[object] = []
         self.runners = [runner_class(rank, *args, **kwargs)]
