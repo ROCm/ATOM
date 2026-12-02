@@ -32,6 +32,26 @@ def draft_dtype_moves(config) -> bool:
     )
 
 
+def every_attention_layer_sparse(text_config) -> bool:
+    """Whether every attention layer is an indexed sparse one (MiniMax-M3.1).
+
+    Dense attention is a layer the model's freq marks 0 (M3's original checkpoints
+    have them). Read exactly: ``use_sparse_attention`` and one literal 1 a layer,
+    since the model treats any non-zero as indexed sparse and another meaning must
+    not pass as one.
+    """
+    layers = getattr(text_config, "num_hidden_layers", None)
+    sparse_cfg = getattr(text_config, "sparse_attention_config", None) or {}
+    freq = sparse_cfg.get("sparse_attention_freq")
+    return bool(
+        sparse_cfg.get("use_sparse_attention")
+        and isinstance(freq, (list, tuple))
+        and isinstance(layers, int)
+        and len(freq) == layers
+        and all(type(v) is int and v == 1 for v in freq)
+    )
+
+
 def _fp4_kv_refusal(config) -> str | None:
     """Why ``--kv-cache-dtype fp4|nvfp4`` cannot run this MiniMax-M3 here, or None.
 
@@ -68,19 +88,7 @@ def _fp4_kv_refusal(config) -> str | None:
         return "the speculative draft would have FP4 KV, which it has no layout for"
 
     text = getattr(config.hf_config, "text_config", None) or config.hf_config
-    layers = getattr(text, "num_hidden_layers", None)
-    sparse_cfg = getattr(text, "sparse_attention_config", None) or {}
-    freq = sparse_cfg.get("sparse_attention_freq")
-    # Dense attention is a layer the model's freq marks 0 (M3's original checkpoints
-    # have them). Read exactly: one literal 1 a layer, since the model treats any
-    # non-zero as indexed sparse and another meaning must not pass as one.
-    if (
-        not sparse_cfg.get("use_sparse_attention")
-        or not isinstance(freq, (list, tuple))
-        or not isinstance(layers, int)
-        or len(freq) != layers
-        or any(type(v) is not int or v != 1 for v in freq)
-    ):
+    if not every_attention_layer_sparse(text):
         return (
             "it needs every one of num_hidden_layers attention layers to be an "
             "indexed sparse one (sparse_attention_config.use_sparse_attention and "

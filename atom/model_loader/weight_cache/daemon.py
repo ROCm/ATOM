@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The daemon (``ATOM_PRELOAD=daemon``): one process per GPU that builds
 and loads its shard as a server does (``init_model_env``, ``get_model``, and
 the drafter's own weights), then serves it.
@@ -56,6 +57,7 @@ from atom.model_loader.weight_cache.values import (
     logger,
     release_checksum_buffers,
 )
+from atom.process_env import setup_weight_cache_rank_process
 from atom.utils import (
     get_hf_text_config,
     shutdown_all_processes,
@@ -157,6 +159,9 @@ def _serve_rank(rank: int, config, ready, index: int, all_serving) -> None:
 
     enable_orphan_reaping()  # dies with the daemon's main process
     set_process_title(f"WeightCache_{worker_process_name(config, rank)}")
+    setup_weight_cache_rank_process(
+        master_addr=config.master_addr, master_port=str(config.port)
+    )
     tune_gc()
     gpu = torch.device("cuda", local_device_index(config, rank))
     with contextlib.suppress(Exception):  # locality only, as in the engine's workers
@@ -398,7 +403,7 @@ def _load_and_serve(config, rank, device, path, lock, t0):
         f"{_TAG} {label}: serving {entries} entries "
         f"{'and the drafter ' if draft else ''}({total / (1 << 30):.2f} GiB, and "
         f"{load_extra / (1 << 30):.2f} GiB beside them; loading changed "
-        f"{len(process['changes'])} globals and {len(process['env'])} env vars) "
+        f"{len(process['changes'])} globals) "
         f"at {path} after {time.perf_counter() - t0:.1f}s"
     )
     return server, pool

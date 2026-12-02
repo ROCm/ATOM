@@ -20,6 +20,7 @@ Every scheduler here owns an :class:`~atom.model_engine.engine_stats.EngineStats
 from __future__ import annotations
 
 import enum
+import functools
 import itertools
 import logging
 import math
@@ -53,7 +54,7 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -86,6 +87,11 @@ class PrefillLimits(NamedTuple):
     tokens: int
     reserved_decode_blocks: int = 0
     num_decodes: int = 0
+
+
+# What the prefill probe counts: (prefillable, tokens, fresh, budget_stopped),
+# `PrefillProbe`'s fields as a plain tuple; only the initial ramp names them.
+ProbedWork = tuple[bool, int, int, bool]
 
 
 def defers_output(config, family=None) -> bool:
@@ -1343,7 +1349,7 @@ class Scheduler:
             or self._has_req_id(self.failed_recving_kv_req_ids, seq.id)
         )
 
-    def _local_prefill_pending_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _local_prefill_pending_work(self, limits: PrefillLimits) -> ProbedWork:
         """Count probed work; a bounded scan never invents fill for unseen work."""
         # The probe sizes the chunks admission is about to size; only
         # admission's outcomes belong in the sizing report.
@@ -1353,9 +1359,19 @@ class Scheduler:
         finally:
             self._dynamic_chunking_counts = counts
 
-    def _probe_local_prefill_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _prefill_probe(
+        self, limits: PrefillLimits, found: ProbedWork | None
+    ) -> PrefillProbe:
+        """Admission's probe for the delayer: the one this tick already ran, else
+        a fresh one."""
+        return PrefillProbe._make(
+            self._local_prefill_pending_work(limits) if found is None else found
+        )
+
+    def _probe_local_prefill_work(self, limits: PrefillLimits) -> ProbedWork:
         budget = limits.tokens
         pending = 0
+        fresh = 0
         if self._partial_prefill_count:
             for seq in self.running:
                 if not seq.is_partial_prefill:
@@ -1381,7 +1397,7 @@ class Scheduler:
                     break
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
-            return prefillable, min(pending, budget)
+            return prefillable, min(pending, budget), 0, False
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
@@ -1404,7 +1420,9 @@ class Scheduler:
                     prefillable = True
                     break
                 resume = cached_blocks * self.block_manager.hash_block_size
-                if self._waits_for_inflight_prefix(
+                # Admission waits there only under the local coalescer (Phase 2);
+                # on DP>1 it admits the request, so the probe counts it.
+                if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
                     seq, max(resume, seq.offload_joint.kv_prefix_tokens)
                 ):
                     break  # Admission defers it; the seqs behind it go uncounted.
@@ -1422,25 +1440,25 @@ class Scheduler:
             chunk = self._prefill_chunk_for_budget(
                 remaining, budget - pending, pending, history_len=cached, kind=kind
             )
-            if (
-                chunk is None
-                or (atomic and chunk < remaining)
-                or self._waits_below_resume(seq, cached, chunk, resume)
-            ):
+            if chunk is None or (atomic and chunk < remaining):
+                # What the batch budget has left cannot take this request.
+                return prefillable, pending, fresh, True
+            if self._waits_below_resume(seq, cached, chunk, resume):
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
             pending += chunk
+            fresh += 1
             slots -= 1
             # The resume just consumed its virtual running slot; do not also
             # reserve that same request in the fresh-admission parked count.
             if offload_resume and getattr(seq, "_counted_as_inflight_load", False):
                 parked -= 1
             if pending >= budget:
-                return True, budget
+                return True, budget, fresh, False
             if slots == 0:
                 break
-        return prefillable, pending
+        return prefillable, pending, fresh, False
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -2721,6 +2739,7 @@ class Scheduler:
                 0, len(self.running) - self._partial_prefill_count
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
+            found = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2733,7 +2752,8 @@ class Scheduler:
                 )
                 pending_tokens = 0
             elif self._local_prefill_coalescing:
-                prefillable, pending_tokens = self._local_prefill_pending_work(limits)
+                found = self._local_prefill_pending_work(limits)
+                prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
                 pending_tokens = min(
@@ -2752,6 +2772,7 @@ class Scheduler:
                 else 0.0
             )
             waiting_requests = len(self.waiting) + self._partial_prefill_count
+            free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -2779,10 +2800,14 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(
-                    len(self.waiting),
-                    max(0, self.max_num_seqs - len(self.running)),
-                ),
+                + min(len(self.waiting), free_slots),
+                # the partials in waiting_requests: the backlog flag counts
+                # only the fresh requests beyond them
+                partial_requests=self._partial_prefill_count,
+                # read by the delayer's initial ramp only
+                free_slots=free_slots,
+                probe=functools.partial(self._prefill_probe, limits, found),
+                read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )
         else:

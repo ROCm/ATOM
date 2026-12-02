@@ -158,8 +158,9 @@ class PrefixPolicy(LoadPolicy):
 
 
 class ShareCachePolicy(PrefixPolicy):
-    """Shared-tier placement; the router balances on `rank_tokens`, each rank's
-    reported prefill backlog."""
+    """Shared-tier placement; `rank_tokens` is each rank's reported prefill
+    backlog, which the router's placement rule scores together with the
+    request's work and the in-flight requests (`dp_routing/share_cache.py`)."""
 
     def charge(self, seq: Any, credit: int) -> int:
         seq.dp_est_cached_tokens = hit = super().charge(seq, credit)
