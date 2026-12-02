@@ -18,14 +18,17 @@ import torch
         # Its fused shared expert is a LOCAL_REPLICA, which MegaMoE's MoRI
         # dispatch gives wrong output for (ROCm/aiter#8734): refused.
         (False, "mori"),
+        # RCCL takes those rows, with ATOM_MORI_V2 set or not.
+        (False, "rccl"),
     ],
 )
 def test_unplaced_layer_allocates_no_redundant_weights(
     atom_modules, monkeypatch, rank, enable_eplb, backend
 ):
     moe = atom_modules.moe
+    fused = backend != "none"
     refused = backend == "mori"
-    if refused:
+    if fused:
         monkeypatch.setattr(moe, "_has_module", lambda name: True)
         monkeypatch.setattr(moe.envs, "ATOM_DISABLE_MORI_EP", False)
         monkeypatch.setattr(moe.envs, "ATOM_MORI_V2", True)
@@ -33,6 +36,9 @@ def test_unplaced_layer_allocates_no_redundant_weights(
             "atom.model_ops.fused_moe.mori_v2_prepare_finalize"
         )
         monkeypatch.setattr(mori_v2, "_MEGA_STAGE1_FUSED", False)
+        # The fused path is wired up for MXFP4 only; the unquantized method
+        # stands in for it, as the weights' format is not under test.
+        monkeypatch.setattr(moe, "Mxfp4MoEMethod", moe.UnquantizedFusedMoEMethod)
     parallel = moe.FusedMoEParallelConfig(
         tp_size=1,
         dp_size=8,
@@ -51,7 +57,7 @@ def test_unplaced_layer_allocates_no_redundant_weights(
     monkeypatch.setattr(
         moe,
         "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
-        lambda *a, **k: refused,
+        lambda *a, **k: fused,
     )
     config = SimpleNamespace(
         eplb_enable=True,
@@ -83,7 +89,8 @@ def test_unplaced_layer_allocates_no_redundant_weights(
         )
     if refused:
         return
-    slots = 52 if enable_eplb else 48
+    # A fused LOCAL_REPLICA takes one more slot on every rank.
+    slots = (52 if enable_eplb else 48) + fused
     assert layer.num_redundant_experts == (32 if enable_eplb else 0)
     assert layer.global_num_experts == slots * 8
     assert layer.w13_weight.shape == (slots, 16, 8)
