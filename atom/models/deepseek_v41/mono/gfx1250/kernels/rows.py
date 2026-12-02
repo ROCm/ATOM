@@ -33,6 +33,13 @@ def X8LS(TR):
     return 220000 + max(TR, 6) * 5120   # (a draft launch has TR = 5 rows: the c1 layout, 250720)
 
 
+def X8RS(TR):
+    """Offset of the x8_self row rstd words ([TR] f32) from X8LS(TR): past the TR x 160 code bytes of the rows (c1 and up to 6
+    rows: 1024, as before). With the rstd at a fixed 1024, the codes of rows 6.. wrote over it (row 6's bytes 960..1119) while
+    rows 8.. still read it: their scale codes came out ~245 and the MoE's rows 8..11 went NaN (c2, 12-02)."""
+    return max(1024, -(-(TR * 160) // 16) * 16)
+
+
 def PAYB(TR):
     """First LDS byte past the TP payload ([TR][20] f32 = 80 TR B at sm + 0) for stages that start 'after the payload':
     roundup(80 TR + 32, 512) = 512 for TR <= 6 (c1 unchanged), 1024 at TR = 12, 1536 at TR = 16."""

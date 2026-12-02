@@ -38,7 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF   # (x8pre)
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, cluster_sync, e8m0_of, inv_pow2, pack4, rsq, to_e4m3
 from atom.models.deepseek_v41.mono.gfx1250.kernels.moe import sched_barrier, union_count
 from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, TGx, rowoff
-from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import X8LS as X8LS_FN
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import X8LS as X8LS_FN, X8RS
 
 T, H, NG, TG, CL, NE, TOPK = D.T_MAX, D.HID, 6, 8, D.CL, D.EXPERTS, D.TOPK
 
@@ -1292,7 +1292,7 @@ def x8_self(c, TR):
             for o in range_constexpr(5):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
-                hx.lstore(sm + X8LS_ + 1024 + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+                hx.lstore(sm + X8LS_ + X8RS(TR) + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     NBK = TR * (H // 32)
     for it in range_constexpr((NBK + 255) // 256):
@@ -1300,7 +1300,7 @@ def x8_self(c, TR):
         if blk < NBK:
             rr = blk // (H // 32)
             bc = blk % (H // 32)
-            rs = hx.lload(sm + X8LS_ + 1024 + rr * 4, F32)
+            rs = hx.lload(sm + X8LS_ + X8RS(TR) + rr * 4, F32)
             xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
