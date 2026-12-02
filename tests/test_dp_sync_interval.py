@@ -7,6 +7,7 @@ agreement without importing the GPU engine or replacing the loop with a model.
 """
 
 import ast
+import queue
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,10 +59,19 @@ def _loop_methods(scope):
         if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
     )
     names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
+    # The part of EngineCore a pause(mode="wait") runs in the pull of each round.
+    base = next(
+        node
+        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.ClassDef) and node.name == "EngineCore"
+    )
+    base_names = {"_service_pause_wait", "_release_held_requests", "_answer_pause_wait"}
+    names |= base_names
     methods = [
         node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        for owner, wanted in ((cls, names - base_names), (base, base_names))
+        for node in owner.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
     ]
     exec(  # noqa: S102 - only the named methods from repository source.
         compile(ast.Module(methods, []), str(SOURCE), "exec"), scope
@@ -87,6 +97,12 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            _pause_wait=None,
+            _held_reqs=[],
+            _ingested_seqs=0,
+            _wake_event=SimpleNamespace(set=lambda: None),
+            output_queue=queue.Queue(),
+            _dp_group_idle=False,
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
@@ -126,6 +142,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            "PAUSE_GENERATION_CMD": "pause_generation",
         }
         for name, method in _loop_methods(scope).items():
             setattr(engine, name, method.__get__(engine))
@@ -133,6 +150,10 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
                 e.pending.append(commands[e.rank, e.tick])
+            # As the real pull does, once per round.
+            e._service_pause_wait(0.0)
+            if e._generation_paused and not any(k == "held" for k, _ in e.events):
+                e.events.append(("held", e.tick))
             return e.tick >= shutdown_at
 
         def process_queue(_queue, _engine, e=engine):
@@ -165,6 +186,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         )
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
+            extend=lambda requests: None,
             is_finished=lambda e=engine: not work(e.rank, e.tick),
             has_running_decode=lambda: False,
             engine_stats=SimpleNamespace(
@@ -190,6 +212,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine._execute_dummy_batch = lambda do_step=step: do_step(dummy=True)
         engine.has_pending_kv_work = lambda: False
         engine._drain_kv_work_at_exit = lambda: None
+        engine._finish_held_requests = lambda: None
         engine._report_held_kv_work = lambda: None
         engines.append(engine)
 
@@ -299,3 +322,40 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+# -- pause_generation(mode="wait") under DP ----------------------------------------
+
+
+def _wait_for_the_group(interval, work, shutdown_at=60):
+    wait = SimpleNamespace(deadline=1e18, request_id="rid")
+    commands = {(rank, 1): ("_pause_wait", wait) for rank in range(4)}
+    return _run([interval] * 4, work, commands, shutdown_at=shutdown_at)
+
+
+@pytest.mark.parametrize("interval", [1, 2, 8])
+def test_a_wait_holds_the_group_only_once_every_rank_is_idle(interval):
+    # Rank 0 has ten steps, rank 1 three, the others none. A rank that held as soon
+    # as its own work was done would stop rank 0's requests (one held rank holds
+    # the group) and the wait would time out with seven steps left.
+    engines, failures = _wait_for_the_group(
+        interval, lambda r, t: (r == 0 and t < 10) or (r == 1 and t < 3)
+    )
+
+    assert not failures
+    held = [[t for kind, t in e.events if kind == "held"] for e in engines]
+    assert all(h == held[0] and len(h) == 1 for h in held), "every rank holds together"
+    assert held[0][0] >= 10, "after the busiest rank finished"
+    assert all(("forward", t) in engines[0].events for t in range(10)), "it finished"
+    for engine in engines:
+        ((_, reply),) = list(engine.output_queue.queue)
+        assert reply["request_id"] == "rid" and "error" not in reply
+        assert engine._pause_wait is None and engine._generation_paused
+
+
+def test_a_wait_with_nothing_running_holds_at_the_first_vote():
+    engines, failures = _wait_for_the_group(8, lambda r, t: False, shutdown_at=20)
+
+    assert not failures
+    held = {t for e in engines for kind, t in e.events if kind == "held"}
+    assert len(held) == 1 and min(held) <= 3

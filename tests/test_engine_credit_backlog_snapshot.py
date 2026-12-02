@@ -18,6 +18,7 @@ def test_credit_ack_snapshot_does_not_suppress_finished_backlog(monkeypatch):
     engine.input_queue = Queue()
     engine.output_queue = Queue()
     engine._ingested_seqs = 2
+    engine._pause_wait = None  # no pause(mode="wait") in progress
     engine._last_backlog_report = (2, 0)
     engine._next_backlog_report = 0
     seq = SimpleNamespace(num_completion_tokens=0, is_partial_prefill=False)

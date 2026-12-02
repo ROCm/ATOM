@@ -63,6 +63,7 @@ from atom.model_engine.engine_utility import (
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
@@ -2148,6 +2149,48 @@ class CoreManager:
                 f"{self.label}: dropping late utility reply {request_id} "
                 f"from DP rank {dp_rank}"
             )
+
+    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
+        """Hold every engine until `resume_generation` and return the pause id.
+
+        ``"keep"``: schedule nothing now; what runs waits. ``"wait"``: the requests
+        the engines have finish first, the ones that arrive meanwhile are held (they
+        queue in the scheduler once the engine is held), and this returns when every
+        engine is idle. An engine that cannot (held already by another caller, a P/D
+        instance, pipeline parallelism) refuses; the engines this call had closed are
+        then reopened, and only those.
+        """
+        pause_id = uuid.uuid4().hex
+        try:
+            self.broadcast_utility_command_sync(
+                PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
+            )
+        except Exception:
+            try:
+                self.resume_generation(pause_id)
+            except (RuntimeError, TimeoutError):  # engines of another pause refuse
+                logger.debug("%s: no engine held by pause %s", self.label, pause_id)
+            raise
+        return pause_id
+
+    def resume_generation(
+        self, pause_id: str | None = None, timeout: float = 300.0
+    ) -> None:
+        """Let every engine schedule again; the engines held by another pause
+        refuse (``pause_id=None``: whatever holds them)."""
+        self.broadcast_utility_command_sync(
+            RESUME_GENERATION_CMD, timeout=timeout, pause_id=pause_id
+        )
+
+    @contextmanager
+    def paused(self, mode: str = "wait", timeout: float = 300.0):
+        """``with core_mgr.paused(): ...``: the body runs with every engine held
+        (``"wait"``: idle), and they resume after it, whatever it did."""
+        pause_id = self.pause_generation(mode, timeout)
+        try:
+            yield pause_id
+        finally:
+            self.resume_generation(pause_id)
 
     def collective_rpc(
         self,

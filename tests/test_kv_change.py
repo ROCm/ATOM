@@ -77,6 +77,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
+    engine._pause_id = None
     return engine
 
 

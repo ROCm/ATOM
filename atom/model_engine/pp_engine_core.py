@@ -127,22 +127,37 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.shutdown_kv_events()
             self.scheduler.close_kv_connector()
 
-    def pause_generation(self, deadline: float) -> None:
+    def _pause_wait_refusal(self) -> str:
+        return "pipeline parallelism cannot pause with mode='wait'"
+
+    def pause_generation(
+        self,
+        deadline: float,
+        mode: str = "keep",
+        pause_id: str | None = None,
+        request_id: str | None = None,
+    ) -> bool:
         """On the head, schedule nothing more and retire what is in flight.
 
         Only the head schedules, so a later stage has nothing to pause; it
         keeps forwarding what the head already sent, which is what lets the
         head's batches complete. Raises, unpaused, if they do not by
-        *deadline*.
+        *deadline*. Only ``mode="keep"``.
         """
+        if mode != "keep":
+            raise RuntimeError(self._pause_wait_refusal())
         if not self.is_head:
-            return
+            return True
+        held_by = self._check_pause_owner(pause_id)
         self._generation_paused = True
+        self._pause_id = pause_id if held_by is None else held_by
         try:
             self._drain_pipeline(deadline)
         except RuntimeError:
             self._generation_paused = False
+            self._pause_id = None
             raise
+        return True
 
     def prepare_weight_sync(self, deadline: float) -> None:
         """The head retires the batches in the pipeline before a sync's first
