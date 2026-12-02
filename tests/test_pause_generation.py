@@ -10,7 +10,6 @@ context on the new weights.
 
 import queue
 import threading
-import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -339,7 +338,7 @@ def _wait(engine, pause_id="p1"):
 
 
 def test_a_wait_closes_admission_a_new_request_queues_and_starts_after_the_resume():
-    sched, running = _running(2)
+    sched, _ = _running(2)
     engine = _engine(sched)
 
     _wait(engine)
@@ -398,7 +397,9 @@ def test_an_abort_of_a_waiting_request_during_the_pause_finishes_it_through_the_
 
     assert aborted not in sched.waiting and kept in sched.waiting
     assert not engine.is_drained(), "the finished request is still to be reported"
-    assert sched.take_rejected() == [aborted]  # answered as a rejected waiting request is
+    assert sched.take_rejected() == [
+        aborted
+    ]  # answered as a rejected waiting request is
     assert list(sched.waiting) == [kept] and engine.is_drained()
 
 
@@ -428,7 +429,9 @@ def test_a_resume_reopens_only_the_pause_it_belongs_to():
     assert engine.scheduler._admission_closed
     refused = _run(engine, RESUME_GENERATION_CMD, {"pause_id": "B"})
     assert "another caller" in refused["error"] and engine.scheduler._admission_closed
-    assert "error" not in _run(engine, RESUME_GENERATION_CMD)  # no id: whatever holds it
+    assert "error" not in _run(
+        engine, RESUME_GENERATION_CMD
+    )  # no id: whatever holds it
     assert not engine.scheduler._admission_closed and engine._pause_id is None
 
 
@@ -544,7 +547,9 @@ def test_the_manager_polls_every_engine_until_all_are_drained():
     pause_id = mgr.pause_generation("wait", timeout=20.0)
 
     assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD] + [PAUSE_DRAINED_CMD] * 3
-    assert RESUME_GENERATION_CMD not in [c for c, _ in sent], "held until the caller resumes"
+    assert RESUME_GENERATION_CMD not in [
+        c for c, _ in sent
+    ], "held until the caller resumes"
     assert sent[0][1] == {"mode": "wait", "pause_id": pause_id}
 
 
@@ -574,7 +579,9 @@ def test_a_timed_out_wait_leaves_the_engines_serving_again():
     _, active = sched.schedule()
     assert new.id not in active and sched._admission_closed
 
-    _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})  # what the manager sends on a timeout
+    _run(
+        engine, RESUME_GENERATION_CMD, {"pause_id": "p1"}
+    )  # what the manager sends on a timeout
 
     assert not sched._admission_closed and engine._pause_id is None
     _, active = sched.schedule()

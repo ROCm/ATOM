@@ -2148,7 +2148,9 @@ class CoreManager:
                 f"{self.label}: the running requests did not finish in time; "
                 f"generation is not paused"
             )
-        replies = self.broadcast_utility_command_sync(PAUSE_DRAINED_CMD, timeout=remaining)
+        replies = self.broadcast_utility_command_sync(
+            PAUSE_DRAINED_CMD, timeout=remaining
+        )
         return all(r.get("drained") for r in replies)
 
     def resume_generation(
