@@ -798,8 +798,9 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
             metadata.ple_metadata = cls._ple_metadata(
                 runtime, model, metadata, resolved_layer_maps[0]
             )
-            attach_ple_checkpoints(
-                metadata,
-                has_ple=any(layer.ple is not None for layer in model.model.layers),
-            )
+            if gdn_metadata is not None and gdn_metadata.ssm_checkpoints is not None:
+                attach_ple_checkpoints(
+                    metadata,
+                    has_ple=any(layer.ple is not None for layer in model.model.layers),
+                )
             yield

@@ -169,6 +169,43 @@ def test_a_prefill_step_hands_its_checkpoints_to_the_ple_layer(qwen_modules):
     cls._attach_ple_checkpoints(builder, metadata)
 
 
+@pytest.mark.parametrize("checkpoints", [False, True])
+def test_native_finish_prefill_attaches_ple_checkpoints(
+    monkeypatch, qwen_modules, checkpoints
+):
+    """Exercise the native builder's handoff, not only its shared helper."""
+    builder, cls = _builder(qwen_modules)
+    monkeypatch.setattr(cls.__mro__[1], "finish_prefill", lambda *args: None)
+    monkeypatch.setattr(cls, "_flydsl_prefill_enabled", False)
+    qsa = object()
+    ple = qwen_modules.attn.Qwen4ExpPLEMetadata(
+        query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+        ngram_state=torch.zeros((6, 2), dtype=torch.int64),
+        state_indices_in=torch.tensor([1], dtype=torch.int32),
+        state_indices_out=torch.tensor([1], dtype=torch.int32),
+        has_initial_state=torch.tensor([True]),
+        conv_state=torch.zeros((6, 2, 9)),
+    )
+    monkeypatch.setattr(builder, "_finish_qsa", lambda *args: qsa)
+    monkeypatch.setattr(builder, "_finish_ple", lambda *args: ple)
+    targets = {"rows": torch.tensor([0]), "slots": torch.tensor([5])}
+    metadata = SimpleNamespace(
+        gdn_metadata=SimpleNamespace(ssm_checkpoints=targets if checkpoints else None)
+    )
+    batch = SimpleNamespace(
+        block_tables=[[0]],
+        total_seqs_num_prefill=1,
+        total_tokens_num_prefill=8,
+        num_scheduled_tokens=[8],
+    )
+
+    builder.finish_prefill(batch, metadata, running_bs=1, running_tokens=8)
+
+    assert metadata.qsa_metadata is qsa
+    assert metadata.ple_metadata is ple
+    assert ple.checkpoint_targets is metadata.gdn_metadata.ssm_checkpoints
+
+
 @pytest.mark.parametrize("checkpoints", [True, False])
 def test_the_ple_layer_writes_the_windows_of_the_step_checkpoints(
     monkeypatch, qwen_modules, checkpoints
@@ -313,11 +350,17 @@ def test_rtp_bind_hands_checkpoints_to_ple_or_rejects_missing_windows(
             get_kernel_seq_size_per_block=lambda tag: 64,
         ),
     )
+    ple_lookups = []
+
+    class Layer:
+        @property
+        def ple(self):
+            ple_lookups.append(True)
+            return object() if has_ple else None
+
     model = SimpleNamespace(
         config=SimpleNamespace(linear_conv_kernel_dim=4),
-        model=SimpleNamespace(
-            layers=[SimpleNamespace(ple=object() if has_ple else None)]
-        ),
+        model=SimpleNamespace(layers=[Layer()]),
     )
     inputs = SimpleNamespace(
         attention_inputs=None, attention_inputs_by_tag={"full": object()}
@@ -339,3 +382,5 @@ def test_rtp_bind_hands_checkpoints_to_ple_or_rejects_missing_windows(
                     targets if checkpoints and has_ple else None
                 )
     assert gdn.ssm_checkpoints is (targets if checkpoints else None)
+    # A step without checkpoints must not repeat the model-wide PLE scan.
+    assert len(ple_lookups) == int(checkpoints)
