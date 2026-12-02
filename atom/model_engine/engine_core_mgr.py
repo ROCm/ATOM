@@ -52,7 +52,7 @@ from atom.model_engine.dp_routing.route import (
 )
 from atom.model_engine.dp_routing.share_cache import (
     ShareCacheRouter,
-    lockstep_tier,
+    LOCKSTEP_TIERS,
 )
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
@@ -443,8 +443,10 @@ class CoreManager:
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
         # a request on the rank holding its prompt's prefix unless that rank
         # has a prefill backlog and another is about to idle) or `share_cache`
-        # (`dp_routing/share_cache.py`: the same index balanced on each rank's
-        # reported prefill backlog, tracked by the ledger). Created only when
+        # (`dp_routing/share_cache.py`: the same index, placing by each rank's
+        # reported prefill backlog, tracked by the ledger, plus the request's
+        # work and in-flight requests, or with --dp-share-cache-lockstep by the
+        # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
         sharing = KVConnectorFactory.pool_sharing(config)
@@ -1288,14 +1290,16 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        if disaggregated_kv_role(config) is not None or not lockstep_tier(
-            KVConnectorFactory.leaf_connectors(config)
+        if (
+            getattr(config, "dp_share_cache_lockstep", False)
+            and disaggregated_kv_role(config) is None
+            and tier.loading_tiers & LOCKSTEP_TIERS
         ):
-            # A P/D prefill or decode engine does not run both halves of a
-            # request, and the lockstep costs were fitted on a Mooncake Store
-            # only: keep the backlog rule. An offload tier alone is not P/D.
-            return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
-        return ShareCacheRouter(tier)
+            # Opt-in: the lockstep costs were fitted on an aggregated engine
+            # (it runs both halves of a request) loading a Mooncake Store. An
+            # offload tier alone is not P/D.
+            return ShareCacheRouter(tier)
+        return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 
     @property
     def _routable_engine_count(self) -> int:
