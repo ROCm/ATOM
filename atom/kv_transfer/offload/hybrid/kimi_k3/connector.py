@@ -5,7 +5,8 @@
 
 K3 keeps a recurrent (KDA) state alongside its paged KV, and a prefix is only
 resumable where both are available. This variant is the dense connector plus a
-CPU tier for that state: same paged-KV path, one extra leg.
+state tier (LMCache's CPU pool, or the Mooncake Store): same paged-KV path, one
+extra leg.
 """
 
 from __future__ import annotations
@@ -240,14 +241,39 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             )
             return
 
-        tp = get_tp_group()
-        rank, world = pp_aware_rank_and_world(self._config, tp)
+        rank, world = pp_aware_rank_and_world(self._config, get_tp_group())
+        codec = self._make_state_codec(
+            backend, spec, entry_bytes, layout_id, rank, world
+        )
+        # No index here: StateOffloadIndex lives in the engine process; both
+        # directions report and the engine applies.
+        self._state_tier = StateOffloadTier(codec)
+        logger.info(
+            "kimi_k3 offload: state tier up, entry=%.2f MiB rank=%d, "
+            "max_state_entries=%s, layout=%s",
+            entry_bytes / (1 << 20),
+            rank,
+            codec._max_entries,
+            layout_id,
+        )
+
+    def _state_transfer_deadline(self, metadata) -> float | None:
+        """When this step's state stores must stop reading their units and its
+        loads stop writing their slots. None on LMCache, as on main."""
+        return None
+
+    def _joint_park_window_s(self) -> float:
+        """How long a joint park waits for a report: the engine's abandon window."""
+        return offload_save_abandon_timeout_s()
+
+    def _make_state_codec(self, backend, spec, entry_bytes, layout_id, rank, world):
+        """The codec that moves checkpoint images: LMCache's CPU pool here."""
         cfg = offcfg.build_lmcache_config(
             getattr(self._config, "kv_transfer_config", None)
         )
         meta = offcfg.build_lmcache_metadata(self._config, cfg, world, rank)
 
-        # One flat entry, packed on the tier's own `lmc-state` thread. Sized to
+        # One flat entry, packed on the tier's own `state-store` thread. Sized to
         # the entry rather than shared with the KV staging buffer, which is
         # sized in LMCache chunks and is routinely an order of magnitude smaller.
         gpu_connector = self._engine.gpu_connector
@@ -269,17 +295,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # Share the allocator, but cap state retention separately so old
         # checkpoints cannot consume nearly the whole paged-KV CPU pool.
         codec.bind_storage_manager(self._engine.storage_manager)
-        # No index here: StateOffloadIndex lives in the engine process; both
-        # directions report and the engine applies.
-        self._state_tier = StateOffloadTier(codec)
-        logger.info(
-            "kimi_k3 offload: state tier up, entry=%.2f MiB rank=%d, "
-            "sharing the paged-KV CPU pool, max_state_entries=%d, layout=%s",
-            entry_bytes / (1 << 20),
-            rank,
-            codec._max_entries,
-            layout_id,
-        )
+        return codec
 
     # -- per-step ----------------------------------------------------------
     def start_load_kv(self, metadata) -> None:
@@ -438,6 +454,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             )
             self._fail_state_loads(loads)
             return
+        deadline = self._state_transfer_deadline(metadata)
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False
@@ -445,7 +462,9 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # the remaining loads or, via an escape past start_load_kv, the KV
             # legs super() still owes.
             try:
-                self._state_tier.submit_load(req_id, int(h), int(group))
+                self._state_tier.submit_load(
+                    req_id, int(h), int(group), deadline=deadline
+                )
             except Exception:
                 logger.exception(
                     "kimi_k3 offload: submit_load failed for %s; failing it.",
@@ -489,6 +508,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             for op, _units in stores:
                 self._store_failed_no_tier.add(op)
             return
+        deadline = self._state_transfer_deadline(metadata)
         for op, unit_ids in stores:
             # Isolate each submit (finding #4): route a submit failure into the
             # same no-tier failure channel (get_finished drains it) so the engine
@@ -496,7 +516,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # reconciler's full timeout, without escaping past super().
             try:
                 self._state_tier.submit_store(
-                    op, tuple(int(u) for u in unit_ids), ready_event
+                    op,
+                    tuple(int(u) for u in unit_ids),
+                    ready_event,
+                    deadline=deadline,
                 )
             except Exception:
                 logger.exception(
@@ -514,10 +537,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         out = super().get_finished()
         # Sweep parks whose report never came before draining this step's, on
         # every path including no-tier (finding #3). Cheap: `_armed_at` holds
-        # only in-flight joint loads and is usually empty. Ordering-independent
-        # -- a park stale enough to evict is one whose window already elapsed, so
-        # a report arriving this same step for it is exactly the late-report case
-        # `reclaim_stale_parks` is built to pass through harmlessly.
+        # only in-flight joint loads and is usually empty. An expired park fails
+        # its pair, a report arriving this same step included (`fail_expired`).
         self._reclaim_stale_parks()
         # No-tier store failures must reach the engine even when the tier never
         # built -- the engine pinned their PAGE units and is holding them
@@ -597,6 +618,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             for req_id in reports:
                 if park.waits_for(req_id):
                     settle(req_id, ok)
+                elif park.fail_expired(req_id):
+                    continue  # the pair failed with its park
                 elif ok:
                     passthrough_done.add(req_id)
                 else:
@@ -660,17 +683,22 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         (`request_finished`/`cancel_pending_load` on the scheduler connector,
         which cannot reach this object), so an expiry sweep, not a synchronous
         abort call, is what closes the gap; the same-request re-admission shape
-        is already handled by `arm`'s pre-file `_purge`. The window is LMCache's
-        own save-abandon timeout -- the same clock the engine's pin and orphan-
-        slot reconcilers use -- and shares their caveat: a report that truly
-        arrives after it finds the key gone and passes through `_settle_joint`
-        harmlessly for the long-departed request. `<= 0` disables reclamation
+        is already handled by `arm`'s pre-file `_purge`. The window is the
+        engine's save-abandon timeout for this backend (`_joint_park_window_s`)
+        -- the clock its pin and orphan-slot reconcilers use -- and shares their
+        caveat, so an expired park fails its pair: the request may be alive and
+        slow, and a late report must not resume it over a state no leg vouches
+        for (`_JointPark.fail_expired`). `<= 0` disables reclamation
         (the operator turned the pin timeout off), matching those reconcilers.
         """
-        window = offload_save_abandon_timeout_s()
+        window = self._joint_park_window_s()
         if window <= 0:
             return
-        reclaimed = self._joint_park.reclaim_stale_parks(window)
+        # A state load still running here reports, past its deadline as a
+        # failure; a Store `get` can outlast the window without being lost.
+        tier = self._state_tier
+        running = () if tier is None else tier.loads_unreported()
+        reclaimed = self._joint_park.reclaim_stale_parks(window, running)
         if reclaimed:
             logger.warning(
                 "kimi_k3 offload: reclaimed %d joint load park(s) whose report "
@@ -680,14 +708,14 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             )
 
 
-class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
-    """Scheduler side: dense KV, plus the state tier's load queue and the
-    save-stall guard that keeps a stopped backend from stopping the engine.
+class KimiK3StateScheduling(StateOffloadFace):
+    """Scheduler side of the K3 state tier, mixed in front of a chunked KV
+    transport (LMCache's or the Mooncake Store's): the tier's queues, the joint
+    KV-and-state load boundary, and the save-stall guard.
 
-    Inherits `StateOffloadFace` -- the only offload scheduler that hosts the KDA
-    state tier -- so routing can select it with `isinstance` rather than probing
-    for a method the delegating shell defines on every layout (see
-    `StateOffloadFace` and the shell's `has_state_tier`)."""
+    Inherits `StateOffloadFace` so routing can select it with `isinstance`
+    rather than probing for a method the delegating shell defines on every
+    layout (see `StateOffloadFace` and the shell's `has_state_tier`)."""
 
     _supports_early_block_release = False
 
@@ -789,6 +817,7 @@ class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
         return (
             not self._save_stalled
             and len(self._save_inflight) < self._max_pending_saves
+            and super()._may_emit_save()
         )
 
     def has_pending_work(self) -> bool:
@@ -810,6 +839,10 @@ class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
         )
 
     # -- save stall --------------------------------------------------------
+    def _save_stall_s(self) -> float:
+        """When a save in flight counts as stalled, under the abandon window."""
+        return save_stall_seconds()
+
     def _refresh_save_stall(self) -> None:
         """Decide whether the save path has stopped draining.
 
@@ -831,7 +864,7 @@ class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
             self._warned_save_stalled = False
             return
         oldest = min(self._save_inflight_since.values())
-        self._save_stalled = (now - oldest) > save_stall_seconds()
+        self._save_stalled = (now - oldest) > self._save_stall_s()
         if self._save_stalled and not self._warned_save_stalled:
             self._warned_save_stalled = True
             logger.warning(
@@ -1010,12 +1043,9 @@ class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
                 op = completion.operation_id
                 self._state_load_survived.add(raw_req_id(op))
             return True
-        # Channels this connector does not own. `DenseOffloadConnector` and the
-        # rest of the MRO define no `connector_completion`, so `super().` would
-        # raise AttributeError; `False` is the caller's contract for "unhandled"
-        # (see `_offload_common._apply_connector_completions`) and matches the
-        # DSV4 sibling connector.
-        return False
+        # The chunked scheduler's dense PAGE channels, sent only with early
+        # release, which both halves keep off under a state tier.
+        return super().connector_completion(completion)
 
     def take_state_source_releases(self) -> set:
         """Drain the stores whose PAGE units the GPU has finished reading.
@@ -1052,3 +1082,7 @@ class KimiK3OffloadScheduler(DenseOffloadScheduler, StateOffloadFace):
         survived = self._state_load_survived
         self._state_load_survived = set()
         return survived
+
+
+class KimiK3OffloadScheduler(KimiK3StateScheduling, DenseOffloadScheduler):
+    """The K3 state tier's scheduler half over LMCache's dense transport."""
