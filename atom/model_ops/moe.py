@@ -1507,6 +1507,38 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
     return layer.scoring_func == "sqrtsoftplus"
 
 
+_iod_placement_logged = False
+
+
+def _place_moe_weights_iod(layer: torch.nn.Module, num_experts: int) -> None:
+    """Re-lay the shuffled MXFP4 W13 / W2 and their scales IOD-locally, in their
+    own storage, when aiter's ``AITER_MOE_LOC`` asks for it on gfx1250
+    (ROCm/aiter#8728, ROCm/ATOM#3144); a no-op otherwise.
+
+    aiter keys a placed weight by its address, and from then on only its gfx1250
+    grouped MoE (MegaMoE and its S1F stage 1 included) reads it. A weight aiter
+    cannot place keeps its layout, and aiter warns why.
+    """
+    global _iod_placement_logged
+    try:
+        from aiter.ops.flydsl import iod_locality
+    except ImportError:
+        return
+    mode = iod_locality.mode()
+    if not mode:
+        return
+    w13 = iod_locality.place_w13(layer.w13_weight, layer.w13_weight_scale, num_experts)
+    w2 = iod_locality.place_w2(layer.w2_weight, layer.w2_weight_scale, num_experts)
+    if not _iod_placement_logged:
+        _iod_placement_logged = True
+        logger.info(
+            "MoE IOD placement (AITER_MOE_LOC=%d), first layer: W13 %s, W2 %s",
+            mode,
+            "placed" if w13 else "unplaced",
+            "placed" if w2 else "unplaced",
+        )
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
 
@@ -2066,6 +2098,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
         layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+        # When aiter enables IOD placement (gfx1250) it re-lays these weights
+        # in place, a layout neither the Triton decode views nor EPLB's
+        # expert-major migration can read; otherwise the call is a no-op.
+        if not (
+            self.use_triton_decode
+            or getattr(get_current_atom_config(), "eplb_enable", False)
+        ):
+            _place_moe_weights_iod(layer, self.num_experts)
 
     def _triton_views_of_flydsl_weights(self, layer) -> tuple:
         """Zero-copy Triton/gluon views of the FlyDSL-shuffled MXFP4 weights.
