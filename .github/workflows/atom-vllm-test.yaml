@@ -317,7 +317,7 @@ jobs:
           if-no-files-found: ignore
 
   atom-vllm-test-gate:
-    name: ${{ ((github.event_name != 'pull_request_review' && !(github.event.action == 'labeled' && !(github.event.label.name == 'ci:vllm' || (github.event.label.name == 'ci:full' && !contains(github.event.pull_request.labels.*.name, 'ci:vllm'))))) || needs.ci-gate.outputs.should_run == 'true') && 'ATOM vLLM Test Gate' || 'ATOM vLLM Test Gate not requested' }}
+    name: ATOM vLLM Test Gate
     if: always()
     runs-on: ubuntu-latest
     permissions:

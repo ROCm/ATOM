@@ -199,6 +199,7 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
     b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
     b._n_valid_column_per_row_buffer = lambda: None
     b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b._dense_decode_metadata_read = True
     b.max_num_blocks_per_seq = b.block_table_cols = 4
     b.model_runner = types.SimpleNamespace(
         forward_vars={}, config=types.SimpleNamespace()
@@ -256,3 +257,45 @@ def test_the_caller_can_own_the_output(monkeypatch, planned):
     assert (buf[rows:] == -1).all()
     with pytest.raises(ValueError, match="out must be"):
         m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
+
+
+@pytest.mark.parametrize(
+    "model,drafter,read",
+    [
+        (False, None, False),  # no layer reads them, no drafter
+        (False, False, False),  # a drafter that builds its own (DSpark)
+        (False, True, True),  # a drafter that reads the target's (EAGLE)
+        (True, None, True),
+        (None, None, True),  # a model that does not say reads them
+    ],
+)
+def test_dense_decode_metadata_has_a_reader(mod, model, drafter, read):
+    ns = types.SimpleNamespace
+    model = ns() if model is None else ns(reads_dense_decode_metadata=model)
+    drafter = None if drafter is None else ns(reads_dense_decode_metadata=drafter)
+    assert mod._dense_decode_metadata_read(ns(model=model, drafter=drafter)) is read
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
+    calls = []
+    monkeypatch.setattr(
+        mod, "kv_indices_generate_triton", lambda *a: calls.append("kv_indices")
+    )
+    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
+    monkeypatch.setattr(base, "finish_decode", lambda self, *a: None)
+    monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
+    b = object.__new__(mod.AiterAttentionMetadataBuilder)
+    b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
+    b._dense_decode_metadata_read = read
+    b.refresh_flydsl_plan = lambda *a: calls.append("plan")
+    attn = types.SimpleNamespace(
+        max_seqlen_k=8,
+        block_tables=None,
+        kv_indices=None,
+        kv_indptr=None,
+        context_lens=None,
+    )
+    b.finish_decode(None, attn, 8, 8, 1)
+    b.finish_ubatch(0, types.SimpleNamespace(running_bs=4), attn, 1)
+    assert calls == (["kv_indices", "plan", "ub"] if read else [])
