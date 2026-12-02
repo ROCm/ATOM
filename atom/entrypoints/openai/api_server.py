@@ -4270,8 +4270,7 @@ async def kv_transfer_info():
 
 
 def kv_transfer_info_body() -> dict:
-    """/kv_transfer_info's body, which gRPC's GetServerInfo carries without
-    `early_handoff` (`EARLY_HANDOFF`: not served over gRPC)."""
+    """/kv_transfer_info's body, which gRPC's GetServerInfo carries as well."""
     cfg = engine.config
     kv_cfg = cfg.kv_transfer_config or {}
     kv_role, handshake_port = _resolve_kv_transfer_role(kv_cfg)
