@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Quick Start" href="quick_start.html"><link rel="prev" title="Welcome to Lumen" href="../index.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Roadmap" href="../roadmap.html"><link rel="prev" title="Quick Start" href="quick_start.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Installation - Lumen Documentation</title>
+        <title>Installation and Prerequisites - Lumen Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
@@ -197,42 +197,58 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="current">
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training Backends</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quick_start.html">Quick Start</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/single_node.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/multi_node.html">Run on Multiple Nodes</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../examples/runbook.html">Examples runbook</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/llama2_sft.html">LLaMA-2 SFT</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/llama31_pretrain.html">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/runbook.html">Runbook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/llama2_sft.html">Llama 2 SFT</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/qwen3.html">Qwen3</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/veomni.html">Diffusion models on VeOmni</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/veomni.html">Diffusion Models on VeOmni</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/mxfp4_training.html">MXFP4 Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Lumen Feature Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Feature Catalog</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/patch_registry.html">Megatron Patch Registry</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test Lumen</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/ops.html">atomrl.lumen.ops</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -278,8 +294,9 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="installation">
-<h1>Installation<a class="headerlink" href="#installation" title="Link to this heading">¶</a></h1>
+          <section id="installation-and-prerequisites">
+<h1>Installation and Prerequisites<a class="headerlink" href="#installation-and-prerequisites" title="Link to this heading">¶</a></h1>
+<p>Lumen ships in ATOM as the <code class="docutils literal notranslate"><span class="pre">atomrl.lumen</span></code> package of the separate <code class="docutils literal notranslate"><span class="pre">atomrl</span></code> distribution; it is not installed as a standalone package. For the examples, the simplest route is a prebuilt image; see <a class="reference internal" href="../containers/docker.html"><span class="doc">Build Docker Images</span></a>.</p>
 <section id="requirements">
 <h2>Requirements<a class="headerlink" href="#requirements" title="Link to this heading">¶</a></h2>
 <div class="table-wrapper colwidths-auto docutils container">
@@ -294,20 +311,20 @@
 <td><p>&gt;= 3.10</p></td>
 </tr>
 <tr class="row-odd"><td><p>PyTorch</p></td>
-<td><p>&gt;= 2.4</p></td>
+<td><p>ROCm build matching the host or container ROCm</p></td>
 </tr>
 <tr class="row-even"><td><p>ROCm</p></td>
-<td><p>&gt;= 6.2</p></td>
+<td><p>The examples’ images use ROCm 7</p></td>
 </tr>
 <tr class="row-odd"><td><p>Hardware</p></td>
-<td><p>AMD Instinct MI300X (CDNA3)</p></td>
+<td><p>AMD Instinct gfx942 (MI300X / MI308X / MI325X) or gfx950 (MI350X / MI355X); MXFP4 training needs gfx950</p></td>
 </tr>
 </tbody>
 </table>
 </div>
 </section>
-<section id="user-install-recommended">
-<h2>User Install (recommended)<a class="headerlink" href="#user-install-recommended" title="Link to this heading">¶</a></h2>
+<section id="user-install">
+<h2>User Install<a class="headerlink" href="#user-install" title="Link to this heading">¶</a></h2>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
 <span class="nb">cd</span><span class="w"> </span>ATOM
 git<span class="w"> </span>checkout<span class="w"> </span>main
@@ -359,13 +376,14 @@ Python/Triton runtime fallbacks.</p>
 <section id="verify-installation">
 <h2>Verify Installation<a class="headerlink" href="#verify-installation" title="Link to this heading">¶</a></h2>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">atomrl.lumen</span>
-<span class="nb">print</span><span class="p">(</span><span class="n">atomrl</span><span class="o">.</span><span class="n">lumen</span><span class="o">.</span><span class="n">__version__</span><span class="p">)</span>
-
-<span class="kn">import</span><span class="w"> </span><span class="nn">atomrl.lumen.quantize</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">quant</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen</span><span class="w"> </span><span class="kn">import</span> <span class="n">LumenConfig</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen.quantize</span><span class="w"> </span><span class="kn">import</span> <span class="n">QuantConfig</span><span class="p">,</span> <span class="n">QuantFormat</span><span class="p">,</span> <span class="n">ScalingType</span>
+
+<span class="nb">print</span><span class="p">(</span><span class="s2">"atomrl"</span><span class="p">,</span> <span class="n">atomrl</span><span class="o">.</span><span class="n">lumen</span><span class="o">.</span><span class="n">__version__</span><span class="p">)</span>
 <span class="nb">print</span><span class="p">(</span><span class="s2">"Lumen ready."</span><span class="p">)</span>
 </pre></div>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">__version__</span></code> is the installed <code class="docutils literal notranslate"><span class="pre">atomrl</span></code> distribution’s version.</p>
 </section>
 </section>
 
@@ -374,23 +392,23 @@ Python/Triton runtime fallbacks.</p>
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="quick_start.html">
+          <a class="next-page" href="../roadmap.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Quick Start</div>
+                <div class="title">Roadmap</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="../index.html">
+          <a class="prev-page" href="quick_start.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Home</div>
+                <div class="title">Quick Start</div>
                 
               </div>
             </a>
@@ -427,9 +445,9 @@ Python/Triton runtime fallbacks.</p>
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Installation</a><ul>
+<li><a class="reference internal" href="#">Installation and Prerequisites</a><ul>
 <li><a class="reference internal" href="#requirements">Requirements</a></li>
-<li><a class="reference internal" href="#user-install-recommended">User Install (recommended)</a></li>
+<li><a class="reference internal" href="#user-install">User Install</a></li>
 <li><a class="reference internal" href="#developer-install">Developer Install</a></li>
 <li><a class="reference internal" href="#third-party-libraries">Third-party Libraries</a></li>
 <li><a class="reference internal" href="#verify-installation">Verify Installation</a></li>

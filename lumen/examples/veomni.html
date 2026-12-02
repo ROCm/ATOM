@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="FP8 Quantized Training" href="../advance/fp8_training.html"><link rel="prev" title="DeepSeek-V4" href="dsv4.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="FP8 Training" href="../advance/fp8_training.html"><link rel="prev" title="DeepSeek-V4" href="dsv4.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Diffusion models on VeOmni - Lumen Documentation</title>
+        <title>Diffusion Models on VeOmni - Lumen Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
@@ -197,42 +197,58 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training Backends</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/single_node.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/multi_node.html">Run on Multiple Nodes</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul class="current">
-<li class="toctree-l1"><a class="reference internal" href="runbook.html">Examples runbook</a></li>
-<li class="toctree-l1"><a class="reference internal" href="llama2_sft.html">LLaMA-2 SFT</a></li>
-<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="runbook.html">Runbook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="llama2_sft.html">Llama 2 SFT</a></li>
+<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
 <li class="toctree-l1"><a class="reference internal" href="qwen3.html">Qwen3</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Diffusion models on VeOmni</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Diffusion Models on VeOmni</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/mxfp4_training.html">MXFP4 Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Lumen Feature Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Feature Catalog</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/patch_registry.html">Megatron Patch Registry</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test Lumen</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/ops.html">atomrl.lumen.ops</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -279,7 +295,7 @@
         </div>
         <article role="main" id="furo-main-content">
           <section id="diffusion-models-on-veomni">
-<h1>Diffusion models on VeOmni<a class="headerlink" href="#diffusion-models-on-veomni" title="Link to this heading">¶</a></h1>
+<h1>Diffusion Models on VeOmni<a class="headerlink" href="#diffusion-models-on-veomni" title="Link to this heading">¶</a></h1>
 <p>Lumen accelerates diffusion-model training on <a class="reference external" href="https://github.com/ByteDance-Seed/VeOmni">VeOmni</a> without modifying VeOmni or the installed AITER. Reusable optimizations are switched on through <code class="docutils literal notranslate"><span class="pre">LumenConfig</span></code>; <code class="docutils literal notranslate"><span class="pre">veomni_patches/</span></code> keeps only VeOmni-specific workarounds. Source: <a class="reference external" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen/examples/perf-veomni"><code class="docutils literal notranslate"><span class="pre">examples/perf-veomni</span></code></a> (<a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/perf-veomni/README_EN.md">English report</a>).</p>
 <section id="results">
 <h2>Results<a class="headerlink" href="#results" title="Link to this heading">¶</a></h2>
@@ -383,7 +399,7 @@
 </section>
 <section id="in-rl">
 <h2>In RL<a class="headerlink" href="#in-rl" title="Link to this heading">¶</a></h2>
-<p>The same <code class="docutils literal notranslate"><span class="pre">rmsnorm_fuse</span></code> and <code class="docutils literal notranslate"><span class="pre">local_adamw</span></code> patches cut actor time by 8% in AtomRL’s Qwen-Image FlowGRPO example; see the <a class="reference external" href="https://rocm.github.io/ATOM/atomrl/examples/flowgrpo_training.html">AtomRL FlowGRPO page</a>. A SimWAM Wan2.2 VAE example at NAVSIM GRPO shapes and new SDPA/LayerNorm switches for SimWAM are in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p>
+<p>The same <code class="docutils literal notranslate"><span class="pre">rmsnorm_fuse</span></code> and <code class="docutils literal notranslate"><span class="pre">local_adamw</span></code> patches cut actor time by 8% in AtomRL’s Qwen-Image FlowGRPO example; see the <a class="reference external" href="https://rocm.github.io/ATOM/atomrl/examples/flowgrpo_training.html">AtomRL FlowGRPO page</a>. A SimWAM Wan2.2 VAE example at NAVSIM GRPO shapes and new SDPA/LayerNorm switches for SimWAM are in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p>
 </section>
 </section>
 
@@ -397,7 +413,7 @@
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">FP8 Quantized Training</div>
+                <div class="title">FP8 Training</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -445,7 +461,7 @@
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Diffusion models on VeOmni</a><ul>
+<li><a class="reference internal" href="#">Diffusion Models on VeOmni</a><ul>
 <li><a class="reference internal" href="#results">Results</a></li>
 <li><a class="reference internal" href="#lumen-switches">Lumen switches</a></li>
 <li><a class="reference internal" href="#in-rl">In RL</a></li>

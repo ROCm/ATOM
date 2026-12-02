@@ -1,4 +1,4 @@
-# Lumen Feature Catalog
+# Feature Catalog
 
 Last updated: 12/02/2026.
 

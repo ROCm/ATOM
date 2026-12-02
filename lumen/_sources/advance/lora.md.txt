@@ -1,4 +1,4 @@
-# LoRA Support
+# LoRA
 
 Lumen supports **Low-Rank Adaptation (LoRA)** for parameter-efficient fine-tuning, combined with FP8 quantized training on both Megatron-LM and FSDP backends.
 

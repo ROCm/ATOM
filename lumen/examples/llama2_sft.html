@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="LLaMA 3.1 Pre-training" href="llama31_pretrain.html"><link rel="prev" title="Examples runbook" href="runbook.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Llama 3.1 Pretraining" href="llama31_pretrain.html"><link rel="prev" title="Runbook" href="runbook.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>LLaMA-2 SFT - Lumen Documentation</title>
+        <title>Llama 2 SFT - Lumen Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
@@ -197,42 +197,58 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training Backends</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/single_node.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/multi_node.html">Run on Multiple Nodes</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul class="current">
-<li class="toctree-l1"><a class="reference internal" href="runbook.html">Examples runbook</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">LLaMA-2 SFT</a></li>
-<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="runbook.html">Runbook</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Llama 2 SFT</a></li>
+<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
 <li class="toctree-l1"><a class="reference internal" href="qwen3.html">Qwen3</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l1"><a class="reference internal" href="veomni.html">Diffusion models on VeOmni</a></li>
+<li class="toctree-l1"><a class="reference internal" href="veomni.html">Diffusion Models on VeOmni</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/mxfp4_training.html">MXFP4 Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Lumen Feature Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Feature Catalog</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/patch_registry.html">Megatron Patch Registry</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test Lumen</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/ops.html">atomrl.lumen.ops</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -279,7 +295,7 @@
         </div>
         <article role="main" id="furo-main-content">
           <section id="llama-2-sft">
-<h1>LLaMA-2 SFT<a class="headerlink" href="#llama-2-sft" title="Link to this heading">¶</a></h1>
+<h1>Llama 2 SFT<a class="headerlink" href="#llama-2-sft" title="Link to this heading">¶</a></h1>
 <p>This example demonstrates supervised fine-tuning (SFT) of LLaMA-2 models (7B–70B) with Lumen’s FP8 quantized training on AMD Instinct MI300X.</p>
 <section id="overview">
 <h2>Overview<a class="headerlink" href="#overview" title="Link to this heading">¶</a></h2>
@@ -333,7 +349,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
 <span class="nv">PRECISION</span><span class="o">=</span>bf16<span class="w"> </span><span class="nv">TRAIN_STEPS</span><span class="o">=</span><span class="m">20</span><span class="w"> </span>bash<span class="w"> </span>examples/llama2/run_pretrain_llama2_7b.sh
 </pre></div>
 </div>
-<p>The 20-step runbook rows 1–4 cover these launchers on 8× MI350X; see <a class="reference internal" href="runbook.html"><span class="doc">Examples runbook</span></a>.</p>
+<p>The 20-step runbook rows 1–4 cover these launchers on 8× MI350X; see <a class="reference internal" href="runbook.html"><span class="doc">Runbook</span></a>.</p>
 </section>
 <section id="enabling-fp8">
 <h2>Enabling FP8<a class="headerlink" href="#enabling-fp8" title="Link to this heading">¶</a></h2>
@@ -347,7 +363,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
 </section>
 <section id="lora-support">
 <h2>LoRA Support<a class="headerlink" href="#lora-support" title="Link to this heading">¶</a></h2>
-<p>LoRA runs through <code class="docutils literal notranslate"><span class="pre">run_lora_finetune_llama2_70b.sh</span></code> (Megatron) and <code class="docutils literal notranslate"><span class="pre">run_fsdp_lora_7b.sh</span></code> (FSDP); <code class="docutils literal notranslate"><span class="pre">run_finetune.sh</span></code> lists every environment variable and default. See <a class="reference internal" href="../advance/lora.html"><span class="doc">LoRA Support</span></a> for details on LoRA configuration.</p>
+<p>LoRA runs through <code class="docutils literal notranslate"><span class="pre">run_lora_finetune_llama2_70b.sh</span></code> (Megatron) and <code class="docutils literal notranslate"><span class="pre">run_fsdp_lora_7b.sh</span></code> (FSDP); <code class="docutils literal notranslate"><span class="pre">run_finetune.sh</span></code> lists every environment variable and default. See <a class="reference internal" href="../advance/lora.html"><span class="doc">LoRA</span></a> for details on LoRA configuration.</p>
 </section>
 <section id="configuration-reference">
 <h2>Configuration Reference<a class="headerlink" href="#configuration-reference" title="Link to this heading">¶</a></h2>
@@ -438,7 +454,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">LLaMA 3.1 Pre-training</div>
+                <div class="title">Llama 3.1 Pretraining</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -449,7 +465,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Examples runbook</div>
+                <div class="title">Runbook</div>
                 
               </div>
             </a>
@@ -486,7 +502,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">LLaMA-2 SFT</a><ul>
+<li><a class="reference internal" href="#">Llama 2 SFT</a><ul>
 <li><a class="reference internal" href="#overview">Overview</a></li>
 <li><a class="reference internal" href="#quick-launch">Quick Launch</a></li>
 <li><a class="reference internal" href="#enabling-fp8">Enabling FP8</a></li>

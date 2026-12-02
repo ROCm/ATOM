@@ -1,6 +1,6 @@
 # Distributed Training
 
-Lumen integrates with two distributed training backends: **FSDP** (PyTorch native) and **Megatron-LM** (NVIDIA). The same `quant.enable(model)` call works with both — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle.
+Lumen integrates with two distributed training backends: **FSDP** (PyTorch native) and **Megatron-LM**. The same Lumen configuration works with both — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle. VeOmni (FSDP2) is covered in {doc}`/examples/veomni`, and DeepSpeed ZeRO support is in review ({doc}`/roadmap`).
 
 ## Backend Comparison
 
@@ -65,13 +65,18 @@ Lumen provides a shared Megatron stack (`lumen/models/megatron.py`) that:
 
 ### Usage
 
+Lumen adds its quantization flags to the Megatron launcher arguments:
+
 ```bash
-python train.py \
+torchrun --nproc_per_node 8 pretrain_llama31.py \
     --tensor-model-parallel-size 8 \
-    --quant-format fp8_e4m3 \
-    --scaling delayed \
-    --fp8-all-gather
+    --linear-fp8 \
+    --fp8-format hybrid \
+    --linear-fp8-scaling delayed \
+    ...
 ```
+
+`--linear-fp4` selects MXFP4 instead of `--linear-fp8`. The example launchers (for example `examples/scripts/train_pretrain.sh`) assemble the full command; see {doc}`/advance/feature_catalog` for every flag.
 
 ## FP8 Communication
 

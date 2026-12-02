@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="LLaMA-2 SFT" href="llama2_sft.html"><link rel="prev" title="Architecture" href="../architecture.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Llama 2 SFT" href="llama2_sft.html"><link rel="prev" title="Run on Multiple Nodes" href="../environment/multi_node.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Examples runbook - Lumen Documentation</title>
+        <title>Runbook - Lumen Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
@@ -197,42 +197,58 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training Backends</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/single_node.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/multi_node.html">Run on Multiple Nodes</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul class="current">
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Examples runbook</a></li>
-<li class="toctree-l1"><a class="reference internal" href="llama2_sft.html">LLaMA-2 SFT</a></li>
-<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Runbook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="llama2_sft.html">Llama 2 SFT</a></li>
+<li class="toctree-l1"><a class="reference internal" href="llama31_pretrain.html">Llama 3.1 Pretraining</a></li>
 <li class="toctree-l1"><a class="reference internal" href="qwen3.html">Qwen3</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dsv4.html">DeepSeek-V4</a></li>
-<li class="toctree-l1"><a class="reference internal" href="veomni.html">Diffusion models on VeOmni</a></li>
+<li class="toctree-l1"><a class="reference internal" href="veomni.html">Diffusion Models on VeOmni</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/mxfp4_training.html">MXFP4 Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Lumen Feature Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Feature Catalog</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/patch_registry.html">Megatron Patch Registry</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test Lumen</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/ops.html">atomrl.lumen.ops</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -278,8 +294,8 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="examples-runbook">
-<h1>Examples runbook<a class="headerlink" href="#examples-runbook" title="Link to this heading">¶</a></h1>
+          <section id="runbook">
+<h1>Runbook<a class="headerlink" href="#runbook" title="Link to this heading">¶</a></h1>
 <p>Small, single-node training recipes used to check a new feature. Each row is one command, and every command runs 20 steps. Rows are ordered by model, then by precision: BF16, FP8 delayed, FP8 blockwise, MXFP4. Source: <a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/README.md"><code class="docutils literal notranslate"><span class="pre">atomrl/lumen/examples/README.md</span></code></a>.</p>
 <p>MXFP4 runs on gfx950 (MI350 / MI355). Runs above 10B and the two-node Qwen3-30B-A3B run are not listed here.</p>
 <section id="container-setup">
@@ -527,18 +543,18 @@ docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:lumen-ex
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">LLaMA-2 SFT</div>
+                <div class="title">Llama 2 SFT</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="../architecture.html">
+          <a class="prev-page" href="../environment/multi_node.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Architecture</div>
+                <div class="title">Run on Multiple Nodes</div>
                 
               </div>
             </a>
@@ -575,7 +591,7 @@ docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:lumen-ex
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Examples runbook</a><ul>
+<li><a class="reference internal" href="#">Runbook</a><ul>
 <li><a class="reference internal" href="#container-setup">Container setup</a></li>
 <li><a class="reference internal" href="#required-rows">Required rows</a></li>
 <li><a class="reference internal" href="#steps-8-mi350x">20 steps, 8× MI350X</a></li>

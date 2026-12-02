@@ -1,4 +1,4 @@
-# FP8 Quantized Training
+# FP8 Training
 
 This page covers Lumen's FP8 training capabilities in detail — supported formats, scaling strategies, configuration options, and how they map to training performance.
 

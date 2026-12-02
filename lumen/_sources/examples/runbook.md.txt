@@ -1,4 +1,4 @@
-# Examples runbook
+# Runbook
 
 Small, single-node training recipes used to check a new feature. Each row is one command, and every command runs 20 steps. Rows are ordered by model, then by precision: BF16, FP8 delayed, FP8 blockwise, MXFP4. Source: [`atomrl/lumen/examples/README.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/lumen/examples/README.md).
 

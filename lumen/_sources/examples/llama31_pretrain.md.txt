@@ -1,4 +1,4 @@
-# LLaMA 3.1 Pre-training
+# Llama 3.1 Pretraining
 
 This example demonstrates pre-training LLaMA 3.1 8B with Lumen's FP8 hybrid training and MXFP8 attention on AMD Instinct MI300X, aligned with MLPerf Training configurations.
 
