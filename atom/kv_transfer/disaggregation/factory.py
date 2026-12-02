@@ -334,6 +334,7 @@ class KVConnectorFactory:
         tier = shared = False
         chunk_tokens = 1
         lowers_hbm_hit_to_chunk = False
+        loading: set[str] = set()
         for name, sub in cls.leaf_connectors(config) or ():
             role = (getattr(sub, "kv_transfer_config", None) or {}).get(
                 "kv_role", "offload"
@@ -358,6 +359,7 @@ class KVConnectorFactory:
                                 "distinct master/metadata pairs"
                             )
                 tier = True
+                loading.add(name)
                 shared |= cls._shared_tier.get(name, False)
                 lowers_hbm_hit_to_chunk |= cls._lowers_hbm_hit_to_chunk.get(name, False)
                 hook = cls._chunk_tokens.get(name)
@@ -373,6 +375,7 @@ class KVConnectorFactory:
             min_load_tokens=config.offload_min_load_tokens,
             load_chunk_tokens=chunk_tokens,
             lowers_hbm_hit_to_chunk=lowers_hbm_hit_to_chunk,
+            loading_tiers=frozenset(loading),
         )
 
     @classmethod
