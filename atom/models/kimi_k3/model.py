@@ -659,9 +659,32 @@ class KimiSparseMoeBlock(nn.Module):
         )
         # The fused router + latent projections of a TP 1 decode rank
         # (``mono.k2_dp.K2DpLayer``), bound after load where they serve; None
-        # keeps the production GEMMs. Read only in ``_dual_stream_split``, which
-        # runs inside an opaque op.
+        # keeps the production GEMMs. Bound before any trace, so a traced path
+        # sees it as a constant (and calls the K2-DP ops, which fall back to the
+        # production modules per call).
         self.k2_dp = None
+
+    def k2_dp_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(gate(x), routed_expert_down_proj(x))``: K2-DP's one launch where it
+        serves the call, else the two production GEMMs. Eager only: the traced
+        path reaches it through ``torch.ops.aiter.k3_k2dp_front``."""
+        k2_dp = self.k2_dp
+        if k2_dp is not None and k2_dp.serves(hidden_states):
+            return k2_dp.front(hidden_states)
+        return self.gate(hidden_states), self.routed_expert_down_proj(hidden_states)
+
+    def k2_dp_norm_up(self, routed_output: torch.Tensor) -> torch.Tensor:
+        """``_apply_routed_norm_and_up_proj``, its up-projection K2-DP's launch
+        where that serves the call. Eager only, like ``k2_dp_front``."""
+        k2_dp = self.k2_dp
+        if k2_dp is None or not k2_dp.serves_rows(routed_output.shape[0]):
+            return self._apply_routed_norm_and_up_proj(routed_output)
+        normed = self.routed_expert_norm(routed_output)
+        if k2_dp.serves_up(normed):
+            return k2_dp.up(normed)
+        return self.routed_expert_up_proj(normed)
 
     def _apply_routed_norm_and_up_proj(
         self, routed_output: torch.Tensor
@@ -741,6 +764,15 @@ class KimiSparseMoeBlock(nn.Module):
         all-reduce (required before the nonlinear routed_expert_norm); the shared
         branch is handled by the caller. A caller that already ran the gate and
         the latent down-projection passes their outputs."""
+        if (
+            router_logits is None
+            and routed_input is None
+            and self.use_latent_moe
+            and self.k2_dp is not None
+        ):
+            router_logits, routed_input = torch.ops.aiter.k3_k2dp_front(
+                hidden_states, self.prefix
+            )
         if router_logits is None:
             router_logits = self.gate(hidden_states)
         if routed_input is None:
@@ -758,7 +790,12 @@ class KimiSparseMoeBlock(nn.Module):
             # routed_expert_norm/up_proj are replicated, so the result stays full.
             if self.tp_size > 1:
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
-            routed_output = self._apply_routed_norm_and_up_proj(routed_output)
+            if self.k2_dp is not None:
+                routed_output = torch.ops.aiter.k3_k2dp_norm_up(
+                    routed_output, self.prefix
+                )
+            else:
+                routed_output = self._apply_routed_norm_and_up_proj(routed_output)
         return routed_output
 
     def single_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -905,14 +942,8 @@ class KimiSparseMoeBlock(nn.Module):
         alt = self.alt_stream
         alt.wait_stream(current)
 
-        k2_dp = self.k2_dp
-        k2_dp_serves = k2_dp is not None and k2_dp.serves(hidden_states)
         if self.use_latent_moe:
-            if k2_dp_serves:
-                router_logits, routed_input = k2_dp.front(hidden_states)
-            else:
-                router_logits = self.gate(hidden_states)
-                routed_input = self.routed_expert_down_proj(hidden_states)
+            router_logits, routed_input = self.k2_dp_front(hidden_states)
             routed_output = self.experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
@@ -927,10 +958,7 @@ class KimiSparseMoeBlock(nn.Module):
                 current.wait_stream(alt)
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
 
-            if k2_dp_serves:
-                routed_output = k2_dp.norm_and_up(routed_output)
-            else:
-                routed_output = self._apply_routed_norm_and_up_proj(routed_output)
+            routed_output = self.k2_dp_norm_up(routed_output)
 
             if self.tp_size == 1:
                 current.wait_stream(alt)

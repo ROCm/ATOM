@@ -87,43 +87,58 @@ def _plain_bf16(module, name: str, shape: tuple[int, int]) -> torch.Tensor:
 
 
 class K2DpLayer:
-    """One MoE layer's K2-DP: its weights, as the kernels read them, and the
-    two launches. ``serves(x)`` says whether a step of ``x``'s rows takes them."""
+    """One MoE layer's K2-DP: its weights, as the kernels read them, and the two
+    launches. The MoE block asks ``serves`` / ``serves_rows`` / ``serves_up``
+    per call and keeps its production modules for whatever is not served
+    (``KimiSparseMoeBlock.k2_dp_front`` / ``k2_dp_norm_up``)."""
 
     def __init__(self, moe, layer: str, kernels) -> None:
         _need(getattr(moe, "use_latent_moe", False), f"{layer}: not a latent MoE")
         _need(moe.tp_size == 1, f"{layer}: TP {moe.tp_size}")
-        self.router = _plain_bf16(moe.gate, f"{layer} gate", (EXPERTS, HIDDEN))
-        self.down = _plain_bf16(
+        self.w_router = _plain_bf16(moe.gate, f"{layer} gate", (EXPERTS, HIDDEN))
+        self.w_down = _plain_bf16(
             moe.routed_expert_down_proj,
             f"{layer} routed_expert_down_proj",
             (LATENT, HIDDEN),
         )
-        self.up = _plain_bf16(
+        self.w_up = _plain_bf16(
             moe.routed_expert_up_proj,
             f"{layer} routed_expert_up_proj",
             (HIDDEN, LATENT),
         )
-        norm = moe.routed_expert_norm
-        _need(norm is not None, f"{layer}: no routed expert norm")
+        _need(moe.routed_expert_norm is not None, f"{layer}: no routed expert norm")
         _need(
             not getattr(moe, "fuse_routed_norm_quant", False)
             and not getattr(moe, "fuse_routed_triton_mxfp4_quant", False),
             f"{layer}: the routed norm folds a quant (its up-projection is quantized)",
         )
-        self.norm = norm
         self.kernels = kernels
-        self.device = self.router.device
+        self.device = self.w_router.device
 
-    def serves(self, x: torch.Tensor) -> bool:
-        rows = x.shape[0]
+    def serves_rows(self, rows: int) -> bool:
+        return 0 < rows <= self.kernels.max_rows
+
+    def _reads(self, x, width: int) -> bool:
+        """Whether a launch reads ``x`` as it is: contiguous bf16 rows of
+        ``width`` on this rank's device, as many as the buffers hold."""
         return (
-            0 < rows <= self.kernels.max_rows
+            isinstance(x, torch.Tensor)
             and x.dim() == 2
+            and x.shape[1] == width
+            and self.serves_rows(x.shape[0])
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
             and x.device == self.device
         )
+
+    def serves(self, x) -> bool:
+        """Whether the front launch takes this MLP-side AttnRes output."""
+        return self._reads(x, HIDDEN)
+
+    def serves_up(self, normed) -> bool:
+        """Whether the up launch takes this routed-norm output (a quant-folding
+        norm hands back a tuple, which it does not)."""
+        return self._reads(normed, LATENT)
 
     def front(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(gate(x), routed_expert_down_proj(x))``, bf16 ``[rows, 896]`` and
@@ -133,8 +148,8 @@ class K2DpLayer:
         latent = x.new_empty(rows, LATENT)
         self.kernels.front.launcher(
             x.data_ptr(),
-            self.router.data_ptr(),
-            self.down.data_ptr(),
+            self.w_router.data_ptr(),
+            self.w_down.data_ptr(),
             logits.data_ptr(),
             latent.data_ptr(),
             rows,
@@ -142,20 +157,14 @@ class K2DpLayer:
         )
         return logits, latent
 
-    def norm_and_up(self, routed: torch.Tensor) -> torch.Tensor:
-        """``routed_expert_up_proj(routed_expert_norm(routed))``: the
-        production norm, then the up-projection's launch."""
-        normed = self.norm(routed)
-        if isinstance(normed, tuple) or not self.serves(normed):
-            raise RuntimeError(
-                f"K2-DP: the routed norm handed back {type(normed).__name__}, "
-                "not the contiguous bf16 rows the up-projection reads"
-            )
+    def up(self, normed: torch.Tensor) -> torch.Tensor:
+        """``routed_expert_up_proj(normed)``, bf16 ``[rows, 7168]``, in one
+        launch."""
         rows = normed.shape[0]
         out = normed.new_empty(rows, HIDDEN)
         self.kernels.up.launcher(
             normed.data_ptr(),
-            self.up.data_ptr(),
+            self.w_up.data_ptr(),
             out.data_ptr(),
             rows,
             stream=torch.cuda.current_stream(),
@@ -208,10 +217,18 @@ def install_k2_dp(model, atom_config) -> int:
     except (K2DpUnsupported, ImportError) as error:
         logger.warning("Kimi-K3 K2-DP off: %s", error)
         return 0
+    # The K2-DP ops find a block by its prefix, as the dual-stream op does; a
+    # block registers itself only when it runs dual-stream.
+    blocks = atom_config.compilation_config.static_forward_context
     bound = 0
     for index, moe in layers:
         try:
-            moe.k2_dp = K2DpLayer(moe, f"layer {index}", kernels)
+            k2_dp = K2DpLayer(moe, f"layer {index}", kernels)
+            registered = blocks.setdefault(moe.prefix, moe)
+            _need(
+                registered is moe, f"layer {index}: {moe.prefix} names another module"
+            )
+            moe.k2_dp = k2_dp
             bound += 1
         except K2DpUnsupported as error:
             logger.warning(
