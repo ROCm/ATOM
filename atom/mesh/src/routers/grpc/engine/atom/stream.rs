@@ -14,7 +14,7 @@ use tonic::Streaming;
 
 use super::AtomClient;
 use crate::atom_engine::grpc::{
-    generate_response::Response, GenerateComplete, GenerateRequest, GenerateResponse,
+    generate_response::Response, GenerateComplete, GenerateError, GenerateRequest, GenerateResponse,
 };
 use crate::routers::atom_bridge::events::finish_reason;
 use crate::routers::token_handle::engine_error::EngineError;
@@ -100,13 +100,7 @@ impl Stream for AtomStream {
                     self.completed = true;
                     Ok(complete_chunk(complete))
                 }
-                Response::Error(error) => Err(EngineError::Http {
-                    status: u16::try_from(error.http_status)
-                        .ok()
-                        .and_then(|code| StatusCode::from_u16(code).ok())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                    message: error.message,
-                }),
+                Response::Error(error) => Err(http_error(error)),
             };
             self.finished = item.is_err() || (self.streamed && self.completed);
             return Poll::Ready(Some(item));
@@ -122,6 +116,17 @@ impl TokenSource for AtomStream {
     /// `open` reads the first message before any renderer starts its clock.
     fn clock(&self) -> Option<SourceClock> {
         Some(self.clock)
+    }
+}
+
+/// A GenerateError, with the status ATOM's HTTP routes answer its request with.
+pub(super) fn http_error(error: GenerateError) -> EngineError {
+    EngineError::Http {
+        status: u16::try_from(error.http_status)
+            .ok()
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        message: error.message,
     }
 }
 

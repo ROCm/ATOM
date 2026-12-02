@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::routers::atom_bridge::session_ids;
 use crate::{
     app_context::AppContext,
+    core::worker::RuntimeType,
     protocols::{
         chat::ChatCompletionRequest,
         common::{InputIds, StringOrArray},
@@ -32,7 +33,10 @@ pub(crate) mod tool_constraints;
 #[cfg(test)]
 mod tests;
 
-use chat_template::ProcessedMessages;
+use chat_template::{
+    atom_chat_render_gap, default_template_kwargs, process_chat_messages_with_defaults, AtomChat,
+    ProcessedMessages,
+};
 use generation_payload::{GenerationPayload, LogprobConfig, SamplingParams, StopConfig};
 use response_context::{ProtocolRequest, ResponseContext};
 use stop_decoder_builder::create_stop_decoder;
@@ -95,12 +99,48 @@ pub fn prepare_chat_with(
         error::internal_error("model_id_not_set", "model_id not set in request")
     })?;
     let tokenizer = lookup_tokenizer(model_id_str, &components.tokenizer_registry)?;
+    let workers = components.worker_registry.get_by_model(model_id_str);
+    // A model with encoder controls renders without a template.
+    let controls = components.chat_controls_of(model_id_str);
+    let templated = components.router_config.chat_template.is_some();
+    if let Some(gap) = controls
+        .is_none()
+        .then(|| atom_chat_render_gap(&workers, templated))
+        .flatten()
+    {
+        return Err(error::not_implemented(
+            "chat_template_unavailable",
+            format!(
+                "Chats for model {model_id_str} are not served over gRPC: {gap}. Route its \
+                 chats to ATOM over HTTP; completions are served over gRPC."
+            ),
+        ));
+    }
+    let default_kwargs = default_template_kwargs(&workers)
+        .map_err(|e| error::internal_error("invalid_default_template_kwargs", e))?;
 
     let body_ref = filter_chat_request_by_tool_choice(&req);
+    let atom = workers
+        .iter()
+        .any(|worker| worker.metadata().runtime_type == RuntimeType::Atom)
+        .then(|| AtomChat::of(&workers))
+        .transpose()
+        .map_err(|e| error::internal_error("invalid_reasoning_toggle", e))?;
 
-    let controls = components.chat_controls_of(model_id_str);
-    let (text, prompt_opener) = chat_render::render_chat(&body_ref, sent, &*tokenizer, controls)
-        .map_err(|e| error::bad_request("process_messages_failed", e))?;
+    let (text, prompt_opener) = match controls {
+        Some(_) => chat_render::render_chat(&body_ref, sent, &*tokenizer, controls),
+        None => process_chat_messages_with_defaults(
+            &body_ref,
+            &*tokenizer,
+            default_kwargs.as_ref(),
+            atom.as_ref(),
+        )
+        .map(|processed| {
+            let opener = response_context::prompt_opener(&processed.text);
+            (processed.text, opener)
+        }),
+    }
+    .map_err(|e| error::bad_request("process_messages_failed", e))?;
     let processed = ProcessedMessages {
         text,
         stop_sequences: body_ref.stop.clone(),

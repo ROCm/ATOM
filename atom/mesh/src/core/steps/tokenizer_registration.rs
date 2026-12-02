@@ -48,6 +48,9 @@ pub struct TokenizerConfigRequest {
     pub source: String,
     /// Optional path to chat template file
     pub chat_template_path: Option<String>,
+    /// Chat template content (an ATOM worker's own), used when `chat_template_path` is unset
+    #[serde(default)]
+    pub inline_chat_template: Option<String>,
     /// Optional cache configuration. If provided, wraps a tokenizer that encodes
     /// with HuggingFace with CachedTokenizer; one that encodes with fastokens is
     /// not wrapped, and has fastokens' segment cache instead, sized by
@@ -106,6 +109,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let name = config.name.clone();
         let source = config.source.clone();
         let chat_template = config.chat_template_path.clone();
+        let inline_chat_template = config.inline_chat_template.clone();
         let cache_config = config.cache_config.clone();
         let chat_controls = app_context.chat_controls.clone();
         let fastokens = app_context.router_config.fastokens.clone();
@@ -119,17 +123,24 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let name = name.clone();
                 let source = source.clone();
                 let chat_template = chat_template.clone();
+                let inline_chat_template = inline_chat_template.clone();
                 let cache_cfg = cache_config.clone();
                 let chat_controls = chat_controls.clone();
                 let fastokens = fastokens.clone();
                 async move {
                     // Load base tokenizer
-                    let base_tokenizer = factory::create_tokenizer_async_with_chat_template(
+                    let mut base_tokenizer = factory::create_tokenizer_async_with_chat_template(
                         &source,
                         chat_template.as_deref(),
                     )
                     .await
                     .map_err(|e| format!("Failed to load tokenizer: {}", e))?;
+                    if let (None, Some(template)) = (&chat_template, inline_chat_template) {
+                        Arc::get_mut(&mut base_tokenizer)
+                            .ok_or("the loaded tokenizer is already shared")?
+                            .set_chat_template(template)
+                            .map_err(|e| format!("Failed to set the chat template: {}", e))?;
+                    }
                     let base_tokenizer =
                         with_fastokens(base_tokenizer, &name, &source, &fastokens).await?;
                     let controls = checkpoint_chat_controls(&name, &source).await?;
@@ -447,6 +458,7 @@ mod tests {
             name: id.clone(),
             source: dir.path().to_str().unwrap().to_string(),
             chat_template_path: None,
+            inline_chat_template: None,
             cache_config: None,
             fail_on_duplicate: true,
         };
@@ -501,6 +513,7 @@ mod tests {
                 name: id.clone(),
                 source: source.to_str().unwrap().to_string(),
                 chat_template_path: chat_template.map(|path| path.to_str().unwrap().to_string()),
+                inline_chat_template: None,
                 cache_config: None,
                 fail_on_duplicate: false,
             };
@@ -532,6 +545,7 @@ mod tests {
                 name: id.clone(),
                 source: source.to_string(),
                 chat_template_path: None,
+                inline_chat_template: None,
                 cache_config: Some(TokenizerCacheConfig {
                     enable_l0: true,
                     l0_max_entries: 16,
@@ -648,6 +662,7 @@ mod tests {
             name: "test-model".to_string(),
             source: "meta-llama/Llama-2-7b-hf".to_string(),
             chat_template_path: None,
+            inline_chat_template: None,
             cache_config: None,
             fail_on_duplicate: false,
         };
@@ -682,6 +697,7 @@ mod tests {
             name: "test-model".to_string(),
             source: "meta-llama/Llama-2-7b-hf".to_string(),
             chat_template_path: None,
+            inline_chat_template: None,
             cache_config: None,
             fail_on_duplicate: true,
         };
@@ -698,6 +714,7 @@ mod tests {
             name: "test-model".to_string(),
             source: "meta-llama/Llama-2-7b-hf".to_string(),
             chat_template_path: None,
+            inline_chat_template: None,
             cache_config: Some(TokenizerCacheConfig {
                 enable_l0: true,
                 l0_max_entries: 1000,
