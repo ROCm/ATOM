@@ -27,6 +27,7 @@ from atom.models.kimi_k3.mono.config import config_refusal
 from atom.models.kimi_k3.mono.plan import kda_metadata, step_shape
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.route import LazyRunner
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -129,7 +130,14 @@ def install_mono_decode(
     model: nn.Module, atom_config, drafter, *, metadata_builder=None
 ) -> nn.Module:
     """``model`` wrapped for K3 mono decode, or ``model`` itself when this
-    deployment is one mono does not serve."""
+    deployment is one mono does not serve. K2-DP, the TP 1 rank's fused latent
+    projections inside the production MoE layers, is bound first and on its own
+    switch (``k2_dp.install_k2_dp``): the TP8 mono below refuses those
+    deployments anyway."""
+    if envs.ATOM_KIMI_MONO_DP:
+        from atom.models.kimi_k3.mono.k2_dp import install_k2_dp
+
+        install_k2_dp(model, atom_config)
     why = config_refusal(atom_config)
     if why is not None:
         logger.info("Kimi-K3 mono decode off: %s", why)
