@@ -285,7 +285,7 @@ def test_the_engine_remembers_it_is_degraded_for_the_metrics_and_clears_it_on_su
 
 
 def test_a_rank_that_is_not_ready_stops_the_recapture_before_anything_is_dropped():
-    sched, seqs = _running(1)
+    sched, _ = _running(1)
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank(), not_ready=(1, "0.10 GiB free"))
 

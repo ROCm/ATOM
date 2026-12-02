@@ -176,7 +176,7 @@ def test_once_stopped_no_further_vote_runs_a_collective(world):
             assert vote.proceed() is False
         counts[rank] = vote.votes
 
-    _, outcomes = _run(w, 2, capture)
+    _run(w, 2, capture)
 
     assert counts[0] == counts[1] == 3, "votes before bucket 0, 1 and 2 only"
 
@@ -195,6 +195,6 @@ def test_a_vote_that_cannot_complete_counts_as_a_failure_and_stops(monkeypatch):
 
 
 def test_the_cost_of_the_votes_is_counted(world):
-    logs, outcomes = _run(world(2), 2, _buckets(buckets=4))
+    _, outcomes = _run(world(2), 2, _buckets(buckets=4))
 
     assert outcomes[0][1] == 5  # and `seconds` is what ModelRunner logs, per vote
