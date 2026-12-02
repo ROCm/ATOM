@@ -48,6 +48,7 @@ from atom.model_ops.moe import FusedMoE
 from atom.model_ops.swiglu_oai import swiglu_oai_split
 from atom.model_ops.utils import atom_parameter
 from atom.models.minimax_m3 import decode_moe
+from atom.models.minimax_m3.config import every_attention_layer_sparse
 from atom.models.minimax_m3.mono.dispatch import MonoDecode
 from atom.models.utils import (
     IntermediateTensors,
@@ -917,6 +918,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        # A sparse layer's decode reads neither the dense `kv_indices` nor the
+        # FlyDSL work plan: its pages come from the indexer's top-k and its plans
+        # are its own. A dense layer (M3's original checkpoints) reads both.
+        self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
         self._mono = MonoDecode(self, atom_config)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
@@ -1008,6 +1013,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         )
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
+        )
+        self.reads_dense_decode_metadata = (
+            self.language_model.reads_dense_decode_metadata
         )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:

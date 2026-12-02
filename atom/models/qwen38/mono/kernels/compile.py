@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Compile a launcher without launching, trace its hand-offs, read its resources.
 
 A resident kernel is only safe if every CTA is resident at once: zero scratch
@@ -13,15 +14,13 @@ admission query without one). The code object reading is main's
 (``atom.mono.runtime.compile``).
 """
 
-import os
-from contextlib import contextmanager
-
 from atom.models.qwen38.mono.kernels.program import Program
 from atom.models.qwen38.mono.kernels.target import device_arch
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import recording
 from atom.mono.runtime import compile as _main
 from atom.mono.runtime.compile import _code_object, _note_uint
+from atom.process_env import scoped_env
 
 _RESOURCE_KEYS = {**_main._RESOURCE_KEYS, "agpr": b".agpr_count"}
 _OPTIONAL = (*_main._OPTIONAL, "agpr")
@@ -29,20 +28,6 @@ _OPTIONAL = (*_main._OPTIONAL, "agpr")
 
 class ResourceError(Exception):
     """A build that cannot run as a resident grid."""
-
-
-@contextmanager
-def _env(**values):
-    before = {k: os.environ.get(k) for k in values}
-    os.environ.update({k: str(v) for k, v in values.items()})
-    try:
-        yield
-    finally:
-        for k, v in before.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def compile_traced(launcher, program: Program):
@@ -55,7 +40,7 @@ def compile_traced(launcher, program: Program):
     arch = program.target.mcpu
     with (
         recording() as rec,
-        _env(COMPILE_ONLY=1, ARCH=arch, FLYDSL_GPU_ARCH=arch),
+        scoped_env(COMPILE_ONLY="1", ARCH=arch, FLYDSL_GPU_ARCH=arch),
     ):
         launcher(0, 0, 0, 0, 0)
     if not rec.stages:
