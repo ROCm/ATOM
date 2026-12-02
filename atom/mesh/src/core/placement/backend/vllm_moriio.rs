@@ -50,6 +50,19 @@ struct MoriioPairCtx {
     unreadable: UnreadablePrefills,
 }
 
+impl MoriioPairCtx {
+    /// Records that READ cannot use this prefill and returns `reason`. Only
+    /// reasons fixed by the prefill's deployment (its DP pool layout, its
+    /// reported TP/DP against its declared peer) are recorded; malformed or
+    /// per-request metadata is not.
+    fn unreadable(&self, reason: String) -> String {
+        self.unreadable
+            .lock()
+            .insert(self.prefill_url.clone(), reason.clone());
+        reason
+    }
+}
+
 fn downcast(ctx: &PairCtx) -> Result<&MoriioPairCtx, AdapterError> {
     ctx.downcast_ref().ok_or(AdapterError::CtxTypeMismatch)
 }
@@ -115,28 +128,28 @@ impl VllmMoriioAdapter {
             Some(0) => {}
             Some(local) if local == dp_size || (dp_size == 1 && local == 1) => {}
             Some(local) => {
-                let reason = format!(
+                return Err(ctx.unreadable(format!(
                     "MoRI-IO READ cannot read from a prefill DP pool that spans nodes or uses \
                      per-rank servers (remote_dp_size={dp_size}, remote_dp_size_local={local}): \
                      vLLM's READ consumer addresses every prefill rank at remote_host with \
                      global-rank ports"
-                );
-                ctx.unreadable
-                    .lock()
-                    .insert(ctx.prefill_url.clone(), reason.clone());
-                return Err(reason);
+                )));
             }
-            None => return Err("MoRI-IO READ requires remote_dp_size_local".into()),
+            // A producer that does not report its local DP size never will.
+            None => return Err(ctx.unreadable("MoRI-IO READ requires remote_dp_size_local".into())),
         }
         if let Some(pool) = &ctx.prefill {
             if tp_size != pool.tp_size as u64 || dp_size != pool.dp_size as u64 {
-                return Err(format!(
+                return Err(ctx.unreadable(format!(
                     "MoRI-IO READ prefill reported TP {tp_size}/DP {dp_size}, but its declared \
                      peer is TP {}/DP {}",
                     pool.tp_size, pool.dp_size
-                ));
+                )));
             }
         }
+        // Not recorded: with declared peers, startup checks every declared P/D TP
+        // pair and the prefill's reported TP equals its declared one (above), so
+        // this fails only for a pair startup would have rejected.
         if let Some(decode_tp) = ctx.decode_tp_size {
             if !moriio_tp_compatible(tp_size as usize, decode_tp) {
                 return Err(format!(
@@ -393,6 +406,42 @@ mod tests {
         }
     }
 
+    /// Deployment-fixed rejections mark the prefill unreadable; per-request
+    /// ones (a bad rank, malformed blocks) do not.
+    #[test]
+    fn moriio_read_remembers_only_deployment_fixed_rejections() {
+        let adapter = VllmMoriioAdapter::new(&[]).unwrap();
+        let worker = |url: &str| {
+            crate::core::BasicWorkerBuilder::new(url)
+                .worker_type(crate::core::WorkerType::Decode)
+                .build()
+        };
+        let (p, d) = (worker("http://p:8000"), worker("http://d:8000"));
+        let pair = || adapter.prepare_pair(&p, &d);
+        let metadata_for = |ctx: &PairCtx| {
+            let mut kv = metadata();
+            kv["transfer_id"] = json!(downcast(ctx).unwrap().transfer_id.clone());
+            kv
+        };
+
+        let ctx = pair().unwrap();
+        let mut kv = metadata_for(&ctx);
+        kv["remote_dp_rank"] = json!(5);
+        assert!(VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).is_err());
+        let mut kv = metadata_for(&ctx);
+        kv["remote_block_ids"] = json!("bad");
+        assert!(VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).is_err());
+        let ctx = pair().expect("per-request rejections are not remembered");
+
+        let mut kv = metadata_for(&ctx);
+        kv.as_object_mut().unwrap().remove("remote_dp_size_local");
+        assert!(VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).is_err());
+        let Err(AdapterError::UnsupportedTopology(reason)) = pair() else {
+            panic!("a prefill without remote_dp_size_local should be remembered");
+        };
+        assert!(reason.contains("remote_dp_size_local"), "{reason}");
+    }
+
     #[test]
     fn moriio_read_checks_declared_peers_and_tp_pairing() {
         let node = |url: &str, tp, dp| VllmMoriioPeer {
@@ -423,6 +472,14 @@ mod tests {
         kv["tp_size"] = json!(2);
         let error = VllmMoriioAdapter::validate_decode_kv(&kv, &ctx).unwrap_err();
         assert!(error.contains("declared"), "{error}");
+        // The mismatch is fixed by the prefill's deployment: later pairs with
+        // that prefill fail before dispatch.
+        let Err(AdapterError::UnsupportedTopology(reason)) =
+            adapter.prepare_pair(&worker("http://p:8000"), &worker("http://d:8000"))
+        else {
+            panic!("the prefill should be remembered as unreadable");
+        };
+        assert!(reason.contains("declared"), "{reason}");
 
         let indivisible = Box::new(MoriioPairCtx {
             transfer_id: "xfer-test".into(),
