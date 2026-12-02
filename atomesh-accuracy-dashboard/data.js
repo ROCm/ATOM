@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796197086857,
+  "lastUpdate": 1796239357322,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5748,6 +5748,48 @@ window.BENCHMARK_DATA = {
             "value": 0.9067,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46810414145 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612011644 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.188 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lirzhang@amd.com",
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8ccfdb0aeb0f960c22167ef11a8ebed3813f5ec9",
+          "message": "[P/D] Early handoff: answer when P schedules the prefill; default on (follow-up to #3773) (#3976)\n\n* feat(pd): answer early handoff when P schedules the prefill; default on\n\nP now answers the router (NDJSON line 1) when its scheduler first\nschedules the request's prefill, instead of at DP dispatch. Until then D\nknows nothing of the request, so a request queued behind P's own work\nmakes D reserve no pages and starts neither P's admission deadline\n(chunked_admission_timeout_s, 300 s) nor the worker's lookup deadline\n(60 s). Review round 9 on #3773: this is the root fix for the long-queue\nfailure (3,196 of 11,339 empty responses in a one-P c1024 cold-start\nwarmup with answers at dispatch), and it needs no queue threshold.\n\n- MooncakeConnectorScheduler answers an early request when it allocates\n  the source (update_state_after_alloc), or, where P may not allocate\n  before D (ATOM_PD_EARLY_HANDOFF_SPECULATIVE=0, or a stateful request\n  before the state slots are known), when the D-first gate first holds\n  it. Answering registers the transfer with the worker and, for a gated\n  request, starts its admission clock. A request the admission rule\n  refuses is not answered: it waits for P's own pins to drain, and D\n  holds nothing for it. The rule's premise (D reserves only requests\n  registered or allocated on P) now holds by construction, which also\n  closes the documented gap (a larger request registered after a pin,\n  reserved by D ahead of it).\n- The decision reaches P's front end over a P/D-owned local ZMQ\n  PUSH/PULL channel (mooncake/early_answer.py), named after the\n  producer's handshake port. No engine loop, request output, Sequence,\n  CoreManager or connector base class carries anything for it, so DP=1,\n  PP and every DP routing policy behave alike.\n- The API server registers the expected answer before it submits the\n  request and writes line 1 when it arrives. A request that ends\n  unscheduled gets an error; one whose prefill already handed off (the\n  notice raced the output) is still answered, line 2 at once; a router\n  that leaves first aborts it.\n- ATOM_PD_EARLY_HANDOFF defaults to 1 (envs, env reference, recipe).\n\nStacked on #3773.\n\n* fix(pd): remove early D-first gate and cache admission reservations\n\n* docs(pd): update merged recipe history and allocation-time handoff\n\n* feat(pd): expose owner lifecycle snapshots and correct channel test scope\n\n* fix(pd): publish early notice only at a positive prefill commit\n\n* docs(pd): record C1024 lifecycle validation and limits\n\n* fix(pd): narrow early handoff lifecycle and skip repeated notices\n\n* docs(pd): distinguish earlier GPU evidence from current notification code\n\n* docs(pd): record the router send-error cause and the #4044 dependency\n\nThe 103 recovered router \"P HTTP send\" errors in the C1024 run are not\ncaused by early handoff: the flag-0 control on the same commit had 53\nfrom the same call site. They come from a keep-alive mismatch (uvicorn\ncloses idle connections after 5 s, the router pool keeps them 50 s),\nand the flag-1 rerun with --timeout-keep-alive 75 had none.\n\nState that this default depends on #4044, since main's lazy rail\ninitialization can return empty responses on a cold start.\n\n* refactor(pd): leave the pending-answer cleanup to _forget_early_source\n\nEvery production caller of _unpin also calls _forget_early_source,\nwhich owns _early_sources and already drops the pending entry. Remove\nthe duplicate pop from _unpin and its direct-call test case; the\ncancel, forget and abort cases still cover the cleanup.\n\n* docs: state #4044 reliance as lasting guidance; document P/D keep-alive\n\nReplace the \"merge #4044 before this default\" notes in the env reference\nand the recipe with text that stays true after both PRs merge: the\ndefault relies on #4044's startup rail registration, and a build without\nit should set ATOM_PD_EARLY_HANDOFF=0 or warm every rail first. The merge\norder stays in the PR body and the dated PR-status row.\n\nAdd a High-concurrency note: pass --timeout-keep-alive 75 to every P and\nD openai_server, longer than the router's 50 s pool_idle_timeout. The\nmeasured commands predate this setting and are left as run.\n\n* test(pd): run the send-process tests with early handoff off\n\nROCm/ATOM#3866 (ATOM_PD_SEND_PROCESS) refuses a producer whose chunked\ntransfer ATOM_PD_EARLY_HANDOFF turns on, and its tests relied on main's\ndefault of 0. With early handoff on by default a send-process deployment\nsets ATOM_PD_EARLY_HANDOFF=0, so the tests' autouse fixture does too, and\nthe env reference says so. The refusal itself is unchanged.",
+          "timestamp": "2026-12-02T21:32:05+08:00",
+          "tree_id": "8fd75cadcd7f28d9d342544440168b8ac4d1ac69",
+          "url": "https://github.com/ROCm/ATOM/commit/8ccfdb0aeb0f960c22167ef11a8ebed3813f5ec9"
+        },
+        "date": 1796239356610,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9431,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46892518879 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9416 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8946,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46892518879 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1812 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.7763,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46892518879 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1531 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
