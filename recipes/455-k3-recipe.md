@@ -12,6 +12,11 @@
 >   only once per boot ([Host preparation](#host-preparation-all-four-trays)). The runs that broke that rule took trays
 >   down with fatal errors.
 >
+> **12-02 (E17-05..08), c192:** the full 2x613 window gave interactivity 52.6 and 443 tok/s/GPU (R11b; 12-01's
+> R5b: 48.2 / 424). Two c192 defaults were added after it: `P_TRANSFER_SLOTS=0` (#883; D's KV wait 0.43 -> 0.16 s)
+> and a 96K DSpark draft window (#878). With both, a 1x613 run (R11c) gave 68.2 and 480 tok/s/GPU against 12-01's
+> R9c at 64.7 / 438.
+>
 > **12-01 (E17-05..08): first numbers with the MLPerf Endpoints v1.0 method** ([What it reproduces](#what-it-reproduces)).
 > Three settings, all already in `k3-455-dev`, are now in the script:
 > - P: `"state_transfer_slots": 128` (#632). A finished prefill parks its KDA state in a transfer slot, so P's 256 live
@@ -197,7 +202,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_SEQS  max-num-seqs per D DP rank (default 80 at c1024, else 64; 96 ran D out of KV at c1024, LLM-Booster #864)
 #   D_GMU   D's --gpu-memory-utilization (default 0.93)
 #   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
-#   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 128, #632; 0 = off)
+#   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 0 at c192, else 128, #632; 0 = off). At c192 the
+#              staging cost ~0.3 s of TTFT (LLM-Booster #883): a finished prefill's KDA state is copied into its
+#              transfer slot at the next step of each PP stage, and the push waits for the last stage
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
 #              draft with exact-match acceptance (default 1 at c192, else 0; c512 / c1024 are LLM-Booster #874;
 #              P, a producer, ignores it)
@@ -208,6 +215,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_MOE_LOC  AITER_MOE_LOC on D: 1 places the MoE weights IOD-locally at load (LLM-Booster #875; default 0). Needs
 #              aiter zejun/k3-455-dev-1201-iod (ROCm/aiter#8728 + #8997). On K3 only W13 (gate_up) is placed; W2 stays
 #              unplaced (N 3584). See recipes/455-k3/iod/
+#   D_DRAFT_WINDOW  ATOM_DSPARK_DRAFT_WINDOW on D: the DSpark draft attends the newest N context tokens (default
+#              98304 at c192, else 0 = all). Past ~120K the draft's acceptance collapses (0.19 at 128-136K, 0.05 past
+#              176K; LLM-Booster #878); 96K keeps it at ~0.41
 #   D_REQ_LOG   a path prefix on D: ATOM_REQUEST_LOG, one JSON line per finished request: context length,
 #              speculative acceptance (LLM-Booster #878) and its timeline, including the wait for its KV
 #              (#883). With ATOM_MORIIO_TRANSFER_STATS=1 on both ends, the connectors log each push's
@@ -298,7 +308,10 @@ P)
   # A finished prefill parks its KDA state in one of these transfer slots until D takes it (#632, ROCm/ATOM#3571),
   # instead of holding one of the 256 live slots: at c1024 the live slots were >= 90% full of requests waiting for D.
   # Each slot costs ~50 MB per stage; 128 took 3% of P's KV blocks.
-  XS=""; [ "${P_TRANSFER_SLOTS:-128}" -gt 0 ] && XS=', "state_transfer_slots": '${P_TRANSFER_SLOTS:-128}
+  # c192: off. The staging copy rides the next step through each PP stage, ~0.35 s before the last stage can push
+  # (#883), and at c192 P's live slots stay far from full (9 running + 5 awaiting hand-off on average).
+  XSLOTS=${P_TRANSFER_SLOTS:-$([ "$POINT" = c192 ] && echo 0 || echo 128)}
+  XS=""; [ "$XSLOTS" -gt 0 ] && XS=', "state_transfer_slots": '$XSLOTS
   KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301'$XS'}'
   cd /tmp   # from /app, the image's aiter checkout would shadow the aiter package
   # PP runs eager (PP requires --enforce-eager)
@@ -324,6 +337,8 @@ D)
   [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
   [ "${D_MOE_LOC:-0}" != 0 ] && export AITER_MOE_LOC=$D_MOE_LOC
   [ -n "${D_REQ_LOG:-}" ] && export ATOM_REQUEST_LOG=$D_REQ_LOG
+  # The draft was verified only up to ~115K of context; past ~120K its acceptance collapses (#878).
+  export ATOM_DSPARK_DRAFT_WINDOW=${D_DRAFT_WINDOW:-$([ "$POINT" = c192 ] && echo 98304 || echo 0)}
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
@@ -512,7 +527,8 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D max-num-seqs per DP rank | 80 | 64 | 64 |
 | D `--gpu-memory-utilization` | 0.93 | 0.93 | 0.93 |
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
-| P KDA transfer slots (`state_transfer_slots`) | 128 | 128 | 128 |
+| P KDA transfer slots (`state_transfer_slots`, `P_TRANSFER_SLOTS`) | 128 | 128 | 0 (#883) |
+| D DSpark draft window (`ATOM_DSPARK_DRAFT_WINDOW`, `D_DRAFT_WINDOW`) | 0 (all) | 0 (all) | 98304 (#878) |
 | DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
 | D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (#874) | off (#874) | on |
 | D decode megakernel (`AITER_MEGAKERNEL`, `D_MEGAKERNEL`; needs aiter#7345) | off | off | off (A/B) |
