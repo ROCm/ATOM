@@ -24,11 +24,12 @@ Usage in training step::
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import NamedTuple
 
 import torch
-import torch.nn.functional as F
+from torch.nn import functional as F
 from typing_extensions import Self
 
 logger = logging.getLogger(__name__)
@@ -399,7 +400,37 @@ def _varlen_attention_forward(
 
     cu_seqlens, max_seqlen = ctx
 
-    from aiter.ops.mha import flash_attn_varlen_func
+    # HF RoPE computes frequencies in FP32 and some transformers releases
+    # leave Q/K/V promoted even when the model weights and residual stream are
+    # BF16. AITER varlen MHA accepts FP16/BF16/FP8, not FP32. Restore the
+    # projection compute dtype rather than selecting a different attention
+    # implementation; casts remain differentiable and the output matches the
+    # model's mixed-precision residual dtype.
+    projection_weight = getattr(getattr(module, "q_proj", None), "weight", None)
+    projection_dtype = getattr(projection_weight, "dtype", None)
+    configured_dtype = getattr(
+        getattr(module, "config", None),
+        "_pre_quantization_dtype",
+        None,
+    ) or getattr(getattr(module, "config", None), "torch_dtype", None)
+    use_torch_fp32 = False
+    if query.dtype == torch.float32:
+        target_dtype = (
+            projection_dtype
+            if projection_dtype in (torch.float16, torch.bfloat16)
+            else (
+                configured_dtype
+                if projection_dtype is None
+                and configured_dtype in (torch.float16, torch.bfloat16)
+                else None
+            )
+        )
+        if target_dtype is None:
+            use_torch_fp32 = True
+        else:
+            query = query.to(target_dtype)
+            key = key.to(target_dtype)
+            value = value.to(target_dtype)
 
     # HF passes QKV as (B, H, S, D) where B=1 for packed input
     # Transpose to (B, S, H, D) then flatten to (total_tokens, H, D)
@@ -413,21 +444,49 @@ def _varlen_attention_forward(
     softmax_scale = scaling if scaling is not None else D ** (-0.5)
     needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in [q, k, v])
 
-    result = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        max_seqlen_k=max_seqlen,
-        dropout_p=dropout,
-        softmax_scale=softmax_scale,
-        causal=True,
-        return_lse=needs_grad,
-    )
+    if use_torch_fp32:
+        # AITER varlen MHA has no FP32 kernel. Preserve sequence boundaries by
+        # applying torch SDPA to each packed segment independently instead of
+        # silently mixing samples or downcasting a genuinely FP32 model.
+        boundaries = cu_seqlens.detach().cpu().tolist()
+        pieces = []
+        for start, end in itertools.pairwise(boundaries):
+            q_segment = q[start:end].transpose(0, 1).unsqueeze(0)
+            k_segment = k[start:end].transpose(0, 1).unsqueeze(0)
+            v_segment = v[start:end].transpose(0, 1).unsqueeze(0)
+            # Call the native ATen operator directly: Lumen may replace
+            # ``torch.nn.functional.scaled_dot_product_attention`` process-wide,
+            # which would recurse into the same unsupported FP32 AITER route.
+            segment = torch.ops.aten.scaled_dot_product_attention.default(
+                q_segment,
+                k_segment,
+                v_segment,
+                None,
+                dropout_p=dropout,
+                is_causal=True,
+                scale=softmax_scale,
+                enable_gqa=H_q != H_k,
+            )
+            pieces.append(segment.squeeze(0).transpose(0, 1))
+        attn_output = torch.cat(pieces, dim=0)
+    else:
+        from aiter.ops.mha import flash_attn_varlen_func
 
-    attn_output = result[0] if isinstance(result, tuple) else result
+        result = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            dropout_p=dropout,
+            softmax_scale=softmax_scale,
+            causal=True,
+            return_lse=needs_grad,
+        )
+        attn_output = result[0] if isinstance(result, tuple) else result
+
     # Reshape back to (B, S, H_q, D) for HF
     attn_output = attn_output.view(B_dim, S_dim, H_q, D).contiguous()
     return attn_output, None
