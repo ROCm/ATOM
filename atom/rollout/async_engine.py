@@ -195,7 +195,9 @@ class AsyncLLMEngine(LLMEngine):
         if self._pause_id is None:
             return False
         self.core_mgr.resume_generation(self._pause_id, timeout)
-        self._pause_id = None  # only once every engine resumed: a failed resume can be retried
+        self._pause_id = (
+            None  # only once every engine resumed: a failed resume can be retried
+        )
         return True
 
     def receive_weights_rdma(

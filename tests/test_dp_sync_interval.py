@@ -93,7 +93,8 @@ def _pause_methods(scope):
 
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
     """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
-    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers)."""
+    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
+    """
     group = _Group(len(intervals))
     engines, failures = [], []
     commands = commands or {}
@@ -341,7 +342,8 @@ def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_pai
     repository's own ``pause_generation`` / ``resume_generation`` run on each rank) closes the scheduler's
     admission and flips no hold, so the loop is the one it always was: a rank that drained early (its
     ``is_finished`` is what the manager's ``is_drained`` poll reads) takes dummy steps while a peer still
-    finishes, every rank steps in lockstep until the last one is done, and the resume reopens admission."""
+    finishes, every rank steps in lockstep until the last one is done, and the resume reopens admission.
+    """
     busy_until = (10, 3, 0, 0)
     drained_at = {}
     probes = {}
@@ -366,13 +368,16 @@ def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_pai
     engines, failures = _run([interval] * 4, work, commands)
 
     assert not failures
-    assert all(e.admission == ["close", "open"] for e in engines), "paused, then resumed"
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "paused, then resumed"
     assert all(
         sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
     ), "both commands went through the gate"
     assert all(e._pause_id is None for e in engines)
     assert all(
-        drained == (tick >= busy_until[rank]) for rank, (tick, drained) in probes.items()
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
     ), probes
     assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
     steps = [

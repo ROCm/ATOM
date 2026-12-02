@@ -23,7 +23,9 @@ from atom.model_engine.sequence import SequenceStatus
 
 def _prefill_engine():
     """A prefill instance on its real scheduler class (built bare: it needs the decode side's shared memory)."""
-    return _engine(PrefillScheduler.__new__(PrefillScheduler), engine_core.PrefillEngineCore)
+    return _engine(
+        PrefillScheduler.__new__(PrefillScheduler), engine_core.PrefillEngineCore
+    )
 
 
 @pytest.mark.parametrize("cls", ["prefill", "decode"])
@@ -31,7 +33,9 @@ def test_a_keep_pause_and_its_resume_work_on_a_dedicated_pd_instance(cls):
     engine = (
         _prefill_engine()
         if cls == "prefill"
-        else _engine(Scheduler(MockConfig(num_kvcache_blocks=64)), engine_core.DecodeEngineCore)
+        else _engine(
+            Scheduler(MockConfig(num_kvcache_blocks=64)), engine_core.DecodeEngineCore
+        )
     )
 
     assert "error" not in _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "p1"})
@@ -55,18 +59,22 @@ def test_a_wait_is_refused_by_the_prefill_instance_and_its_scheduler_stays_as_it
 @pytest.mark.parametrize("mixed", [True, False])
 def test_a_wait_lets_a_receive_in_flight_land_then_holds_it_until_the_resume(mixed):
     sched = scheduler(mixed, pages=100)
-    seq = receive(sched, ready=False)  # admitted: blocks allocated, the transfer in flight
+    seq = receive(
+        sched, ready=False
+    )  # admitted: blocks allocated, the transfer in flight
     engine = _engine(sched)
     _wait(engine)
 
     assert not engine.is_drained(), "the transfer writes into the request's blocks"
     sched.finished_recving_kv_req_ids.append(str(seq.id))  # the receive landed
-    assert engine.is_drained(), "it has produced no token: held like any waiting request"
+    assert (
+        engine.is_drained()
+    ), "it has produced no token: held like any waiting request"
 
     # neither path that starts a landed receive starts it during the pause
     limits = sched._promote_mixed_remote_decodes(PrefillLimits(32, 0, 0))
     assert limits.num_decodes == 0 and not sched.running
-    batch, active = sched.schedule()
+    _, active = sched.schedule()
     assert seq.id not in active and not sched.running and list(sched.waiting) == [seq]
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert not sched.has_forward_work() and engine.is_drained()
