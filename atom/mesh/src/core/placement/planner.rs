@@ -273,6 +273,8 @@ impl PdPlanner for DefaultPlanner {
             return Err(PlacementError::NoEncodeWorkers);
         }
         let hash_ring = self.hash_ring_for(req.model_id);
-        apply_policy(&candidates, policy.as_ref(), req, hash_ring).await
+        Ok(apply_policy(&candidates, policy.as_ref(), req, hash_ring)
+            .await?
+            .worker)
     }
 }
