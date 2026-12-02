@@ -34,7 +34,6 @@ from atom.model_engine.engine_utility import (
     DEFAULT_CAPTURE_TIMEOUT_S,
     RECAPTURE_CMD,
     EngineUtilityHandler,
-    kv_change,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -161,13 +160,11 @@ def _recapture(engine, runners, **args):
 # -- the command ---------------------------------------------------------------------
 
 
-def test_the_command_is_a_kv_change_and_the_runner_methods_are_the_engines_alone():
-    assert kv_change(RECAPTURE_CMD, {}) == "kv"
+def test_the_runner_methods_are_the_engines_alone():
     assert {
         "recapture_graphs",
         "recapture_preflight",
         "degrade_graphs",
-        "graph_status",
     } <= UTILITY_MANAGED_RUNNER_METHODS
 
 
@@ -189,8 +186,22 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
             "restart_required": False,
         },
     }
-    assert not sched.running, "what was running was preempted, as for any KV change"
     assert not engine._kv_pool_released, "the pool was never released"
+
+
+def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(monkeypatch):
+    # The capture may have zeroed the KV pool the index says is cached.
+    sched, _ = _running(1)
+    cleared = []
+    monkeypatch.setattr(sched.block_manager, "clear_cache", lambda: cleared.append(1))
+
+    _recapture(_engine(sched), _Runners(_rank(), _rank()))
+    assert cleared == [1]
+
+    handler = _handler(_engine(sched), _Runners(_rank(), _rank()))
+    handler.engine._recapture_refusal = lambda: "pipeline parallelism cannot recapture"
+    handler._handle_recapture({})
+    assert cleared == [1], "nothing ran: nothing to forget"
 
 
 def test_the_capture_has_a_watchdog_of_its_own():

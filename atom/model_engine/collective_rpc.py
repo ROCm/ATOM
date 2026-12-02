@@ -66,7 +66,6 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "release_memory",
         "resume_memory",
         "clear_kv_cache",
-        "graph_status",
         "degrade_graphs",
         "recapture_graphs",
         "recapture_preflight",

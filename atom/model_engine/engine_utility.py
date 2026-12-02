@@ -78,10 +78,6 @@ def kv_change(cmd: str, args) -> str | None:
     # hold no longer point at their KV.
     if cmd in ("release_memory", "resume_memory") and "kv_cache" in memory_tags(args):
         return "kv"
-    # A recapture runs the model again over the pool, and the attention builders may
-    # zero it (`reset_cache_after_capture`): the prefix index is dropped too.
-    if cmd == RECAPTURE_CMD:
-        return "kv"
     return None
 
 
@@ -1020,30 +1016,8 @@ class EngineUtilityHandler:
             timeout=_remaining_timeout(args, 300.0),
         )
         logger.info(f"{self.label}: resume_memory completed, tags={tags}")
-        if "kv_cache" in tags and "error" not in reply:
-            self.ask_graph_status()  # the resume records the graphs again
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
-
-    def ask_graph_status(self) -> None:
-        """Learn from the runners whether they serve with their graphs, for the metrics
-        and the replies that say so. A runner that cannot be asked counts as degraded.
-        """
-        payload = RpcPayload(request_id=f"graph_status-{uuid.uuid4().hex}")
-        try:
-            replies = self.runner_mgr.utility_rpc("graph_status", payload, timeout=30.0)
-            reasons = [
-                (
-                    str(reply.value)
-                    if reply.ok
-                    else f"TP rank {reply.tp_rank}: {reply.error}"
-                )
-                for reply in replies
-                if not reply.ok or reply.value
-            ]
-        except Exception as exc:  # noqa: BLE001 - recorded as the reason
-            reasons = [repr(exc)]
-        self.graphs_failed = "; ".join(reasons) or None
 
     def _handle_recapture(self, args: dict) -> dict:
         """Record this engine's CUDA graphs again, in place, over the KV pool it holds.
@@ -1130,6 +1104,10 @@ class EngineUtilityHandler:
             )
         except Exception as exc:  # noqa: BLE001 - reported in the result
             error = repr(exc)
+        # The capture ran the model over the KV pool and an attention builder may have
+        # zeroed it (`reset_cache_after_capture`): what the prefix index says is cached
+        # is not there any more.
+        self._forget_cached_prefixes()
         failed = [reply for reply in replies if not reply.ok]
         if failed:
             error = "; ".join(f"TP rank {r.tp_rank}: {r.error}" for r in failed)

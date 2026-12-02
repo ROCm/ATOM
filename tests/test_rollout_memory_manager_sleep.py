@@ -532,9 +532,10 @@ def test_no_warning_when_the_operator_already_took_the_way_out(monkeypatch, capl
 
 
 def test_a_failed_recapture_says_the_option_is_now_inert(caplog):
-    """`sleep_keeps_memory_resident()` answers False for a runner with no graphs,
-    which is right -- nothing left to keep valid -- but it means the option the
-    operator set stops taking effect until the graphs are recorded again."""
+    """`sleep_keeps_memory_resident()` reads `enforce_eager` first and answers
+    False for an eager runner, which is right -- nothing left to keep valid --
+    but it means the option the operator set stops taking effect, and from here
+    its log lines never appear again."""
     runner = _Runner(enforce_eager=False, keep_resident=True)
     runner.req_graph = _Buckets(1)
     _as_if_released(runner)
@@ -548,7 +549,7 @@ def test_a_failed_recapture_says_the_option_is_now_inert(caplog):
     with caplog.at_level("WARNING", logger="atom"):
         runner._recapture_cudagraphs_if_needed()
 
-    assert runner.graphs_failed is not None and runner.enforce_eager is False
+    assert runner.enforce_eager is True
     assert sleep_keeps_memory_resident(runner) is False
     assert "now inert" in caplog.text
 
@@ -562,32 +563,8 @@ def test_a_failed_recapture_is_quiet_about_an_option_nobody_set(caplog):
     with caplog.at_level("WARNING", logger="atom"):
         runner._recapture_cudagraphs_if_needed()
 
-    assert runner.graphs_failed is not None and runner.enforce_eager is False
+    assert runner.enforce_eager is True
+    # Cleared even though it failed: there is nothing left to recapture, and a
+    # wake that kept asking would try again on every cycle.
     assert runner._graphs_released_for_sleep is False
     assert "now inert" not in caplog.text
-
-
-def test_a_degraded_runner_records_its_graphs_again_on_the_next_wake_and_clears_it():
-    runner = _Runner(enforce_eager=False, keep_resident=False)
-    _as_if_released(runner)
-    _report_weights_on_device(runner)
-    runner.capture_cudagraph = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-    runner._recapture_cudagraphs_if_needed()
-    assert runner.graphs_failed is not None
-
-    # A later cycle, nothing released this time: the failure itself asks for the retry.
-    runner.capture_cudagraph = lambda: setattr(runner, "captures", 1)
-    runner._recapture_cudagraphs_if_needed()
-
-    assert runner.captures == 1 and runner.graphs_failed is None
-    assert runner._graphs_released_for_sleep is False
-
-
-def test_a_runner_the_user_started_eager_never_retries():
-    runner = _Runner(enforce_eager=True, keep_resident=False)
-    runner.graphs_failed = "x"
-    _report_weights_on_device(runner)
-
-    runner._recapture_cudagraphs_if_needed()
-
-    assert runner.captures == 0

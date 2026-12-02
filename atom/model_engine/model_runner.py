@@ -4486,11 +4486,6 @@ class ModelRunner:
         (``graphs_failed``)."""
         return graphs_are_off(self)
 
-    def graph_status(self) -> str | None:
-        """``graphs_failed``, for the engine to ask (None: serving with its graphs, or
-        eager because the user said so)."""
-        return self.graphs_failed
-
     def degrade_graphs(self, reason: str) -> None:
         """Drop the graphs and serve eagerly until a recapture succeeds: for a runner
         whose own capture worked while a peer's failed, so that every rank of a

@@ -6,8 +6,8 @@ import os
 
 import torch
 
-from atom.model_engine.cudagraph_lifecycle import drop_cudagraphs, recapture_cudagraphs
 from atom.utils.forward_context import set_kv_cache_data
+from atom.utils.graph_holders import release_registered_graphs
 
 logger = logging.getLogger("atom")
 
@@ -44,7 +44,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     i.e. to releasing: a host that defines neither gets the behaviour every
     caller had before this option existed.
     """
-    if getattr(runner, "enforce_eager", True) or getattr(runner, "graphs_failed", None):
+    if getattr(runner, "enforce_eager", True):
         return False
     return bool(
         getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False)
@@ -71,7 +71,10 @@ def release_cudagraphs(runner) -> None:
     """
     if getattr(runner, "enforce_eager", True):
         return
-    if not drop_cudagraphs(runner):
+    released = _release_draft_graphs(runner)
+    released |= _release_manual_graphs(runner)
+    released |= _release_token_graphs(runner)
+    if not released:
         return
     # What `_recapture_cudagraphs_if_needed` gates on. Not `_graphs_backup_keys`:
     # that list belongs to the manual store and is empty under TR_HYBRID, which
@@ -79,6 +82,46 @@ def release_cudagraphs(runner) -> None:
     runner._graphs_released_for_sleep = True
     logger.info(f"{runner.label}: CUDA graphs released for sleep")
     _warn_if_recapture_will_fault(runner)
+
+
+def _release_draft_graphs(runner) -> bool:
+    """The drafter's recordings, one per captured batch.
+
+    Walked rather than registered, because this store is reachable from here. A
+    draft pass writes the KV it attends, so its recording holds the base of the
+    pool the way a decode graph does, and `ATOM_DRAFT_CUDAGRAPH` is on by
+    default. Wake recaptures them: `capture_cudagraph` ends in
+    `warmup_draft_graphs` with request graphs and token graphs alike.
+    """
+    drafter = getattr(runner, "drafter", None)
+    released = False
+    for pass_ in getattr(drafter, "draft_graphs", None) or ():
+        released |= bool(pass_.release_graphs())
+    if released:
+        logger.info(f"{runner.label}: draft CUDA graphs released for sleep")
+    return released
+
+
+def _release_manual_graphs(runner) -> bool:
+    """The whole-forward store a FULL capture fills: its request buckets
+    (`ReqGraph`, which holds the logits it recorded only weakly)."""
+    req_graph = runner.req_graph
+    if req_graph is None or not req_graph.keys():
+        return False
+    runner._graphs_backup_keys = list(req_graph.keys())
+    req_graph.release_graphs()
+    return True
+
+
+def _release_token_graphs(runner) -> bool:
+    """The token buckets, which their modules' `TokenGraph`s hold,
+    registered. The buckets go with their recordings (`TokenGraph.captured_sizes`),
+    so no step pads to one until the recapture records it anew -- one that
+    did would replay a graph holding the pool this release frees."""
+    dropped = release_registered_graphs()
+    if dropped:
+        logger.info(f"{runner.label}: {dropped} token graphs released for sleep")
+    return bool(dropped)
 
 
 def _warn_if_recapture_will_fault(runner) -> None:
@@ -365,12 +408,7 @@ class MemoryManagerMixin:
         """
         if getattr(self, "enforce_eager", True):
             return
-        # Released for sleep, or a capture that failed (the runner serves eagerly
-        # until one succeeds): both are recorded again here.
-        if not (
-            getattr(self, "_graphs_released_for_sleep", False)
-            or getattr(self, "graphs_failed", None)
-        ):
+        if not getattr(self, "_graphs_released_for_sleep", False):
             return
         # Only recapture if both weights and KV cache are on GPU
         has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
@@ -379,24 +417,27 @@ class MemoryManagerMixin:
             return
         logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:
-            recapture_cudagraphs(self)
+            self.capture_cudagraph()
             self._graphs_released_for_sleep = False
+            # Absent when only the token-graph store had anything in it.
+            if hasattr(self, "_graphs_backup_keys"):
+                del self._graphs_backup_keys
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
-            # `recapture_cudagraphs` left the runner degraded (`graphs_failed`),
-            # serving eagerly rather than crashing; a later wake or recapture
-            # records the graphs again.
+            # Fall back to eager mode rather than crashing
+            self.enforce_eager = True
+            self.req_graph = None
             self._graphs_released_for_sleep = False
-            logger.warning(
-                f"{self.label}: serving eagerly until the graphs are recorded again "
-                f"(the next wake or recapture tries)"
-            )
-            # `sleep_keeps_memory_resident` answers False for a runner with no
-            # graphs, which is right -- there are none left to keep valid -- but it
-            # means an operator who set the option now silently gets the
-            # release-and-restore behaviour it was set to avoid. Say which of the
-            # two states we are in.
+            if hasattr(self, "_graphs_backup_keys"):
+                del self._graphs_backup_keys
+            logger.warning(f"{self.label}: Falling back to enforce_eager=True")
+            # `sleep_keeps_memory_resident` reads `enforce_eager` first and
+            # answers False for an eager runner, which is right -- there are no
+            # graphs left to keep valid -- but it means an operator who set the
+            # option now silently gets the release-and-restore behaviour it was
+            # set to avoid. Say which of the two states we are in, because from
+            # here the option's log lines never appear again.
             if getattr(
                 getattr(self, "config", None), "sleep_keeps_memory_resident", False
             ):
@@ -404,6 +445,6 @@ class MemoryManagerMixin:
                     f"{self.label}: Config.sleep_keeps_memory_resident is set "
                     f"but now inert: with no captured graphs there is nothing "
                     f"to keep valid, so sleep releases and restores the "
-                    f"weights and the KV pool as it would without the option, "
-                    f"until the graphs are recorded again."
+                    f"weights and the KV pool as it would without the option. "
+                    f"Restart to recapture."
                 )
