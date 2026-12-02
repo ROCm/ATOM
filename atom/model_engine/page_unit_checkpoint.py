@@ -302,7 +302,9 @@ class CheckpointRecord:
     unit_ids: tuple[int, ...]
     state: str = COPYING
     pin_count: int = 0
-    # Restores begun from this image; see `PageUnitCheckpointStore.begin_restore`.
+    # Restores begun from this image by a reader that files an anchor past it,
+    # which supersedes it; a reader whose own anchor is this image is not
+    # counted. See `PageUnitCheckpointStore.begin_restore`.
     restores: int = 0
 
 
@@ -564,19 +566,30 @@ class PageUnitCheckpointStore:
         return any(op.dst_slot == dst_slot for _cid, op in self._queued_restores)
 
     def begin_restore(
-        self, prefix_hash: int, dst_slot: int
+        self, prefix_hash: int, dst_slot: int, *, superseded: bool = True
     ) -> CheckpointRestoreOp | None:
+        """Queue a gather of `prefix_hash`'s image into `dst_slot`, pinning it.
+
+        `superseded`: the reader files an anchor past this image, so once read
+        the image is the older of two on its chain. False when the reader's
+        own anchor is this image -- a turn whose new tokens stay inside the
+        block its previous turn's anchor ends in resumes there and has nothing
+        past it to file. The image is then still the session's newest anchor:
+        not counted in `restores`, and refreshed like an anchor filed now
+        rather than aged or demoted by the first-restore policies below.
+        """
         checkpoint_id = self.lookup(prefix_hash)
         if checkpoint_id < 0:
             return None
         record = self.records[checkpoint_id]
         record.pin_count += 1
-        record.restores += 1
+        if superseded:
+            record.restores += 1
         # A session's prompt-end anchor is read once, by its next turn, which
         # files the anchor that replaces it; left where it was filed it ages
         # out ahead of the live anchors instead of beside them. An image read
         # again is shared, and kept warm.
-        if self._refresh_first_restore or record.restores > 1:
+        if not superseded or self._refresh_first_restore or record.restores > 1:
             self._lru.move_to_end(checkpoint_id)
         elif self._demote_first_restore:
             # Even where it was filed it outlives the live anchors filed before
@@ -1445,8 +1458,9 @@ class PagedStateCheckpointCoordinator:
         """
         return self.store.restore_queued_for(dst_slot)
 
-    def begin_restore(self, h: int, dst_slot: int) -> bool:
-        return self.store.begin_restore(h, dst_slot) is not None
+    def begin_restore(self, h: int, dst_slot: int, *, superseded: bool = True) -> bool:
+        """Queue a restore of `h`'s image into `dst_slot`. See the store."""
+        return self.store.begin_restore(h, dst_slot, superseded=superseded) is not None
 
     def take_checkpoint_ops(
         self,

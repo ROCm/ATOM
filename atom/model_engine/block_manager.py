@@ -1954,7 +1954,9 @@ class BlockManager:
         # caller disowns. The boundary restore has to be dropped first or a
         # second `begin_restore` would queue two writers into one slot.
         self._drop_boundary_state(seq)
-        if seq.has_per_req_cache and not self._bind_existing_slot(seq, hit_hash):
+        if seq.has_per_req_cache and not self._bind_existing_slot(
+            seq, hit_hash, hbm_tokens
+        ):
             return False
         table = seq.block_table
         for i, block_id in enumerate(wanted):
@@ -1984,12 +1986,19 @@ class BlockManager:
         ):
             self.paged_state_checkpoints.store.cancel_queued_restore(seq.state_slot)
 
-    def _bind_existing_slot(self, seq: Sequence, hit_hash: int) -> bool:
-        """Point the slot `allocate` already took at `hit_hash`'s state."""
+    def _bind_existing_slot(
+        self, seq: Sequence, hit_hash: int, resume_tokens: int
+    ) -> bool:
+        """Point the slot `allocate` already took at `hit_hash`'s state, the
+        state at `resume_tokens`."""
         if hit_hash == -1:
             return True
         if self.paged_state_checkpoints is not None:
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(
+                hit_hash,
+                seq.state_slot,
+                superseded=self._files_anchor_past(seq, resume_tokens),
+            ):
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
@@ -2115,6 +2124,14 @@ class BlockManager:
             and num_cached_blocks < requested_blocks
         ):
             seq.replay_kv_load = False
+        # Where the state resumes, in tokens: the joint boundary when there is
+        # one, as `_state_resume_hash` picks it, else the HBM hit.
+        joint = seq.offload_joint
+        resume_tokens = (
+            int(joint.boundary_tokens or 0)
+            if joint.boundary_hash != -1
+            else num_cached_blocks * hbs
+        )
         # Pin the restore before fresh blocks can evict its checkpoint.
         state_holds = True
         if seq.has_per_req_cache and self.paged_state_checkpoints is not None:
@@ -2133,6 +2150,7 @@ class BlockManager:
             state_holds = self._attach_state_slots(
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
+                resume_tokens,
             )
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
@@ -2153,6 +2171,7 @@ class BlockManager:
             state_holds = self._attach_state_slots(
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
+                resume_tokens,
             )
         if seq.has_per_req_cache:
             seq._state_initialized_after_alloc = False
@@ -2252,7 +2271,9 @@ class BlockManager:
             return False
         return self.paged_state_checkpoints.restore_queued_for(seq.state_slot)
 
-    def _attach_state_slots(self, seq: Sequence, hit_hash: int) -> bool:
+    def _attach_state_slots(
+        self, seq: Sequence, hit_hash: int, resume_tokens: int
+    ) -> bool:
         """Give `seq` its state slots, resuming from a checkpoint when one exists.
 
         Returns whether `hit_hash`'s state is really the one `seq` now holds.
@@ -2265,6 +2286,10 @@ class BlockManager:
         LMCache's own LRU has since dropped — which the tier cannot know until
         the fetch misses. The two are told apart by whether the tier still
         holds the hash, because only one of them may keep the boundary.
+
+        `resume_tokens` is where that block ends. A PAGE restore supersedes the
+        image it reads only when `seq` files an anchor past it
+        (`_files_anchor_past`).
 
         A seq takes `state_slots_per_req` slots — one committed state plus a
         rollback slot per speculated token — however it starts. The checkpoint
@@ -2298,7 +2323,11 @@ class BlockManager:
             seq.state_fork_src = -1
             if hit_hash == -1:
                 return True  # cold start: nothing claimed, nothing to restore
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(
+                hit_hash,
+                seq.state_slot,
+                superseded=self._files_anchor_past(seq, resume_tokens),
+            ):
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
@@ -3203,6 +3232,26 @@ class BlockManager:
             end -= end % chunk
         if end > 0:
             seq.checkpoint_end_pos = end
+
+    @staticmethod
+    def _files_anchor_past(seq: Sequence, resume_tokens: int) -> bool:
+        """Whether `seq`, resuming at `resume_tokens`, files its prompt-end
+        anchor past that point -- the anchor that supersedes the image it
+        resumes from (`PageUnitCheckpointStore.begin_restore`).
+
+        Not when its anchor is that image. A turn whose new tokens stay inside
+        the block its previous turn's anchor ends in places its own anchor on
+        the same boundary (`_record_checkpoint_end`), and it resumes there. Its
+        forwards start at the anchor, and the cut and the keep take positions
+        past a forward's start only (`checkpoint_cut`, `checkpointers_at`), so
+        nothing is filed there and nothing need be: the image it read already
+        holds the state at that position, and stays the session's newest
+        anchor. Read as superseded, it was the first image the store spent
+        (`ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE`), and the next turn fell
+        back to an older anchor or to 0. Nor when the anchor sits below the
+        resume point, or there is none.
+        """
+        return seq.checkpoint_end_pos > resume_tokens
 
     def _extend_hash_chain(self, seq: Sequence, block_hashes: list[int]) -> None:
         """Cache the chained hash of *every* block of the prompt on `seq`.
