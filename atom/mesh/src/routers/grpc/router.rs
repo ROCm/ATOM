@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
+use super::engine::GrpcEngine;
 use super::{
     completion_adapter::{
         completion_to_generate, without_logprobs, wrap_generate_response_as_completion,
@@ -56,6 +57,11 @@ impl GrpcRouter {
 
         let pipeline =
             Pipeline::new_regular(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        let pipeline = {
+            let sessions = ctx.router_config.atom_grpc_session;
+            let sessions = sessions.then(|| ctx.worker_registry.clone());
+            pipeline.with_engine(GrpcEngine::new().with_atom_session(sessions))
+        };
         Ok(Self::with_pipeline(ctx, pipeline))
     }
 
