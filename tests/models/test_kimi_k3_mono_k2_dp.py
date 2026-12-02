@@ -181,8 +181,8 @@ class _Recorder:
     def __init__(self, result):
         self.result, self.calls = result, []
 
-    def __call__(self, *args):
-        self.calls.append(args)
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
         return self.result
 
 
@@ -228,6 +228,7 @@ def test_block_norm_up_falls_back_per_call():
     # a norm the launch does not read: its output to the production up-projection
     pair = _block(layer, norm_out=("q", "scale"))
     assert block_cls.k2_dp_norm_up(pair, routed) == "prod_up"
+    assert pair.routed_expert_up_proj.calls == [(("q",), {"x_scale": "scale"})]
     assert block_cls.k2_dp_norm_up(_block(None), routed) == "prod_norm_up"
 
 
