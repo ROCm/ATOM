@@ -53,6 +53,7 @@ def _cpu_token_processor(monkeypatch, batch, *, previous_rows=0):
     processor = object.__new__(module.tokenIDProcessor)
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        graphs_off=True,
         attn_metadata_builder=SimpleNamespace(
             decode_spans=lambda b: (len(lens), lens, cu)
         ),
@@ -160,6 +161,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         enable_tbo_decode=False,
     )
     runner.enforce_eager = True
+    runner.graphs_off = True
     runner.capture_sizes_np = np.array([0], dtype=np.int32)
     runner.running_tokens_per_dp_rank = np.array([16], dtype=np.int32)
     runner.tbo_decode_graphs = False
@@ -224,6 +226,7 @@ def test_idle_decode_keeps_padding_and_deferred_status_contract(
         builder_cls=DeepseekV4AttentionMetadataBuilder,
     )
     runner.enforce_eager = False
+    runner.graphs_off = False
     runner.capture_sizes = [4, 2, 1]
     processor = runner.tokenID_processor
     processor.use_spec = speculative
@@ -682,6 +685,7 @@ def test_mixed_ragged_shrink_preserves_prefill_even_under_full_cudagraphs(
             )
         ),
         enforce_eager=False,
+        graphs_off=False,
         _tr_hybrid_active=lambda: False,
     )
     runner._dspark_apply_ragged = types.MethodType(
@@ -862,6 +866,7 @@ def test_cpu_deferred_input_wiring(monkeypatch, mixed, previous_dummy, lengths):
     processor.prev_rejected_num = np.array([1, 0, 2, 0], dtype=np.int32)
     processor.prev_bonus_num = np.array([2, 3, 1, 3], dtype=np.int32)
     processor.runner.enforce_eager = False
+    processor.runner.graphs_off = False
     processor.runner.capture_sizes = [8, 4, 2, 1]
 
     def gather(dest, cu, sources, anchors, drafts, *, max_tokens_per_seq, width):
