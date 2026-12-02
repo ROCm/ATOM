@@ -48,6 +48,8 @@ Numerics: identical online-softmax + sink finalization to
 (then equivalent to a decode call with the same prefix indices).
 """
 
+import inspect
+
 import torch
 import triton
 import triton.language as tl
@@ -79,6 +81,15 @@ from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 # Local head count the aiter asm fp8 prefill kernel ships for; anything else
 # raises there rather than dispatching, so we filter on it up front.
 _PREFILL_ASM_HEADS = 128
+
+# Whether the asm kernel takes the `quant` keywords (its fused inverse RoPE +
+# quant epilogue). An aiter can ship the kernel without them.
+try:
+    HAS_PREFILL_ASM_QUANT = (
+        "out_scale" in inspect.signature(mla_sparse_prefill_fp8_asm).parameters
+    )
+except (TypeError, ValueError):  # no kernel (None), or no readable signature
+    HAS_PREFILL_ASM_QUANT = False
 
 # Fixed best-known Triton meta for DeepSeek-V4 TP=8 / local H=8 prefill.
 _BLOCK_H = 16

@@ -133,6 +133,7 @@ from atom.model_ops.v4_kernels import (
     swa_write,
     update_compressor_states,
 )
+from atom.model_ops.v4_kernels.paged_2src import HAS_PREFILL_ASM_QUANT
 from atom.models.deepseek_v4.shared_expert_fusion import (
     fused_scale_kwargs,
     shared_expert_fused_act_enabled,
@@ -2023,9 +2024,11 @@ class DeepseekV4Attention(nn.Module):
             self._wo_a_w_scale = w_scale
             self._wo_a_mxscale = True
             # gfx1250's H=128 fp8 ASM attention can write this input itself: its
-            # fused epilogue does `_wo_a_quant_input`'s inverse RoPE + quant.
+            # fused epilogue, in aiter builds that have it, does
+            # `_wo_a_quant_input`'s inverse RoPE + quant.
             self._attn_quant_out = (
-                self._is_gfx1250
+                HAS_PREFILL_ASM_QUANT
+                and self._is_gfx1250
                 and self.kv_fp8
                 and w.dtype == torch.float8_e4m3fn
                 and (self.n_local_heads, self.head_dim, self.rope_head_dim)
@@ -2702,9 +2705,19 @@ class DeepseekV4Attention(nn.Module):
         is_decode = attn_md.state is AttnState.DECODE
         state_slot_out = attn_md.state_slot_out
         # `mla_sparse_prefill_fp8_asm`'s fused-epilogue arguments: wo_a's fp8
-        # input and scales to write, and the inverse RoPE's inputs.
+        # input and scales to write, and the inverse RoPE's inputs. Not built
+        # for routes that never run that kernel (no fp8 KV planes, decode off
+        # the prefill-ASM route, forced OPUS prefill); those return bf16.
         quant = None
-        if quant_out:
+        if (
+            quant_out
+            and self.unified_kv_rope is not None
+            and (
+                envs.ATOM_USE_V4_PREFILL_ASM_FOR_DECODE
+                if is_decode
+                else not envs.ATOM_FORCE_V4_PREFILL_OPUS
+            )
+        ):
             G = self.n_local_groups
             cos, sin = self.rotary_emb.cos_sin_2d()
             quant = {
