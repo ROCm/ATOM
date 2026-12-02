@@ -19,7 +19,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
 from typing import Any
@@ -43,6 +43,7 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     chunked_topology_supported,
 )
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
+from atom.kv_transfer.disaggregation.kv_ready import KVReadyEvents
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -151,13 +152,6 @@ PD_TRANSFER_DEADLINE_S = 120.0
 PD_WRITE_WINDOW_SLACK_S = 60.0
 # A receive still waiting on its producer ranks this long is logged once.
 PD_RECV_STALL_LOG_S = 30.0
-# A final prefill's KV-ready event is replaced by a shared, long-complete one
-# this long after it was recorded, if no finished transfer dropped it first
-# (see _drop_stale_kv_ready_events).
-KV_CACHE_READY_EVENT_TTL_S = 600.0
-# Requests whose ready event aged out are remembered up to this many, oldest
-# dropped first, so a late transfer still finds that its prefill is complete.
-KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 
 
 class SlotPool:
@@ -1181,7 +1175,7 @@ class _RdmaBatch:
         return True
 
 
-class MooncakeConnector(KVConnectorBase):
+class MooncakeConnector(KVReadyEvents, KVConnectorBase):
     """Worker-side KV cache connector using Mooncake push-mode RDMA.
 
     Mooncake uses a push/WRITE model: the prefill (producer) node writes
@@ -1401,16 +1395,8 @@ class MooncakeConnector(KVConnectorBase):
         # Populated from ConnectorMetadata.reqs_to_save each step.
         # The write listener looks up block_ids here when consumer requests a write.
         self._completed_prefills: dict[ReqId, dict] = {}
-        self._kv_cache_ready_events: dict[ReqId, torch.cuda.Event] = {}
-        # (recorded at, event, req_ids) per prefill batch, oldest first.
-        self._kv_cache_ready_batches: deque[
-            tuple[float, torch.cuda.Event, list[ReqId]]
-        ] = deque()
-        # Stands in for every ready event past its TTL: long complete, so a
-        # late transfer that waits on it waits on nothing.
-        self._kv_ready_done_event: torch.cuda.Event | None = None
-        # Requests that hold the stand-in, oldest first (a dict as an ordered set).
-        self._kv_ready_expired: dict[ReqId, None] = {}
+        # Under _completed_prefills_lock.
+        self._init_kv_ready_events()
         self._completed_prefills_lock = threading.Lock()
         self._completed_prefills_cv = threading.Condition(self._completed_prefills_lock)
         self._chunked_prefills: dict[ReqId, ChunkedPrefill] = {}
@@ -1979,41 +1965,8 @@ class MooncakeConnector(KVConnectorBase):
             return
         ready_event = torch.cuda.Event()
         ready_event.record(torch.cuda.current_stream(self._cuda_device))
-        now = time.monotonic()
         with self._completed_prefills_lock:
-            for req_id in req_ids:
-                self._kv_cache_ready_events[req_id] = ready_event
-            self._kv_cache_ready_batches.append((now, ready_event, list(req_ids)))
-            self._drop_stale_kv_ready_events(now)
-
-    def _drop_stale_kv_ready_events(self, now: float) -> None:
-        """Free ready events older than ``KV_CACHE_READY_EVENT_TTL_S``.
-
-        A finished transfer drops its event, but the runner reports every
-        final prefill chunk, and some never get one: requests without P/D,
-        aborted requests, requests no decode pulls and failed transfers.
-        Their events are freed here. Each such request keeps one shared,
-        long-complete event instead, so a transfer that still comes waits on
-        nothing and keeps its staged paths rather than failing. The newest
-        ``KV_CACHE_READY_EXPIRED_MAX`` such requests are remembered. Caller
-        holds ``_completed_prefills_lock``.
-        """
-        batches = self._kv_cache_ready_batches
-        events, expired = self._kv_cache_ready_events, self._kv_ready_expired
-        while batches and now - batches[0][0] > KV_CACHE_READY_EVENT_TTL_S:
-            _, event, req_ids = batches.popleft()
-            if self._kv_ready_done_event is None:
-                # Recorded over a TTL ago, so it has completed.
-                self._kv_ready_done_event = event
-            for req_id in req_ids:
-                if events.get(req_id) is event:
-                    events[req_id] = self._kv_ready_done_event
-                    expired[req_id] = None
-        while len(expired) > KV_CACHE_READY_EXPIRED_MAX:
-            req_id = next(iter(expired))
-            del expired[req_id]
-            if events.get(req_id) is self._kv_ready_done_event:
-                del events[req_id]
+            self._add_kv_ready_event(req_ids, ready_event, time.monotonic())
 
     def _get_kv_cache_ready_event(self, req_id: ReqId) -> torch.cuda.Event | None:
         with self._completed_prefills_lock:

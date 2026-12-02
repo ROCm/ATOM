@@ -386,6 +386,9 @@ def producer(*, live: int = 4, transfer: int = 2):
     conn._verify_kv = False
     conn._pop_done_transfers = lambda: (set(), set())
     conn._write_target_ready = lambda request: True
+    conn._init_kv_ready_events()
+    conn._kv_ready_lock = threading.Lock()
+    conn._stream_event = lambda: types.SimpleNamespace(query=lambda: True)
     conn.pushed, conn.reports = [], []
 
     def write_blocks(request, engine_id):
@@ -412,6 +415,8 @@ def queue_push(conn, transfer_id: int, src_slot: int, *, queued_at=None):
         "deadline": time.time() + 60,
     }
     conn._write_ids[transfer_id] = None
+    # The runner finished the prefill this push reads.
+    conn.record_kv_cache_ready([transfer_id])
     queued = time.monotonic() if queued_at is None else queued_at
     conn._pending_writes.append((request, queued))
 
