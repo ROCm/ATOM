@@ -26,10 +26,11 @@ class TestSelectorDispatch:
     A decode replay (and any arch without its own prefill rule) takes a width
     gate, a higher one when the call also emits. A gfx950 prefill without
     emission takes a width gate (`_AITER_MIN_PREFILL_WIDTH`); with emission it
-    takes the work gate alone (selector rows * width above
-    `compute_units * _AITER_MIN_CELLS_PER_CU`), so emission is not uniformly
-    stricter there: a one-row emitting prefill stays on Triton at every
-    width, while 16K rows at W320 take aiter with emission and Triton without.
+    takes the work gate (selector rows * width above
+    `compute_units * _AITER_MIN_CELLS_PER_CU`) or a row wider than
+    `_AITER_MIN_WIDTH_WITH_EMIT`, so emission is not uniformly stricter there:
+    a one-row emitting prefill stays on Triton up to W2048, while 16K rows at
+    W320 take aiter with emission and Triton without.
     """
 
     @staticmethod
@@ -64,13 +65,16 @@ class TestSelectorDispatch:
             assert self._gfx950_wins(m, width, emit=False)
             assert not self._gfx950_wins(m, width, emit=True)
 
-    def test_wide_rows_take_aiter_without_emission(self, m):
-        # One row: wide enough takes aiter without emission, but an emitting
-        # prefill has no width gate at all -- one row never passes the work
-        # gate, however wide.
-        for width in (m._AITER_MIN_WIDTH_WITH_EMIT, 8192, 65536):
+    def test_wide_rows_take_aiter(self, m):
+        # One row: wide enough takes aiter without emission. With emission one
+        # row never passes the work gate, so it stays on Triton at W2048 (where
+        # Triton won wall in every small-row cell) and takes aiter only past it
+        # (aiter won wall in every cell measured at W4096-W16384).
+        assert self._gfx950_wins(m, m._AITER_MIN_WIDTH_WITH_EMIT, emit=False)
+        assert not self._gfx950_wins(m, m._AITER_MIN_WIDTH_WITH_EMIT, emit=True)
+        for width in (m._AITER_MIN_WIDTH_WITH_EMIT + 1, 4096, 8192, 16384, 65536):
             assert self._gfx950_wins(m, width, emit=False)
-            assert not self._gfx950_wins(m, width, emit=True)
+            assert self._gfx950_wins(m, width, emit=True)
 
     def test_decode_keeps_the_wider_gate(self, m):
         # Decode (decode_max_q > 0) keeps the wider _AITER_MIN_WIDTH /
@@ -103,12 +107,18 @@ class TestSelectorDispatch:
             (4096, 768, False),
             (16384, 192, False),
             (2048, 1536, False),
-            # No width gate: few rows stay on Triton from W2048 on (measured at
-            # W2048, where Triton wins wall; not measured past it).
+            # At W2048 few rows stay on Triton (Triton wins wall there).
             (16, 2048, False),
             (2048, 2048, False),
-            (16, 8192, False),
             (16384, 2048, True),
+            # Past W2048 the width term takes aiter at any row count (aiter
+            # won wall in all 24 cells, R 16..2048 x W 4096/8192/16384).
+            (16, 4096, True),
+            (2048, 4096, True),
+            (16, 8192, True),
+            (512, 8192, True),
+            (16, 16384, True),
+            (2048, 16384, True),
         ],
     )
     def test_emitting_prefill_uses_the_work_gate(self, m, rows, width, want):
