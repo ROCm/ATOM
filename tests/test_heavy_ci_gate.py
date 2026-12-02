@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import json
 import os
 import shutil
@@ -22,6 +25,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _files_as_listed(changed_files: str) -> str:
+    """What `gh api .../files --jq` gives the gate: a JSON array a file,
+    [path, path before a rename], from lines "path" or "path<TAB>old path"."""
+    entries = []
+    for line in changed_files.split("\n"):
+        if line:
+            path, _, previous = line.partition("\t")
+            entries.append(json.dumps([path, previous or None]))
+    return "\n".join(entries)
+
+
 def _run_gate(
     tmp_path,
     *,
@@ -39,6 +53,9 @@ def _run_gate(
     current_pr=None,
     pr_query_fails=False,
     changed_files="atom/model_engine/scheduler.py",
+    pr_changed_files=None,
+    listed_files_override=None,
+    draft=False,
     runs=(),
     jobs=None,
     runs_query_fails=False,
@@ -48,6 +65,15 @@ def _run_gate(
     paths_ignore="docs/**",
     paths_include="",
 ):
+    listed_path = tmp_path / "listed_files.txt"
+    listed_path.write_text(
+        (
+            _files_as_listed(changed_files)
+            if listed_files_override is None
+            else listed_files_override
+        ),
+        encoding="utf-8",
+    )
     event_path = tmp_path / "event.json"
     output_path = tmp_path / "output.txt"
     summary_path = tmp_path / "summary.md"
@@ -59,7 +85,7 @@ def _run_gate(
                 "review": {"state": review_state},
                 "pull_request": {
                     "number": 2166,
-                    "draft": False,
+                    "draft": draft,
                     "base": {"ref": "main"},
                     "head": {
                         "sha": "current-sha",
@@ -67,6 +93,11 @@ def _run_gate(
                         "repo": {"full_name": "ROCm/ATOM"},
                     },
                     "labels": [{"name": label} for label in labels],
+                    **(
+                        {"changed_files": pr_changed_files}
+                        if pr_changed_files is not None
+                        else {}
+                    ),
                 },
             }
         ),
@@ -81,7 +112,7 @@ def _run_gate(
 set -euo pipefail
 printf '%s\\n' "$*" >> "${FAKE_API_LOG}"
 if [[ " $* " == *"/pulls/"*"/files"* ]]; then
-  printf '%s\\n' "${FAKE_CHANGED_FILES}"
+  cat "${FAKE_CHANGED_FILES_PATH}"
 elif [[ "${2:-}" == "repos/ROCm/ATOM/pulls/2166" ]]; then
   if [[ "${FAKE_PR_QUERY_FAIL:-0}" == "1" ]]; then
     exit 1
@@ -152,7 +183,8 @@ fi
                 labels if live_labels is None else live_labels
             ),
             "FAKE_LABELS_QUERY_FAIL": "1" if labels_query_fails else "0",
-            "FAKE_CHANGED_FILES": changed_files,
+            # A file, not an environment variable: a long list would not fit.
+            "FAKE_CHANGED_FILES_PATH": str(listed_path),
             "FAKE_RUNS": json.dumps(
                 [{"workflow_runs": []}, {"workflow_runs": list(runs)}]
             ),
@@ -275,6 +307,65 @@ def test_queued_approval_revalidates_pr(tmp_path, updates, reason):
     assert result["reason"] == reason
 
 
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"action": "synchronize"},  # a push to a labelled draft
+        {"action": "labeled", "added_label": "ci:vllm"},
+        {
+            "event_name": "pull_request_review",
+            "action": "submitted",
+            "current_pr": _current_pr(draft=True, labels=[{"name": "ci:vllm"}]),
+        },
+    ],
+    ids=["push", "label-added", "approval"],
+)
+def test_a_draft_never_runs_heavy_ci_labels_included(tmp_path, event):
+    result = _run_gate(
+        tmp_path,
+        labels=("ci:vllm",),
+        review_decision="APPROVED",
+        draft=True,
+        **event,
+    )
+    assert result["should_run"] == "false"
+    assert result["reason"] == "draft-pull-request"
+
+
+def test_a_long_file_list_is_read_whole(tmp_path):
+    # Past the 128 KiB an environment variable holds, as a large PR's is.
+    long_dir = "docs/" + "d" * 80
+    changed = "\n".join(f"{long_dir}/page{i}.md" for i in range(2500))
+    env = _workflow_gate_env("atom-test.yaml")
+    result = _run_gate(
+        tmp_path,
+        review_decision="APPROVED",
+        allowed=env["CI_GATE_LABELS"],
+        changed_files=changed,
+        pr_changed_files=2500,
+        paths_ignore=env["CI_GATE_PATHS_IGNORE"],
+        paths_include=env["CI_GATE_PATHS_INCLUDE"],
+    )
+    assert len(_files_as_listed(changed).encode()) > 128 * 1024
+    assert result["decidable"] == "true"
+    assert result["reason"] == "paths-not-included"
+
+
+def test_a_file_list_that_cannot_be_read_decides_nothing(tmp_path):
+    # Not "nothing included": a failure to read the list is no reason to skip.
+    result = _run_gate(
+        tmp_path,
+        review_decision="APPROVED",
+        changed_files="atom/x.py",
+        paths_include="atom/**",
+        paths_ignore="",
+        listed_files_override="not json",
+    )
+    assert result["should_run"] == "false"
+    assert result["decidable"] == "false"
+    assert result["reason"] == "paths-check-failed"
+
+
 def test_approval_current_pr_query_fails_closed(tmp_path):
     result = _approve(tmp_path, pr_query_fails=True)
     assert result["should_run"] == "false"
@@ -389,13 +480,28 @@ def _workflow_gate_env(filename):
         # Code both plugins share runs both.
         ("atom-vllm-test.yaml", "atom/plugin/register.py", (), "true"),
         ("atom-sglang-test.yaml", "atom/plugin/register.py", (), "true"),
-        ("atom-vllm-test.yaml", "docker/vllm_release.dockerfile", (), "true"),
-        ("atom-sglang-test.yaml", "docker/vllm_release.dockerfile", (), "false"),
-        # Scripts and files outside atom/plugin/ that the plugin CI runs.
-        ("atom-vllm-test.yaml", ".github/scripts/atom_oot_test.sh", (), "true"),
-        ("atom-vllm-test.yaml", ".github/scripts/check_mtp_acceptance.sh", (), "true"),
-        ("atom-sglang-test.yaml", ".github/scripts/atom_sglang_test.sh", (), "true"),
-        ("atom-sglang-test.yaml", ".github/workflows/docker-release.yaml", (), "true"),
+        # A plugin's own workflow runs its CI.
+        ("atom-vllm-test.yaml", ".github/workflows/atom-vllm-test.yaml", (), "true"),
+        (
+            "atom-sglang-test.yaml",
+            ".github/workflows/atom-sglang-test.yaml",
+            (),
+            "true",
+        ),
+        # The CI files a plugin run uses, its own or shared, are left to ATOM
+        # Test, the nightly and the label.
+        ("atom-vllm-test.yaml", "docker/vllm_release.dockerfile", (), "false"),
+        ("atom-vllm-test.yaml", ".github/scripts/atom_oot_test.sh", (), "false"),
+        ("atom-sglang-test.yaml", ".github/scripts/atom_sglang_test.sh", (), "false"),
+        ("atom-sglang-test.yaml", ".github/workflows/docker-release.yaml", (), "false"),
+        ("atom-sglang-test.yaml", "setup.py", (), "false"),
+        ("atom-sglang-test.yaml", "scripts/x.sh", (), "false"),
+        (
+            "atom-vllm-test.yaml",
+            ".github/scripts/plugin_ci/run_vllm_ci.sh",
+            ("ci:vllm",),
+            "true",
+        ),
         # The plugin's label still asks for its CI on any change.
         ("atom-vllm-test.yaml", "atom/model_engine/scheduler.py", ("ci:vllm",), "true"),
         (
@@ -416,6 +522,40 @@ def test_plugin_ci_runs_for_plugin_paths_or_its_label(
         labels=labels,
         allowed=env["CI_GATE_LABELS"],
         changed_files=changed_file,
+        paths_ignore=env["CI_GATE_PATHS_IGNORE"],
+        paths_include=env["CI_GATE_PATHS_INCLUDE"],
+    )
+
+    assert result["should_run"] == should_run
+
+
+@pytest.mark.parametrize(
+    "changed_files, pr_changed_files, should_run",
+    [
+        # Moved out of the product code: the rename's old side is the change.
+        ("tools/scheduler.py\tatom/model_engine/scheduler.py", 1, "true"),
+        # Fewer listed than the PR changes: the rest may be anything.
+        ("docs/a.md", 2, "true"),
+        # GitHub lists at most 3000 files, when the count is not known.
+        ("\n".join(f"docs/page{i}.md" for i in range(3000)), None, "true"),
+        # A path is data: the U+2028 line separator in it (invisible below)
+        # once split it into an ignored atom/x.md and an unlisted .py.
+        ("atom/x.md .py", 1, "true"),
+        # Control: a complete list of what the suite does not test.
+        ("docs/a.md\ndocs/b.md", 2, "false"),
+    ],
+    ids=["rename-out-of-atom", "cut-short", "at-the-limit", "odd-path", "complete"],
+)
+def test_atom_test_gate_rules_out_only_what_it_sees(
+    tmp_path, changed_files, pr_changed_files, should_run
+):
+    env = _workflow_gate_env("atom-test.yaml")
+    result = _run_gate(
+        tmp_path,
+        review_decision="APPROVED",
+        allowed=env["CI_GATE_LABELS"],
+        changed_files=changed_files,
+        pr_changed_files=pr_changed_files,
         paths_ignore=env["CI_GATE_PATHS_IGNORE"],
         paths_include=env["CI_GATE_PATHS_INCLUDE"],
     )
@@ -1086,7 +1226,12 @@ def test_workflow_wiring_preserves_existing_checks_and_separates_noop_reviews():
             )
             smoke = config["jobs"]["offline-smoke-test"]
             assert smoke["needs"] == ["ci-gate"]
-            assert smoke["if"] == "${{ !cancelled() }}"
+            # Not behind the approval gate: it runs whenever the gate job ran.
+            # When that job failed (an error, a manual run's authorization),
+            # its outputs are empty and every step would skip anyway.
+            assert smoke["if"] == (
+                "${{ !cancelled() && needs.ci-gate.result == 'success' }}"
+            )
             assert (
                 smoke["env"]["SMOKE_REQUESTED"]
                 == "${{ needs.ci-gate.outputs.smoke_requested }}"

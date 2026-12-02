@@ -20,6 +20,7 @@ Every scheduler here owns an :class:`~atom.model_engine.engine_stats.EngineStats
 from __future__ import annotations
 
 import enum
+import functools
 import itertools
 import logging
 import math
@@ -53,7 +54,7 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -86,6 +87,11 @@ class PrefillLimits(NamedTuple):
     tokens: int
     reserved_decode_blocks: int = 0
     num_decodes: int = 0
+
+
+# What the prefill probe counts: (prefillable, tokens, fresh, budget_stopped),
+# `PrefillProbe`'s fields as a plain tuple; only the initial ramp names them.
+ProbedWork = tuple[bool, int, int, bool]
 
 
 def defers_output(config, family=None) -> bool:
@@ -1201,6 +1207,9 @@ class Scheduler:
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
+        # seq id -> when `has_forward_work` first saw it blocked on a tier lookup
+        # (ATOM_DP_IDLE_WHEN_BLOCKED). Bounded by the waiting queue.
+        self._forward_blocked_since: dict[int, float] = {}
         # (seq id, prompt tokens reused) of requests `share_cache` routing placed
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
@@ -1340,7 +1349,7 @@ class Scheduler:
             or self._has_req_id(self.failed_recving_kv_req_ids, seq.id)
         )
 
-    def _local_prefill_pending_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _local_prefill_pending_work(self, limits: PrefillLimits) -> ProbedWork:
         """Count probed work; a bounded scan never invents fill for unseen work."""
         # The probe sizes the chunks admission is about to size; only
         # admission's outcomes belong in the sizing report.
@@ -1350,9 +1359,19 @@ class Scheduler:
         finally:
             self._dynamic_chunking_counts = counts
 
-    def _probe_local_prefill_work(self, limits: PrefillLimits) -> tuple[bool, int]:
+    def _prefill_probe(
+        self, limits: PrefillLimits, found: ProbedWork | None
+    ) -> PrefillProbe:
+        """Admission's probe for the delayer: the one this tick already ran, else
+        a fresh one."""
+        return PrefillProbe._make(
+            self._local_prefill_pending_work(limits) if found is None else found
+        )
+
+    def _probe_local_prefill_work(self, limits: PrefillLimits) -> ProbedWork:
         budget = limits.tokens
         pending = 0
+        fresh = 0
         if self._partial_prefill_count:
             for seq in self.running:
                 if not seq.is_partial_prefill:
@@ -1378,7 +1397,7 @@ class Scheduler:
                     break
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
-            return prefillable, min(pending, budget)
+            return prefillable, min(pending, budget), 0, False
         # A chunk counts the rows its forward computes, not the reused prefix.
         slots = self.max_num_seqs - len(self.running)
         parked = self._num_parked_remote_kv
@@ -1401,7 +1420,9 @@ class Scheduler:
                     prefillable = True
                     break
                 resume = cached_blocks * self.block_manager.hash_block_size
-                if self._waits_for_inflight_prefix(
+                # Admission waits there only under the local coalescer (Phase 2);
+                # on DP>1 it admits the request, so the probe counts it.
+                if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
                     seq, max(resume, seq.offload_joint.kv_prefix_tokens)
                 ):
                     break  # Admission defers it; the seqs behind it go uncounted.
@@ -1419,25 +1440,25 @@ class Scheduler:
             chunk = self._prefill_chunk_for_budget(
                 remaining, budget - pending, pending, history_len=cached, kind=kind
             )
-            if (
-                chunk is None
-                or (atomic and chunk < remaining)
-                or self._waits_below_resume(seq, cached, chunk, resume)
-            ):
+            if chunk is None or (atomic and chunk < remaining):
+                # What the batch budget has left cannot take this request.
+                return prefillable, pending, fresh, True
+            if self._waits_below_resume(seq, cached, chunk, resume):
                 break
             chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
             prefillable = True
             pending += chunk
+            fresh += 1
             slots -= 1
             # The resume just consumed its virtual running slot; do not also
             # reserve that same request in the fresh-admission parked count.
             if offload_resume and getattr(seq, "_counted_as_inflight_load", False):
                 parked -= 1
             if pending >= budget:
-                return True, budget
+                return True, budget, fresh, False
             if slots == 0:
                 break
-        return prefillable, pending
+        return prefillable, pending, fresh, False
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -1852,7 +1873,8 @@ class Scheduler:
     def _head_waits_on_tier_lookup(self, seq: Sequence) -> bool:
         """Whether Phase 2 would skip `seq` for its in-flight tier lookup
         (`prefix_waiters`): same conditions, same order of the cheap checks. A
-        probe: it never starts the lookup's defer window, which is Phase 2's."""
+        probe: it never starts the lookup's defer window, which Phase 2 starts
+        (or `has_forward_work`, at the first vote that sees `seq` blocked)."""
         if (
             self.kv_connector is None
             or self._is_offload_prefill_resume(seq)
@@ -2078,6 +2100,88 @@ class Scheduler:
             and not self._rejected
             and not self.deferred_free_blocks
         )
+
+    def has_running_decode(self) -> bool:
+        """Whether `running` holds anything besides partial prefills."""
+        return len(self.running) > self._partial_prefill_count
+
+    def has_forward_work(self) -> bool:
+        """Whether a scheduling pass on this rank may produce a batch now.
+
+        `is_finished` with four kinds of waiting taken out, none of which a
+        forward advances (`ATOM_DP_IDLE_WHEN_BLOCKED`):
+        - `deferred_free_blocks`: finished requests whose KV a peer (D) or the
+          tier still reads; the idle drain polls them;
+        - a waiting request whose remote/tier load is in flight
+          (`_still_loading`; once it lands or fails, a pass takes it);
+        - a P request held at the P/D admission gate until D reserved its
+          pages (`admission_ready`, as Phase 2 checks it);
+        - a waiting request Phase 2 would pass over for its in-flight tier
+          lookup (`_head_waits_on_tier_lookup`), for at most
+          `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
+        Sends this rank's waiting lookups first (`prefetch_lookups`, as
+        `_schedule` does), so a fresh request blocks on its lookup instead of
+        costing a pass, and starts the connector's defer window when it first
+        sees a request blocked (`lookup_pending`, where the first pass would
+        have started it), so the two bounds run together, not back to back.
+        Local: no collective. A wrong True costs what the pass cost before (a
+        dummy forward); False only while every waiting request is blocked on
+        something that completes without a forward.
+        """
+        blocked_since = self._forward_blocked_since
+        if len(blocked_since) > len(self.waiting):
+            # Entries of requests that left `waiting` while the vote returned
+            # early (runnable work) are dropped here, so the map never holds
+            # more entries than `waiting` has requests.
+            waiting_ids = {seq.id for seq in self.waiting}
+            for sid in [sid for sid in blocked_since if sid not in waiting_ids]:
+                del blocked_since[sid]
+        if self.running or self._rejected:
+            return True
+        if not self.waiting:
+            return False
+        conn = self.kv_connector
+        if conn is not None:
+            prefetch = getattr(conn, "prefetch_lookups", None)
+            if prefetch is not None:
+                prefetch(
+                    itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
+                )
+        admission_ready = getattr(conn, "admission_ready", None)
+        now = time.monotonic()
+        live = set()
+        # Phase 2's order: rejection first, then the load, the P/D admission
+        # gate and the lookup.
+        for seq in self.waiting:
+            if seq.status == SequenceStatus.ABORTED:
+                return True  # reclaimed by a pass
+            if self._unschedulable_reason(seq) is not None:
+                return True  # rejected by a pass at once, whatever it waits on
+            loading = seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+            if loading and self._still_loading(seq):
+                continue
+            if callable(admission_ready) and not admission_ready(seq):
+                # Held at the P/D admission gate until D reserved its pages
+                # (chunked transfer, ATOM_PD_EARLY_HANDOFF): Phase 2 skips it
+                # too. The idle drain ships its admission metadata and polls
+                # D's answer; an admission that expires aborts the request,
+                # which the next vote counts.
+                continue
+            if loading:
+                return True  # landed or failed: a pass resumes or recomputes it
+            if self._head_waits_on_tier_lookup(seq):
+                first = blocked_since.get(seq.id)
+                if first is None:
+                    first = blocked_since[seq.id] = now
+                    conn.lookup_pending(seq)
+                live.add(seq.id)
+                if now - first <= envs.OFFLOAD_LOOKUP_DEFER_S:
+                    continue
+            return True
+        for sid in list(blocked_since):
+            if sid not in live:
+                del blocked_since[sid]
+        return False
 
     def add(self, seq: Sequence):
         tracing.enqueue(seq)
@@ -2614,21 +2718,17 @@ class Scheduler:
             )
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
-        if self.kv_connector is not None and self.waiting:
-            prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
-            if prefetch is not None:
-                # Includes requests whose lookup will be detached: the lookup
-                # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-                prefetch(
-                    itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
-                )
-
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
         # FIRE is not spent on nothing). Local to this rank: no collective, and
-        # nothing is scheduled for prefill here.
-        self._early_load_tier_prefixes()
+        # nothing is scheduled for prefill here. Skipped, with the lookup
+        # prefetch before it, when this tick's pass already ran ahead of
+        # `schedule()` (`EarlyLoadState.take_tick_pass`), so the per-tick bounds
+        # stay per step.
+        if self._early_load.take_tick_pass():
+            self._prefetch_waiting_lookups()
+            self._early_load_tier_prefixes()
 
         # should_allow_prefill() runs a cross-DP all_reduce and MUST be called
         # every tick on every rank for lockstep — hence before the early-return.
@@ -2639,6 +2739,7 @@ class Scheduler:
                 0, len(self.running) - self._partial_prefill_count
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
+            found = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2651,7 +2752,8 @@ class Scheduler:
                 )
                 pending_tokens = 0
             elif self._local_prefill_coalescing:
-                prefillable, pending_tokens = self._local_prefill_pending_work(limits)
+                found = self._local_prefill_pending_work(limits)
+                prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
                 pending_tokens = min(
@@ -2670,6 +2772,7 @@ class Scheduler:
                 else 0.0
             )
             waiting_requests = len(self.waiting) + self._partial_prefill_count
+            free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -2697,10 +2800,14 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(
-                    len(self.waiting),
-                    max(0, self.max_num_seqs - len(self.running)),
-                ),
+                + min(len(self.waiting), free_slots),
+                # the partials in waiting_requests: the backlog flag counts
+                # only the fresh requests beyond them
+                partial_requests=self._partial_prefill_count,
+                # read by the delayer's initial ramp only
+                free_slots=free_slots,
+                probe=functools.partial(self._prefill_probe, limits, found),
+                read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )
         else:
@@ -4957,6 +5064,18 @@ class Scheduler:
         if parked:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
+
+    def _prefetch_waiting_lookups(self) -> None:
+        """Submit the async tier lookups of the head of `waiting`, once per
+        tick, with that tick's early tier load (`_schedule`, unless the pass
+        already ran ahead of it: `EarlyLoadState.take_tick_pass`)."""
+        if self.kv_connector is None or not self.waiting:
+            return
+        prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
+        if prefetch is not None:
+            # Includes requests whose lookup will be detached: the lookup
+            # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
+            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
 
     def _early_load_admit(
         self,

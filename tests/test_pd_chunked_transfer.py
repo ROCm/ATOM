@@ -466,6 +466,10 @@ def scheduler_connector(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             kv_cache_block_size=4,
             decode_context_parallel_size=dcp_size,
+            # Sized like an engine's pool: with ATOM_PD_EARLY_HANDOFF on, a
+            # producer connector also builds the early-handoff admission
+            # rule, which router-chunked requests never use.
+            num_kvcache_blocks=1024,
         )
     )
 
@@ -1930,7 +1934,7 @@ def test_last_unadmitted_cancel_reaches_worker_despite_idle_throttle(
         dispatch(worker, request)
     assert p.abort_request(seq.id)
     core = EngineCore.__new__(EngineCore)
-    core._kv_progress_event = threading.Event()
+    core._wake_event = threading.Event()
     core.input_queue = queue.Queue()
     core.utility_queue = queue.Queue()
     core.scheduler = p
@@ -2216,6 +2220,7 @@ def test_a_preempted_producer_request_rejected_on_readmission_hands_nothing_off(
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             kv_cache_block_size=4,
             decode_context_parallel_size=1,
+            num_kvcache_blocks=100,  # early handoff, when on, sizes its rule
         )
     )
     seq = seq_factory(

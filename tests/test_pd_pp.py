@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # PD-disaggregation + pipeline-parallel unit tests (GPU-free).
 
 import logging
@@ -7,53 +9,31 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-# Ensure aiter.dist.parallel_state exposes symbols mooncake_connector needs.
-# The top-level name is taken back down below.
-_ps = sys.modules.get("aiter.dist.parallel_state")
-_stubbed: list[str] = []
-if _ps is not None:
-    for _fn in ("get_dp_group", "get_tp_group"):
-        if not hasattr(_ps, _fn):
-            setattr(_ps, _fn, MagicMock())
-else:
-    _aiter_pkg = types.ModuleType("aiter")
-    _aiter_pkg.__path__ = []
-    _dist = types.ModuleType("aiter.dist")
-    _dist.__path__ = []
-    _ps_stub = types.ModuleType("aiter.dist.parallel_state")
-    for _fn in ("get_dp_group", "get_tp_group"):
-        setattr(_ps_stub, _fn, MagicMock())
-    for _name, _mod in (
-        ("aiter", _aiter_pkg),
-        ("aiter.dist", _dist),
-        ("aiter.dist.parallel_state", _ps_stub),
-    ):
-        if _name not in sys.modules:
-            sys.modules[_name] = _mod
-            _stubbed.append(_name)
+from aiter_stub import stubbed_aiter
 
 from atom.kv_transfer.disaggregation.port_offset import (
     consumer_region_indices,
     side_channel_port_offset,
 )
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.utils import mooncake_hca
 
-# Drop the top-level name now that the imports above are bound. The submodules
-# stay -- the connectors reach for them lazily, at call time -- but `aiter`
-# itself has no reader here, and leaving it is what made
-# `pytest.importorskip("aiter")` succeed in every module collected after this
-# one: the skip did not fire, and the real `from aiter import ...` inside the
-# module under test then raised ImportError during collection, which takes the
-# whole run down instead of skipping one file.
-if "aiter" in _stubbed:
-    del sys.modules["aiter"]
+
+@pytest.fixture(scope="module", autouse=True)
+def _aiter_stand_ins():
+    """The Mooncake connector and the engine cores, imported in a test, bind
+    `aiter.dist` (and `aiter.ops.communication`) names at import, and the
+    connectors look `parallel_state` up again at call time: both against
+    stand-ins for this file's tests, dropped with the modules that bound them
+    after. Module scope: a test's own `monkeypatch` of such a module is
+    undone before the stand-ins go, so the module still binds them then."""
+    with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -371,6 +351,7 @@ def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
+    sched._speculative = False
     return sched
 
 
@@ -509,9 +490,12 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
     monkeypatch.setenv("ATOM_HOST_IP", host_ip)
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,3")
     monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda name: True)
+    monkeypatch.setattr(mc, "gpu_pci_bdf", {0: "0000:65:00.0"}.__getitem__)
+    monkeypatch.setattr(
+        mooncake_hca, "rail_rdma_device", {"0000:65:00.0": "rdma2"}.__getitem__
+    )
+    monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda name: True)
     monkeypatch.setattr(
         mc, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=8)
     )
@@ -632,9 +616,13 @@ def _one_row_staging_consumer(monkeypatch, send):
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
     monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(mc, "gpu_pci_bdf", {0: "0000:05:00.0"}.__getitem__)
+    monkeypatch.setattr(
+        mooncake_hca, "rail_rdma_device", {"0000:05:00.0": "rdma0"}.__getitem__
+    )
     monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: None)
     monkeypatch.setattr(mc.torch.cuda, "set_device", lambda *a: None)
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda name: True)
+    monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda name: True)
     monkeypatch.setattr(
         mc, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1)
     )
@@ -873,58 +861,53 @@ def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
 
 
 def test_mooncake_tcp_disables_rdma_device_even_when_configured():
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    assert mc._select_ib_device("tcp", "rdma0", None) == ""
-    assert mc._select_ib_device(" TCP ", "ionic_0", None) == ""
+    assert mooncake_hca.ib_device_filter("tcp", "rdma0", None) == ""
+    assert mooncake_hca.ib_device_filter(" TCP ", "ionic_0", None) == ""
 
 
 def test_mooncake_tcp_forces_transfer_engine_transport(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
+    """Only while the TCP engine initializes: an engine the process builds
+    later with its own transport (a Mooncake store, a rail engine) is not
+    forced to TCP."""
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    mc._configure_mooncake_transport(" TCP ")
-    assert os.environ["MC_FORCE_TCP"] == "true"
+    with mooncake_hca.transfer_engine_env(" TCP "):
+        assert os.environ["MC_FORCE_TCP"] == "true"
+    assert "MC_FORCE_TCP" not in os.environ
+    with mooncake_hca.transfer_engine_env("rdma"):
+        assert "MC_FORCE_TCP" not in os.environ
 
 
 def test_mooncake_rdma_preserves_explicit_device():
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    assert mc._select_ib_device("rdma", "ionic_3", None) == "ionic_3"
+    assert mooncake_hca.ib_device_filter("rdma", "ionic_3", None) == "ionic_3"
 
 
 def test_mooncake_rdma_normalizes_explicit_device_list():
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
     assert (
-        mc._select_ib_device("rdma", " ionic_4, ionic_0,ionic_4 ", None)
+        mooncake_hca.ib_device_filter("rdma", " ionic_4, ionic_0,ionic_4 ", None)
         == "ionic_4,ionic_0"
     )
 
 
-def test_mooncake_rdma_auto_selects_from_physical_gpu(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+def test_mooncake_rdma_auto_selects_from_gpu_pci_address(monkeypatch):
+    monkeypatch.setattr(
+        mooncake_hca, "auto_select_ib_device", lambda bdf: f"auto-{bdf}"
     )
-    monkeypatch.setattr(mc, "_auto_select_ib_device", lambda idx: f"auto{idx}")
-    assert mc._select_ib_device("rdma", "", 5) == "auto5"
+    assert (
+        mooncake_hca.ib_device_filter("rdma", "", "0000:85:00.0") == "auto-0000:85:00.0"
+    )
 
 
 def test_mooncake_rdma_registers_all_alternate_hcas_for_upper_rail_gpu(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    monkeypatch.setattr(
+        mooncake_hca, "auto_select_ib_device", {"0000:85:00.0": "ionic_4"}.__getitem__
     )
-    monkeypatch.setattr(mc, "_auto_select_ib_device", lambda idx: f"ionic_{idx}")
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda _device: True)
+    monkeypatch.setattr(mooncake_hca, "numbered_ib_device", lambda idx: f"ionic_{idx}")
+    monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda _device: True)
 
-    assert mc._select_ib_devices(
+    assert mooncake_hca.select_ib_devices(
         "rdma",
         "",
-        4,
+        "0000:85:00.0",
         enable_alternate_hca=True,
         hca_count=8,
     ) == [
@@ -935,16 +918,16 @@ def test_mooncake_rdma_registers_all_alternate_hcas_for_upper_rail_gpu(monkeypat
 
 
 def test_mooncake_rdma_registers_all_alternate_hcas_for_lower_rail_gpu(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    monkeypatch.setattr(
+        mooncake_hca, "auto_select_ib_device", {"0000:75:00.0": "ionic_3"}.__getitem__
     )
-    monkeypatch.setattr(mc, "_auto_select_ib_device", lambda idx: f"ionic_{idx}")
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda _device: True)
+    monkeypatch.setattr(mooncake_hca, "numbered_ib_device", lambda idx: f"ionic_{idx}")
+    monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda _device: True)
 
-    assert mc._select_ib_devices(
+    assert mooncake_hca.select_ib_devices(
         "rdma",
         "",
-        3,
+        "0000:75:00.0",
         enable_alternate_hca=True,
         hca_count=8,
     ) == [
@@ -957,47 +940,44 @@ def test_mooncake_rdma_registers_all_alternate_hcas_for_lower_rail_gpu(monkeypat
 
 
 def test_mooncake_rdma_skips_missing_alternate_hcas(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    monkeypatch.setattr(mc, "_auto_select_ib_device", lambda idx: f"ionic_{idx}")
     monkeypatch.setattr(
-        mc,
-        "_ib_device_exists",
+        mooncake_hca, "auto_select_ib_device", {"0000:75:00.0": "ionic_3"}.__getitem__
+    )
+    monkeypatch.setattr(mooncake_hca, "numbered_ib_device", lambda idx: f"ionic_{idx}")
+    monkeypatch.setattr(
+        mooncake_hca,
+        "ib_device_exists",
         lambda device: device in {"ionic_3", "ionic_0", "ionic_7"},
     )
 
-    assert mc._select_ib_devices(
+    assert mooncake_hca.select_ib_devices(
         "rdma",
         "",
-        3,
+        "0000:75:00.0",
         enable_alternate_hca=True,
         hca_count=8,
     ) == ["ionic_3", "ionic_0", "ionic_7"]
 
 
 def test_mooncake_rdma_rejects_nonpositive_hca_count(monkeypatch):
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    monkeypatch.setattr(
+        mooncake_hca, "auto_select_ib_device", {"0000:85:00.0": "ionic_4"}.__getitem__
     )
-    monkeypatch.setattr(mc, "_auto_select_ib_device", lambda idx: f"ionic_{idx}")
+    monkeypatch.setattr(mooncake_hca, "numbered_ib_device", lambda idx: f"ionic_{idx}")
 
     with pytest.raises(ValueError, match="ib_hca_count"):
-        mc._select_ib_devices(
+        mooncake_hca.select_ib_devices(
             "rdma",
             "",
-            4,
+            "0000:85:00.0",
             enable_alternate_hca=True,
             hca_count=0,
         )
 
 
-def test_mooncake_rdma_requires_gpu_index_without_explicit_device():
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    with pytest.raises(ValueError, match="physical GPU index"):
-        mc._select_ib_device("rdma", "", None)
+def test_mooncake_rdma_requires_gpu_address_without_explicit_device():
+    with pytest.raises(ValueError, match="GPU's PCI address"):
+        mooncake_hca.ib_device_filter("rdma", "", None)
 
 
 # ---------------------------------------------------------------------------
@@ -1647,17 +1627,7 @@ def _fake_batch(req_ids, meta, *, pp_completion_ack=False):
 
 
 def _pp_engine_core_cls():
-    # The aiter stubs above shadow the real package; fill in the submodules the
-    # engine-core import chain reaches for.
-    for name, attrs in (
-        ("aiter.dist.shm_broadcast", ("MessageQueue",)),
-        ("aiter.ops.communication", ("set_custom_all_reduce",)),
-    ):
-        if name not in sys.modules:
-            mod = types.ModuleType(name)
-            for attr in attrs:
-                setattr(mod, attr, MagicMock())
-            sys.modules[name] = mod
+    # Against the test's AITER stand-ins (`_aiter_stand_ins`).
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
     return PPEngineCoreProc
@@ -1671,6 +1641,7 @@ def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=True,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
@@ -1916,6 +1887,7 @@ def _head_for_batch(batch, *, dynamic_chunking_active=False):
         _defer_prefix_hash=False,
         pp_size=2,
         pp_max_inflight=2,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=False,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
@@ -2474,7 +2446,9 @@ def test_matched_rails_reject_invalid_transport_configuration(
 ):
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda name: name.startswith("ionic_"))
+    monkeypatch.setattr(
+        mooncake_hca, "ib_device_exists", lambda name: name.startswith("ionic_")
+    )
     with pytest.raises(ValueError, match=message):
         mc._validate_matched_rails(protocol, devices, rails)
 
@@ -2484,7 +2458,7 @@ def test_matched_rails_disabled_preserves_tcp_and_multi_hca(monkeypatch):
 
     mc._validate_matched_rails("tcp", [], [])
     mc._validate_matched_rails("rdma", ["ionic_0", "ionic_1"], [])
-    monkeypatch.setattr(mc, "_ib_device_exists", lambda _: True)
+    monkeypatch.setattr(mooncake_hca, "ib_device_exists", lambda _: True)
     mc._validate_matched_rails("rdma", ["ionic_2"], ["ionic_2", "ionic_6"])
 
 
@@ -2492,7 +2466,7 @@ def test_matched_rails_disabled_preserves_tcp_and_multi_hca(monkeypatch):
 def matched_rail_sysfs(tmp_path, monkeypatch):
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
-    monkeypatch.setattr(mc, "_IB_SYSFS_ROOT", tmp_path)
+    monkeypatch.setattr(mooncake_hca, "IB_SYSFS_ROOT", tmp_path)
 
     def add(name, *states):
         device = tmp_path / name
@@ -2556,7 +2530,7 @@ def test_matched_rails_auto_rejects_missing_primary(matched_rail_sysfs):
 
 def test_matched_rails_auto_reports_hidden_sysfs(matched_rail_sysfs, tmp_path):
     mc, _ = matched_rail_sysfs
-    mc._IB_SYSFS_ROOT = tmp_path / "not-mounted"
+    mooncake_hca.IB_SYSFS_ROOT = tmp_path / "not-mounted"
     with pytest.raises(ValueError, match="Cannot discover RDMA HCAs"):
         mc._resolve_matched_rails("rdma", ["ionic_2"], "auto")
 
@@ -2599,7 +2573,7 @@ def test_matched_rails_explicit_list_and_unset_do_not_discover(matched_rail_sysf
     assert mc._resolve_matched_rails(
         "rdma", ["ionic_2"], " ionic_6, ionic_2,ionic_6, "
     ) == ["ionic_6", "ionic_2"]
-    mc._IB_SYSFS_ROOT = mc._IB_SYSFS_ROOT / "not-mounted"
+    mooncake_hca.IB_SYSFS_ROOT = mooncake_hca.IB_SYSFS_ROOT / "not-mounted"
     assert mc._resolve_matched_rails("tcp", [], " ") == []
     assert mc._resolve_matched_rails("rdma", ["ionic_2", "ionic_6"], "") == []
 
