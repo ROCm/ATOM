@@ -260,9 +260,12 @@ internal load balancer picks the rank and the producer reports it
 relays. The pool must sit on one node: vLLM's READ consumer handshakes every
 prefill rank at `remote_host` with global-rank ports, so metadata with
 `remote_dp_size_local` below `remote_dp_size` (a pool spanning nodes, or
-per-rank external-LB servers) fails with `invalid_moriio_metadata`, and later
-requests to that prefill fail with `unsupported_pd_topology` before dispatch
-(the rejected prefill already holds its blocks until READ's abort timeout).
+per-rank external-LB servers) fails with `invalid_moriio_metadata`. That
+rejection, a producer that reports no `remote_dp_size_local`, and a reported
+TP/DP size other than the prefill's declared peer are fixed by the prefill's
+deployment, so later requests to that prefill fail with
+`unsupported_pd_topology` before dispatch (the rejected prefill already holds
+its blocks until READ's abort timeout).
 `remote_dp_size_local` 0 is vLLM's unset value and means `remote_dp_size`
 (one node), so it is accepted. P and D TP
 sizes may differ when one is a multiple of the other (P DEP4 -> D TP8,
