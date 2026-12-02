@@ -73,12 +73,12 @@ if _MORIIO_AVAILABLE:
 
 logger = logging.getLogger("atom")
 
-# Bytes the verify digests widen to int64 at a time. A multiple of the weight
-# period, so every slice of a row starts its weights at 1 and they are one
-# cached tensor. The digests' memory is bounded by this, not by the request:
-# a whole-request widening (8 bytes a byte, and as many weights) ran a C192
-# decode rank out of memory.
-_DIGEST_CHUNK = 65521 * 64  # ~4 MB a slice, 32 MB once widened
+# Bytes the verify digests widen to int64 at a time. The digests' memory is
+# bounded by this, not by the request: a whole-request widening (8 bytes a
+# byte, and as many weights) ran a C192 decode rank out of memory.
+_DIGEST_CHUNK = 1 << 22  # 4 MiB a slice, 32 MiB once widened
+# A device's weights, `position % 65521 + 1` from position 0, one period past a
+# slice: a slice starting anywhere reads its weights as a window of them.
 _DIGEST_WEIGHTS: dict[Any, Any] = {}
 
 
@@ -92,24 +92,17 @@ def _weighted_sum(flat: Any, offset: int = 0) -> Any:
     device = flat.device
     base = _DIGEST_WEIGHTS.get(device)
     if base is None:
-        base = torch.arange(_DIGEST_CHUNK, dtype=torch.int64, device=device) % 65521 + 1
+        base = (
+            torch.arange(_DIGEST_CHUNK + 65520, dtype=torch.int64, device=device)
+            % 65521
+            + 1
+        )
         _DIGEST_WEIGHTS[device] = base
     total = torch.zeros((), dtype=torch.int64, device=device)
-    n = flat.numel()
-    for lo in range(0, n, _DIGEST_CHUNK):
+    for lo in range(0, flat.numel(), _DIGEST_CHUNK):
         part = flat[lo : lo + _DIGEST_CHUNK]
-        start = offset + lo
-        if start % 65521 == 0:
-            weights = base[: part.numel()]
-        else:
-            weights = (
-                torch.arange(
-                    start, start + part.numel(), dtype=torch.int64, device=device
-                )
-                % 65521
-                + 1
-            )
-        total += torch.sum(part.to(torch.int64) * weights)
+        start = (offset + lo) % 65521
+        total += torch.sum(part.to(torch.int64) * base[start : start + part.numel()])
     return total
 
 

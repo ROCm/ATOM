@@ -26,10 +26,14 @@ def conn_mod():
         yield load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
 
 
+# Not a multiple of the weight period (65521), so slices start anywhere in it.
+SLICE = 50_000
+
+
 @pytest.fixture
 def small_slices(conn_mod, monkeypatch):
-    """Slices of one weight period (65521 B), so a few rows span several."""
-    monkeypatch.setattr(conn_mod, "_DIGEST_CHUNK", 65521)
+    """Small slices, so a few rows span several."""
+    monkeypatch.setattr(conn_mod, "_DIGEST_CHUNK", SLICE)
     monkeypatch.setattr(conn_mod, "_DIGEST_WEIGHTS", {})
     seen = []
     real = conn_mod._weighted_sum
@@ -109,7 +113,7 @@ def test_the_int64_widening_is_one_slice_at_a_time(conn_mod, small_slices, monke
 
     monkeypatch.setattr(torch, "sum", spy_sum)
     assert int(conn_mod._weighted_sum(row)) == want
-    assert max(widened) <= 65521 and len(widened) == 6
+    assert max(widened) <= SLICE and len(widened) == -(-row.numel() // SLICE)
 
 
 @pytest.mark.parametrize("row_shape", [(1000,), (3, 5000), (40000,), (70000,)])
@@ -122,7 +126,7 @@ def test_a_selection_digests_as_the_selected_rows_did(
     got = int(conn_mod._select_sum(view, ids))
     assert got == ref_byte_digests([view.index_select(0, ids)])[0]
     row_bytes = view[0].numel() * view.element_size()
-    assert max(small_slices) <= max(65521, row_bytes)
+    assert max(small_slices) <= max(SLICE, row_bytes)
     assert int(conn_mod._select_sum(view, ids[:0])) == 0
 
 
@@ -169,7 +173,7 @@ def test_mla_token_rows_digest_as_before(conn_mod, small_slices):
         block_size=64,
     )
     rows = conn._verify_rows_for(BLOCKS, is_mla=True)
-    assert rows.numel() * 576 > 4 * 65521  # several slices
+    assert rows.numel() * 576 > 4 * SLICE  # several slices
     assert conn._verify_digest(rows) == ref_verify_digest(conn, rows)
 
 
