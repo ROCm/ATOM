@@ -98,7 +98,10 @@ class AtomEngineServicer(object):
     def Generate(self, request, context):
         """Streaming: chunks of the ids made since the last chunk (one per engine step
         while the client keeps up), then a complete. Not streaming: one complete per
-        sibling. An error, when there is one, is the last message.
+        sibling. An error, when there is one, is the last message. A prefill asked for
+        an early handoff (kv_transfer_params.early_handoff) answers twice, streaming or
+        not: a chunk with its handoff (kv_transfer_params_json) once the prefill is
+        dispatched, then its complete, or an error, when the prefill ends.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

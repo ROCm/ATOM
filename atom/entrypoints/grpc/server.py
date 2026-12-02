@@ -41,7 +41,7 @@ from atom.entrypoints.openai.serving_chat import (
     validate_chat_tools,
 )
 from atom.entrypoints.openai.streaming_dispatch import call_soon_unless_closed
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import PD_EARLY_SCHEDULED_KEY, RequestOutput
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.structured_output.validation import (
@@ -60,8 +60,10 @@ SAMPLING_FIELDS = frames.SAMPLING_FIELDS
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
-# Its prefill answers twice, at dispatch and when done, which Generate does not carry.
-EARLY_HANDOFF = "kv_transfer_params.early_handoff (P/D) is not served over gRPC"
+# An early-handoff prefill that ended without handing its KV off, after its handoff
+# was answered: the 502 the HTTP P/D router answers a failed prefill with.
+EARLY_PREFILL_FAILED = "P/D early handoff: the prefill ended without a handoff ({})"
+EARLY_RANK_UNKNOWN = "P/D early handoff: DP rank unknown at dispatch"
 ABORTED = "aborted by an Abort for its request_id"
 # The engine calls key their state by request_id, which HTTP makes itself.
 REQUEST_ID_REQUIRED = "request_id is required"
@@ -195,6 +197,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 )
                 async with contextlib.aclosing(generation):
                     outputs = [output async for output in generation]
+                if outputs[0].get("_early_prefill") is not None:
+                    await self._early_prefill(context, request, outputs[0])
+                    return
             for output in outputs:
                 raise_for_structured_error(output["finish_reason"])  # HTTP chat's 500
             for index, output in enumerate(outputs):
@@ -202,6 +207,29 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         except Exception as error:  # noqa: BLE001 - answered as `_completions` does
             refusal = pb.GenerateResponse(error=_refusal(error, "Generate"))
             await self._write(context, request, refusal)
+
+    async def _early_prefill(self, context, request, output: dict) -> None:
+        """An early-handoff prefill's two answers: its handoff now, as a chunk, and its
+        complete when the prefill ends. A call that ends first aborts the prefill."""
+        early = output["_early_prefill"]
+        try:
+            handoff = pb.GenerateStreamChunk(
+                prompt_tokens=output["num_tokens_input"],
+                kv_transfer_params_json=json.dumps(
+                    output["kv_transfer_output_meta_info"]
+                ),
+            )
+            await self._write(context, request, pb.GenerateResponse(chunk=handoff))
+            done = await asyncio.shield(early.task)
+        except BaseException:
+            early.abort()  # the router left, or its decode failed: nobody reads it
+            raise
+        if not done["ok"]:
+            reason = EARLY_PREFILL_FAILED.format(done["finish_reason"])
+            raise HTTPException(status_code=502, detail=reason)
+        ended = {**output, "finish_reason": done["finish_reason"]}
+        ended["kv_transfer_output_meta_info"] = None  # the chunk carried it
+        await self._write(context, request, _complete(ended))
 
     async def _stream(self, context, request, prompt, params, engine_args) -> None:
         """A streamed Generate: HTTP's stream setup and collector, which merges the
@@ -266,8 +294,6 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         Generate and the Session both admit their requests' sampling here."""
         api = self.api
         api._validate_kv_transfer_params(kv_transfer_params)
-        if kv_transfer_params and kv_transfer_params.get("early_handoff"):
-            raise ValueError(EARLY_HANDOFF)
         completion = CompletionRequest(ignore_eos=ignore_eos, **sampling)
         return api.request_sampling_params(completion)
 
@@ -400,8 +426,19 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         if prompt is None:
             raise ValueError("prompt_token_ids is required")
         buffer = self.steps.callback(session.put, session.flush)
+        # A prefill asked for an early handoff runs as HTTP runs it: as a chunked
+        # transfer whose handoff this answers before the prefill ends.
+        early_params = api._early_handoff_params(kv_transfer_params)
+        handoff = None
+        if early_params is not None:
+            kv_transfer_params = early_params
+            handoff = _EarlyHandoff(api, early_params["transfer_id"])
 
         def stream_callback(output: RequestOutput) -> None:
+            if handoff is not None:
+                output = handoff.read(output)
+                if output is None:
+                    return
             # Timed as the engine delivers it, as Generate times its outputs.
             buffer((output, time.time()))
 
@@ -431,6 +468,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             return
         submission.seq = seq
         api._validate_sequence_context_length(seq, params)
+        if handoff is not None:
+            handoff.seq = seq  # read once the engine reports it scheduled
         try:
             await api._submit_engine_requests([seq])
         except asyncio.CancelledError:
@@ -441,6 +480,16 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             api.cleanup_stream(seq.id, aborted=True)
             raise
         session.started(submission)
+        if handoff is None:
+            return
+        if seq.pd_routed_dp_rank is None:
+            # Admitted where the rank is not reported: no decode could find this
+            # source. Ended like an aborted request, as HTTP fails it closed.
+            api.cleanup_stream(seq.id, aborted=True)
+            logger.error("Session seq %d: %s", seq.id, EARLY_RANK_UNKNOWN)
+        elif not handoff.at_schedule:
+            session.put((handoff.answer(), time.time()))
+            session.flush()
 
     async def _write(self, context, request, response) -> None:
         kind = "stream_chunk" if response.HasField("chunk") else "response"
@@ -491,13 +540,44 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
 
     async def GetServerInfo(self, request, context):
         kv_transfer_info = self.api.kv_transfer_info_body()
-        kv_transfer_info.pop("early_handoff", None)  # `EARLY_HANDOFF`
         return pb.GetServerInfoResponse(
             protocol_version=pb.PROTOCOL_VERSION_CURRENT,
             kv_transfer_info_json=json.dumps(kv_transfer_info),
             server_info_json=json.dumps(self.api.server_info_body()),
             kv_event_sources_json=json.dumps(self.api.engine.core_mgr.kv_event_sources),
         )
+
+
+class _EarlyHandoff:
+    """A Session prefill asked for an early handoff: its handoff, answered once on the
+    request's stream before its ids, at dispatch or when the engine schedules it
+    (ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE), as line 1 of its HTTP answer."""
+
+    def __init__(self, api: ModuleType, transfer_id: str):
+        self.api = api
+        self.transfer_id = transfer_id
+        self.at_schedule = bool(api.envs.ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE)
+        self.seq: Sequence | None = None
+        self.answered = False
+
+    def answer(self) -> RequestOutput:
+        self.answered = True
+        params = self.api._early_handoff_answer(
+            self.transfer_id, int(self.seq.pd_routed_dp_rank)
+        )
+        return RequestOutput(self.seq.id, [], False, kv_transfer_params_output=params)
+
+    def read(self, output: RequestOutput) -> RequestOutput | None:
+        """`output` for the stream: the engine's scheduled notice becomes the handoff
+        when that is what answers it, and is dropped otherwise."""
+        notice = output.kv_transfer_params_output or {}
+        if output.finished or not notice.get(PD_EARLY_SCHEDULED_KEY):
+            return output
+        if not self.at_schedule or self.answered or self.seq is None:
+            return None
+        if self.seq.pd_routed_dp_rank is None:
+            return None
+        return self.answer()
 
 
 def _optional(message, name: str, default=None):

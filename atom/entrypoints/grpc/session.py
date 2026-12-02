@@ -236,8 +236,9 @@ class Session:
         self.outbox.put_nowait(None)
 
     def flush(self) -> None:
-        """The step's outputs: one StreamBatch of those carrying ids, then a Completions
-        item, or a Rejected one, for each request the step ended."""
+        """The step's outputs: one StreamBatch of those carrying ids or an early
+        handoff, then a Completions item, or a Rejected one, for each request the
+        step ended."""
         pending = self.pending[:]
         self.pending.clear()  # the list `put` appends to
         entries, done = [], []
@@ -255,6 +256,10 @@ class Session:
                 if output.kv_transfer_params_output is not None:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
+            elif not output.finished and output.kv_transfer_params_output is not None:
+                # An early-handoff prefill's handoff: the one entry that carries its
+                # kv_transfer_params before the request ends.
+                entries.append((submission.client_id, output))
             if output.finished:
                 done.append((submission, _completion(submission, output, delivered)))
         if self.open and entries:
