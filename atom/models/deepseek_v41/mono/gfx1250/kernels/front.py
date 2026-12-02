@@ -38,7 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF   # (x8pre)
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, cluster_sync, e8m0_of, inv_pow2, pack4, rsq, to_e4m3
 from atom.models.deepseek_v41.mono.gfx1250.kernels.moe import sched_barrier, union_count
 from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, TGx, rowoff
-from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import X8LS as X8LS_FN, X8RS
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import X8LS as X8LS_FN, X8RS, RSTR
 
 T, H, NG, TG, CL, NE, TOPK = D.T_MAX, D.HID, 6, 8, D.CL, D.EXPERTS, D.TOPK
 
@@ -721,7 +721,7 @@ def router_v2(c, TR):
             for o in range_constexpr(5):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
-                hx.lstore(sm + RS_OFF + (w * 8 + r_) * 4, s)
+                hx.lstore(sm + RS_OFF + (w * RSTR(TR) + r_) * 4, s)
             for j in range_constexpr(3):
                 hx.lstore(sm + XN_OFF + r_ * GL_STR + q[j] * 16, XR[j], align=16)
         hx.bar()
@@ -740,18 +740,18 @@ def router_v2(c, TR):
     # lane l < 16: token l, experts 0..7 in acc[0..7]
     if (l < TR):
         for i in range_constexpr(EPR_):
-            hx.lstore(sm + ((w * EPR_ + i) * 8 + l) * 4, acc[i])
+            hx.lstore(sm + ((w * EPR_ + i) * RSTR(TR) + l) * 4, acc[i])
     hx.bar()
     if t < TR * EPR_:
         r_ = t // EPR_
         e = t % EPR_
         s = F32(0.0)
         for ww in range_constexpr(8):
-            s = s + hx.lload(sm + ((ww * EPR_ + e) * 8 + r_) * 4, F32)
+            s = s + hx.lload(sm + ((ww * EPR_ + e) * RSTR(TR) + r_) * 4, F32)
         if fx.const_expr(SELFN):   # (rnf) the row's rstd (the 8 waves' square sums, the same order as before)
             ss = F32(0.0)
             for ww in range_constexpr(8):
-                ss = ss + hx.lload(sm + RS_OFF + (ww * 8 + r_) * 4, F32)
+                ss = ss + hx.lload(sm + RS_OFF + (ww * RSTR(TR) + r_) * 4, F32)
             s = s * rsq(ss * F32(1.0 / H) + F32(c["norm_eps"]))
         sc = _score(bf(s).to(F32))
         if e0 + e < NE_:   # (the draft's 128 experts: 2 a CTA, the CTAs past them none)

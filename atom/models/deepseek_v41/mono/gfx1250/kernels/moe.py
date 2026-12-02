@@ -38,7 +38,7 @@ from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import moe_plan as MP
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, e8m0_of, handoff, inv_pow2, rsq
-from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import PASSES, X8LS as X8LS_FN
+from atom.models.deepseek_v41.mono.gfx1250.kernels.rows import MRW, PASSES, X8LS as X8LS_FN
 
 H, I, TOPK, NE, CTAS = D.HID, D.MOE_I, D.TOPK, D.EXPERTS, D.CTAS
 UGU, NUG, DNU, NDN = 160, 18, 5, 320
@@ -1140,11 +1140,12 @@ def f0_row(c, r):
     """This CTA's LDS x8 (row 0) = MXFP8 of bf(x1[r] rstd nw) (x8_self's arithmetic, one row)."""
     t, w, l, sm = c["t"], c["w"], c["l"], c["sm"]
     X8LS_ = X8LS_FN(c.get("TR", 6))   # (c2) the codes / rstd past TR rows of x8 (c1: 250720)
+    MR_ = MRW(c.get("TR", 6))         # (c2) part2's row stride (c1: 8)
     NV = [hx.gload(c["nw"] + i64(fx.min(t, I32(159)) * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
     hx.wait_flags(c["pflag"], 160, c["ptag"], w, l, 13, backoff=True)
     hx.bar()
     if w == 0:
-        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * 8 + r) * 32 + 25) * 4, F32) for k in range(5)]
+        pv = [hx.gload(c["part2"] + i64(((l + 32 * k) * MR_ + r) * 32 + 25) * 4, F32) for k in range(5)]
         s = F32(0.0)
         for k in range_constexpr(5):
             s = s + pv[k]

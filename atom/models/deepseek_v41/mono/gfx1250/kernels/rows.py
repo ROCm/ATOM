@@ -33,6 +33,12 @@ def X8LS(TR):
     return 220000 + max(TR, 6) * 5120   # (a draft launch has TR = 5 rows: the c1 layout, 250720)
 
 
+def RSTR(TR):
+    """Row stride of the router's LDS scratch (per-wave square sums, per-(wave, expert) partial dots): 8 up to 8 rows, else 16
+    (a stride of 8 let rows 8.. overwrite the next wave's / expert's rows 0..)."""
+    return 8 if TR <= 8 else 16
+
+
 def X8RS(TR):
     """Offset of the x8_self row rstd words ([TR] f32) from X8LS(TR): past the TR x 160 code bytes of the rows (c1 and up to 6
     rows: 1024, as before). With the rstd at a fixed 1024, the codes of rows 6.. wrote over it (row 6's bytes 960..1119) while
