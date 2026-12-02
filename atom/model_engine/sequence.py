@@ -327,6 +327,11 @@ class Sequence:
         self.prefill_gpu_chunks = 0
         self.prefill_gpu_complete = False
         self.num_rejected = 0
+        # The speculative steps this request verified, and the drafts offered
+        # and accepted across them (written out by `ATOM_REQUEST_LOG`).
+        self.spec_steps = 0
+        self.spec_drafted = 0
+        self.spec_accepted = 0
         self.num_cached_tokens = 0
         # The prefill forward scheduled last, where it backed off below the
         # point it resumed at (`BlockManager.replay_start`); None when it did
@@ -527,6 +532,10 @@ class Sequence:
         # statistics fields
         self.arrive_time = 0.0
         self.first_token_time = 0.0
+        # P/D consumer (`ATOM_REQUEST_LOG`): when it began waiting for its remote
+        # KV, and when the scheduler found that KV arrived (time.time()).
+        self.pd_park_time = 0.0
+        self.pd_kv_ready_time = 0.0
         self.leave_time = 0.0
         self.leave_reason = ""
 

@@ -12,6 +12,20 @@
 >   only once per boot ([Host preparation](#host-preparation-all-four-trays)). The runs that broke that rule took trays
 >   down with fatal errors.
 >
+> **12-02 (E17-05..08), c192:**
+> - R11b (full 2x613 window) gave interactivity 52.6 and 443 tok/s/GPU (12-01's R5b: 48.2 / 424).
+> - Two c192 defaults were added after it: `P_TRANSFER_SLOTS=0` (#883; D's KV wait 0.43 -> 0.16 s) and a 96K
+>   DSpark draft window (#878).
+> - **With both, the full 2x613 window (R11d): interactivity 58.5 and 530 tok/s/GPU** (+11.2% / +19.6% vs R11b).
+>   - TTFT p50 1.30 -> 1.02 s; TPOT p90 23.5 -> 19.4 ms; D's KV wait p50 ~430 -> ~171 ms.
+>   - Draft acceptance past 128K 0.05-0.19 -> 0.33-0.41; late-window D ITL 20.3 -> 14.0 ms.
+>   - Compare full windows only: a 1x613 run covers only the early window and overstates c192.
+> - Code: ATOM `zejun/k3-455-dev-1201` @ `1785cd1` (this recipe's code plus an inert IOD hook).
+> - aiter `zejun/k3-455-dev-1201-heads-mla` @ `e5ea5d2af`: `k3-455-dev` 82eec1930 + ROCm/aiter#7345 (megakernel,
+>   off) + #8880 + LM / DSpark draft head BF16 tuning rows + an empty-row GEMM fix + q7/q8 MLA objects (off:
+>   `AITER_MLA_PS1_PACK_ROWS=0`). None of these is on aiter `k3-455-dev` yet.
+> - P ran `ATOM_MORIIO_WRITE_THREAD=1`, now the c192 default (`P_WRITE_THREAD`).
+>
 > **12-01 (E17-05..08): first numbers with the MLPerf Endpoints v1.0 method** ([What it reproduces](#what-it-reproduces)).
 > Three settings, all already in `k3-455-dev`, are now in the script:
 > - P: `"state_transfer_slots": 128` (#632). A finished prefill parks its KDA state in a transfer slot, so P's 256 live
@@ -197,9 +211,26 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_SEQS  max-num-seqs per D DP rank (default 80 at c1024, else 64; 96 ran D out of KV at c1024, LLM-Booster #864)
 #   D_GMU   D's --gpu-memory-utilization (default 0.93)
 #   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
-#   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 128, #632; 0 = off)
+#   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 0 at c192, else 128, #632; 0 = off). At c192 the
+#              staging cost ~0.3 s of TTFT (LLM-Booster #883): a finished prefill's KDA state is copied into its
+#              transfer slot at the next step of each PP stage, and the push waits for the last stage
+#   P_WRITE_THREAD  ATOM_MORIIO_WRITE_THREAD on P (default 1 at c192, else 0): serve each push from its own thread
+#              as soon as it is asked for, not at the stage's next step. Every 12-02 c192 run had it; the 64-way
+#              probe showed no draft-KV race on K3 (KV-ready is recorded after the draft's context rows)
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
-#              draft with exact-match acceptance (default 1 at c192, else 0; P, a producer, ignores it)
+#              draft with exact-match acceptance (default 1 at c192, else 0; c512 / c1024 are LLM-Booster #874;
+#              P, a producer, ignores it)
+#   D_MEGAKERNEL  1: aiter's decode megakernel on D (AITER_MEGAKERNEL=1, ROCm/aiter#7345; LLM-Booster #865). Steps
+#              with a receive bound up to 2048 tokens (256 per rank at EP8) run dispatch, both GEMMs and combine in
+#              one launch. Default 0. Needs an aiter with #7345, and no kernel running beside it: A/B it with
+#              ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0, which moves the shared expert off its side stream
+#   D_DRAFT_WINDOW  ATOM_DSPARK_DRAFT_WINDOW on D: the DSpark draft attends the newest N context tokens (default
+#              98304 at c192, else 0 = all). Past ~120K the draft's acceptance collapses (0.19 at 128-136K, 0.05 past
+#              176K; LLM-Booster #878); 96K keeps it at ~0.41
+#   D_REQ_LOG   a path prefix on D: ATOM_REQUEST_LOG, one JSON line per finished request: context length,
+#              speculative acceptance (LLM-Booster #878) and its timeline, including the wait for its KV
+#              (#883). With ATOM_MORIIO_TRANSFER_STATS=1 on both ends, the connectors log each push's
+#              queue / wait / write time (P) and each receive's gate / report / pickup time (D). Default off
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
@@ -286,7 +317,12 @@ P)
   # A finished prefill parks its KDA state in one of these transfer slots until D takes it (#632, ROCm/ATOM#3571),
   # instead of holding one of the 256 live slots: at c1024 the live slots were >= 90% full of requests waiting for D.
   # Each slot costs ~50 MB per stage; 128 took 3% of P's KV blocks.
-  XS=""; [ "${P_TRANSFER_SLOTS:-128}" -gt 0 ] && XS=', "state_transfer_slots": '${P_TRANSFER_SLOTS:-128}
+  # c192: off. The staging copy rides the next step through each PP stage, ~0.35 s before the last stage can push
+  # (#883), and at c192 P's live slots stay far from full (9 running + 5 awaiting hand-off on average).
+  XSLOTS=${P_TRANSFER_SLOTS:-$([ "$POINT" = c192 ] && echo 0 || echo 128)}
+  XS=""; [ "$XSLOTS" -gt 0 ] && XS=', "state_transfer_slots": '$XSLOTS
+  # c192: pushes go out from their own thread once asked for and ready, not at each PP stage's next step (#883).
+  [ "${P_WRITE_THREAD:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_MORIIO_WRITE_THREAD=1
   KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301'$XS'}'
   cd /tmp   # from /app, the image's aiter checkout would shadow the aiter package
   # PP runs eager (PP requires --enforce-eager)
@@ -309,6 +345,10 @@ D)
   # At temperature 1.0 a greedy draft is accepted only when the target samples its argmax; lossless sampling draws the
   # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
   [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
+  [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
+  [ -n "${D_REQ_LOG:-}" ] && export ATOM_REQUEST_LOG=$D_REQ_LOG
+  # The draft was verified only up to ~115K of context; past ~120K its acceptance collapses (#878).
+  export ATOM_DSPARK_DRAFT_WINDOW=${D_DRAFT_WINDOW:-$([ "$POINT" = c192 ] && echo 98304 || echo 0)}
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
@@ -497,9 +537,12 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D max-num-seqs per DP rank | 80 | 64 | 64 |
 | D `--gpu-memory-utilization` | 0.93 | 0.93 | 0.93 |
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
-| P KDA transfer slots (`state_transfer_slots`) | 128 | 128 | 128 |
+| P KDA transfer slots (`state_transfer_slots`, `P_TRANSFER_SLOTS`) | 128 | 128 | 0 (#883) |
+| P MoRIIO write thread (`ATOM_MORIIO_WRITE_THREAD`, `P_WRITE_THREAD`) | off | off | on (#883) |
+| D DSpark draft window (`ATOM_DSPARK_DRAFT_WINDOW`, `D_DRAFT_WINDOW`) | 0 (all) | 0 (all) | 98304 (#878) |
 | DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
-| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (to test) | off (to test) | on |
+| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (#874) | off (#874) | on |
+| D decode megakernel (`AITER_MEGAKERNEL`, `D_MEGAKERNEL`; needs aiter#7345) | off | off | off (A/B) |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
 | P checkpoint store | 1600 images per stage | same | same |
 | P kernel switches (`AITER_SITUV2_A4W4`, `AITER_FLYDSL_STAGE2_FP8`) | on | on | on |

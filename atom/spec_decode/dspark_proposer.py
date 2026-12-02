@@ -18,7 +18,10 @@ from atom.spec_decode.drafter import (
 from atom.spec_decode.dspark_lossless import DSparkLossless
 from atom.spec_decode.dspark_verify import VerifyScheduler
 from atom.utils import envs
-from atom.utils.block_convert import kv_indices_generate_triton
+from atom.utils.block_convert import (
+    kv_indices_generate_triton,
+    kv_indices_generate_window_triton,
+)
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context
 
@@ -80,6 +83,14 @@ class DSparkProposer(Drafter):
         # unset.
         self.dcp_world_size = get_dcp_world_size()
         self.dcp_rank = get_dcp_rank()
+        # Context tokens a paged draft block reads (newest first); 0 = all.
+        self._draft_window = max(0, envs.ATOM_DSPARK_DRAFT_WINDOW)
+        self._draft_window_csr = None  # whether the draft's decode reads CSR
+        if self._draft_window:
+            logger.info(
+                "DSpark: the draft block attends the newest %d context tokens",
+                self._draft_window,
+            )
         if self._with_draft:
             self._init_draft_block_buffers()
 
@@ -282,6 +293,8 @@ class DSparkProposer(Drafter):
             # way builds what it reads in `prepare_paged_block`.
             self._blk_last_page_lens = torch.ones(max_bs, **i32)
             self._blk_kv_indptr = torch.zeros(max_bs + 1, **i32)
+            # ATOM_DSPARK_DRAFT_WINDOW: each row's first context token read.
+            self._blk_ctx_first = torch.zeros(max_bs, **i32)
             # Holds the pad tail's own first page ids while it borrows block 0
             # -- see `_build_paged_block_metadata`.
             self._blk_saved_page0 = torch.zeros(max_bs, **i32)
@@ -1083,6 +1096,32 @@ class DSparkProposer(Drafter):
         # row's `_paged_pad_ctx_len` is at most one entry, so it is already
         # within the bound.
         ctx_lens.clamp_(max=block_tables.shape[1] * block_size)
+        # ATOM_DSPARK_DRAFT_WINDOW: read only each row's newest `window` tokens
+        # (the block rows are the newest). With rope, q.k depends only on the
+        # distance, so this keeps a long context's distances in the range the
+        # draft accepts well. Positions and slots are untouched; under DCP a
+        # row's tokens are strided over the ranks, so it stays off there.
+        window = self._draft_window
+        if window > 0 and self._draft_window_csr is None:
+            # Only the CSR decode reads what kv_indptr / kv_indices name; the
+            # Triton and kv_shuffled ones walk [0, context_lens) of the block
+            # table, so a window there would read the OLDEST tokens.
+            impl = self.model.layers[0].self_attn.mla_attn.impl
+            self._draft_window_csr = not (
+                getattr(impl, "use_triton_mla", False)
+                or getattr(impl, "kv_shuffled", False)
+            )
+            if not self._draft_window_csr:
+                logger.warning(
+                    "ATOM_DSPARK_DRAFT_WINDOW=%d ignored: the draft's MLA decode "
+                    "does not read the CSR indices",
+                    window,
+                )
+        first = None
+        if window > 0 and self._draft_window_csr and not self._draft_is_dcp_sharded:
+            first = self._blk_ctx_first[:running_bs]
+            torch.clamp(ctx_lens - window, min=0, out=first)
+            ctx_lens.sub_(first)
         kv_indptr = self._blk_kv_indptr[: running_bs + 1]
         # kv_indptr[0] stays 0 (zero-init, never written). cumsum promotes
         # integers to int64, so land it through copy_ rather than out=.
@@ -1116,13 +1155,23 @@ class DSparkProposer(Drafter):
             saved_page0.copy_(borrowed)
             borrowed.zero_()
         try:
-            kv_indices_generate_triton(
-                block_tables,
-                self._blk_kv_indices,
-                kv_indptr,
-                block_size,
-                index_max_k,
-            )
+            if first is None:
+                kv_indices_generate_triton(
+                    block_tables,
+                    self._blk_kv_indices,
+                    kv_indptr,
+                    block_size,
+                    index_max_k,
+                )
+            else:
+                kv_indices_generate_window_triton(
+                    block_tables,
+                    self._blk_kv_indices,
+                    kv_indptr,
+                    first,
+                    block_size,
+                    index_max_k,
+                )
         finally:
             if n_pad:
                 block_tables[scheduled_bs:, 0].copy_(saved_page0)
