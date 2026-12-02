@@ -372,8 +372,9 @@ def test_a_preempted_request_that_has_produced_tokens_finishes_while_admission_i
     engine = _engine(sched)
     _wait(engine)
     new = _new_seq()
-    sched.add(new)  # arrives behind it
-    sched.waiting.appendleft(new)  # and, as the worst case, in front of it
+    sched.add(new)
+    sched.waiting.remove(new)
+    sched.waiting.appendleft(new)  # as the worst case, in front of it
 
     assert not engine.is_drained(), "the preempted request still has to finish"
     _, active = sched.schedule()
