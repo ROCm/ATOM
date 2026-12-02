@@ -724,8 +724,9 @@ def test_grpc_port_refuses_a_tokenizer_with_named_chat_templates(monkeypatch, ca
     assert "(default, tool_use); pick one with --chat-template" in error
 
 
-def _listen(serve, monkeypatch, engine):
-    """`engine` behind a listening gRPC server: its stop and a channel to it."""
+def _listen(serve, monkeypatch, engine, options=None):
+    """`engine` behind a listening gRPC server: its stop and a channel to it, opened
+    with `options`."""
     serve(engine)  # api_server's engine; start_grpc_server makes its own servicer
     engine.core_mgr._flush_stream_batch_fn = api_server.flush_stream_batch  # main's
     engine.flush = lambda: engine.core_mgr._flush_stream_batch_fn()
@@ -735,7 +736,7 @@ def _listen(serve, monkeypatch, engine):
     monkeypatch.setattr(grpc_server.Sequence, "counter", grpc_server.Sequence.counter)
     args = Namespace(host="127.0.0.1", grpc_port=port, model="m")
     stop = grpc_server.start_grpc_server(api_server, args)
-    return stop, grpc.insecure_channel(f"127.0.0.1:{port}")
+    return stop, grpc.insecure_channel(f"127.0.0.1:{port}", options=options)
 
 
 def test_a_generate_past_4_mib_is_admitted(serve, monkeypatch):
@@ -815,6 +816,33 @@ def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve, monkeyp
         channel.close()
         stop()
     assert engine.aborted == [1] and engine.io_processor.requests == {}
+
+
+def test_a_quiet_call_outlives_a_client_s_keepalive_pings(serve, monkeypatch):
+    # atomesh's client pings every 30 s, also while its calls carry no data (a
+    # Session's requests waiting on a long prefill). gRPC core's server defaults
+    # answer the third such ping with GOAWAY too_many_pings, ending every call on
+    # the connection. Here: a ping a second, five of them on a quiet call.
+    engine = FakeEngine([([5], None)])  # the seq runs on after its first step
+    pings = [
+        ("grpc.keepalive_time_ms", 1000),
+        ("grpc.keepalive_permit_without_calls", 1),
+        ("grpc.http2.max_pings_without_data", 0),
+    ]
+    stop, channel = _listen(serve, monkeypatch, engine, options=pings)
+    stub = pb_grpc.AtomEngineStub(channel)
+    request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
+    try:
+        streaming = stub.Generate(request, timeout=30)
+        assert list(next(streaming).chunk.token_ids) == [5]
+        time.sleep(5.5)
+        engine.step([6], "eos")
+        rest = list(streaming)
+        assert rest[-1].complete.finish_reason == "eos"
+    finally:
+        channel.close()
+        stop()
+    assert engine.io_processor.requests == {}
 
 
 def test_model_info_leaves_an_absent_chat_template_unset(serve, monkeypatch):
