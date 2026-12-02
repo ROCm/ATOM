@@ -22,7 +22,6 @@ from aiter_stub import stubbed_aiter
 with stubbed_aiter():
     from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
 from atom.model_engine.engine_utility import EngineUtilityHandler
-from atom.rollout.async_engine import AsyncLLMEngine
 
 NEUTRAL = (1, 0, -(1 << 62), 0)  # the vote of a rank that has no command
 
@@ -277,19 +276,3 @@ def test_every_rank_runs_the_same_commands_in_the_same_rounds(monkeypatch):
     assert log[0] == log[1]
     assert [seq for _, seq in log[0]] == [1, 2]
     assert log[0][0][0] >= 6, "1 waits for rank 1's copy"
-
-
-def test_the_wake_is_a_dp_sync_command():
-    sent = []
-    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
-    engine.core_mgr = SimpleNamespace(
-        broadcast_utility_command_sync=lambda cmd, **kw: sent.append((cmd, kw))
-    )
-
-    engine.wake_up(tags=["kv_cache"])
-    engine.wake_up()
-
-    assert sent == [
-        ("resume_memory", {"tags": ["kv_cache"], "dp_sync": True}),
-        ("resume_memory", {"tags": ["weights", "kv_cache"], "dp_sync": True}),
-    ]

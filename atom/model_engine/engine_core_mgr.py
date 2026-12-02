@@ -2160,18 +2160,13 @@ class CoreManager:
         kwargs: dict | None = None,
         barrier: bool = False,
         timeout: float = 300.0,
-        dp_sync: bool = False,
     ) -> list[RpcResult]:
         """Run *method* on every DP engine's every TP runner.
 
-        ``dp_sync=True``: the engines of a DP group run it in the same round of
-        their busy loops, after every one of them has it, so *method* may run a
-        collective across the DP engines (a graph recording over a DP-attention
-        or expert-parallel model, a group the engines join together). Without it each
-        engine runs the call when its own loop gets to it, and such a collective
-        deadlocks against the engines' own. Calls with ``dp_sync`` are numbered here
-        and run oldest first; a call that the group finds past its deadline before
-        every engine had it fails on every engine, none having run it.
+        Each engine runs the call when its own loop gets to it, so *method* must not run a
+        collective across the DP engines (it would deadlock against the engines' own). A
+        command that must is a utility command sent with ``dp_sync``
+        (`broadcast_utility_command`).
 
         Returns replies in DP-major then TP-rank order. Every rank is
         represented: a DP engine that did not answer in time contributes one
@@ -2205,7 +2200,6 @@ class CoreManager:
                 args=tuple(args),
                 kwargs=dict(kwargs or {}),
                 barrier=bool(barrier),
-                dp_sync=bool(dp_sync),
                 timeout=engine_budget(timeout),
                 deadline=worker_deadline,
             )

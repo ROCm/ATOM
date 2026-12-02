@@ -292,7 +292,7 @@ def _syncing_mgr(engines, pp_size):
     return mgr, sent
 
 
-def test_a_wake_across_dp_engines_goes_to_all_of_them_in_one_phase_with_a_number():
+def test_a_dp_sync_command_goes_to_all_engines_in_one_phase_with_a_number():
     mgr, sent = _syncing_mgr(3, pp_size=1)
 
     replies = mgr.broadcast_utility_command_sync(
@@ -305,10 +305,10 @@ def test_a_wake_across_dp_engines_goes_to_all_of_them_in_one_phase_with_a_number
     assert all(body["dp_sync"] is True for _, body in sent)
 
 
-def test_a_wake_under_pipeline_parallelism_is_sent_head_first_and_not_as_dp_sync():
-    # PP stages are the engines of one replica, not a DP group, and the KV change goes
-    # to the head before the later stages: dp_sync has nothing to run together and
-    # must not make the send raise.
+def test_a_dp_sync_command_under_pipeline_parallelism_is_sent_head_first_without_dp_sync():
+    # PP stages are the engines of one replica, not a DP group, and a command that moves
+    # the KV pool goes to the head before the later stages: dp_sync has nothing to run
+    # together and must not make the send raise.
     mgr, sent = _syncing_mgr(2, pp_size=2)
 
     replies = mgr.broadcast_utility_command_sync(
@@ -318,20 +318,6 @@ def test_a_wake_under_pipeline_parallelism_is_sent_head_first_and_not_as_dp_sync
     assert len(replies) == 2
     assert [rank for rank, _ in sent] == [0, 1], "the head first, then the stage"
     assert all(not body.get("dp_sync") and "dp_seq" not in body for _, body in sent)
-
-
-def test_collective_rpc_carries_dp_sync_to_the_engines():
-    mgr = _mgr(1)
-
-    def broadcast_and_answer(cmd, **kw):
-        mgr.sent.append((cmd, kw))
-        _answer_after(mgr, 0.01, 0, _tp_body(kw["request_id"], results=[_tp(0, 1)]))
-
-    mgr.broadcast_utility_command = broadcast_and_answer
-    mgr.collective_rpc("m", timeout=5, dp_sync=True)
-    mgr.collective_rpc("m", timeout=5)
-
-    assert [kw["dp_sync"] for _, kw in mgr.sent] == [True, False]
 
 
 def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():

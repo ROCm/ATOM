@@ -261,15 +261,11 @@ memory release/resume, its profiler, KV allocation, graph capture, dummy
 forwards -- has EngineCore state around it that a direct call would bypass.
 Pipeline-parallel and prefill/decode-disaggregated engines are also rejected
 because their engine processes are not one-to-one DP ranks.
-RPC targets must not perform cross-DP collectives, unless the command is sent
-with `dp_sync=True`: each EngineCore dequeues control work independently, so
-another DP engine may already be waiting in the busy loop's state all-reduce.
-
-A `dp_sync` command (`CoreManager.collective_rpc(..., dp_sync=True)`, or any
-utility command sent with it: `AsyncLLMEngine.wake_up` does so for
-`resume_memory`, whose KV re-allocation ends in a barrier over the whole world
-and whose graph recapture runs the model's collectives) is numbered by
-`CoreManager` (`dp_seq`). Each DP engine holds it back
+RPC targets (`collective_rpc`) must not perform cross-DP collectives: each EngineCore dequeues
+control work independently, so another DP engine may already be waiting in the busy loop's state
+all-reduce. A command that has to (one that runs the model's collectives across the DP engines, such
+as a CUDA graph recapture) is a utility command sent with `dp_sync=True`
+(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`). `CoreManager` numbers it (`dp_seq`). Each DP engine holds it back
 (`EngineCore.defer_to_dp_round`), oldest number first, and the busy loop's DP
 vote carries it: the same all-reduce as the other flags carries each rank's
 oldest number and whether its deadline has passed
