@@ -1580,7 +1580,7 @@ class ModelRunner:
         # Peak-prefill warmup does not cover every Triton specialization,
         # such as Qwen GDN short tails with T < 64. The first request using an
         # unseen key may still compile/autotune; repeated keys reuse the cache.
-        # Dedicated scratch warmup is tracked in LLM-Booster issue #844.
+        # Dedicated scratch warmup is tracked in ROCm/ATOM issue #4077.
         seqs = [
             Sequence(
                 [0] * seq_len,
