@@ -51,22 +51,20 @@ use crate::{
     protocols::worker_spec::{WorkerConfigRequest, WorkerUpdateRequest},
 };
 
-/// Find workers by URL: the workers at `{url}@`, the DP ranks of the URL; where there is
-/// none, the single worker with exact URL match (a worker registered as one worker, or
-/// one rank addressed as `url@rank`).
+/// Find workers by URL: everything registered for it, the workers at `{url}@` (its DP
+/// ranks) and the worker under the URL itself (a worker registered as one worker, or one
+/// rank addressed as `url@rank`). One URL registered in two pools, one addressed by rank
+/// and one not, has one worker id, and both are found.
 pub(crate) fn find_workers_by_url(registry: &WorkerRegistry, url: &str) -> Vec<Arc<dyn Worker>> {
     let worker_url_prefix = format!("{}@", url);
-    let ranks: Vec<Arc<dyn Worker>> = registry
+    let mut workers: Vec<Arc<dyn Worker>> = registry
         .get_all()
         .iter()
         .filter(|worker| worker.url().starts_with(&worker_url_prefix))
         .cloned()
         .collect();
-    if ranks.is_empty() {
-        registry.get_by_url(url).into_iter().collect()
-    } else {
-        ranks
-    }
+    workers.extend(registry.get_by_url(url));
+    workers
 }
 
 pub fn create_local_worker_workflow(
@@ -420,5 +418,14 @@ mod tests {
         // One rank addressed by its own URL.
         assert_eq!(urls("http://p:8000@0"), ["http://p:8000@0"]);
         assert!(urls("http://x:8000").is_empty());
+        // The same URL in a pool addressed by rank and in one that is not.
+        let worker = BasicWorkerBuilder::new("http://p:8000")
+            .worker_type(WorkerType::Decode)
+            .build();
+        registry.register(Arc::new(worker));
+        assert_eq!(
+            urls("http://p:8000"),
+            ["http://p:8000", "http://p:8000@0", "http://p:8000@1"]
+        );
     }
 }

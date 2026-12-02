@@ -17,8 +17,8 @@ pub struct WorkerRemovalRequest {
 
 /// Step to find workers to remove based on URL.
 ///
-/// Finds the workers at `{url}@`, the DP ranks of the URL; where there is none, the
-/// single worker with exact URL match (a worker registered as one worker, or one rank
+/// Finds everything registered for the URL: the workers at `{url}@`, its DP ranks, and
+/// the worker with exact URL match (a worker registered as one worker, or one rank
 /// addressed as `url@rank`).
 pub struct FindWorkersToRemoveStep;
 

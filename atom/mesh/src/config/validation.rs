@@ -415,6 +415,25 @@ impl ConfigValidator {
                     reason: format!("--dp-aware-pools: no pool {pool:?} (one of {pools:?})"),
                 });
             }
+            // Workers of any pool can be added later, so this is a warning: at start-up
+            // the list addresses no worker by rank, as if --dp-aware were off.
+            let named = |pool: WorkerType| config.addresses_dp_ranks(&pool);
+            let names_a_pool_of_the_mode = match &config.mode {
+                RoutingMode::Regular { .. } => named(WorkerType::Regular),
+                RoutingMode::PrefillDecode { .. } => {
+                    named(WorkerType::Prefill {
+                        bootstrap_port: None,
+                    }) || named(WorkerType::Decode)
+                        || named(WorkerType::Encode)
+                }
+            };
+            if !names_a_pool_of_the_mode {
+                tracing::warn!(
+                    pools = ?config.dp_aware_pools,
+                    "--dp-aware-pools names no pool of this routing mode: no worker it \
+                     starts with is addressed by DP rank"
+                );
+            }
             let pd_ranks = config.addresses_dp_ranks(&WorkerType::Decode)
                 && config.addresses_dp_ranks(&WorkerType::Prefill {
                     bootstrap_port: None,
