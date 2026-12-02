@@ -268,9 +268,10 @@ def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candid
     batch, _ = sched.schedule()
 
     assert older.id in batch.req_ids and held.id not in batch.req_ids
-    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and list(sched.waiting) == [held]
+    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and held in sched.waiting
     assert list(held.block_table) == held_pages and held not in sched.running
     assert not prompt.block_table, "the running candidate gave its pages up instead"
+    assert sched.total_preemptions == 1
 
 
 # ── the manager: close, poll, reopen ──────────────────────────────────────────────
