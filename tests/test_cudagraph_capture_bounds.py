@@ -14,12 +14,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_under_stubs
 
 
 @pytest.fixture(scope="module")
 def load():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load
 
 

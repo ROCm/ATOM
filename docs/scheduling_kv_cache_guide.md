@@ -945,6 +945,9 @@ KV pool, while the LM head and sampler execute their decode path. Prefill and
 decode share one peak-memory measurement. The head's eligibility checks still
 determine whether the DP-sharded collective is selected. This includes ordinary
 DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
+The decode shape uses the scheduler's full per-engine token and sequence bounds,
+not the DP-divided prefill warmup budget. P/D producers use one token per request
+without verification, even when a drafter is configured.
 Mixed startup therefore binds a temporary KV pool and runs real forwards
 before the serving pool is sized. It samples prefill-heavy, balanced, and
 decode-heavy shapes within the configured token and sequence limits, at

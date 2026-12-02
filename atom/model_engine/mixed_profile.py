@@ -13,7 +13,11 @@ import torch
 
 from atom.model_engine.block_manager import draft_kv_lookahead
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.mixed_budget import decode_seats, prefill_floor
+from atom.model_engine.mixed_budget import (
+    decode_seats,
+    max_schedulable_decode_bs,
+    prefill_floor,
+)
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.sequence import Sequence, SequenceType
 
@@ -160,15 +164,20 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
         # profiles the DP-sharded head when its own eligibility checks pass.
-        decode_bs = min(runner.config.max_num_seqs, runner.warmup_max_tokens() // width)
+        decode_bs = max_schedulable_decode_bs(
+            runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
+        )
         if decode_bs:
             shapes.append((0, decode_bs, width))
     if not shapes:
         return torch.cuda.max_memory_allocated(), 0
-    # Enough private pages for all current writes plus shared zero history.
+    # The pure-decode bound can exceed the DP-divided prefill warmup budget.
+    # Size private writes from the actual probes, including full-width drafts.
+    write_tokens = max(prefill + n_decode * width for prefill, n_decode, _ in shapes)
     pages = (
         math.ceil(
-            (runner.warmup_max_tokens() + runner.max_bs * width) / runner.block_size
+            (write_tokens + runner.max_bs * _profile_lookahead(runner))
+            / runner.block_size
         )
         + 2 * runner.max_bs
         + 1

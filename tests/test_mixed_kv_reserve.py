@@ -175,6 +175,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     config = SimpleNamespace(
         max_num_seqs=4,
+        max_num_batched_tokens=token_budget * (1 if dp_attention else dp_size),
         max_model_len=16384,
         speculative_config=(
             SimpleNamespace(use_dspark=lambda: True) if confidence else None
@@ -186,6 +187,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     observed = []
     decode_contexts = []
     pool_open = False
+    pool_pages = 0
 
     def all_gather(outputs, local, group):
         for output in outputs:
@@ -195,8 +197,9 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     @contextmanager
     def temporary_pool(pages):
-        nonlocal pool_open
+        nonlocal pool_open, pool_pages
         pool_open = True
+        pool_pages = pages
         memory.update(allocated=100, reserved=100)
         try:
             yield
@@ -206,6 +209,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     def forward(batch):
         assert runner.gpu_forward_metrics is None
+        assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
         pure_decode = not batch.has_prefill
         if pure_decode:
@@ -215,10 +219,12 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             width = 8 if confidence else 1
             assert batch.num_spec_step == width - 1
             assert batch.total_seqs_num_decode == (
-                2 if confidence and token_budget == 17 else 4
+                2
+                if confidence and token_budget == 17 and (dp_attention or dp_size == 1)
+                else 4
             )
             assert batch.total_tokens_num == batch.total_seqs_num_decode * width
-            assert batch.total_tokens_num <= token_budget
+            assert batch.total_tokens_num <= config.max_num_batched_tokens
             if confidence:
                 assert batch.scheduled_spec_decode_tokens.shape == (
                     batch.total_seqs_num_decode,
@@ -257,7 +263,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         config=config,
         gpu_forward_metrics=object(),
         max_bs=4,
-        block_size=16,
+        block_size=1,
         warmup_max_tokens=lambda: token_budget,
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
