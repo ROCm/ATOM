@@ -8,7 +8,10 @@ modules, compared where they hand the first sparse layer its (ar, res); the
 step goes on from mono's. Every sparse
 layer runs twice on the same (ar, res): first the mono layer kernel, then the
 original decoder layer, fed ``ar`` on rank 0 and zeros elsewhere so its fused
-all-reduce reproduces ``ar`` exactly. Both write the same cache bytes for the
+all-reduce reproduces ``ar`` exactly -- or ``ar`` on every rank after a TP
+MegaMoE layer, whose input norm adds no all-reduce (`_reference_input`); its
+output is all-reduced once, unless the TP MegaMoE block reduced it already
+(`_reference_reduced`). Both write the same cache bytes for the
 step's tokens (K1 is bit-exact with the original insert), so running both is
 side-effect free; mono going first reads only the cache entries it inserted.
 Rank 0 logs, per layer and token, the difference of the residual and of the
@@ -28,6 +31,22 @@ from atom.mono.runtime.compare import compare
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+
+def _reference_input(layer, ar, zeros, rank):
+    """What the original layer is fed so that its input norm sees ``ar``:
+    ``ar`` itself on every rank when its input is reduced already (after a
+    TP MegaMoE layer the norm adds no all-reduce), else ``ar`` on rank 0 and
+    zeros elsewhere, which the norm's fused all-reduce sums back to ``ar``."""
+    return ar if layer.input_reduced or rank == 0 else zeros
+
+
+def _reference_reduced(layer, out):
+    """The original layer's output, all-reduced exactly once: a TP MegaMoE
+    block's output is reduced in the kernel already."""
+    if layer.is_moe_layer and layer.block_sparse_moe.tp_mega:
+        return out
+    return tensor_model_parallel_all_reduce(out)
 
 
 def forward_checked(
@@ -63,12 +82,12 @@ def forward_checked(
     zeros = torch.zeros(n, HIDDEN, dtype=ars[0].dtype, device=ars[0].device)
     for i, lw in enumerate(runner.sparse):
         layer = runner.model.layers[lw.layer_id]
-        h_in = ars[i % 2][:n].clone() if runner.rank == 0 else zeros
+        h_in = _reference_input(layer, ars[i % 2][:n].clone(), zeros, runner.rank)
         res_in = res.clone()
         # mono first: it reads only the caches it inserts itself, as in a real step
         res = runner.run_sparse_layer(i, lw, fwd, positions, res, rows)
         ref_partial, ref_res = layer(positions, h_in, res_in)
-        ref_ar = tensor_model_parallel_all_reduce(ref_partial).view(n, HIDDEN)
+        ref_ar = _reference_reduced(layer, ref_partial).view(n, HIDDEN)
         if runner.rank == 0:
             for k in range(n):
                 logger.info(

@@ -33,6 +33,7 @@ def mods():
         yield SimpleNamespace(
             m3=load("atom.models.minimax_m3.model"),
             ln=load("atom.model_ops.layernorm"),
+            check=load("atom.models.minimax_m3.mono.check"),
         )
 
 
@@ -331,3 +332,33 @@ def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
     ]
     monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
     assert not m3._tp_mega_layer(config, 0)
+
+
+# -- the mono decode checker (ATOM_MONO_CHECK) ---------------------------------
+
+
+@pytest.mark.parametrize("backend", ["mega", "standard"])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_the_mono_checker_feeds_and_reduces_the_original_layer_once(
+    mods, monkeypatch, world, backend, rank
+):
+    """The checker runs the original decoder layer on mono's (ar, res) and
+    compares its reduced output. After a TP MegaMoE layer the input norm adds
+    no all-reduce, so every rank is fed ``ar`` (zeros on a peer would be
+    normed as they are); a TP MegaMoE block's output is reduced already, so it
+    is not all-reduced again."""
+    m3, check = mods.m3, mods.check
+    world.backend["name"] = backend
+    reduced = []
+    monkeypatch.setattr(
+        check, "tensor_model_parallel_all_reduce", lambda t: reduced.append(t) or t
+    )
+    config = _config([False, True, True])
+    layer = _layer(m3, config, 2)  # after the MoE layer 1, itself MoE
+    ar, zeros = torch.ones(3, 8), torch.zeros(3, 8)
+    fed = check._reference_input(layer, ar, zeros, rank)
+    mega = backend == "mega"
+    assert fed is (ar if mega or rank == 0 else zeros)
+    out = torch.full((3, 8), 2.0)
+    assert check._reference_reduced(layer, out) is out
+    assert len(reduced) == (0 if mega else 1)
