@@ -1,46 +1,24 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Opus flat-row MLA decode for MTP (``ATOM_OPUS_MLA``, off by default).
+"""MTP target decode on aiter's opus flat-row MLA kernel (``ATOM_OPUS_MLA``).
 
-The target model's causal MTP decode under round-robin decode context
-parallelism, and without it (DCP1, see below), runs aiter's
-``OpusMlaFlatDecode`` instead of ``mla_decode_fwd``:
-a host planner that packs each request's rows (``token * H + head``) into
-128-row chunks and balances their KV over the XCDs, a stage-1 kernel and a
-bf16 merge. Taken with 96 gathered heads (round-robin DCP), ``float8_e4m3fn`` Q / KV
-(gfx950), ``page_size`` 1, query length above 1, a KV cache below 4 GiB and
-running batches of up to ``ATOM_OPUS_MLA_MAX_BS`` requests, without decode
-TBO. The draft model, non-causal blocks, query length 1, sparse attention,
-and an aiter without ``OpusMlaFlatDecode`` (logged once) stay on
-``mla_decode_fwd``. The kernel feeds the softmax
-probabilities to the PV product as fp8, so its output sits further from an
-fp32 reference than ``mla_decode_fwd``'s; its LSE matches as closely.
+``aiter.ops.opus.mla_flat.OpusMlaFlatDecode`` runs a decode step off a plan the
+host builds from the step's ``kv_indptr``: one stage-1 launch over every
+workgroup, then a bf16 merge. The plan and partial buffers keep their
+addresses, so a CUDA graph recorded around the call replays with each later
+step's plan.
 
-Three hooks:
+The metadata builder owns the rank's decoder (:func:`build`, at construction)
+and decides which decode buckets run it (:meth:`OpusMla.takes`, the same answer
+at graph capture and on every step). A step of such a bucket publishes its plan
+in ``finish_decode`` and hangs it on ``attn_metadata.opus_plan``;
+``MLAAttention._forward_decode`` runs the plan it finds there (:func:`decode`)
+and ``mla_decode_fwd`` otherwise.
 
-1. ``prepare_decode`` builds the step's plan on the host (:func:`update_plan`),
-   outside the CUDA graph, and marks the metadata (:func:`make_marker`).
-2. ``build_for_cudagraph_capture`` marks every captured batch size that will
-   use the kernel (:func:`capture_marker`), with the same test
-   (``AiterMLAMetadataBuilder._uses_opus_mla``), so a graph replays the kernel
-   it was captured with.
-3. ``_forward_decode`` picks the decode function (:func:`wanted`).
-
-The dispatch is decided on the running batch (the captured graph's size) and
-the plan is built over the scheduled requests: padded rows get no work. The
-plan, partial and output-merge buffers keep fixed addresses, so a captured
-graph replays with every later plan. One decoder per process; every decode
-call runs on the forward's compute stream, in layer order, after the step's
-plan copy.
-
-DCP1 (``--decode-context-parallel-size 1``): the same switch also takes the MTP
-target decode without decode context parallelism. Each rank decodes its own
-query heads, padded to the MLA minimum (12 or 16, ``DCP1_HEADS``), over its
-whole KV, with no ``g_kv_indptr``. The plan is built for those heads with
-``cp_world_size`` 1, which switches aiter's planner and merge to their no-CP
-form. Every other condition above is the same, and the plan marker carries its
-head count so a call only runs the plan built for its own heads.
+What the kernel can run and where it is the faster one are aiter's
+(``unsupported_reason``, ``min_batch``); this module adds what only ATOM
+knows: the backend, the cache layout and the width a layer decodes at.
 """
 
 from __future__ import annotations
@@ -49,179 +27,276 @@ import logging
 
 import numpy as np
 import torch
-
-from atom.utils import envs
+from aiter.ops.opus.mla_flat import (
+    OpusMlaFlatDecode,
+    min_batch,
+    unsupported_reason,
+)
 
 logger = logging.getLogger("atom")
 
-try:
-    from aiter.ops.opus.mla_flat import OpusMlaFlatDecode
-except ImportError:  # aiter without the opus flat-row decode
-    OpusMlaFlatDecode = None
 
-HEADS = 96
-# DCP1 (no decode context parallelism): a rank's own query heads, padded to the MLA
-# minimum: 16, or 12 for a build that lowers the minimum (the kernel runs both).
-DCP1_HEADS = (12, 16)
-# Widest request a plan takes: ``OpusMlaFlatDecode``'s default 8 chunks of 128
-# rows (``q_len * heads``).
-MAX_ROWS = 128 * 8
-QK_DIM = 576
-V_DIM = 512
-# The kernel addresses the KV cache through one 32-bit buffer descriptor.
-KV_BYTES_LIMIT = 1 << 32
-
-_decoder = None
-_logged: set = set()
-
-
-def _log_once(key, msg: str, *args) -> None:
-    if key not in _logged:
-        _logged.add(key)
-        logger.info(msg, *args)
-
-
-def enabled() -> bool:
-    if not envs.ATOM_OPUS_MLA:
-        return False
-    if OpusMlaFlatDecode is None:
-        _log_once(
-            "no_api",
-            "opus MLA decode unavailable: aiter lacks OpusMlaFlatDecode; "
-            "decode stays on mla_decode_fwd",
-        )
-        return False
-    return True
-
-
-def dcp1_shape_ok(num_heads: int, q_len: int) -> bool:
-    """Whether a DCP1 decode of ``num_heads`` heads at query length ``q_len``
-    is one the kernel takes (``DCP1_HEADS``, at most ``MAX_ROWS`` rows)."""
-    return num_heads in DCP1_HEADS and 1 < q_len and q_len * num_heads <= MAX_ROWS
-
-
-def uses_opus_for_batch(batch_size: int) -> bool:
-    """Whether a running / captured-graph batch of this size uses the kernel."""
-    return 1 <= batch_size <= envs.ATOM_OPUS_MLA_MAX_BS
-
-
-def _get_decoder():
-    global _decoder
-    if _decoder is None:
-        _decoder = OpusMlaFlatDecode(max_batch=envs.ATOM_OPUS_MLA_MAX_BS)
-        logger.info(
-            "opus MLA decode: ready for batches of up to %d",
-            envs.ATOM_OPUS_MLA_MAX_BS,
-        )
-    return _decoder
-
-
-def update_plan(
-    kv_indptr: np.ndarray,
-    bs: int,
-    q_len: int,
-    cp_world_size: int,
-    num_heads: int = HEADS,
-) -> None:
-    """Builds this step's plan from the host rank-local ``kv_indptr`` of the
-    ``bs`` scheduled requests and queues its copy on the current stream.
-    ``num_heads``: the gathered ``HEADS`` under DCP, or a DCP1 rank's own."""
-    _get_decoder().plan(kv_indptr[: bs + 1], q_len, num_heads, cp_world_size)
-
-
-class PlanMarker:
-    """``attn_metadata.opus_plan``: this step's / graph's decode runs the
-    published plan, built for ``heads`` query heads."""
-
-    __slots__ = ("bs", "heads", "q_len")
-
-    def __init__(self, bs: int, q_len: int, heads: int = HEADS):
-        self.bs, self.q_len, self.heads = bs, q_len, heads
-
-
-def make_marker(bs: int, q_len: int, heads: int = HEADS) -> PlanMarker:
-    _get_decoder()
-    return PlanMarker(bs, q_len, heads)
-
-
-def capture_marker(bs: int, q_len: int, heads: int = HEADS) -> PlanMarker:
-    """Marker for a graph capture's metadata, built outside the capture: also
-    publishes an empty plan, so the eager warm-up forward before the capture
-    runs no stale step plan over the synthetic capture KV."""
-    _get_decoder().clear()
-    return PlanMarker(bs, q_len, heads)
-
-
-def wanted(
-    attn_metadata,
+def unusable_reason(
     *,
-    q: torch.Tensor,
-    kv_buffer: torch.Tensor,
-    o: torch.Tensor,
-    q_scale,
-    kv_scale,
-    causal: bool,
-    cp_world_size: int,
-    max_q_len: int,
+    kv_dtype: torch.dtype,
     page_size: int,
-) -> bool:
-    """Whether this ``mla_decode_fwd`` call runs :func:`decode` instead."""
-    marker = getattr(attn_metadata, "opus_plan", None)
-    return (
-        marker is not None
-        and envs.ATOM_OPUS_MLA
-        and causal
-        and (
-            # round-robin DCP: the gathered heads
-            (cp_world_size > 1 and marker.heads == HEADS)
-            # DCP1: a rank's own heads
-            or (cp_world_size == 1 and marker.heads in DCP1_HEADS)
-        )
-        and max_q_len > 1
-        and marker.q_len == max_q_len
-        and page_size == 1
-        and q.dim() == 3
-        and q.shape[1] == marker.heads
-        and q.shape[2] == QK_DIM
-        and q.is_contiguous()
-        and q.dtype == torch.float8_e4m3fn
-        and kv_buffer.dtype == torch.float8_e4m3fn
-        and kv_buffer.is_contiguous()
-        and kv_buffer.numel() * kv_buffer.element_size() < KV_BYTES_LIMIT
-        and o.dtype == torch.bfloat16
-        and o.dim() == 3
-        and o.shape[2] == V_DIM
-        and o.is_contiguous()
-        and q_scale is not None
-        and kv_scale is not None
+    sparse: bool,
+    triton: bool,
+    kv_shuffled: bool,
+    dcp_gathered: bool,
+    num_heads: int,
+    cp_world_size: int,
+    max_bs: int,
+    max_q_len: int,
+) -> str | None:
+    """Why no decode bucket of up to ``max_bs`` requests and ``max_q_len``
+    query tokens on this rank runs the kernel, or None. The KV cache itself
+    (its row width and size) is checked once it exists (:meth:`OpusMla.check_kv`).
+
+    ``dcp_gathered``: under DCP, whether the builder plans decode at the
+    gathered head width a target layer decodes at (it does where aiter has a
+    persistent kernel at that width; elsewhere its width is the rank's own).
+    """
+    if kv_shuffled:
+        return "a shuffled KV cache (ATOM_MLA_KV_SHUFFLED)"
+    if triton:
+        return "the Triton MLA backend (ATOM_USE_TRITON_MLA)"
+    if sparse:
+        return "sparse (DSA) attention"
+    if not dcp_gathered:
+        return "a DCP decode with no persistent kernel at the gathered head width"
+    if max_q_len < 2:
+        return "no speculative decoding (one query token a request)"
+    why = unsupported_reason(
+        num_heads, max_q_len, kv_dtype=kv_dtype, page_size=page_size
     )
+    if why is not None:
+        return why
+    least = min_batch(num_heads, max_q_len, cp_world_size)
+    if least is None or least > max_bs:
+        return (
+            f"{num_heads} heads at {max_q_len} query tokens under DCP "
+            f"{cp_world_size}, batches up to {max_bs}: aiter keeps "
+            "mla_decode_fwd there"
+        )
+    return None
+
+
+class OpusMlaPlan:
+    """``attn_metadata.opus_plan``: the step's (or a capture's) decode runs the
+    plan ``decoder`` last published, built for ``max_q_len`` query tokens a
+    request over ``num_heads`` heads."""
+
+    __slots__ = ("decoder", "max_q_len", "num_heads")
+
+    def __init__(self, decoder, num_heads: int, max_q_len: int):
+        self.decoder = decoder
+        self.num_heads = num_heads
+        self.max_q_len = max_q_len
+
+    def serves(
+        self, q: torch.Tensor, kv: torch.Tensor, max_q_len: int, causal: bool
+    ) -> bool:
+        """Whether a layer's decode call is one the plan was built for, on
+        tensors the kernel takes.
+
+        A drafter runs on the target's metadata after the target. An MTP
+        drafter's step 0 decodes the same queries over the same KV ranges, so
+        the plan is its own too, unless its KV cache is another dtype
+        (``--spec-decode-kv-cache-dtype``) or its layers another width; its
+        later steps rewrite the metadata to one token a request, and DSpark's
+        draft block makes it non-causal. Host values only, so a graph capture
+        and its replays agree.
+        """
+        return (
+            causal
+            and max_q_len == self.max_q_len
+            and q.shape[1] == self.num_heads
+            and unsupported_reason(
+                self.num_heads,
+                max_q_len,
+                kv_dtype=kv.dtype,
+                q_dtype=q.dtype,
+                kv_dim=kv.shape[-1],
+                kv_bytes=kv.numel() * kv.element_size(),
+            )
+            is None
+        )
+
+
+class OpusMla:
+    """One rank's flat-row decode: aiter's decoder, sized for every decode
+    bucket of up to ``max_bs`` requests and ``max_q_len`` query tokens, and the
+    buckets that run it."""
+
+    def __init__(
+        self,
+        *,
+        num_heads: int,
+        cp_world_size: int,
+        max_bs: int,
+        max_q_len: int,
+        device: torch.device,
+    ):
+        self.num_heads = num_heads
+        self.cp_world_size = cp_world_size
+        self.max_q_len = max_q_len
+        # Set by `check_kv`: the KV pool is allocated after the builder.
+        self.kv_checked = False
+        self.decoder = OpusMlaFlatDecode(
+            max_batch=max_bs,
+            device=device,
+            max_q_len=max_q_len,
+            num_heads=num_heads,
+        )
+
+    def takes(self, bs: int, max_q_len: int) -> bool:
+        """Whether a decode bucket of ``bs`` running requests of up to
+        ``max_q_len`` query tokens runs the kernel. Graph capture and every
+        step ask this, so a replayed graph always finds a plan for the kernel
+        it recorded."""
+        least = min_batch(self.num_heads, max_q_len, self.cp_world_size)
+        return (
+            least is not None
+            and least <= bs <= self.decoder.max_batch
+            and max_q_len <= self.max_q_len
+        )
+
+    def check_kv(self, kv: torch.Tensor) -> bool:
+        """Whether the kernel can run on a layer's KV cache ``kv`` (its row
+        width and size); logs why not."""
+        self.kv_checked = True
+        why = unsupported_reason(
+            self.num_heads,
+            self.max_q_len,
+            kv_dtype=kv.dtype,
+            kv_dim=kv.shape[-1],
+            kv_bytes=kv.numel() * kv.element_size(),
+        )
+        if why is None:
+            return True
+        logger.info(
+            "ATOM_OPUS_MLA: opus MLA decode not used: %s; decode stays on "
+            "mla_decode_fwd",
+            why,
+        )
+        return False
+
+    def plan(
+        self, kv_indptr: np.ndarray, q_lens: np.ndarray, max_q_len: int
+    ) -> OpusMlaPlan:
+        """Publish a step's plan from the host rank-local ``kv_indptr`` of its
+        scheduled requests and their query lengths ``q_lens``; the copy is
+        queued on the current stream."""
+        self.decoder.plan(
+            kv_indptr,
+            # An empty step has no per-request length to read.
+            q_lens if len(q_lens) else max_q_len,
+            self.num_heads,
+            self.cp_world_size,
+        )
+        return OpusMlaPlan(self.decoder, self.num_heads, max_q_len)
+
+    def capture_plan(self, max_q_len: int) -> OpusMlaPlan:
+        """The plan of a graph capture's metadata, built outside the capture:
+        an empty one, so neither the warm-up forward nor the recording runs an
+        earlier step's plan over the capture's layout. A replay reads its own
+        step's."""
+        self.decoder.clear()
+        return OpusMlaPlan(self.decoder, self.num_heads, max_q_len)
+
+
+def build(
+    *,
+    kv_dtype: torch.dtype,
+    page_size: int,
+    sparse: bool,
+    triton: bool,
+    kv_shuffled: bool,
+    dcp_gathered: bool,
+    num_heads: int,
+    cp_world_size: int,
+    max_bs: int,
+    max_q_len: int,
+    device: torch.device,
+    explicit: bool = True,
+) -> OpusMla | None:
+    """This rank's flat-row decode, or None where no decode bucket runs it
+    (:func:`unusable_reason`). Logs which; a refusal at debug level unless
+    ``ATOM_OPUS_MLA`` was set ``explicit``-ly, as most runs (no MTP, another
+    arch) have one. A metadata builder calls it once, at construction: outside
+    graph capture, and before the KV pool is sized."""
+    why = unusable_reason(
+        kv_dtype=kv_dtype,
+        page_size=page_size,
+        sparse=sparse,
+        triton=triton,
+        kv_shuffled=kv_shuffled,
+        dcp_gathered=dcp_gathered,
+        num_heads=num_heads,
+        cp_world_size=cp_world_size,
+        max_bs=max_bs,
+        max_q_len=max_q_len,
+    )
+    if why is not None:
+        logger.log(
+            logging.INFO if explicit else logging.DEBUG,
+            "ATOM_OPUS_MLA: opus MLA decode not used: %s; decode stays on "
+            "mla_decode_fwd",
+            why,
+        )
+        return None
+    opus = OpusMla(
+        num_heads=num_heads,
+        cp_world_size=cp_world_size,
+        max_bs=max_bs,
+        max_q_len=max_q_len,
+        device=device,
+    )
+    partials = opus.decoder.o_accum
+    logger.info(
+        "ATOM_OPUS_MLA: opus MLA decode for %d heads under DCP %d, %d query "
+        "tokens, batches %d to %d (%d work items, %d MiB of partials)",
+        num_heads,
+        cp_world_size,
+        max_q_len,
+        min_batch(num_heads, max_q_len, cp_world_size),
+        max_bs,
+        opus.decoder.item_cap,
+        partials.numel() * partials.element_size() >> 20,
+    )
+    return opus
 
 
 def decode(
-    q,
-    kv_buffer,
-    o,
-    qo_indptr,
-    kv_indptr,
-    kv_indices,
-    kv_last_page_lens,
-    max_seqlen_q,
-    **kw,
-):
-    """``mla_decode_fwd`` drop-in for the calls :func:`wanted` accepts: writes
-    the bf16 output into ``o`` and returns ``(o, lse)``."""
-    lse = _get_decoder()(
+    plan: OpusMlaPlan,
+    q: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    o: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    *,
+    sm_scale: float,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    g_kv_indptr: torch.Tensor | None,
+    cp_world_size: int,
+    cp_rank: int,
+) -> torch.Tensor:
+    """Run the step's plan over the tensors ``mla_decode_fwd`` would take:
+    writes the bf16 output into ``o`` and returns the LSE."""
+    return plan.decoder(
         q,
         kv_buffer,
         o,
         qo_indptr,
         kv_indptr,
         kv_indices,
-        kw["sm_scale"],
-        kw["q_scale"],
-        kw["kv_scale"],
-        kw["g_kv_indptr"],
-        kw["cp_world_size"],
-        kw["cp_rank"],
+        sm_scale,
+        q_scale,
+        kv_scale,
+        g_kv_indptr,
+        cp_world_size,
+        cp_rank,
     )
-    return o, lse

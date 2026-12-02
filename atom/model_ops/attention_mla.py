@@ -3332,50 +3332,58 @@ class MLAAttention(nn.Module):
                 )
 
             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
-            decode_fwd = (
-                opus_mla_decode
-                if opus_mla.wanted(
-                    attn_metadata,
-                    q=q,
-                    kv_buffer=seg_kv_buffer_4d,
-                    o=o,
+            # The builder published an opus flat-row plan for this decode
+            # bucket (`opus_mla`): run it where this call is the decode it was
+            # built for. A drafter reuses the step's metadata for its own.
+            opus_plan = attn_metadata.opus_plan
+            if opus_plan is not None and opus_plan.serves(
+                q, seg_kv_buffer_4d, max_q_len, causal
+            ):
+                lse = opus_mla_decode(
+                    opus_plan,
+                    q,
+                    seg_kv_buffer_4d,
+                    o,
+                    paged_cu_seqlens_q,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    sm_scale=self.scale,
                     q_scale=self._q_scale,
                     kv_scale=self._k_scale,
-                    causal=causal,
+                    g_kv_indptr=g_kv_indptr,
                     cp_world_size=cp_world_size,
-                    max_q_len=max_q_len,
-                    page_size=page_size,
+                    cp_rank=cp_rank,
                 )
-                else mla_decode_fwd
-            )
-            _, final_lse = decode_fwd(
-                q,
-                seg_kv_buffer_4d,
-                o,
-                paged_cu_seqlens_q,
-                paged_kv_indptr,
-                paged_kv_indices,
-                paged_kv_last_page_lens,
-                max_q_len,
-                page_size=page_size,
-                # The seg/asm decode path runs with a single kv split; the
-                # page_size=1 persistent path keeps 16 splits (metadata-derived).
-                num_kv_splits=None if self.use_seg_mla else num_kv_splits,
-                sm_scale=self.scale,
-                work_meta_data=work_meta_data,
-                work_indptr=work_indptr,
-                work_info_set=work_info_set,
-                reduce_indptr=reduce_indptr,
-                reduce_final_map=reduce_final_map,
-                reduce_partial_map=reduce_partial_map,
-                q_scale=self._q_scale,
-                kv_scale=self._k_scale,
-                return_lse=return_lse,
-                g_kv_indptr=g_kv_indptr,
-                cp_world_size=cp_world_size,
-                cp_rank=cp_rank,
-                causal=causal,
-            )
+                final_lse = lse if return_lse else None
+            else:
+                _, final_lse = mla_decode_fwd(
+                    q,
+                    seg_kv_buffer_4d,
+                    o,
+                    paged_cu_seqlens_q,
+                    paged_kv_indptr,
+                    paged_kv_indices,
+                    paged_kv_last_page_lens,
+                    max_q_len,
+                    page_size=page_size,
+                    # The seg/asm decode path runs with a single kv split; the
+                    # page_size=1 persistent path keeps 16 splits (metadata-derived).
+                    num_kv_splits=None if self.use_seg_mla else num_kv_splits,
+                    sm_scale=self.scale,
+                    work_meta_data=work_meta_data,
+                    work_indptr=work_indptr,
+                    work_info_set=work_info_set,
+                    reduce_indptr=reduce_indptr,
+                    reduce_final_map=reduce_final_map,
+                    reduce_partial_map=reduce_partial_map,
+                    q_scale=self._q_scale,
+                    kv_scale=self._k_scale,
+                    return_lse=return_lse,
+                    g_kv_indptr=g_kv_indptr,
+                    cp_world_size=cp_world_size,
+                    cp_rank=cp_rank,
+                    causal=causal,
+                )
 
         o = self._restore_decode_query_heads(o, num_heads_q)
         if final_lse is not None:

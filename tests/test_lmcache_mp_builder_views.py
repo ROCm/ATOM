@@ -200,6 +200,9 @@ def mla_builder_cls():
             Context=type("Context", (), {}),
             get_forward_context=noop,
         ),
+        "atom.model_ops.opus_mla": _module(
+            "atom.model_ops.opus_mla", OpusMla=type("OpusMla", (), {})
+        ),
         "atom.model_ops.fp4_mqa_ragged_metadata": _module(
             "atom.model_ops.fp4_mqa_ragged_metadata", Fp4MqaRaggedMetadata=noop
         ),

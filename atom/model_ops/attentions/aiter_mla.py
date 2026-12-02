@@ -45,6 +45,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_configured
 from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
 from atom.model_engine.scheduler import ScheduledBatch
+from atom.model_ops import opus_mla
 from atom.model_ops.attention_mla import (
     _MLA_SPLIT_BUDGET_AUTO,
     MLAAttention,
@@ -398,6 +399,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # field, as tests do.
     _indexer_fp4 = False
     mtp_keeps_selection = False
+    opus_decode: opus_mla.OpusMla | None = None
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -682,6 +684,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
 
         max_seqlen_qo = getattr(model_runner, "num_spec_tokens", 0) + 1
+        self.opus_decode = self._build_opus_mla(max_seqlen_qo)
         (
             (work_meta_data_size, work_meta_data_type),
             (work_indptr_size, work_indptr_type),
@@ -3365,6 +3368,61 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             row_ends=staged[mtp_ends]
         )
 
+    def _build_opus_mla(self, max_q_len: int) -> opus_mla.OpusMla | None:
+        """This rank's opus flat-row decode (``ATOM_OPUS_MLA``) for decodes of
+        up to ``max_q_len`` query tokens a request, or None; `opus_mla.build`
+        logs why not. Here, not on first use: its partial buffers are in place
+        before the KV pool is sized, and outside graph capture."""
+        if not envs.ATOM_OPUS_MLA:
+            return None
+        return opus_mla.build(
+            kv_dtype=self.dtype_kv,
+            page_size=self.block_size,
+            sparse=self.is_sparse,
+            triton=envs.ATOM_USE_TRITON_MLA,
+            kv_shuffled=self.kv_shuffled,
+            # The width a target layer's query reaches the decode kernel at:
+            # this rank's own padded heads, or under DCP the group's gathered
+            # ones -- which `persistent_num_heads` is only where aiter has a
+            # persistent kernel that wide.
+            dcp_gathered=self.dcp_world_size == 1
+            or self.persistent_num_heads
+            >= self.num_attention_heads * self.dcp_world_size,
+            num_heads=self.persistent_num_heads,
+            cp_world_size=self.dcp_world_size,
+            max_bs=self.max_bs,
+            max_q_len=max_q_len,
+            device=self.device,
+            explicit=envs.is_set("ATOM_OPUS_MLA"),
+        )
+
+    def _opus_mla_for(
+        self, bs: int, max_q_len: int, split: bool
+    ) -> opus_mla.OpusMla | None:
+        """The opus flat-row decode when a decode bucket of ``bs`` running
+        requests of ``max_q_len`` query tokens runs it, else None.
+
+        `build_for_cudagraph_capture` and `finish_decode` both ask here, so a
+        replayed graph always finds a plan for the kernel it recorded. A
+        ``split`` (TBO) bucket keeps ``mla_decode_fwd``: each micro-batch
+        decodes its own requests on metadata of its own, and the one plan
+        buffer holds one plan a step."""
+        opus = self.opus_decode
+        if opus is None or split or not opus.takes(bs, max_q_len):
+            return None
+        pool = self.kv_pool
+        # Once, on the first bucket after the pool exists; every layer's slice
+        # is the same size.
+        if (
+            not opus.kv_checked
+            and pool is not None
+            and pool.cache is not None
+            and not opus.check_kv(pool.layer("kv", 0))
+        ):
+            self.opus_decode = None
+            return None
+        return opus
+
     def stage_decode(
         self,
         batch: ScheduledBatch,
@@ -3670,6 +3728,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     "the persistent MLA decode", lengths, max_seqlen_q
                 )
             ctx_mla_ps_sparse = {}
+            opus = self._opus_mla_for(
+                running_bs, max_seqlen_q, attn_metadata.ubatches is not None
+            )
+            if opus is not None:
+                # Planned over the scheduled requests, as the cprr metadata
+                # above, each at its own query length; the bucket was decided
+                # on running_bs, the graph's size.
+                attn_metadata.opus_plan = opus.plan(
+                    self.model_runner.forward_vars["kv_indptr"].np[: scheduled_bs + 1],
+                    lengths,
+                    max_seqlen_q,
+                )
         for name, value in (*ctx_mla_ps.items(), *ctx_mla_ps_sparse.items()):
             setattr(attn_metadata, name, value)
         self._build_token_block_tables(attn_metadata, running_tokens, max_seqlen_q)
@@ -3791,6 +3861,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         attn_metadata.g_kv_indptr = (
             var["g_kv_indptr"].gpu[: bs + 1] if self.dcp_world_size > 1 else None
         )
+        opus = self._opus_mla_for(bs, max_q_len, bool(decode_ubatch_slices))
+        if opus is not None:
+            attn_metadata.opus_plan = opus.capture_plan(max_q_len)
         if ctx_mla_ps_sparse is not None:
             for k, v in ctx_mla_ps_sparse.items():
                 setattr(attn_metadata, k, v)
