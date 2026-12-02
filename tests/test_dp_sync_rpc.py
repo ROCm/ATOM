@@ -187,19 +187,25 @@ def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
     assert rank.replies()
 
 
-def test_a_command_that_is_not_the_head_can_expire_without_stopping_the_head(
+def test_a_command_a_peer_expires_before_this_rank_has_the_older_one_waits_then_runs(
     monkeypatch,
 ):
+    # This rank has 1 and 2. A peer has not got 1 yet, so its oldest is 2, and 2 is past
+    # its deadline on that peer's clock: nothing runs this round (the heads differ), 2 is
+    # failed on this rank too, and once the peer has 1 the group runs it.
     rank = _Rank()
     rank.engine.defer_to_dp_round("resume_memory", _args(1))
     rank.engine.defer_to_dp_round("resume_memory", _args(2, deadline=5.0))
-    monkeypatch.setattr("time.time", lambda: 6.0)
+    monkeypatch.setattr("time.time", lambda: 1.0)  # not expired on this rank
 
-    result = _vote(rank, monkeypatch, peers=(_has(1), (0, 1, -1, 2)))
-
-    assert result[3] == 1, "1 runs, 2 is failed"
-    assert rank.numbers() == [1]
+    peer_expired_2 = (0, 2, -2, 2)  # what a rank whose oldest is 2 sends
+    assert _vote(rank, monkeypatch, peers=(peer_expired_2,))[3] is None
     assert [r["request_id"] for r in rank.replies()] == ["r2"]
+    assert rank.numbers() == [1], "1 is still waiting, 2 is gone"
+
+    assert _vote(rank, monkeypatch, peers=(_has(1),))[3] == 1
+    rank.engine._run_dp_round(1)
+    assert rank.ran == [("resume_memory", 1)] and rank.numbers() == []
 
 
 def test_a_group_that_is_shutting_down_runs_nothing():

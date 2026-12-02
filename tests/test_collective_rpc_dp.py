@@ -272,6 +272,54 @@ def test_a_dp_sync_command_cannot_go_to_some_engines_only():
     mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=range(2))
 
 
+def _syncing_mgr(engines, pp_size):
+    """A manager whose engines answer at once: the real `broadcast_utility_command_sync`
+    and `broadcast_utility_command`, with what each engine was sent recorded."""
+    mgr = _mgr(engines)
+    mgr.pp_size = pp_size
+    mgr._dp_seq = itertools.count(1)
+    del mgr.broadcast_utility_command  # drop _mgr's recording stub
+    sent = []
+
+    def send(dp_rank, payload, copy=False):
+        body = pickle.loads(payload)[1]
+        sent.append((dp_rank, body))
+        mgr._route_utility_response(
+            dp_rank, {"cmd": body["cmd"], "request_id": body["request_id"], "result": 1}
+        )
+
+    mgr._send_control = send
+    return mgr, sent
+
+
+def test_a_wake_across_dp_engines_goes_to_all_of_them_in_one_phase_with_a_number():
+    mgr, sent = _syncing_mgr(3, pp_size=1)
+
+    replies = mgr.broadcast_utility_command_sync(
+        "resume_memory", tags=["kv_cache"], dp_sync=True, timeout=5
+    )
+
+    assert len(replies) == 3
+    assert [rank for rank, _ in sent] == [0, 1, 2]
+    assert {body["dp_seq"] for _, body in sent} == {1}
+    assert all(body["dp_sync"] is True for _, body in sent)
+
+
+def test_a_wake_under_pipeline_parallelism_is_sent_head_first_and_not_as_dp_sync():
+    # PP stages are the engines of one replica, not a DP group, and the KV change goes
+    # to the head before the later stages: dp_sync has nothing to run together and
+    # must not make the send raise.
+    mgr, sent = _syncing_mgr(2, pp_size=2)
+
+    replies = mgr.broadcast_utility_command_sync(
+        "resume_memory", tags=["kv_cache"], dp_sync=True, timeout=5
+    )
+
+    assert len(replies) == 2
+    assert [rank for rank, _ in sent] == [0, 1], "the head first, then the stage"
+    assert all(not body.get("dp_sync") and "dp_seq" not in body for _, body in sent)
+
+
 def test_collective_rpc_carries_dp_sync_to_the_engines():
     mgr = _mgr(1)
 

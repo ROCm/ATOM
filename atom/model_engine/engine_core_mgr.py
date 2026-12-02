@@ -2263,6 +2263,11 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if kwargs.get("dp_sync") and getattr(self, "pp_size", 1) > 1:
+            # Pipeline stages are the engines of one replica, not a DP group, and a
+            # command that moves the KV pool goes to the head first (`_utility_phases`):
+            # there is nothing to run together.
+            kwargs["dp_sync"] = False
         if kwargs.get("dp_sync"):
             if _ranks is not None and set(_ranks) != set(
                 range(len(self.control_sockets))
