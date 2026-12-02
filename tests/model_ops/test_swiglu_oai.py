@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""gfx1250: the fused SwiGLU-OAI + group32 MXFP8 kernel against the split route."""
+"""The fused SwiGLU-OAI + group32 MXFP8 kernel (gfx1250) against the split
+route, and the split route under torch.compile (any GPU)."""
 
 import pytest
 import torch
@@ -16,8 +17,9 @@ def _on_gfx1250() -> bool:
     return get_gfx_runtime() == "gfx1250"
 
 
-if not _on_gfx1250():
-    pytest.skip("SwiGLU-OAI MXFP8 runs on gfx1250 only", allow_module_level=True)
+requires_gfx1250 = pytest.mark.skipif(
+    not _on_gfx1250(), reason="SwiGLU-OAI MXFP8 runs on gfx1250 only"
+)
 
 ARGS = (1.702, 1.0, 7.0)  # MiniMax-M3's alpha, beta, limit
 
@@ -44,6 +46,7 @@ def _assert_same_bytes(actual, expected) -> None:
         assert torch.equal(a.view(torch.uint8), e.view(torch.uint8))
 
 
+@requires_gfx1250
 @pytest.mark.parametrize("intermediate", [768, 3072])  # TP4 shared / dense MLP
 @pytest.mark.parametrize("rows", [1, 8, 96, 256])
 def test_fused_bytes_equal_the_split_route(rows: int, intermediate: int) -> None:
@@ -59,12 +62,13 @@ def test_fused_bytes_equal_the_split_route(rows: int, intermediate: int) -> None
     _assert_same_bytes((quantized, scale), expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_split_keeps_fp32_math_under_torch_compile() -> None:
     """Inductor passes a user Triton kernel's Python float arguments as FP64
     (eager Triton: FP32). The split kernel still computes in FP32, so inside a
-    compiled model it writes the eager bytes, and the fused kernel's bytes
-    equal its quantization there too. 3M values: FP64 math moved about 60 of
-    them by one BF16 ulp."""
+    compiled model it writes the eager bytes, and on gfx1250 the fused kernel's
+    bytes equal its quantization there too. 3M values: FP64 math moved about
+    60 of them by one BF16 ulp."""
     from atom.model_ops.blockscale import quantize_fp8
     from atom.model_ops.swiglu_oai import swiglu_oai_split, swiglu_oai_split_mxfp8
 
@@ -74,4 +78,6 @@ def test_split_keeps_fp32_math_under_torch_compile() -> None:
     gate_up = _gate_up(4096, 768)
     compiled = torch.compile(split, dynamic=True)(gate_up)
     assert torch.equal(compiled.view(torch.int16), split(gate_up).view(torch.int16))
-    _assert_same_bytes(swiglu_oai_split_mxfp8(gate_up, *ARGS), quantize_fp8(compiled))
+    if _on_gfx1250():
+        fused = swiglu_oai_split_mxfp8(gate_up, *ARGS)
+        _assert_same_bytes(fused, quantize_fp8(compiled))
