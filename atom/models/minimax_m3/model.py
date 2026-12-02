@@ -362,11 +362,10 @@ class MiniMaxM3MoE(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
-        router_logits = self.gate(hidden_states)
-
+        # The routing runs the gate's GEMM itself: with the top-k in one launch
+        # where aiter fuses them (FusedMoE.select_experts).
         routed_output = self.experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
+            hidden_states=hidden_states, router_weight=self.gate.weight
         )
         if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
             routed_output = routed_output * self.routed_scaling_factor

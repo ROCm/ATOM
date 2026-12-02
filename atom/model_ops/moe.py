@@ -9,7 +9,14 @@ from enum import Enum
 from functools import cache, lru_cache
 
 import torch
-from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
+from aiter import (
+    ActivationType,
+    QuantType,
+    dtypes,
+    get_hip_quant,
+    router_topk_gating,
+    topk_gating,
+)
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
@@ -507,18 +514,30 @@ def get_max_tokens_across_dispatchers(input: torch.Tensor) -> int:
     return input.item()
 
 
+def router_gemm(
+    hidden_states: torch.Tensor, router_weight: torch.Tensor
+) -> torch.Tensor:
+    """The logits of an unquantized router weight, as its `ReplicatedLinear`
+    gives them (`tgemm.mm`, bf16 out)."""
+    from aiter.tuned_gemm import tgemm
+
+    return tgemm.mm(hidden_states, router_weight, otype=dtypes.bf16)
+
+
 def _select_logical(
     layer: torch.nn.Module,
     x: torch.Tensor,
     router_logits: torch.Tensor,
     num_routing_experts: int,
     num_fused_shared_experts: int,
+    router_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The layer's routing over `num_routing_experts` logical experts,
     `num_fused_shared_experts` shared columns widened in."""
     return FusedMoE.select_experts(
         hidden_states=x,
         router_logits=router_logits,
+        router_weight=router_weight,
         use_grouped_topk=layer.use_grouped_topk,
         top_k=layer.top_k,
         renormalize=layer.renormalize,
@@ -598,16 +617,22 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         raise NotImplementedError
 
     def select_experts(
-        self, layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None,
+        router_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(topk_weights, topk_ids)` of the rows `x` scored `router_logits`,
-        logical: `place_experts` puts them on the experts that run them."""
+        """`(topk_weights, topk_ids)` of the rows `x` scored `router_logits`
+        (or by `router_weight`, see `FusedMoE.select_experts`), logical:
+        `place_experts` puts them on the experts that run them."""
         return _select_logical(
             layer,
             x,
             router_logits,
             layer.global_num_experts,
             layer.num_fused_shared_experts,
+            router_weight,
         )
 
     def place_experts(
@@ -2184,17 +2209,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     @mark_trace
     def select_experts(
-        self, layer: torch.nn.Module, x: torch.Tensor, router_logits: torch.Tensor
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None,
+        router_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The base routing over the layer's logical experts, its prefilled
         shared column widened in where the legacy layout fuses one."""
-        if self._flydsl_herd_step(layer, router_logits):
+        if self._flydsl_herd_step(layer, x):
             # Raw Top-(K+1) scores; fused_moe(herd_topk=K) drops and scales.
             # Pad rows route to -1, and the drop keeps them out of its
             # popularity only by the count apply() passes as num_local_tokens.
             return FusedMoE.select_experts(
                 hidden_states=x,
                 router_logits=router_logits,
+                router_weight=router_weight,
                 top_k=layer.top_k + 1,
                 use_grouped_topk=layer.use_grouped_topk,
                 topk_group=layer.topk_group,
@@ -2210,6 +2240,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             router_logits,
             layout.num_routed,
             0 if layout.uses_all2all_fusion else layer.num_fused_shared_experts,
+            router_weight,
         )
 
     def place_experts(
@@ -2635,13 +2666,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             **shared_kwargs,
         )
 
-    def _flydsl_herd_step(
-        self, layer: torch.nn.Module, router_logits: torch.Tensor
-    ) -> bool:
+    def _flydsl_herd_step(self, layer: torch.nn.Module, x: torch.Tensor) -> bool:
         """Whether this step routes Top-(K+1) candidates for fused_moe(herd_topk):
         decode steps in aiter's HERD window that reach the FlyDSL experts, on
         a `_herd_routing` routing (the drop renormalises the kept K)."""
-        tokens = router_logits.shape[0]
+        tokens = x.shape[0]
         if (
             not self.use_flydsl_herd
             or self.use_triton
@@ -3730,6 +3759,33 @@ moe_forward_op = direct_register_custom_op(
     op_func=moe_forward,
     mutates_args=["hidden_states"],
     fake_impl=moe_forward_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def moe_forward_router(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    atom_config = get_current_atom_config()
+    self = atom_config.compilation_config.static_forward_context[layer_name]
+    return self.forward_impl(hidden_states, None, router_weight=router_weight)
+
+
+def moe_forward_router_fake(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+moe_forward_router_op = direct_register_custom_op(
+    op_name="moe_forward_router",
+    op_func=moe_forward_router,
+    mutates_args=["hidden_states"],
+    fake_impl=moe_forward_router_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -5561,7 +5617,7 @@ class FusedMoE(torch.nn.Module):
     @staticmethod
     def select_experts(
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         top_k: int,
         use_grouped_topk: bool,
         renormalize: bool,
@@ -5574,7 +5630,18 @@ class FusedMoE(torch.nn.Module):
         num_fused_shared_experts: int = 0,
         fused_shared_experts_scoring_func: str | None = None,
         routed_scaling_factor: float = 1.0,
+        router_weight: torch.Tensor | None = None,
     ):
+        """`router_logits` None: the rows are scored by `router_weight`, an
+        unquantized [E, K] router; the `topk_gating` routing then runs the router
+        GEMM itself (`aiter.router_topk_gating`, one launch where aiter fuses
+        them), and every other routing takes the GEMM's logits first."""
+        if router_logits is None and (
+            custom_routing_function is not None
+            or use_grouped_topk
+            or scoring_func not in ("sigmoid", "sqrtsoftplus")
+        ):
+            router_logits = router_gemm(hidden_states, router_weight)
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
@@ -5591,7 +5658,8 @@ class FusedMoE(torch.nn.Module):
 
         # Every kernel below routes the rows at or past the pass's real row
         # count to -1, which dispatch and the experts skip.
-        num_valid_rows = pass_scheduled_tokens_gpu(router_logits.shape[0])
+        rows = (hidden_states if router_logits is None else router_logits).shape[0]
+        num_valid_rows = pass_scheduled_tokens_gpu(rows)
         # DeekSeekv2 uses grouped_top_k
         if use_grouped_topk:
             assert topk_group is not None
@@ -5622,7 +5690,7 @@ class FusedMoE(torch.nn.Module):
                     num_valid_rows=num_valid_rows,
                 )
             elif scoring_func in ("sigmoid", "sqrtsoftplus"):
-                tokens_num = router_logits.shape[0]
+                tokens_num = rows
                 fuse_shared = num_fused_shared_experts > 0
                 if fuse_shared:
                     total_topk_weights, total_topk_ids = topk_meta_rows(tokens_num)
@@ -5633,13 +5701,13 @@ class FusedMoE(torch.nn.Module):
                         tokens_num,
                         top_k,
                         dtype=torch.int32,
-                        device=router_logits.device,
+                        device=hidden_states.device,
                     )
                     topk_weights = torch.empty(
                         tokens_num,
                         top_k,
                         dtype=torch.float32,
-                        device=router_logits.device,
+                        device=hidden_states.device,
                     )
 
                 # MiniMax-M3 applies the routed scale outside MoE when shared
@@ -5649,10 +5717,16 @@ class FusedMoE(torch.nn.Module):
                     if fuse_shared or scoring_func == "sqrtsoftplus"
                     else 1.0
                 )
-                topk_gating(
+                # topk_gating over the logits, or over the router's GEMM
+                gating, scored = (
+                    (topk_gating, (router_logits,))
+                    if router_logits is not None
+                    else (router_topk_gating, (hidden_states, router_weight))
+                )
+                gating(
                     topk_weights,
                     topk_ids,
-                    router_logits,
+                    *scored,
                     e_score_correction_bias,
                     renormalize,
                     route_scale,
@@ -5688,9 +5762,23 @@ class FusedMoE(torch.nn.Module):
             router_logits.dtype
         )
 
-    def forward(self, hidden_states: torch.Tensor, router_logits: torch.Tensor):
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        router_weight: torch.Tensor | None = None,
+    ):
+        """The layer on rows routed by `router_logits`, or by `router_weight`:
+        an unquantized [E, K] router (a `ReplicatedLinear`'s weight) whose GEMM
+        the routing runs itself (`select_experts`)."""
         # The custom op is an opaque boundary for torch.compile and for
         # TorchDispatchMode (FakeTensorMode, make_fx); eager calls skip it.
+        if router_logits is None:
+            if self.balance_router_logits is None:
+                return moe_forward_router_op(
+                    hidden_states, router_weight, self.layer_name
+                )
+            router_logits = router_gemm(hidden_states, router_weight)
         return moe_forward_op(
             hidden_states,
             self._routing_logits(hidden_states, router_logits),
@@ -5862,9 +5950,10 @@ class FusedMoE(torch.nn.Module):
     def forward_impl_graph(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        router_weight: torch.Tensor | None = None,
     ):
         # There are three mode
         # 1. Pure DP mode: only DP is used
@@ -5884,7 +5973,7 @@ class FusedMoE(torch.nn.Module):
         # routing masks its own pad rows, and the gather then moves top-k
         # weights and ids rather than router logits.
         topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
+            self, hidden_states, router_logits, router_weight
         )
         x_scale = None
         if use_dp_gather_scatter:
@@ -5955,17 +6044,21 @@ class FusedMoE(torch.nn.Module):
     def forward_impl(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        router_weight: torch.Tensor | None = None,
     ):
-        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
+        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`;
+        `router_weight` in place of `router_logits`: see `forward`."""
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
             hidden_states.shape[0]
         ):
+            if router_logits is None:
+                router_logits = router_gemm(hidden_states, router_weight)
             return self.sp_mega_moe.forward(self, hidden_states, router_logits)
 
         if get_dp_group().world_size > 1:
@@ -5974,13 +6067,14 @@ class FusedMoE(torch.nn.Module):
                 router_logits,
                 shared_add=shared_add,
                 shared_ready=shared_ready,
+                router_weight=router_weight,
             )
 
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
         # forward_impl_graph. Dropped again below.
         topk_weights, topk_ids = self.quant_method.select_experts(
-            self, hidden_states, router_logits
+            self, hidden_states, router_logits, router_weight
         )
         dp_repeat = self.moe_parallel_config.dp_logical_ratio
         local_rows = hidden_states.shape[0]
