@@ -61,11 +61,10 @@ def _reference(block_tables, anchors, alloc_pages, scheduled_bs, pad_ctx):
 
 
 @pytest.mark.parametrize("H", [1, 2, 4])  # KV heads a rank: TP >= 4, TP2, TP1
-@pytest.mark.parametrize("stage", [True, False])
 @pytest.mark.parametrize(
     "running_bs,scheduled_bs", [(1, 1), (8, 5), (16, 16), (64, 61)]
 )
-def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage, H):
+def test_block_meta_matches_torch_path(running_bs, scheduled_bs, H):
     import triton
 
     from atom.models.minimax_m3.dspark import _block_meta_kernel
@@ -102,28 +101,25 @@ def test_block_meta_matches_torch_path(running_bs, scheduled_bs, stage, H):
     # the published form: real rows' page counts, stale garbage past them
     alloc = torch.full((running_bs,), -5, dtype=torch.int32, device=dev)
     alloc[:scheduled_bs] = torch.from_numpy(alloc_pages).to(dev)
-    staged_anchor = torch.full_like(anchors, -1) if stage else anchors.clone()
+    staged_anchor = torch.full_like(anchors, -1)
     ids_out = torch.full((running_bs,), -1, dtype=torch.int32, device=dev)
-    # STAGE: anchors come from positions[rows]; next ids are clamped to the vocab
+    # the anchors come from positions[rows]; next ids are clamped to the vocab
     positions = torch.zeros(10 * running_bs * 8, device=dev, dtype=torch.int64)
     rows = torch.arange(scheduled_bs, device=dev, dtype=torch.int64) * 8 + 7
     positions[rows] = anchors[:scheduled_bs]
     next_ids = torch.randint(-3, 210000, (scheduled_bs,), device=dev, dtype=torch.int32)
-    if not stage:  # the default: every staging pointer aliases the anchors
-        next_ids = positions = rows = ids_out = staged_anchor
     _block_meta_kernel[(running_bs,)](
         staged_anchor, block_tables, block_tables.stride(0), alloc,
         next_ids, positions, rows, ids_out, 200063,
         pos, slots, ctx, rows_bt, rows_len,
         scheduled_bs, W, T=T, TP=8, ENTRY=ENTRY, WINDOW=WINDOW, PW=pw,
         PWP=triton.next_power_of_2(pw), PAD_CTX=pad_ctx, SUB=8, PAGE=16, H=H,
-        STAGE=stage, num_warps=4,
+        num_warps=4,
     )  # fmt: skip
     torch.testing.assert_close(staged_anchor, anchors)
-    if stage:
-        want_ids = torch.zeros(running_bs, dtype=torch.int32, device=dev)
-        want_ids[:scheduled_bs] = next_ids.clamp(0, 200063)
-        torch.testing.assert_close(ids_out, want_ids)
+    want_ids = torch.zeros(running_bs, dtype=torch.int32, device=dev)
+    want_ids[:scheduled_bs] = next_ids.clamp(0, 200063)
+    torch.testing.assert_close(ids_out, want_ids)
     r_pos, r_slots, r_ctx, r_tables, r_lens = ref
     torch.testing.assert_close(pos, r_pos)
     torch.testing.assert_close(slots, r_slots)
@@ -207,9 +203,13 @@ def test_build_block_metadata_published_equals_host_upload(running_bs, scheduled
             torch.empty(running_bs, dtype=torch.int32, device=dev),
         )
         meta = SimpleNamespace()
+        # staged as serving does: each anchor is its own row of `positions`
+        rows = torch.arange(running_bs, dtype=torch.int32, device=dev)
+        next_ids = torch.zeros(running_bs, dtype=torch.int32, device=dev)
+        ids_out = torch.empty(running_bs, dtype=torch.int32, device=dev)
         MiniMaxM3DSpark.build_block_metadata(
-            model, meta, block_tables, anchors, *out, alloc,
-            scheduled_bs, ENTRY, 1 + T,
+            model, meta, block_tables, anchors.clone(), *out, alloc,
+            scheduled_bs, ENTRY, 1 + T, stage=(next_ids, anchors, rows, ids_out),
         )  # fmt: skip
         return *out, meta.dspark_bt16_rows.clone(), meta.dspark_ctx_rows.clone()
 
