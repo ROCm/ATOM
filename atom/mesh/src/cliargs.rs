@@ -297,8 +297,9 @@ pub struct CliArgs {
 
     /// With --kv-events, what a token a worker's engine will copy in from the device pool of
     /// another rank of its share group (ATOM's umbp_pool) counts for in cache_aware's match
-    /// rate (0 to 1), against one its own device cache holds; 0 ignores share groups
-    #[arg(long, default_value_t = 0.9, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    /// rate (0 to 1), against one its own device cache holds; 0, the default, ignores
+    /// share groups
+    #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_share_weight: f64,
 
     // ==================== PD Disaggregation ====================
@@ -1165,7 +1166,7 @@ impl Default for CliArgs {
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
             kv_storage_weight: 0.0,
-            kv_share_weight: 0.9,
+            kv_share_weight: 0.0,
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,

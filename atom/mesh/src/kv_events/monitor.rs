@@ -1293,7 +1293,11 @@ mod tests {
             .into();
         let (prompt, device): (Vec<u32>, _) = ((1..=10).collect(), [Some(8), Some(0)]);
         assert_eq!(monitor.match_workers(&prompt, &workers), device);
-        let hits = monitor.tiered_hits(&prompt, &workers, &TierWeights::default());
+        let counted = TierWeights {
+            shared: 0.9,
+            stored: 0.0,
+        };
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
         let hit = |device, shared| {
             Some(TieredHit {
                 device,

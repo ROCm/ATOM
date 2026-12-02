@@ -47,7 +47,7 @@ pub struct TierWeights {
 impl Default for TierWeights {
     fn default() -> Self {
         Self {
-            shared: 0.9,
+            shared: 0.0,
             stored: 0.0,
         }
     }
@@ -95,12 +95,12 @@ mod tests {
             (3000, 11_008, Some(16_384)),
             (1, 4, Some(11)),
         ];
-        // The defaults of the two flags, then others, 0 and 1 included.
+        // The defaults of the two flags, then others, 1 included.
         let weights = [
+            (0.0, 0.0),
             (0.9, 0.0),
             (0.9, 0.6),
             (0.5, 1.0),
-            (0.0, 0.0),
             (0.0, 0.3),
             (1.0, 1.0),
             (0.1, 0.7),
@@ -133,6 +133,12 @@ mod tests {
             shared: 60,
             stored: Some(16),
         };
-        assert_eq!(effective_cached(&hit, &TierWeights::default()), 74.0);
+        let weights = TierWeights {
+            shared: 0.9,
+            stored: 0.0,
+        };
+        assert_eq!(effective_cached(&hit, &weights), 74.0);
+        // By default neither lower tier counts.
+        assert_eq!(effective_cached(&hit, &TierWeights::default()), 20.0);
     }
 }

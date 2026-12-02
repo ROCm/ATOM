@@ -294,7 +294,12 @@ mod tests {
             shared: 0.0,
             stored: 0.0,
         };
-        for weights in [unweighed, TierWeights::default()] {
+        // A share group counted and no store: no store is asked either.
+        let shared_alone = TierWeights {
+            shared: 0.9,
+            stored: 0.0,
+        };
+        for weights in [unweighed, shared_alone] {
             assert_eq!(tiers.tiered_hits(&prompt, &workers, &weights).await, hits);
         }
         assert_eq!(pool.asked.load(Ordering::Relaxed), 0);
@@ -309,10 +314,7 @@ mod tests {
         assert_eq!(pool.asked.load(Ordering::Relaxed), 1);
         assert!(lookups());
         // The index is asked at the policy's weights, each time.
-        assert_eq!(
-            *index.1.lock(),
-            [unweighed, TierWeights::default(), weighed]
-        );
+        assert_eq!(*index.1.lock(), [unweighed, shared_alone, weighed]);
 
         // With no stores to ask, the index answers alone.
         let alone = KvTiers::new(index, None);

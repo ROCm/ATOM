@@ -102,8 +102,8 @@ pub struct RouterConfig {
     #[serde(default)]
     pub kv_storage_weight: f64,
     /// What a token a worker copies in from its share group counts for in routing, against
-    /// one on its device; 0 ignores share groups.
-    #[serde(default = "default_kv_share_weight")]
+    /// one on its device; 0, the default, ignores share groups.
+    #[serde(default)]
     pub kv_share_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
@@ -586,10 +586,6 @@ fn default_kv_storage_deadline_ms() -> u64 {
     3
 }
 
-fn default_kv_share_weight() -> f64 {
-    0.9
-}
-
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
@@ -613,7 +609,7 @@ impl Default for RouterConfig {
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_weight: 0.0,
-            kv_share_weight: default_kv_share_weight(),
+            kv_share_weight: 0.0,
             api_key: None,
             metrics: None,
             log_dir: None,
