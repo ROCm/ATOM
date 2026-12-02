@@ -43,6 +43,7 @@ class _Engine:
             _external_to_internal={},
             _internal_to_external={},
         )
+        self.recapture_wedged = None
         self.core_mgr = types.SimpleNamespace(
             add_request=self._add,
             abort_request=self.aborted.append,

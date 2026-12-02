@@ -13,7 +13,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
-from atom.model_engine.engine_utility import RECAPTURE_CMD
+from atom.model_engine.engine_utility import DEFAULT_CAPTURE_TIMEOUT_S, RECAPTURE_CMD
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
@@ -92,8 +92,14 @@ def prepare_config(model, tokenizer=None, **kwargs):
     return config, tokenizer
 
 
-# What the engines are given to record their graphs again.
-_RECAPTURE_TIMEOUT_S = 600.0
+# What the command may take beyond two capture watchdogs (the preflight, the votes).
+_RECAPTURE_COMMAND_MARGIN_S = 120.0
+
+
+class EngineWedged(RuntimeError):
+    """A recapture never ended on a rank or a peer: the engines' collectives are broken
+    and only a restart recovers them (aborting the stuck ranks would break the
+    distributed state)."""
 
 
 class LLMEngine:
@@ -101,6 +107,8 @@ class LLMEngine:
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
+        # Why a recapture wedged the engines (None: none did): they need a restart.
+        self.recapture_wedged: str | None = None
         self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
@@ -268,7 +276,12 @@ class LLMEngine:
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
 
-    def recapture(self, drain: bool = True, timeout: float = 300.0) -> dict:
+    def recapture(
+        self,
+        drain: bool = True,
+        timeout: float = 300.0,
+        capture_timeout: float = DEFAULT_CAPTURE_TIMEOUT_S,
+    ) -> dict:
         """Drain the engines, record their CUDA graphs again over the KV pool they hold,
         and let the requests they held run.
 
@@ -278,41 +291,82 @@ class LLMEngine:
         ``drain``: the running requests finish and new ones are held
         (``pause_generation("wait")``) for at most *timeout* seconds; without it, what
         is running is preempted and recomputes (a KV change does that). The prefix
-        index is dropped (the capture may zero the pool).
+        index is dropped (the capture may zero the pool). *capture_timeout* is the
+        watchdog of the capture itself, apart from the drain's: a rank that has not
+        answered by then is stuck in a collective (its peer failed), and nothing in
+        process can release it.
 
-        Returns ``{"recaptured": bool, "drained": bool, "phases": {...seconds},
-        "engines": [{"engine", "status", "graphs", "capture_s", "error"}]}``.
-        ``recaptured`` is False when an engine's status is not ``"ok"``: ``"degraded"``
-        and ``"failed"`` leave every engine of a DP group serving eagerly together
-        (``atom:cudagraph_degraded_engines``), and the next call, or a wake, records
-        the graphs again. Raises ``RuntimeError`` with the reason, nothing changed, when
-        an engine cannot (pipeline parallelism, a P/D instance, held already), and
-        ``TimeoutError`` when the drain or the command missed its deadline.
+        Returns ``{"recaptured": bool, "drained": bool, "restart_required": bool,
+        "phases": {...seconds}, "engines": [{"engine", "status", "graphs",
+        "capture_s", "error"}]}``. ``recaptured`` is False when an engine's status is
+        not ``"ok"``: ``"degraded"`` and ``"failed"`` leave every engine of a DP group
+        serving eagerly together (``atom:cudagraph_degraded_engines``), and the next
+        call, or a wake, records the graphs again. ``"wedged"`` (``restart_required``):
+        the capture never ended on a rank or a peer; the hold is **not** lifted, every
+        later call raises `EngineWedged`, `/health` is unhealthy
+        (``atom:engine_wedged_engines``) and the process must be restarted.
+
+        Raises ``RuntimeError`` with the reason, nothing changed, when an engine cannot
+        (pipeline parallelism, a P/D instance, held already) or is not ready to capture
+        (the preflight of every rank, agreed across the DP group before any capture),
+        ``TimeoutError`` when the drain missed its deadline (nothing changed), and
+        `EngineWedged` when a previous call wedged the engines.
         """
+        if self.recapture_wedged is not None:
+            raise EngineWedged(self.recapture_wedged)
         started = time.perf_counter()
         pause_id = self.core_mgr.pause_generation("wait", timeout) if drain else None
         drained = time.perf_counter()
+        wedged = False
         try:
             # Every DP engine runs it in the same round of its loop: the capture runs
-            # the model's collectives (see `AsyncLLMEngine.wake_up`).
+            # the model's collectives (see `AsyncLLMEngine.wake_up`). What an engine
+            # takes beyond the capture itself: the preflight and two votes.
             replies = self.core_mgr.broadcast_utility_command_sync(
-                RECAPTURE_CMD, timeout=_RECAPTURE_TIMEOUT_S, dp_sync=True
+                RECAPTURE_CMD,
+                timeout=2 * capture_timeout + _RECAPTURE_COMMAND_MARGIN_S,
+                dp_sync=True,
+                capture_timeout=capture_timeout,
             )
-        finally:
-            if pause_id is not None:
+        except TimeoutError as exc:
+            # The engines did not even answer after their own watchdogs: unknown, wedged.
+            wedged = True
+            replies = []
+            self.recapture_wedged = f"no engine answered the recapture: {exc}"
+        except BaseException:
+            if pause_id is not None:  # refused or failed to send: nothing changed
                 self.core_mgr.resume_generation(pause_id)
+            raise
         engines = [{"engine": i, **reply["result"]} for i, reply in enumerate(replies)]
+        stuck = [e for e in engines if e["status"] == "wedged"]
+        if stuck:
+            wedged = True
+            self.recapture_wedged = "; ".join(
+                f"engine {e['engine']}: {e['error']}" for e in stuck
+            )
+        if pause_id is not None and not wedged:
+            self.core_mgr.resume_generation(pause_id)
+        elif wedged:
+            logger.error(
+                "recapture wedged the engines: the hold is not lifted, restart required"
+            )
+        refused = [e for e in engines if e["status"] == "refused"]
+        if refused:
+            raise RuntimeError(
+                "recapture refused before anything was dropped: "
+                + "; ".join(f"engine {e['engine']}: {e['error']}" for e in refused)
+            )
         return {
-            "recaptured": all(e["status"] == "ok" for e in engines),
+            "recaptured": not wedged and all(e["status"] == "ok" for e in engines),
             "drained": drain,
+            "restart_required": wedged,
             "phases": {
                 "drain_s": drained - started,
-                "capture_s": max(
-                    (e.get("capture_s", 0.0) for e in engines), default=0.0
-                ),
+                "capture_s": max((e.get("capture_s", 0.0) for e in engines), default=0.0),
                 "total_s": time.perf_counter() - started,
             },
             "engines": engines,
+            **({"detail": self.recapture_wedged} if wedged else {}),
         }
 
     def reset_prefix_cache(self) -> bool:
@@ -684,6 +738,7 @@ class LLMEngine:
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
             "graphs_degraded_engines": summed("graphs_degraded"),
+            "wedged_engines": summed("wedged"),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {

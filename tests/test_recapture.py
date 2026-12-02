@@ -6,6 +6,7 @@
 requests run. The runner's method, the engine's utility command, the DP vote, the
 degraded state and the engine class that drives it."""
 
+import datetime
 import queue
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from atom.model_engine.collective_rpc import (
     RpcResult,
 )
 from atom.model_engine.engine_utility import (
+    DEFAULT_CAPTURE_TIMEOUT_S,
     RECAPTURE_CMD,
     EngineUtilityHandler,
     kv_change,
@@ -82,18 +84,41 @@ def _engine(scheduler):
 class _Runners:
     """The runner side of one engine: what `utility_rpc` is asked, and its replies."""
 
-    def __init__(self, *values, errors=()):
+    def __init__(self, *values, errors=(), stuck=(), not_ready=None):
         self.values, self.errors, self.asked = values, dict(errors), []
+        self.stuck, self.not_ready = set(stuck), not_ready
         self.degraded_with = None
+        self.timeouts = {}
 
     def utility_rpc(self, method, payload, timeout):
         self.asked.append(method)
+        self.timeouts[method] = timeout
         if method == "degrade_graphs":
             self.degraded_with = payload.args[0]
             return [RpcResult(payload.request_id, r, value=None) for r in range(2)]
+        if method == "recapture_preflight":
+            return [
+                RpcResult(
+                    payload.request_id,
+                    rank,
+                    value={
+                        "ok": self.not_ready is None or rank != self.not_ready[0],
+                        "reason": None if self.not_ready is None else self.not_ready[1],
+                    },
+                )
+                for rank in range(len(self.values))
+            ]
         return [
             RpcResult(
-                payload.request_id, rank, value=value, error=self.errors.get(rank)
+                payload.request_id,
+                rank,
+                value=value,
+                error=(
+                    f"timed out waiting for {method!r} on TP rank {rank}"
+                    if rank in self.stuck
+                    else self.errors.get(rank)
+                ),
+                timed_out=rank in self.stuck,
             )
             for rank, value in enumerate(self.values)
         ]
@@ -111,13 +136,13 @@ def _handler(engine, runners):
     return handler
 
 
-def _recapture(engine, runners):
+def _recapture(engine, runners, **args):
     out = queue.Queue()
     handler = EngineUtilityHandler(
         runners, out, label="test", scheduler=engine.scheduler
     )
     pending = queue.Queue()
-    pending.put_nowait((RECAPTURE_CMD, {}))
+    pending.put_nowait((RECAPTURE_CMD, args))
     handler.process_queue(pending, engine)
     kind, reply = out.get_nowait()
     assert kind == "UTILITY_RESPONSE" and out.empty(), "one answer"
@@ -129,9 +154,12 @@ def _recapture(engine, runners):
 
 def test_the_command_is_a_kv_change_and_the_runner_methods_are_the_engines_alone():
     assert kv_change(RECAPTURE_CMD, {}) == "kv"
-    assert {"recapture_graphs", "degrade_graphs", "graph_status"} <= (
-        UTILITY_MANAGED_RUNNER_METHODS
-    )
+    assert {
+        "recapture_graphs",
+        "recapture_preflight",
+        "degrade_graphs",
+        "graph_status",
+    } <= UTILITY_MANAGED_RUNNER_METHODS
 
 
 def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
@@ -141,7 +169,7 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
 
     reply = _recapture(engine, runners)
 
-    assert runners.asked == ["recapture_graphs"]
+    assert runners.asked == ["recapture_preflight", "recapture_graphs"]
     assert reply == {
         "cmd": RECAPTURE_CMD,
         "result": {
@@ -153,6 +181,19 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
     }
     assert not sched.running, "what was running was preempted, as for any KV change"
     assert not engine._kv_pool_released, "the pool was never released"
+
+
+def test_the_capture_has_a_watchdog_of_its_own():
+    sched, _ = _running(1)
+    runners = _Runners(_rank(), _rank())
+
+    _recapture(_engine(sched), runners, capture_timeout=45)
+
+    assert runners.timeouts["recapture_graphs"] == 45
+    # Without one in the request, the default.
+    runners = _Runners(_rank(), _rank())
+    _recapture(_engine(_running(1)[0]), runners)
+    assert runners.timeouts["recapture_graphs"] == DEFAULT_CAPTURE_TIMEOUT_S
 
 
 def test_a_rank_whose_graphs_could_not_be_recorded_degrades_the_whole_engine():
@@ -167,37 +208,45 @@ def test_a_rank_whose_graphs_could_not_be_recorded_degrades_the_whole_engine():
     assert result["status"] == "degraded" and result["graphs"] == "failed"
     assert "oom" in result["error"]
     # The rank whose capture worked drops its graphs too: the engine runs alike.
-    assert runners.asked == ["recapture_graphs", "degrade_graphs"]
+    assert runners.asked == [
+        "recapture_preflight",
+        "recapture_graphs",
+        "degrade_graphs",
+    ]
     assert "oom" in runners.degraded_with
 
 
-def test_the_engines_vote_once_whatever_happened_here():
+def test_the_engines_vote_before_the_capture_and_after_it_whatever_happened_here():
     votes = []
     for runners in (
         _Runners(_rank(), _rank()),
         _Runners(_rank(), _rank(graph_error="oom", graphs="failed")),
         _Runners(None, None, errors={0: "boom", 1: "boom"}),
+        _Runners(_rank(), _rank(), stuck={1}),
     ):
         sched, _ = _running(1)
         engine = _engine(sched)
-        engine.agree_across_dp = lambda ok, votes=votes: votes.append(ok) or ok
+        engine.vote_across_dp = lambda level, timeout, votes=votes: (
+            votes.append(level) or level
+        )
 
         _recapture(engine, runners)
 
-    assert votes == [True, False, False], "a peer waits for every engine's vote"
+    # ready (1), then 2 ok / 1 failed / 1 failed / 0 wedged
+    assert votes == [1, 2, 1, 1, 1, 1, 1, 0], "a peer waits for every vote"
 
 
 def test_a_peer_that_failed_makes_this_engine_degrade_with_it():
     sched, _ = _running(1)
     engine = _engine(sched)
     runners = _Runners(_rank(), _rank())
-    engine.agree_across_dp = lambda ok: False  # another DP engine could not record
+    engine.vote_across_dp = lambda level, timeout: 1 if level == 2 else level
 
     result = _recapture(engine, runners)["result"]
 
     assert result["status"] == "degraded" and result["graphs"] == "failed"
     assert "peer engine" in result["error"]
-    assert runners.asked == ["recapture_graphs", "degrade_graphs"]
+    assert runners.asked[-1] == "degrade_graphs"
     assert runners.degraded_with == result["error"]
 
 
@@ -209,7 +258,7 @@ def test_a_runner_that_raised_is_reported_and_the_others_are_degraded_too():
     result = _recapture(engine, runners)["result"]
 
     assert result["status"] == "failed" and "exploded" in result["error"]
-    assert runners.asked == ["recapture_graphs", "degrade_graphs"]
+    assert runners.asked[-1] == "degrade_graphs"
 
 
 def test_the_engine_remembers_it_is_degraded_for_the_metrics_and_clears_it_on_success():
@@ -229,36 +278,145 @@ def test_the_engine_remembers_it_is_degraded_for_the_metrics_and_clears_it_on_su
     assert handler.collect_metrics()["graphs_degraded"] == 0
 
 
-def test_dp_engines_agree_on_the_minimum_of_their_verdicts(monkeypatch):
+# -- preflight: fail before any collective ---------------------------------------------
+
+
+def test_a_rank_that_is_not_ready_stops_the_recapture_before_anything_is_dropped():
+    sched, seqs = _running(1)
+    engine = _engine(sched)
+    runners = _Runners(_rank(), _rank(), not_ready=(1, "0.10 GiB free"))
+
+    result = _recapture(engine, runners)["result"]
+
+    assert result["status"] == "refused" and "0.10 GiB free" in result["error"]
+    assert result["graphs"] == "unchanged"
+    assert runners.asked == ["recapture_preflight"], "no capture, no drop, no degrade"
+    assert engine._kv_pool_released is False
+
+
+def test_a_peer_engine_that_is_not_ready_stops_this_one_too():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    runners = _Runners(_rank(), _rank())
+    engine.vote_across_dp = lambda level, timeout: 0  # a peer's preflight failed
+
+    result = _recapture(engine, runners)["result"]
+
+    assert result["status"] == "refused" and "peer engine" in result["error"]
+    assert runners.asked == ["recapture_preflight"]
+
+
+def test_the_preflight_is_voted_on_a_cpu_group_before_the_capture_starts():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    order = []
+    runners = _Runners(_rank(), _rank())
+    real = runners.utility_rpc
+    runners.utility_rpc = lambda m, p, timeout: order.append(("rpc", m)) or real(
+        m, p, timeout
+    )
+    engine.vote_across_dp = lambda level, timeout: order.append(("vote", level)) or level
+
+    _recapture(engine, runners)
+
+    assert order == [
+        ("rpc", "recapture_preflight"),
+        ("vote", 1),
+        ("rpc", "recapture_graphs"),
+        ("vote", 2),
+    ]
+
+
+# -- the watchdog: a capture that never ends -------------------------------------------
+
+
+def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_once():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    out = queue.Queue()
+    handler = EngineUtilityHandler(
+        _Runners(_rank(), _rank(), stuck={1}), out, label="test", scheduler=sched
+    )
+    handler.engine = engine
+
+    reply = handler._handle_recapture({"capture_timeout": 5})
+
+    result = reply["result"]
+    assert result["status"] == "wedged" and result["restart_required"] is True
+    assert "timed out" in result["error"]
+    assert handler.wedged == result["error"]
+    # Not left to the next metrics interval: /health reads it now.
+    kinds = [out.get_nowait()[0] for _ in range(out.qsize())]
+    assert kinds == ["UTILITY_RESPONSE", "METRICS"]
+    assert handler.collect_metrics()["wedged"] == 1
+    assert handler.runner_mgr.asked == ["recapture_preflight", "recapture_graphs"], (
+        "no degrade of runners that may be stuck"
+    )
+
+
+def test_a_peer_that_wedged_wedges_this_engine_too():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    runners = _Runners(_rank(), _rank())
+    engine.vote_across_dp = lambda level, timeout: 0 if level == 2 else level
+
+    handler = _handler(engine, runners)
+    result = handler._handle_recapture({})["result"]
+
+    assert result["status"] == "wedged" and "peer engine is wedged" in result["error"]
+    assert handler.wedged is not None
+
+
+def test_a_wedged_engine_refuses_every_later_recapture():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    handler = _handler(engine, _Runners(_rank(), _rank()))
+    handler.wedged = "engine 0: timed out"
+
+    reply = handler._handle_recapture({})
+
+    assert "restart required" in reply["error"]
+    assert handler.runner_mgr.asked == []
+
+
+def test_dp_engines_vote_the_minimum_and_a_peer_that_never_votes_counts_as_zero(
+    monkeypatch,
+):
     engine = DPEngineCoreProc.__new__(DPEngineCoreProc)
     engine.label, engine.dp_group = "t", object()
     seen = []
-    verdict = {"peer": 1}
+    peer = {"level": 2, "answers": True}
 
-    def all_reduce(tensor, op, group):
-        seen.append((op, group))
-        tensor.fill_(min(int(tensor.item()), verdict["peer"]))
+    class _Work:
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def wait(self, timeout):
+            seen.append(("wait", timeout))
+            if not peer["answers"]:
+                raise RuntimeError("timed out")
+            self.tensor.fill_(min(int(self.tensor.item()), peer["level"]))
+            return True
+
+    def all_reduce(tensor, op, group, async_op):
+        seen.append((op, group, async_op))
+        return _Work(tensor)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    assert engine.agree_across_dp(True) is True
-    verdict["peer"] = 0
-    assert engine.agree_across_dp(True) is False, "a peer failed"
-    verdict["peer"] = 1
-    assert engine.agree_across_dp(False) is False, "this engine failed"
-    assert seen[0] == (torch.distributed.ReduceOp.MIN, engine.dp_group)
-
-    def broken(tensor, op, group):
-        raise RuntimeError("peer gone")
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", broken)
-    assert engine.agree_across_dp(True) is False
+    assert engine.vote_across_dp(2, 60.0) == 2
+    peer["level"] = 1
+    assert engine.vote_across_dp(2, 60.0) == 1, "a peer failed"
+    assert engine.vote_across_dp(0, 60.0) == 0, "this engine is wedged"
+    assert seen[0] == (torch.distributed.ReduceOp.MIN, engine.dp_group, True)
+    assert seen[1] == ("wait", datetime.timedelta(seconds=60.0))
+    peer["answers"] = False
+    assert engine.vote_across_dp(2, 60.0) == 0, "a peer that never voted is stuck"
 
 
-def test_a_lone_engine_agrees_with_itself():
+def test_a_lone_engine_votes_for_itself():
     engine = EngineCore.__new__(EngineCore)
 
-    assert engine.agree_across_dp(True) is True
-    assert engine.agree_across_dp(False) is False
+    assert [engine.vote_across_dp(level, 1.0) for level in (0, 1, 2)] == [0, 1, 2]
 
 
 @pytest.mark.parametrize(

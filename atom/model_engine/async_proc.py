@@ -902,6 +902,7 @@ class AsyncIOProcManager:
         procs: list,
     ) -> RpcResult:
         """Wait for one rank's reply, or synthesise the reason there is none."""
+        timed_out = False
         while True:
             remaining = deadline - time.monotonic()
             try:
@@ -932,6 +933,7 @@ class AsyncIOProcManager:
                 elif rank < len(procs) and not _alive(procs[rank]):
                     error = f"TP rank {rank} died before answering {func_name!r}"
                 elif remaining <= 0:
+                    timed_out = True
                     error = f"timed out waiting for {func_name!r} on TP rank {rank}"
                 else:
                     continue
@@ -969,7 +971,7 @@ class AsyncIOProcManager:
                     )
                 else:
                     return reply
-            return RpcResult(payload.request_id, rank, error=error)
+            return RpcResult(payload.request_id, rank, error=error, timed_out=timed_out)
 
     def _break_barrier_for_dead_ranks(self, procs: list) -> None:
         """Release the ranks waiting at the barrier once one can never arrive.

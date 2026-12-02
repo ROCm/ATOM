@@ -934,6 +934,9 @@ class ModelRunner:
         # serves eagerly meanwhile, and the next recapture tries again
         # (`cudagraph_lifecycle`). `enforce_eager` stays what the user set.
         self.graphs_failed: str | None = None
+        # What the last capture took for its graphs' pool (0: none was recorded): what
+        # `recapture_preflight` asks to be free once the old pool is returned.
+        self._graph_pool_bytes = 0
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
         # tp_world_size: how many of those shards have a process.
@@ -4486,6 +4489,40 @@ class ModelRunner:
         if self.graphs_failed is None:
             degrade_cudagraphs(self, reason)
 
+    def recapture_preflight(self) -> dict:
+        """Whether this rank can record its graphs again, asked before anything is dropped
+        and before any collective: ``{"ok", "reason"}``. A rank that fails in the middle
+        of a capture leaves its peers waiting in a collective that nothing releases, so
+        what can be known beforehand is: the device answers, the model, the buffers a
+        capture stages and the attention builder are there, there are sizes to capture,
+        and the last capture's pool fits in what is free once the old one is returned
+        (with a quarter to spare)."""
+        reason = None
+        if self.enforce_eager:
+            return {"ok": True, "reason": None}
+        try:
+            free = torch.cuda.mem_get_info()[0]
+        except Exception as exc:  # noqa: BLE001 - the device is the reason
+            return {"ok": False, "reason": f"the device does not answer: {exc!r}"}
+        needed = self._graph_pool_bytes * 5 // 4
+        if self.model is None:
+            reason = "no model"
+        elif self.attn_metadata_builder is None:
+            reason = "no attention metadata builder"
+        elif not all(
+            name in self.forward_vars for name in ("input_ids", "positions", "outputs")
+        ):
+            reason = "the buffers a capture stages are not allocated"
+        elif not self.config.capture_sizes:
+            reason = "there are no CUDA graph sizes to capture"
+        elif free + self._graph_pool_bytes < needed:
+            reason = (
+                f"{free / (1 << 30):.2f} GiB free, and the last graph pool took "
+                f"{self._graph_pool_bytes / (1 << 30):.2f} GiB (about "
+                f"{needed / (1 << 30):.2f} GiB needed)"
+            )
+        return {"ok": reason is None, "reason": reason}
+
     def recapture_graphs(self) -> dict:
         """Drop the CUDA graphs and record them again over the weights and the KV pool
         this runner holds, and say how it went; the engine's ``recapture`` command
@@ -4988,6 +5025,7 @@ class ModelRunner:
                 f"Consider reducing gpu_memory_utilization."
             )
 
+        self._graph_pool_bytes = _pool_bytes
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def _record_prefill_graphs(self) -> None:

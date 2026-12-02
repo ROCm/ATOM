@@ -48,6 +48,12 @@ PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
 # Record the CUDA graphs again, in place, in one command.
 RECAPTURE_CMD = "recapture"
+# How long a rank may take to capture before the engine calls it stuck (a collective
+# whose peer failed never ends); the request's ``capture_timeout`` overrides it.
+DEFAULT_CAPTURE_TIMEOUT_S = 120.0
+_PREFLIGHT_TIMEOUT_S = 30.0
+# What a peer engine may take beyond the capture's watchdog before it votes.
+_VOTE_MARGIN_S = 30.0
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -241,6 +247,9 @@ class EngineUtilityHandler:
         # Why this engine's runners serve without their graphs (None: they have them,
         # or were started eager): what they said after the last resume or recapture.
         self.graphs_failed: str | None = None
+        # Why this engine is wedged (None: it is not): a capture that never ended on a
+        # rank or a peer, so its collectives are broken and only a restart recovers it.
+        self.wedged: str | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -1034,67 +1043,148 @@ class EngineUtilityHandler:
         runs after the capture may zero it, so the command is a KV change (running
         requests are preempted, the prefix index is dropped).
 
-        The engines end alike. Once the ranks have answered, the engines vote
-        (`EngineCore.agree_across_dp`: every rank of every engine recorded its
-        graphs); when any did not, every runner that did drops them too and the whole
-        group serves eagerly together (``graphs_failed``), the state a later
-        recapture or wake retries from. The reply says how it went and is never
-        raised as an error once a runner was asked: ``status`` ``"ok"``;
-        ``"degraded"``, the graphs are not back (this engine's or a peer's) and the
-        engine serves eagerly; ``"failed"``, a runner raised (the graphs of the
-        others are dropped and it is degraded too: still serving). An engine that
-        cannot (PP, P/D) refuses before anything is dropped.
+        A rank that fails in the middle of a capture leaves its peers waiting in a
+        collective that nothing can release, so the command is built to fail *before*
+        any collective and to notice quickly when it did not:
+
+        1. **Preflight.** Every rank checks locally that it can capture
+           (`ModelRunner.recapture_preflight`: the device answers, the buffers and the
+           attention builder are there, the graph pool fits in what is free once the
+           old one is returned), nothing yet dropped. The ranks' answers are joined
+           here and the engines vote on a CPU group (`EngineCore.vote_across_dp`); if
+           any is not ready, nobody drops or captures anything: ``status``
+           ``"refused"``, the graphs untouched.
+        2. **Capture under a watchdog** (``capture_timeout``, apart from the drain's).
+           A rank that does not answer in time is stuck, most likely in a collective
+           whose peer failed; the engine is ``wedged`` (`self.wedged`).
+        3. **Verdict.** The engines vote again (2 ok, 1 failed, 0 wedged: MIN over the
+           group). Any failed: every runner whose capture worked drops its graphs too
+           and the whole group serves eagerly together (``graphs_failed``), the state a
+           later recapture or wake retries from. Any wedged: every engine is wedged
+           (the group's collectives are broken everywhere): nothing can be recovered in
+           process (aborting the stuck ranks would break the distributed state), the
+           process has to be restarted, and this engine refuses further recaptures and
+           reports it in its metrics.
+
+        The reply says how it went and is never raised as an error once a runner was
+        asked: ``status`` ``"ok"``; ``"degraded"`` (graphs not back, this engine's or a
+        peer's: serving eagerly); ``"failed"`` (a runner raised); ``"wedged"`` (restart
+        required); ``"refused"`` (preflight, nothing changed). An engine that cannot
+        (PP, P/D) refuses before anything is dropped.
         """
         engine = self.engine
+        if self.wedged is not None:
+            return self._refuse(
+                RECAPTURE_CMD, args, f"this engine is wedged, restart required: {self.wedged}"
+            )
         if (refusal := engine._recapture_refusal()) is not None:
             return self._refuse(RECAPTURE_CMD, args, refusal)
-        payload = RpcPayload(request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}")
+        capture_timeout = checked_timeout(
+            args.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
+        )
+        # What a peer may take to answer: the capture's watchdog and a margin.
+        vote_timeout = capture_timeout + _VOTE_MARGIN_S
         started = time.monotonic()
-        replies, error = [], None
+
+        # 1. Preflight: nothing dropped, no collective yet.
+        ready_reason = self._preflight()
+        ready = engine.vote_across_dp(int(ready_reason is None), _PREFLIGHT_TIMEOUT_S * 2)
+        if ready < 1:
+            reason = ready_reason or "a peer engine is not ready to capture"
+            logger.error(f"{self.label}: recapture refused before capturing: {reason}")
+            reply = {
+                "cmd": RECAPTURE_CMD,
+                "result": {"status": "refused", "graphs": "unchanged", "error": reason},
+            }
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
+
+        # 2. Capture, under the watchdog.
+        payload = RpcPayload(request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}")
+        replies, error, wedged = [], None, False
         try:
             replies = self.runner_mgr.utility_rpc(
-                "recapture_graphs", payload, timeout=_remaining_timeout(args, 600.0)
+                "recapture_graphs", payload, timeout=capture_timeout
             )
         except Exception as exc:  # noqa: BLE001 - reported in the result
             error = repr(exc)
         failed = [reply for reply in replies if not reply.ok]
         if failed:
             error = "; ".join(f"TP rank {r.tp_rank}: {r.error}" for r in failed)
+            wedged = any(r.timed_out for r in failed)
         values = [reply.value for reply in replies] if error is None else []
         graph_errors = [v["graph_error"] for v in values if v["graph_error"]]
-        # Every engine takes part, whatever happened here: a peer waits for it.
-        everyone_ok = engine.agree_across_dp(error is None and not graph_errors)
+        local_ok = error is None and not graph_errors
+
+        # 3. Verdict. Every engine takes part, whatever happened here: a peer waits.
+        level = 0 if wedged else (2 if local_ok else 1)
+        verdict = engine.vote_across_dp(level, vote_timeout)
         reason = error or "; ".join(graph_errors) or None
-        if not everyone_ok:
-            reason = reason or "a peer engine failed to record its graphs"
-            # Ranks whose capture worked drop theirs: the group runs alike.
-            self._degrade_runners(reason)
-        if error is not None:
-            result = {"status": "failed", "graphs": "failed", "error": error}
-            logger.error(f"{self.label}: recapture failed: {error}")
-        else:
+        if verdict == 0:
+            reason = reason or "a peer engine is wedged"
+            self.wedged = reason
+            logger.error(
+                f"{self.label}: recapture WEDGED, restart required (the capture did not "
+                f"finish in {capture_timeout:.0f}s here or on a peer): {reason}"
+            )
             result = {
-                "status": "ok" if everyone_ok else "degraded",
-                "graphs": (
-                    "failed"
-                    if not everyone_ok
-                    else (
-                        "captured"
-                        if all(v["graphs"] == "captured" for v in values)
-                        else "eager"
-                    )
-                ),
-                "capture_s": max(v["capture_s"] for v in values),
+                "status": "wedged",
+                "graphs": "failed",
+                "restart_required": True,
                 "error": reason,
             }
-            logger.info(
-                f"{self.label}: recapture {result['status']}, graphs "
-                f"{result['graphs']}, {time.monotonic() - started:.1f}s"
-            )
-        self.graphs_failed = None if everyone_ok else reason
+        else:
+            if verdict == 1:
+                reason = reason or "a peer engine failed to record its graphs"
+                # Ranks whose capture worked drop theirs: the group runs alike.
+                self._degrade_runners(reason)
+            if error is not None:
+                result = {"status": "failed", "graphs": "failed", "error": error}
+                logger.error(f"{self.label}: recapture failed: {error}")
+            else:
+                result = {
+                    "status": "ok" if verdict == 2 else "degraded",
+                    "graphs": (
+                        "failed"
+                        if verdict != 2
+                        else (
+                            "captured"
+                            if all(v["graphs"] == "captured" for v in values)
+                            else "eager"
+                        )
+                    ),
+                    "capture_s": max(v["capture_s"] for v in values),
+                    "error": reason if verdict != 2 else None,
+                }
+                logger.info(
+                    f"{self.label}: recapture {result['status']}, graphs "
+                    f"{result['graphs']}, {time.monotonic() - started:.1f}s"
+                )
+        self.graphs_failed = None if verdict == 2 else reason
         reply = {"cmd": RECAPTURE_CMD, "result": result}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        if self.wedged is not None:
+            self.push_metrics()  # /health and /metrics say so now, not at the next interval
         return reply
+
+    def _preflight(self) -> str | None:
+        """Why a rank of this engine cannot capture (None: all can): asked of every rank
+        before anything is dropped. A rank that does not answer is not ready."""
+        payload = RpcPayload(request_id=f"recapture_preflight-{uuid.uuid4().hex}")
+        try:
+            replies = self.runner_mgr.utility_rpc(
+                "recapture_preflight", payload, timeout=_PREFLIGHT_TIMEOUT_S
+            )
+        except Exception as exc:  # noqa: BLE001 - a reason
+            return repr(exc)
+        problems = [
+            f"TP rank {r.tp_rank}: {r.error}"
+            if not r.ok
+            else f"TP rank {r.tp_rank}: {r.value['reason']}"
+            for r in replies
+            if not r.ok or not r.value["ok"]
+        ]
+        return "; ".join(problems) or None
 
     def _degrade_runners(self, reason: str) -> None:
         """Have every runner of this engine serve eagerly (`ModelRunner.degrade_graphs`:
@@ -1376,6 +1466,7 @@ class EngineUtilityHandler:
                 "cache": cache,
                 "offload": offload,
                 "graphs_degraded": int(self.graphs_failed is not None),
+                "wedged": int(self.wedged is not None),
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free

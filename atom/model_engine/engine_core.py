@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import datetime
 import heapq
 import logging
 import pickle
@@ -559,11 +560,12 @@ class EngineCore:
         """Why this engine class cannot pause with mode="wait" (None: it can)."""
         return None
 
-    def agree_across_dp(self, ok: bool) -> bool:
-        """Whether *ok* holds on every engine of the DP group: one verdict they all
-        read. A lone engine's is its own. The engines call it in the same round of
-        their loops (``dp_sync``), so none is left waiting for peers."""
-        return ok
+    def vote_across_dp(self, level: int, timeout: float) -> int:
+        """The minimum of *level* over the engines of the DP group: one verdict they all
+        read (a higher level is better, 0 the worst). A lone engine's is its own. The
+        engines call it in the same round of their loops (``dp_sync``); a peer that has
+        not voted within *timeout* seconds is stuck, and the answer is 0."""
+        return level
 
     def _recapture_refusal(self) -> str | None:
         """Why this engine class cannot record its graphs again in one command
@@ -1743,16 +1745,21 @@ class DPEngineCoreProc(EngineCore):
             self._shutting_down = True
             return local_has_unfinished, True, local_held, None
 
-    def agree_across_dp(self, ok: bool) -> bool:
+    def vote_across_dp(self, level: int, timeout: float) -> int:
         try:
-            verdict = torch.tensor([int(ok)], dtype=torch.int64, device="cpu")
-            torch.distributed.all_reduce(
-                verdict, op=torch.distributed.ReduceOp.MIN, group=self.dp_group
+            verdict = torch.tensor([level], dtype=torch.int64, device="cpu")
+            work = torch.distributed.all_reduce(
+                verdict,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.dp_group,
+                async_op=True,
             )
-            return bool(verdict.item())
+            if not work.wait(timeout=datetime.timedelta(seconds=timeout)):
+                raise RuntimeError("the vote did not complete")
+            return int(verdict.item())
         except RuntimeError as e:
-            logger.warning(f"{self.label}: agree_across_dp failed: {e}")
-            return False
+            logger.warning(f"{self.label}: vote_across_dp failed: {e}")
+            return 0
 
 
 # ---------------------------------------------------------------------------
