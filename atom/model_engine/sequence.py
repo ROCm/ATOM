@@ -327,6 +327,11 @@ class Sequence:
         self.prefill_gpu_chunks = 0
         self.prefill_gpu_complete = False
         self.num_rejected = 0
+        # The speculative steps this request verified, and the drafts offered
+        # and accepted across them (written out by `ATOM_SPEC_REQUEST_LOG`).
+        self.spec_steps = 0
+        self.spec_drafted = 0
+        self.spec_accepted = 0
         self.num_cached_tokens = 0
         # The prefill forward scheduled last, where it backed off below the
         # point it resumed at (`BlockManager.replay_start`); None when it did

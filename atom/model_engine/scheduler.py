@@ -5203,6 +5203,11 @@ class Scheduler:
                     and (num_new_token + num_rejected) > 1
                 ):
                     self.engine_stats.update_spec(num_new_token)
+                    # The same step, per request: `num_new_token` is the
+                    # accepted drafts plus the bonus token.
+                    seq.spec_steps += 1
+                    seq.spec_drafted += num_new_token + num_rejected - 1
+                    seq.spec_accepted += num_new_token - 1
                 seq.num_rejected = num_rejected
                 seq.num_bonus_tokens = num_bonus
                 # DSpark Phase 2: stash this step's scheduler-chosen ell on the
@@ -5559,6 +5564,43 @@ class Scheduler:
         self.total_generation_tokens += max(
             0, int(num_tokens) - int(seq.num_prompt_tokens)
         )
+        if self.use_spec and envs.ATOM_SPEC_REQUEST_LOG:
+            self._log_spec_request(seq, reason, num_tokens)
+
+    def _log_spec_request(self, seq, reason, num_tokens) -> None:
+        """Append one JSON line per finished request: its context and its
+        speculative steps, drafts and accepted drafts (`ATOM_SPEC_REQUEST_LOG`).
+        One file per engine process; never raises into the step."""
+        log = getattr(self, "_spec_request_log", None)
+        if log is False:  # an earlier write failed: off for this engine
+            return
+        try:
+            if log is None:
+                parallel_cfg = getattr(self.config, "parallel_config", None)
+                rank = getattr(parallel_cfg, "data_parallel_rank", None) or 0
+                path = f"{envs.ATOM_SPEC_REQUEST_LOG}.dp{rank}.{os.getpid()}.jsonl"
+                # Kept open for the engine's life, one line per finished request.
+                log = self._spec_request_log = open(  # noqa: SIM115
+                    path, "a", buffering=1
+                )
+            prompt = int(seq.num_prompt_tokens)
+            record = {
+                "t": round(time.time(), 3),
+                "req": str(seq.id),
+                "prompt": prompt,
+                "cached": int(seq.num_cached_tokens),
+                "out": max(0, int(num_tokens) - prompt),
+                "k": self.mtp_k,
+                "steps": seq.spec_steps,
+                "drafted": seq.spec_drafted,
+                "accepted": seq.spec_accepted,
+                "reason": str(reason),
+            }
+            log.write(json.dumps(record) + "\n")
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            # Diagnostics never stop serving: warn once and turn it off here.
+            logger.warning("ATOM_SPEC_REQUEST_LOG off for this engine: %s", error)
+            self._spec_request_log = False
 
     def compute_detailed_aggregates(
         self,
