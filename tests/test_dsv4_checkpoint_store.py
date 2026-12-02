@@ -50,7 +50,7 @@ class _MemoryObj:
         if not isinstance(self.backing_tensor, torch.Tensor):
             # This fake mirrors LMCache's runtime contract failure.
             raise RuntimeError("MemoryObj has no backing tensor")  # noqa: TRY004
-        return int(self.backing_tensor.shape[2])
+        return int(self.backing_tensor.shape[0])
 
     def ref_count_down(self) -> None:
         self.decref_count += 1
@@ -115,7 +115,7 @@ class _StorageManager:
 
         # Real StorageManager.batched_put owns and decrements each submitted
         # object before returning. Simulate LocalCPUBackend.clear consulting
-        # KV_2LTD's token dimension before release.
+        # EC_TD's token dimension before release.
         for memory_obj in memory_objs:
             self.clear_num_tokens.append(memory_obj.get_num_tokens())
             memory_obj.ref_count_down()
@@ -156,12 +156,12 @@ def fake_lmcache(monkeypatch):
         chunk_hash: int
         dtype: torch.dtype
 
-    kv_2ltd = object()
+    ec_td = object()
 
     utils_module = types.ModuleType("lmcache.utils")
     utils_module.CacheEngineKey = CacheEngineKey
     memory_management_module = types.ModuleType("lmcache.v1.memory_management")
-    memory_management_module.MemoryFormat = SimpleNamespace(KV_2LTD=kv_2ltd)
+    memory_management_module.MemoryFormat = SimpleNamespace(EC_TD=ec_td)
 
     v1_module = types.ModuleType("lmcache.v1")
     v1_module.__path__ = []
@@ -179,7 +179,7 @@ def fake_lmcache(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    return SimpleNamespace(CacheEngineKey=CacheEngineKey, KV_2LTD=kv_2ltd)
+    return SimpleNamespace(CacheEngineKey=CacheEngineKey, EC_TD=ec_td)
 
 
 def _key(*, tp_rank: int = 1) -> DSV4CheckpointKey:
@@ -297,22 +297,22 @@ def test_put_allocates_copies_and_submits_exact_aos1_object(fake_lmcache):
 
     assert manager.allocate_calls == [
         (
-            torch.Size([1, 1, len(blob)]),
+            torch.Size([1, len(blob)]),
             torch.uint8,
-            fake_lmcache.KV_2LTD,
+            fake_lmcache.EC_TD,
             False,
         )
     ]
     assert len(manager.allocated_objects) == 1
     memory_obj = manager.allocated_objects[0]
-    assert tuple(memory_obj.tensor.shape) == (1, 1, len(blob))
+    assert tuple(memory_obj.tensor.shape) == (1, len(blob))
     assert memory_obj.tensor.dtype is torch.uint8
     assert torch.equal(
         memory_obj.tensor.reshape(-1),
         torch.tensor(list(blob), dtype=torch.uint8),
     )
-    assert memory_obj.get_num_tokens() == len(blob)
-    assert manager.clear_num_tokens == [len(blob)]
+    assert memory_obj.get_num_tokens() == 1
+    assert manager.clear_num_tokens == [1]
 
     assert len(manager.batched_put_calls) == 1
     cache_keys, memory_objs, transfer_spec, location = manager.batched_put_calls[0]
@@ -334,9 +334,9 @@ def test_put_accepts_contiguous_cpu_uint8_tensor_and_flattens_allocation():
 
     assert store.put(_key(), blob) is True
 
-    assert manager.allocate_calls[0][0] == torch.Size([1, 1, 12])
+    assert manager.allocate_calls[0][0] == torch.Size([1, 12])
     assert manager.allocate_calls[0][3] is False
-    assert tuple(manager.allocated_objects[0].tensor.shape) == (1, 1, 12)
+    assert tuple(manager.allocated_objects[0].tensor.shape) == (1, 12)
     assert torch.equal(
         manager.allocated_objects[0].tensor.reshape(-1),
         blob.reshape(-1),
@@ -347,7 +347,7 @@ def test_put_uses_get_tensor_zero_when_allocated_tensor_property_is_none():
     manager = _StorageManager()
     blob = _aos1_blob()
     memory_obj = _MemoryObj(
-        torch.empty((1, 1, len(blob)), dtype=torch.uint8),
+        torch.empty((1, len(blob)), dtype=torch.uint8),
         tensor_via_getter=True,
     )
     manager.allocate_result = memory_obj
@@ -360,7 +360,7 @@ def test_put_uses_get_tensor_zero_when_allocated_tensor_property_is_none():
         memory_obj.backing_tensor.reshape(-1),
         torch.tensor(list(blob), dtype=torch.uint8),
     )
-    assert memory_obj.get_num_tokens() == len(blob)
+    assert memory_obj.get_num_tokens() == 1
     assert memory_obj.decref_count == 1
 
 
