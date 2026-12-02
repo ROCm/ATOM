@@ -30,8 +30,9 @@ Caching. An extension may change what ATOM builds (the traced graph, the model t
 fills a weight-cache daemon). Two caches are keyed on it: the compile cache
 (`Config.compute_hash`, scope ``"compile"``) and the weight cache
 (`weight_cache.key.compute_key`, scope ``"weights"``). Each adds `cache_key(scope)`:
-the loaded extensions (name, version), always, and the *factors* the extensions
-supplied for that scope with `set_cache_factor`: a digest of the configuration the
+the loaded extensions (name and version for the compile cache; the names only for the
+weights, so that rebuilding an extension does not replace a weight-cache daemon), always,
+and the *factors* the extensions supplied for that scope with `set_cache_factor`: a digest of the configuration the
 extension itself reads (its own env var or file) that changes what is built. A recipe
 that changes only what is compiled or captured names ``scope=("compile",)``, so that it
 does not invalidate a weight-cache daemon whose weights it leaves as they are; the
@@ -153,16 +154,21 @@ def cache_factors(scope: str | None = None) -> dict[str, str]:
 def cache_key(scope: str) -> dict | None:
     """What the extensions add to the key of the cache ``scope`` names (``"compile"`` for
     `Config.compute_hash`, ``"weights"`` for `compute_key`):
-    ``{"loaded": {name: version}, "factors": {name: digest}}`` (sorted), or None when
-    there are neither loaded extensions nor factors for it. Computing it fixes the
-    scope's factors (`set_cache_factor`)."""
+    ``{"loaded": ..., "factors": {name: digest}}`` (sorted), or None when there are
+    neither loaded extensions nor factors for it. Computing it fixes the scope's
+    factors (`set_cache_factor`).
+
+    ``loaded`` is ``{name: version}`` for ``"compile"`` and the sorted names only for
+    ``"weights"``: rebuilding or upgrading an extension changes what is compiled (its
+    code may be traced), not the weights a weight-cache daemon holds, and must not
+    replace that daemon. An extension that changes what is loaded declares a
+    weights-scope factor (`set_cache_factor`); a different model or draft class is
+    already refused by the daemon's structure check."""
     if scope not in SCOPES:
         raise ValueError(f"cache scope is one of {SCOPES}: {scope!r}")
     _keyed.add(scope)
     factors = cache_factors(scope)
     if not _loaded and not factors:
         return None
-    return {
-        "loaded": dict(sorted(_loaded.items())),
-        "factors": dict(sorted(factors.items())),
-    }
+    loaded = sorted(_loaded) if scope == "weights" else dict(sorted(_loaded.items()))
+    return {"loaded": loaded, "factors": dict(sorted(factors.items()))}

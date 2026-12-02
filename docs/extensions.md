@@ -41,9 +41,16 @@ is installed on every node that runs a rank.
 
 Two caches are keyed on an extension: the compile cache (`Config.compute_hash`, scope
 `"compile"`) and the weight cache (`weight_cache/key.py: compute_key`, scope
-`"weights"`). Each adds `atom.extensions.cache_key(scope)`: the loaded extensions (name,
-version), always, and the *factors* the extensions supplied for that scope. Without
-either there is no entry, so the keys of a run without extensions are what they were.
+`"weights"`). Each adds `atom.extensions.cache_key(scope)`: the loaded extensions, always,
+and the *factors* the extensions supplied for that scope. Without either there is no entry,
+so the keys of a run without extensions are what they were.
+
+The loaded extensions are keyed by name and version in the compile cache (an extension's
+code may be traced), and by name only in the weight cache: rebuilding or upgrading an
+extension does not change the weights a [weight-cache daemon](environment_variables.md)
+holds and must not replace it. A different model or draft class is already refused by the
+daemon's structure check, and an extension that changes what is loaded declares a
+weights-scope factor (below).
 
 An extension whose own configuration (its env var or file, read in `load()`) changes
 what ATOM builds supplies a factor: `atom.extensions.set_cache_factor(name, digest,

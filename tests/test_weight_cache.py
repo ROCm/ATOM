@@ -2017,10 +2017,22 @@ def test_the_loaded_extensions_are_in_the_key_and_only_then(tmp_path, monkeypatc
     assert "extensions" not in native  # the key is what it was
     extensions._loaded["ext"] = "1.0"
     a = key.compute_key(_key_config(tmp_path), 0)
-    assert a["extensions"] == {"loaded": {"ext": "1.0"}, "factors": {}}
+    assert a["extensions"] == {"loaded": ["ext"], "factors": {}}
+    extensions._loaded["other"] = "1.0"
+    b = key.compute_key(_key_config(tmp_path), 0)
+    assert key._diff_key(a, b) == [
+        "extensions.loaded: daemon=['ext'] client=['ext', 'other']"
+    ]
+
+
+def test_a_rebuilt_extension_does_not_replace_the_daemon(tmp_path, monkeypatch):
+    # Its version is in the compile key (its code may be traced), not in the weights'.
+    extensions = _fresh_extensions(monkeypatch, {"ext": "1.0"})
+    a = key.compute_key(_key_config(tmp_path), 0)
     extensions._loaded["ext"] = "1.1"
     b = key.compute_key(_key_config(tmp_path), 0)
-    assert key._diff_key(a, b) == ["extensions.loaded.ext: daemon=1.0 client=1.1"]
+
+    assert key._diff_key(a, b) == []
 
 
 def test_an_extensions_own_configuration_is_in_the_key(tmp_path, monkeypatch):

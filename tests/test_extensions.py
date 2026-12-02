@@ -181,11 +181,31 @@ def test_the_cache_key_holds_the_loaded_extensions_and_their_factors(monkeypatch
     extensions.load_extensions()
 
     assert extensions.cache_factors() == {"a": "x"}
-    for scope in ("compile", "weights"):  # the default scope is both
-        assert extensions.cache_key(scope) == {
-            "loaded": {"a": "1.0"},
-            "factors": {"a": "x"},
-        }
+    # the default scope is both; the compile key has the version, the weights key not
+    assert extensions.cache_key("compile") == {
+        "loaded": {"a": "1.0"},
+        "factors": {"a": "x"},
+    }
+    assert extensions.cache_key("weights") == {"loaded": ["a"], "factors": {"a": "x"}}
+
+
+def test_a_new_version_is_in_the_compile_key_and_not_in_the_weights_key(monkeypatch):
+    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0"})
+    old = (extensions.cache_key("compile"), extensions.cache_key("weights"))
+    monkeypatch.setattr(extensions, "_loaded", {"a": "2.0"})  # rebuilt, upgraded
+    new = (extensions.cache_key("compile"), extensions.cache_key("weights"))
+
+    assert new[0] != old[0], "its code may be traced"
+    assert new[1] == old[1], "the daemon's weights are what they were"
+
+
+def test_a_different_set_of_extensions_changes_both_keys(monkeypatch):
+    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0"})
+    one = (extensions.cache_key("compile"), extensions.cache_key("weights"))
+    monkeypatch.setattr(extensions, "_loaded", {"a": "1.0", "b": "1.0"})
+    two = (extensions.cache_key("compile"), extensions.cache_key("weights"))
+
+    assert one[0] != two[0] and one[1] != two[1]
 
 
 def test_a_factor_keys_only_the_scopes_it_names():
@@ -206,7 +226,7 @@ def test_loaded_extensions_are_in_every_scope_whatever_their_factors(monkeypatch
     monkeypatch.setenv("ATOM_EXTENSIONS", "a")
     extensions.load_extensions()
 
-    assert extensions.cache_key("weights") == {"loaded": {"a": "1.0"}, "factors": {}}
+    assert extensions.cache_key("weights") == {"loaded": ["a"], "factors": {}}
     assert extensions.cache_key("compile")["factors"] == {"a": "x"}
 
 
