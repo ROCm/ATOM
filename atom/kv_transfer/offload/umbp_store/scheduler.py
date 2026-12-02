@@ -19,6 +19,7 @@ import logging
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
@@ -950,6 +951,12 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
     filed anchor.
 
     Leases are bounded by `max_pending_saves` and reported like nominations.
+    A T1 lease refused at that bound is queued and retried, oldest first,
+    ahead of T2 in a later step: its KV is already on its way to the tier, and
+    without the image that KV cannot be resumed. The queue holds hashes only,
+    never more than the checkpoint store has records (an entry stands for a
+    READY image in it); an image the store spent before its retry is dropped
+    and counted (`state_lease_retries_lost`).
     """
 
     def __init__(self, config: Any) -> None:
@@ -967,6 +974,11 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
         self.state_superseded_skipped = 0
         self.state_superseded_cold_skipped = 0
         self.state_superseded_touches_skipped = 0
+        # T1 leases refused at the in-flight bound, retried oldest first; the
+        # retries that got their store out, and the images spent first.
+        self._refused_leases: OrderedDict[int, None] = OrderedDict()
+        self.state_leases_retried = 0
+        self.state_lease_retries_lost = 0
         self._lineage: StateImageLineage | None = None
 
     def bind_block_manager(self, block_manager) -> None:
@@ -1006,6 +1018,8 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
     def build_connector_meta(self):
         # Before the base builds the step: the stores leased here and by this
         # step's demotions (`_demotion_request`) ride its metadata together.
+        # Refused T1 leases first: their KV already left HBM.
+        self._retry_refused_leases()
         self._lease_cold_images()
         return super().build_connector_meta()
 
@@ -1022,6 +1036,9 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
             "umbp_state_superseded_touches_skipped": (
                 self.state_superseded_touches_skipped
             ),
+            "umbp_state_leases_retried": self.state_leases_retried,
+            "umbp_state_lease_retries_lost": self.state_lease_retries_lost,
+            "umbp_state_lease_retries_queued": len(self._refused_leases),
             "umbp_state_lineage_boundaries": (
                 len(self._lineage) if self._lineage is not None else 0
             ),
@@ -1074,9 +1091,57 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
             leased = bm.lease_state_store(h, self.max_pending_saves)
             if leased is None:
                 self.state_leases_refused += 1
+                self._queue_refused_lease(h, coordinator)
                 continue
             self._pending_state_stores.append(leased)
             self.state_leases_with_kv += 1
+
+    def _queue_refused_lease(self, h: int, coordinator) -> None:
+        """Keep a refused T1 lease for `_retry_refused_leases`, bounded by the
+        checkpoint store's records: the oldest entries past that are images
+        the store has most likely spent already."""
+        self._refused_leases[h] = None
+        self._refused_leases.move_to_end(h)
+        bound = max(1, len(coordinator.store.records))
+        while len(self._refused_leases) > bound:
+            self._refused_leases.popitem(last=False)
+            self.state_lease_retries_lost += 1
+
+    def _retry_refused_leases(self) -> None:
+        """Lease the refused T1 images, oldest first, while stores may go out.
+
+        An entry is settled without a store when the tier holds the image now,
+        or it became a spent anchor or superseded since (T1 would skip it
+        today); it is lost when the checkpoint store spent the image first. One
+        whose own store is still in flight is dropped: that store carries it.
+        """
+        if not self._refused_leases:
+            return
+        parts = self._state_tier_parts()
+        if parts is None:
+            self._refused_leases.clear()
+            return
+        bm, coordinator, index = parts
+        cap = self.max_pending_saves
+        for h in list(self._refused_leases):
+            if coordinator.offload_stores_in_flight() >= cap:
+                return
+            del self._refused_leases[h]
+            if index.could_serve(h):
+                continue
+            if not coordinator.contains(h):
+                self.state_lease_retries_lost += 1
+                continue
+            if coordinator.restores_of(h) == 1:
+                self.state_spent_anchors_skipped += 1
+                continue
+            if self._superseded(h):
+                self.state_superseded_skipped += 1
+                continue
+            leased = bm.lease_state_store(h, cap)
+            if leased is not None:
+                self._pending_state_stores.append(leased)
+                self.state_leases_retried += 1
 
     def _lease_cold_images(self) -> None:
         """T2: lease the coldest READY images the tier lacks while the

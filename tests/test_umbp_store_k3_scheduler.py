@@ -377,6 +377,126 @@ def test_a_superseded_tier_copy_is_not_touched_so_it_ages_out(monkeypatch):
         sched.close()
 
 
+# --- refused T1 leases are retried ---------------------------------------------
+# One store in flight at once (OFFLOAD_MAX_PENDING_SAVES=1), and two unrelated
+# sessions' anchors demoted in one step: the second lease is refused.
+
+
+def _settle(bm, op, ok=True):
+    bm.release_state_store_source(op)
+    bm.settle_state_store(op, ok=ok)
+
+
+def test_a_refused_lease_is_retried_once_a_store_slot_frees(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    try:
+        _file(bm, [1, 2, 3])
+        _file(bm, [21, 22])
+        sched._lease_images_with_kv(_blocks_of(bm, [3, 22]))
+        [(first, _units)] = sched._pending_state_stores
+        assert first.prefix_hash == 3 and sched.state_leases_refused == 1
+        # The bound still holds: nothing is retried while the first is out.
+        [(sent, _units)] = sched.build_connector_meta().state_stores
+        assert sent == first and sched.state_leases_retried == 0
+        assert sched.build_connector_meta().state_stores == []
+        _settle(bm, first)
+        [(retried, _units)] = sched.build_connector_meta().state_stores
+        assert retried.prefix_hash == 22
+        stats = sched.get_statistics()
+        assert stats["umbp_state_leases_retried"] == 1
+        assert stats["umbp_state_lease_retries_queued"] == 0
+        assert stats["umbp_state_lease_retries_lost"] == 0
+    finally:
+        sched.close()
+
+
+def test_a_refused_lease_whose_image_was_spent_is_counted_lost(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    try:
+        _file(bm, [1, 2, 3])
+        _file(bm, [21, 22])
+        sched._lease_images_with_kv(_blocks_of(bm, [3, 22]))
+        [(first, _units)] = sched._pending_state_stores
+        sched._pending_state_stores.clear()
+        # The checkpoint store spends 22 before a store slot frees.
+        assert bm.paged_state_checkpoints.store.unindex(22)
+        _settle(bm, first)
+        assert sched.build_connector_meta().state_stores == []
+        assert sched.state_lease_retries_lost == 1
+        assert sched.state_leases_retried == 0
+        assert not sched._refused_leases
+    finally:
+        sched.close()
+
+
+def test_a_refused_lease_the_tier_got_meanwhile_is_not_stored_twice(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    try:
+        _file(bm, [1, 2, 3])
+        _file(bm, [21, 22])
+        sched._lease_images_with_kv(_blocks_of(bm, [3, 22]))
+        [(first, _units)] = sched._pending_state_stores
+        sched._pending_state_stores.clear()
+        _settle(bm, first)
+        # 22 reached the tier another way (T2) before its retry ran.
+        op, _units = bm.lease_state_store(22, 8)
+        _settle(bm, op)
+        assert bm.state_offload.could_serve(22)
+        assert sched.build_connector_meta().state_stores == []
+        assert sched.state_leases_retried == 0
+        assert sched.state_lease_retries_lost == 0
+        assert not sched._refused_leases
+    finally:
+        sched.close()
+
+
+def test_a_lease_refused_again_is_queued_once(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    try:
+        chains = [[100 * s + 1, 100 * s + 2] for s in range(1, 6)]
+        for chain in chains:
+            _file(bm, chain)
+        # Every anchor's KV is demoted three times while the slot stays taken
+        # (by the first anchor's store, itself refused again at the bound).
+        for _ in range(3):
+            sched._lease_images_with_kv(_blocks_of(bm, [c[-1] for c in chains]))
+        [(first, _units)] = sched._pending_state_stores
+        sched._pending_state_stores.clear()
+        assert list(sched._refused_leases) == [c[-1] for c in chains]
+        assert sched.state_lease_retries_lost == 0
+        # Once it lands, its own entry settles and the next one goes out.
+        _settle(bm, first)
+        [(retried, _units)] = sched.build_connector_meta().state_stores
+        assert retried.prefix_hash == chains[1][-1]
+        assert list(sched._refused_leases) == [c[-1] for c in chains[2:]]
+    finally:
+        sched.close()
+
+
+def test_the_refused_lease_queue_is_bounded_by_the_checkpoint_store(monkeypatch):
+    # Four images fit; three new sessions' anchors are filed and demoted per
+    # round while the one store slot stays taken, so the store spends the
+    # older refused images and the queue must not keep them all.
+    sched, bm = _lineage_sched(monkeypatch, entries=4)
+    store = bm.paged_state_checkpoints.store
+    try:
+        _file(bm, [1, 2])
+        sched._lease_images_with_kv(_blocks_of(bm, [2]))
+        assert sched.state_leases_with_kv == 1
+        refused = 0
+        for s in range(1, 4):
+            chains = [[100 * s + 10 * k + 1, 100 * s + 10 * k + 2] for k in range(3)]
+            for chain in chains:
+                _file(bm, chain)
+            sched._lease_images_with_kv(_blocks_of(bm, [c[-1] for c in chains]))
+            refused += 3
+            assert len(sched._refused_leases) <= max(1, len(store.records))
+        assert sched.state_leases_refused == refused
+        assert sched.state_lease_retries_lost > 0
+    finally:
+        sched.close()
+
+
 def test_the_state_face_counts_what_it_handed_the_workers(monkeypatch):
     monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "1")
     sched = make_umbp_store_scheduler(_config())

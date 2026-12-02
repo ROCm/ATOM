@@ -993,6 +993,11 @@ class PageUnitCheckpointStore:
         """
         return bool(self._offload_pins)
 
+    def offload_stores_in_flight(self) -> int:
+        """Dispatched stores not yet reported: what `acquire_checkpoint_source`
+        holds against its `max_inflight`."""
+        return len(self._offload_pins)
+
     def reclaim_stale_offload_pins(self, timeout_s: float) -> int:
         """Release pins whose report never came, after `timeout_s`.
 
@@ -1647,6 +1652,10 @@ class PagedStateCheckpointCoordinator:
     def has_offload_pins(self) -> bool:
         """Whether any dispatched store is still pinning its units. See store."""
         return self.store.has_offload_pins()
+
+    def offload_stores_in_flight(self) -> int:
+        """Dispatched stores not yet reported. See store."""
+        return self.store.offload_stores_in_flight()
 
     def reclaim_stale_offload_pins(self, timeout_s: float) -> int:
         """Release offload pins whose report never came. See the store."""
