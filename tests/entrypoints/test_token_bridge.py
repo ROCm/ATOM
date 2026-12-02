@@ -365,6 +365,20 @@ def test_a_chunked_receive_this_decode_cannot_take_never_reaches_the_engine():
     assert bridge.engine.added == [] and bridge._seq_ids == {}
 
 
+def test_a_pd_leg_with_siblings_is_refused_before_preprocessing():
+    """Each sampled sibling would hold a transfer of its own while the
+    response names one handoff; greedy sampling's n collapses to 1 first."""
+    bridge = _bridge()
+    leg = json.dumps({"do_remote_decode": True})
+    with pytest.raises(ValueError, match="n > 1 on a P/D leg"):
+        bridge.submit(
+            7, [1, 2], {"kv_transfer_params": leg, "n": 2, "temperature": 0.5}
+        )
+    assert bridge.engine.io_processor.requests == {} and bridge.engine.added == []
+    greedy = {"kv_transfer_params": leg, "n": 2, "temperature": 0}
+    assert bridge.submit(8, [1, 2], greedy) == 1
+
+
 def test_early_handoff_is_neither_offered_nor_served():
     """The OpenAI server's NDJSON prefill answer is not written here: a
     prefill's /kv_transfer_info does not offer it, and a leg asking for it

@@ -76,6 +76,10 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+PD_SIBLINGS_REFUSAL = (
+    "n > 1 on a P/D leg is not served by the Rust frontend: a handoff names one "
+    "sequence's KV"
+)
 # Like gRPC's `EARLY_HANDOFF`: /kv_transfer_info does not offer it here.
 EARLY_HANDOFF_REFUSAL = (
     "kv_transfer_params.early_handoff (P/D) is not served by the Rust frontend"
@@ -366,6 +370,11 @@ class TokenBridge:
             self._format.refuse_unheld_tool_calls(json.loads(params["chat"]), token_ids)
         sampling = self._sampling_params(params)
         kv_transfer_params = self._kv_transfer_params(params.get("kv_transfer_params"))
+        if kv_transfer_params is not None and sampling.n > 1:
+            # Each sibling would hold a transfer of its own, and the response
+            # names one handoff: the others' KV would wait for a decode that
+            # never comes.
+            raise ValueError(PD_SIBLINGS_REFUSAL)
         prompt = token_ids
         if block_hashes is not None:
             # Shipped as it is where it fits the sequence (block size, seed,

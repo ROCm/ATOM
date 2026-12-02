@@ -180,7 +180,10 @@ mesh's gRPC routing already runs.
   carries its `kv_transfer_params_output` as `kv_transfer_params`, and with
   `return_token_ids` its `prompt_token_ids`; `/kv_transfer_info` and
   `/server_info` answer the router's registration and dp-aware discovery.
-  A prefill leg is served without streaming (the router never streams one),
+  A P/D leg with `n > 1` (sampled; greedy collapses it to 1) is refused: each
+  sibling would hold a transfer of its own and the response names one
+  handoff (the OpenAI server answers it with one, leaving the others' KV
+  waiting). A prefill leg is served without streaming (the router never streams one),
   and `/generate` takes no P/D request: its response, a list, has no place
   for the handoff.
 * DP session affinity: with `ATOM_DP_SESSION_AFFINITY`, the session and its
