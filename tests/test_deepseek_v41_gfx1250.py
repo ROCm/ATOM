@@ -18,6 +18,7 @@ from unittest import mock
 
 import pytest
 import torch
+from aiter_stub import importable
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
@@ -424,7 +425,7 @@ class Z(int):
 def load(name):
     """kernels/<name>.py with its FlyDSL names (``fx``, ``I32``) bound to the integer stand-in."""
     stub = {}  # without FlyDSL (CI): a stand-in, only while the file loads
-    if importlib.util.find_spec("flydsl") is None:
+    if not importable("flydsl"):
         fl = types.ModuleType("flydsl")
         fl.expr = types.ModuleType("flydsl.expr")
         fl.expr.Int32 = Z
