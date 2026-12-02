@@ -13,10 +13,17 @@ Everything else in the layer -- top-k, MegaMoE's dispatch / experts / combine,
 the routed norm, the shared experts on their side stream -- stays the
 production path's, and so do the tensors handed between them.
 
-Opt-in (``ATOM_KIMI_MONO_DP=1``). ``install_k2_dp`` binds every MoE layer's
-weights once, after the model loads; a layer it cannot bind, a deployment it
-does not serve, or a step wider than ``MAX_ROWS`` keeps the production GEMMs.
-The kernels are rank-local (no collective), so a rank's choice commits no peer.
+The KDA layers' gate (K1-DP's first step): a ReplaySSM verify runs ``f_b_proj``
+inside the fused conv + ReplaySSM kernel (aiter's ``kda_replayssm_conv``, which
+takes a bf16 ``f_b_proj`` weight), so f_a's quant and the f_b_proj GEMM drop
+out of the step. The FP8 weight the online quant left is dequantized once:
+every FP8 value times its power-of-two E8M0 scale is a bf16 value, exactly.
+
+Opt-in (``ATOM_KIMI_MONO_DP=1``; ``ATOM_KIMI_MONO_DP_PARTS`` picks ``k2`` and
+``gate``, both by default). ``install_k2_dp`` binds every layer's weights once,
+after the model loads; a layer it cannot bind, a deployment it does not serve,
+or a step wider than ``MAX_ROWS`` keeps the production path. Everything here
+is rank-local (no collective), so a rank's choice commits no peer.
 """
 
 from __future__ import annotations
@@ -172,6 +179,99 @@ class K2DpLayer:
         return out
 
 
+KDA_HEADS = 96
+HEAD_DIM = 128
+
+
+def _f_b_bf16(f_b_proj, name: str) -> torch.Tensor:
+    """f_b_proj's weight as plain bf16 ``[KDA_HEADS * HEAD_DIM, HEAD_DIM]``: the
+    module's own where it is bf16, else its online per_1x128 FP8 (E8M0 128 x 128
+    block scales, AITER's 16 x 16 preshuffle) dequantized, which is exact."""
+    rows, cols = KDA_HEADS * HEAD_DIM, HEAD_DIM
+    weight = getattr(f_b_proj, "weight", None)
+    _need(weight is not None, f"{name}: no weight")
+    if weight.dtype == torch.bfloat16:
+        return _plain_bf16(f_b_proj, name, (rows, cols))
+    _need(weight.dtype == torch.float8_e4m3fn, f"{name} is {weight.dtype}")
+    scale = getattr(f_b_proj, "weight_scale", None)
+    _need(
+        scale is not None
+        and scale.dtype == torch.float8_e8m0fnu
+        and tuple(scale.shape) == (rows // 128, cols // 128),
+        f"{name}: not 128 x 128 E8M0 block scales",
+    )
+    _need(not getattr(f_b_proj, "is_output_padded", False), f"{name} is output padded")
+    from atom.models.kimi_k3.mono.layouts import unshuffle_weight
+
+    plain = (
+        unshuffle_weight(weight.data)
+        if getattr(weight, "is_shuffled", False)
+        else weight.data
+    )
+    _need(tuple(plain.shape) == (rows, cols), f"{name} is {tuple(plain.shape)}")
+    factor = scale.float().repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return (plain.float() * factor).to(torch.bfloat16).contiguous()
+
+
+def _gate_kernel_takes_f_b() -> bool:
+    """Whether the installed aiter's fused conv + ReplaySSM kernel computes the
+    gate from ``f_a`` and a bf16 ``f_b_weight`` itself."""
+    import inspect
+
+    try:
+        from aiter.ops.triton.attention.kda_replayssm_conv import (
+            replayssm_kda_conv_gluon,
+        )
+    except ImportError:
+        return False
+    return "f_b_weight" in inspect.signature(replayssm_kda_conv_gluon).parameters
+
+
+def _bind_gate(attn, name: str) -> None:
+    """The KDA layer's fused gate: its bf16 f_b_proj weight and the gate-shaped
+    stub the kernel's support check reads in place of a gate."""
+    _need(
+        (attn.num_local_heads, attn.head_dim) == (KDA_HEADS, HEAD_DIM),
+        f"{name}: {attn.num_local_heads} heads of {attn.head_dim}",
+    )
+    w_f_b = _f_b_bf16(attn.f_b_proj, f"{name} f_b_proj")
+    attn.k1_dp_f_b = w_f_b
+    attn.k1_dp_gate_stub = w_f_b.new_empty(1, 1, KDA_HEADS, HEAD_DIM)
+
+
+def _kda_layers(model):
+    inner = getattr(getattr(model, "language_model", model), "model", None)
+    for index, layer in enumerate(getattr(inner, "layers", None) or ()):
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and hasattr(attn, "k1_dp_f_b"):
+            yield index, attn
+
+
+def install_k1_dp_gate(model) -> int:
+    """The fused gate on every KDA layer it serves; the number bound."""
+    if not _gate_kernel_takes_f_b():
+        logger.warning(
+            "Kimi-K3 K1-DP gate off: aiter's fused verify kernel takes no f_b"
+        )
+        return 0
+    layers = list(_kda_layers(model))
+    bound = 0
+    for index, attn in layers:
+        try:
+            _bind_gate(attn, f"layer {index}")
+            bound += 1
+        except K2DpUnsupported as error:
+            logger.warning(
+                "Kimi-K3 K1-DP gate: layer %d keeps f_b_proj (%s)", index, error
+            )
+    logger.info(
+        "Kimi-K3 K1-DP gate in the fused verify kernel on %d of %d KDA layers",
+        bound,
+        len(layers),
+    )
+    return bound
+
+
 class K2DpKernels:
     """The two launches every layer shares (one build each: the step's rows are
     an argument), compiled once at install."""
@@ -210,6 +310,11 @@ def install_k2_dp(model, atom_config) -> int:
     if why is not None:
         if envs.ATOM_KIMI_MONO_DP:
             logger.info("Kimi-K3 K2-DP off: %s", why)
+        return 0
+    parts = envs.ATOM_KIMI_MONO_DP_PARTS
+    if "gate" in parts:
+        install_k1_dp_gate(model)
+    if "k2" not in parts:
         return 0
     try:
         kernels = K2DpKernels()
