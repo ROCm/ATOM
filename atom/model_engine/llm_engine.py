@@ -109,6 +109,9 @@ class LLMEngine:
         self.config = config
         # Why a recapture wedged the engines (None: none did): they need a restart.
         self.recapture_wedged: str | None = None
+        # Why no recapture can succeed any more although the engines serve (eagerly): a
+        # restart brings the graphs back.
+        self.recapture_blocked: str | None = None
         self.data_parallel_size = config.parallel_config.data_parallel_size
         self.io_processor = InputOutputProcessor(
             config, self.tokenizer, config.kv_cache_block_size
@@ -314,6 +317,11 @@ class LLMEngine:
         """
         if self.recapture_wedged is not None:
             raise EngineWedged(self.recapture_wedged)
+        if self.recapture_blocked is not None:
+            raise RuntimeError(
+                "recapture cannot succeed until the process is restarted: "
+                f"{self.recapture_blocked}"
+            )
         started = time.perf_counter()
         pause_id = self.core_mgr.pause_generation("wait", timeout) if drain else None
         drained = time.perf_counter()
@@ -350,6 +358,11 @@ class LLMEngine:
             logger.error(
                 "recapture wedged the engines: the hold is not lifted, restart required"
             )
+        blocked = [e for e in engines if e.get("restart_required")]
+        if blocked and not wedged:
+            self.recapture_blocked = "; ".join(
+                f"engine {e['engine']}: {e['error']}" for e in blocked
+            )
         refused = [e for e in engines if e["status"] == "refused"]
         if refused:
             raise RuntimeError(
@@ -359,7 +372,11 @@ class LLMEngine:
         return {
             "recaptured": not wedged and all(e["status"] == "ok" for e in engines),
             "drained": drain,
-            "restart_required": wedged,
+            "wedged": wedged,
+            # The hold is lifted and the engines serve eagerly unless wedged; a restart is what
+            # brings the graphs back when the report says so (wedged, or blocked: some rank's
+            # custom all-reduce graph buffers are unequal and nothing in process clears them).
+            "restart_required": wedged or self.recapture_blocked is not None,
             "phases": {
                 "drain_s": drained - started,
                 "capture_s": max(

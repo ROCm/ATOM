@@ -4427,7 +4427,7 @@ async def recapture(raw_request: Request):
         except Exception as e:
             logger.exception("Failed to recapture")
             raise HTTPException(status_code=500, detail=f"recapture: {e!s}")
-    if report["restart_required"]:
+    if report["wedged"]:
         return JSONResponse(status_code=504, content=report)
     if not report["recaptured"]:
         bad = [e for e in report["engines"] if e["status"] != "ok"]

@@ -746,7 +746,7 @@ def test_other_device_rejects_before_publication(fast):
 
 
 def test_an_abandoned_step_leaves_the_owner_usable_where_a_failed_one_does_not():
-    owner, a, b, x, y, group = setup()
+    owner, a = setup()[:2]
     owner.begin()
     a.np[:4] = 7  # a capture's synthetic step is being staged ...
 

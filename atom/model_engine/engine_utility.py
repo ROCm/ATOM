@@ -253,6 +253,10 @@ class EngineUtilityHandler:
         # Why this engine is wedged (None: it is not): a capture that never ended on a
         # rank or a peer, so its collectives are broken and only a restart recovers it.
         self.wedged: str | None = None
+        # Why a recapture can no longer succeed in this process although the engine serves
+        # (eagerly): a runner's custom all-reduce graph buffers are unequal and nothing
+        # clears them (`ModelRunner.recapture_graphs`). Further recaptures are refused.
+        self.capture_blocked: str | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
         # its FINISH are refused while this is set.
@@ -1086,6 +1090,13 @@ class EngineUtilityHandler:
                 args,
                 f"this engine is wedged, restart required: {self.wedged}",
             )
+        if self.capture_blocked is not None:
+            return self._refuse(
+                RECAPTURE_CMD,
+                args,
+                "recapture cannot succeed until the process is restarted: "
+                f"{self.capture_blocked}",
+            )
         if (refusal := engine._recapture_refusal()) is not None:
             return self._refuse(RECAPTURE_CMD, args, refusal)
         capture_timeout = checked_timeout(
@@ -1166,7 +1177,13 @@ class EngineUtilityHandler:
                     ),
                     "capture_s": max(v["capture_s"] for v in values),
                     "error": reason if verdict != 2 else None,
+                    # A runner cannot capture again in this process (its custom all-reduce's
+                    # graph buffers are unequal): the engine serves eagerly, a restart is
+                    # what brings the graphs back.
+                    "restart_required": any(v["restart_required"] for v in values),
                 }
+                if result["restart_required"]:
+                    self.capture_blocked = reason
                 logger.info(
                     f"{self.label}: recapture {result['status']}, graphs "
                     f"{result['graphs']}, {time.monotonic() - started:.1f}s"

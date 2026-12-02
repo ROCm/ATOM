@@ -877,6 +877,11 @@ def _profile_runner_stage(method):
     return wrapped
 
 
+# What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers of
+# graph buffers (a failed capture leaves its partial set; it is registered by position).
+_CA_GRAPH_BUFFER_MISMATCH = "ranks recorded different numbers of CUDA graph buffers"
+
+
 def _forward_cpu_groups():
     """The CPU groups of the ranks that run one request's forward together:
     its TP group, then its PCP group, each when it has more than one rank."""
@@ -935,6 +940,10 @@ class ModelRunner:
         # serves eagerly meanwhile, and the next recapture tries again
         # (`cudagraph_lifecycle`). `enforce_eager` stays what the user set.
         self.graphs_failed: str | None = None
+        # Why a recapture can no longer succeed in this process (None: it can): the custom
+        # all-reduce's graph buffers are unequal across the ranks after an asymmetric
+        # capture failure, and nothing in process clears them (`recapture_graphs`).
+        self._recapture_blocked: str | None = None
         # What the last capture took for its graphs' pool (0: none was recorded): what
         # `recapture_preflight` asks to be free once the old pool is returned.
         self._graph_pool_bytes = 0
@@ -4539,6 +4548,8 @@ class ModelRunner:
         """
         if self.enforce_eager:
             return {"graphs": "eager", "graph_error": None, "capture_s": 0.0}
+        if self._recapture_blocked is not None:
+            return self._recapture_report(0.0)
         started = time.perf_counter()
         # The ranks' votes start here, so a rank that fails before the capture's first step
         # (or between its steps) still answers its peers' next vote (`capture_vote`).
@@ -4555,10 +4566,18 @@ class ModelRunner:
                 degrade_cudagraphs(self, repr(exc))
         finally:
             self.__dict__.pop("_next_capture_vote", None)
+        if self.graphs_failed is not None and _CA_GRAPH_BUFFER_MISMATCH in self.graphs_failed:
+            self._recapture_blocked = self.graphs_failed
+        return self._recapture_report(time.perf_counter() - started)
+
+    def _recapture_report(self, capture_s: float) -> dict:
         return {
             "graphs": "captured" if self.graphs_failed is None else "failed",
             "graph_error": self.graphs_failed,
-            "capture_s": time.perf_counter() - started,
+            "capture_s": capture_s,
+            # The ranks' graph buffers are unequal and cannot be reset from here (aiter
+            # keeps them until the process ends): another attempt can only fail the same way.
+            "restart_required": self._recapture_blocked is not None,
         }
 
     @torch.inference_mode()

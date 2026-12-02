@@ -8,6 +8,7 @@ degraded state and the engine class that drives it."""
 
 import datetime
 import queue
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -124,8 +125,13 @@ class _Runners:
         ]
 
 
-def _rank(graphs="captured", graph_error=None, capture=2.7):
-    return {"graphs": graphs, "graph_error": graph_error, "capture_s": capture}
+def _rank(graphs="captured", graph_error=None, capture=2.7, restart_required=False):
+    return {
+        "graphs": graphs,
+        "graph_error": graph_error,
+        "capture_s": capture,
+        "restart_required": restart_required,
+    }
 
 
 def _handler(engine, runners):
@@ -463,7 +469,7 @@ class _Buckets:
         return dropped
 
 
-def _runner(monkeypatch, *, enforce_eager=False, fail=None):
+def _runner(model_runner, monkeypatch, *, enforce_eager=False, fail=None):
     """What `ModelRunner.recapture_graphs` reads, and what a capture does to it."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -472,10 +478,14 @@ def _runner(monkeypatch, *, enforce_eager=False, fail=None):
         label="r0",
         enforce_eager=enforce_eager,
         graphs_failed=None,
+        _recapture_blocked=None,
         req_graph=_Buckets(1, 2),
         drafter=None,
         fail=fail,
         captures=0,
+    )
+    runner._recapture_report = types.MethodType(
+        model_runner.ModelRunner._recapture_report, runner
     )
 
     def capture():
@@ -489,7 +499,7 @@ def _runner(monkeypatch, *, enforce_eager=False, fail=None):
 
 
 def test_the_runner_drops_its_graphs_and_records_them_again(model_runner, monkeypatch):
-    runner = _runner(monkeypatch)
+    runner = _runner(model_runner, monkeypatch)
     old = runner.req_graph
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
@@ -501,7 +511,7 @@ def test_the_runner_drops_its_graphs_and_records_them_again(model_runner, monkey
 
 
 def test_a_runner_started_eager_has_no_graphs_to_record(model_runner, monkeypatch):
-    runner = _runner(monkeypatch, enforce_eager=True)
+    runner = _runner(model_runner, monkeypatch, enforce_eager=True)
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
@@ -511,7 +521,7 @@ def test_a_runner_started_eager_has_no_graphs_to_record(model_runner, monkeypatc
 def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_again(
     model_runner, monkeypatch
 ):
-    runner = _runner(monkeypatch, fail=RuntimeError("capture faulted"))
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
@@ -533,7 +543,7 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
 def test_a_runner_degrades_with_its_peers_but_keeps_its_own_reason(
     model_runner, monkeypatch
 ):
-    runner = _runner(monkeypatch)
+    runner = _runner(model_runner, monkeypatch)
 
     model_runner.ModelRunner.degrade_graphs(runner, "a peer engine failed")
     assert runner.graphs_failed == "a peer engine failed" and runner.req_graph is None
@@ -581,6 +591,7 @@ def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
     engine.recapture_wedged = None
+    engine.recapture_blocked = None
     return engine
 
 
@@ -652,3 +663,65 @@ def test_a_drain_that_is_refused_runs_no_command():
         _llm(mgr).recapture()
 
     assert mgr.log == []
+
+
+def test_a_failed_recapture_that_leaves_the_all_reduce_buffers_unequal_cannot_be_retried(
+    model_runner, monkeypatch
+):
+    mismatch = RuntimeError(
+        "custom allreduce: ranks recorded different numbers of CUDA graph buffers "
+        "during capture (per rank: [2, 2, 1, 2])"
+    )
+    runner = _runner(model_runner, monkeypatch, fail=mismatch)
+
+    first = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert first["graphs"] == "failed" and first["restart_required"] is True
+    assert runner._recapture_blocked is not None and runner.enforce_eager is False
+
+    # Another attempt can only fail the same way: it is not made.
+    runner.fail, before = None, runner.captures
+    again = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert runner.captures == before and again["restart_required"] is True
+    assert "different numbers of CUDA graph buffers" in again["graph_error"]
+
+
+def test_an_engine_whose_runner_cannot_capture_again_refuses_every_later_recapture():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    blocked = _rank(
+        graphs="failed",
+        graph_error="RuntimeError('custom allreduce: ranks recorded different numbers')",
+        restart_required=True,
+    )
+    runners = _Runners(blocked, blocked)
+
+    result = _recapture(engine, runners)["result"]
+
+    assert result["status"] == "degraded" and result["restart_required"] is True
+
+    again = _Runners(_rank(), _rank())
+    out = queue.Queue()
+    handler = EngineUtilityHandler(again, out, label="t", scheduler=sched)
+    handler.engine, handler.capture_blocked = engine, "unequal buffers"
+    reply = handler._handle_recapture({})
+
+    assert "restart" in reply["error"] and reply["refused_before_writing"] is True
+    assert again.asked == [], "no runner was asked"
+
+
+def test_the_engine_class_reports_the_restart_the_blocked_runner_needs_and_refuses_the_next_call():
+    blocked = _ok(0, status="degraded", graphs="failed", error="unequal", restart_required=True)
+    mgr = _Mgr(replies=[blocked, blocked])
+    engine = _llm(mgr)
+
+    report = engine.recapture()
+
+    assert report["recaptured"] is False and report["restart_required"] is True
+    assert report["wedged"] is False, "the engines serve (eagerly): the hold is lifted"
+    assert mgr.log[-1] == ("resume", "p1")
+    mgr.log.clear()
+    with pytest.raises(RuntimeError, match="restarted"):
+        engine.recapture()
+    assert mgr.log == [], "nothing was sent"

@@ -16,6 +16,7 @@ REPORT = {
     "recaptured": True,
     "drained": True,
     "restart_required": False,
+    "wedged": False,
     "phases": {"drain_s": 1.0, "capture_s": 2.7, "total_s": 3.9},
     "engines": [
         {
@@ -144,3 +145,22 @@ def test_no_engine_is_a_503(monkeypatch):
     monkeypatch.setattr(api_server, "engine", None)
 
     assert TestClient(api_server.app).post("/recapture").status_code == 503
+
+
+def test_a_wedged_report_is_a_504_that_carries_it(server):
+    client, fake = server
+    fake.outcome = {**REPORT, "recaptured": False, "wedged": True, "restart_required": True}
+
+    reply = client.post("/recapture")
+
+    assert reply.status_code == 504 and reply.json()["restart_required"] is True
+
+
+def test_engines_that_serve_eagerly_but_need_a_restart_are_a_500_that_says_so(server):
+    client, fake = server
+    engines = [{"engine": 0, "status": "degraded", "graphs": "failed", "error": "unequal", "restart_required": True}]
+    fake.outcome = {**REPORT, "recaptured": False, "restart_required": True, "engines": engines}
+
+    reply = client.post("/recapture")
+
+    assert reply.status_code == 500 and reply.json()["restart_required"] is True
