@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The Mono DSA indexer's kernel options (``build.DC1_*``): every
-binding builds with ``DC1_DEFAULT``, option 2 only from PACKED_HIST_MIN_ROWS
-rows a step, and a build the mask does not fit runs with 0."""
+"""The Mono DSA indexer's kernel options (``build.DC1_*``): Kimi-K3.1's
+binding builds with ``DC1_DEFAULT`` (``build.dc1_default``), option 2 only
+from PACKED_HIST_MIN_ROWS rows a step, and a build the mask does not fit runs
+with 0."""
 
 from dataclasses import replace
 
@@ -57,10 +58,12 @@ def test_dropping_the_options_is_logged_once_naming_them(caplog):
     assert len(dropped) == 1
     for name in kix.dc1_names(MASK):
         assert name in dropped[0]
-    # A build every option fits logs nothing.
+    # A build every option fits logs nothing, nor does a width no build has.
     caplog.clear()
     with caplog.at_level("INFO", logger="atom"):
         assert _binding(MASK).key(20, 5).dc1 == MASK
+        width_miss = _binding(MASK).key(kix.MAX_TOKENS + 5, 5)
+    assert width_miss.dc1 == 0 and kix.unfit(width_miss)
     assert not [r for r in caplog.records if "kernel options" in r.message]
 
 

@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass, field
 
+from atom.model_ops.indexer.layout import MFMA
 from atom.mono.dsa_indexer import selection_plan as isel
 from atom.mono.dsa_indexer.plan import (
     REPLICA_INTERLEAVE,
@@ -38,14 +39,18 @@ DC1_ALL = (
     | DC1_EARLY_W
     | DC1_JOINT_POLL
 )
-# The options every binding builds with (``bind.bind``): all of them. Chosen on
-# the production DCP8 build (Kimi-K3.1, 128K, K4, 8 x MI355X), every option
-# bitwise equal to the kernel without them (indices, indptr, counts and logits,
-# 5..60 rows, equal-logit rows): without / with all but ``DC1_PACKED_HIST``
-# (3313) / with all (3315), us a launch: 34.96 / 30.88 / 31.81 at 5 rows,
-# 41.77 / 38.04 / 37.31 at 20, 62.95 / 53.79 / 50.47 at 60. Packing the
-# histograms pays from ``PACKED_HIST_MIN_ROWS`` rows, which ``bind`` applies.
+# The options ``DC1_SHAPE``'s binding builds with (``dc1_default``): all of
+# them. Chosen on the production DCP8 build (Kimi-K3.1, 128K, K4, 8 x MI355X),
+# every option bitwise equal to the kernel without them (indices, indptr,
+# counts and logits, 5..60 rows, equal-logit rows): without / with all but
+# ``DC1_PACKED_HIST`` (3313) / with all (3315), us a launch: 34.96 / 30.88 /
+# 31.81 at 5 rows, 41.77 / 38.04 / 37.31 at 20, 62.95 / 53.79 / 50.47 at 60.
+# Packing the histograms pays from ``PACKED_HIST_MIN_ROWS`` rows, which
+# ``bind`` applies.
 DC1_DEFAULT = DC1_ALL
+# The indexer that check ran on: Kimi-K3.1's (32 x 128 heads, top-2048, Q LoRA
+# 1536, NoPE, MXFP4 index cache in the OPUS layout, 64-row blocks).
+DC1_SHAPE = IndexerShape(32, 128, 2048, 1536, "bf16", "fp4", 64, 0, cache_layout=MFMA)
 # ``IxBuild.dc1`` bit -> its option's name, in bit order (logs)
 DC1_NAMES = {
     DC1_ACTIVE_POLL: "active_poll",
@@ -57,6 +62,12 @@ DC1_NAMES = {
     DC1_EARLY_W: "early_w",
     DC1_JOINT_POLL: "joint_poll",
 }
+
+
+def dc1_default(shape: IndexerShape) -> int:
+    """``DC1_DEFAULT`` for the shape it was checked on, else 0: another model
+    (GLM-5.2: Q LoRA 2048, RoPE 64, FP8 cache) keeps the kernel without them."""
+    return DC1_DEFAULT if shape == DC1_SHAPE else 0
 
 
 def dc1_names(mask: int) -> tuple[str, ...]:

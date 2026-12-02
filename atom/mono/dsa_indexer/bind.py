@@ -102,8 +102,11 @@ class IndexerBinding:
         if key.dc1:
             why = kix.unfit(key)
             if why:
-                _log_dc1_dropped(kix.dc1_names(key.dc1), why)
-                key = replace(key, dc1=0)
+                plain = replace(key, dc1=0)
+                # a width or shape miss is not the options': no build either way
+                if not kix.unfit(plain):
+                    _log_dc1_dropped(kix.dc1_names(key.dc1), why)
+                key = plain
         return key
 
     def serves(self, rows: int, qlen: int, ilog) -> bool:
@@ -298,7 +301,7 @@ def bind_indexers(inner, tp: int, rank: int) -> IndexerBinding | None:
         replicated,
         dual_score=dual,
         short_gemm=short_gemm,
-        dc1=kix.DC1_DEFAULT,
+        dc1=kix.dc1_default(shape),
     )
 
 
