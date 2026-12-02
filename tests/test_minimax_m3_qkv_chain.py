@@ -48,10 +48,16 @@ def test_layer_ok_needs_the_tp4_layout_and_nvfp4_caches(m, i, value):
         {"params_dtype": torch.bfloat16},
         {"runs_bf16": True},
         {"bias": torch.zeros(1)},
+        {"weight": torch.empty((2560, 8192), dtype=torch.uint8)},  # hidden 8192
+        {"weight": torch.empty((3072, 6144), dtype=torch.uint8)},  # another N
     ],
 )
-def test_linear_ok_needs_a_native_1x32_mxfp8_weight(m, change):
+def test_linear_ok_needs_a_native_1x32_mxfp8_weight(monkeypatch, m, change):
+    # aiter's chain shape (its N x K constants; stand-ins on the CPU job)
+    monkeypatch.setattr(m.qkv_chain, "N", 2560)
+    monkeypatch.setattr(m.qkv_chain, "K", 6144)
     linear = SimpleNamespace(
+        weight=torch.empty((2560, 6144), dtype=torch.uint8),
         native_a8_group_rows=1,
         params_dtype=torch.float8_e4m3fn,
         runs_bf16=False,

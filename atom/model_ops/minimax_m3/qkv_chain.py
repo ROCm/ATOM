@@ -23,6 +23,7 @@ from aiter.ops.flydsl.kernels.qkv_chain import (
     COOP_ROWS,
     SPLIT_ROWS,
     K,
+    N,
     chain_supported,
     qkv_chain_insert,
 )
@@ -64,11 +65,14 @@ def layer_ok(
 
 
 def linear_ok(linear) -> bool:
-    """Static eligibility of the qkv linear's weight: a native group32 (1x32) MXFP8 weight with its own FP8 GEMM;
-    online-requantized, per-token, 32x32, MXFP4 or BF16-fallback weights keep their linear.
+    """Static eligibility of the qkv linear's weight: a native group32 (1x32) MXFP8 weight with its own FP8 GEMM, of
+    the one shape the chain kernel serves (aiter's ``N`` x ``K``, the TP4 M3.1 QKV; aiter exports no shape predicate,
+    only these constants, which ``qkv_chain_insert`` validates); online-requantized, per-token, 32x32, MXFP4 or
+    BF16-fallback weights and other widths keep their linear.
     """
     return (
-        linear.native_a8_group_rows == 1
+        tuple(linear.weight.shape) == (N, K)
+        and linear.native_a8_group_rows == 1
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16
         and linear.bias is None
