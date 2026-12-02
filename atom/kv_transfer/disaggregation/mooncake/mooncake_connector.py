@@ -159,6 +159,9 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # Requests whose ready event aged out are remembered up to this many, oldest
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
+# How often the consumer's write-request thread polls the compute-stream events
+# its queued write requests wait for (`_wait_write_fences`).
+WRITE_FENCE_POLL_S = 0.0002
 
 
 class SlotPool:
@@ -1335,11 +1338,16 @@ class MooncakeConnector(KVConnectorBase):
             self._send_executor = self._make_send_executor()
         else:
             # Consumer: write requests queue here and one daemon worker posts
-            # them, in issue order, once the device has drained
-            # (`_post_queued_write_requests`). A post it fails is raised on the
-            # engine thread at the next `get_finished`, as it was when sent
-            # inline, and is fatal to this consumer.
+            # them, in issue order, once the GPU work queued ahead of each
+            # one's fence finished (`_post_queued_write_requests`). A post it fails is
+            # raised on the engine thread at the next `get_finished`, as it was
+            # when sent inline, and is fatal to this consumer.
             self._write_queue: list[tuple[str, list[bytes]]] = []
+            # (number of write requests of one receive, the compute-stream
+            # event recorded once its destination memory was assigned, or
+            # None), in queue order; see
+            # `_post_queued_write_requests`.
+            self._write_fences: list[tuple[int, torch.cuda.Event | None]] = []
             self._write_cv = threading.Condition()
             self._write_closed = False
             self._write_thread: threading.Thread | None = None
@@ -2402,13 +2410,40 @@ class MooncakeConnector(KVConnectorBase):
             # Per request, not after the loop: the next request may block in
             # `_staging_slots.acquire()` until a transfer already prepared here
             # completes and frees its row, which needs its write request out.
-            self._enqueue_write_requests(write_requests)
+            # This request's destination memory -- its pages and its staging
+            # row -- is all assigned by now, so its fence is recorded here.
+            self._enqueue_write_requests(write_requests, self._record_write_fence())
 
-    def _enqueue_write_requests(self, write_requests: list) -> None:
+    def _record_write_fence(self) -> torch.cuda.Event | None:
+        """One request's fence: an event on the runner thread's current
+        stream, recorded once all of its destination memory (pages and staging
+        row) is assigned; None (``ATOM_PD_WRITE_EVENT_FENCE=0``) falls back to
+        a whole-device synchronize before posting.
+
+        It orders the request's write request after every pending GPU reader
+        and writer of that memory: the forwards launched before this call (a
+        freed owner's last, deferred-output forward may still write its
+        pages), and the ``_scatter_slot`` copy out of a reused staging row,
+        which ``_complete_recv`` enqueued on the device's default stream --
+        the stream the runner launches on -- before it released the row this
+        request's ``acquire()`` returned. Per request, as
+        ``LandingReceiver.begin`` records its landing fence.
+        """
+        if not envs.ATOM_PD_WRITE_EVENT_FENCE:
+            return None
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self._cuda_device))
+        return event
+
+    def _enqueue_write_requests(
+        self, write_requests: list, fence: torch.cuda.Event | None = None
+    ) -> None:
         with self._write_cv:
             if self._write_closed:
                 return
             self._write_queue.extend(write_requests)
+            if write_requests:
+                self._write_fences.append((len(write_requests), fence))
             if self._write_thread is None:
                 # Daemon: a hung device must not keep the process from exiting.
                 self._write_thread = threading.Thread(
@@ -2425,8 +2460,8 @@ class MooncakeConnector(KVConnectorBase):
             pass
 
     def _post_queued_write_requests(self) -> bool:
-        """Post every write request queued so far, once this device has run
-        everything already launched on it. False once closed or failed.
+        """Post every write request queued so far, once each one's fence
+        completed. False once closed or failed.
 
         A slot or block handed to a new request may have just been freed by
         one whose last forward is still running -- with deferred output the
@@ -2434,17 +2469,35 @@ class MooncakeConnector(KVConnectorBase):
         writes it. The producer's RDMA is ordered against no stream here, so
         it could land first and be overwritten.
 
-        One synchronize covers every request queued before it started, so a
-        burst of receives pays about one step of TTFT rather than one step
-        per request ahead of it in the burst.
+        One wait covers every request queued before it started, so a burst of
+        receives pays at most about one step of TTFT rather than one step per
+        request ahead of it in the burst.
+
+        A staging row handed to a new request may likewise still be read by
+        the ``_scatter_slot`` copy of the request that released it.
+
+        The wait is on the per-request events ``start_load_kv`` recorded once
+        each request's pages and staging row were assigned
+        (``_record_write_fence``), polled, so it ends when the GPU work queued
+        ahead of them ends. A whole-device synchronize here -- the fallback,
+        used when any request in the batch came without an event -- returns
+        only once the device is idle, which a busy decode reaches only when it
+        stalls, and while it waits it holds up the runner thread's next kernel
+        launch until the running step drains: that rank's forward returns
+        late, and under DP attention every rank waits for it.
         """
         with self._write_cv:
             self._write_cv.wait_for(lambda: self._write_queue or self._write_closed)
             if self._write_closed:
                 return False
             batch, self._write_queue = self._write_queue, []
+            fences, self._write_fences = self._write_fences, []
         try:
-            torch.cuda.synchronize(self._cuda_device)
+            events = [event for _, event in fences if event is not None]
+            if sum(n for n, event in fences if event is not None) < len(batch):
+                torch.cuda.synchronize(self._cuda_device)
+            elif not self._wait_write_fences(events):
+                return False
             for addr, parts in batch:
                 if addr not in self._verified_producers:
                     self._verify_producer(addr)
@@ -2464,6 +2517,23 @@ class MooncakeConnector(KVConnectorBase):
             self._staging_slots.fail(e)
             return False
         return True
+
+    def _wait_write_fences(self, events: list) -> bool:
+        """Wait until every event in ``events`` completed; False if closed,
+        including by a ``close()`` that lands during the last ``query``, so
+        nothing (not even producer verification) follows teardown.
+
+        Polled with ``query`` rather than a host-blocking synchronize, so this
+        thread never sits inside the HIP runtime while the runner thread
+        launches. All events of one batch were recorded on one stream in queue
+        order, so they complete in order and the poll walks them once.
+        """
+        for event in events:
+            while not event.query():
+                if self._write_closed:
+                    return False
+                time.sleep(WRITE_FENCE_POLL_S)
+        return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
         """Refuse a producer whose state slot is not the size of ours, once,
@@ -2515,6 +2585,7 @@ class MooncakeConnector(KVConnectorBase):
         with self._write_cv:
             self._write_closed = True
             self._write_queue = []
+            self._write_fences = []
             self._write_cv.notify_all()
 
     # -----------------------------------------------------------------
