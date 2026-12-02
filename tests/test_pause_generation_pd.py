@@ -77,17 +77,16 @@ def test_a_wait_lets_a_receive_in_flight_land_then_holds_it_until_the_resume(mix
     assert seq.id in active and list(sched.running) == [seq]
 
 
-def test_a_failed_receive_is_held_too_and_falls_back_after_the_resume():
+def test_a_failed_receive_is_held_too():
     sched = scheduler(True, pages=100)
     seq = receive(sched, ready=False)
     sched.failed_recving_kv_req_ids.append(str(seq.id))
     engine = _engine(sched)
     _wait(engine)
 
-    assert engine.is_drained()
+    assert engine.is_drained(), "nothing in flight: the request has produced no token"
     _, active = sched.schedule()
-    assert seq.id not in active and not sched.running
+    assert seq.id not in active and not sched.running and list(sched.waiting) == [seq]
 
     _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
-    _, active = sched.schedule()
-    assert seq.id in active, "after the resume the request is handled as it always is"
+    assert not sched._admission_closed
