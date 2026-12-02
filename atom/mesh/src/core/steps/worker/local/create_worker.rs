@@ -152,7 +152,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
     }
 }
 
-fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
+pub(super) fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
     match config.worker_type.as_deref().map(str::parse) {
         Some(Ok(WorkerType::Prefill { .. })) => WorkerType::Prefill {
             bootstrap_port: config.bootstrap_port,

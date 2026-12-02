@@ -376,8 +376,8 @@ impl RouterConfigBuilder {
         self
     }
 
-    pub fn dp_aware_prefill_only(mut self, enable: bool) -> Self {
-        self.config.dp_aware_prefill_only = enable;
+    pub fn dp_aware_pools(mut self, pools: Vec<String>) -> Self {
+        self.config.dp_aware_pools = pools;
         self
     }
 

@@ -272,17 +272,20 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
 
-    /// With --dp-aware, address DP ranks on the prefill pool only: each decode engine
-    /// keeps placing requests on its own ranks (its --dp-load-balance). The KV events of
-    /// a decode engine's ranks are then not followed (--kv-events), and idx2idx rank
-    /// mapping has no decode rank to map to: the two are rejected together
+    /// With --dp-aware, the pools whose DP ranks the router addresses (comma-separated:
+    /// regular, prefill, decode, encode; default every pool). An engine of a pool left out
+    /// stays one worker and places requests on its own ranks (its --dp-load-balance):
+    /// with --kv-events, one of several ranks then has none of them followed (one worker
+    /// follows one rank; an engine of a single rank still is). idx2idx rank mapping needs
+    /// the prefill and the decode pool
     #[arg(
         long,
-        default_value_t = false,
+        value_delimiter = ',',
+        value_parser = ["regular", "prefill", "decode", "encode"],
         requires = "dp_aware",
         help_heading = "Routing Policy"
     )]
-    pub dp_aware_prefill_only: bool,
+    pub dp_aware_pools: Vec<String>,
 
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
     /// replaying missed batches from engines that keep them
@@ -763,7 +766,7 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
-            .dp_aware_prefill_only(self.dp_aware_prefill_only)
+            .dp_aware_pools(self.dp_aware_pools.clone())
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
@@ -831,30 +834,41 @@ mod tests {
     }
 
     #[test]
-    fn dp_aware_prefill_only_needs_dp_aware() {
+    fn dp_aware_pools_name_pools_and_need_dp_aware() {
         let parse = |args: &[&str]| {
-            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()).unwrap())
+            CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()))
         };
-        assert!(parse(&["atomesh", "--dp-aware-prefill-only"]).is_err());
-        // idx2idx maps a prefill rank to a decode rank the router no longer addresses.
-        let idx2idx = CliArgs::try_parse_from([
-            "atomesh",
-            "--dp-aware",
-            "--dp-aware-prefill-only",
-            "--atom-pd-rank-mapping-policy",
-            "idx2idx",
-        ])
-        .unwrap()
-        .to_router_config(Vec::new());
-        assert!(idx2idx.is_err());
-        let config = parse(&["atomesh", "--dp-aware", "--dp-aware-prefill-only"]).unwrap();
-        assert!(config.dp_aware && config.dp_aware_prefill_only);
-        assert!(
-            !parse(&["atomesh", "--dp-aware"])
-                .unwrap()
-                .dp_aware_prefill_only
+        let pools = |args: &[&str]| parse(args).unwrap().unwrap().dp_aware_pools;
+        assert!(parse(&["atomesh", "--dp-aware-pools", "prefill"]).is_err());
+        assert!(parse(&["atomesh", "--dp-aware", "--dp-aware-pools", "ranks"]).is_err());
+        assert!(pools(&["atomesh", "--dp-aware"]).is_empty());
+        assert!(CliArgs::default().dp_aware_pools.is_empty());
+        assert_eq!(
+            pools(&[
+                "atomesh",
+                "--dp-aware",
+                "--dp-aware-pools",
+                "prefill,encode"
+            ]),
+            ["prefill", "encode"]
         );
-        assert!(!CliArgs::default().dp_aware_prefill_only);
+        // idx2idx maps a prefill rank to a decode rank: it needs both pools addressed.
+        let idx2idx = |pools: &str| {
+            let args = [
+                "atomesh",
+                "--backend",
+                "atom",
+                "--dp-aware",
+                "--atom-pd-rank-mapping-policy",
+                "idx2idx",
+                "--dp-aware-pools",
+                pools,
+            ];
+            parse(&args).unwrap()
+        };
+        assert!(idx2idx("prefill").is_err());
+        assert!(idx2idx("decode,encode").is_err());
+        assert!(idx2idx("prefill,decode").is_ok());
     }
 
     #[test]
@@ -1138,7 +1152,7 @@ impl Default for CliArgs {
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: 512,
             dp_aware: false,
-            dp_aware_prefill_only: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,

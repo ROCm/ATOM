@@ -313,11 +313,11 @@ async fn each_rank_of_a_dp_aware_worker_is_followed_until_the_worker_is_removed(
     worker.stop().await;
 }
 
-/// Under `--dp-aware-prefill-only` a prefill engine is registered as its ranks and a decode
+/// Under `--dp-aware-pools prefill` a prefill engine is registered as its ranks and a decode
 /// engine as one worker, whose ranks' KV events are not followed, and which is removed
 /// under its own URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prefill_only_registers_a_decode_engine_as_one_worker() {
+async fn a_pool_left_out_of_dp_aware_pools_registers_its_engine_as_one_worker() {
     let mut engines = Vec::new();
     for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
         let mut worker = MockWorker::new(MockWorkerConfig {
@@ -340,7 +340,7 @@ async fn prefill_only_registers_a_decode_engine_as_one_worker() {
     let mut config = TestRouterConfig::random(3989);
     config.kv_events = true;
     config.dp_aware = true;
-    config.dp_aware_prefill_only = true;
+    config.dp_aware_pools = vec!["prefill".to_string()];
     let ctx = AppTestContext::new_with_config(config, vec![]).await;
     let app = ctx.create_app().await;
 

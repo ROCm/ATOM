@@ -22,6 +22,7 @@ pub(crate) fn strip_protocol(url: &str) -> String {
         .to_string()
 }
 
+use create_worker::parse_worker_type;
 pub use create_worker::CreateLocalWorkerStep;
 pub use detect_connection::DetectConnectionModeStep;
 pub use discover_dp::{get_dp_info, DiscoverDPInfoStep, DpInfo};
@@ -50,32 +51,22 @@ use crate::{
     protocols::worker_spec::{WorkerConfigRequest, WorkerUpdateRequest},
 };
 
-/// Find workers by URL: the ranks of a DP-aware worker, or the one worker at the URL.
-///
-/// With `dp_aware`, finds all workers with URL prefix `{url}@`; when there is none, and
-/// without `dp_aware`, the single worker with exact URL match. So under `--dp-aware` a
-/// worker registered as one worker (a decode worker under `--dp-aware-prefill-only`) and
-/// a single rank addressed as `url@rank` are found as well.
-pub(crate) fn find_workers_by_url(
-    registry: &WorkerRegistry,
-    url: &str,
-    dp_aware: bool,
-) -> Vec<Arc<dyn Worker>> {
-    if dp_aware {
-        let worker_url_prefix = format!("{}@", url);
-        let ranks: Vec<Arc<dyn Worker>> = registry
-            .get_all()
-            .iter()
-            .filter(|worker| worker.url().starts_with(&worker_url_prefix))
-            .cloned()
-            .collect();
-        // No rank of it is registered: a worker the router addresses as one
-        // (a decode worker under `dp_aware_prefill_only`) is under its own URL.
-        if !ranks.is_empty() {
-            return ranks;
-        }
+/// Find workers by URL: the workers at `{url}@`, the DP ranks of the URL; where there is
+/// none, the single worker with exact URL match (a worker registered as one worker, or
+/// one rank addressed as `url@rank`).
+pub(crate) fn find_workers_by_url(registry: &WorkerRegistry, url: &str) -> Vec<Arc<dyn Worker>> {
+    let worker_url_prefix = format!("{}@", url);
+    let ranks: Vec<Arc<dyn Worker>> = registry
+        .get_all()
+        .iter()
+        .filter(|worker| worker.url().starts_with(&worker_url_prefix))
+        .cloned()
+        .collect();
+    if ranks.is_empty() {
+        registry.get_by_url(url).into_iter().collect()
+    } else {
+        ranks
     }
-    registry.get_by_url(url).into_iter().collect()
 }
 
 pub fn create_local_worker_workflow(
@@ -339,10 +330,15 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
 }
 
 /// Helper to create initial workflow data for local worker registration
+/// The one place a worker is told whether it is registered as its DP ranks: by the
+/// router's configuration for the worker's pool, whatever the request says.
 pub fn create_local_worker_workflow_data(
-    config: WorkerConfigRequest,
+    mut config: WorkerConfigRequest,
     app_context: Arc<AppContext>,
 ) -> LocalWorkerWorkflowData {
+    config.dp_aware = app_context
+        .router_config
+        .addresses_dp_ranks(&parse_worker_type(&config));
     LocalWorkerWorkflowData {
         config,
         connection_mode: None,
@@ -359,11 +355,10 @@ pub fn create_local_worker_workflow_data(
 /// Helper to create initial workflow data for worker removal
 pub fn create_worker_removal_workflow_data(
     url: String,
-    dp_aware: bool,
     app_context: Arc<AppContext>,
 ) -> WorkerRemovalWorkflowData {
     WorkerRemovalWorkflowData {
-        config: WorkerRemovalRequest { url, dp_aware },
+        config: WorkerRemovalRequest { url },
         workers_to_remove: None,
         worker_urls: Vec::new(),
         affected_models: std::collections::HashSet::new(),
@@ -378,12 +373,9 @@ pub fn create_worker_update_workflow_data(
     update_config: WorkerUpdateRequest,
     app_context: Arc<AppContext>,
 ) -> WorkerUpdateWorkflowData {
-    // Determine if this is a DP-aware update based on URL pattern
-    let dp_aware = worker_url.contains('@');
     WorkerUpdateWorkflowData {
         config: update_config,
         worker_url,
-        dp_aware,
         app_context: Some(app_context),
         workers_to_update: None,
         updated_workers: None,
@@ -396,7 +388,7 @@ mod tests {
     use crate::core::{BasicWorkerBuilder, WorkerType};
 
     #[test]
-    fn a_dp_aware_lookup_finds_ranks_and_else_the_worker_under_its_own_url() {
+    fn a_lookup_finds_the_ranks_of_a_url_and_else_the_worker_under_it() {
         let registry = WorkerRegistry::new();
         let prefill = WorkerType::Prefill {
             bootstrap_port: None,
@@ -411,8 +403,8 @@ mod tests {
                 .build();
             registry.register(Arc::new(worker));
         }
-        let urls = |url: &str, dp_aware| {
-            let mut urls: Vec<String> = find_workers_by_url(&registry, url, dp_aware)
+        let urls = |url: &str| {
+            let mut urls: Vec<String> = find_workers_by_url(&registry, url)
                 .iter()
                 .map(|worker| worker.url().to_string())
                 .collect();
@@ -420,15 +412,13 @@ mod tests {
             urls
         };
         assert_eq!(
-            urls("http://p:8000", true),
+            urls("http://p:8000"),
             ["http://p:8000@0", "http://p:8000@1"]
         );
-        // A decode worker kept as one worker (`--dp-aware-prefill-only`).
-        assert_eq!(urls("http://d:8000", true), ["http://d:8000"]);
-        assert_eq!(urls("http://d:8000", false), ["http://d:8000"]);
+        // A worker registered as one worker (its pool is not in `--dp-aware-pools`).
+        assert_eq!(urls("http://d:8000"), ["http://d:8000"]);
         // One rank addressed by its own URL.
-        assert_eq!(urls("http://p:8000@0", true), ["http://p:8000@0"]);
-        assert!(urls("http://p:8000", false).is_empty());
-        assert!(urls("http://x:8000", true).is_empty());
+        assert_eq!(urls("http://p:8000@0"), ["http://p:8000@0"]);
+        assert!(urls("http://x:8000").is_empty());
     }
 }

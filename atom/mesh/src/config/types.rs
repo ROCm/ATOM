@@ -3,7 +3,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, ConfigResult};
-use crate::core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode};
+use crate::core::{
+    prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode, WorkerType,
+};
 
 /// Backend runtime type for inference workers.
 /// Determines PD-disaggregation protocol (SGLang dual-dispatch+bootstrap vs vLLM Mooncake kv_transfer_params).
@@ -85,11 +87,11 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
-    /// With `dp_aware`, address DP ranks on the prefill pool only: a decode worker stays
-    /// one worker, and its engine places each request on a rank. The KV events of its
-    /// ranks are not followed, and idx2idx rank mapping is rejected.
+    /// With `dp_aware`, the pools (`WorkerType::as_str`) whose workers are registered
+    /// as their DP ranks; empty: every pool. A worker of a pool left out stays one
+    /// worker, and its engine places each request on a rank.
     #[serde(default)]
-    pub dp_aware_prefill_only: bool,
+    pub dp_aware_pools: Vec<String>,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
@@ -603,7 +605,7 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
-            dp_aware_prefill_only: false,
+            dp_aware_pools: Vec::new(),
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
@@ -638,11 +640,12 @@ impl Default for RouterConfig {
 
 impl RouterConfig {
     /// Whether a worker of `worker_type` is registered as its DP ranks
-    /// (`url@rank`): every worker under `dp_aware`, but for decode workers
-    /// under `dp_aware_prefill_only`, whose engine keeps placing requests on
-    /// its ranks.
-    pub fn addresses_dp_ranks(&self, worker_type: Option<&str>) -> bool {
-        self.dp_aware && !(self.dp_aware_prefill_only && worker_type == Some("decode"))
+    /// (`url@rank`): under `dp_aware`, the workers of every pool, or of the
+    /// pools `dp_aware_pools` names.
+    pub fn addresses_dp_ranks(&self, worker_type: &WorkerType) -> bool {
+        self.dp_aware
+            && (self.dp_aware_pools.is_empty()
+                || (self.dp_aware_pools.iter()).any(|pool| pool == worker_type.as_str()))
     }
 
     /// Preparation settings, with the legacy ext-proc options filling unset
@@ -796,21 +799,29 @@ mod tests {
     }
 
     #[test]
-    fn prefill_only_keeps_a_decode_worker_one_worker() {
-        let config = |dp_aware, dp_aware_prefill_only| RouterConfig {
+    fn dp_ranks_are_addressed_on_the_named_pools() {
+        let config = |dp_aware, pools: &[&str]| RouterConfig {
             dp_aware,
-            dp_aware_prefill_only,
+            dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
             ..Default::default()
         };
-        let types = [None, Some("regular"), Some("prefill"), Some("decode")];
-        for worker_type in types {
-            assert!(config(true, false).addresses_dp_ranks(worker_type));
-            assert!(!config(false, false).addresses_dp_ranks(worker_type));
-            assert!(!config(false, true).addresses_dp_ranks(worker_type));
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        let types = [
+            WorkerType::Regular,
+            prefill,
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ];
+        for worker_type in &types {
+            assert!(config(true, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &[]).addresses_dp_ranks(worker_type));
+            assert!(!config(false, &["prefill"]).addresses_dp_ranks(worker_type));
             assert_eq!(
-                config(true, true).addresses_dp_ranks(worker_type),
-                worker_type != Some("decode"),
-                "{worker_type:?}"
+                config(true, &["prefill", "encode"]).addresses_dp_ranks(worker_type),
+                matches!(worker_type, WorkerType::Prefill { .. } | WorkerType::Encode),
+                "{worker_type}"
             );
         }
     }

@@ -10,7 +10,7 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use crate::{
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
-        ConnectionMode, WorkerType,
+        ConnectionMode,
     },
     kv_events::source,
 };
@@ -76,14 +76,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             let source = match worker.dp_rank().filter(|_| worker.is_dp_aware()) {
                 Some(rank) => sources.get_key_value(&(rank as u32)),
                 None if sources.len() == 1 => sources.first_key_value(),
-                None if app_context.router_config.dp_aware_prefill_only
-                    && matches!(worker.worker_type(), WorkerType::Decode) =>
-                {
+                // Not DP-aware under a DP-aware router: its pool is left out on purpose.
+                None if app_context.router_config.dp_aware => {
                     info!(
                         worker = worker.url(),
                         ranks = sources.len(),
-                        "A decode worker kept as one worker (--dp-aware-prefill-only): \
-                         the KV events of its ranks are not followed"
+                        "A worker kept as one worker (--dp-aware-pools leaves its pool out) \
+                         reports several ranks: one worker follows one rank's KV events, \
+                         so none of them is followed"
                     );
                     continue;
                 }
