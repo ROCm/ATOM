@@ -360,7 +360,7 @@ def test_a_wait_closes_admission_a_new_request_queues_and_starts_after_the_resum
     assert new.id not in active and new in sched.waiting
     sched.running.clear()  # the running requests have finished
     assert engine.is_drained(), "a request that has not started is not work"
-    assert sched.schedule() is None and not sched.has_forward_work()
+    assert not sched.schedule()[1] and not sched.has_forward_work()
     assert new in sched.waiting
 
     assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
