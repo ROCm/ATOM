@@ -178,16 +178,29 @@ def cmd_run(args):
                 if r.get("tools"):
                     body["tools"] = r["tools"]
                 t0 = time.time()
+                kind, excerpt = None, None
                 try:
-                    usage = (
-                        post(url, body, f"replay-{uuid.uuid4().hex}").get("usage") or {}
+                    resp = post(url, body, f"replay-{uuid.uuid4().hex}")
+                    usage = resp.get("usage") or {}
+                    message = (resp.get("choices") or [{}])[0].get("message") or {}
+                    calls = message.get("tool_calls") or []
+                    # What the turn generated, to tell content apart: prose,
+                    # or a tool call and its arguments.
+                    kind = "tool_call" if calls else "text"
+                    text = (
+                        calls[0].get("function", {}).get("arguments", "")
+                        if calls
+                        else message.get("content") or ""
                     )
+                    excerpt = text[:200]
                     status = "ok"
                 except (OSError, ValueError) as error:
                     # One failed request (HTTP error, timeout, bad body) must
                     # not stop the replay; it is recorded and skipped.
                     usage, status = {}, f"error: {error}"
                 return {
+                    "kind": kind,
+                    "excerpt": excerpt,
                     "cat": cat,
                     "conv": r["conv"],
                     "turn": r["turn"],
@@ -253,6 +266,21 @@ def cmd_report(args):
         print(
             f"{cat:9s} {len(pairs):>4}/{total:<3} {ctx:>12.0f} {acc:>10.3f} {tpf:>8.2f}"
         )
+    # The same split by what each turn generated (prose or a tool call): a
+    # category whose acceptance follows its mix of the two is a content effect.
+    print(f"\n{'category':9s} {'output':>9} {'n':>4} {'acc/draft':>10} {'tok/fwd':>8}")
+    for cat in ("early", "deep", "deep_cut"):
+        for kind in ("text", "tool_call"):
+            pairs = [(s, r) for s, r in stats.get(cat, []) if s.get("kind") == kind]
+            if not pairs:
+                continue
+            acc = sum(r["accepted"] for _, r in pairs) / sum(
+                r["drafted"] for _, r in pairs
+            )
+            tpf = 1 + sum(r["accepted"] for _, r in pairs) / sum(
+                r["steps"] for _, r in pairs
+            )
+            print(f"{cat:9s} {kind:>9} {len(pairs):>4} {acc:>10.3f} {tpf:>8.2f}")
 
 
 def main():
