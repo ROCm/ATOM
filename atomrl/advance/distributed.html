@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Asynchronous Training" href="async_training.html"><link rel="prev" title="Speculative Decoding Draft Distillation (SDDD)" href="sddd.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Weight synchronization" href="weight_sync.html"><link rel="prev" title="Speculative Decoding Draft Distillation (SDDD)" href="sddd.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>Distributed training - AtomRL Documentation</title>
@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -291,6 +299,7 @@
 <p><code class="docutils literal notranslate"><span class="pre">policy.training_backend:</span> <span class="pre">megatron_native</span></code> selects the TransformerEngine-based
 Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 <code class="docutils literal notranslate"><span class="pre">policy.training.megatron_cfg</span></code> (<code class="docutils literal notranslate"><span class="pre">MegatronConfig</span></code> in <a class="reference internal" href="../api/config.html"><span class="doc">Configuration API</span></a>).</p>
+<p>Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequence parallelism. MoE dispatch can go through MORI (<code class="docutils literal notranslate"><span class="pre">ENABLE_MORI=true</span></code> in the DAPO launcher), and architectures resolve through a <code class="docutils literal notranslate"><span class="pre">ModelSpec</span></code> registry that includes the DeepSeek-V3 family; DeepSeek-V4-Flash runs at TP4 / PP4 / EP4.</p>
 </section>
 <section id="backend-support-matrix">
 <h2>Backend support matrix<a class="headerlink" href="#backend-support-matrix" title="Link to this heading">¶</a></h2>
@@ -309,17 +318,25 @@ Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 </tr>
 <tr class="row-odd"><td><p>Dense FP8 training</p></td>
 <td><p>Yes</p></td>
-<td><p>Not validated</p></td>
+<td><p>Yes</p></td>
 </tr>
-<tr class="row-even"><td><p>FP8 rollout (ATOM)</p></td>
+<tr class="row-even"><td><p>MoE training</p></td>
+<td><p>Limited</p></td>
+<td><p>Yes (validated: Qwen3-30B-A3B EP=8, DeepSeek-V4-Flash TP4/PP4/EP4)</p></td>
+</tr>
+<tr class="row-odd"><td><p>FP8 rollout (ATOM)</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-even"><td><p>R3 router replay</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 </tr>
 <tr class="row-odd"><td><p>FSDP parameter sharding</p></td>
 <td><p>Yes</p></td>
-<td><p>No</p></td>
+<td><p>No (Megatron FSDP and FSDP2 for this engine are in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a>)</p></td>
 </tr>
-<tr class="row-even"><td><p>Tensor / pipeline / context parallelism</p></td>
+<tr class="row-even"><td><p>Tensor / pipeline / context / expert parallelism</p></td>
 <td><p>No</p></td>
 <td><p>Yes</p></td>
 </tr>
@@ -327,14 +344,21 @@ Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 <td><p>No</p></td>
 <td><p>Yes</p></td>
 </tr>
+<tr class="row-even"><td><p>Multi-node, training–inference separation</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
 </tbody>
 </table>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>The repository currently ships validated dense recipes. Add new expert-parallel
-recipes only after validating them against <code class="docutils literal notranslate"><span class="pre">megatron_native</span></code>.</p>
+<p>Validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8) and DeepSeek-V4-Flash (Megatron). Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.</p>
 </div>
+</section>
+<section id="training-and-rollout-placement">
+<h2>Training and rollout placement<a class="headerlink" href="#training-and-rollout-placement" title="Link to this heading">¶</a></h2>
+<p>Rollout can be colocated with training (the same GPUs, with the rollout sleeping during the update), on separate GPUs of the same node, or on separate nodes. Weights move over CUDA IPC on one node and over RCCL with RDMA across nodes; see <a class="reference internal" href="weight_sync.html"><span class="doc">Weight synchronization</span></a>. Two-node examples: <a class="reference internal" href="../examples/grpo_training.html"><span class="doc">GRPO training example</span></a> (synchronous, trainer and rollout on separate nodes) and <a class="reference internal" href="../examples/dapo_training.html"><span class="doc">DAPO Training</span></a> (fully async, one node each).</p>
 </section>
 <section id="multi-node-launch">
 <h2>Multi-node launch<a class="headerlink" href="#multi-node-launch" title="Link to this heading">¶</a></h2>
@@ -388,12 +412,12 @@ exercises them on one node.</p>
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="async_training.html">
+          <a class="next-page" href="weight_sync.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Asynchronous Training</div>
+                <div class="title">Weight synchronization</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -442,6 +466,7 @@ exercises them on one node.</p>
 <li><a class="reference internal" href="#fsdp2-backend">FSDP2 backend</a></li>
 <li><a class="reference internal" href="#megatron-native-backend">Megatron-Native backend</a></li>
 <li><a class="reference internal" href="#backend-support-matrix">Backend support matrix</a></li>
+<li><a class="reference internal" href="#training-and-rollout-placement">Training and rollout placement</a></li>
 <li><a class="reference internal" href="#multi-node-launch">Multi-node launch</a></li>
 <li><a class="reference internal" href="#ray-cluster-setup">Ray cluster setup</a><ul>
 <li><a class="reference internal" href="#ray-controller-dispatch-modes">Ray controller dispatch modes</a></li>

@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="DAPO Training" href="dapo_training.html"><link rel="prev" title="Architecture" href="../architecture.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="DAPO Training" href="dapo_training.html"><link rel="prev" title="Example catalog and release image" href="catalog.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>GRPO training example - AtomRL Documentation</title>
@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">GRPO training example</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -274,7 +282,50 @@
         <article role="main" id="furo-main-content">
           <section id="grpo-training-example">
 <h1>GRPO training example<a class="headerlink" href="#grpo-training-example" title="Link to this heading">¶</a></h1>
-<p>Group Relative Policy Optimization (GRPO) normalizes rewards within each prompt’s sample group and applies a clipped surrogate policy loss—no critic network is required. This page walks through the shipped BF16 baseline, shows how to swap configs, and describes the log output you should expect.</p>
+<p>Group Relative Policy Optimization (GRPO) normalizes rewards within each prompt’s sample group and applies a clipped surrogate policy loss—no critic network is required. This page covers the single-GPU quick-start recipe, then the full-size GRPO examples where the trainer and the rollout engine run on separate nodes.</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">run.sh</span></code> id (alias)</p></th>
+<th class="head"><p>Model</p></th>
+<th class="head"><p>Training</p></th>
+<th class="head"><p>Rollout</p></th>
+<th class="head"><p>Hosts</p></th>
+<th class="head"><p>Status</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">quickstart-grpo-qwen3-0.6b</span></code></p></td>
+<td><p>Qwen3-0.6B</p></td>
+<td><p>FSDP2</p></td>
+<td><p>ATOM</p></td>
+<td><p>1 GPU</p></td>
+<td><p>validated</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">grpo-qwen3moe-vllm-2node</span></code> (8)</p></td>
+<td><p>Qwen3-30B-A3B</p></td>
+<td><p>Megatron TP=4, EP=8, host 1</p></td>
+<td><p>vLLM BF16, TP=2 × 4, host 2</p></td>
+<td><p>2×8</p></td>
+<td><p>validated</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">grpo-qwen3moe-atom-2node</span></code></p></td>
+<td><p>Qwen3-30B-A3B</p></td>
+<td><p>Megatron TP=4, EP=8, host 1</p></td>
+<td><p>ATOM BF16, TP=2 × 4, host 2</p></td>
+<td><p>2×8</p></td>
+<td><p>validated</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">grpo-dsv4-flash-3node</span></code></p></td>
+<td><p>DeepSeek-V4-Flash</p></td>
+<td><p>Megatron TP=4, PP=4, EP=4, hosts 1–2</p></td>
+<td><p>vLLM FP8 (per block), TP=8, host 3</p></td>
+<td><p>3×8</p></td>
+<td><p>long run</p></td>
+</tr>
+</tbody>
+</table>
+</div>
 <section id="bf16-baseline-configuration">
 <h2>BF16 baseline configuration<a class="headerlink" href="#bf16-baseline-configuration" title="Link to this heading">¶</a></h2>
 <p>The reference recipe <code class="docutils literal notranslate"><span class="pre">configs/grpo_dense_bf16.yaml</span></code> trains a small dense Qwen3 checkpoint with ATOM generation and FSDP2 updates:</p>
@@ -338,11 +389,93 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
 <p>If <code class="docutils literal notranslate"><span class="pre">num_generations</span></code> does not divide the batch size built by your dataset and rollout settings, GRPO advantage computation raises a clear error—fix the global batch or generations before chasing GPU issues.</p>
 </div>
 </section>
+<section id="training-and-rollout-on-separate-nodes">
+<h2>Training and rollout on separate nodes<a class="headerlink" href="#training-and-rollout-on-separate-nodes" title="Link to this heading">¶</a></h2>
+<p>The full-size GRPO examples put the trainer and the rollout engine on different machines. After each step the trainer broadcasts its weights to every rollout replica over RCCL with RoCE GPU Direct RDMA (<a class="reference internal" href="../advance/weight_sync.html"><span class="doc">Weight synchronization</span></a>). The recipes follow LMSYS MILES RL (GRPO 32×8, global batch 256, no KL). Each smoke runs 5 full-size steps of its long-run config, with validation and checkpointing off. The two Qwen3-30B-A3B configs are identical except for the rollout engine and R3 routing replay, which ATOM does not support.</p>
+<p>Qwen3-30B-A3B on 2×8 MI355X, RoCE between the nodes, 5 steps, release image <code class="docutils literal notranslate"><span class="pre">…-261119</span></code> (2026-11-19):</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Metric</p></th>
+<th class="head"><p>vLLM rollout (example 8)</p></th>
+<th class="head"><p>ATOM rollout</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Time per step</p></td>
+<td><p>196–239 s</p></td>
+<td><p>199–234 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>Generation per step</p></td>
+<td><p>99–104 s</p></td>
+<td><p>103–107 s</p></td>
+</tr>
+<tr class="row-even"><td><p>Weight sync, trainer → 4 rollout replicas</p></td>
+<td><p>3.9–4.4 s</p></td>
+<td><p>4.5–5.0 s</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">rollout_corr/k3_kl</span></code>, steps 1–5</p></td>
+<td><p>0.00074–0.00083</p></td>
+<td><p>0.00153–0.00171</p></td>
+</tr>
+<tr class="row-even"><td><p>Train accuracy, steps 1–5</p></td>
+<td><p>0.35–0.48</p></td>
+<td><p>0.32–0.49</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>ATOM’s higher <code class="docutils literal notranslate"><span class="pre">k3_kl</span></code> reflects the missing R3 routing replay.</p>
+<p>Multi-host runs need a site file naming the hosts, their IPs and the RDMA NIC (<a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/examples/site.example.yaml"><code class="docutils literal notranslate"><span class="pre">examples/site.example.yaml</span></code></a>); the data root and the checkout must be visible at the same path on every host.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>bash<span class="w"> </span>examples/run.sh<span class="w"> </span>prepare<span class="w"> </span><span class="m">8</span><span class="w"> </span>--site<span class="w"> </span>site.yaml<span class="w">   </span><span class="c1"># Qwen3-30B-A3B and the DAPO data</span>
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span><span class="m">8</span><span class="w"> </span>--site<span class="w"> </span>site.yaml
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span>show<span class="w"> </span><span class="m">8</span><span class="w"> </span>--site<span class="w"> </span>site.yaml<span class="w">      </span><span class="c1"># the commands, per host</span>
+</pre></div>
+</div>
+<p><a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/examples/docs/07-disaggregated-rdma.md"><code class="docutils literal notranslate"><span class="pre">examples/docs/07-disaggregated-rdma.md</span></code></a> deploys example 8 by hand: images, RDMA checks, Ray and the launch.</p>
+<p><code class="docutils literal notranslate"><span class="pre">run_grpo.sh</span></code> (Qwen3-30B-A3B) and <code class="docutils literal notranslate"><span class="pre">run_grpo_dsv4.sh</span></code> (DeepSeek-V4-Flash) take:</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MODE</span></code>, <code class="docutils literal notranslate"><span class="pre">BACKEND</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">smoke</span></code> / <code class="docutils literal notranslate"><span class="pre">longrun</span></code> and <code class="docutils literal notranslate"><span class="pre">vllm</span></code> / <code class="docutils literal notranslate"><span class="pre">atom</span></code>; pick the config when <code class="docutils literal notranslate"><span class="pre">CONFIG_OVERRIDE</span></code> is unset</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CONFIG_OVERRIDE</span></code></p></td>
+<td><p>config relative to the AtomRL root</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">STEPS</span></code>, <code class="docutils literal notranslate"><span class="pre">MODEL_PATH</span></code>, <code class="docutils literal notranslate"><span class="pre">TRAIN_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">VAL_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">CKPT_DIR</span></code>, <code class="docutils literal notranslate"><span class="pre">LOG</span></code></p></td>
+<td><p>run length, model, data, outputs</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">WEIGHT_SYNC_BACKEND</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">rdma</span></code> or <code class="docutils literal notranslate"><span class="pre">shared_folder</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RAY_ROLE</span></code>, <code class="docutils literal notranslate"><span class="pre">NODE_IP</span></code>, <code class="docutils literal notranslate"><span class="pre">HEAD_IP</span></code>, <code class="docutils literal notranslate"><span class="pre">GPUS_PER_NODE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">head</span></code> / <code class="docutils literal notranslate"><span class="pre">worker</span></code> start a Ray node, <code class="docutils literal notranslate"><span class="pre">driver</span></code> runs the trainer</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">NCCL_SOCKET_IFNAME</span></code>, <code class="docutils literal notranslate"><span class="pre">NCCL_IB_HCA</span></code>, <code class="docutils literal notranslate"><span class="pre">NCCL_IB_GID_INDEX</span></code></p></td>
+<td><p>the RDMA NIC; <code class="docutils literal notranslate"><span class="pre">run.sh</span></code> sets them from the site file</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The DeepSeek-V4-Flash long-run config reads the node IPs from <code class="docutils literal notranslate"><span class="pre">ACTOR_NODE_IPS</span></code> and <code class="docutils literal notranslate"><span class="pre">ROLLOUT_NODE_IPS</span></code>. The smokes run in the release image; the manual deployment and the DeepSeek-V4 example build their own images from the ATOM repository root:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>build<span class="w"> </span>-f<span class="w"> </span>atomrl/examples/GRPO/docker/Dockerfile<span class="w"> </span>--target<span class="w"> </span>trainer<span class="w"> </span>-t<span class="w"> </span>qwen3-30b-a3b:trainer<span class="w"> </span>.
+docker<span class="w"> </span>build<span class="w"> </span>-f<span class="w"> </span>atomrl/examples/GRPO/docker/Dockerfile<span class="w"> </span>--target<span class="w"> </span>rollout<span class="w"> </span>-t<span class="w"> </span>qwen3-30b-a3b:rollout<span class="w"> </span>.
+docker<span class="w"> </span>build<span class="w"> </span>-f<span class="w"> </span>atomrl/examples/GRPO/docker/Dockerfile.dsv4<span class="w"> </span>--target<span class="w"> </span>trainer<span class="w"> </span>-t<span class="w"> </span>dsv4-flash:trainer<span class="w"> </span>.
+</pre></div>
+</div>
+</section>
 <section id="next-steps">
 <h2>Next steps<a class="headerlink" href="#next-steps" title="Link to this heading">¶</a></h2>
 <ul class="simple">
 <li><p>FP8 numerics: <a class="reference internal" href="fp8_training.html"><span class="doc">FP8 training example</span></a> and <a class="reference internal" href="../advance/fp8_quantization.html"><span class="doc">Quantization</span></a></p></li>
 <li><p>Algorithm details: <a class="reference internal" href="../advance/algorithms.html"><span class="doc">Algorithms</span></a> and <a class="reference internal" href="../api/algorithms.html"><span class="doc">Algorithms API</span></a></p></li>
+<li><p>NeMo-RL GRPO parity on MI355X (GRPOPerf) is in review: <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a></p></li>
 </ul>
 </section>
 </section>
@@ -361,14 +494,14 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="../architecture.html">
+          <a class="prev-page" href="catalog.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Architecture</div>
+                <div class="title">Example catalog and release image</div>
                 
               </div>
             </a>
@@ -409,6 +542,7 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
 </ul>
 </li>
 <li><a class="reference internal" href="#expected-output">Expected output</a></li>
+<li><a class="reference internal" href="#training-and-rollout-on-separate-nodes">Training and rollout on separate nodes</a></li>
 <li><a class="reference internal" href="#next-steps">Next steps</a></li>
 </ul>
 </li>

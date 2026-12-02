@@ -12,7 +12,7 @@ This page covers Lumen's FP8 training capabilities in detail — supported forma
 | **MXFP8** | `MXFP8` | Microscaling FP8 with per-block shared exponents. Finer granularity than per-tensor scaling. |
 
 ```{note}
-FP4 support is on the roadmap but not yet available.
+MXFP4 (4-bit E2M1 with 32-element block scales) is a separate fixed recipe on gfx950; see {doc}`mxfp4_training`.
 ```
 
 ## Scaling Strategies

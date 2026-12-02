@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="GRPO training example" href="examples/grpo_training.html"><link rel="prev" title="Quick start" href="quickstart/quick_start.html">
+<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Example catalog and release image" href="examples/catalog.html"><link rel="prev" title="Quick start" href="quickstart/quick_start.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>Architecture - AtomRL Documentation</title>
@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="examples/catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/grpo_training.html">GRPO training example</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -349,22 +357,28 @@
 <section id="repository-layout">
 <h2>Repository layout<a class="headerlink" href="#repository-layout" title="Link to this heading">¶</a></h2>
 <p>The on-disk layout mirrors the separation of concerns above:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>AtomRL/
-├── atomrl/                        # Main Python package
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>ATOM/atomrl/
+├── atomrl/                         # Main Python package
 │   ├── core/                       #   Config, DataProto, registry, types
 │   ├── controller/                 #   Ray cluster, worker groups, dispatch
 │   ├── workers/                    #   Actor, critic, ref, reward, rollout, hybrid
 │   ├── engine/
-│   │   ├── inference/              #   ATOM engine wrapper, generation, weight loader
-│   │   └── training/               #   FSDP2/Megatron backends, weight sync
-│   ├── algorithms/                 #   GRPO, DAPO, PPO, loss functions
+│   │   ├── inference/              #   ATOM / vLLM servers, IPC and RDMA weight transfer
+│   │   └── training/               #   FSDP2 / Megatron engines, HF-Megatron bridges
+│   ├── algorithms/                 #   GRPO, DAPO, PPO, loss functions, rollout correction
 │   ├── quantization/               #   FP8 rollout, KV-cache, training, correction
 │   ├── moe/                        #   R3 recorder/replayer/manager, expert parallel
-│   ├── trainer/                    #   RLTrainer main loop, callbacks
+│   ├── rewards/                    #   Rule-based math reward
+│   ├── transfer/                   #   SDDD hidden-state transfer (Mooncake / MORI)
+│   ├── plugin/                     #   verl and vime integrations
+│   ├── lumen/                      #   Lumen training engine (atomrl.lumen)
+│   ├── trainer/                    #   RLTrainer main loop, sync / one-step-off / fully async
 │   └── utils/                      #   Logging, checkpoint, metrics, distributed
 │
-├── configs/                        # Reference YAML configs + production recipes
-├── examples/                       # Launch scripts (run_grpo.py, run_dapo.py, etc.)
+├── configs/                        # Reference YAML configs + recipes
+├── examples/                       # DAPO, GRPO, FlowGRPO, SDDD, plugin examples; run.sh harness
+├── release/                        # Release image build and validation
+├── lumen/                          # Lumen examples and docs
 ├── scripts/                        # SLURM launchers
 ├── tests/                          # Unit / integration / e2e tests
 └── docker/                         # Dockerfile.dev, Dockerfile.release, Dockerfile.lumen*
@@ -379,12 +393,12 @@
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="examples/grpo_training.html">
+          <a class="next-page" href="examples/catalog.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">GRPO training example</div>
+                <div class="title">Example catalog and release image</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>

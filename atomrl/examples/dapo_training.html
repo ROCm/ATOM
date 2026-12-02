@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="grpo_training.html">GRPO training example</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -274,61 +282,368 @@
         <article role="main" id="furo-main-content">
           <section id="dapo-training">
 <h1>DAPO Training<a class="headerlink" href="#dapo-training" title="Link to this heading">¶</a></h1>
-<p>This example walks through DAPO (Decoupled Advantage Policy Optimization) training with asymmetric clipping and dynamic sampling.</p>
-<section id="when-to-use-dapo">
-<h2>When to Use DAPO<a class="headerlink" href="#when-to-use-dapo" title="Link to this heading">¶</a></h2>
-<p>DAPO is preferred over GRPO when:</p>
-<ul class="simple">
-<li><p>You want <strong>asymmetric clipping</strong> (different bounds for ratio increase vs decrease)</p></li>
-<li><p>Your reward signal has <strong>high variance</strong> across groups and you want to automatically filter degenerate groups via <strong>dynamic sampling</strong></p></li>
-<li><p>Responses frequently exceed the max length and you want <strong>overlong reward shaping</strong></p></li>
-</ul>
+<p>DAPO (Decoupled Clip and Dynamic sAmpling Policy Optimization) on DAPO-Math-17k, validated on AIME-2024, across two models, two training backends, two rollout engines, BF16 and FP8, and synchronous and fully async scheduling. The synchronous examples run 8 training actors and 8 colocated rollout replicas (TP=1) on one node. All examples share one entrypoint (<code class="docutils literal notranslate"><span class="pre">atomrl.trainer.main</span></code>) and one launcher (<a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/examples/DAPO/run_dapo.sh"><code class="docutils literal notranslate"><span class="pre">examples/DAPO/run_dapo.sh</span></code></a>) and differ only in configuration.</p>
+<p>Algorithm: clip-higher, dual-clip and token-mean policy loss; GRPO advantages with per-uid group normalization; dynamic sampling (<code class="docutils literal notranslate"><span class="pre">filter_groups</span></code>); overlong reward buffer; TIS rollout correction.</p>
+<section id="examples">
+<h2>Examples<a class="headerlink" href="#examples" title="Link to this heading">¶</a></h2>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Alias</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">run.sh</span></code> id</p></th>
+<th class="head"><p>Model</p></th>
+<th class="head"><p>Training</p></th>
+<th class="head"><p>Rollout</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3-8b-vllm-bf16</span></code></p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2 BF16</p></td>
+<td><p>vLLM BF16</p></td>
+</tr>
+<tr class="row-odd"><td><p>2</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3-8b-vllm-fp8-rollout</span></code></p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2 BF16</p></td>
+<td><p>vLLM FP8 (per block)</p></td>
+</tr>
+<tr class="row-even"><td><p>3</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3-8b-vllm-fp8-e2e</span></code></p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2 FP8 (blockwise 2D)</p></td>
+<td><p>vLLM FP8 (per block)</p></td>
+</tr>
+<tr class="row-odd"><td><p>4</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3-8b-atom-fp8</span></code></p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2 FP8 (blockwise 2D)</p></td>
+<td><p>ATOM FP8 (per block)</p></td>
+</tr>
+<tr class="row-even"><td><p>5</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3-8b-atom-bf16</span></code></p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2 BF16</p></td>
+<td><p>ATOM BF16</p></td>
+</tr>
+<tr class="row-odd"><td><p>6</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-vllm-bf16</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 BF16</p></td>
+<td><p>vLLM BF16</p></td>
+</tr>
+<tr class="row-even"><td><p>7</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-megatron-ep8</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>Megatron EP=8, DP=8</p></td>
+<td><p>vLLM BF16</p></td>
+</tr>
+<tr class="row-odd"><td><p>9</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-atom-bf16</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 BF16</p></td>
+<td><p>ATOM BF16</p></td>
+</tr>
+<tr class="row-even"><td><p></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-vllm-fully-async</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 BF16, 4 GPUs</p></td>
+<td><p>vLLM BF16, 4 GPUs, fully async</p></td>
+</tr>
+<tr class="row-odd"><td><p></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-fully-async-vllm-2node</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 BF16, node 1</p></td>
+<td><p>vLLM BF16, node 2, RDMA sync</p></td>
+</tr>
+<tr class="row-even"><td><p></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">dapo-qwen3moe-fully-async-atom-2node</span></code></p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 BF16, node 1</p></td>
+<td><p>ATOM BF16, node 2, RDMA sync</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Examples 2 and 3 differ only in training precision; 5 is the BF16 control for 4; 7 is 6 on Megatron; 9 is 6 with ATOM rollout, including MoE expert weight sync.</p>
 </section>
-<section id="bf16-baseline">
-<h2>BF16 Baseline<a class="headerlink" href="#bf16-baseline" title="Link to this heading">¶</a></h2>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_dapo.py<span class="w"> </span>--config<span class="w"> </span>configs/dapo_dense_bf16.yaml
-</pre></div>
+<section id="results">
+<h2>Results<a class="headerlink" href="#results" title="Link to this heading">¶</a></h2>
+<section id="reproducibility">
+<h3>Reproducibility<a class="headerlink" href="#reproducibility" title="Link to this heading">¶</a></h3>
+<p>Train/rollout alignment (<code class="docutils literal notranslate"><span class="pre">rollout_corr/k3_kl</span></code>) at step 1 of each smoke, 8× MI355X, seed 10086. The reference is the mean of 3–5 runs; spread is the worst deviation of any of those runs from the mean.</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>#</p></th>
+<th class="head"><p>Reference</p></th>
+<th class="head"><p>Runs</p></th>
+<th class="head"><p>Spread</p></th>
+<th class="head"><p>Tolerance</p></th>
+<th class="head"><p>2026-11-17, release image</p></th>
+<th class="head"><p>Δ</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1</p></td>
+<td><p>0.00110</p></td>
+<td><p>3</p></td>
+<td><p>2.6%</p></td>
+<td><p>±30%</p></td>
+<td><p>0.000950</p></td>
+<td><p>−13.7%</p></td>
+</tr>
+<tr class="row-odd"><td><p>2</p></td>
+<td><p>0.00481</p></td>
+<td><p>3</p></td>
+<td><p>2.0%</p></td>
+<td><p>±30%</p></td>
+<td><p>0.00469</p></td>
+<td><p>−2.5%</p></td>
+</tr>
+<tr class="row-even"><td><p>3</p></td>
+<td><p>0.00410</p></td>
+<td><p>3</p></td>
+<td><p>17.2%</p></td>
+<td><p>±30%</p></td>
+<td><p>0.00351</p></td>
+<td><p>−14.3%</p></td>
+</tr>
+<tr class="row-odd"><td><p>4</p></td>
+<td><p>0.00399</p></td>
+<td><p>5</p></td>
+<td><p>32.1%</p></td>
+<td><p>±50%</p></td>
+<td><p>0.00253</p></td>
+<td><p>−36.5%</p></td>
+</tr>
+<tr class="row-even"><td><p>5</p></td>
+<td><p>0.000954</p></td>
+<td><p>3</p></td>
+<td><p>11.8%</p></td>
+<td><p>±50%</p></td>
+<td><p>0.00102</p></td>
+<td><p>+7.3%</p></td>
+</tr>
+<tr class="row-odd"><td><p>6</p></td>
+<td><p>0.00144</p></td>
+<td><p>3</p></td>
+<td><p>9.2%</p></td>
+<td><p>±50%</p></td>
+<td><p>0.00147</p></td>
+<td><p>+2.3%</p></td>
+</tr>
+<tr class="row-even"><td><p>7</p></td>
+<td><p>0.00161</p></td>
+<td><p>3</p></td>
+<td><p>3.2%</p></td>
+<td><p>±50%</p></td>
+<td><p>0.00162</p></td>
+<td><p>+0.8%</p></td>
+</tr>
+<tr class="row-odd"><td><p>9</p></td>
+<td><p>0.00153</p></td>
+<td><p>3</p></td>
+<td><p>4.7%</p></td>
+<td><p>±50%</p></td>
+<td><p>0.00169</p></td>
+<td><p>+10.3%</p></td>
+</tr>
+</tbody>
+</table>
 </div>
-<p>Example config:</p>
-<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">algorithm</span><span class="p">:</span>
-<span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">dapo</span>
-<span class="w">  </span><span class="nt">dapo</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">num_generations</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
-<span class="w">    </span><span class="nt">clip_ratio_low</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.8</span>
-<span class="w">    </span><span class="nt">clip_ratio_high</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1.28</span>
-<span class="w">    </span><span class="nt">kl_coeff</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.02</span>
-<span class="w">    </span><span class="nt">dynamic_sampling</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-<span class="w">    </span><span class="nt">overlong_reward_shaping</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-<span class="w">    </span><span class="nt">token_level_pg</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-
-<span class="nt">policy</span><span class="p">:</span>
-<span class="w">  </span><span class="nt">model_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Qwen/Qwen3-0.6B</span>
-<span class="w">  </span><span class="nt">training_backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fsdp2</span>
-<span class="w">  </span><span class="nt">max_total_sequence_length</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">512</span>
-<span class="w">  </span><span class="nt">train_micro_batch_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span>
-</pre></div>
+<p>All eight pass, with no runtime errors and every weight-sync bucket complete.</p>
+</section>
+<section id="rollout-engine-and-training-backend">
+<h3>Rollout engine and training backend<a class="headerlink" href="#rollout-engine-and-training-backend" title="Link to this heading">¶</a></h3>
+<p>Qwen3-30B-A3B, same training config, 4k responses; <code class="docutils literal notranslate"><span class="pre">k3_kl</span></code> is the reference above:</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Example</p></th>
+<th class="head"><p>Time per step</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">k3_kl</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>FSDP2 + vLLM</p></td>
+<td><p>6</p></td>
+<td><p>106.7 s</p></td>
+<td><p>0.00144</p></td>
+</tr>
+<tr class="row-odd"><td><p>Megatron + vLLM</p></td>
+<td><p>7</p></td>
+<td><p>103.0 s</p></td>
+<td><p>0.00161</p></td>
+</tr>
+<tr class="row-even"><td><p>FSDP2 + ATOM</p></td>
+<td><p>9</p></td>
+<td><p><strong>56.7 s</strong> (1.9×)</p></td>
+<td><p>0.00153</p></td>
+</tr>
+</tbody>
+</table>
 </div>
 </section>
-<section id="fp8-dapo">
-<h2>FP8 DAPO<a class="headerlink" href="#fp8-dapo" title="Link to this heading">¶</a></h2>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_dapo.py<span class="w"> </span>--config<span class="w"> </span>configs/dapo_dense_fp8.yaml
+<section id="fully-async">
+<h3>Fully async<a class="headerlink" href="#fully-async" title="Link to this heading">¶</a></h3>
+<p>Long runs on Qwen3-30B-A3B-Base, 20k-token responses, identical hyperparameters (full settings in <a class="reference internal" href="../advance/async_training.html"><span class="doc">Asynchronous Training</span></a>):</p>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Synchronous, 8 GPUs</p></th>
+<th class="head"><p>Fully async, 4 + 4 GPUs</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Time to step 60</p></td>
+<td><p>555 min</p></td>
+<td><p><strong>204 min (2.7×)</strong></p></td>
+</tr>
+<tr class="row-odd"><td><p>Train reward, steps 1–60</p></td>
+<td><p>0.426</p></td>
+<td><p>0.421</p></td>
+</tr>
+<tr class="row-even"><td><p>AIME24, steps 10–60</p></td>
+<td><p>0.225</p></td>
+<td><p>0.211</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Fully async, 4 + 4, one node</p></th>
+<th class="head"><p>Fully async, 8 + 8, two nodes (vLLM)</p></th>
+<th class="head"><p>Fully async, 8 + 8, two nodes (ATOM)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Time to step 30</p></td>
+<td><p>108 min</p></td>
+<td><p>47 min (2.3×)</p></td>
+<td><p><strong>41 min (2.6×)</strong></p></td>
+</tr>
+<tr class="row-odd"><td><p>Train reward, steps 21–30</p></td>
+<td><p>0.474</p></td>
+<td><p>0.467</p></td>
+<td><p>0.470</p></td>
+</tr>
+<tr class="row-even"><td><p>AIME24 at step 30</p></td>
+<td><p>0.228</p></td>
+<td><p>0.225</p></td>
+<td><p>0.212</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</section>
+<section id="run">
+<h2>Run<a class="headerlink" href="#run" title="Link to this heading">¶</a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">DATA_ROOT</span><span class="o">=</span>/path/to/data
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span>prepare<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="m">6</span><span class="w">        </span><span class="c1"># models, datasets, prompt filtering (once)</span>
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span><span class="m">4</span><span class="w">                  </span><span class="c1"># one example, judged against its reference</span>
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span>suite<span class="w"> </span>--tier<span class="w"> </span>t1<span class="w">    </span><span class="c1"># the whole table</span>
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span><span class="m">4</span><span class="w"> </span>--full<span class="w">           </span><span class="c1"># the long run behind the smoke</span>
 </pre></div>
 </div>
-<p>The FP8 config adds quantization on top:</p>
-<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">quantization</span><span class="p">:</span>
-<span class="w">  </span><span class="nt">rollout</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">precision</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fp8</span>
-<span class="w">  </span><span class="nt">training</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">fp8</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">hybrid</span>
-<span class="w">  </span><span class="nt">rollout_correction</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
-<span class="w">    </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">tis</span>
-<span class="w">    </span><span class="nt">clip</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1.5</span>
+<p>Requirements: 8 AMD MI350X / MI355X GPUs, Docker, and about 134 GB of disk for the image, models and data.</p>
+<section id="without-the-launcher">
+<h3>Without the launcher<a class="headerlink" href="#without-the-launcher" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">run_dapo.sh</span></code> runs in any environment with AtomRL, Lumen, AITER, vLLM and (for the ATOM modes) ATOM; <code class="docutils literal notranslate"><span class="pre">bash</span> <span class="pre">examples/run.sh</span> <span class="pre">show</span> <span class="pre">&lt;N&gt;</span></code> prints the full container commands.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">RL_ROOT</span><span class="o">=</span>/path/to/rl_root<span class="w"> </span><span class="nv">DATA_ROOT</span><span class="o">=</span>/path/to/data
+<span class="nv">CONFIG_OVERRIDE</span><span class="o">=</span>examples/DAPO/configs/dapo_qwen3_8b_ray_vllm_smoke.yaml<span class="w"> </span><span class="se">\</span>
+<span class="nv">MODE</span><span class="o">=</span>bf16<span class="w"> </span><span class="nv">STEPS</span><span class="o">=</span><span class="m">3</span><span class="w"> </span><span class="nv">LOG</span><span class="o">=</span><span class="s2">"</span><span class="nv">$DATA_ROOT</span><span class="s2">/logs/dapo-smoke.log"</span><span class="w"> </span><span class="se">\</span>
+bash<span class="w"> </span><span class="s2">"</span><span class="nv">$RL_ROOT</span><span class="s2">/ATOM/atomrl/examples/DAPO/run_dapo.sh"</span>
 </pre></div>
 </div>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MODE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bf16</span></code>, <code class="docutils literal notranslate"><span class="pre">fp8</span></code> (vLLM FP8 rollout), <code class="docutils literal notranslate"><span class="pre">atomfp8</span></code>, <code class="docutils literal notranslate"><span class="pre">atombf16</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TRAIN_FP8</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> trains in FP8 (with <code class="docutils literal notranslate"><span class="pre">fp8</span></code> / <code class="docutils literal notranslate"><span class="pre">atomfp8</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CONFIG_OVERRIDE</span></code></p></td>
+<td><p>config relative to <code class="docutils literal notranslate"><span class="pre">$RL_ROOT/ATOM/atomrl</span></code>; without it <code class="docutils literal notranslate"><span class="pre">MODE</span></code> picks the long-run config</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">STEPS</span></code>, <code class="docutils literal notranslate"><span class="pre">MODEL_PATH</span></code>, <code class="docutils literal notranslate"><span class="pre">TRAIN_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">VAL_FILE</span></code>, <code class="docutils literal notranslate"><span class="pre">LOG</span></code></p></td>
+<td><p>run length, model, data, trainer log</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">EXTRA_OVERRIDE</span></code></p></td>
+<td><p>extra config overrides, space separated</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ENABLE_MORI</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code> routes Megatron MoE dispatch through MORI</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RAY_ROLE</span></code>, <code class="docutils literal notranslate"><span class="pre">NODE_IP</span></code>, <code class="docutils literal notranslate"><span class="pre">HEAD_IP</span></code></p></td>
+<td><p>multi-node: <code class="docutils literal notranslate"><span class="pre">head</span></code> / <code class="docutils literal notranslate"><span class="pre">worker</span></code> start a Ray node, <code class="docutils literal notranslate"><span class="pre">driver</span></code> runs the trainer</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="configs">
+<h3>Configs<a class="headerlink" href="#configs" title="Link to this heading">¶</a></h3>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Config (<code class="docutils literal notranslate"><span class="pre">examples/DAPO/configs/</span></code>)</p></th>
+<th class="head"><p>Used by</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3_8b_ray_vllm_{smoke,longrun}.yaml</span></code></p></td>
+<td><p>1</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3_8b_ray_vllm_fp8_{smoke,4k_smoke,longrun}.yaml</span></code></p></td>
+<td><p>2, 3</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3_8b_ray_atom_fp8_{4k_smoke,longrun,debug}.yaml</span></code></p></td>
+<td><p>4</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3_8b_ray_atom_bf16_{4k_smoke,longrun}.yaml</span></code></p></td>
+<td><p>5</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3_8b_ray_megatron_{smoke,longrun}.yaml</span></code></p></td>
+<td><p>Qwen3-8B on Megatron</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3moe_a3b_ray_vllm_verlref_{4k_smoke,longrun}.yaml</span></code></p></td>
+<td><p>6</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3moe_a3b_ray_megatron_verlref_{4k_smoke,4k_longrun,longrun}.yaml</span></code></p></td>
+<td><p>7</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3moe_a3b_ray_megatron_smoke.yaml</span></code></p></td>
+<td><p>Qwen3-30B-A3B on Megatron with MORI dispatch</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3moe_a3b_ray_atom_bf16_{4k_smoke,longrun}.yaml</span></code></p></td>
+<td><p>9, two-node fully async (ATOM)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">dapo_qwen3moe_a3b_ray_vllm_verlref_fully_async_longrun.yaml</span></code></p></td>
+<td><p>fully async (one and two nodes, vLLM)</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>A dense FP8 DAPO config also ships at the repository level: <code class="docutils literal notranslate"><span class="pre">configs/dapo_dense_fp8.yaml</span></code> (Llama-3.1-8B-Instruct, FSDP2 hybrid FP8 training, ATOM FP8 rollout). It is configuration coverage only and is not in the release smoke catalog.</p>
+</section>
 </section>
 <section id="key-differences-from-grpo">
-<h2>Key Differences from GRPO<a class="headerlink" href="#key-differences-from-grpo" title="Link to this heading">¶</a></h2>
+<h2>Key differences from GRPO<a class="headerlink" href="#key-differences-from-grpo" title="Link to this heading">¶</a></h2>
 <div class="table-wrapper colwidths-auto docutils container">
 <table class="docutils align-default">
 <thead>
@@ -340,19 +655,19 @@
 <tbody>
 <tr class="row-even"><td><p>Clip bounds</p></td>
 <td><p>Symmetric <code class="docutils literal notranslate"><span class="pre">[1-ε,</span> <span class="pre">1+ε]</span></code></p></td>
-<td><p>Asymmetric <code class="docutils literal notranslate"><span class="pre">[low,</span> <span class="pre">high]</span></code></p></td>
+<td><p>Asymmetric <code class="docutils literal notranslate"><span class="pre">[low,</span> <span class="pre">high]</span></code> (clip-higher), plus dual-clip</p></td>
 </tr>
 <tr class="row-odd"><td><p>Sampling</p></td>
 <td><p>All groups</p></td>
-<td><p>Dynamic (filter zero-variance groups)</p></td>
+<td><p>Dynamic (<code class="docutils literal notranslate"><span class="pre">filter_groups</span></code> drops zero-variance groups)</p></td>
 </tr>
 <tr class="row-even"><td><p>Length penalty</p></td>
 <td><p>None</p></td>
-<td><p>Overlong reward shaping</p></td>
+<td><p>Overlong reward buffer</p></td>
 </tr>
 <tr class="row-odd"><td><p>PG level</p></td>
 <td><p>Token or sequence</p></td>
-<td><p>Token-level by default</p></td>
+<td><p>Token-mean by default</p></td>
 </tr>
 </tbody>
 </table>
@@ -360,18 +675,19 @@
 </section>
 <section id="monitoring">
 <h2>Monitoring<a class="headerlink" href="#monitoring" title="Link to this heading">¶</a></h2>
-<p>Watch for these metrics in the training logs:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">loss_pg</span></code> — Policy gradient loss; should decrease</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">active_frac</span></code> — Fraction of groups kept after dynamic sampling; healthy range is 0.7–1.0</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">kl</span></code> — KL divergence from reference policy; should stay bounded</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rollout_corr/k3_kl</span></code> — train/rollout alignment; the smokes are judged on its step-1 value</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">loss_pg</span></code> — policy-gradient loss</p></li>
+<li><p>the fraction of groups kept by dynamic sampling; a value that falls toward zero means the prompts are saturated</p></li>
+<li><p>AIME-2024 accuracy on the validation steps</p></li>
 </ul>
 </section>
 <section id="next-steps">
-<h2>Next Steps<a class="headerlink" href="#next-steps" title="Link to this heading">¶</a></h2>
+<h2>Next steps<a class="headerlink" href="#next-steps" title="Link to this heading">¶</a></h2>
 <ul class="simple">
-<li><p>See <a class="reference internal" href="../advance/algorithms.html"><span class="doc">Algorithms</span></a> for the full DAPO algorithm specification</p></li>
-<li><p>See <a class="reference internal" href="../advance/fp8_quantization.html"><span class="doc">Quantization</span></a> for FP8 configuration details</p></li>
+<li><p><a class="reference internal" href="../advance/algorithms.html"><span class="doc">Algorithms</span></a> for the DAPO algorithm specification</p></li>
+<li><p><a class="reference internal" href="../advance/fp8_quantization.html"><span class="doc">Quantization</span></a> for FP8 rollout and training</p></li>
+<li><p><a class="reference internal" href="../advance/async_training.html"><span class="doc">Asynchronous Training</span></a> for the fully async variants</p></li>
 </ul>
 </section>
 </section>
@@ -432,12 +748,21 @@
           <div class="toc-tree">
             <ul>
 <li><a class="reference internal" href="#">DAPO Training</a><ul>
-<li><a class="reference internal" href="#when-to-use-dapo">When to Use DAPO</a></li>
-<li><a class="reference internal" href="#bf16-baseline">BF16 Baseline</a></li>
-<li><a class="reference internal" href="#fp8-dapo">FP8 DAPO</a></li>
-<li><a class="reference internal" href="#key-differences-from-grpo">Key Differences from GRPO</a></li>
+<li><a class="reference internal" href="#examples">Examples</a></li>
+<li><a class="reference internal" href="#results">Results</a><ul>
+<li><a class="reference internal" href="#reproducibility">Reproducibility</a></li>
+<li><a class="reference internal" href="#rollout-engine-and-training-backend">Rollout engine and training backend</a></li>
+<li><a class="reference internal" href="#fully-async">Fully async</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#run">Run</a><ul>
+<li><a class="reference internal" href="#without-the-launcher">Without the launcher</a></li>
+<li><a class="reference internal" href="#configs">Configs</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#key-differences-from-grpo">Key differences from GRPO</a></li>
 <li><a class="reference internal" href="#monitoring">Monitoring</a></li>
-<li><a class="reference internal" href="#next-steps">Next Steps</a></li>
+<li><a class="reference internal" href="#next-steps">Next steps</a></li>
 </ul>
 </li>
 </ul>

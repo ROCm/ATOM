@@ -15,15 +15,27 @@ This example demonstrates supervised fine-tuning (SFT) of LLaMA-2 models (7B–7
 
 ## Quick Launch
 
+From `atomrl/lumen/`:
+
 ```bash
-cd examples/llama2/
+# 1. Prepare data and model checkpoint
+bash examples/llama2/scripts/prepare_data_and_model.sh
 
-# Megatron backend — 8 GPUs
-bash scripts/run_megatron.sh
+# 2. SFT — Megatron backend (default) or FSDP backend
+BACKEND=megatron bash examples/llama2/run_finetune.sh
+BACKEND=fsdp bash examples/llama2/run_finetune.sh
 
-# FSDP backend — 8 GPUs
-bash scripts/run_fsdp.sh
+# MLPerf-aligned Llama2-70B LoRA SFT on 8× MI300X
+bash examples/llama2/run_lora_finetune_llama2_70b.sh
+
+# Llama2-7B FSDP LoRA SFT (fp8_delayed | fp8_blockwise | fp8_blockwise2d)
+MODE=fp8_blockwise SEQ_LEN=2048 TRAIN_STEPS=20 bash examples/llama2/run_fsdp_lora_7b.sh
+
+# Llama2-7B Megatron pretraining, mock data (FP8 delayed by default)
+PRECISION=bf16 TRAIN_STEPS=20 bash examples/llama2/run_pretrain_llama2_7b.sh
 ```
+
+The 20-step runbook rows 1–4 cover these launchers on 8× MI350X; see {doc}`/examples/runbook`.
 
 ## Enabling FP8
 
@@ -39,13 +51,7 @@ This patches all eligible linear and attention layers for FP8 execution. No mode
 
 ## LoRA Support
 
-To train with LoRA instead of full fine-tuning:
-
-```bash
-bash scripts/run_megatron.sh --lora-r 16 --lora-alpha 32
-```
-
-See {doc}`/advance/lora` for details on LoRA configuration.
+LoRA runs through `run_lora_finetune_llama2_70b.sh` (Megatron) and `run_fsdp_lora_7b.sh` (FSDP); `run_finetune.sh` lists every environment variable and default. See {doc}`/advance/lora` for details on LoRA configuration.
 
 ## Configuration Reference
 

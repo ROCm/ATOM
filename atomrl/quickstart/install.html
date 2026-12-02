@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -274,7 +282,8 @@
         <article role="main" id="furo-main-content">
           <section id="installation">
 <h1>Installation<a class="headerlink" href="#installation" title="Link to this heading">¶</a></h1>
-<p>This page covers hardware and software requirements, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.</p>
+<p>This page covers hardware and software requirements, the published release image, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.</p>
+<p>AtomRL and Lumen are a separate <code class="docutils literal notranslate"><span class="pre">atomrl</span></code> distribution inside the ATOM repository. They are not part of the root <code class="docutils literal notranslate"><span class="pre">atom</span></code> wheel, and their Ray/OmegaConf dependencies are intentionally not installed by <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">-e</span> <span class="pre">.</span></code> at the repository root.</p>
 <section id="requirements">
 <h2>Requirements<a class="headerlink" href="#requirements" title="Link to this heading">¶</a></h2>
 <div class="table-wrapper colwidths-auto docutils container">
@@ -289,13 +298,13 @@
 <td><p>&gt;= 3.10</p></td>
 </tr>
 <tr class="row-odd"><td><p>PyTorch</p></td>
-<td><p>&gt;= 2.4 (ROCm build recommended)</p></td>
+<td><p>ROCm build matching the container’s ROCm</p></td>
 </tr>
 <tr class="row-even"><td><p>ROCm</p></td>
-<td><p>&gt;= 6.2</p></td>
+<td><p>7.2 in the release image</p></td>
 </tr>
 <tr class="row-odd"><td><p>GPU</p></td>
-<td><p>AMD Instinct MI250 / MI300 / MI350 series</p></td>
+<td><p>AMD Instinct MI300 / MI350 series; the release image is validated on MI350X / MI355X (gfx950)</p></td>
 </tr>
 </tbody>
 </table>
@@ -305,8 +314,21 @@
 <p>Match your PyTorch wheel to the ROCm version on the host or inside the container. Mismatched userspace stacks are the most common source of runtime failures on AMD clusters.</p>
 </div>
 </section>
-<section id="docker-install-recommended">
-<h2>Docker install (recommended)<a class="headerlink" href="#docker-install-recommended" title="Link to this heading">¶</a></h2>
+<section id="published-release-image-recommended-for-the-examples">
+<h2>Published release image (recommended for the examples)<a class="headerlink" href="#published-release-image-recommended-for-the-examples" title="Link to this heading">¶</a></h2>
+<p>The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example catalog and release image</span></a> is validated in it:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
+<span class="nb">cd</span><span class="w"> </span>ATOM/atomrl
+docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
+<span class="nb">export</span><span class="w"> </span><span class="nv">DATA_ROOT</span><span class="o">=</span>/path/to/data
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span>prepare<span class="w"> </span><span class="m">1</span>
+bash<span class="w"> </span>examples/run.sh<span class="w"> </span><span class="m">1</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">run.sh</span></code> mounts the checkout into the image, so code changes take effect on the next run without a rebuild. How the image is built and validated: <a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md"><code class="docutils literal notranslate"><span class="pre">release/VALIDATION.md</span></code></a>.</p>
+</section>
+<section id="docker-install-build-from-source">
+<h2>Docker install (build from source)<a class="headerlink" href="#docker-install-build-from-source" title="Link to this heading">¶</a></h2>
 <p>The repository Docker build installs the root ATOM package and the separate
 AtomRL distribution together, including Ray/OmegaConf and optional Lumen
 extensions.</p>
@@ -316,12 +338,14 @@ bash<span class="w"> </span>atomrl/docker/build.sh
 </pre></div>
 </div>
 <p>Start the resulting image:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>-it<span class="w"> </span>--network<span class="o">=</span>host<span class="w"> </span><span class="se">\</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--device<span class="o">=</span>/dev/kfd<span class="w"> </span>--device<span class="o">=</span>/dev/dri<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--group-add<span class="w"> </span>video<span class="w"> </span>--cap-add<span class="o">=</span>SYS_PTRACE<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--group-add<span class="w"> </span>video<span class="w"> </span>--ipc<span class="o">=</span>host<span class="w"> </span>--network<span class="o">=</span>host<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--security-opt<span class="w"> </span><span class="nv">seccomp</span><span class="o">=</span>unconfined<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--shm-size<span class="o">=</span>16G<span class="w"> </span>-v<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">"</span>:/workspace/ATOM<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-w<span class="w"> </span>/workspace/ATOM/atomrl<span class="w"> </span>atomrl:latest
+<span class="w">  </span>--shm-size<span class="o">=</span>256g<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-v<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">"</span>:/workspace/ATOM<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-w<span class="w"> </span>/workspace/ATOM/atomrl<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>atomrl:latest
 </pre></div>
 </div>
 <p>Inside the container, verify the installation:</p>
@@ -336,16 +360,24 @@ remain available.</p>
 </section>
 <section id="developer-install">
 <h2>Developer install<a class="headerlink" href="#developer-install" title="Link to this heading">¶</a></h2>
-<p>On a ROCm host with compatible PyTorch already available:</p>
+<p>Build the development image (pytest, Ruff and MyPy included) from the ATOM repository root:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
 <span class="nb">cd</span><span class="w"> </span>ATOM
-git<span class="w"> </span>checkout<span class="w"> </span>main
-
-<span class="c1"># Build the same supported development image from the ATOM monorepo root.</span>
 bash<span class="w"> </span>atomrl/docker/build.sh<span class="w"> </span>--dev
+
+<span class="c1"># Equivalent direct build</span>
+docker<span class="w"> </span>build<span class="w"> </span>--pull<span class="w"> </span>--no-cache<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--build-arg<span class="w"> </span><span class="nv">BASE_IMAGE</span><span class="o">=</span>rocm/atom-dev:vllm-latest<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-f<span class="w"> </span>atomrl/docker/Dockerfile.dev<span class="w"> </span>-t<span class="w"> </span>atomrl:latest<span class="w"> </span>.
 </pre></div>
 </div>
-<p>If you iterate on Ray workers or configs, keep the editable install so local changes are picked up without reinstalling.</p>
+<p>The development layer extends the published ATOM vLLM image <code class="docutils literal notranslate"><span class="pre">rocm/atom-dev:vllm-latest</span></code>. Megatron workflows use a fixed ROCm Megatron-LM revision, while AITER and the Lumen HIP extensions are built from their latest source revisions in the container.</p>
+<p>For a package-only editable install of AtomRL (this does not install the root <code class="docutils literal notranslate"><span class="pre">atom</span></code> package):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>ATOM/atomrl
+pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span>.
+python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import atomrl; print(atomrl.__file__)"</span>
+</pre></div>
+</div>
 </section>
 <section id="third-party-libraries">
 <h2>Third-party libraries<a class="headerlink" href="#third-party-libraries" title="Link to this heading">¶</a></h2>
@@ -467,7 +499,8 @@ bash<span class="w"> </span>atomrl/docker/build.sh<span class="w"> </span>--dev
             <ul>
 <li><a class="reference internal" href="#">Installation</a><ul>
 <li><a class="reference internal" href="#requirements">Requirements</a></li>
-<li><a class="reference internal" href="#docker-install-recommended">Docker install (recommended)</a></li>
+<li><a class="reference internal" href="#published-release-image-recommended-for-the-examples">Published release image (recommended for the examples)</a></li>
+<li><a class="reference internal" href="#docker-install-build-from-source">Docker install (build from source)</a></li>
 <li><a class="reference internal" href="#developer-install">Developer install</a></li>
 <li><a class="reference internal" href="#third-party-libraries">Third-party libraries</a></li>
 <li><a class="reference internal" href="#verify-installation">Verify installation</a></li>

@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="FP8 Quantized Training" href="../advance/fp8_training.html"><link rel="prev" title="LLaMA-2 SFT" href="llama2_sft.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Qwen3" href="qwen3.html"><link rel="prev" title="LLaMA-2 SFT" href="llama2_sft.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>LLaMA 3.1 Pre-training - Lumen Documentation</title>
@@ -208,12 +208,17 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="runbook.html">Examples runbook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="llama2_sft.html">LLaMA-2 SFT</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="qwen3.html">Qwen3</a></li>
+<li class="toctree-l1"><a class="reference internal" href="dsv4.html">DeepSeek-V4</a></li>
+<li class="toctree-l1"><a class="reference internal" href="veomni.html">Diffusion models on VeOmni</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/mxfp4_training.html">MXFP4 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/lora.html">LoRA Support</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/feature_catalog.html">Lumen Feature Catalog</a></li>
@@ -224,6 +229,10 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/ops.html">atomrl.lumen.ops</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -306,12 +315,17 @@
 </section>
 <section id="quick-launch">
 <h2>Quick Launch<a class="headerlink" href="#quick-launch" title="Link to this heading">¶</a></h2>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>examples/llama31/
+<p>From <code class="docutils literal notranslate"><span class="pre">atomrl/lumen/</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Real-data pretrain (MLPerf-aligned)</span>
+bash<span class="w"> </span>examples/llama31/run_pretrain.sh
 
-<span class="c1"># Megatron backend — multi-GPU</span>
-bash<span class="w"> </span>scripts/run_pretrain.sh
+<span class="c1"># 20-step mock-data smokes on 8 GPUs (runbook rows 5–7)</span>
+<span class="nv">PRECISION</span><span class="o">=</span>bf16<span class="w"> </span><span class="nv">TRAIN_STEPS</span><span class="o">=</span><span class="m">20</span><span class="w"> </span>bash<span class="w"> </span>examples/llama31/run_pretrain_llama31_8b.sh<span class="w">   </span><span class="c1"># BF16</span>
+<span class="nv">TRAIN_STEPS</span><span class="o">=</span><span class="m">20</span><span class="w"> </span>bash<span class="w"> </span>examples/llama31/run_pretrain_llama31_8b.sh<span class="w">                  </span><span class="c1"># FP8 delayed (hybrid)</span>
+<span class="nv">MODEL</span><span class="o">=</span>llama31<span class="w"> </span><span class="nv">TRAIN_STEPS</span><span class="o">=</span><span class="m">20</span><span class="w"> </span>bash<span class="w"> </span>examples/run_fp8_blockwise_pretrain.sh<span class="w">          </span><span class="c1"># FP8 blockwise</span>
 </pre></div>
 </div>
+<p>A DeepSpeed ZeRO entry point for Llama 3.1 is in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p>
 </section>
 <section id="fp8-hybrid-training">
 <h2>FP8 Hybrid Training<a class="headerlink" href="#fp8-hybrid-training" title="Link to this heading">¶</a></h2>
@@ -374,26 +388,38 @@ bash<span class="w"> </span>scripts/run_pretrain.sh
 </table>
 </div>
 </section>
-<section id="performance">
-<h2>Performance<a class="headerlink" href="#performance" title="Link to this heading">¶</a></h2>
-<p>FP8 training on MI300X achieves up to <strong>2× peak FLOPS</strong> over BF16 for large GEMM operations. End-to-end training speedup depends on the compute-to-communication ratio:</p>
+<section id="reference-20-steps-on-8-mi350x">
+<h2>Reference: 20 steps on 8× MI350X<a class="headerlink" href="#reference-20-steps-on-8-mi350x" title="Link to this heading">¶</a></h2>
+<p>From the <a class="reference internal" href="runbook.html"><span class="doc">runbook</span></a> (historical runbook image; micro-batch 1, global batch 8, seq 2048, seed 1234; step time is the median of steps 2–20, mock data):</p>
 <div class="table-wrapper colwidths-auto docutils container">
 <table class="docutils align-default">
 <thead>
-<tr class="row-odd"><th class="head"><p>Scenario</p></th>
-<th class="head"><p>Estimated speedup vs BF16</p></th>
+<tr class="row-odd"><th class="head"><p>Precision</p></th>
+<th class="head"><p>Step time</p></th>
+<th class="head"><p>Loss at step 20</p></th>
+<th class="head"><p>Val loss</p></th>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>Compute-bound (large batch, few GPUs)</p></td>
-<td><p>1.5–1.7×</p></td>
+<tr class="row-even"><td><p>BF16</p></td>
+<td><p>305 ms</p></td>
+<td><p>6.42</p></td>
+<td><p>6.39</p></td>
 </tr>
-<tr class="row-odd"><td><p>Communication-heavy (many GPUs, aggressive sharding)</p></td>
-<td><p>1.3–1.5×</p></td>
+<tr class="row-odd"><td><p>FP8 delayed</p></td>
+<td><p>331 ms</p></td>
+<td><p>6.73</p></td>
+<td><p>6.68</p></td>
+</tr>
+<tr class="row-even"><td><p>FP8 blockwise</p></td>
+<td><p>370 ms</p></td>
+<td><p>6.80</p></td>
+<td><p>6.75</p></td>
 </tr>
 </tbody>
 </table>
 </div>
+<p>At this small batch and sequence length the FP8 runs are slower than BF16; they check correctness, not throughput.</p>
 </section>
 <section id="source">
 <h2>Source<a class="headerlink" href="#source" title="Link to this heading">¶</a></h2>
@@ -406,12 +432,12 @@ bash<span class="w"> </span>scripts/run_pretrain.sh
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="../advance/fp8_training.html">
+          <a class="next-page" href="qwen3.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">FP8 Quantized Training</div>
+                <div class="title">Qwen3</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -465,7 +491,7 @@ bash<span class="w"> </span>scripts/run_pretrain.sh
 <li><a class="reference internal" href="#fp8-hybrid-training">FP8 Hybrid Training</a></li>
 <li><a class="reference internal" href="#mxfp8-attention">MXFP8 Attention</a></li>
 <li><a class="reference internal" href="#distributed-configuration">Distributed Configuration</a></li>
-<li><a class="reference internal" href="#performance">Performance</a></li>
+<li><a class="reference internal" href="#reference-20-steps-on-8-mi350x">Reference: 20 steps on 8× MI350X</a></li>
 <li><a class="reference internal" href="#source">Source</a></li>
 </ul>
 </li>

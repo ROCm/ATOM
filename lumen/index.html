@@ -179,7 +179,7 @@
           <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
         </button>
       </div>
-      <label class="toc-overlay-icon toc-header-icon no-toc" for="__toc">
+      <label class="toc-overlay-icon toc-header-icon" for="__toc">
         <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
       </label>
     </div>
@@ -208,12 +208,17 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="examples/runbook.html">Examples runbook</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/llama2_sft.html">LLaMA-2 SFT</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/llama31_pretrain.html">LLaMA 3.1 Pre-training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/qwen3.html">Qwen3</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/dsv4.html">DeepSeek-V4</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/veomni.html">Diffusion models on VeOmni</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="advance/fp8_training.html">FP8 Quantized Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/mxfp4_training.html">MXFP4 Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/lora.html">LoRA Support</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/feature_catalog.html">Lumen Feature Catalog</a></li>
@@ -224,6 +229,10 @@
 <li class="toctree-l1"><a class="reference internal" href="api/quantize.html">atomrl.lumen.quantize</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/modules.html">atomrl.lumen.modules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/ops.html">atomrl.lumen.ops</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div><a class="sidebar-github-link" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen" target="_blank" rel="noopener">
@@ -264,7 +273,7 @@
               <svg class="theme-icon-when-light"><use href="#svg-sun"></use></svg>
             </button>
           </div>
-          <label class="toc-overlay-icon toc-content-icon no-toc" for="__toc">
+          <label class="toc-overlay-icon toc-content-icon" for="__toc">
             <span class="icon"><svg><use href="#svg-toc"></use></svg></span>
           </label>
         </div>
@@ -272,20 +281,91 @@
           <section id="welcome-to-lumen">
 <h1>Welcome to Lumen<a class="headerlink" href="#welcome-to-lumen" title="Link to this heading">¶</a></h1>
 <p><strong>Lumen</strong>: Light Unified Model Engine for AITER.</p>
-<p>Lumen is an <strong>AMD GPU model-training optimization engine built on <a class="reference external" href="https://github.com/ROCm/aiter">AITER</a></strong>. It combines AITER-optimized training kernels with model-level integrations for quantized pretraining, fine-tuning, and post-training.</p>
+<p>Lumen is an <strong>AMD GPU model-training optimization engine built on <a class="reference external" href="https://github.com/ROCm/aiter">AITER</a></strong>. It combines AITER-optimized training kernels with model-level integrations for quantized pretraining, fine-tuning, and post-training. Lumen ships inside ATOM as the <code class="docutils literal notranslate"><span class="pre">atomrl.lumen</span></code> package (<a class="reference external" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen"><code class="docutils literal notranslate"><span class="pre">ROCm/ATOM/atomrl/lumen</span></code></a>) and is the training-side engine of <a class="reference external" href="https://rocm.github.io/ATOM/atomrl/">AtomRL</a>.</p>
 <p>Lumen manages the <strong>quantized training lifecycle</strong> — the vertical path a low-precision tensor takes through forward, backward, optimizer, and communication — and delegates optimizer execution, data loading, and distributed orchestration to the training backend.</p>
 <p>Lumen is <strong>non-invasive</strong> with:</p>
 <ul class="simple">
-<li><p><strong>One-line enablement</strong> — <code class="docutils literal notranslate"><span class="pre">quant.enable(model)</span></code> patches an existing model for quantized training without changing model code or checkpoint format.</p></li>
-<li><p><strong>Unified <code class="docutils literal notranslate"><span class="pre">QuantConfig</span></code></strong> — A single configuration object governs format, scaling strategy, amax algorithm, activation/gradient quantization, and all precision-related knobs.</p></li>
-<li><p><strong>Backend-agnostic</strong> — The same quantization semantics work across <strong>FSDP</strong>, <strong>FSDP2</strong>, and <strong>Megatron-LM</strong> backends, so switching parallelism strategies does not require re-engineering precision paths. RL training (GRPO, PPO, DAPO) works with both <strong>SGLang</strong> and <strong>vLLM</strong> rollout engines on ROCm.</p></li>
+<li><p><strong>One-line enablement</strong> — <code class="docutils literal notranslate"><span class="pre">LumenConfig(...).enable(model)</span></code> patches an existing model for quantized training without changing model code or checkpoint format.</p></li>
+<li><p><strong>Unified <code class="docutils literal notranslate"><span class="pre">LumenConfig</span></code></strong> — A single configuration object governs format, scaling strategy, amax algorithm, activation/gradient quantization, AITER kernel routing, model patches, and distributed features.</p></li>
+<li><p><strong>Backend-agnostic</strong> — The same quantization semantics work across <strong>FSDP</strong>, <strong>FSDP2</strong>, and <strong>Megatron-LM</strong> backends, so switching parallelism strategies does not require re-engineering precision paths. RL training (GRPO, PPO, DAPO, FlowGRPO) runs through AtomRL with ATOM, vLLM or SGLang rollout on ROCm.</p></li>
 </ul>
 <p>Lumen is <strong>fast</strong> with:</p>
 <ul class="simple">
 <li><p><strong>FP8 formats</strong> — FP8 E4M3, E5M2, MXFP8, and Hybrid precision with up to <strong>2× peak FLOPS</strong> over BF16 on AMD Instinct MI300X.</p></li>
-<li><p><strong><a class="reference external" href="https://github.com/ROCm/aiter">AITER kernels</a></strong> — High-performance fused operators for attention, GEMM, normalization, RoPE, MoE, MLP, cross-entropy, and quantization with ASM → CK → Triton fallback.</p></li>
+<li><p><strong>MXFP4 training</strong> — 4-bit Linear forward, dgrad and wgrad on gfx950 (MI350 / MI355), with optional packed-FP4 parameter all-gather under FSDP2. See <a class="reference internal" href="advance/mxfp4_training.html"><span class="doc">MXFP4 Training</span></a>.</p></li>
+<li><p><strong><a class="reference external" href="https://github.com/ROCm/aiter">AITER kernels</a></strong> — High-performance fused operators for attention, GEMM, normalization, RoPE, MoE, MLP, convolution, cross-entropy, and quantization with ASM → CK → Triton fallback.</p></li>
 <li><p><strong><a class="reference external" href="https://github.com/ROCm/mori">MORI communication</a></strong> — Optional native RDMA + GPU communication with FP8 parameter all-gather (~2× bandwidth saving) and compute–communication overlap.</p></li>
 </ul>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen</span><span class="w"> </span><span class="kn">import</span> <span class="n">LumenConfig</span>
+
+<span class="n">lumencfg</span> <span class="o">=</span> <span class="n">LumenConfig</span><span class="p">(</span>
+    <span class="nb">format</span><span class="o">=</span><span class="s2">"fp8_e4m3"</span><span class="p">,</span>
+    <span class="n">scaling</span><span class="o">=</span><span class="s2">"delayed"</span><span class="p">,</span>
+    <span class="n">fp8_attn</span><span class="o">=</span><span class="s2">"dpa"</span><span class="p">,</span>
+    <span class="n">lumen_norm</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">lumen_linear</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">fused_mlp</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">lumencfg</span><span class="o">.</span><span class="n">enable</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
+<span class="c1"># The training loop is unchanged.</span>
+</pre></div>
+</div>
+<section id="news">
+<h2>News<a class="headerlink" href="#news" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><strong>[2026/11]</strong> Lumen moved into ATOM as <code class="docutils literal notranslate"><span class="pre">atomrl.lumen</span></code> (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>).</p></li>
+<li><p><strong>[2026/11]</strong> <strong>MXFP4 training</strong> on gfx950: Megatron pretrain and FSDP2 LoRA SFT / full-parameter pretrain for Qwen3-8B, with packed-FP4 all-gather. See <a class="reference internal" href="advance/mxfp4_training.html"><span class="doc">MXFP4 Training</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> <strong>VeOmni DiT/VAE</strong> patches for Qwen-Image and Wan2.1: AITER convolutions, efficient SDPA, fused RMSNorm and a local-shard AdamW. See <a class="reference internal" href="examples/veomni.html"><span class="doc">Diffusion models on VeOmni</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> <strong>DeepSeek-V4</strong> native Megatron training: a 4-layer GRPO smoke on one node and the 43-layer DeepSeek-V4-Flash model on two nodes (TP4 / PP4 / EP4). See <a class="reference internal" href="examples/dsv4.html"><span class="doc">DeepSeek-V4</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> A 13-row single-node <a class="reference internal" href="examples/runbook.html"><span class="doc">Examples runbook</span></a> covering Llama2, Llama 3.1 and Qwen3 in BF16, FP8 and MXFP4.</p></li>
+<li><p><strong>In review:</strong> DeepSpeed ZeRO-1/2/3, train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See the <a class="reference internal" href="roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p></li>
+</ul>
+</section>
+<section id="model-coverage">
+<h2>Model coverage<a class="headerlink" href="#model-coverage" title="Link to this heading">¶</a></h2>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Model</p></th>
+<th class="head"><p>Backends</p></th>
+<th class="head"><p>Precision</p></th>
+<th class="head"><p>Page</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Llama2 7B / 70B</p></td>
+<td><p>Megatron, FSDP</p></td>
+<td><p>BF16, FP8 (incl. FP8 attention), LoRA</p></td>
+<td><p><a class="reference internal" href="examples/llama2_sft.html"><span class="doc">LLaMA-2 SFT</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Llama 3.1 8B</p></td>
+<td><p>Megatron, FSDP</p></td>
+<td><p>BF16, FP8 hybrid, FP8 blockwise, MXFP8 attention</p></td>
+<td><p><a class="reference internal" href="examples/llama31_pretrain.html"><span class="doc">LLaMA 3.1 Pre-training</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen3-8B</p></td>
+<td><p>Megatron, FSDP / FSDP2</p></td>
+<td><p>BF16, FP8 delayed / blockwise2d, MXFP4, LoRA</p></td>
+<td><p><a class="reference internal" href="examples/qwen3.html"><span class="doc">Qwen3</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen3-30B-A3B (MoE)</p></td>
+<td><p>FSDP2 (DP×EP), Megatron</p></td>
+<td><p>BF16, FP8 blockwise2d</p></td>
+<td><p><a class="reference internal" href="examples/qwen3.html"><span class="doc">Qwen3</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>DeepSeek-V4-Flash (4-layer and full 43-layer)</p></td>
+<td><p>Megatron, TP4 / PP4 / EP4</p></td>
+<td><p>BF16 (opt-in FP8 linear via <code class="docutils literal notranslate"><span class="pre">LUMEN_DSV4_LINEAR_FP8=1</span></code>)</p></td>
+<td><p><a class="reference internal" href="examples/dsv4.html"><span class="doc">DeepSeek-V4</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen-Image, Wan2.1 (DiT + VAE)</p></td>
+<td><p>VeOmni FSDP2</p></td>
+<td><p>BF16</p></td>
+<td><p><a class="reference internal" href="examples/veomni.html"><span class="doc">Diffusion models on VeOmni</span></a></p></td>
+</tr>
+</tbody>
+</table>
+</div>
 <hr class="docutils" />
 <div class="toctree-wrapper compound">
 <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
@@ -321,6 +401,12 @@
 <div class="toctree-wrapper compound">
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="examples/runbook.html">Examples runbook</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/runbook.html#container-setup">Container setup</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/runbook.html#required-rows">Required rows</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/runbook.html#steps-8-mi350x">20 steps, 8× MI350X</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="examples/llama2_sft.html">LLaMA-2 SFT</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="examples/llama2_sft.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/llama2_sft.html#quick-launch">Quick Launch</a></li>
@@ -336,8 +422,28 @@
 <li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#fp8-hybrid-training">FP8 Hybrid Training</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#mxfp8-attention">MXFP8 Attention</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#distributed-configuration">Distributed Configuration</a></li>
-<li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#performance">Performance</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#reference-20-steps-on-8-mi350x">Reference: 20 steps on 8× MI350X</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/llama31_pretrain.html#source">Source</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/qwen3.html">Qwen3</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/qwen3.html#qwen3-8b-lora-sft-fsdp-fp8-blockwise2d">Qwen3-8B LoRA SFT — FSDP + FP8 blockwise2d</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/qwen3.html#qwen3-8b-mxfp4-gfx950">Qwen3-8B MXFP4 (gfx950)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/qwen3.html#qwen3-8b-megatron-pretraining-8-mi325x">Qwen3-8B Megatron pretraining (8× MI325X)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/qwen3.html#qwen3-30b-a3b-moe">Qwen3-30B-A3B MoE</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/dsv4.html">DeepSeek-V4</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/dsv4.html#training-paths">Training paths</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dsv4.html#quick-start">Quick start</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dsv4.html#key-settings">Key settings</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dsv4.html#megatron-patches">Megatron patches</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/veomni.html">Diffusion models on VeOmni</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/veomni.html#results">Results</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/veomni.html#lumen-switches">Lumen switches</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/veomni.html#in-rl">In RL</a></li>
 </ul>
 </li>
 </ul>
@@ -351,6 +457,14 @@
 <li class="toctree-l2"><a class="reference internal" href="advance/fp8_training.html#configuration-reference">Configuration Reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/fp8_training.html#fp8-in-the-training-loop">FP8 in the Training Loop</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/fp8_training.html#memory-savings">Memory Savings</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="advance/mxfp4_training.html">MXFP4 Training</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="advance/mxfp4_training.html#enabling-mxfp4">Enabling MXFP4</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/mxfp4_training.html#bf16-tail">BF16 tail</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/mxfp4_training.html#optimizer-hooks-under-fsdp">Optimizer hooks under FSDP</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/mxfp4_training.html#packed-fp4-all-gather-fsdp2">Packed-FP4 all-gather (FSDP2)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/mxfp4_training.html#results">Results</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="advance/lora.html">LoRA Support</a><ul>
@@ -427,6 +541,13 @@
 </li>
 </ul>
 </div>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap and work in review</a></li>
+</ul>
+</div>
+</section>
 </section>
 
         </article>
@@ -465,8 +586,30 @@
         
       </footer>
     </div>
-    <aside class="toc-drawer no-toc">
+    <aside class="toc-drawer">
       
+      
+      <div class="toc-sticky toc-scroll">
+        <div class="toc-title-container">
+          <span class="toc-title">
+            On this page
+          </span>
+        </div>
+        <div class="toc-tree-container">
+          <div class="toc-tree">
+            <ul>
+<li><a class="reference internal" href="#">Welcome to Lumen</a><ul>
+<li><a class="reference internal" href="#news">News</a></li>
+<li><a class="reference internal" href="#model-coverage">Model coverage</a><ul>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+
+          </div>
+        </div>
+      </div>
       
       
     </aside>

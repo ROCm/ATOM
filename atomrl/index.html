@@ -208,10 +208,12 @@
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="examples/catalog.html">Example catalog and release image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/grpo_training.html">GRPO training example</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/ppo_training.html">PPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/fp8_training.html">FP8 training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/sddd_training.html">SDDD Training</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
@@ -220,7 +222,9 @@
 <li class="toctree-l1"><a class="reference internal" href="advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/distributed.html">Distributed training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/weight_sync.html">Weight synchronization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/plugins.html">Framework integrations</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/algorithms.html">Algorithms</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
@@ -230,6 +234,10 @@
 <li class="toctree-l1"><a class="reference internal" href="api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/moe.html">MoE API</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -274,110 +282,233 @@
         <article role="main" id="furo-main-content">
           <section id="welcome-to-atomrl">
 <h1>Welcome to AtomRL<a class="headerlink" href="#welcome-to-atomrl" title="Link to this heading">¶</a></h1>
-<p><strong>AtomRL</strong> is an AMD native <strong>Post-Training Framework for LLMs</strong>, powered by <a class="reference external" href="https://github.com/ROCm/ATOM/tree/main/atomrl/lumen">Lumen</a> (quantized training) and <a class="reference external" href="https://github.com/ROCm/ATOM">ATOM</a> (optimized inference). AtomRL supports both <strong>RL post-training</strong> (GRPO, DAPO, PPO) and <strong>Speculative Decoding Draft Distillation (SDDD)</strong> on AMD GPUs.</p>
-<section id="news">
-<h2>News<a class="headerlink" href="#news" title="Link to this heading">¶</a></h2>
-<ul class="simple">
-<li><p><strong>[2026/11]</strong> AtomRL now supports <strong>one-step off-policy and fully async training</strong> on the Ray controller path — the rollout keeps generating on GPUs of its own while the trainer trains; 2.7× faster on Qwen3-30B-A3B DAPO (example 6) at comparable accuracy. See <a class="reference internal" href="advance/async_training.html"><span class="std std-doc">Asynchronous Training</span></a></p></li>
-<li><p><strong>[2026/05]</strong> AtomRL now supports <strong>Speculative Decoding Draft Distillation (SDDD)</strong> — Eagle3 draft distillation for Kimi K2.5 and Qwen3-8B on MI350 with <a class="reference external" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a>/MORI RDMA transfer</p></li>
-<li><p><strong>[2026/04]</strong> AtomRL now supports <strong>fully async training</strong> — inspired by <a class="reference external" href="https://github.com/verl-project/verl">VERL</a>, decouples rollout and training for up to 2.7x throughput improvement</p></li>
-<li><p><strong>[2026/03]</strong> AtomRL now supports <strong>MoE <a class="reference external" href="https://arxiv.org/abs/2510.11370">R3</a> router alignment</strong> — Rollout Routing Replay for stable MoE RL training</p></li>
-<li><p><strong>[2026/03]</strong> AtomRL now supports the <strong><a class="reference external" href="https://arxiv.org/abs/2601.18150">FP8-RL</a> quantization stack</strong> — FP8 rollout + training with TIS/MIS importance-sampling correction</p></li>
-</ul>
-</section>
-<section id="features">
-<h2>Features<a class="headerlink" href="#features" title="Link to this heading">¶</a></h2>
-<ul class="simple">
-<li><p><strong>AMD-Native</strong>: Built for ROCm with <a class="reference external" href="https://github.com/ROCm/aiter">AITER</a> kernels (ASM / CK / Triton) and <a class="reference external" href="https://github.com/ROCm/mori">MORI</a> communication (RDMA + GPU collective ops, MoE expert dispatch)</p></li>
-<li><p><strong>Quantization End-to-End</strong>: Quantized rollout (FP8, MXFP8, MXFP4) and quantized training with importance-sampling rollout correction (TIS/MIS) — up to 44% throughput gain over BF16</p></li>
-<li><p><strong>MoE-Stable RL</strong>: Rollout Routing Replay (R3) aligns train/inference routers to prevent MoE training collapse</p></li>
-<li><p><strong>Speculative Decoding Draft Distillation (SDDD)</strong>: Train Eagle3/DFlash draft models via teacher hidden-state distillation with <a class="reference external" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a>/MORI RDMA transfer</p></li>
-<li><p><strong>Flexible Backends</strong>: FSDP2 or Megatron-Core training, ATOM/vLLM inference with TP/EP/DP parallelism</p></li>
-</ul>
-</section>
-<section id="supported-models">
-<h2>Supported Models<a class="headerlink" href="#supported-models" title="Link to this heading">¶</a></h2>
-<section id="rl-models">
-<h3>RL Models<a class="headerlink" href="#rl-models" title="Link to this heading">¶</a></h3>
+<p><strong>AtomRL</strong> is an AMD-native <strong>post-training framework for LLMs</strong>. It runs RL post-training (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) and <strong>Speculative Decoding Draft Distillation (SDDD)</strong> on AMD Instinct GPUs, with <a class="reference external" href="https://github.com/ROCm/ATOM">ATOM</a> for rollout and <a class="reference external" href="https://rocm.github.io/ATOM/lumen/">Lumen</a> for training. AtomRL ships inside <a class="reference external" href="https://github.com/ROCm/ATOM/tree/main/atomrl">ROCm/ATOM</a> as the separate <code class="docutils literal notranslate"><span class="pre">atomrl</span></code> distribution.</p>
+<section id="highlights">
+<h2>Highlights<a class="headerlink" href="#highlights" title="Link to this heading">¶</a></h2>
 <div class="table-wrapper colwidths-auto docutils container">
 <table class="docutils align-default">
 <thead>
-<tr class="row-odd"><th class="head"><p>Model Family</p></th>
-<th class="head"><p>Architecture</p></th>
-<th class="head"><p>Dense/MoE</p></th>
-<th class="head"><p>FP8 Rollout</p></th>
-<th class="head"><p>FP8 Training</p></th>
-<th class="head"><p>R3</p></th>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Result</p></th>
+<th class="head"><p>Setup</p></th>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>Llama 3.x</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">LlamaForCausalLM</span></code></p></td>
-<td><p>Dense</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>N/A</p></td>
+<tr class="row-even"><td><p><strong>Fully async RL</strong></p></td>
+<td><p><strong>2.7×</strong> faster to step 60 (204 vs 555 min) at matching accuracy: train reward 0.421 vs 0.426, AIME24 0.211 vs 0.225</p></td>
+<td><p>Qwen3-30B-A3B DAPO, 8× MI355X: 4 training + 4 rollout GPUs vs synchronous on 8</p></td>
 </tr>
-<tr class="row-odd"><td><p>Qwen3</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Qwen3ForCausalLM</span></code></p></td>
-<td><p>Dense</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>N/A</p></td>
+<tr class="row-odd"><td><p><strong>Multi-node async</strong></p></td>
+<td><p><strong>2.3×</strong> faster to step 30 with vLLM (47 vs 108 min), <strong>2.6×</strong> with ATOM (41 min)</p></td>
+<td><p>Same model and data on 2×8 MI355X (8 training + 8 rollout GPUs) vs 4 + 4 on one node; RCCL weight sync over RoCE</p></td>
 </tr>
-<tr class="row-even"><td><p>Qwen3-MoE</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Qwen3MoeForCausalLM</span></code></p></td>
-<td><p>MoE</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
+<tr class="row-even"><td><p><strong>ATOM rollout</strong></p></td>
+<td><p><strong>1.9×</strong> faster per step than vLLM (56.7 vs 106.7 s) at the same train/rollout alignment (<code class="docutils literal notranslate"><span class="pre">k3_kl</span></code> 0.00153 vs 0.00144)</p></td>
+<td><p>Qwen3-30B-A3B DAPO, 4k-response smoke, 8× MI355X</p></td>
 </tr>
-<tr class="row-odd"><td><p>DeepSeek V2/V3</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">DeepseekV3ForCausalLM</span></code></p></td>
-<td><p>MoE</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
+<tr class="row-odd"><td><p><strong>Diffusion RL</strong></p></td>
+<td><p>Validation reward <strong>0.978</strong> at step 300 (official best 0.975); <strong>0.523</strong> images/GPU/s vs 0.517 for the official run on 4× H200</p></td>
+<td><p>Qwen-Image (20B) full-parameter FlowGRPO, 8× MI350X</p></td>
 </tr>
-<tr class="row-even"><td><p>Mixtral</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">MixtralForCausalLM</span></code></p></td>
-<td><p>MoE</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
+<tr class="row-even"><td><p><strong>Reproducibility</strong></p></td>
+<td><p>15 examples and the unit-test suite pass against recorded references in the published release image</p></td>
+<td><p>One command per example; see <a class="reference internal" href="examples/catalog.html"><span class="doc">Example catalog and release image</span></a></p></td>
 </tr>
-<tr class="row-odd"><td><p>GLM-4-MoE</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">Glm4MoeForCausalLM</span></code></p></td>
-<td><p>MoE</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
-<td><p>Yes</p></td>
+</tbody>
+</table>
+</div>
+</section>
+<section id="news">
+<h2>News<a class="headerlink" href="#news" title="Link to this heading">¶</a></h2>
+<ul class="simple">
+<li><p><strong>[2026/11]</strong> AtomRL ships inside <a class="reference external" href="https://github.com/ROCm/ATOM">ROCm/ATOM</a> (<code class="docutils literal notranslate"><span class="pre">atomrl/</span></code>, <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>) with a published release image and one-command reproduction of every example. See <a class="reference internal" href="examples/catalog.html"><span class="doc">Example catalog and release image</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> ATOM rollout can <strong>pause and resume generation</strong> around a weight update and <strong>receive trained weights over RCCL</strong> into resident GPU memory (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/3059">ROCm/ATOM#3059</a>, <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3058">ROCm/ATOM#3058</a>). See <a class="reference internal" href="advance/weight_sync.html"><span class="doc">Weight synchronization</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> <strong>One-step off-policy and fully async training</strong> on the Ray controller path: 2.7× faster on Qwen3-30B-A3B DAPO at matching accuracy. See <a class="reference internal" href="advance/async_training.html"><span class="doc">Asynchronous Training</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> <strong>Diffusion RL</strong>: Qwen-Image full-parameter FlowGRPO on 8× MI350X reaches validation reward 0.978; Lumen actor patches cut actor time by 8%. See <a class="reference internal" href="examples/flowgrpo_training.html"><span class="doc">FlowGRPO: diffusion RL on Qwen-Image</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> <strong>Framework integrations</strong>: verl and vime can use the AtomRL training engines and ATOM rollout through in-tree plugins. See <a class="reference internal" href="advance/plugins.html"><span class="doc">Framework integrations</span></a>.</p></li>
+<li><p><strong>[2026/09]</strong> The ATOM fixes AtomRL’s rollout depends on (FP8 expert weight sync, CUDA graph release across sleep/wake) are merged upstream (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/2028">ROCm/ATOM#2028</a>).</p></li>
+<li><p><strong>[2026/08]</strong> <strong>DeepSeek-V4-Flash GRPO</strong>: Megatron TP4/PP4/EP4 training with vLLM FP8 rollout on three nodes.</p></li>
+<li><p><strong>[2026/07]</strong> MoE RL on Qwen3-30B-A3B with fused routing and R3 router alignment; Megatron-Core backend (TP/EP/DP, distributed optimizer, sequence parallelism); training–inference separation.</p></li>
+<li><p><strong>[2026/05]</strong> <strong>SDDD</strong>: Eagle3 drafts for Kimi K2.5 and Qwen3-8B on MI350, with <a class="reference external" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a>/MORI RDMA transfer.</p></li>
+<li><p><strong>[2026/03]</strong> <a class="reference external" href="https://arxiv.org/abs/2510.11370">R3</a> router replay for stable MoE RL, and the <a class="reference external" href="https://arxiv.org/abs/2601.18150">FP8-RL</a> stack with TIS/MIS rollout correction.</p></li>
+</ul>
+<p>Work that is in review but not merged yet (score centering, bitwise train/inference consistency, RL observability, DeepSpeed for Lumen, NeMo-RL GRPO parity, and more) is tracked on <a class="reference internal" href="roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p>
+</section>
+<section id="capabilities">
+<h2>Capabilities<a class="headerlink" href="#capabilities" title="Link to this heading">¶</a></h2>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Category</p></th>
+<th class="head"><p>Supported</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Algorithms</p></td>
+<td><p>GRPO, DAPO, PPO; FlowGRPO for diffusion models (via verl-omni); SDDD (Eagle3, DSpark)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Training</p></td>
+<td><p>FSDP2, Megatron-Core (TP / EP / DP / PP / CP, sequence parallelism), LoRA</p></td>
+</tr>
+<tr class="row-even"><td><p>Rollout</p></td>
+<td><p>ATOM, vLLM; colocated or on dedicated GPUs and nodes</p></td>
+</tr>
+<tr class="row-odd"><td><p>Scheduling</p></td>
+<td><p>Synchronous, one-step off-policy, fully async with partial rollout</p></td>
+</tr>
+<tr class="row-even"><td><p>Weight sync</p></td>
+<td><p>CUDA IPC on one node; RCCL over RDMA across nodes</p></td>
+</tr>
+<tr class="row-odd"><td><p>Quantization</p></td>
+<td><p>FP8 rollout (blockwise W8A8), FP8 KV cache, FP8 training (hybrid E4M3/E5M2), MXFP8 / MXFP4 inference; TIS / MIS rollout correction</p></td>
+</tr>
+<tr class="row-even"><td><p>MoE</p></td>
+<td><p>R3 routing replay, fused routing with aux loss, expert parallelism, MORI MoE dispatch</p></td>
+</tr>
+<tr class="row-odd"><td><p>Kernels and communication</p></td>
+<td><p><a class="reference external" href="https://github.com/ROCm/aiter">AITER</a> (ASM / FlyDSL / HIP / Triton), <a class="reference external" href="https://github.com/ROCm/mori">MORI</a>, <a class="reference external" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a></p></td>
+</tr>
+<tr class="row-even"><td><p>Integrations</p></td>
+<td><p>In-tree integrations for verl and vime; slime and miles are external compatibility targets with no in-tree adapter yet</p></td>
+</tr>
+<tr class="row-odd"><td><p>Hardware</p></td>
+<td><p>AMD Instinct MI300 / MI350 architecture coverage; the release image is validated on MI350X / MI355X (gfx950). MI450 is a target with no recorded run</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="supported-models">
+<h2>Supported Models<a class="headerlink" href="#supported-models" title="Link to this heading">¶</a></h2>
+<p>“Validated” means a recorded smoke passed on the published ROCm release image; other rows state their evidence.</p>
+<section id="rl-models">
+<h3>RL models<a class="headerlink" href="#rl-models" title="Link to this heading">¶</a></h3>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Workload</p></th>
+<th class="head"><p>Model / checkpoint</p></th>
+<th class="head"><p>Training backend</p></th>
+<th class="head"><p>Rollout</p></th>
+<th class="head"><p>Status</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>GRPO quick start</p></td>
+<td><p>Qwen3-0.6B</p></td>
+<td><p>FSDP2, BF16 or FP8</p></td>
+<td><p>ATOM</p></td>
+<td><p>Validated, 1 GPU</p></td>
+</tr>
+<tr class="row-odd"><td><p>DAPO / GRPO</p></td>
+<td><p>Qwen3-8B-Base</p></td>
+<td><p>FSDP2, BF16 or FP8</p></td>
+<td><p>vLLM or ATOM, BF16 or FP8</p></td>
+<td><p>Validated, 1×8 MI355X</p></td>
+</tr>
+<tr class="row-even"><td><p>DAPO / GRPO MoE</p></td>
+<td><p>Qwen3-30B-A3B-Base</p></td>
+<td><p>FSDP2 or Megatron EP=8</p></td>
+<td><p>vLLM or ATOM</p></td>
+<td><p>Validated, 1–2 nodes; R3 is exercised on the vLLM path</p></td>
+</tr>
+<tr class="row-odd"><td><p>GRPO MoE</p></td>
+<td><p>DeepSeek-V4-Flash-BF16</p></td>
+<td><p>Megatron TP4 / PP4 / EP4</p></td>
+<td><p>vLLM FP8</p></td>
+<td><p>Three-node long-run recipe</p></td>
+</tr>
+<tr class="row-even"><td><p>FlowGRPO</p></td>
+<td><p>Qwen-Image (20B DiT)</p></td>
+<td><p>VeOmni, with optional Lumen actor patches</p></td>
+<td><p>vLLM-Omni; Qwen3-VL-8B reward model</p></td>
+<td><p>300-step MI350X results recorded</p></td>
+</tr>
+<tr class="row-odd"><td><p>DAPO / GRPO</p></td>
+<td><p>Llama 3.1 8B Instruct</p></td>
+<td><p>Dense FSDP2, including FP8 configs</p></td>
+<td><p>vLLM or ATOM</p></td>
+<td><p>Configuration coverage; not in the release smoke catalog</p></td>
+</tr>
+<tr class="row-even"><td><p>Other Llama/Qwen-style dense or routed-MoE checkpoints</p></td>
+<td><p>Generic Megatron GPT bridge</p></td>
+<td><p>Megatron</p></td>
+<td><p>vLLM or ATOM</p></td>
+<td><p>Compatibility path only; validate each architecture before use</p></td>
 </tr>
 </tbody>
 </table>
 </div>
 </section>
 <section id="sddd-models">
-<h3>SDDD Models<a class="headerlink" href="#sddd-models" title="Link to this heading">¶</a></h3>
+<h3>SDDD models<a class="headerlink" href="#sddd-models" title="Link to this heading">¶</a></h3>
 <div class="table-wrapper colwidths-auto docutils container">
 <table class="docutils align-default">
 <thead>
-<tr class="row-odd"><th class="head"><p>Teacher Model</p></th>
-<th class="head"><p>Draft Architecture</p></th>
-<th class="head"><p>Inference Backend</p></th>
+<tr class="row-odd"><th class="head"><p>Teacher</p></th>
+<th class="head"><p>Draft</p></th>
+<th class="head"><p>Teacher execution</p></th>
 <th class="head"><p>Transfer</p></th>
+<th class="head"><p>Status</p></th>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>Kimi K2.5 (1T MoE)</p></td>
+<tr class="row-even"><td><p>Qwen3-8B</p></td>
 <td><p>Eagle3</p></td>
-<td><p>ATOM / vLLM</p></td>
-<td><p>Mooncake / MORI</p></td>
+<td><p>HF forward</p></td>
+<td><p>—</p></td>
+<td><p>Validated smoke, 1 GPU</p></td>
 </tr>
-<tr class="row-odd"><td><p>Qwen3-8B</p></td>
+<tr class="row-odd"><td><p>Kimi K2.5 (1T MoE)</p></td>
 <td><p>Eagle3</p></td>
-<td><p>vLLM</p></td>
-<td><p>MORI</p></td>
+<td><p>ATOM MXFP4 or mixed BF16</p></td>
+<td><p>Mooncake / MORI</p></td>
+<td><p>1×8 MI350X long-run recipe</p></td>
+</tr>
+<tr class="row-even"><td><p>Kimi-K3</p></td>
+<td><p>DSpark (MLA draft)</p></td>
+<td><p>ATOM DSpark proposer</p></td>
+<td><p>Mooncake</p></td>
+<td><p>Runtime support in ATOM; no recorded AtomRL distillation run</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="backends">
+<h3>Backends<a class="headerlink" href="#backends" title="Link to this heading">¶</a></h3>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Feature</p></th>
+<th class="head"><p>FSDP2</p></th>
+<th class="head"><p>Megatron-Core</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Dense FP8 training</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-odd"><td><p>MoE training</p></td>
+<td><p>Limited</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-even"><td><p>FP8 rollout (ATOM)</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-odd"><td><p>R3 router replay</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-even"><td><p>Training–inference separation</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-odd"><td><p>Multi-node</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
 </tr>
 </tbody>
 </table>
@@ -387,13 +518,15 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="quickstart/install.html">Installation</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#requirements">Requirements</a></li>
-<li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#docker-install-recommended">Docker install (recommended)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#published-release-image-recommended-for-the-examples">Published release image (recommended for the examples)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#docker-install-build-from-source">Docker install (build from source)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#developer-install">Developer install</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#third-party-libraries">Third-party libraries</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/install.html#verify-installation">Verify installation</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="quickstart/quick_start.html">Quick start</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="quickstart/quick_start.html#run-a-validated-example">Run a validated example</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/quick_start.html#run-grpo-bf16-baseline">Run GRPO (BF16 baseline)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/quick_start.html#run-grpo-fp8-end-to-end">Run GRPO (FP8 end-to-end)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quickstart/quick_start.html#yaml-configuration-sketch">YAML configuration sketch</a></li>
@@ -423,20 +556,28 @@
 <div class="toctree-wrapper compound">
 <p class="caption" role="heading"><span class="caption-text">Examples</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="examples/catalog.html">Example catalog and release image</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/catalog.html#quick-start">Quick start</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/catalog.html#catalog">Catalog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/catalog.html#regression-suite">Regression suite</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/catalog.html#running-from-source">Running from source</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="examples/grpo_training.html">GRPO training example</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="examples/grpo_training.html#bf16-baseline-configuration">BF16 baseline configuration</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/grpo_training.html#running-with-different-configs">Running with different configs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/grpo_training.html#expected-output">Expected output</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/grpo_training.html#training-and-rollout-on-separate-nodes">Training and rollout on separate nodes</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/grpo_training.html#next-steps">Next steps</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="examples/dapo_training.html">DAPO Training</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#when-to-use-dapo">When to Use DAPO</a></li>
-<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#bf16-baseline">BF16 Baseline</a></li>
-<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#fp8-dapo">FP8 DAPO</a></li>
-<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#key-differences-from-grpo">Key Differences from GRPO</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#examples">Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#results">Results</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#run">Run</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#key-differences-from-grpo">Key differences from GRPO</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#monitoring">Monitoring</a></li>
-<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#next-steps">Next Steps</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/dapo_training.html#next-steps">Next steps</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="examples/ppo_training.html">PPO Training</a><ul>
@@ -455,6 +596,15 @@
 <li class="toctree-l2"><a class="reference internal" href="examples/fp8_training.html#rollout-correction">Rollout correction</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/fp8_training.html#comparing-fp8-against-bf16">Comparing FP8 against BF16</a></li>
 <li class="toctree-l2"><a class="reference internal" href="examples/fp8_training.html#related-documentation">Related documentation</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#correctness">Correctness</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#performance">Performance</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#lumen-patches-lumen-1">Lumen patches (<code class="docutils literal notranslate"><span class="pre">LUMEN=1</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#requirements">Requirements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#reproduce">Reproduce</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/flowgrpo_training.html#differences-from-the-official-recipe">Differences from the official recipe</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="examples/sddd_training.html">SDDD Training</a><ul>
@@ -497,9 +647,17 @@
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#fsdp2-backend">FSDP2 backend</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#megatron-native-backend">Megatron-Native backend</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#backend-support-matrix">Backend support matrix</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#training-and-rollout-placement">Training and rollout placement</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#multi-node-launch">Multi-node launch</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#ray-cluster-setup">Ray cluster setup</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/distributed.html#slurm-integration">SLURM integration</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="advance/weight_sync.html">Weight synchronization</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="advance/weight_sync.html#transports">Transports</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/weight_sync.html#moe-experts-and-fp8-rollout">MoE experts and FP8 rollout</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/weight_sync.html#atom-rollout-pause-resume-and-rccl-receive">ATOM rollout: pause, resume and RCCL receive</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/weight_sync.html#memory-around-a-sync">Memory around a sync</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="advance/async_training.html">Asynchronous Training</a><ul>
@@ -509,6 +667,13 @@
 <li class="toctree-l2"><a class="reference internal" href="advance/async_training.html#results">Results</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/async_training.html#limitations">Limitations</a></li>
 <li class="toctree-l2"><a class="reference internal" href="advance/async_training.html#the-async-training-section">The <code class="docutils literal notranslate"><span class="pre">async_training</span></code> section</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="advance/plugins.html">Framework integrations</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="advance/plugins.html#principles">Principles</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/plugins.html#verl">verl</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/plugins.html#vime">vime</a></li>
+<li class="toctree-l2"><a class="reference internal" href="advance/plugins.html#in-review">In review</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="advance/algorithms.html">Algorithms</a><ul>
@@ -572,6 +737,12 @@
 </li>
 </ul>
 </div>
+<div class="toctree-wrapper compound">
+<p class="caption" role="heading"><span class="caption-text">Project</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="roadmap.html">Roadmap and work in review</a></li>
+</ul>
+</div>
 </section>
 </section>
 </section>
@@ -622,11 +793,13 @@
           <div class="toc-tree">
             <ul>
 <li><a class="reference internal" href="#">Welcome to AtomRL</a><ul>
+<li><a class="reference internal" href="#highlights">Highlights</a></li>
 <li><a class="reference internal" href="#news">News</a></li>
-<li><a class="reference internal" href="#features">Features</a></li>
+<li><a class="reference internal" href="#capabilities">Capabilities</a></li>
 <li><a class="reference internal" href="#supported-models">Supported Models</a><ul>
-<li><a class="reference internal" href="#rl-models">RL Models</a></li>
-<li><a class="reference internal" href="#sddd-models">SDDD Models</a><ul>
+<li><a class="reference internal" href="#rl-models">RL models</a></li>
+<li><a class="reference internal" href="#sddd-models">SDDD models</a></li>
+<li><a class="reference internal" href="#backends">Backends</a><ul>
 </ul>
 </li>
 </ul>

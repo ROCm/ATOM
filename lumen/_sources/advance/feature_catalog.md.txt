@@ -1,6 +1,6 @@
 # Lumen Feature Catalog
 
-Last updated: 04/09/2026.
+Last updated: 12/02/2026.
 
 A comprehensive inventory of all Lumen features organized by domain: **Quantization**, **Distributed Training**, and **LoRA**. Each section provides a capability overview table (for team leads and architects) followed by API reference subsections with function signatures, parameters, and return types (for developers).
 
@@ -29,6 +29,28 @@ A comprehensive inventory of all Lumen features organized by domain: **Quantizat
 | Per-Token FP8 Scaling | Per-row FP8 quantization for attention (Lumen-only) | `scaling_type=per_token` | per_token | LUMEN-ONLY |
 | FP8 Checkpoint | Save/restore FP8 scaling state across checkpoints | `lumen_checkpoint` | All | SUPPORTED |
 | First/Last Layers BF16 | Keep first and last transformer layers in BF16 for numerical stability | `first_last_layers_bf16` | -- | SUPPORTED |
+| Frozen-Weight FP8 Cache | Quantize a frozen (LoRA base) weight to FP8 once; caches the DGrad transpose and skips the frozen-weight WGrad | `cache_frozen_weight` | blockwise2d | SUPPORTED |
+| Pre-shuffled FP8 GEMM | Pre-shuffle the cached FP8 weight for the AITER blockscale bpreshuffle GEMM (needs `cache_frozen_weight`) | `bpreshuffle_gemm` | blockwise2d | SUPPORTED |
+| Packed-FP4 All-Gather (FSDP2) | All-gather MXFP4-eligible weights as packed FP4 instead of BF16 master weights | `MXFP4_COMM=1` | mxfp4 | SUPPORTED |
+
+See {doc}`mxfp4_training` for the MXFP4 recipe, the BF16 tail layers and the required FSDP optimizer hook.
+
+### 1.1.1 Model and Kernel Patches (`LumenConfig`)
+
+These switches are off by default and are independent of the quantization format. Each maps to the `args` attribute in parentheses when Lumen is configured from a training script's arguments.
+
+| `LumenConfig` field | What it patches |
+|---|---|
+| `hf_attn_patch` (`hf_attn_patch`) | Monkey-patches `F.scaled_dot_product_attention` with AITER attention |
+| `lumen_linear` (`lumen_linear`) | BF16 `nn.Linear` GEMMs on AITER |
+| `aiter_conv` (`lumen_aiter_conv`) | `nn.Conv2d` / `nn.Conv3d` forward on AITER, PyTorch backward |
+| `dit_sdpa_efficient` (`lumen_dit_sdpa_efficient`) | Prefers PyTorch's memory-efficient SDPA backend for diffusion-model attention |
+| `dit_sdpa_triton_forward` (`lumen_dit_sdpa_triton_forward`) | AITER Triton forward for that attention; requires `dit_sdpa_efficient` so the forward matches the efficient backward |
+| `diffusers_rmsnorm_fuse` (`lumen_diffusers_rmsnorm_fuse`) | Fused AITER forward for weighted Diffusers `RMSNorm`, patched in place without replacing modules |
+| `local_shard_adamw` (`lumen_local_shard_adamw`) | Rebinds `torch.optim.AdamW.step` so FSDP2 updates each rank's local DTensor shard directly |
+| `use_sdma` (`use_sdma`) | SDMA engines for the scaling manager's cross-rank amax reduction |
+
+{doc}`/examples/veomni` shows the diffusion-model switches on Qwen-Image and Wan2.1. Further switches (Hugging Face mask fallback, SDPA mask dropping, AITER SDPA backward, AITER LayerNorm, model-class RMSNorm routing) are in review; see {doc}`/roadmap`.
 
 ### 1.2 API Reference
 

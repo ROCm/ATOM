@@ -15,12 +15,19 @@ This example demonstrates pre-training LLaMA 3.1 8B with Lumen's FP8 hybrid trai
 
 ## Quick Launch
 
-```bash
-cd examples/llama31/
+From `atomrl/lumen/`:
 
-# Megatron backend — multi-GPU
-bash scripts/run_pretrain.sh
+```bash
+# Real-data pretrain (MLPerf-aligned)
+bash examples/llama31/run_pretrain.sh
+
+# 20-step mock-data smokes on 8 GPUs (runbook rows 5–7)
+PRECISION=bf16 TRAIN_STEPS=20 bash examples/llama31/run_pretrain_llama31_8b.sh   # BF16
+TRAIN_STEPS=20 bash examples/llama31/run_pretrain_llama31_8b.sh                  # FP8 delayed (hybrid)
+MODEL=llama31 TRAIN_STEPS=20 bash examples/run_fp8_blockwise_pretrain.sh          # FP8 blockwise
 ```
+
+A DeepSpeed ZeRO entry point for Llama 3.1 is in review; see {doc}`/roadmap`.
 
 ## FP8 Hybrid Training
 
@@ -60,14 +67,17 @@ config = QuantConfig(
 | FP8 all-gather | enabled | ~2× communication bandwidth saving |
 | Compute-comm overlap | enabled | AG ↔ forward, RS ↔ backward |
 
-## Performance
+## Reference: 20 steps on 8× MI350X
 
-FP8 training on MI300X achieves up to **2× peak FLOPS** over BF16 for large GEMM operations. End-to-end training speedup depends on the compute-to-communication ratio:
+From the {doc}`runbook </examples/runbook>` (historical runbook image; micro-batch 1, global batch 8, seq 2048, seed 1234; step time is the median of steps 2–20, mock data):
 
-| Scenario | Estimated speedup vs BF16 |
-|----------|---------------------------|
-| Compute-bound (large batch, few GPUs) | 1.5–1.7× |
-| Communication-heavy (many GPUs, aggressive sharding) | 1.3–1.5× |
+| Precision | Step time | Loss at step 20 | Val loss |
+|---|---|---|---|
+| BF16 | 305 ms | 6.42 | 6.39 |
+| FP8 delayed | 331 ms | 6.73 | 6.68 |
+| FP8 blockwise | 370 ms | 6.80 | 6.75 |
+
+At this small batch and sequence length the FP8 runs are slower than BF16; they check correctness, not throughput.
 
 ## Source
 
