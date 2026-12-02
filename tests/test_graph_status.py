@@ -6,15 +6,11 @@ resume, which records them again) and says so in its metrics."""
 
 import queue
 
-from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
 from atom.model_engine.collective_rpc import UTILITY_MANAGED_RUNNER_METHODS, RpcResult
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import Scheduler
-
-with stubbed_aiter():
-    from atom.metrics.exporter import PrometheusExporter  # noqa: F401
 
 
 class _Runners:
@@ -53,7 +49,7 @@ def test_a_resume_asks_the_runners_and_the_metrics_say_the_engine_is_degraded():
 
 
 def test_a_later_resume_that_recorded_them_clears_it():
-    handler, runners = _handler(None)
+    handler, _ = _handler(None)
     handler.graphs_failed = "RuntimeError('capture faulted')"
 
     handler._handle_resume_memory({"tags": ["kv_cache"]})
@@ -73,7 +69,9 @@ def test_a_resume_of_the_weights_alone_records_no_graphs_and_asks_nothing():
 def test_a_runner_that_cannot_be_asked_counts_as_degraded():
     handler, _ = _handler(None)
     handler.runner_mgr = type(
-        "Broken", (), {"utility_rpc": lambda *a, **k: (_ for _ in ()).throw(OSError("gone"))}
+        "Broken",
+        (),
+        {"utility_rpc": lambda *a, **k: (_ for _ in ()).throw(OSError("gone"))},
     )()
 
     handler.ask_graph_status()

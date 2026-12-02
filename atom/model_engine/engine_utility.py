@@ -985,7 +985,8 @@ class EngineUtilityHandler:
 
     def ask_graph_status(self) -> None:
         """Learn from the runners whether they serve with their graphs, for the metrics
-        and the replies that say so. A runner that cannot be asked counts as degraded."""
+        and the replies that say so. A runner that cannot be asked counts as degraded.
+        """
         payload = RpcPayload(request_id=f"graph_status-{uuid.uuid4().hex}")
         try:
             replies = self.runner_mgr.utility_rpc("graph_status", payload, timeout=30.0)

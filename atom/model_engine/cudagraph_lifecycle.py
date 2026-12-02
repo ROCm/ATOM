@@ -95,6 +95,12 @@ def recapture_cudagraphs(runner):
     return result
 
 
+def graphs_are_off(runner) -> bool:
+    """Whether *runner*'s steps run without a recorded graph: the user asked for eager
+    (``enforce_eager``), or a capture failed and has not been redone."""
+    return runner.enforce_eager or runner.graphs_failed is not None
+
+
 def degrade_cudagraphs(runner, reason: str) -> None:
     """Leave *runner* without graphs, serving eagerly, until a recapture succeeds:
     whatever a failed capture recorded is dropped (a partial set is none: the

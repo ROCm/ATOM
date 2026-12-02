@@ -11,16 +11,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
-from aiter_stub import stubbed_aiter
-
 from atom.model_engine import cudagraph_lifecycle as lifecycle
 from atom.utils import graph_holders
 from atom.utils.forward_context import ForwardMode
 from atom.utils.graph_holders import register_graph_holder
-
-with stubbed_aiter():
-    from atom.model_engine.model_runner import ModelRunner
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +70,7 @@ class _Runner:
 
     @property
     def graphs_off(self):
-        return ModelRunner.graphs_off.fget(self)
+        return lifecycle.graphs_are_off(self)
 
     def capture_cudagraph(self):
         if self.fail is not None:
@@ -205,4 +199,4 @@ def test_a_runner_whose_capture_worked_degrades_with_its_peers():
     assert runner.graphs_off and runner.req_graph is None
     assert holder.graphs == 0 and runner.drafter.draft_graphs[0].graphs == 0
     assert not _decode_uses_a_graph(runner)
-    assert ModelRunner.graph_status(runner) == "a peer engine failed"
+    assert runner.graphs_failed == "a peer engine failed"

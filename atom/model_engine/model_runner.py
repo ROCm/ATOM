@@ -61,7 +61,7 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine.cudagraph_lifecycle import degrade_cudagraphs
+from atom.model_engine.cudagraph_lifecycle import degrade_cudagraphs, graphs_are_off
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -4449,7 +4449,7 @@ class ModelRunner:
         """Whether steps run without a recorded graph: the user asked for eager
         (``enforce_eager``), or a capture failed and has not been redone
         (``graphs_failed``)."""
-        return self.enforce_eager or self.graphs_failed is not None
+        return graphs_are_off(self)
 
     def graph_status(self) -> str | None:
         """``graphs_failed``, for the engine to ask (None: serving with its graphs, or

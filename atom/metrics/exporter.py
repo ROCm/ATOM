@@ -121,8 +121,7 @@ class _AtomMetricsCollector:
             ),
             (
                 "atom:cudagraph_degraded_engines",
-                "Engines serving eagerly because recording their CUDA graphs failed (a "
-                "wake or recapture records them again).",
+                "Engines serving eagerly because recording their CUDA graphs failed.",
                 snapshot.get("graphs_degraded_engines", 0),
             ),
             (
