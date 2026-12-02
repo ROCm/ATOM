@@ -247,18 +247,7 @@ def test_a_stream_batch_carries_a_step_column_by_column():
     assert dict(stream.finish_reasons) == {1: "abort", 2: "stop_21"}
     assert list(stream.kv_transfer_params_outputs) == [2]
     assert frames._get_value(stream.kv_transfer_params_outputs[2]) == KV
-    assert message[1:] == []  # no logprobs: no data frames
-
-
-def test_a_stream_batch_carries_logprob_records_in_little_endian_frames():
-    records = [(-0.5, 1, 258, -0.75)]  # (logprob, rank, id, logprob)
-    message = frames.encode_stream(
-        [(1, RequestOutput(1, [258], False, logprobs=records))]
-    )
-    stream = envelope(message).stream
-    assert (list(stream.logprob_entries), list(stream.logprob_counts)) == ([0], [1])
-    assert list(stream.logprob_widths) == [1]
-    assert message[1:] == [struct.pack("<2d", -0.5, -0.75), le32(1, 258)]
+    assert message[1:] == []  # its columns are all in the Envelope
 
 
 def test_completions_carry_usage_times_and_their_ids_by_ref():

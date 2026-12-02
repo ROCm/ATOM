@@ -64,7 +64,6 @@ class Completion:
     arrive_time: float = 0.0
     first_token_time: float = 0.0
     leave_time: float = 0.0
-    logprobs: list[float] | None = None
     kv_transfer_params_output: dict | None = None
     external_request_id: str | None = None
 
@@ -99,7 +98,7 @@ def encode_ready(max_pool_tokens: int | None = None) -> list[bytes]:
 
 def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:
     """One StreamBatch: a step's (seq_id, RequestOutput) entries, column by column."""
-    envelope, data = pb.Envelope(stream=pb.StreamBatch()), []
+    envelope = pb.Envelope(stream=pb.StreamBatch())
     msg = envelope.stream
     outputs = [output for _, output in entries]
     msg.seq_ids.extend([seq_id for seq_id, _ in entries])
@@ -107,18 +106,12 @@ def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:
     msg.tokens.extend(chain.from_iterable(o.output_tokens for o in outputs))
     msg.finished.extend([o.finished for o in outputs])
     msg.num_cached_tokens.extend([o.num_cached_tokens for o in outputs])
-    floats, ints = [], []
     for i, o in enumerate(outputs):
         if o.finish_reason is not None:
             msg.finish_reasons[i] = o.finish_reason
         if o.kv_transfer_params_output is not None:
             _put_value(o.kv_transfer_params_output, msg.kv_transfer_params_outputs[i])
-        if o.logprobs is not None:
-            _put_records(i, o.logprobs, msg, floats, ints)
-    if msg.logprob_entries:
-        _attach(data, floats, "<f8", msg.logprob_floats)
-        _attach(data, ints, "<i4", msg.logprob_ints)
-    return _finish(envelope, data)
+    return _finish(envelope, [])
 
 
 def encode_completions(items: list[Completion]) -> list[bytes]:
@@ -130,8 +123,6 @@ def encode_completions(items: list[Completion]) -> list[bytes]:
             **{name: getattr(c, name) for name in _COMPLETION_SCALARS},
         )
         _attach(data, c.completion_token_ids, "<i4", msg.completion_token_ids)
-        if c.logprobs is not None:
-            _attach(data, c.logprobs, "<f8", msg.logprobs)
         if c.kv_transfer_params_output is not None:
             _put_value(c.kv_transfer_params_output, msg.kv_transfer_params_output)
     return _finish(envelope, data)
@@ -256,22 +247,6 @@ def _sampling(msg: pb.SamplingParams) -> SamplingParams:
         structured_tool_format=_optional(msg, "structured_tool_format"),
         structured_reasoning_end=msg.structured_reasoning_end,
     )
-
-
-# --------------------------------------------------------------- outputs ---
-
-
-def _put_records(entry: int, records, msg: pb.StreamBatch, floats, ints) -> None:
-    """An entry's TokenLogprob records, (logprob, rank, id_0, logprob_0, ...)."""
-    width = (len(records[0]) - 2) // 2 if records else 0
-    for record in records:
-        if len(record) != 2 * width + 2:
-            raise FrameError(f"entry {entry}'s logprob records differ in width")
-        floats += (record[0], *record[3::2])
-        ints += (record[1], *record[2::2])
-    msg.logprob_entries.append(entry)
-    msg.logprob_counts.append(len(records))
-    msg.logprob_widths.append(width)
 
 
 # ---------------------------------------------------------------- values ---
