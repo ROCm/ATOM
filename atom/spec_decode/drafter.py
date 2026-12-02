@@ -290,6 +290,9 @@ class Drafter(abc.ABC):
     # Whether a serial draft's steps 1+ reuse step 0's sparse top-k
     # (`EagleProposer`); read once by the attention builder.
     share_mtp_indices = False
+    # Whether the draft reads the target's decode `kv_indices` and FlyDSL work
+    # plan; read once by the attention builder, which skips them for no reader.
+    reads_dense_decode_metadata = True
 
     def __init__(self, atom_config: Config, device: torch.device, runner):
         self.config = atom_config
