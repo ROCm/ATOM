@@ -180,7 +180,7 @@ def _builder(module, name):
     pytest.importorskip("aiter", reason="the attention backends reach AITER")
     try:
         return getattr(__import__(module, fromlist=[name]), name)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - the GPU stack fails in many ways
         pytest.skip(f"{module} needs a GPU stack: {type(exc).__name__}")
 
 
