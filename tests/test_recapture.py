@@ -144,9 +144,12 @@ def _recapture(engine, runners, **args):
     pending = queue.Queue()
     pending.put_nowait((RECAPTURE_CMD, args))
     handler.process_queue(pending, engine)
-    kind, reply = out.get_nowait()
-    assert kind == "UTILITY_RESPONSE" and out.empty(), "one answer"
-    return reply
+    sent = []
+    while not out.empty():
+        sent.append(out.get_nowait())
+    replies = [reply for kind, reply in sent if kind == "UTILITY_RESPONSE"]
+    assert len(replies) == 1, "one answer"
+    return replies[0]
 
 
 # -- the command ---------------------------------------------------------------------
@@ -585,7 +588,7 @@ def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
 
     assert mgr.log == [
         ("pause", "wait", 30),
-        (RECAPTURE_CMD, {"dp_sync": True}),
+        (RECAPTURE_CMD, {"dp_sync": True, "capture_timeout": 120.0}),
         ("resume", "p1"),
     ]
     assert report["recaptured"] is True and report["drained"] is True
@@ -602,17 +605,23 @@ def test_without_drain_nothing_is_held():
     assert [entry[0] for entry in mgr.log] == [RECAPTURE_CMD]
 
 
-@pytest.mark.parametrize(
-    "fail",
-    [RuntimeError("pipeline parallelism cannot recapture"), TimeoutError("no reply")],
-)
-def test_a_refusal_or_a_missed_deadline_lifts_the_hold_and_raises(fail):
-    mgr = _Mgr(fail=fail)
+def test_a_refusal_lifts_the_hold_and_raises():
+    mgr = _Mgr(fail=RuntimeError("pipeline parallelism cannot recapture"))
 
-    with pytest.raises(type(fail)):
+    with pytest.raises(RuntimeError, match="cannot recapture"):
         _llm(mgr).recapture()
 
     assert mgr.log[-1] == ("resume", "p1")
+
+
+def test_engines_that_do_not_answer_after_their_watchdogs_are_wedged_and_the_hold_stays():
+    mgr = _Mgr(fail=TimeoutError("no reply"))
+    engine = _llm(mgr)
+
+    report = engine.recapture()
+
+    assert report["restart_required"] is True and report["recaptured"] is False
+    assert engine.recapture_wedged and ("resume", "p1") not in mgr.log
 
 
 def test_an_engine_that_is_not_ok_makes_the_report_say_so_and_the_hold_is_lifted():
