@@ -51,10 +51,13 @@ class _Group:
         return [max(column) for column in zip(*(x[2] for x in entries))]
 
 
-def _class_methods(scope, class_name, names):
+UTILITY_SOURCE = SOURCE.with_name("engine_utility.py")
+
+
+def _class_methods(scope, class_name, names, source=SOURCE):
     cls = next(
         node
-        for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
+        for node in ast.parse(source.read_text(encoding="utf-8")).body
         if isinstance(node, ast.ClassDef) and node.name == class_name
     )
     methods = [
@@ -81,14 +84,15 @@ def _pause_methods(scope):
     return _class_methods(
         scope,
         "EngineCore",
-        {
-            "pause_generation",
-            "resume_generation",
-            "is_drained",
-            "_check_pause_owner",
-            "_pause_wait_refusal",
-        },
+        {"pause_generation", "resume_generation"},
     )
+
+
+def _drained_reply(scope):
+    """The repository's own reply to the manager's drain poll (``EngineUtilityHandler``)."""
+    return _class_methods(
+        scope, "EngineUtilityHandler", {"_handle_pause_drained"}, UTILITY_SOURCE
+    )["_handle_pause_drained"]
 
 
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
@@ -152,9 +156,15 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            # the P/D instance classes ``EngineCore.pause_generation`` refuses a wait on: none here
+            "PrefillEngineCore": type("PrefillEngineCore", (), {}),
+            "DecodeEngineCore": type("DecodeEngineCore", (), {}),
         }
         for name, method in {**_loop_methods(scope), **_pause_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
+        engine.is_drained = lambda e=engine, h=_drained_reply({"PAUSE_DRAINED_CMD": "d"}): h(
+            SimpleNamespace(engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)), {}
+        )["drained"]
         engine._is_engine_held = lambda e=engine: bool(
             e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
         )
@@ -342,7 +352,7 @@ def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_pai
     """A ``pause_generation(mode="wait")`` that reaches every rank through the loop's command gate (the
     repository's own ``pause_generation`` / ``resume_generation`` run on each rank) closes the scheduler's
     admission and flips no hold, so the loop is the one it always was: a rank that drained early (its
-    ``is_finished`` is what the manager's ``is_drained`` poll reads) takes dummy steps while a peer still
+    ``is_finished`` is what the manager's drain poll reads) takes dummy steps while a peer still
     finishes, every rank steps in lockstep until the last one is done, and the resume reopens admission.
     """
     busy_until = (10, 3, 0, 0)

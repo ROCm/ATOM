@@ -12,7 +12,7 @@ import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 from test_mixed_kv_owners import receive, scheduler
-from test_pause_generation import _engine, _run, _wait
+from test_pause_generation import _drained, _engine, _run, _wait
 
 with stubbed_aiter():
     from atom.model_engine import engine_core
@@ -65,10 +65,10 @@ def test_a_wait_lets_a_receive_in_flight_land_then_holds_it_until_the_resume(mix
     engine = _engine(sched)
     _wait(engine)
 
-    assert not engine.is_drained(), "the transfer writes into the request's blocks"
+    assert not _drained(engine), "the transfer writes into the request's blocks"
     sched.finished_recving_kv_req_ids.append(str(seq.id))  # the receive landed
     assert (
-        engine.is_drained()
+        _drained(engine)
     ), "it has produced no token: held like any waiting request"
 
     # neither path that starts a landed receive starts it during the pause
@@ -77,7 +77,7 @@ def test_a_wait_lets_a_receive_in_flight_land_then_holds_it_until_the_resume(mix
     _, active = sched.schedule()
     assert seq.id not in active and not sched.running and list(sched.waiting) == [seq]
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-    assert not sched.has_forward_work() and engine.is_drained()
+    assert not sched.has_forward_work() and _drained(engine)
 
     assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
 
@@ -92,7 +92,7 @@ def test_a_failed_receive_is_held_too():
     engine = _engine(sched)
     _wait(engine)
 
-    assert engine.is_drained(), "nothing in flight: the request has produced no token"
+    assert _drained(engine), "nothing in flight: the request has produced no token"
     _, active = sched.schedule()
     assert seq.id not in active and not sched.running and list(sched.waiting) == [seq]
 

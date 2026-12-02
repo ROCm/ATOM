@@ -71,6 +71,11 @@ def _engine(scheduler, cls=EngineCore):
     return engine
 
 
+def _drained(engine):
+    """What the manager's poll reads: the engine's reply to ``PAUSE_DRAINED_CMD``."""
+    return _run(engine, PAUSE_DRAINED_CMD)["drained"]
+
+
 def _run(engine, cmd, args=None):
     out = queue.Queue()
     handler = EngineUtilityHandler(None, out, label="test", scheduler=engine.scheduler)
@@ -362,11 +367,11 @@ def test_a_wait_closes_admission_a_new_request_queues_and_starts_after_the_resum
     assert engine._pause_id == "p1"
     new = _new_seq()
     sched.add(new)  # an ordinary arrival: the waiting queue, nothing beside it
-    assert new in sched.waiting and not engine.is_drained(), "two are running"
+    assert new in sched.waiting and not _drained(engine), "two are running"
     _, active = sched.schedule()
     assert new.id not in active and new in sched.waiting
     sched.running.clear()  # the running requests have finished
-    assert engine.is_drained(), "a request that has not started is not work"
+    assert _drained(engine), "a request that has not started is not work"
     assert not sched.schedule()[1] and not sched.has_forward_work()
     assert new in sched.waiting
 
@@ -390,7 +395,7 @@ def test_a_preempted_request_that_has_produced_tokens_finishes_while_admission_i
     sched.waiting.remove(new)
     sched.waiting.appendleft(new)  # as the worst case, in front of it
 
-    assert not engine.is_drained(), "the preempted request still has to finish"
+    assert not _drained(engine), "the preempted request still has to finish"
     _, active = sched.schedule()
 
     assert victim.id in active and new.id not in active
@@ -411,11 +416,11 @@ def test_an_abort_of_a_waiting_request_during_the_pause_finishes_it_through_the_
     handler._handle_abort_request({"req_id": aborted.id})
 
     assert aborted not in sched.waiting and kept in sched.waiting
-    assert not engine.is_drained(), "the finished request is still to be reported"
+    assert not _drained(engine), "the finished request is still to be reported"
     assert sched.take_rejected() == [
         aborted
     ]  # answered as a rejected waiting request is
-    assert list(sched.waiting) == [kept] and engine.is_drained()
+    assert list(sched.waiting) == [kept] and _drained(engine)
 
 
 def test_a_wait_waits_for_pending_kv_transfers_too():
@@ -425,9 +430,9 @@ def test_a_wait_waits_for_pending_kv_transfers_too():
     engine.has_pending_kv_work = lambda: True
     _wait(engine)
 
-    assert not engine.is_drained()
+    assert not _drained(engine)
     engine.has_pending_kv_work = lambda: False
-    assert engine.is_drained()
+    assert _drained(engine)
 
 
 def test_a_resume_reopens_only_the_pause_it_belongs_to():
@@ -615,34 +620,10 @@ def test_a_refused_pause_reopens_only_what_it_closed_and_raises():
     assert sent[1][1] == {"pause_id": pause_id}  # its own id, never a bare resume
 
 
-def test_paused_resumes_after_the_body_even_when_it_raises():
-    sent = []
-    mgr = _manager(sent)
-    with mgr.paused():
-        pass
-    with pytest.raises(KeyError), mgr.paused("keep"):
-        raise KeyError("body")
-    assert [c for c, _ in sent] == [
-        PAUSE_GENERATION_CMD,
-        PAUSE_DRAINED_CMD,
-        RESUME_GENERATION_CMD,
-        PAUSE_GENERATION_CMD,
-        RESUME_GENERATION_CMD,
-    ]
-
-
-def test_a_weight_sync_session_can_wait_for_the_running_requests_first():
+def test_a_weight_sync_session_can_wait_for_the_running_requests_first(monkeypatch):
     from contextlib import contextmanager
 
     events = []
-
-    @contextmanager
-    def paused(mode):
-        events.append(("pause", mode))
-        try:
-            yield "pid"
-        finally:
-            events.append(("resume",))
 
     @contextmanager
     def weight_sync_session():
@@ -651,14 +632,23 @@ def test_a_weight_sync_session_can_wait_for_the_running_requests_first():
 
     engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
     engine.core_mgr = SimpleNamespace(
-        paused=paused, weight_sync_session=weight_sync_session
+        pause_generation=lambda mode: events.append(("pause", mode)) or "pid",
+        resume_generation=lambda pid: events.append(("resume", pid)),
+        weight_sync_session=weight_sync_session,
+    )
+    monkeypatch.setattr(
+        "atom.rollout.async_engine._abort_weight_sync", lambda *a, **k: events.append(("abort",))
     )
 
     with engine.weight_sync_session(pause_mode="wait"):
         events.append(("buckets",))
 
-    assert events == [("pause", "wait"), ("sync",), ("buckets",), ("resume",)]
+    assert events == [("pause", "wait"), ("sync",), ("buckets",), ("resume", "pid")]
     events.clear()
     with engine.weight_sync_session():
         pass
     assert events == [("sync",)]
+    events.clear()
+    with pytest.raises(KeyError), engine.weight_sync_session(pause_mode="keep"):
+        raise KeyError("sender failed")
+    assert events == [("pause", "keep"), ("sync",), ("abort",), ("resume", "pid")]

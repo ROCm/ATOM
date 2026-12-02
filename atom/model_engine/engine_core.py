@@ -539,10 +539,6 @@ class EngineCore:
         if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
-    def _pause_wait_refusal(self) -> str | None:
-        """Why this engine class cannot pause with mode="wait" (None: it can)."""
-        return None
-
     def pause_generation(
         self, deadline: float, mode: str = "keep", pause_id: str | None = None
     ) -> None:
@@ -550,15 +546,19 @@ class EngineCore:
 
         ``"keep"``: schedule nothing now; what runs stays put. ``"wait"``: close the
         scheduler's admission of requests that have not started (they queue as they
-        do, and run after the resume) and let the rest finish; the caller polls
-        ``is_drained``.
+        do, and run after the resume) and let the rest finish; the manager polls
+        ``PAUSE_DRAINED_CMD`` for that.
         """
         if mode not in ("keep", "wait"):
             raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'wait'")
-        held_by = self._check_pause_owner(pause_id)
+        held_by = self._pause_id
+        if pause_id is not None and held_by is not None and pause_id != held_by:
+            raise RuntimeError("generation is paused by another caller")
         if mode == "wait":
-            if (refusal := self._pause_wait_refusal()) is not None:
-                raise RuntimeError(refusal)
+            if isinstance(self, (PrefillEngineCore, DecodeEngineCore)):
+                raise RuntimeError(
+                    "a prefill or decode instance of a P/D pair cannot pause with mode='wait'"
+                )
             if self._is_engine_held():
                 raise RuntimeError(
                     "the engine is held already (paused, weights offloaded or a "
@@ -569,23 +569,11 @@ class EngineCore:
             self._generation_paused = True
         self._pause_id = pause_id if held_by is None else held_by
 
-    def _check_pause_owner(self, pause_id: str | None) -> str | None:
-        """The id of the pause that holds the engine (None: none does); raises when
-        *pause_id* is another caller's."""
-        held_by = self._pause_id
-        if pause_id is not None and held_by is not None and pause_id != held_by:
-            raise RuntimeError("generation is paused by another caller")
-        return held_by
-
-    def is_drained(self) -> bool:
-        """Whether a ``pause_generation(mode="wait")`` has nothing left to wait for:
-        no request running or resuming, no KV transfer pending."""
-        return self.scheduler.is_finished() and not self.has_pending_kv_work()
-
     def resume_generation(self, pause_id: str | None = None) -> None:
         """Let the engine schedule again; it reopens only the pause ``pause_id``
         opened (no id: whatever holds it)."""
-        self._check_pause_owner(pause_id)
+        if pause_id is not None and self._pause_id not in (None, pause_id):
+            raise RuntimeError("generation is paused by another caller")
         self._generation_paused = False
         self._pause_id = None
         self.scheduler.open_admission()
@@ -1530,9 +1518,6 @@ class PrefillEngineCore(EngineCore):
     - Does NOT sample tokens; completed sequences are discarded here.
     """
 
-    def _pause_wait_refusal(self) -> str:
-        return "a prefill instance of a P/D pair cannot pause with mode='wait'"
-
     def __init__(self, config: Config, input_address: str, output_address: str):
 
         # Force eager mode — no CUDA graph capture on the prefill side.
@@ -1773,9 +1758,6 @@ class DecodeEngineCore(EngineCore):
     - Exports the kv_cache IPC handle to prefill at startup.
     - Runs normal CUDA-graph-accelerated decode.
     """
-
-    def _pause_wait_refusal(self) -> str:
-        return "a decode instance of a P/D pair cannot pause with mode='wait'"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment

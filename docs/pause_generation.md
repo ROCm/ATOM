@@ -2,8 +2,7 @@
 
 One hold state per engine, one resume. `CoreManager.pause_generation(mode, timeout)`
 (and `AsyncLLMEngine.pause_generation`, named after vLLM's, which is idempotent) hold every engine and return a pause id;
-`resume_generation(pause_id)` lets them go; `with core_mgr.paused(mode):` does both and
-resumes whatever the body did.
+`resume_generation(pause_id)` lets them go.
 
 | mode | what happens |
 | --- | --- |
@@ -15,7 +14,7 @@ resumes whatever the body did.
   parallelism the engines keep stepping together (an engine with nothing to run takes dummy forwards while a peer still
   finishes), so no group-wide state is needed.
 - With a KV connector (P/D, offload): a request whose remote-KV receive is **in flight** is already admitted (its
-  blocks are allocated and the transfer writes into them), so the wait lets the receive land (`is_drained` is false
+  blocks are allocated and the transfer writes into them), so the wait lets the receive land (the drain poll stays false
   until it does) and the pause returns only then; a request whose receive has landed (or failed) has produced no token
   and is held like any other: no path starts it (neither the admission pass nor the mixed-decode promotion) until the
   resume. The dedicated P/D prefill and decode instances (`PrefillEngineCore`, `DecodeEngineCore`) refuse `"wait"`
@@ -31,3 +30,5 @@ resumes whatever the body did.
   weights instead of preempting them, and holds new ones until the session ends.
 - Unlike vLLM, whose `"wait"` (and `"abort"`) reject new requests with `RetryableRequestError` until the resume (only
   `"keep"` queues them), `"wait"` here holds them and they run after the resume.
+- Under pipeline parallelism `"keep"` also retires the batches in the pipeline (`_drain_pipeline`, within the
+  deadline) before it returns; `"wait"` is refused there (the head's loop is not the base loop).

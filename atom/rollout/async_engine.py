@@ -117,7 +117,8 @@ class AsyncLLMEngine(LLMEngine):
         """
         with ExitStack() as stack:
             if pause_mode is not None:
-                stack.enter_context(self.core_mgr.paused(pause_mode))
+                pause_id = self.core_mgr.pause_generation(pause_mode)
+                stack.callback(self.core_mgr.resume_generation, pause_id)
             stack.enter_context(self.core_mgr.weight_sync_session())
             try:
                 yield

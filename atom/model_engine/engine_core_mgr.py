@@ -2170,7 +2170,18 @@ class CoreManager:
             self.broadcast_utility_command_sync(
                 PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
             )
-            while mode == "wait" and not self._drained(deadline):
+            while mode == "wait":
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish in time; "
+                        f"generation is not paused"
+                    )
+                replies = self.broadcast_utility_command_sync(
+                    PAUSE_DRAINED_CMD, timeout=remaining
+                )
+                if all(r.get("drained") for r in replies):
+                    break
                 time.sleep(_DRAIN_POLL_S)
         except Exception:
             try:
@@ -2180,19 +2191,6 @@ class CoreManager:
             raise
         return pause_id
 
-    def _drained(self, deadline: float) -> bool:
-        """Whether every engine reports nothing left to wait for; raises at *deadline*."""
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(
-                f"{self.label}: the running requests did not finish in time; "
-                f"generation is not paused"
-            )
-        replies = self.broadcast_utility_command_sync(
-            PAUSE_DRAINED_CMD, timeout=remaining
-        )
-        return all(r.get("drained") for r in replies)
-
     def resume_generation(
         self, pause_id: str | None = None, timeout: float = 300.0
     ) -> None:
@@ -2201,16 +2199,6 @@ class CoreManager:
         self.broadcast_utility_command_sync(
             RESUME_GENERATION_CMD, timeout=timeout, pause_id=pause_id
         )
-
-    @contextmanager
-    def paused(self, mode: str = "wait", timeout: float = 300.0):
-        """``with core_mgr.paused(): ...``: the body runs with every engine held
-        (``"wait"``: idle), and they resume after it, whatever it did."""
-        pause_id = self.pause_generation(mode, timeout)
-        try:
-            yield pause_id
-        finally:
-            self.resume_generation(pause_id)
 
     def collective_rpc(
         self,

@@ -1033,7 +1033,9 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_pause_drained(self, args: dict) -> dict:
-        reply = {"cmd": PAUSE_DRAINED_CMD, "drained": self.engine.is_drained()}
+        engine = self.engine
+        drained = engine.scheduler.is_finished() and not engine.has_pending_kv_work()
+        reply = {"cmd": PAUSE_DRAINED_CMD, "drained": drained}
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
