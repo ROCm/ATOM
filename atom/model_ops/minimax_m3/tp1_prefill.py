@@ -104,6 +104,11 @@ def linear_supported(linear) -> bool:
     )
 
 
+def mlp_supported(mlp) -> bool:
+    """An MLP whose intermediate size tp1_swiglu's SwiGLU+MXFP8 tiles (I % 512)."""
+    return (mlp.gate_up_proj.weight.shape[0] // 2) % 512 == 0
+
+
 def _module(name: str) -> nn.Module:
     from atom.config import get_current_atom_config
 

@@ -50,7 +50,7 @@ def _deployment(**over):
         ({"tensor_parallel_size": 2}, False),
         ({"kv_transfer_config": {}}, False),  # a server that decodes
         ({"kv_transfer_config": dict(_PRODUCER, kv_role="kv_consumer")}, False),
-        ({"kv_transfer_config": {"kv_connector": "lmcache"}}, False),  # offload
+        ({"kv_transfer_config": {"kv_connector": "lmcache_offload"}}, False),  # offload
     ],
 )
 def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over, want):
@@ -119,6 +119,16 @@ def test_linear_supported_takes_native_mxfp8_1x32_only(monkeypatch, attrs, ok):
     monkeypatch.setenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", attrs.pop("preshuffle", "1"))
     attrs.setdefault("bias", None)
     assert T.linear_supported(SimpleNamespace(**attrs)) is ok
+
+
+@pytest.mark.parametrize(
+    "inter, ok", [(3072, True), (12288, True), (3200, False), (256, False)]
+)
+def test_mlp_supported_needs_the_intermediate_swiglu_tiles(inter, ok):
+    mlp = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=torch.empty(2 * inter, 0))
+    )
+    assert T.mlp_supported(mlp) is ok
 
 
 def test_fake_impls_give_the_real_shapes():
