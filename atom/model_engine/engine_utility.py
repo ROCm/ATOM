@@ -312,8 +312,10 @@ class EngineUtilityHandler:
                 else:
                     # Its sync wrote earlier buckets, so it fails as a sync.
                     reply = self._refuse(cmd, args, refusal)
+                if cmd == "release_memory" and _wrote_nothing(reply):
+                    continue  # refused on every rank: nothing was released
                 # Track sleep/wake transitions
-                if cmd == "release_memory" and not _wrote_nothing(reply):
+                if cmd == "release_memory":
                     if "weights" in memory_tags(args):
                         # Some ranks may already have released their weights
                         # before a peer reports failure. Conservatively stop
