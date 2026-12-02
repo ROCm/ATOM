@@ -276,13 +276,13 @@ class K2DpKernels:
     """The two launches every layer shares (one build each: the step's rows are
     an argument), compiled once at install."""
 
-    def __init__(self) -> None:
+    def __init__(self, group_rows: int | None = None) -> None:
         from atom.models.kimi_k3.mono.kernels.stages import k2_dp_gfx1250 as k2dp
         from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
         self.max_rows = k2dp.MAX_ROWS
-        self.front = k2dp.build_dp_front()
-        self.up = k2dp.build_dp_up()
+        self.front = k2dp.build_dp_front(group_rows)
+        self.up = k2dp.build_dp_up(group_rows)
         compile_kernels(
             [(self.front.launcher, self.front.abi), (self.up.launcher, self.up.abi)]
         )

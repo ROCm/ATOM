@@ -19,7 +19,7 @@ production GEMMs leave it (their summation order differs). Rows past the
 step's are neither read nor written.
 
 A CTA owns two 16-row tasks of one weight (``gemv_tdm_gfx1250.project``) and
-walks the step's rows in groups of ``GROUP_ROWS``: each group one TDM pipeline
+walks the step's rows in groups of ``group_rows``: each group one TDM pipeline
 over its rows, the weights re-read past the first (kept in L2 for that), its
 outputs stored before the next group starts. The step's row count is a kernel
 argument, so one build serves every width up to ``MAX_ROWS``.
@@ -42,6 +42,7 @@ from atom.models.kimi_k3.mono.sources import SOURCES
 from atom.mono.device.ops import rsrc, traced
 from atom.mono.plan.architecture import GFX1250
 from atom.mono.runtime.abi import KernelAbi
+from atom.utils import envs
 
 HIDDEN = 7168
 LATENT = 3584
@@ -49,10 +50,13 @@ EXPERTS = 896
 THREADS = 256
 WAVES = 8
 ROWS = 16
-# Token rows one TDM pipeline holds: four M16 tiles, the widest
-# ``gemv_tdm.project`` is built and measured for.
+# Token rows one TDM pipeline holds: four M16 tiles by default, the widest
+# ``gemv_tdm.project`` is measured for. 80 (five) still fits its LDS with both
+# token slabs and every weight stage, and walks a 160-row step in two groups,
+# reading the weights twice rather than three times
+# (ATOM_KIMI_MONO_DP_GROUP_ROWS).
 GROUP_ROWS = 64
-TILES = GROUP_ROWS // ROWS
+GROUP_ROWS_CHOICES = (64, 80)
 # The widest step the buffers are sized for (a DP rank's rows: running requests
 # times the verify width). Wider steps take the production GEMMs.
 MAX_ROWS = 512
@@ -88,44 +92,55 @@ class DpProjectionKernel:
     launch_count: int = 1
 
 
-@fx.struct
-class _GemvLds:
-    gemv: fx.Array[fx.Int32, sum(tdm_lds_words(GROUP_ROWS, TASKS)), 16]
+def _overlay_lds(group_rows: int):
+    """The CTA's LDS: the GEMV's, with both tasks' accumulators of every tile
+    of a group overlaying it (the two do not fit side by side): they are written
+    once every wave is past its last read of it."""
+
+    @fx.struct
+    class GemvLds:
+        gemv: fx.Array[fx.Int32, sum(tdm_lds_words(group_rows, TASKS)), 16]
+
+    @fx.struct
+    class RedLds:
+        red: fx.Array[fx.Float32, TASKS * (group_rows // ROWS) * ACCUMULATOR_WORDS, 16]
+
+    @fx.union
+    class OverlayLds:
+        gemv: GemvLds
+        red: RedLds
+
+    return OverlayLds
 
 
-@fx.struct
-class _RedLds:
-    # Both tasks' accumulators of every tile of a group.
-    red: fx.Array[fx.Float32, TASKS * TILES * ACCUMULATOR_WORDS, 16]
-
-
-@fx.union
-class _OverlayLds:
-    """The accumulators overlay the GEMV's LDS (the two do not fit side by
-    side): they are written once every wave is past its last read of it."""
-
-    gemv: _GemvLds
-    red: _RedLds
+def _group_rows(group_rows: int | None) -> int:
+    rows = envs.ATOM_KIMI_MONO_DP_GROUP_ROWS if group_rows is None else group_rows
+    if rows not in GROUP_ROWS_CHOICES:
+        raise ValueError(f"K2-DP group rows {rows}: not one of {GROUP_ROWS_CHOICES}")
+    return rows
 
 
 @traced
-def _project_groups(lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave, tid):
+def _project_groups(
+    lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave, tid, group_rows
+):
     """``out[r, row0 : row0 + 32] = bf16(x[r] @ w[row0 : row0 + 32]^T)`` for
-    every step row ``r < rows``, ``GROUP_ROWS`` rows a pipeline. ``out`` is
+    every step row ``r < rows``, ``group_rows`` rows a pipeline. ``out`` is
     row-major with ``out_rows`` bf16 a row."""
 
     task = tid // (ROWS * 8)
     local_token = tid % (ROWS * 8) // 8
     row_pair = tid % 8
-    groups = (rows + (GROUP_ROWS - 1)) // GROUP_ROWS
+    tiles = group_rows // ROWS
+    groups = (rows + (group_rows - 1)) // group_rows
     for group in range(fx.Int32(0), groups):
-        first = group * GROUP_ROWS
-        valid = fx.min(rows - first, fx.Int32(GROUP_ROWS))
+        first = group * group_rows
+        valid = fx.min(rows - first, fx.Int32(group_rows))
         accumulators = gemv_tdm.project(
             lds.gemv.ptr,
             x + fx.Int64(first) * fx.Int64(k * 2),
             k,
-            GROUP_ROWS,
+            group_rows,
             w,
             w_rows,
             k,
@@ -137,7 +152,7 @@ def _project_groups(lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave,
         )
         # Every wave past its last read of the GEMV's LDS, which ``red`` overlays.
         gpu.barrier()
-        for tile in range_constexpr(TILES):
+        for tile in range_constexpr(tiles):
             for index in range_constexpr(TASKS):
                 gemv_gfx1250.store_accumulator(
                     accumulators[index][tile],
@@ -146,7 +161,7 @@ def _project_groups(lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave,
                     lane,
                 )
         gpu.barrier()
-        for tile in range_constexpr(TILES):
+        for tile in range_constexpr(tiles):
             token = tile * ROWS + local_token
             if token < valid:
                 slot = lds.red.ptr + (TASKS * tile + task) * ACCUMULATOR_WORDS
@@ -169,12 +184,14 @@ def _wave_lane():
     return tid, tid % GFX1250.wave_size, tid // GFX1250.wave_size
 
 
-def build_dp_front() -> DpProjectionKernel:
+def build_dp_front(group_rows: int | None = None) -> DpProjectionKernel:
     """The router logits and the latent of a step's rows in one launch: CTA
     ``p < ROUTER_PAIRS`` owns router rows ``[32 p, 32 p + 32)``, the others
     latent rows ``[32 (p - ROUTER_PAIRS), + 32)``."""
 
-    name = f"k3_k2_dp_gfx1250_front_g{GROUP_ROWS}"
+    group_rows = _group_rows(group_rows)
+    overlay_lds = _overlay_lds(group_rows)
+    name = f"k3_k2_dp_gfx1250_front_g{group_rows}"
     sources = SOURCES
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -194,10 +211,22 @@ def build_dp_front() -> DpProjectionKernel:
         out = is_router.select(router_logits, latent)
         w_rows = is_router.select(fx.Int32(EXPERTS), fx.Int32(LATENT))
         row0 = is_router.select(pair, pair - ROUTER_PAIRS) * (TASKS * ROWS)
-        union = fx.SharedAllocator().allocate(_OverlayLds)
+        union = fx.SharedAllocator().allocate(overlay_lds)
         lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
         _project_groups(
-            lds, x, HIDDEN, rows, w, w_rows, row0, out, w_rows, lane, wave, tid
+            lds,
+            x,
+            HIDDEN,
+            rows,
+            w,
+            w_rows,
+            row0,
+            out,
+            w_rows,
+            lane,
+            wave,
+            tid,
+            group_rows,
         )
 
     @flyc.jit
@@ -230,11 +259,13 @@ def build_dp_front() -> DpProjectionKernel:
     return DpProjectionKernel(name, launch, (FRONT_CTAS,), (THREADS,), DP_FRONT_ABI)
 
 
-def build_dp_up() -> DpProjectionKernel:
+def build_dp_up(group_rows: int | None = None) -> DpProjectionKernel:
     """The latent up-projection of a step's normed rows: CTA ``p`` owns rows
     ``[32 p, 32 p + 32)`` of the ``[HIDDEN, LATENT]`` weight."""
 
-    name = f"k3_k2_dp_gfx1250_up_g{GROUP_ROWS}"
+    group_rows = _group_rows(group_rows)
+    overlay_lds = _overlay_lds(group_rows)
+    name = f"k3_k2_dp_gfx1250_up_g{group_rows}"
     sources = SOURCES
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -242,7 +273,7 @@ def build_dp_up() -> DpProjectionKernel:
         _ = sources
         tid, lane, wave = _wave_lane()
         row0 = fx.Int32(fx.block_idx.x) * (TASKS * ROWS)
-        union = fx.SharedAllocator().allocate(_OverlayLds)
+        union = fx.SharedAllocator().allocate(overlay_lds)
         lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
         _project_groups(
             lds,
@@ -257,6 +288,7 @@ def build_dp_up() -> DpProjectionKernel:
             lane,
             wave,
             tid,
+            group_rows,
         )
 
     @flyc.jit
