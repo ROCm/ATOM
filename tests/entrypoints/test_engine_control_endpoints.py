@@ -11,7 +11,7 @@ pytest.importorskip("fastapi")
 api_server = pytest.importorskip("atom.entrypoints.openai.api_server")
 async_engine = pytest.importorskip("atom.rollout.async_engine")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
 
 class _Engine:

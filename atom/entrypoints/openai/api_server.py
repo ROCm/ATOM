@@ -4435,7 +4435,8 @@ async def pause_generation(raw_request: Request):
             )
         except Exception as e:  # noqa: BLE001 - mapped to the HTTP error it is
             raise _control_failure("pause_generation", e)
-        if _control_state["pause_id"] != pause_id:  # a second call keeps the first's mode
+        # A second call returns the first one's pause, mode included.
+        if _control_state["pause_id"] != pause_id:
             _control_state.update(pause_id=pause_id, pause_mode=mode)
         return {"pause_id": pause_id, "mode": _control_state["pause_mode"]}
 
@@ -4505,7 +4506,8 @@ async def wake_up_engine(raw_request: Request):
         or any(tag not in _WAKE_TAGS for tag in tags)
     ):
         raise HTTPException(
-            status_code=400, detail=f"tags must be a non-empty list of {list(_WAKE_TAGS)}"
+            status_code=400,
+            detail=f"tags must be a non-empty list of {list(_WAKE_TAGS)}",
         )
     target = _control_engine()
     async with _control_lock:
