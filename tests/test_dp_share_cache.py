@@ -1001,9 +1001,9 @@ def test_offload_tier_records_the_loading_tiers():
 
     assert loading(leaf("mooncake_store")) == {"mooncake_store"}
     assert loading(leaf("mooncake_store", "kv_both")) == {"mooncake_store"}
-    assert loading(
-        multi(leaf("mooncake", "kv_producer"), leaf("mooncake_store"))
-    ) == {"mooncake_store"}
+    assert loading(multi(leaf("mooncake", "kv_producer"), leaf("mooncake_store"))) == {
+        "mooncake_store"
+    }
     assert not loading(leaf("mooncake_store", "kv_producer"))
     assert not loading(leaf("mooncake_store", "kv_consumer"))
     assert loading(leaf("lmcache_mp", "offload")) == {"lmcache_mp"}

@@ -51,8 +51,8 @@ from atom.model_engine.dp_routing.route import (
     Route,
 )
 from atom.model_engine.dp_routing.share_cache import (
-    ShareCacheRouter,
     LOCKSTEP_TIERS,
+    ShareCacheRouter,
 )
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
