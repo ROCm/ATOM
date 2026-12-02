@@ -12,10 +12,17 @@
 >   only once per boot ([Host preparation](#host-preparation-all-four-trays)). The runs that broke that rule took trays
 >   down with fatal errors.
 >
-> **12-02 (E17-05..08), c192:** the full 2x613 window gave interactivity 52.6 and 443 tok/s/GPU (R11b; 12-01's
-> R5b: 48.2 / 424). Two c192 defaults were added after it: `P_TRANSFER_SLOTS=0` (#883; D's KV wait 0.43 -> 0.16 s)
-> and a 96K DSpark draft window (#878). With both, a 1x613 run (R11c) gave 68.2 and 480 tok/s/GPU against 12-01's
-> R9c at 64.7 / 438.
+> **12-02 (E17-05..08), c192:**
+> - R11b (full 2x613 window) gave interactivity 52.6 and 443 tok/s/GPU (12-01's R5b: 48.2 / 424).
+> - Two c192 defaults were added after it: `P_TRANSFER_SLOTS=0` (#883; D's KV wait 0.43 -> 0.16 s) and a 96K
+>   DSpark draft window (#878).
+> - With both, over the same first 549 s: +8.0% interactivity and TTFT p50 1.29 -> 0.86 s. A 1x613 run covers
+>   only the early window and overstates c192, so compare full windows only. The full-window run with both is R11d.
+> - Code: ATOM `zejun/k3-455-dev-1201` @ `1785cd1` (this recipe's code plus an inert IOD hook).
+> - aiter `zejun/k3-455-dev-1201-heads-mla` @ `e5ea5d2af`: `k3-455-dev` 82eec1930 + ROCm/aiter#7345 (megakernel,
+>   off) + #8880 + LM / DSpark draft head BF16 tuning rows + an empty-row GEMM fix + q7/q8 MLA objects (off:
+>   `AITER_MLA_PS1_PACK_ROWS=0`). None of these is on aiter `k3-455-dev` yet.
+> - P ran `ATOM_MORIIO_WRITE_THREAD=1`, now the c192 default (`P_WRITE_THREAD`).
 >
 > **12-01 (E17-05..08): first numbers with the MLPerf Endpoints v1.0 method** ([What it reproduces](#what-it-reproduces)).
 > Three settings, all already in `k3-455-dev`, are now in the script:
@@ -205,6 +212,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 0 at c192, else 128, #632; 0 = off). At c192 the
 #              staging cost ~0.3 s of TTFT (LLM-Booster #883): a finished prefill's KDA state is copied into its
 #              transfer slot at the next step of each PP stage, and the push waits for the last stage
+#   P_WRITE_THREAD  ATOM_MORIIO_WRITE_THREAD on P (default 1 at c192, else 0): serve each push from its own thread
+#              as soon as it is asked for, not at the stage's next step. Every 12-02 c192 run had it; the 64-way
+#              probe showed no draft-KV race on K3 (KV-ready is recorded after the draft's context rows)
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
 #              draft with exact-match acceptance (default 1 at c192, else 0; c512 / c1024 are LLM-Booster #874;
 #              P, a producer, ignores it)
@@ -312,6 +322,8 @@ P)
   # (#883), and at c192 P's live slots stay far from full (9 running + 5 awaiting hand-off on average).
   XSLOTS=${P_TRANSFER_SLOTS:-$([ "$POINT" = c192 ] && echo 0 || echo 128)}
   XS=""; [ "$XSLOTS" -gt 0 ] && XS=', "state_transfer_slots": '$XSLOTS
+  # c192: pushes go out from their own thread once asked for and ready, not at each PP stage's next step (#883).
+  [ "${P_WRITE_THREAD:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_MORIIO_WRITE_THREAD=1
   KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301'$XS'}'
   cd /tmp   # from /app, the image's aiter checkout would shadow the aiter package
   # PP runs eager (PP requires --enforce-eager)
@@ -528,6 +540,7 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D `--gpu-memory-utilization` | 0.93 | 0.93 | 0.93 |
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
 | P KDA transfer slots (`state_transfer_slots`, `P_TRANSFER_SLOTS`) | 128 | 128 | 0 (#883) |
+| P MoRIIO write thread (`ATOM_MORIIO_WRITE_THREAD`, `P_WRITE_THREAD`) | off | off | on (#883) |
 | D DSpark draft window (`ATOM_DSPARK_DRAFT_WINDOW`, `D_DRAFT_WINDOW`) | 0 (all) | 0 (all) | 98304 (#878) |
 | DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
 | D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (#874) | off (#874) | on |
