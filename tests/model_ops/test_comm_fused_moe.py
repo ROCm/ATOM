@@ -1497,3 +1497,42 @@ def test_online_quant_method_class_follows_the_online_switch(
 
     cls = moe_ops.FusedMoE._online_quant_method_cls(experts)
     assert (cls and cls.__name__) == expected
+
+
+@pytest.mark.parametrize(
+    "scoring_func,grouped,want",
+    [
+        ("sigmoid", False, ["router_topk_gating"]),
+        ("sqrtsoftplus", False, ["router_topk_gating"]),
+        ("softmax", False, ["router_gemm", "fused_topk"]),
+        ("sigmoid", True, ["router_gemm", "grouped_topk"]),
+    ],
+)
+def test_a_router_weight_scores_through_aiters_router_topk(
+    monkeypatch, atom_modules, scoring_func, grouped, want
+):
+    """Rows scored by a router weight: a `topk_gating` routing runs aiter's
+    router GEMM + top-k entry; any other takes the GEMM's logits first."""
+    moe, calls = atom_modules.moe, []
+
+    def record(name, out=None):
+        return lambda *a, **k: calls.append(name) or out
+
+    monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda rows: None)
+    monkeypatch.setattr(moe, "router_gemm", record("router_gemm"))
+    for name in ("router_topk_gating", "topk_gating"):
+        monkeypatch.setattr(moe, name, record(name))
+    for name in ("fused_topk", "grouped_topk"):
+        monkeypatch.setattr(moe, name, record(name, (None, None)))
+    moe.FusedMoE.select_experts(
+        hidden_states=torch.zeros(4, 8),
+        router_logits=None,
+        router_weight=torch.zeros(16, 8),
+        top_k=2,
+        use_grouped_topk=grouped,
+        renormalize=True,
+        topk_group=1,
+        num_expert_group=1,
+        scoring_func=scoring_func,
+    )
+    assert calls == want
