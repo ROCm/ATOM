@@ -4682,8 +4682,8 @@ def _start_frontend_workers(args) -> None:
     hub.start()
     _frontend_hub = hub
     _metrics_exporter.attach_frontend_board(hub.stats)
-    engine.core_mgr._flush_stream_batch_fn = _flush_local_and_hub(
-        engine.core_mgr._flush_stream_batch_fn, hub
+    engine.core_mgr._flush_stream_batch_fn = chain_flush(
+        engine.core_mgr._flush_stream_batch_fn, hub.flush
     )
     ctx = multiprocessing.get_context("spawn")
     processes = []
@@ -4718,17 +4718,17 @@ def _start_frontend_workers(args) -> None:
     )
 
 
-def _flush_local_and_hub(local_flush, hub):
-    """The engine output thread's per-step flush with a hub: this process's
-    own streams, then each worker's batch. The hub's flush runs even if the
-    local one fails, or every worker's clients would stall."""
+def chain_flush(first, then):
+    """The engine output thread's per-step flush run as `first`, then `then`:
+    with a hub, this process's own streams, then each worker's batch. `then`
+    runs even if `first` fails, or the streams it serves would stall."""
 
     def flush():
         try:
-            if local_flush is not None:
-                local_flush()
+            if first is not None:
+                first()
         finally:
-            hub.flush()
+            then()
 
     return flush
 
