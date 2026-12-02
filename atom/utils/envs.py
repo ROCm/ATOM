@@ -321,9 +321,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pressure) and a smaller value toward prompt-token balance (prefill
     # pressure). See engine_core_mgr.CoreManager._select_dp_rank_locked.
     # Also the per-request term of session-affinity placement and of the
-    # `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a
-    # loading Mooncake Store, and P/D engines); the `share_cache` lockstep rule
-    # (`LockstepCostPlacement`, loading Mooncake Store) does not read it.
+    # `share_cache` backlog rule (`SharedWorkPlacement`, the default); the
+    # opt-in `share_cache` lockstep rule (`LockstepCostPlacement`,
+    # --dp-share-cache-lockstep) does not read it.
     "ATOM_DP_LB_REQ_EQUIV": lambda: int(os.getenv("ATOM_DP_LB_REQ_EQUIV", "512")),
     # Per-rank cap on in-flight load-balanced requests. 0 sprays the whole
     # offline batch up front. >0 holds the rest and refills a rank only as it
