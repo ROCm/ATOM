@@ -82,8 +82,6 @@ impl VllmMoriioWriteAdapter {
             "remote_engine_id": format!("{}:{}", pool.hosts[0], pool.handshake_port),
             "remote_block_ids": Value::Null,
             "remote_host": pool.hosts[0],
-            // Pod-indexed hosts; vLLM picks hosts[rank / remote_dp_size_local].
-            "remote_hosts": pool.hosts,
             "remote_handshake_port": pool.handshake_port,
             "remote_notify_port": pool.notify_port,
             "remote_tp_size": pool.tp_size,
@@ -97,6 +95,14 @@ impl VllmMoriioWriteAdapter {
             // suppress notifies from every other D rank. Leadership decides.
             "remote_dp_rank_override": false,
         });
+        if pool.explicit_pods {
+            // Pod-indexed hosts; vLLM picks hosts[rank / remote_dp_size_local].
+            // Sending them disables vLLM's serve-config `remote_hosts` fallback
+            // (`fill_remote_pod_from_config`), so a legacy single entry leaves
+            // them out: it cannot tell a one-node pool from one whose other
+            // nodes it does not list, and the serve config may.
+            metadata["remote_hosts"] = json!(pool.hosts);
+        }
         if !producer {
             metadata["is_request_leader"] = true.into();
         }
@@ -251,7 +257,9 @@ mod tests {
         adapter.inject_prefill_fields(&mut p, &ctx).unwrap();
         adapter.inject_decode_fields(&mut d, &ctx).unwrap();
         assert_eq!(p["kv_transfer_params"]["remote_host"], "d");
-        assert_eq!(p["kv_transfer_params"]["remote_hosts"], json!(["d"]));
+        // Legacy single entries leave the pods to the worker's serve config.
+        assert!(p["kv_transfer_params"].get("remote_hosts").is_none());
+        assert!(d["kv_transfer_params"].get("remote_hosts").is_none());
         assert_eq!(p["kv_transfer_params"]["remote_dp_size"], 4);
         assert_eq!(p["kv_transfer_params"]["remote_dp_size_local"], 4);
         assert!(p["kv_transfer_params"].get("is_request_leader").is_none());
