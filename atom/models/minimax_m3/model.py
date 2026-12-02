@@ -330,9 +330,11 @@ def _defer_splitk_reduce(linear: nn.Module, consumer_claims: bool) -> None:
 
 def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
     """Whether ``attn`` (a MiniMaxM3SparseAttention) may route its MXFP8 QKV input
-    into rope_cache's fused chain (ATOM_M3_FUSED_QKV_CHAIN): the M3 TP4 head
-    shape on gfx1250, a layer that runs the indexer, no sequence parallelism and
-    no plugin bridge. The per-call conditions are rope_cache's."""
+    into rope_cache's fused chain (ATOM_M3_FUSED_QKV_CHAIN): a rank head shape
+    (q, kv and index-q heads, hidden size) aiter's chain serves on gfx1250 -- TP4,
+    or TP1 under DP attention where aiter has rows for it -- a layer that runs the
+    indexer, no sequence parallelism and no plugin bridge. The per-call conditions
+    (the token count among them) are rope_cache's."""
     if not envs.ATOM_M3_FUSED_QKV_CHAIN or attn.skip_index_topk:
         return False
     from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import mxfp8_qkv_chain_supported
@@ -351,6 +353,7 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
             attn.head_dim,
             attn.rotary_emb.rotary_dim,
             attn.hidden_size,
+            num_index_heads=attn.num_idx_heads,
         )
         and isinstance(getattr(attn.attn, "impl", None), SparseMHAPagedAttentionImpl)
         # sp_attention_fp8 (per-token FP8 o_proj input) has no q_scale to carry
