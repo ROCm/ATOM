@@ -22,10 +22,17 @@ def m():
             attention_mha=load("atom.model_ops.attention_mha"),
             model=load("atom.models.minimax_m3.model"),
             export=load("atom.model_loader.weight_cache.export"),
+            aiter_attention=load("atom.model_ops.attentions.aiter_attention"),
         )
 
 
 ELIGIBLE = (16, 1, 1, 64, "nvfp4", "nvfp4", False, False)
+
+
+@pytest.fixture(autouse=True)
+def _rot(monkeypatch, m):
+    # aiter's chain rotary dim (its ROT; a stand-in on the CPU job)
+    monkeypatch.setattr(m.qkv_chain, "ROT", 64)
 
 
 @pytest.mark.parametrize(
@@ -87,11 +94,12 @@ def test_takes_chain_per_step_flag_token_graph_and_rows(
         attn_metadata=SimpleNamespace(sparse_attention_metadata=md), tr_graph=tr_graph
     )
     asked = []
-    monkeypatch.setattr(qc, "get_forward_context", lambda: fctx)
+    monkeypatch.setattr(m.sparse_attn, "get_forward_context", lambda: fctx)
     monkeypatch.setattr(qc, "chain_supported", lambda r: asked.append(r) or supported)
     assert bool(qc.takes_chain(77)) is want
-    if md_chain and tr_graph is None:
-        assert asked == [77]  # gated on aiter's own row window, for this m
+    # the per-step flag is read first: a step that cannot take the chain never
+    # reaches the row check
+    assert asked == ([77] if md_chain and tr_graph is None else [])
 
 
 def test_the_step_flag_defaults_off_and_decode_metadata_carries_it(monkeypatch, m):
@@ -153,8 +161,8 @@ def _layer(m, chain=True):
 def test_qkv_front_on_a_chain_step_parks_codes_and_skips_the_linear(monkeypatch, m):
     layer = _layer(m)
     codes, scales = torch.zeros(5, 8), torch.zeros(5, 1)
-    monkeypatch.setattr(m.qkv_chain, "takes_chain", lambda rows: rows == 5)
-    monkeypatch.setattr(m.qkv_chain, "quant_activation", lambda x: (codes, scales))
+    layer._takes_chain = lambda rows: rows == 5
+    layer._quant_activation = lambda x: (codes, scales)
     out = layer.qkv_front(torch.zeros(5, 8))
     assert out.shape == (5, 16)
     assert layer.qkv_proj.calls == []
@@ -166,18 +174,23 @@ def test_qkv_front_on_a_chain_step_parks_codes_and_skips_the_linear(monkeypatch,
 
 def test_qkv_front_off_a_chain_step_runs_the_linear(monkeypatch, m):
     layer = _layer(m)
-    monkeypatch.setattr(m.qkv_chain, "takes_chain", lambda rows: False)
+    layer._takes_chain = lambda rows: False
     x = torch.zeros(3, 8)
     assert torch.equal(layer.qkv_front(x), torch.ones(3, 16))
     assert len(layer.qkv_proj.calls) == 1 and layer.attn.impl.parked == []
 
 
 @pytest.mark.parametrize(
-    "chain, x_scale, via_op",
-    [(True, None, True), (False, None, False), (True, torch.ones(1), False)],
+    "step, chain, x_scale, via_op",
+    [
+        (True, True, None, True),
+        (False, True, None, False),  # a step that cannot take it: no op
+        (True, False, None, False),
+        (True, True, torch.ones(1), False),
+    ],
 )
 def test_forward_routes_a_chain_layer_through_the_m3_op(
-    monkeypatch, m, chain, x_scale, via_op
+    monkeypatch, m, step, chain, x_scale, via_op
 ):
     layer = _layer(m, chain)
     seen = []
@@ -189,7 +202,7 @@ def test_forward_routes_a_chain_layer_through_the_m3_op(
     monkeypatch.setattr(m.model, "minimax_m3_qkv_front", op)
     layer.attn = lambda q, k, v, positions, qkv: q
     layer.o_proj = lambda x: x
-    layer.forward(torch.zeros(2), torch.zeros(2, 8), x_scale)
+    layer.forward(torch.zeros(2), torch.zeros(2, 8), x_scale, qkv_chain=step)
     assert seen == (["L.self_attn"] if via_op else [])
     assert len(layer.qkv_proj.calls) == (0 if via_op else 1)
 
@@ -224,6 +237,145 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     layer.post_load()
     assert layer.qkv_chain is want
     assert warmed == ([(layer.qkv_proj.weight, "chain-scale")] if want else [])
+    if want:  # bound once, not imported per call
+        assert layer._takes_chain is m.qkv_chain.takes_chain
+        assert layer._quant_activation is m.qkv_chain.quant_activation
+
+
+def _m3_model(m, rows=None):
+    model = object.__new__(m.model.MiniMaxM3Model)
+    torch.nn.Module.__init__(model)
+    model._qkv_chain_rows = rows
+    return model
+
+
+@pytest.mark.parametrize(
+    "rows_fn, compiling, flag, rows_ok, want",
+    [
+        (False, False, True, True, False),  # no chain layer: nothing is read
+        (True, True, False, False, True),  # compiling: the op decides per step
+        (True, False, True, True, True),
+        (True, False, False, True, False),  # prefill / token graph
+        (True, False, True, False, False),  # rows aiter does not serve
+    ],
+)
+def test_the_model_decides_the_chain_once_per_step(
+    monkeypatch, m, rows_fn, compiling, flag, rows_ok, want
+):
+    reads = []
+    monkeypatch.setattr(m.model, "qkv_chain_step", lambda: reads.append(1) or flag)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    model = _m3_model(m, (lambda r: rows_ok) if rows_fn else None)
+    assert model._qkv_chain_step(7) is want
+    assert len(reads) == (1 if rows_fn and not compiling else 0)
+
+
+def test_the_model_forward_hands_one_decision_to_every_layer(monkeypatch, m):
+    model = _m3_model(m)
+    seen, decided = [], []
+    monkeypatch.setattr(
+        type(model), "_qkv_chain_step", lambda self, rows: decided.append(rows) or True
+    )
+    monkeypatch.setattr(
+        m.model,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+    )
+
+    def layer(positions, h, residual, qkv_chain=False, capture_aux=False):
+        seen.append(qkv_chain)
+        return h, residual
+
+    model.start_layer, model.end_layer = 0, 3
+    model.layers = [layer, layer, layer]
+    model.aux_hidden_state_layers = ()
+    model.norm = None
+    model.get_input_embeddings = lambda ids: torch.zeros(ids.shape[0], 4)
+    m.model.MiniMaxM3Model.forward(model, torch.zeros(5, dtype=torch.long), None)
+    assert decided == [5] and seen == [True, True, True]
+
+
+def test_the_decoder_layer_hands_the_decision_to_its_attention(monkeypatch, m):
+    layer = object.__new__(m.model.MiniMaxM3DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    got = {}
+
+    def attn(**kw):
+        got.update(kw)
+        return kw["hidden_states"]
+
+    layer.self_attn = attn
+    attn.qkv_proj = None
+    layer.is_moe_layer = True
+    layer.block_sparse_moe = lambda h: h
+    layer.input_layernorm = lambda h: h
+    layer.post_attention_layernorm = None
+    monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
+    monkeypatch.setattr(
+        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+    )
+    layer.forward(torch.zeros(2), torch.zeros(2, 4), None, qkv_chain=True)
+    assert got["qkv_chain"] is True
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+def test_the_model_binds_the_row_window_only_with_a_chain_layer(
+    monkeypatch, m, eligible
+):
+    model = _m3_model(m, rows="stale")
+    model.start_layer, model.end_layer = 0, 2
+    model.layers = [
+        SimpleNamespace(self_attn=SimpleNamespace(qkv_chain_eligible=False)),
+        SimpleNamespace(self_attn=SimpleNamespace(qkv_chain_eligible=eligible)),
+    ]
+    m.model.MiniMaxM3Model.post_load(model)
+    assert model._qkv_chain_rows is (m.qkv_chain.chain_supported if eligible else None)
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_a_drafter_warmup_mid_step_builds_metadata_without_the_chain(
+    monkeypatch, m, dummy
+):
+    """prepare_mtp_decode: a warmup's attention is skipped (forward_impl returns
+    early on a dummy run), so its metadata must not let a layer park codes."""
+    aa = m.aiter_attention
+    built = {}
+
+    class _Launch:
+        def __getitem__(self, grid):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr(aa, "_mtp_prepare_decode_metadata_kernel", _Launch())
+    monkeypatch.setattr(
+        aa, "make_sparse_decode_metadata", lambda **kw: built.update(kw) or "md"
+    )
+    monkeypatch.setattr(
+        aa,
+        "get_forward_context",
+        lambda: SimpleNamespace(context=SimpleNamespace(is_dummy_run=dummy)),
+    )
+    gpu = lambda t: SimpleNamespace(gpu=t)
+    builder = object.__new__(aa.AiterAttentionMetadataBuilder)
+    builder.model_runner = SimpleNamespace(
+        forward_vars={
+            "slot_mapping": gpu(torch.zeros(4, dtype=torch.int64)),
+            "block_tables": gpu(torch.zeros((4, 2), dtype=torch.int32)),
+            "context_lens": gpu(torch.ones(4, dtype=torch.int32)),
+        },
+        block_size=128,
+    )
+    builder._has_sparse_attention = True
+    builder._get_sparse_attention_block_tables = lambda *a: None
+    builder._num_idx_heads = 1
+    builder._n_valid_column_per_row_buffer = lambda *a: None
+    builder._index_scorers = {}
+    builder.refresh_flydsl_plan = lambda lens: None
+    out = builder.prepare_mtp_decode(4, 1, 8, torch.zeros(4, dtype=torch.int64))
+    assert out["sparse_attention_metadata"] == "md"
+    assert built["qkv_chain"] is (not dummy)
 
 
 def test_run_post_load_hooks_calls_every_module_hook(m):

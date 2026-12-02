@@ -30,6 +30,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
 # cache is allocated with physical page size 16 (the ASM kernel page), and each
@@ -112,6 +113,16 @@ class MiniMaxM3SparseMetadata:
     """This step's chain-eligible sparse layers may run the QKV front chain
     (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
     that is not a drafter's warmup pass, False on prefill."""
+
+
+def qkv_chain_step() -> bool:
+    """This forward may take the QKV chain: its sparse metadata's per-step flag
+    (`MiniMaxM3SparseMetadata.qkv_chain`, decode) and no token graph recording or
+    replaying (a replay re-runs the captured quantizer but not the hand-off to the
+    attention, an eager region). Set after the metadata is built, so read here."""
+    fctx = get_forward_context()
+    md = getattr(fctx.attn_metadata, "sparse_attention_metadata", None)
+    return md is not None and md.qkv_chain and fctx.tr_graph is None
 
 
 class QkvChainCodes(NamedTuple):

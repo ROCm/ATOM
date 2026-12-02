@@ -21,6 +21,7 @@ import torch
 from aiter import dtypes
 from aiter.ops.flydsl.kernels.qkv_chain import (
     COOP_ROWS,
+    ROT,
     SPLIT_ROWS,
     K,
     N,
@@ -30,7 +31,7 @@ from aiter.ops.flydsl.kernels.qkv_chain import (
 from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_scale_a16w4
 
-from atom.utils.forward_context import get_forward_context
+from atom.model_ops.minimax_m3.sparse_attn import qkv_chain_step
 
 __all__ = [
     "chain_supported",
@@ -56,7 +57,7 @@ def layer_ok(
 ) -> bool:
     """Static (init-time) eligibility of a sparse attention layer: the kernel's TP4 head layout and NVFP4 caches."""
     return (
-        (num_heads, num_kv_heads, num_idx_heads, rotary_dim) == (16, 1, 1, 64)
+        (num_heads, num_kv_heads, num_idx_heads, rotary_dim) == (16, 1, 1, ROT)
         and kv_dtype == "nvfp4"
         and index_dtype == "nvfp4"
         and not skip_index_topk
@@ -80,14 +81,9 @@ def linear_ok(linear) -> bool:
 
 
 def takes_chain(m: int) -> bool:
-    """This forward's ``m``-row qkv front takes the chain: the step's sparse metadata allows it (decode, set once per
-    step at build) and no token graph is recording or replaying (a replay re-runs the captured quantizer but not the
-    hand-off to the attention, an eager region), and aiter serves ``m`` rows."""
-    fctx = get_forward_context()
-    md = getattr(fctx.attn_metadata, "sparse_attention_metadata", None)
-    return (
-        md is not None and md.qkv_chain and fctx.tr_graph is None and chain_supported(m)
-    )
+    """This forward's ``m``-row qkv front takes the chain: the step allows it (`qkv_chain_step`, read first, so a
+    step that does not costs one flag read) and aiter serves ``m`` rows."""
+    return qkv_chain_step() and chain_supported(m)
 
 
 def quant_activation(x2: torch.Tensor):

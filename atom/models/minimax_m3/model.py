@@ -45,6 +45,7 @@ from atom.model_ops.linear import (
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
+    qkv_chain_step,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.swiglu_oai import swiglu_oai_split
@@ -454,6 +455,7 @@ class MiniMaxM3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
+        qkv_chain: bool = False,  # no QKV chain on a dense layer
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -683,6 +685,10 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.qkv_proj.weight_scale.data
         )
         qkv_chain.warm(weight, self.qkv_chain_scale)
+        # bound once here: no import on the per-layer path (the module imports
+        # FlyDSL, which a deployment without an NVFP4 cache must not need)
+        self._takes_chain = qkv_chain.takes_chain
+        self._quant_activation = qkv_chain.quant_activation
         self.qkv_chain = True
 
     def qkv_front(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -690,11 +696,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         that takes the chain it only quantizes the activation and parks the codes on
         this layer's attention impl, whose rope_cache runs the chain; the returned
         qkv is then not computed (nothing reads it). Otherwise the qkv linear."""
-        from atom.model_ops.minimax_m3 import qkv_chain
-
         m = hidden_states.shape[0]
-        if qkv_chain.takes_chain(m):
-            codes, scales = qkv_chain.quant_activation(hidden_states)
+        if self._takes_chain(m):
+            codes, scales = self._quant_activation(hidden_states)
             self.attn.impl.park_qkv_chain_codes(
                 QkvChainCodes(codes, scales, self.qkv_proj.weight, self.qkv_chain_scale)
             )
@@ -706,10 +710,13 @@ class MiniMaxM3SparseAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
+        qkv_chain: bool = False,
     ) -> torch.Tensor:
+        """``qkv_chain``: this step may take the QKV chain (`MiniMaxM3Model.forward`
+        decides once per step; always True while compiling, the op then decides)."""
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        if self.qkv_chain and hidden_states_scale is None:
+        if qkv_chain and self.qkv_chain and hidden_states_scale is None:
             qkv = minimax_m3_qkv_front(hidden_states, self.qkv_front_name)
         else:
             qkv = self.qkv_proj(hidden_states, x_scale=hidden_states_scale)
@@ -784,6 +791,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         capture_aux: bool = False,
+        qkv_chain: bool = False,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -820,6 +828,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             hidden_states_scale=hidden_states_scale,
+            qkv_chain=qkv_chain,
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         if fuse_post_attention_ar_rmsnorm_quant:
@@ -899,6 +908,10 @@ class MiniMaxM3Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
+        # aiter's chain row predicate, bound by `post_load` when a layer can take the
+        # QKV chain; None leaves every step on the qkv linear at no per-layer cost
+        self._qkv_chain_rows = None
+
         # Eagle3 aux hidden-state capture layer ids. Empty unless an Eagle3 drafter
         # registers them via MiniMaxM3SparseForCausalLM.set_aux_hidden_state_layers.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
@@ -909,6 +922,31 @@ class MiniMaxM3Model(nn.Module):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def post_load(self) -> None:
+        """Bind aiter's chain row predicate when some layer can take the QKV chain
+        (`run_post_load_hooks`, before the layers' own hooks)."""
+        self._qkv_chain_rows = None
+        if any(
+            getattr(self.layers[i].self_attn, "qkv_chain_eligible", False)
+            for i in range(self.start_layer, self.end_layer)
+        ):
+            from atom.model_ops.minimax_m3 import qkv_chain
+
+            self._qkv_chain_rows = qkv_chain.chain_supported
+
+    def _qkv_chain_step(self, rows: int) -> bool:
+        """Once per step: may this forward's chain layers take the QKV chain. While
+        compiling, always (the graph serves every step; the op decides at run time);
+        eagerly, the step's sparse-metadata flag and aiter's row window, so a step
+        that cannot take it (prefill, > 128 rows, a token graph) never reaches the op.
+        """
+        chain_rows = self._qkv_chain_rows
+        if chain_rows is None:
+            return False
+        if torch.compiler.is_compiling():
+            return True
+        return qkv_chain_step() and chain_rows(rows)
 
     def forward(
         self,
@@ -930,15 +968,20 @@ class MiniMaxM3Model(nn.Module):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states: list[torch.Tensor] = []
+        qkv_chain = self._qkv_chain_step(hidden_states.shape[0])
         for idx in range(self.start_layer, self.end_layer):
             if idx in self.aux_hidden_state_layers:
                 hidden_states, residual, aux_hidden_state = self.layers[idx](
-                    positions, hidden_states, residual, capture_aux=True
+                    positions,
+                    hidden_states,
+                    residual,
+                    capture_aux=True,
+                    qkv_chain=qkv_chain,
                 )
                 aux_hidden_states.append(aux_hidden_state)
             else:
                 hidden_states, residual = self.layers[idx](
-                    positions, hidden_states, residual
+                    positions, hidden_states, residual, qkv_chain=qkv_chain
                 )
 
         if not get_pp_group().is_last_rank:
