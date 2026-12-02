@@ -47,7 +47,23 @@ def _moe(**overrides):
     return moe
 
 
-_KERNELS = SimpleNamespace(max_rows=512)
+class _Kernels:
+    """``K2DpKernels``' interface without its builds: the policy's group rows
+    stand in for the launches."""
+
+    forced = None
+
+    def front_for(self, rows):
+        return k2_dp.width_plan(rows)[0]
+
+    def up_for(self, rows):
+        return k2_dp.width_plan(rows)[1]
+
+    def describe(self):
+        return "stub"
+
+
+_KERNELS = _Kernels()
 
 
 @pytest.fixture
@@ -118,17 +134,42 @@ def test_steps_served():
     rows = torch.zeros(160, k2_dp.HIDDEN, dtype=torch.bfloat16)
     assert layer.serves(rows)
     assert layer.serves(rows[:1])
-    assert layer.serves(torch.zeros(512, k2_dp.HIDDEN, dtype=torch.bfloat16))
-    assert not layer.serves(torch.zeros(513, k2_dp.HIDDEN, dtype=torch.bfloat16))
+    assert layer.serves(rows[:100])
+    # past the policy's widest step, production serves
+    assert not layer.serves(torch.zeros(161, k2_dp.HIDDEN, dtype=torch.bfloat16))
     assert not layer.serves(rows[:0])
     assert not layer.serves(rows.float())
     assert not layer.serves(rows[:, ::2])
     assert not layer.serves(torch.zeros(160, k2_dp.LATENT, dtype=torch.bfloat16))
     normed = torch.zeros(160, k2_dp.LATENT, dtype=torch.bfloat16)
     assert layer.serves_up(normed)
+    assert not layer.serves_up(normed[:100])  # production's M = 128 kernel wins
     assert not layer.serves_up((normed, normed[:, :1]))  # a quant-folding norm's pair
     assert not layer.serves_up(rows)
-    assert layer.serves_rows(512) and not layer.serves_rows(0)
+    assert layer.serves_up_rows(160) and layer.serves_up_rows(64)
+    assert not layer.serves_up_rows(0) and not layer.serves_up_rows(100)
+    assert not layer.serves_up_rows(1)
+    assert not layer.serves_up_rows(161)
+
+
+def test_width_policy():
+    widest = [entry[0] for entry in k2_dp.WIDTH_POLICY]
+    assert widest == sorted(widest) and widest[-1] <= k2_dp.MAX_ROWS
+    for _, front, up in k2_dp.WIDTH_POLICY:
+        for size in (front, up):
+            assert size is None or size in k2_dp.GROUP_ROWS_CHOICES
+    plan = k2_dp.width_plan
+    assert plan(0) == (None, None) and plan(-8) == (None, None)
+    assert plan(1) == plan(32) == (64, None)
+    assert plan(33) == plan(64) == (64, 64)
+    assert plan(65) == plan(80) == (80, 80)
+    assert plan(81) == plan(128) == (64, None)
+    # c192's widths: two 80-row groups
+    assert plan(129) == plan(144) == plan(160) == (80, 80)
+    assert plan(161) == plan(512) == (None, None)
+    # a forced build serves every step the buffers take
+    assert plan(1, 64) == plan(512, 64) == (64, 64)
+    assert plan(160, 80) == (80, 80) and plan(513, 80) == (None, None)
 
 
 def test_install_binds_every_moe_layer(switched_on, monkeypatch):
@@ -215,7 +256,7 @@ def test_block_front_takes_k2_dp_where_it_serves():
 def test_block_norm_up_falls_back_per_call():
     block_cls = _block_methods()
     layer = SimpleNamespace(
-        serves_rows=lambda rows: rows <= 512,
+        serves_up_rows=lambda rows: rows <= 512,
         serves_up=lambda normed: isinstance(normed, torch.Tensor),
         up=_Recorder("k2dp_up"),
     )
@@ -248,7 +289,8 @@ def test_kernel_layout_covers_every_weight_row():
     assert stages.LATENT_PAIRS * pair_rows == k2_dp.LATENT
     assert stages.UP_CTAS * pair_rows == k2_dp.HIDDEN
     assert stages.FRONT_CTAS <= 256 and stages.UP_CTAS <= 256
-    assert stages.MAX_ROWS == 512
+    assert stages.MAX_ROWS == k2_dp.MAX_ROWS == 512
+    assert stages.GROUP_ROWS_CHOICES == k2_dp.GROUP_ROWS_CHOICES
 
 
 # --------------------------------------------------------------- K1-DP gate

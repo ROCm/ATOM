@@ -6,12 +6,18 @@ launches (``kernels.stages.k2_dp_gfx1250``), inside the production MoE layer.
 
 K3's decode instance D runs DP attention and EP MoE (MegaMoE): every rank holds
 the whole router and both latent projections and multiplies its own rows. The
-production path does that with three BF16 GEMMs that gfx1250 has no tuned
-kernel for; here the router and the latent down-projection are one launch over
-one read of the MLP-side AttnRes output, and the latent up-projection another.
-Everything else in the layer -- top-k, MegaMoE's dispatch / experts / combine,
-the routed norm, the shared experts on their side stream -- stays the
-production path's, and so do the tensors handed between them.
+production path does that with three BF16 GEMMs; here the router and the latent
+down-projection are one launch over one read of the MLP-side AttnRes output,
+and the latent up-projection another. Everything else in the layer -- top-k,
+MegaMoE's dispatch / experts / combine, the routed norm, the shared experts on
+their side stream -- stays the production path's, and so do the tensors handed
+between them.
+
+Which launch serves a step depends on its width (``WIDTH_POLICY``): the
+launches walk a step's rows in groups of 64 or 80, so they win where one or two
+groups hold the step and production's kernels are weak, and lose where
+production has a kernel tuned for the width (aiter's K3 tables are tuned at M
+64, 128 and 256: a 136-row step runs the 256-row kernel).
 
 The KDA layers' gate (K1-DP's first step): a ReplaySSM verify runs ``f_b_proj``
 inside the fused conv + ReplaySSM kernel (aiter's ``kda_replayssm_conv``, which
@@ -22,8 +28,9 @@ every FP8 value times its power-of-two E8M0 scale is a bf16 value, exactly.
 Opt-in (``ATOM_KIMI_MONO_DP=1``; ``ATOM_KIMI_MONO_DP_PARTS`` picks ``k2`` and
 ``gate``, both by default). ``install_k2_dp`` binds every layer's weights once,
 after the model loads; a layer it cannot bind, a deployment it does not serve,
-or a step wider than ``MAX_ROWS`` keeps the production path. Everything here
-is rank-local (no collective), so a rank's choice commits no peer.
+or a step width the policy leaves to production keeps the production path.
+Everything here is rank-local (no collective), so a rank's choice commits no
+peer.
 """
 
 from __future__ import annotations
@@ -39,6 +46,38 @@ logger = logging.getLogger("atom")
 HIDDEN = 7168
 LATENT = 3584
 EXPERTS = 896
+# The kernels' (``kernels.stages.k2_dp_gfx1250``, which needs FlyDSL): the
+# widest step their buffers take and the group rows they build for.
+MAX_ROWS = 512
+GROUP_ROWS_CHOICES = (64, 80)
+
+# The K2-DP build (its group rows) that serves each step width, else None for
+# production: (widest step, the front's, the up's). Steps past the last entry
+# keep production. Measured on gfx1250 (256 CUs, rocm/fw-bringup
+# gfx1250-atom-k3-20261126) with tools/kimi_k3_k2_dp_bench.py, 8 layers cycled,
+# against production's tgemm.mm on aiter's K3 tables (speed-ups over it):
+WIDTH_POLICY = (
+    (32, 64, None),  # front 1.23-1.60x; up: production's small-M kernels win
+    (64, 64, 64),  # front 1.59-1.92x, up 1.19-1.42x
+    (80, 80, 80),  # front 1.70-1.74x, up 1.30-1.32x
+    (128, 64, None),  # front 1.04-1.15x; up: production's M = 128 kernel wins
+    (160, 80, 80),  # c192's widths: front 1.29-1.35x, up 1.08-1.10x
+)
+
+
+def width_plan(rows: int, forced: int | None = None) -> tuple[int | None, int | None]:
+    """``(front, up)``: the group rows of the K2-DP build serving a ``rows``-row
+    step's front and up launches, None where production serves it. ``forced``
+    (``ATOM_KIMI_MONO_DP_GROUP_ROWS``) serves every width up to the buffers'
+    with that one build, for A/B runs."""
+    if rows <= 0:
+        return None, None
+    if forced is not None:
+        return (forced, forced) if rows <= MAX_ROWS else (None, None)
+    for widest, front, up in WIDTH_POLICY:
+        if rows <= widest:
+            return front, up
+    return None, None
 
 
 class K2DpUnsupported(Exception):
@@ -95,7 +134,7 @@ def _plain_bf16(module, name: str, shape: tuple[int, int]) -> torch.Tensor:
 
 class K2DpLayer:
     """One MoE layer's K2-DP: its weights, as the kernels read them, and the two
-    launches. The MoE block asks ``serves`` / ``serves_rows`` / ``serves_up``
+    launches. The MoE block asks ``serves`` / ``serves_up_rows`` / ``serves_up``
     per call and keeps its production modules for whatever is not served
     (``KimiSparseMoeBlock.k2_dp_front`` / ``k2_dp_norm_up``)."""
 
@@ -122,17 +161,17 @@ class K2DpLayer:
         self.kernels = kernels
         self.device = self.w_router.device
 
-    def serves_rows(self, rows: int) -> bool:
-        return 0 < rows <= self.kernels.max_rows
+    def serves_up_rows(self, rows: int) -> bool:
+        """Whether a ``rows``-row step's up-projection is K2-DP's."""
+        return self.kernels.up_for(rows) is not None
 
     def _reads(self, x, width: int) -> bool:
         """Whether a launch reads ``x`` as it is: contiguous bf16 rows of
-        ``width`` on this rank's device, as many as the buffers hold."""
+        ``width`` on this rank's device."""
         return (
             isinstance(x, torch.Tensor)
             and x.dim() == 2
             and x.shape[1] == width
-            and self.serves_rows(x.shape[0])
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
             and x.device == self.device
@@ -140,12 +179,12 @@ class K2DpLayer:
 
     def serves(self, x) -> bool:
         """Whether the front launch takes this MLP-side AttnRes output."""
-        return self._reads(x, HIDDEN)
+        return self._reads(x, HIDDEN) and self.kernels.front_for(x.shape[0]) is not None
 
     def serves_up(self, normed) -> bool:
         """Whether the up launch takes this routed-norm output (a quant-folding
         norm hands back a tuple, which it does not)."""
-        return self._reads(normed, LATENT)
+        return self._reads(normed, LATENT) and self.serves_up_rows(normed.shape[0])
 
     def front(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``(gate(x), routed_expert_down_proj(x))``, bf16 ``[rows, 896]`` and
@@ -153,7 +192,7 @@ class K2DpLayer:
         rows = x.shape[0]
         logits = x.new_empty(rows, EXPERTS)
         latent = x.new_empty(rows, LATENT)
-        self.kernels.front.launcher(
+        self.kernels.front_for(rows).launcher(
             x.data_ptr(),
             self.w_router.data_ptr(),
             self.w_down.data_ptr(),
@@ -169,7 +208,7 @@ class K2DpLayer:
         launch."""
         rows = normed.shape[0]
         out = normed.new_empty(rows, HIDDEN)
-        self.kernels.up.launcher(
+        self.kernels.up_for(rows).launcher(
             normed.data_ptr(),
             self.w_up.data_ptr(),
             out.data_ptr(),
@@ -273,23 +312,55 @@ def install_k1_dp_gate(model) -> int:
 
 
 class K2DpKernels:
-    """The two launches every layer shares (one build each: the step's rows are
-    an argument), compiled once at install."""
+    """The launches every layer shares, compiled once at install: a front and
+    an up build for each group size ``width_plan`` uses (the step's rows are
+    an argument). ``group_rows`` (else ``ATOM_KIMI_MONO_DP_GROUP_ROWS``, 0 for
+    the width policy) forces one build for every width."""
 
     def __init__(self, group_rows: int | None = None) -> None:
         from atom.models.kimi_k3.mono.kernels.stages import k2_dp_gfx1250 as k2dp
         from atom.mono.runtime.compile import compile_kernels, launcher_resources
 
-        self.max_rows = k2dp.MAX_ROWS
-        self.front = k2dp.build_dp_front(group_rows)
-        self.up = k2dp.build_dp_up(group_rows)
-        compile_kernels(
-            [(self.front.launcher, self.front.abi), (self.up.launcher, self.up.abi)]
+        if group_rows is None:
+            group_rows = envs.ATOM_KIMI_MONO_DP_GROUP_ROWS or None
+        if group_rows is not None and group_rows not in GROUP_ROWS_CHOICES:
+            raise K2DpUnsupported(
+                f"group rows {group_rows}: not one of {GROUP_ROWS_CHOICES}"
+            )
+        self.forced = group_rows
+        sizes = (
+            {group_rows}
+            if group_rows is not None
+            else {size for _, *plan in WIDTH_POLICY for size in plan if size}
         )
-        for kernel in (self.front, self.up):
+        self.builds = {
+            size: (k2dp.build_dp_front(size), k2dp.build_dp_up(size))
+            for size in sorted(sizes)
+        }
+        kernels = [kernel for build in self.builds.values() for kernel in build]
+        compile_kernels([(kernel.launcher, kernel.abi) for kernel in kernels])
+        for kernel in kernels:
             for resource in launcher_resources(kernel.launcher):
                 if resource["scratch"] or resource["vgpr_spill"]:
                     raise K2DpUnsupported(f"{kernel.name} spills: {resource}")
+
+    def front_for(self, rows: int):
+        """The front build serving a ``rows``-row step, or None."""
+        size = width_plan(rows, self.forced)[0]
+        return None if size is None else self.builds[size][0]
+
+    def up_for(self, rows: int):
+        """The up build serving a ``rows``-row step, or None."""
+        size = width_plan(rows, self.forced)[1]
+        return None if size is None else self.builds[size][1]
+
+    def describe(self) -> str:
+        if self.forced is not None:
+            return f"{self.forced}-row groups at every step of <= {MAX_ROWS} rows"
+        return "per width: " + ", ".join(
+            f"<= {widest} rows front {front or 'prod'} up {up or 'prod'}"
+            for widest, front, up in WIDTH_POLICY
+        )
 
 
 def _moe_layers(model):
@@ -340,9 +411,9 @@ def install_k2_dp(model, atom_config) -> int:
                 "Kimi-K3 K2-DP: layer %d keeps the production path (%s)", index, error
             )
     logger.info(
-        "Kimi-K3 K2-DP armed on %d of %d MoE layers (rows <= %d a step)",
+        "Kimi-K3 K2-DP armed on %d of %d MoE layers (%s)",
         bound,
         len(layers),
-        kernels.max_rows,
+        kernels.describe(),
     )
     return bound
