@@ -420,6 +420,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 seq_id=submission.engine_id,
             ),
         )
+        submission.preprocessing = preprocessing
         try:
             seq = await asyncio.shield(preprocessing)
         except asyncio.CancelledError:  # the call ended: its seq goes once made

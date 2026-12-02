@@ -1597,6 +1597,38 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
     assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [7]]
 
 
+def test_admissions_cancelled_before_they_began_free_the_window(serve):
+    engine = FakeEngine([([5], "eos")])
+    servicer = serve(engine)
+    sessions = servicer.sessions
+    window = sessions.free[0]
+
+    async def client():  # its side ends right after the batch
+        yield pb.Frames(frames=_submit_batch((3, "a", [1]), (4, "b", [2])))
+
+    async def end_at_once():
+        call = servicer.Session(client(), SimpleNamespace())
+        async for _ in call:  # Ready, then the call ends
+            pass
+
+    asyncio.run(end_at_once())
+    assert engine.preprocessed == []  # both admissions were cancelled before they ran
+    assert window in sessions.free
+
+
+def test_an_aborted_waiting_submission_leaves_the_queue_at_once(serve, monkeypatch):
+    monkeypatch.setattr(grpc_session, "ADMISSIONS", 0)  # every submission waits
+    monkeypatch.setattr(grpc_session, "WAIT_LIMIT", 1)
+    session = serve(FakeEngine()).sessions.open()
+    for _ in range(3):  # a client that submits and aborts while no slot frees
+        assert session.submit(_submit(), 0.0) is None
+        session.abort([1])
+    assert not session.waiting  # no aborted prompt is held
+    assert session.submit(_submit(), 0.0) is None
+    busy = session.submit(replace(_submit(), seq_id=2), 0.0)
+    assert busy.code == v1.RejectedRequest.OVERLOADED  # WAIT_LIMIT still holds
+
+
 def test_an_unstarted_submission_admission_would_refuse_counts_no_prompt(
     serve, monkeypatch
 ):
@@ -1609,7 +1641,7 @@ def test_an_unstarted_submission_admission_would_refuse_counts_no_prompt(
     session.abort([two_prompts.seq_id])
     (done,) = _envelope(session.outbox.get_nowait()).completions.items
     assert (done.seq_id, done.num_prompt_tokens) == (1, 0)
-    assert session.live == {} and session.by_engine == {} and session.queued == 0
+    assert session.live == {} and session.by_engine == {} and not session.waiting
 
 
 def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(serve):

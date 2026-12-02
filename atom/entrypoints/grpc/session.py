@@ -11,6 +11,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from functools import partial
 
 from atom.entrypoints.grpc import frames
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
@@ -52,6 +53,7 @@ class Submission:
     engine_id: int
     state: State = State.WAITING
     aborted: bool = False  # an Abort read while it prepared, applied once it runs
+    preprocessing: asyncio.Future | None = None  # its preprocess, once begun
     seq: object = None  # its Sequence, once preprocessed
     first_token_time: float = 0.0
     cached_tokens: int = 0  # the engine's count, from its latest output
@@ -88,8 +90,7 @@ class Session:
         self.by_engine: dict[int, Submission] = (
             {}
         )  # each not ended; they hold the window
-        self.waiting: deque[Submission] = deque()  # an ended one is skipped
-        self.queued = 0  # the WAITING ones
+        self.waiting: deque[Submission] = deque()  # the WAITING ones, in order
         self.admissions: set[asyncio.Task] = set()
         # The step being delivered: each output with when the engine delivered it.
         self.pending: list[tuple[RequestOutput, float]] = []
@@ -113,12 +114,11 @@ class Session:
             reason = f"seq_id {client_id} is already in flight"
             return frames.Rejection(client_id, reason, frames.INVALID)
         full = len(self.admissions) >= ADMISSIONS
-        if full and self.queued >= WAIT_LIMIT:
+        if full and len(self.waiting) >= WAIT_LIMIT:
             return frames.Rejection(client_id, BUSY, v1.RejectedRequest.OVERLOADED)
         submission = self.enter(item, received)
         if full:
             self.waiting.append(submission)
-            self.queued += 1
         else:
             self._admit(submission)
         return None
@@ -134,16 +134,16 @@ class Session:
         submission.state = State.PREPARING
         admission = asyncio.create_task(self.sessions.admit(self, submission))
         self.admissions.add(admission)
-        admission.add_done_callback(self._admitted)
+        admission.add_done_callback(partial(self._admitted, submission))
 
-    def _admitted(self, admission: asyncio.Task) -> None:
+    def _admitted(self, submission: Submission, admission: asyncio.Task) -> None:
         self.admissions.discard(admission)
-        while self.waiting:
-            submission = self.waiting.popleft()
-            if submission.state is State.WAITING:
-                self.queued -= 1
-                self._admit(submission)
-                return
+        # Cancelled before it began: nothing of it ran. One cancelled in preprocess
+        # ends once its seq is made.
+        if submission.state is State.PREPARING and submission.preprocessing is None:
+            self._end(submission)
+        if self.waiting:
+            self._admit(self.waiting.popleft())
 
     def started(self, submission: Submission, aborting: bool = False) -> None:
         """The engine has `submission`, and is `aborting` it or not: unless it is, an
@@ -197,8 +197,11 @@ class Session:
                 submission.aborted = True
             else:
                 self.api.cleanup_stream(submission.engine_id, aborted=True)
-        if unstarted and self.open:
-            self.send(frames.encode_completions(unstarted))
+        if unstarted:  # their prompts go now, not when a slot frees
+            waiting = (s for s in self.waiting if s.state is State.WAITING)
+            self.waiting = deque(waiting)
+            if self.open:
+                self.send(frames.encode_completions(unstarted))
 
     def close(self) -> None:
         """The call has ended: every Submission not ended is aborted."""
@@ -277,8 +280,6 @@ class Session:
     def _end(self, submission: Submission) -> None:
         if submission.state is State.ENDED:
             return
-        if submission.state is State.WAITING:
-            self.queued -= 1
         submission.state = State.ENDED
         del self.live[submission.client_id]
         del self.by_engine[submission.engine_id]
