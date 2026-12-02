@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """I3 (DESIGN_v3 4.9) for the V4.1 mono indexer: for any token bound, every
 mailbox cell a stage polls is one its producer writes this step. The functions
 under test are the ones the kernel calls (``mono/index_plan.py``)."""
@@ -408,8 +410,9 @@ def long_requests(rng, rows_each=6, requests=4, bound_max=1 << 20):
 
 @pytest.mark.parametrize("tp", [4, 8])
 def test_row_shares_partition_every_row(tp):
-    """A split row's shares are disjoint and cover its columns; a whole row's
-    every rank holds whole (``index_plan.row_shares``)."""
+    """A split row's shares, in rank order, tile its columns in column order
+    (the kernel's merge relies on it); a whole row's every rank holds whole
+    (``index_plan.row_shares``)."""
     rng = random.Random(tp)
     for _ in range(200):
         bounds, owners = long_requests(rng)
@@ -418,12 +421,15 @@ def test_row_shares_partition_every_row(tp):
             splits = {bool(ranks[r][2][t]) for r in range(tp)}
             assert len(splits) == 1
             if splits.pop():
-                cols = []
-                for r in range(tp):
-                    first, n = int(ranks[r][0][t]), int(ranks[r][1][t])
-                    assert first % ip.CHUNK == 0
-                    cols += range(first, first + n)
-                assert cols == list(range(b)), (t, b)
+                shares = [(int(ranks[r][0][t]), int(ranks[r][1][t])) for r in range(tp)]
+                assert all(first % ip.CHUNK == 0 and n >= 0 for first, n in shares)
+                # The non-empty shares, in rank order, each start where the one
+                # before ends, from 0 to b.
+                end = 0
+                for first, n in (s for s in shares if s[1]):
+                    assert first == end, (t, b)
+                    end += n
+                assert end == b, (t, b)
             else:
                 assert all(
                     (ranks[r][0][t], ranks[r][1][t]) == (0, b) for r in range(tp)

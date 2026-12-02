@@ -2801,6 +2801,9 @@ class Scheduler:
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
                 + min(len(self.waiting), free_slots),
+                # the partials in waiting_requests: the backlog flag counts
+                # only the fresh requests beyond them
+                partial_requests=self._partial_prefill_count,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),
