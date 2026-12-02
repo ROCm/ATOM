@@ -1008,6 +1008,48 @@ def test_a_spent_anchor_is_not_demoted(prefill_node, server, restored):
         _assert_images(node, server, first, anchor_tokens, h)
 
 
+@pytest.mark.parametrize("recipe", [False, True], ids=["default", "demote_first"])
+def test_an_anchor_its_next_turn_files_no_successor_to_is_stored_with_its_kv(
+    prefill_node, server, monkeypatch, recipe
+):
+    if recipe:
+        # The P recipe's checkpoint store policy.
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_REFRESH_FIRST_RESTORE", "0")
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE", "1")
+    node = prefill_node(policy="lazy", kv_blocks=16)
+    first = _seq(PROMPT)
+    node.serve(first)
+    node.settle()
+    anchor_tokens, h = node.anchor(first)
+    # A turn that adds less than a block: its anchor is the same boundary, so
+    # it resumes from the anchor's image and files none of its own. The image
+    # is still the session's newest: not spent, not superseded.
+    reply = list(range(70_000, 70_000 + BLOCK // 2))
+    second = Sequence(
+        list(first.token_ids[:anchor_tokens]) + reply,
+        BLOCK,
+        sampling_params=SamplingParams(max_tokens=1),
+        has_per_req_cache=True,
+    )
+    node.serve(second)
+    node.settle()
+    assert node.anchor(second) == (anchor_tokens, h)
+    assert (second.id, anchor_tokens, True, True) in node.resumes
+    assert node.bm.paged_state_checkpoints.restores_of(h) == 0
+    assert not node.bm.state_lineage.superseded(h)
+    anchor_block = node.bm.kv.lookup(h)
+    assert anchor_block >= 0
+    # Fillers until HBM demotes the anchor's block (T1).
+    for i in range(12):
+        if node.sched._block_keys.get(anchor_block, (0, 0, False))[2]:
+            break
+        node.serve(_seq(4, base=200_000 + 10_000 * i))
+        node.settle()
+    assert node.sched._block_keys[anchor_block][2], "the anchor's block was demoted"
+    _assert_images(node, server, first, anchor_tokens, h)
+    assert node.sched.state_spent_anchors_skipped == 0
+
+
 def test_a_newer_anchor_supersedes_the_tier_copy_and_an_older_one_still_serves(
     prefill_node, server
 ):

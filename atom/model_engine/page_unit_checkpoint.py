@@ -863,9 +863,11 @@ class PageUnitCheckpointStore:
         )
 
     def restores_of(self, prefix_hash: int) -> int | None:
-        """How many restores the READY image of `prefix_hash` has served, None
-        when there is none. One is a session's spent prompt-end anchor: the
-        next turn read it once and filed the anchor that replaces it."""
+        """How many restores of the READY image of `prefix_hash` superseded
+        it, None when there is none. One is a session's spent prompt-end
+        anchor: the next turn read it once and filed the anchor that replaces
+        it. A turn resuming at its own anchor is not counted
+        (`begin_restore`'s `superseded`)."""
         checkpoint_id = self.lookup(prefix_hash)
         if checkpoint_id < 0:
             return None

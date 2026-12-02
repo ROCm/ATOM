@@ -327,3 +327,18 @@ def test_cold_candidates_are_ready_unpinned_and_not_spent_coldest_first():
     c.take_checkpoint_ops()
     c.complete_previous_batch()
     assert list(c.cold_offload_candidates(5)) == [101, 303]
+
+
+def test_an_anchor_read_by_the_turn_it_is_the_anchor_of_is_still_a_candidate():
+    """A turn that stays inside its previous anchor's block resumes there and
+    files no anchor past it (`superseded=False`): the image is still its
+    session's newest, so a lazy tier still takes it, T1 and T2 alike."""
+    c = coordinator(num_units=9)
+    for h in (101, 202, 303):
+        ready(c, h)
+    assert c.begin_restore(101, dst_slot=1, superseded=False)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert c.restores_of(101) == 0
+    # At the warm end, as an anchor filed now: the last candidate, not gone.
+    assert list(c.cold_offload_candidates(5)) == [202, 303, 101]
