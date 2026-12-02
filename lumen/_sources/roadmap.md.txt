@@ -44,4 +44,4 @@ Lumen lives in ATOM as `atomrl.lumen` since [ROCm/ATOM#3355](https://github.com/
 | [Lumen#35](https://github.com/ZhangDanyang-AMD/Lumen/issues/35) | **Kimi-K3 and Kimi-K3.1** training kernel support: the AITER kernels each layer type needs (KDA, gated MLA / DSA, AttnRes, latent MoE, MXFP4), with shapes and per-kernel status. |
 | [Lumen#37](https://github.com/ZhangDanyang-AMD/Lumen/issues/37) | **GLM-5.3** 22-layer SFT: training kernels and end-to-end support. |
 
-AtomRL-side work (score centering, RL observability, NeMo-RL GRPO parity, framework plugins) is tracked on the [AtomRL roadmap](https://rocm.github.io/ATOM/atomrl/roadmap.html).
+AtomRL-side work (score centering, RL observability, GRPO performance optimization, framework plugins) is tracked on the [AtomRL roadmap](https://rocm.github.io/ATOM/atomrl/roadmap.html).

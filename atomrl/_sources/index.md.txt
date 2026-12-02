@@ -36,7 +36,7 @@ For measured results see {doc}`about/performance`; for the design, see {doc}`arc
 - **[2026/05]** **SDDD**: Eagle3 drafts for Kimi K2.5 and Qwen3-8B on MI350, with [Mooncake](https://github.com/kvcache-ai/Mooncake)/MORI RDMA transfer.
 - **[2026/03]** [R3](https://arxiv.org/abs/2510.11370) router replay for stable MoE RL, and the [FP8-RL](https://arxiv.org/abs/2601.18150) stack with TIS/MIS rollout correction.
 
-Work in review (score centering, bitwise train/inference consistency, RL observability, NeMo-RL GRPO parity, and more) is summarized in {doc}`about/features` and listed in full on {doc}`roadmap`.
+Work in review (score centering, bitwise train/inference consistency, RL observability, GRPO performance optimization, and more) is summarized in {doc}`about/features` and listed in full on {doc}`roadmap`.
 
 ## Releases
 

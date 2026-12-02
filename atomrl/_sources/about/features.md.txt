@@ -19,7 +19,7 @@
 The following are open or draft pull requests; the {doc}`/roadmap` page links each one with its status and reported results.
 
 - **Train/inference alignment** — score centering for vLLM rollout, and bitwise train/inference consistency on ATOM rollout for Qwen3.
-- **NeMo-RL GRPO parity** — NeMo-RL v0.8's GRPO performance cases on MI355X, with online FP8 expert requantization in weight sync.
+- **GRPO performance optimization** — in progress on MI355X, using NeMo-RL v0.8's GRPO performance cases as the benchmark, with online FP8 expert requantization in weight sync.
 - **Memory and scale** — releasing FSDP2 staging memory, loading FSDP2 shards from CPU with parameter offload, and sharded data parallelism for the Megatron-native engine.
 - **Observability** — AtomRL Insight: where an RL step's time goes, data staleness and token utilization.
 - **New examples** — SimWAM NAVSIM FlowGRPO, and Kimi-K3 DSpark SDDD transfer optimization.
