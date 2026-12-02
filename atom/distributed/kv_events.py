@@ -83,9 +83,9 @@ class BlockStored(KVCacheEvent):
 
     block_hashes: list[int]
     parent_block_hash: int | None
-    # What a decoder reads. An event being published may instead hold the
+    # A decoder reads a list. An event being published may instead hold the
     # array already encoded, as `pack_token_ids` returns it.
-    token_ids: list[int]
+    token_ids: list[int] | msgspec.Raw
     block_size: int
     lora_id: int | None
     medium: str | None
