@@ -79,20 +79,12 @@ def _loop_methods(scope):
     )
 
 
-def _pause_methods(scope):
-    """The repository's own pause / resume of ``EngineCore``: what a pause command runs."""
-    return _class_methods(
-        scope,
-        "EngineCore",
-        {"pause_generation", "resume_generation"},
-    )
-
-
-def _drained_reply(scope):
-    """The repository's own reply to the manager's drain poll (``EngineUtilityHandler``)."""
-    return _class_methods(
-        scope, "EngineUtilityHandler", {"_handle_pause_drained"}, UTILITY_SOURCE
-    )["_handle_pause_drained"]
+def _drain_methods(scope):
+    """The repository's own drain: ``EngineCore.begin_drain`` and the reply of ``EngineUtilityHandler`` to ``DRAIN_CMD``."""
+    scope["DRAIN_CMD"] = "drain"
+    methods = _class_methods(scope, "EngineCore", {"begin_drain"})
+    handler = _class_methods(scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE)
+    return {**methods, "_handle_drain": handler["_handle_drain"]}
 
 
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
@@ -115,7 +107,6 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
-            _pause_id=None,
             admission=[],
             label=f"rank-{rank}",
             dp_group=group,
@@ -156,19 +147,18 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
-            # the P/D instance classes ``EngineCore.pause_generation`` refuses a wait on: none here
+            # the P/D instance classes ``EngineCore.begin_drain`` refuses: none here
             "PrefillEngineCore": type("PrefillEngineCore", (), {}),
             "DecodeEngineCore": type("DecodeEngineCore", (), {}),
         }
-        for name, method in {**_loop_methods(scope), **_pause_methods(scope)}.items():
+        for name, method in {**_loop_methods(scope), **_drain_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
-        reply_to = _drained_reply({"PAUSE_DRAINED_CMD": "d"})
-        engine.is_drained = lambda e=engine, h=reply_to: h(
-            SimpleNamespace(
-                engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)
-            ),
-            {},
-        )["drained"]
+        # what the manager's command does on this rank: the handler's reply to ``{"action": action}``
+        engine.drain = lambda action=None, e=engine: e._handle_drain(
+            {"action": action}
+        )
+        engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
+        engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
             e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
         )
@@ -350,15 +340,12 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
 
 
 @pytest.mark.parametrize("interval", [1, 8])
-def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
-    interval,
-):
-    """A ``pause_generation(mode="wait")`` that reaches every rank through the loop's command gate (the
-    repository's own ``pause_generation`` / ``resume_generation`` run on each rank) closes the scheduler's
-    admission and flips no hold, so the loop is the one it always was: a rank that drained early (its
-    ``is_finished`` is what the manager's drain poll reads) takes dummy steps while a peer still
-    finishes, every rank steps in lockstep until the last one is done, and the resume reopens admission.
-    """
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(interval):
+    """A drain that reaches every rank through the loop's command gate (the repository's own ``begin_drain`` and
+    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
+    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
+    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
+    reopens admission."""
     busy_until = (10, 3, 0, 0)
     drained_at = {}
     probes = {}
@@ -369,35 +356,28 @@ def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_pai
             drained_at.setdefault(rank, tick)
         return busy
 
-    def pause(e):
-        e.pause_generation(0.0, "wait", "p1")
-        probes[e.rank] = (e.tick, e.is_drained())
+    def close(e):
+        probes[e.rank] = (e.tick, e.drain("close")["drained"])
 
-    def resume(e):
-        e.resume_generation("p1")
+    def reopen(e):
+        e.drain("open")
 
     commands = {}
     for rank in range(4):
-        commands[rank, 1] = pause
-        commands[rank, 12] = resume
+        commands[rank, 1] = close
+        commands[rank, 12] = reopen
     engines, failures = _run([interval] * 4, work, commands)
 
     assert not failures
-    assert all(
-        e.admission == ["close", "open"] for e in engines
-    ), "paused, then resumed"
+    assert all(e.admission == ["close", "open"] for e in engines), "closed, then reopened"
     assert all(
         sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
     ), "both commands went through the gate"
-    assert all(e._pause_id is None for e in engines)
     assert all(
-        drained == (tick >= busy_until[rank])
-        for rank, (tick, drained) in probes.items()
+        drained == (tick >= busy_until[rank]) for rank, (tick, drained) in probes.items()
     ), probes
     assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
-    steps = [
-        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
-    ]
+    steps = [[t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines]
     assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
     assert any(kind == "dummy" for kind, _ in engines[1].events)
     assert not any(e._generation_paused for e in engines), "no rank was held"
