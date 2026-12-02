@@ -64,7 +64,7 @@ pub fn offers_early_handoff(data: &Value) -> bool {
         == Some(EARLY_HANDOFF_VERSION)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AtomPrefillInfo {
     pub tp_sizes: HashMap<String, usize>,
     pub chunked_transfer: HashMap<String, Value>,
