@@ -223,16 +223,11 @@ def test_only_the_mega_backend_runs_it_and_refuses_ineligible_layers(
         initialize()
 
 
-class MegaMoeSetupError(RuntimeError):
-    pass
-
-
 def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False, shared=None):
     layer = _servable_layer(sp_modules.moe)
     mega = ModuleType("aiter.ops.flydsl.mega_moe_tp")
     mega.MegaMoeTPConfig = dict
     mega.MegaMoeTP = runtime
-    mega.MegaMoeSetupError = MegaMoeSetupError
     mega.mega_moe_tp_supported = lambda: True
     monkeypatch.setitem(sys.modules, mega.__name__, mega)
     _pcp_group(
@@ -246,17 +241,39 @@ def _initialize(monkeypatch, sp_modules, runtime, mnbt=1024, tp=False, shared=No
     )
 
 
-def test_agreed_prepare_failure_closes_the_runtime_and_raises(monkeypatch, sp_modules):
+class _AiterError(RuntimeError):
+    """Whatever AITER raises during setup."""
+
+
+@pytest.mark.parametrize("tp", [False, True])
+def test_a_setup_error_propagates_unchanged_and_closes_the_runtime(
+    monkeypatch, sp_modules, tp
+):
+    """AITER's own exception reaches the caller as raised (same object, no
+    wrapping), after the half-built runtime is closed."""
+    error = _AiterError("MegaMoeTP.prepare: warmup launches timed out")
     runtime = Mock(max_local_tokens=256, bigm_m=0)
-    runtime.prepare_all.side_effect = MegaMoeSetupError(
-        "MegaMoeTP.prepare: warmup launches timed out"
-    )
+    runtime.prepare_all.side_effect = runtime.prepare.side_effect = error
     factory = Mock(return_value=runtime)
-    _, initialize = _initialize(monkeypatch, sp_modules, factory)
-    with pytest.raises(RuntimeError, match="setup failed: MegaMoeTP.prepare"):
+    layer, initialize = _initialize(
+        monkeypatch, sp_modules, factory, tp=tp, shared={"w1_shared": 5}
+    )
+    if tp:
+        vars(layer).update(vars(_tp_servable_layer(sp_modules.moe)))
+    with pytest.raises(_AiterError) as raised:
         initialize()
+    assert raised.value is error
     assert factory.call_args.args[0]["max_local_tokens"] == 256
     runtime.close.assert_called_once_with()
+    assert layer.sp_mega_moe is None
+
+
+def test_a_construction_error_propagates_with_nothing_to_close(monkeypatch, sp_modules):
+    error = _AiterError("MegaMoeTP: no IPC")
+    _, initialize = _initialize(monkeypatch, sp_modules, Mock(side_effect=error))
+    with pytest.raises(_AiterError) as raised:
+        initialize()
+    assert raised.value is error
 
 
 def test_epoch_count_covers_every_tile_of_the_largest_shard(monkeypatch, sp_modules):

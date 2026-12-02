@@ -561,7 +561,6 @@ def initialize_sp_mega_moe(model, config):
         raise _refuse(plan, mode)
     hidden, inter, experts, top_k, activation, swiglu_limit = plan
     from aiter.ops.flydsl.mega_moe_tp import (
-        MegaMoeSetupError,
         MegaMoeTP,
         MegaMoeTPConfig,
         mega_moe_tp_supported,
@@ -604,11 +603,11 @@ def initialize_sp_mega_moe(model, config):
             runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
         else:
             runtime.prepare_all()
-    except MegaMoeSetupError as exc:
-        # AITER raises it on every rank alike, so the collective close() is safe.
+    except BaseException:
+        # AITER's own error, unchanged; a half-built runtime is closed first.
         if runtime is not None:
             runtime.close()
-        raise _refuse(f"MegaMoeTP setup failed: {exc}", mode) from exc
+        raise
     # The big-M warmup leaves a timed-out wait in the sticky bits only.
     bits = group_max(runtime.poll_errors(), group.cpu_group)
     if bits:
