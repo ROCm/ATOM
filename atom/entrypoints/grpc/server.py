@@ -27,7 +27,7 @@ from google.protobuf.json_format import MessageToDict
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
 from atom.entrypoints.grpc import frames
-from atom.entrypoints.grpc.session import Sessions
+from atom.entrypoints.grpc.session import EARLY_PREFILL_FAILED, Sessions
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
 from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
@@ -60,9 +60,6 @@ SAMPLING_FIELDS = frames.SAMPLING_FIELDS
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
-# An early-handoff prefill that ended without handing its KV off, after its handoff
-# was answered: the 502 the HTTP P/D router answers a failed prefill with.
-EARLY_PREFILL_FAILED = "P/D early handoff: the prefill ended without a handoff ({})"
 EARLY_RANK_UNKNOWN = "P/D early handoff: DP rank unknown at dispatch"
 ABORTED = "aborted by an Abort for its request_id"
 # The engine calls key their state by request_id, which HTTP makes itself.
@@ -163,6 +160,11 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 raise ValueError(N_STREAMED)
             if params.n > 1 and kv_transfer_params is not None:
                 raise ValueError(N_TRANSFERRED)
+            if request.stream and kv_transfer_params:
+                # A streamed prefill answers once, when it ends: the relay.
+                kv_transfer_params = {
+                    k: v for k, v in kv_transfer_params.items() if k != "early_handoff"
+                }
             # An empty repeated field is an absent one.
             prompt = resolve_prompt_token_ids(
                 list(request.prompt_token_ids) or None, kv_transfer_params
@@ -431,6 +433,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         early_params = api._early_handoff_params(kv_transfer_params)
         if early_params is not None:
             kv_transfer_params = early_params
+            submission.early_prefill = True  # flush rejects one that hands nothing off
 
         def stream_callback(output: RequestOutput) -> None:
             # Timed as the engine delivers it, as Generate times its outputs.

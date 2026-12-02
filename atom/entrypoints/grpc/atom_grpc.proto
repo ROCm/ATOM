@@ -22,10 +22,11 @@ import "atom/model_engine/zmq_protocol/engine_v1.proto";
 service AtomEngine {
   // Streaming: chunks of the ids made since the last chunk (one per engine step
   // while the client keeps up), then a complete. Not streaming: one complete per
-  // sibling. An error, when there is one, is the last message. A prefill asked for
-  // an early handoff (kv_transfer_params.early_handoff) answers twice, streaming or
-  // not: a chunk with its handoff (kv_transfer_params_json) once the prefill is
-  // dispatched, then its complete, or an error, when the prefill ends.
+  // sibling. An error, when there is one, is the last message. An unstreamed prefill
+  // asked for an early handoff (kv_transfer_params.early_handoff) answers twice: a
+  // chunk with its handoff (kv_transfer_params_json) once the prefill is dispatched,
+  // then its complete, or an error, when the prefill ends. The Session answers such
+  // a request the same way; a streamed Generate takes no early handoff.
   rpc Generate(GenerateRequest) returns (stream GenerateResponse);
   // Ends the request's Generate call, its requests aborted, with the status
   // CANCELLED. An unknown or finished request_id is not an error, so an Abort that

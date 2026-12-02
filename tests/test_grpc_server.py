@@ -445,6 +445,45 @@ def test_a_session_early_prefill_answers_its_handoff_at_dispatch(early):
     assert done.leave_reason == "length"
 
 
+@pytest.mark.parametrize(
+    "reason", ["unschedulable_too_long", "aborted", "kv_transfer_error"]
+)
+def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(early, reason):
+    # Its decode was sent at the handoff: an ordinary Completions item would leave
+    # the router waiting on a decode whose KV will not come.
+    servicer, engine = early
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        _session_handoff(session.outbox.get_nowait())
+        engine.step([], reason)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    (refused,) = bodies[0].rejected.items
+    assert (refused.seq_id, refused.code) == (1, v1.RejectedRequest.INTERNAL)
+    assert reason in refused.reason
+    assert engine.io_processor.requests == {}
+
+
+def test_a_streamed_generate_takes_no_early_handoff(early):
+    servicer, engine = early
+    engine.steps = [([9], "length")]
+    kv = json.dumps(EARLY_KV)
+    written = _generate(servicer, kv_transfer_params_json=kv, stream=True)
+    assert [r.WhichOneof("response") for r in written] == ["chunk", "complete"]
+    assert not written[0].chunk.HasField("kv_transfer_params_json")
+    _, _, kwargs = engine.preprocessed[0]
+    assert "early_handoff" not in kwargs["kv_transfer_params"]
+
+
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
     """Runs `request`'s Generate, `act`s once `until` holds, and expects the call
     to end with `ending`; its context."""
