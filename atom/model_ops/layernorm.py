@@ -803,15 +803,26 @@ def _gemma_rmsnorm_hip_supported() -> bool:
 
     That HIP kernel emits CDNA-only ``v_pk_mul_f32`` instructions, which fail
     hipcc JIT compilation on RDNA wave32 GPUs (``gfx11*`` / ``gfx120*``).
-    On those GPUs, ``GemmaRMSNorm`` routes to the fused wave32 Triton kernel.
+    Defaults to ``False`` (safe Triton fallback) when the GPU arch cannot be
+    determined, matching the defensive pattern of ``_runs_on_gfx950``.
     """
     try:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        arch = get_gfx_runtime() or ""
+        arch = get_gfx_runtime()
+        if not arch:
+            return False
         return not arch.startswith(("gfx11", "gfx120"))
-    except (ImportError, RuntimeError):
-        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# Measured on AMD Radeon AI PRO R9700 (gfx1201, wave32) across
+# N in {256, 1024, 2048, 4096, 8192} x M in {1, 16, 128, 1024}:
+# num_warps=8 (256 threads) beats num_warps=4 across prefill shapes
+# (e.g. M=1024, N=4096: 23.04 us vs 29.34 us; N=1024: 26.07 us vs 38.62 us)
+# while staying within <=0.7 us of optimal on decode shapes (M=1..128).
+_GEMMA_RMSNORM_TRITON_NUM_WARPS: int = 8
 
 
 # Evaluated once at import time as a plain bool so TorchDynamo traces without
@@ -844,11 +855,16 @@ def _gemma_rmsnorm_triton_kernel(
             tl.float32
         )
         x = x + r
+        res_out = x.to(out_ptr.dtype.element_ty)
         tl.store(
             res_out_ptr + row * res_out_row_stride + cols,
-            x.to(out_ptr.dtype.element_ty),
+            res_out,
             mask=mask,
         )
+        # Match GemmaRMSNorm.forward_static: BF16 rounds (x + residual) to BF16
+        # before FP32 variance/norm, whereas FP16 keeps the FP32 sum.
+        if out_ptr.dtype.element_ty == tl.bfloat16:
+            x = res_out.to(tl.float32)
     var = tl.sum(x * x, axis=0) / N
     rstd = tl.rsqrt(var + eps)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -877,7 +893,6 @@ def _triton_gemma_rmsnorm_nores(
     M, N = x_2d.shape
     out = torch.empty_like(x_2d)
     BLOCK_N = triton.next_power_of_2(N)
-    num_warps = 4 if BLOCK_N <= 2048 else 8
     _gemma_rmsnorm_triton_kernel[(M,)](
         x_2d,
         x_2d,
@@ -892,7 +907,7 @@ def _triton_gemma_rmsnorm_nores(
         eps,
         HAS_RESIDUAL=False,
         BLOCK_N=BLOCK_N,
-        num_warps=num_warps,
+        num_warps=_GEMMA_RMSNORM_TRITON_NUM_WARPS,
     )
     return out
 
@@ -917,7 +932,6 @@ def _triton_gemma_rmsnorm_res(
     out = torch.empty_like(x_2d)
     res_out = torch.empty_like(x_2d)
     BLOCK_N = triton.next_power_of_2(N)
-    num_warps = 4 if BLOCK_N <= 2048 else 8
     _gemma_rmsnorm_triton_kernel[(M,)](
         x_2d,
         residual_2d,
@@ -932,7 +946,7 @@ def _triton_gemma_rmsnorm_res(
         eps,
         HAS_RESIDUAL=True,
         BLOCK_N=BLOCK_N,
-        num_warps=num_warps,
+        num_warps=_GEMMA_RMSNORM_TRITON_NUM_WARPS,
     )
     return out, res_out
 
