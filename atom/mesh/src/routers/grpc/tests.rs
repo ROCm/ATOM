@@ -2197,6 +2197,7 @@ mod k_cache_reconcile {
                 prefill_policy: "cache_aware",
                 decode_policy: "cache_aware",
                 prefill_tokens: 0,
+                decode_load: None,
             })
         }
     }

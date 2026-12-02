@@ -23,7 +23,7 @@ use crate::{
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
         worker::RuntimeType,
-        AttachedBody, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
+        AttachedBody, LoadReservation, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::{
         metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
@@ -392,12 +392,20 @@ impl Pipeline {
         let (dispatched, estimate) = route_trace::estimated(async {
             let mut placement = self.plan_for(payload, ctx, components).await?;
             self.read_as_atom(&placement, ctx);
-            let guards = self.load_guards(&mut placement, ctx.headers.as_ref());
-            let stream = self
-                .engine
-                .dispatch_with_tokenizer(&placement, payload, &ctx.tokenizer)
-                .await
-                .map_err(engine_err_to_response)?;
+            // The loads held until the response ends; none when dispatch holds them.
+            let mut guards = Vec::new();
+            let stream = if self.engine.holds_load(&placement) {
+                let decode_load = take_decode_load(&mut placement);
+                self.engine
+                    .dispatch_reserved(&placement, payload, &ctx.tokenizer, decode_load)
+                    .await
+            } else {
+                guards = make_load_guards(&mut placement, ctx.headers.as_ref());
+                self.engine
+                    .dispatch_with_tokenizer(&placement, payload, &ctx.tokenizer)
+                    .await
+            }
+            .map_err(engine_err_to_response)?;
             Ok::<_, Response>((placement, guards, stream))
         })
         .await;
@@ -414,18 +422,6 @@ impl Pipeline {
             done: false,
         };
         Ok((guards, TokenHandle::new(reconciled)))
-    }
-
-    /// The loads held until the response ends; none when dispatch holds them.
-    fn load_guards(
-        &self,
-        plan: &mut PlacementPlan,
-        headers: Option<&HeaderMap>,
-    ) -> Vec<WorkerLoadGuard> {
-        if self.engine.holds_load(plan) {
-            return Vec::new();
-        }
-        make_load_guards(plan, headers)
     }
 
     /// The request's placement, refused once the tokenizer that encoded its prompt has
@@ -527,6 +523,15 @@ impl TokenSource for Reconciled {
 
     fn clock(&self) -> Option<SourceClock> {
         self.inner.clock()
+    }
+}
+
+/// The reservation `plan`'s selection took on its decode worker, for the dispatch
+/// that holds the pair's load.
+fn take_decode_load(plan: &mut PlacementPlan) -> Option<LoadReservation> {
+    match plan {
+        PlacementPlan::Pair { decode_load, .. } => decode_load.take(),
+        PlacementPlan::Single { .. } => None,
     }
 }
 
@@ -775,6 +780,7 @@ mod atom_output_tests {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_load: None,
         };
         let mut ctx = generate_ctx(&tokenizer, STOPPED_AT_DOT);
         pipeline().read_as_atom(&pair, &mut ctx);

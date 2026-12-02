@@ -695,7 +695,7 @@ mod pairs {
     use super::*;
     use crate::config::types::{AtomPdRankMappingPolicy, RetryConfig, RouterConfig};
     use crate::core::placement::test_support::RecordingPolicy;
-    use crate::core::{HealthConfig, WorkerRegistry, WorkerType};
+    use crate::core::{HealthConfig, LoadReservation, WorkerRegistry, WorkerType};
     use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy, RoundRobinPolicy};
     use crate::routers::grpc::engine::{atom::pair::AtomPairs, Dispatcher};
     use crate::routers::grpc::pd_router::GrpcPDRouter;
@@ -885,6 +885,59 @@ mod pairs {
     }
 
     #[tokio::test]
+    async fn a_pair_charges_what_its_plan_charges_as_the_http_router_does() {
+        let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+        let (d, d_url) = instance(vec![vec![]], true, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(pw.clone());
+        registry.register(dw.clone());
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .await
+            .unwrap();
+        let engine = GrpcEngine::with_atom_pairs(pairs);
+        // The plan of an agentic prefill selection and a least_load decode selection.
+        let plan = PlacementPlan::Pair {
+            prefill: pw.clone(),
+            decode: dw.clone(),
+            prefill_policy: "agentic",
+            decode_policy: "least_load",
+            prefill_tokens: 4096,
+            decode_load: None,
+        };
+        let reserved = LoadReservation::charge(dw.clone(), Some(64));
+        assert_eq!((dw.load(), dw.decode_kv_tokens()), (1, 64));
+        let tokenizer = test_mocks::tokenizer();
+        let dispatching = tokio::spawn(async move {
+            let mut payload = payload(true);
+            let handle = engine
+                .dispatch_reserved(&plan, &mut payload, &tokenizer, Some(reserved))
+                .await
+                .unwrap();
+            handle.collect::<Vec<_>>().await
+        });
+
+        // While P computes: its prompt tokens weigh on P, and D holds the one request
+        // its selection reserved, not a second.
+        let prefill_call = calls(&p, 1).await.unwrap();
+        assert_eq!((pw.load(), pw.prefill_tokens()), (1, 4096));
+        assert_eq!((dw.load(), dw.decode_kv_tokens()), (1, 64));
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+
+        let decode_call = calls(&d, 1).await.unwrap();
+        assert_eq!((pw.load(), pw.prefill_tokens()), (0, 0));
+        assert_eq!((dw.load(), dw.decode_kv_tokens()), (1, 64));
+        decode_call.send(Ok(complete(&[21], "eos"))).await.unwrap();
+        drop(decode_call);
+        timeout(HANG, dispatching).await.unwrap().unwrap();
+        assert_eq!((dw.load(), dw.decode_kv_tokens()), (0, 0));
+    }
+
+    #[tokio::test]
     async fn chunked_sends_both_at_once_and_answers_once_prefill_completes() {
         let (p, p_url) = instance(vec![vec![]], true, prefill_info(4, Some(template()))).await;
         let d_script = vec![vec![complete(&[21, 22], "stop_22")]];
@@ -1019,6 +1072,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_load: None,
         };
         let handle = engine.dispatch(&plan, &mut payload(false)).await.unwrap();
         let chunks = timeout(HANG, handle.collect::<Vec<_>>()).await.unwrap();
@@ -1172,6 +1226,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_load: None,
         };
         let pairs = AtomPairs::new(
             Arc::new(WorkerRegistry::new()),
@@ -1214,6 +1269,7 @@ mod pairs {
                 prefill_policy: "random",
                 decode_policy: "random",
                 prefill_tokens: 0,
+                decode_load: None,
             };
             let engine = engine.clone();
             async move {
@@ -1448,6 +1504,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_load: None,
         };
         assert!(!engine.holds_load(&sglang));
         let dual = engine.dispatch(&sglang, &mut payload(false)).await;
@@ -1459,6 +1516,7 @@ mod pairs {
             prefill_policy: "random",
             decode_policy: "random",
             prefill_tokens: 0,
+            decode_load: None,
         };
         assert!(engine.holds_load(&plan));
         let run = tokio::spawn(async move {

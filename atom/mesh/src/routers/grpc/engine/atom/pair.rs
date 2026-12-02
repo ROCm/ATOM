@@ -28,7 +28,7 @@ use crate::core::placement::backend::atom::{
 use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::worker::RuntimeType;
-use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
+use crate::core::{LoadReservation, Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::{
     events::{Event, RequestPDSentEvent},
     metrics::metrics_labels,
@@ -54,6 +54,16 @@ pub(crate) struct AtomPairs {
     reading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Failed>>>>>,
     mapping: AtomPdRankMappingPolicy,
     workers: Arc<WorkerRegistry>,
+}
+
+/// What a pair's plan charges its workers, as the HTTP P/D router's `reserve_pair`
+/// takes it: the policies read both to place the next request.
+#[derive(Default)]
+pub(crate) struct PairLoad {
+    /// Prompt tokens charged to P until its prefill ends (the agentic policy's load).
+    pub(crate) prefill_tokens: usize,
+    /// The reservation `least_load` took on D at selection; kept, not charged again.
+    pub(crate) decode: Option<LoadReservation>,
 }
 
 /// The worker a URL's info was read for, and its instance's base URL.
@@ -236,7 +246,8 @@ impl AtomPairs {
     }
 
     /// One attempt on the planned pair (P by the rank mapping), each leg through `calls`. Both
-    /// loads are taken first, as `ReservedPair` takes them; P's ends when P completes.
+    /// loads are taken first, as `ReservedPair` takes them, with what the plan charges
+    /// (`load`); P's ends when P completes.
     pub(crate) async fn dispatch(
         &self,
         calls: &AtomCalls,
@@ -244,13 +255,18 @@ impl AtomPairs {
         decode: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         tokenizer: Option<&dyn Tokenizer>,
+        load: PairLoad,
     ) -> Result<TokenHandle, EngineError> {
         let started = Instant::now();
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, prefill.clone(), decode);
         route_trace::keep_estimate_for(metrics_labels::WORKER_PREFILL, &prefill);
-        let prefill_load = WorkerLoadGuard::new(prefill.clone(), None);
-        let decode_load = WorkerLoadGuard::new(decode.clone(), None);
+        let prefill_load =
+            WorkerLoadGuard::new(prefill.clone(), None).with_prefill_tokens(load.prefill_tokens);
+        let decode_load = match load.decode {
+            Some(reservation) => WorkerLoadGuard::adopt(reservation),
+            None => WorkerLoadGuard::new(decode.clone(), None),
+        };
         RequestPDSentEvent {
             prefill_url: prefill.url(),
             decode_url: decode.url(),

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures::Stream;
 
 use crate::core::placement::PlacementPlan;
-use crate::core::Worker;
+use crate::core::{LoadReservation, Worker};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -49,6 +49,21 @@ pub(crate) trait Dispatcher: Send + Sync {
         self.dispatch(placement, payload).await
     }
 
+    /// `dispatch_with_tokenizer` for a placement whose load dispatch holds
+    /// (`holds_load`), with the reservation the plan's selection took on its decode
+    /// worker: dispatch keeps it as that worker's load instead of charging again.
+    async fn dispatch_reserved(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        decode_load: Option<LoadReservation>,
+    ) -> Result<TokenHandle, EngineError> {
+        drop(decode_load);
+        self.dispatch_with_tokenizer(placement, payload, tokenizer)
+            .await
+    }
+
     /// Whether dispatch takes `placement`'s load itself, releasing each worker's
     /// as its part ends, so the pipeline takes none.
     fn holds_load(&self, _placement: &PlacementPlan) -> bool {
@@ -73,6 +88,17 @@ impl Dispatcher for GrpcEngine {
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
         GrpcEngine::dispatch_with_tokenizer(self, placement, payload, tokenizer).await
+    }
+
+    async fn dispatch_reserved(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        decode_load: Option<LoadReservation>,
+    ) -> Result<TokenHandle, EngineError> {
+        self.dispatch_inner(placement, payload, Some(tokenizer), decode_load)
+            .await
     }
 
     #[cfg(feature = "grpc-client")]
@@ -130,7 +156,7 @@ impl GrpcEngine {
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
     ) -> Result<TokenHandle, EngineError> {
-        self.dispatch_inner(placement, payload, None).await
+        self.dispatch_inner(placement, payload, None, None).await
     }
 
     pub async fn dispatch_with_tokenizer(
@@ -139,7 +165,7 @@ impl GrpcEngine {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
-        self.dispatch_inner(placement, payload, Some(tokenizer))
+        self.dispatch_inner(placement, payload, Some(tokenizer), None)
             .await
     }
 
@@ -148,7 +174,10 @@ impl GrpcEngine {
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
         tokenizer: Option<&Arc<dyn Tokenizer>>,
+        decode_load: Option<LoadReservation>,
     ) -> Result<TokenHandle, EngineError> {
+        #[cfg(not(feature = "grpc-client"))]
+        drop(decode_load);
         #[cfg(feature = "grpc-client")]
         if let Some([prefill, decode]) = atom::pair::atom_pair(placement) {
             let pairs = self.atom_pairs.as_ref().ok_or_else(|| EngineError::Http {
@@ -156,8 +185,12 @@ impl GrpcEngine {
                 message: "an ATOM pair needs the gRPC P/D router".to_string(),
             })?;
             let tokenizer = tokenizer.map(|t| t.as_ref());
+            let load = atom::pair::PairLoad {
+                prefill_tokens: placement.prefill_tokens(),
+                decode: decode_load,
+            };
             return pairs
-                .dispatch(&self.atom_calls, prefill, decode, payload, tokenizer)
+                .dispatch(&self.atom_calls, prefill, decode, payload, tokenizer, load)
                 .await;
         }
         #[cfg(feature = "grpc-client")]
