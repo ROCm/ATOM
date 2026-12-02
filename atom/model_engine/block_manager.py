@@ -3955,6 +3955,19 @@ class BlockManager:
         self.transfer_slot_moves += 1
         return src, dst
 
+    def live_slot_statistics(self) -> dict[str, int]:
+        """Actual live state ownership, excluding reusable cached checkpoints.
+
+        Keep allocator-private orphan and free-list bookkeeping behind this
+        public, O(1) accessor. Connector reservations are separate counters.
+        """
+        return {
+            "state_slots_used": self.state.num_slots - self.state.num_free(),
+            "state_slots_total": self.state.num_slots,
+            "orphan_state_load_requests": len(self._orphan_load_slots),
+            **self.transfer_slot_occupancy(),
+        }
+
     def transfer_slot_occupancy(self) -> dict[str, int]:
         """Transfer slots in use and in total, and the moves made or missed."""
         total = self.num_state_transfer_slots

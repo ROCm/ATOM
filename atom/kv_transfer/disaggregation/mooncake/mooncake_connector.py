@@ -457,6 +457,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # (`_answer`); from then on D may reserve pages for them.
         self._answered: set[ReqId] = set()
         self._pending_early_answers: dict[ReqId, Sequence] = {}
+        self._allocator_statistics = None
         self._early_answer = (
             EarlyAnswerSender(early_answer_address(self.base_handshake_port))
             if early_handoff
@@ -1092,6 +1093,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if not self._speculative:
             return
         self._pool_pages = int(block_manager.kv.num_usable_blocks)
+        self._allocator_statistics = block_manager.live_slot_statistics
         self._state_slots = int(block_manager.num_state_slots)
         self._state_slots_per_req = int(block_manager.state_slots_per_req)
         self._unanswered_page_room = None
@@ -1125,6 +1127,18 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 self._pool_pages - self._pinned_pages - self._largest_waiting_pages(seq)
             )
         return self._prompt_pages(seq) <= room
+
+    def get_statistics(self) -> dict[str, int]:
+        """Use the existing connector statistics channel only on early P.
+
+        The owner timestamp is taken here, not when the API re-exports its
+        cached rank snapshot. No dedicated shared-engine capability probe.
+        """
+        if not self._speculative or self._allocator_statistics is None:
+            return {}
+        values = self.get_early_handoff_stats() | self._allocator_statistics()
+        values["sample_timestamp_ms"] = time.time_ns() // 1_000_000
+        return {"pd_early_" + key: value for key, value in values.items()}
 
     def get_early_handoff_stats(self) -> dict[str, int]:
         """Read-only, O(1) lifecycle counters; also logged on change at DEBUG."""

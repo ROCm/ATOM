@@ -848,3 +848,184 @@ def test_a_real_mixed_step_records_each_rows_own_metric(
         }
     else:
         assert gauges == {}
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_pd_statistics_channel_tracks_actual_state_and_transfer_slots(
+    monkeypatch, composite
+):
+    """Connector reservations and allocator ownership are different readings;
+    preserve both through the core snapshot, DP aggregation and exporter."""
+    from aiter_stub import stubbed_aiter
+    from test_pd_early_handoff import (
+        _ack,
+        _finish_prefill,
+        make_scheduler_connector,
+        p_params,
+    )
+
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    scheduler = Scheduler(
+        MockConfig(
+            pool_entries={STATE_SLOT_CLASS: 4},
+            state_transfer_slots=1,
+            enable_prefix_caching=True,
+        )
+    )
+    bm = scheduler.block_manager
+    producer = make_scheduler_connector(monkeypatch, True, early=True)
+    producer.bind_block_manager(bm)
+    if composite:
+        connector = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+        # The real reporting producer plus a non-reporting tier exercises the
+        # composite forwarder without requiring an external Store service.
+        connector._connectors = [producer, SimpleNamespace()]
+    else:
+        connector = producer
+    scheduler.kv_connector = connector
+    handler = EngineUtilityHandler(None, Queue(), scheduler=scheduler)
+    exporter, _, _ = create_metrics_exporter()
+
+    def snapshot():
+        rank = handler.collect_metrics()
+        engine = SimpleNamespace(
+            core_mgr=SimpleNamespace(
+                latest_metrics={0: rank}, get_dp_router_statistics=dict
+            )
+        )
+        exporter.update(LLMEngine.get_metrics_statistics(engine))
+        values = samples(exporter)
+        labels = (("dp_rank", "0"), ("engine_role", "default"))
+        for key, value in rank["offload"].items():
+            name = "atom:pd_early_lifecycle"
+            kind = key.removeprefix("pd_early_")
+            metric_labels = tuple(sorted((*labels, ("kind", kind))))
+            assert values[(name, metric_labels)] == value
+        return {
+            key.removeprefix("pd_early_"): value
+            for key, value in rank["offload"].items()
+        }
+
+    initial = snapshot()
+    assert initial["state_slots_used"] == 0
+    assert initial["state_slots_total"] == 3
+    assert initial["transfer_slots_total"] == 1
+    seq = Sequence([1, 2], block_size=4, kv_transfer_params=p_params())
+    seq.has_per_req_cache = True
+    seq.state_slots = bm.state.pop_many(1)
+    seq.block_table = new_block_table([0])
+    producer.update_state_after_alloc(seq)
+    producer.note_scheduled_tokens({seq.id: seq}, [1])
+    admitted = snapshot()
+    assert admitted["state_pins"] == admitted["state_slots_used"] == 1
+    assert admitted["early_sources"] == 1
+    _ack(producer, seq)
+    acknowledged = snapshot()
+    assert acknowledged["state_pins"] == 0
+    assert acknowledged["early_sources"] == 0
+    assert acknowledged["state_slots_used"] == 1  # ack did not free the live slot
+    bm.state._index(123, seq.state_slot)
+    assert bm.move_state_to_transfer_slot(seq) is not None
+    transferred = snapshot()
+    assert transferred["state_slots_used"] == 0
+    assert bm.state.occupancy()["slots_held"] == 1  # reusable checkpoint stays
+    assert transferred["transfer_slots_used"] == 1
+    _finish_prefill(producer, seq)
+    producer.send_finished(seq.id)
+    bm.state.release_many(seq.state_slots)
+    seq.state_slots = []
+    drained = snapshot()
+    assert all(
+        value == 0
+        for key, value in drained.items()
+        if key
+        not in {
+            "state_slots_total",
+            "transfer_slots_total",
+            "transfer_slot_moves",
+            "transfer_slots_full",
+            "sample_timestamp_ms",
+        }
+    )
+
+
+def test_pd_statistics_timestamp_only_advances_when_owner_samples(monkeypatch):
+    from aiter_stub import stubbed_aiter
+    from test_pd_early_handoff import _p_scheduler
+
+    with stubbed_aiter():
+        from atom.model_engine.llm_engine import LLMEngine
+
+    now = [100.0]
+    monkeypatch.setattr(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector.time.time_ns",
+        lambda: int(now[0] * 1_000_000),
+    )
+    scheduler = _p_scheduler(monkeypatch)
+    handler = EngineUtilityHandler(None, Queue(), scheduler=scheduler)
+    ranks = {0: handler.collect_metrics()}
+    engine = SimpleNamespace(
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+    )
+    exporter, _, _ = create_metrics_exporter()
+    key = (
+        "atom:pd_early_lifecycle",
+        (("dp_rank", "0"), ("engine_role", "default"), ("kind", "sample_timestamp_ms")),
+    )
+    now[0] = 200.0
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    assert samples(exporter)[key] == 100.0  # a front-end refresh is not a new sample
+    now[0] = 300.0
+    ranks[0] = handler.collect_metrics()
+    exporter.update(LLMEngine.get_metrics_statistics(engine))
+    assert samples(exporter)[key] == 300.0
+
+
+@pytest.mark.parametrize("producer,early", [(False, True), (True, False)])
+def test_pd_statistics_absent_without_early_producer(monkeypatch, producer, early):
+    from test_pd_early_handoff import make_scheduler_connector
+
+    connector = make_scheduler_connector(monkeypatch, producer, early=early)
+    assert connector.get_statistics() == {}
+    exporter, _, _ = create_metrics_exporter()
+    exporter.update(
+        {
+            "scheduler_metrics": [
+                {"dp_rank": 0, "engine_role": "default", "connector_statistics": {}}
+            ]
+        }
+    )
+    assert all(name != "atom:pd_early_lifecycle" for name, _ in samples(exporter))
+
+
+def test_pd_statistics_missing_owner_is_not_exported_as_zero():
+    exporter, _, _ = create_metrics_exporter()
+    exporter.update(
+        {
+            "scheduler_metrics": [
+                {
+                    "dp_rank": 2,
+                    "engine_role": "default",
+                    "connector_statistics": {"pd_early_pinned_pages": 4},
+                }
+            ]
+        }
+    )
+    values = samples(exporter)
+    actual = [
+        (labels, value)
+        for (name, labels), value in values.items()
+        if name == "atom:pd_early_lifecycle"
+    ]
+    assert actual == [
+        ((("dp_rank", "2"), ("engine_role", "default"), ("kind", "pinned_pages")), 4)
+    ]
+    exporter.update({"scheduler_metrics": []})
+    assert all(name != "atom:pd_early_lifecycle" for name, _ in samples(exporter))

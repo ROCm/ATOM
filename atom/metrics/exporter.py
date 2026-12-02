@@ -489,6 +489,26 @@ class _AtomMetricsCollector:
         yield distribution
 
         ranks = snapshot.get("scheduler_metrics", [])
+        early_ranks = [rank for rank in ranks if rank.get("connector_statistics")]
+        if early_ranks:
+            # A single conditional family, absent on D, flag-off P and
+            # non-P/D servers. Missing owners are never synthesized as zero.
+            lifecycle = GaugeMetricFamily(
+                "atom:pd_early_lifecycle",
+                "Early producer lifecycle counters and owner sample time in milliseconds.",
+                labels=["dp_rank", "engine_role", "kind"],
+            )
+            for rank in early_ranks:
+                for key, value in rank["connector_statistics"].items():
+                    lifecycle.add_metric(
+                        [
+                            str(rank["dp_rank"]),
+                            rank["engine_role"],
+                            key.removeprefix("pd_early_"),
+                        ],
+                        float(value),
+                    )
+            yield lifecycle
         for name, help_text, key, states in (
             (
                 "atom:scheduler_requests",

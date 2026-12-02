@@ -637,6 +637,13 @@ class LLMEngine:
                     "dp_rank": rank,
                     "engine_role": stats.get("role") or "default",
                     **stats["scheduler_metrics"],
+                    # Connector counters arrive through get_statistics in the
+                    # ordinary offload snapshot; retain their owner identity.
+                    "connector_statistics": {
+                        key: value
+                        for key, value in stats.get("offload", {}).items()
+                        if key.startswith("pd_early_")
+                    },
                     "kv_blocks": (
                         {
                             "used": stats["kv_blocks_used"],

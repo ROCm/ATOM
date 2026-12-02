@@ -1406,7 +1406,12 @@ def _bind(p, *, usable_pages, state_slots=0, per_req=1, reserve_null_block=False
     kv = BlockPool(pages, reserve_null_block=reserve_null_block)
     assert kv.num_usable_blocks == usable_pages
     p.bind_block_manager(
-        SimpleNamespace(kv=kv, num_state_slots=state_slots, state_slots_per_req=per_req)
+        SimpleNamespace(
+            kv=kv,
+            num_state_slots=state_slots,
+            state_slots_per_req=per_req,
+            live_slot_statistics=dict,
+        )
     )
 
 
