@@ -201,6 +201,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
 #              draft with exact-match acceptance (default 1 at c192, else 0; P, a producer, ignores it)
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
+#   D_MONO_DP  1: D's partial mono (LLM-Booster #879): the MoE layers' router + latent projections as fused
+#              launches (K2-DP) and the KDA verify's f_b_proj inside its fused conv kernel (default 0)
+#   D_MONO_DP_PARTS  which of them: k2,gate (default both)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
 #   P_SPLIT    PP layer split (default 12,13,13,13,12,11,11,8, #813)
@@ -309,6 +312,7 @@ D)
   # At temperature 1.0 a greedy draft is accepted only when the target samples its argmax; lossless sampling draws the
   # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
   [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
+  [ "${D_MONO_DP:-0}" = 1 ] && export ATOM_KIMI_MONO_DP=1 ATOM_KIMI_MONO_DP_PARTS=${D_MONO_DP_PARTS:-k2,gate}
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
