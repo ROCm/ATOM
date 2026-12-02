@@ -198,3 +198,36 @@ def test_the_cost_of_the_votes_is_counted(world):
     _, outcomes = _run(world(2), 2, _buckets(buckets=4))
 
     assert outcomes[0][1] == 5  # and `seconds` is what ModelRunner logs, per vote
+
+
+def test_a_rank_that_fails_before_its_first_step_announces_it_at_its_peers_first_vote(
+    world,
+):
+    def capture(rank, vote, log):
+        if rank == 3:
+            vote.announce("RuntimeError('failed at entry')")  # before any step
+            return
+        for k in range(5):
+            if not vote.proceed():
+                break
+            with vote.guard():
+                log.append(k)
+
+    logs, outcomes = _run(world(4), 4, capture)
+
+    assert logs[:3] == [[], [], []], "nothing ran anywhere"
+    assert all(o[1] == 1 for o in outcomes[:3]), "stopped at the first vote"
+    assert all("a peer rank failed" in outcomes[r][0] for r in range(3))
+
+
+def test_a_failure_after_the_last_vote_has_nobody_to_tell(monkeypatch):
+    def forbidden(*a, **k):
+        raise AssertionError("no peer waits for another vote")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", forbidden)
+    vote = CaptureVote(group=object())
+    vote.finished = True  # as `finish` leaves it
+
+    vote.announce("late")
+
+    assert vote.failure == "late" and vote.votes == 0

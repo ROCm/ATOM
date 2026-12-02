@@ -4540,6 +4540,9 @@ class ModelRunner:
         if self.enforce_eager:
             return {"graphs": "eager", "graph_error": None, "capture_s": 0.0}
         started = time.perf_counter()
+        # The ranks' votes start here, so a rank that fails before the capture's first step
+        # (or between its steps) still answers its peers' next vote (`capture_vote`).
+        vote = self._next_capture_vote = CaptureVote.for_world(self.rank_name)
         try:
             torch.cuda.synchronize()
             drop_cudagraphs(self)
@@ -4547,10 +4550,11 @@ class ModelRunner:
             recapture_cudagraphs(self)
         except Exception as exc:
             logger.exception(f"[{self.rank_name}] recapture of the CUDA graphs failed")
-            if (
-                self.graphs_failed is None
-            ):  # failed before the capture: drop what is left
+            vote.announce(repr(exc))
+            if self.graphs_failed is None:  # failed outside a step: drop what is left
                 degrade_cudagraphs(self, repr(exc))
+        finally:
+            self.__dict__.pop("_next_capture_vote", None)
         return {
             "graphs": "captured" if self.graphs_failed is None else "failed",
             "graph_error": self.graphs_failed,
@@ -4676,7 +4680,9 @@ class ModelRunner:
 
         # Every rank of every engine agrees before each step that runs collectives, so one
         # that fails does not strand the others (`capture_vote`).
-        vote = self.capture_vote = CaptureVote.for_world(self.rank_name)
+        vote = self.capture_vote = self.__dict__.pop(
+            "_next_capture_vote", None
+        ) or CaptureVote.for_world(self.rank_name)
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
