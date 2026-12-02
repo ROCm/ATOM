@@ -1426,6 +1426,7 @@ _V4_PRO_LAYOUT = {
     "topk": 6,
     "quant": "a8w4",
     "swiglu_limit": 10.0,
+    "act": "silu",
 }
 
 
@@ -1451,6 +1452,40 @@ def test_mega_method_refuses_a_concurrent_shared_stream_on_a_fused_route(
     assert queried == [_V4_PRO_LAYOUT]
     other = object.__new__(moe_ops.Mxfp4MoEMethod)
     assert other.allows_concurrent_shared_stream(experts)
+
+
+def test_mega_route_query_asks_for_the_layers_activation(monkeypatch, atom_modules):
+    """A SwiGLU-OAI layer (M3.1) is queried as such: AITER fuses M3.1's EP4
+    layout only for swigluoai, so a SiLU query would answer for another kernel."""
+    from aiter import ActivationType
+
+    moe_ops = atom_modules.moe
+    queried = _stub_fused_route_query(monkeypatch, True)
+    moe = SimpleNamespace(
+        ep_size=4,
+        num_experts=128,
+        experts_per_token=4,
+        a_quant_dtype=None,
+        checkpoint_a_quant_dtype="fp4",
+    )
+    layer = SimpleNamespace(activation=ActivationType.Swiglu, swiglu_limit=7.0)
+
+    moe_ops.MegaMxfp4MoEMethod.shared_stream_allowed(
+        moe, layer, model_dim=6144, inter_dim=3072
+    )
+
+    assert queried == [
+        {
+            "world_size": 4,
+            "model_dim": 6144,
+            "inter_dim": 3072,
+            "experts": 128,
+            "topk": 4,
+            "quant": "a4w4",
+            "swiglu_limit": 7.0,
+            "act": "swigluoai",
+        }
+    ]
 
 
 @pytest.mark.parametrize("fused", [False, True])

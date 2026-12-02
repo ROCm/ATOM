@@ -646,7 +646,11 @@ def test_fused_route_is_decided_by_aiter_query(monkeypatch, arch, fused):
     )
 
     assert mega.mega_builds_fused_route(**layout) is fused
-    assert queried == [layout]
+    # the activation is part of the query: AITER fuses a layout per activation
+    assert queried == [{**layout, "act": "silu"}]
+    queried.clear()
+    assert mega.mega_builds_fused_route(**layout, act="swigluoai") is fused
+    assert queried == [{**layout, "act": "swigluoai"}]
 
 
 @pytest.mark.parametrize("fused", [False, True])

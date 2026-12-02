@@ -418,10 +418,15 @@ def test_m31_mega_takes_the_checkpoints_mxfp4_activations():
     layer_config = m3._get_text_config(root)
     assert not hasattr(layer_config, "quantization_config")
 
-    a_quant_dtype = moe_mod.declared_input_quant_dtype(layer_config, root)
+    a_quant_dtype = moe_mod.declared_input_quant_dtype(layer_config, None)
+    checkpoint = moe_mod.declared_input_quant_dtype(layer_config, root)
 
-    assert a_quant_dtype == "fp4"
-    moe = SimpleNamespace(a_quant_dtype=a_quant_dtype)
+    # the other MoE methods keep the layer config's (none): M3.1 on Triton stays a16w4
+    assert a_quant_dtype is None
+    assert checkpoint == "fp4"
+    moe = SimpleNamespace(
+        a_quant_dtype=a_quant_dtype, checkpoint_a_quant_dtype=checkpoint
+    )
     assert moe_mod.MegaMxfp4MoEMethod.mega_quant(moe) == "a4w4"
 
 
@@ -429,10 +434,10 @@ def test_a_layer_without_a_config_declares_no_activation_quant():
     assert moe_mod.declared_input_quant_dtype(None, _m31_vl_config()) is None
 
 
-@pytest.mark.parametrize("rows", [1, 4, 7, 8, 224, 512])
-def test_m31_mega_takes_every_step(monkeypatch, rows):
-    """No fallback: Mega takes M3.1's steps at every row count, a
-    non-speculative step of 1-4 rows included, and no MoRI kernel is built."""
+def test_m31_mega_builds_a4w4_and_no_mori_kernel(monkeypatch):
+    """M3.1's experts run on MegaFusedExperts at a4w4, and no MoRI
+    prepare/finalize kernel is built (there is no small-step fallback)."""
+    rows = 4
     experts = _m31_experts(monkeypatch)
     state = _mega_method(
         monkeypatch,

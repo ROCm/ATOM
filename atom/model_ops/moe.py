@@ -2764,10 +2764,12 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     def mega_quant(moe: FusedMoEConfig) -> str:
         """Activation x weight format of the MegaMoEV2 instances: MXFP4 where the
         checkpoint declares MXFP4 expert activations, else a8w4 (FP8/MXFP8, or
-        none declared)."""
-        act_quant = MoEActivationQuant.from_model_config(
-            getattr(moe, "a_quant_dtype", None)
-        )
+        none declared). Reads the checkpoint's declaration (root config
+        included), so a VL model's experts built from its text_config count."""
+        declared = getattr(moe, "checkpoint_a_quant_dtype", None)
+        if declared is None:
+            declared = getattr(moe, "a_quant_dtype", None)
+        act_quant = MoEActivationQuant.from_model_config(declared)
         return "a4w4" if act_quant is MoEActivationQuant.FP4 else "a8w4"
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
@@ -2799,6 +2801,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         so, and a layout AITER does not fuse takes only that one. The layout
         is the one ``MegaFusedExperts`` builds its instances for."""
         from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            mega_act,
             mega_builds_fused_route,
             mega_swiglu_limit,
         )
@@ -2811,6 +2814,7 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             topk=moe.experts_per_token,
             quant=cls.mega_quant(moe),
             swiglu_limit=mega_swiglu_limit(layer),
+            act=mega_act(layer),
         )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
@@ -4058,9 +4062,13 @@ class FusedMoE(torch.nn.Module):
             # NVFP4 is currently always converted to MXFP4 by online
             # quantization; its input stages (FP4 values, FP8 scales) do not
             # describe the converted layer's activations.
-            a_quant_dtype = None
+            a_quant_dtype = checkpoint_a_quant_dtype = None
         else:
-            a_quant_dtype = declared_input_quant_dtype(
+            # The layer's own config, as before: the Triton and AITER methods
+            # key their kernels on it. MegaMoE also reads the root config's
+            # declaration (M3.1's experts get the text_config, which has none).
+            a_quant_dtype = declared_input_quant_dtype(config, None)
+            checkpoint_a_quant_dtype = declared_input_quant_dtype(
                 config, getattr(atom_config, "hf_config", None)
             )
 
@@ -4073,6 +4081,7 @@ class FusedMoE(torch.nn.Module):
             expert_layout=self.expert_layout,
             in_dtype=atom_config.torch_dtype,
             a_quant_dtype=a_quant_dtype,
+            checkpoint_a_quant_dtype=checkpoint_a_quant_dtype,
             mxfp4_fp8_activations=mxfp4_fp8_activations,
             max_num_tokens=moe_token_capacity,
             has_bias=self.has_bias,

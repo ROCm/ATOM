@@ -160,6 +160,16 @@ def mega_swiglu_limit(layer) -> float:
     return float(getattr(layer, "swiglu_limit", 0.0))
 
 
+def mega_act(layer) -> str:
+    """The GEMM1 activation a Mega instance for ``layer`` is built with and AITER
+    is asked about: ``"swigluoai"`` for SwiGLU-OAI experts, else ``"silu"``."""
+    from aiter import ActivationType
+
+    if getattr(layer, "activation", None) == ActivationType.Swiglu:
+        return "swigluoai"
+    return "silu"
+
+
 def mega_combine_wire(layer) -> str:
     """The combine wire a Mega instance for ``layer`` is built with: ``"bf16"``
     where the model sets it on its experts, else ``"auto"`` (each route's own)."""
@@ -175,9 +185,10 @@ def mega_builds_fused_route(
     topk: int,
     quant: str,
     swiglu_limit: float,
+    act: str = "silu",
 ) -> bool:
     """Whether AITER's fused (small- and large-input) MegaMoEV2 kernels serve
-    this layout, by AITER's own query (``fused_layout_supported``).
+    this layout and activation, by AITER's own query (``fused_layout_supported``).
 
     With ``routed=True`` an instance on such a layout builds the small-input
     route on 256-CU parts and the large-input route at the capacities AITER
@@ -199,6 +210,7 @@ def mega_builds_fused_route(
         topk=topk,
         quant=quant,
         swiglu_limit=float(swiglu_limit),
+        act=act,
     )
 
 
@@ -855,7 +867,7 @@ class MegaFusedExperts:
             # token count; request count alone is insufficient under MTP.
             mtpr=self._mtpr,
             swiglu_limit=mega_swiglu_limit(self._layer),
-            act=acts.get(activation, "silu"),
+            act=mega_act(self._layer),
             combine_wire=mega_combine_wire(self._layer),
             quant=self._quant,
         )
