@@ -37,7 +37,7 @@ import numpy as np
 import pytest
 from conftest import MockConfig
 
-from atom.distributed.kv_events import MEDIUM_GPU, BlockStored
+from atom.distributed.kv_events import BlockStored, event_encoder
 from atom.entrypoints.openai.serving_chat import build_chat_response
 from atom.entrypoints.openai.serving_completion import build_completion_response
 from atom.model_engine.block_manager import BlockManager, _make_block_stored
@@ -165,38 +165,33 @@ def test_a_block_refuses_to_store_a_list():
     assert len({len(gc.get_referents(new_token_ids(range(n)))) for n in (3, 300)}) == 1
 
 
-def test_a_kv_event_refuses_to_carry_an_array():
+def test_a_kv_event_carries_an_array_through_the_event_encoder():
     """`BlockStored` is msgpack-encoded, and `KVEventPublisher.publish` counts
-    encode errors rather than raising -- so an array reaches the wire as
-    nothing at all."""
+    encode errors rather than raising -- so an array a plain encoder cannot
+    encode would reach the wire as nothing at all. The publisher's encoder
+    (`event_encoder`) writes it as the array a list would be."""
     tokens = [1, 2, 3]
-    event = _make_block_stored([100], tokens, None, block_size=4)
-    assert msgspec.msgpack.Encoder().encode(event)
+    as_list = _make_block_stored([100], tokens, None, block_size=4)
+    as_array = _make_block_stored([100], new_token_ids(tokens), None, block_size=4)
+    encoder = event_encoder()
+    decode = msgspec.msgpack.Decoder(BlockStored).decode
+    assert decode(encoder.encode(as_array)) == decode(encoder.encode(as_list))
+    assert decode(encoder.encode(as_array)).token_ids == tokens
 
-    with pytest.raises(AssertionError, match="must be a list"):
-        _make_block_stored([100], new_token_ids(tokens), None, block_size=4)
-
-    # Control: the encoder is what the assert is standing in front of.
+    # Control: why the publisher does not use a plain encoder.
     with pytest.raises(TypeError, match="array"):
-        msgspec.msgpack.Encoder().encode(
-            BlockStored(
-                block_hashes=[100],
-                parent_block_hash=None,
-                token_ids=new_token_ids(tokens),
-                block_size=4,
-                lora_id=None,
-                medium=MEDIUM_GPU,
-                lora_name=None,
-            )
-        )
+        msgspec.msgpack.Encoder().encode(as_array)
+    # Anything else the hook is asked for is still an encode error.
+    with pytest.raises((TypeError, NotImplementedError)):
+        encoder.encode({"x": object()})
 
 
 def test_every_event_a_publish_path_emits_reaches_the_wire(seq_factory):
     """The boundary assert only fires on a path a test actually walks.
 
-    `publish_loaded_prefix` reports a load's blocks from a slice of
-    `seq.token_ids`, encoded by `pack_token_ids`, and it emits nothing unless
-    KV events are on -- so
+    `publish_loaded_prefix` reports a load's blocks with their tokens as the
+    `array("i")` the sequence keeps, and it emits nothing unless KV events are
+    on -- so
     the suite drove it for its return value and never looked at what it put in
     the log. Encoding the whole batch is what makes the type load-bearing.
     """
@@ -222,7 +217,7 @@ def test_every_event_a_publish_path_emits_reaches_the_wire(seq_factory):
 
     stored = [e for e in bm._event_log if isinstance(e, BlockStored)]
     assert len(stored) >= 2, "a publish path emitted nothing; nothing was checked"
-    encoder = msgspec.msgpack.Encoder()
+    encoder = event_encoder()
     for event in bm._event_log:
         assert encoder.encode(event)
 

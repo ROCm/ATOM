@@ -11,7 +11,6 @@ from math import inf, isinf
 from time import monotonic
 from weakref import WeakKeyDictionary
 
-import msgspec
 import numpy as np
 
 from atom.config import Config, DCPConfig
@@ -21,7 +20,6 @@ from atom.distributed.kv_events import (
     BlockRemoved,
     BlockStored,
     KVCacheEvent,
-    pack_token_ids,
 )
 from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
 from atom.model_engine.block_pool import BlockPool
@@ -55,7 +53,7 @@ logger = logging.getLogger("atom")
 
 def _make_block_stored(
     hashes: list[int],
-    tokens: list[int] | msgspec.Raw,
+    tokens: list[int] | array.array,
     parent: int | None,
     block_size: int,
     medium: str = MEDIUM_GPU,
@@ -79,15 +77,8 @@ def _make_block_stored(
     matched by tokens. It borrows the shape of vLLM's `(mm_identifier, offset)`
     pair, but not its meaning (vLLM's offset is the media's position).
     """
-    # A list, or the array already encoded (`pack_token_ids`), not the
-    # `array("i")` the publish paths carry: the event is msgpack-encoded and
-    # msgspec has no encoding for an array. The publisher counts encode
-    # failures rather than raising, so an array here takes the event stream
-    # down without stopping anything.
-    assert isinstance(tokens, (list, msgspec.Raw)), (
-        "BlockStored.token_ids must be a list or the encoded array "
-        f"(pack_token_ids), got {type(tokens).__name__}"
-    )
+    # `tokens` is a list or an `array("i")`: the publisher's encoder
+    # (`kv_events.event_encoder`) writes either as the same msgpack array.
     extra_keys = None
     if cache_seed != -1:
         extra_keys = [((format(cache_seed & (2**64 - 1), "016x"), 0),)] * len(hashes)
@@ -650,7 +641,11 @@ class BlockManager:
             # Evictions in a row report as one event: a load evicts a block for
             # each it brings in, a thousand at a time.
             last = self._event_log[-1] if self._event_log else None
-            if type(last) is BlockRemoved:
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
                 last.block_hashes.append(h)
             else:
                 self._event_log.append(_make_block_removed([h]))
@@ -3503,10 +3498,13 @@ class BlockManager:
             return 0
 
         indexed_tokens = 0
-        record = self._event_log is not None
-        # Blocks indexed in a row report as one run, as `hash_blocks` reports a
-        # forward's. One already indexed reports nothing, and ends the run.
-        run_start, run_parent, run_hashes = start_block, parent_hash, []
+        log = self._event_log
+        # The BlockStored the blocks indexed in a row join, as `hash_blocks`
+        # reports a forward's as one run: a load indexes a thousand blocks at
+        # a time, and an event for each, its tokens boxed into a list, more
+        # than doubled what the load costs the scheduler thread. A block
+        # already indexed reports nothing, and the next one starts a run.
+        run: BlockStored | None = None
         for i in range(start_block, end_block):
             token_ids = self._hash_block_tokens(seq, i)
             block_id = seq.block_table[i]
@@ -3542,44 +3540,32 @@ class BlockManager:
                 # is safe because `_unindex` only drops an entry that still
                 # points at the block being reused.
                 block.update(block_hash, token_ids)
-                if run_hashes:
-                    self._record_loaded_run(seq, run_start, run_hashes, run_parent)
-                    run_hashes = []
+                run = None
             else:
                 self.kv.publish(block_id, block_hash, token_ids)
-                if record:
-                    if not run_hashes:
-                        run_start, run_parent = i, parent_hash
-                    run_hashes.append(block_hash)
+                if log is not None:
+                    if run is not None and log[-1] is run:
+                        run.block_hashes.append(block_hash)
+                        run.token_ids.extend(token_ids)
+                        if run.extra_keys is not None:
+                            run.extra_keys.append(run.extra_keys[0])
+                    else:
+                        run = _make_block_stored(
+                            [block_hash],
+                            # A copy: the block keeps `token_ids` itself, and
+                            # the run grows its array in place.
+                            token_ids[:],
+                            parent_hash if parent_hash != -1 else None,
+                            hbs,
+                            token_offset=i * hbs,
+                            cache_seed=seq.cache_seed,
+                        )
+                        log.append(run)
 
             indexed_tokens += hbs
             parent_hash = block_hash
 
-        if run_hashes:
-            self._record_loaded_run(seq, run_start, run_hashes, run_parent)
         return indexed_tokens
-
-    def _record_loaded_run(
-        self, seq: Sequence, start_block: int, hashes: list[int], parent: int
-    ) -> None:
-        """One BlockStored for the blocks from `start_block` a load indexed in a row.
-
-        A load indexes a thousand blocks at a time. An event for each, its
-        tokens boxed into a list, more than doubled what the load costs the
-        scheduler thread.
-        """
-        hbs = self._hash_block_size()
-        tokens = seq.token_ids[start_block * hbs : (start_block + len(hashes)) * hbs]
-        self._event_log.append(
-            _make_block_stored(
-                hashes,
-                pack_token_ids(tokens),
-                parent if parent != -1 else None,
-                hbs,
-                token_offset=start_block * hbs,
-                cache_seed=seq.cache_seed,
-            )
-        )
 
     def register_received_prefix(self, seq: Sequence) -> int:
         """Hash received prompt blocks into the prefix cache so subsequent
