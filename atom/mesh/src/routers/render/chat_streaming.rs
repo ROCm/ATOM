@@ -97,7 +97,10 @@ async fn run_chat_stream(
     let created = ctx.created;
     let mut system_fingerprint: Option<String> = None;
 
+    // A literal answer the prompt opened no reasoning before is all answer.
+    let literal_answer = ctx.reads_answer_literally();
     let reasoning_parser_available = separate_reasoning
+        && (ctx.prompt_opener.is_some() || !literal_answer)
         && ctx
             .reasoning_parser_factory
             .as_ref()
@@ -110,13 +113,16 @@ async fn run_chat_stream(
             })
             .unwrap_or(false);
 
-    let used_json_schema = match tool_choice {
-        Some(ToolChoice::Function { .. }) => true,
-        Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
-        Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
-        _ => false,
-    };
-    let is_specific_function = matches!(tool_choice, Some(ToolChoice::Function { .. }));
+    // ATOM derives a forced choice's format itself: the model's own tool syntax.
+    let used_json_schema = !ctx.reads_as_atom
+        && match tool_choice {
+            Some(ToolChoice::Function { .. }) => true,
+            Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
+            Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
+            _ => false,
+        };
+    let is_specific_function =
+        used_json_schema && matches!(tool_choice, Some(ToolChoice::Function { .. }));
 
     let tool_parser_available = tools.is_some()
         && ctx
@@ -141,6 +147,12 @@ async fn run_chat_stream(
     let mut prompt_tokens: u32 = 0;
     let mut completion_tokens: u32 = 0;
     let mut atom_extras: Option<AtomUsage> = None;
+    let include_usage = stream_options
+        .as_ref()
+        .is_some_and(|opts| opts.include_usage.unwrap_or(false));
+    // As ATOM's HTTP chat_finish_frames: on the finish chunk, or a usage-only chunk after it.
+    let usage_on_finish = ctx.usage_on_finish;
+    let null_usage = usage_on_finish && include_usage;
     let mut has_tool_call = false;
 
     let mut stop_decoder = ctx.stop_decoder;
@@ -151,6 +163,17 @@ async fn run_chat_stream(
 
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(engine_error_to_string)?;
+        if is_first && ctx.reads_as_atom {
+            // On the engine's first message, text or not, as ATOM's HTTP chat opens its stream.
+            let first_chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                .created(created)
+                .add_choice_content(INDEX, "assistant", "")
+                .maybe_system_fingerprint(system_fingerprint.clone())
+                .build();
+            format_sse_chunk_into(&mut sse_buffer, &first_chunk, null_usage);
+            send_bytes(tx, &sse_buffer, "first chunk")?;
+            is_first = false;
+        }
         match chunk {
             TokenChunk::Partial {
                 token_ids,
@@ -172,7 +195,7 @@ async fn run_chat_stream(
                         .add_choice_role(INDEX, "assistant")
                         .maybe_system_fingerprint(system_fingerprint.clone())
                         .build();
-                    format_sse_chunk_into(&mut sse_buffer, &first_chunk);
+                    format_sse_chunk_into(&mut sse_buffer, &first_chunk, null_usage);
                     send_bytes(tx, &sse_buffer, "first chunk")?;
                     is_first = false;
                 }
@@ -186,6 +209,7 @@ async fn run_chat_stream(
                         ctx.reasoning_parser_factory.as_ref(),
                         ctx.configured_reasoning_parser.as_deref(),
                         ctx.prompt_opener.as_deref(),
+                        literal_answer,
                         request_id,
                         model,
                         created,
@@ -193,7 +217,7 @@ async fn run_chat_stream(
                     )
                     .await;
                     if let Some(c) = reasoning_chunk {
-                        format_sse_chunk_into(&mut sse_buffer, &c);
+                        format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "reasoning chunk")?;
                     }
                     delta = normal_text;
@@ -239,7 +263,7 @@ async fn run_chat_stream(
                     };
 
                     for c in tool_chunks {
-                        format_sse_chunk_into(&mut sse_buffer, &c);
+                        format_sse_chunk_into(&mut sse_buffer, &c, null_usage);
                         send_bytes(tx, &sse_buffer, "tool call chunk")?;
                     }
                     continue;
@@ -254,7 +278,7 @@ async fn run_chat_stream(
                         .add_choice_content_with_logprobs(INDEX, "assistant", delta, chat_logprobs)
                         .maybe_system_fingerprint(system_fingerprint.clone())
                         .build();
-                    format_sse_chunk_into(&mut sse_buffer, &content_chunk);
+                    format_sse_chunk_into(&mut sse_buffer, &content_chunk, null_usage);
                     send_bytes(tx, &sse_buffer, "content chunk")?;
                 }
             }
@@ -272,7 +296,7 @@ async fn run_chat_stream(
                             .add_choice_content(INDEX, "assistant", text)
                             .maybe_system_fingerprint(system_fingerprint.clone())
                             .build();
-                        format_sse_chunk_into(&mut sse_buffer, &chunk);
+                        format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
                         send_bytes(tx, &sse_buffer, "flushed content")?;
                     }
                 }
@@ -314,14 +338,25 @@ async fn run_chat_stream(
                     .add_choice_tool_call_delta(INDEX, delta)
                     .maybe_system_fingerprint(system_fingerprint.clone())
                     .build();
-                let s = serde_json::to_string(&chunk)
-                    .map_err(|e| format!("Failed to serialize tool chunk: {}", e))?;
-                tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
-                    .map_err(|_| "send unstreamed".to_string())?;
+                format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                send_bytes(tx, &sse_buffer, "unstreamed tool args")?;
             }
         }
     }
 
+    let usage = Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        completion_tokens_details: None,
+    };
+    // The chunk that carries the usage, with ATOM's fields (the cached tokens) for ATOM's.
+    let with_usage = |chunk: &ChatCompletionStreamResponse| match &atom_extras {
+        None => serde_json::to_string(chunk),
+        Some(atom) => atom
+            .extend_response(chunk, atom_usage::CHAT_STREAM)
+            .map(|v| v.to_string()),
+    };
     if let Some(fr) = finish_reason_str {
         let final_fr = if has_tool_call && fr == "stop" {
             "tool_calls".to_string()
@@ -332,35 +367,26 @@ async fn run_chat_stream(
             .created(created)
             .add_choice_finish_reason(INDEX, final_fr, matched_stop_value)
             .maybe_system_fingerprint(system_fingerprint.clone())
+            .maybe_usage(usage_on_finish.then(|| usage.clone()))
             .build();
-        let s = serde_json::to_string(&chunk)
-            .map_err(|e| format!("Failed to serialize finish chunk: {}", e))?;
+        let s =
+            with_usage(&chunk).map_err(|e| format!("Failed to serialize finish chunk: {}", e))?;
         tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
             .map_err(|_| "send finish".to_string())?;
     }
 
-    if let Some(opts) = stream_options {
-        if opts.include_usage.unwrap_or(false) {
-            let usage_chunk = ChatCompletionStreamResponse::builder(request_id, model)
-                .created(created)
-                .usage(Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                    completion_tokens_details: None,
-                })
-                .maybe_system_fingerprint(system_fingerprint.clone())
-                .build();
-            let s = match &atom_extras {
-                None => serde_json::to_string(&usage_chunk),
-                Some(atom) => atom
-                    .extend_response(&usage_chunk, atom_usage::CHAT_STREAM)
-                    .map(|v| v.to_string()),
-            }
+    // ATOM's HTTP chat ends every stream with its usage chunk unless the finish chunk
+    // carries it (`chat_finish_frames`); SGLang's and vLLM's only under include_usage.
+    if !usage_on_finish && (include_usage || atom_extras.is_some()) {
+        let usage_chunk = ChatCompletionStreamResponse::builder(request_id, model)
+            .created(created)
+            .usage(usage)
+            .maybe_system_fingerprint(system_fingerprint.clone())
+            .build();
+        let s = with_usage(&usage_chunk)
             .map_err(|e| format!("Failed to serialize usage chunk: {}", e))?;
-            tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
-                .map_err(|_| "send usage".to_string())?;
-        }
+        tx.send(Ok(Bytes::from(format!("data: {}\n\n", s))))
+            .map_err(|_| "send usage".to_string())?;
     }
 
     stream.mark_completed();
@@ -411,6 +437,7 @@ async fn process_reasoning_stream(
     factory: Option<&ReasoningParserFactory>,
     configured: Option<&str>,
     prompt_opener: Option<&str>,
+    literal_answer: bool,
     request_id: &str,
     model: &str,
     created: u64,
@@ -440,7 +467,7 @@ async fn process_reasoning_stream(
     };
     let (parse_result, in_reasoning) = {
         let mut parser = parser_arc.lock().await;
-        let result = parser.parse_reasoning_streaming_incremental(delta);
+        let result = super::chat_aggregator::read_piece(parser.as_mut(), delta, literal_answer);
         let in_reasoning = parser.is_in_reasoning();
         (result, in_reasoning)
     };
@@ -591,10 +618,23 @@ async fn process_tool_calls_stream(
 }
 
 #[inline]
-fn format_sse_chunk_into(buffer: &mut Vec<u8>, chunk: &ChatCompletionStreamResponse) {
+fn format_sse_chunk_into(
+    buffer: &mut Vec<u8>,
+    chunk: &ChatCompletionStreamResponse,
+    null_usage: bool,
+) {
     buffer.clear();
     buffer.extend_from_slice(b"data: ");
-    if let Err(e) = serde_json::to_writer(&mut *buffer, chunk) {
+    let written = if null_usage && chunk.usage.is_none() {
+        // ATOM's `usage: null` on each chunk before the one carrying the usage.
+        serde_json::to_value(chunk).and_then(|mut value| {
+            value["usage"] = Value::Null;
+            serde_json::to_writer(&mut *buffer, &value)
+        })
+    } else {
+        serde_json::to_writer(&mut *buffer, chunk)
+    };
+    if let Err(e) = written {
         error!("Failed to serialize SSE chunk: {}", e);
         buffer.clear();
         buffer.extend_from_slice(b"data: ");

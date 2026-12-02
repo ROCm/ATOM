@@ -12,6 +12,13 @@ use super::{
     tokenizer::tokenizer_registry_with_hf,
 };
 
+/// Registers `worker` as registration does, admitting its rendering (`ModelRendering`).
+pub(crate) fn register_worker(ctx: &AppContext, worker: Arc<dyn Worker>) {
+    let mut renderings = ctx.model_renderings.lock();
+    renderings.admit(ctx, worker.as_ref()).unwrap();
+    ctx.worker_registry.register(worker);
+}
+
 pub(crate) fn app_context() -> Arc<AppContext> {
     app_context_with(Vec::new())
 }

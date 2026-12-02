@@ -13,7 +13,9 @@ use crate::{
         chat::{ChatChoice, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse},
         common::{FunctionCallResponse, ToolCall, ToolChoice, ToolChoiceValue, Usage},
     },
-    reasoning_parser::{ParserFactory as ReasoningParserFactory, ParserResult},
+    reasoning_parser::{
+        ParseError, ParserFactory as ReasoningParserFactory, ParserResult, ReasoningParser,
+    },
     routers::{
         comm::error,
         prepare::{
@@ -118,6 +120,7 @@ async fn aggregate(
             })
             .unwrap_or(false);
 
+    let literal_answer = ctx.reads_answer_literally();
     let mut stop_decoder = ctx.stop_decoder;
     let mut choices = Vec::with_capacity(completes.len());
     for (idx, complete) in completes.iter().enumerate() {
@@ -135,6 +138,8 @@ async fn aggregate(
             ctx.configured_tool_parser.as_deref(),
             ctx.configured_reasoning_parser.as_deref(),
             ctx.prompt_opener.as_deref(),
+            ctx.reads_as_atom,
+            literal_answer,
         )
         .await;
         match res {
@@ -194,6 +199,8 @@ async fn process_choice(
     configured_tool_parser: Option<&str>,
     configured_reasoning_parser: Option<&str>,
     prompt_opener: Option<&str>,
+    reads_as_atom: bool,
+    literal_answer: bool,
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
         TokenChunk::Complete {
@@ -232,7 +239,8 @@ async fn process_choice(
     let mut reasoning_text: Option<String> = None;
     let mut processed_text = final_text;
 
-    if reasoning_available {
+    // A literal answer the prompt opened no reasoning before is all answer.
+    if reasoning_available && (prompt_opener.is_some() || !literal_answer) {
         if let Some(factory) = reasoning_parser_factory {
             let result = split_reasoning(
                 factory,
@@ -241,6 +249,7 @@ async fn process_choice(
                 &pieces,
                 &processed_text,
                 prompt_opener,
+                literal_answer,
             )
             .await
             .map_err(|e| format!("Reasoning parsing error: {}", e))?;
@@ -258,12 +267,14 @@ async fn process_choice(
     );
 
     if tool_choice_enabled && chat_request.tools.is_some() {
-        let used_json_schema = match &chat_request.tool_choice {
-            Some(ToolChoice::Function { .. }) => true,
-            Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
-            Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
-            _ => false,
-        };
+        // ATOM derives a forced choice's format itself: the model's own tool syntax.
+        let used_json_schema = !reads_as_atom
+            && match &chat_request.tool_choice {
+                Some(ToolChoice::Function { .. }) => true,
+                Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
+                Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
+                _ => false,
+            };
 
         if used_json_schema {
             (tool_calls, processed_text) = parse_json_schema_response(
@@ -306,11 +317,8 @@ async fn process_choice(
         index,
         message: ChatCompletionMessage {
             role: "assistant".to_string(),
-            content: if processed_text.is_empty() {
-                None
-            } else {
-                Some(processed_text)
-            },
+            // ATOM's HTTP chat answers "" when empty; None leaves the key out.
+            content: (reads_as_atom || !processed_text.is_empty()).then_some(processed_text),
             tool_calls,
             reasoning_content: reasoning_text,
         },
@@ -339,12 +347,13 @@ async fn split_reasoning(
     pieces: &[String],
     text: &str,
     opener: Option<&str>,
+    literal: bool,
 ) -> Result<ParserResult, String> {
     let opened: Cow<str> = match opener {
         Some(opener) => format!("{opener}{text}").into(),
         None => text.into(),
     };
-    if opened.len() <= ONE_SHOT_MAX_BYTES {
+    if opened.len() <= ONE_SHOT_MAX_BYTES && !literal {
         let pooled = get_reasoning_parser(factory, configured, model);
         let mut parser = pooled.lock().await;
         return parser
@@ -355,17 +364,20 @@ async fn split_reasoning(
         return Ok(ParserResult::normal(text.to_string()));
     };
     let (mut normal, mut reasoning, mut entered) = (String::new(), String::new(), false);
-    for piece in opener.into_iter().chain(pieces.iter().map(String::as_str)) {
-        let result = parser
-            .parse_reasoning_streaming_incremental(piece)
-            .map_err(|e| e.to_string())?;
+    // The opener is parsed, no answer of its own; a literal answer is read as written.
+    let opener = opener.into_iter().map(|opener| (opener, false, false));
+    let reply = pieces.iter().map(|piece| (piece.as_str(), literal, true));
+    for (piece, literal, answers) in opener.chain(reply) {
+        let result = read_piece(parser.as_mut(), piece, literal).map_err(|e| e.to_string())?;
         entered |= parser.is_in_reasoning() || !result.reasoning_text.is_empty();
-        normal.push_str(&result.normal_text);
+        if answers {
+            normal.push_str(&result.normal_text);
+        }
         reasoning.push_str(&result.reasoning_text);
     }
     if !entered {
-        // The one-shot parse hands back a reply without reasoning untouched.
-        return Ok(ParserResult::normal(text.to_string()));
+        // The parser's reading, as the streamed reply reads it.
+        return Ok(ParserResult::normal(normal));
     }
     // It trims the text after the opener, and then what follows the closer.
     let reasoning = if parser.is_in_reasoning() {
@@ -450,6 +462,34 @@ fn finish_reason_to_str(r: &FinishReason) -> &'static str {
     }
 }
 
+/// `piece` read by `parser`. Out of the reasoning the prompt opened, a `literal` answer is
+/// read as written: the parser reads the piece that closes it only up to its closer.
+pub(super) fn read_piece(
+    parser: &mut dyn ReasoningParser,
+    piece: &str,
+    literal: bool,
+) -> Result<ParserResult, ParseError> {
+    if !literal {
+        return parser.parse_reasoning_streaming_incremental(piece);
+    }
+    if !parser.is_in_reasoning() {
+        return Ok(ParserResult::normal(piece.to_string()));
+    }
+    let mut read = ParserResult::default();
+    // A char at a time, so that nothing past the closer is parsed.
+    for (at, c) in piece.char_indices() {
+        let end = at + c.len_utf8();
+        let step = parser.parse_reasoning_streaming_incremental(&piece[at..end])?;
+        read.normal_text += &step.normal_text;
+        read.reasoning_text += &step.reasoning_text;
+        if !parser.is_in_reasoning() {
+            read.normal_text += &piece[end..];
+            break;
+        }
+    }
+    Ok(read)
+}
+
 #[cfg(test)]
 mod split_reasoning_tests {
     use super::*;
@@ -475,9 +515,64 @@ mod split_reasoning_tests {
     async fn split(parts: &[&str], opener: Option<&str>) -> ParserResult {
         let factory = ReasoningParserFactory::new();
         let text = parts.concat();
-        split_reasoning(&factory, Some("qwen3"), "m", &pieces(parts), &text, opener)
-            .await
-            .unwrap()
+        split_reasoning(
+            &factory,
+            Some("qwen3"),
+            "m",
+            &pieces(parts),
+            &text,
+            opener,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A literal answer is read as written from Kimi-K3's closer on, markers in its JSON
+    /// included, wherever the pieces split it.
+    #[tokio::test]
+    async fn a_literal_answer_is_read_as_written_from_the_closer_on() {
+        let factory = ReasoningParserFactory::new();
+        crate::reasoning::register(&factory);
+        let answer = r#"{"v":"<|open|>think<|sep|>x<|close|>think<|sep|><"}"#;
+        let reply = format!("plan<|close|>think<|sep|>{answer}");
+        let (k3, opener) = (Some("kimi_k3"), Some("<|open|>think<|sep|>"));
+        for cut in [None, Some(4), Some(9), Some(25), Some(36)] {
+            let pieces = match cut {
+                None => vec![reply.clone()],
+                Some(at) => vec![reply[..at].to_string(), reply[at..].to_string()],
+            };
+            let split = split_reasoning(&factory, k3, "m", &pieces, &reply, opener, true);
+            let result = split.await.unwrap();
+            assert_eq!(result.reasoning_text, "plan", "{cut:?}");
+            assert_eq!(result.normal_text, answer, "{cut:?}");
+        }
+        // With thinking off the prompt ends on the answer's opener: all of it is answer.
+        let off = Some("<|open|>response<|sep|>");
+        let pieces = [answer.to_string()];
+        let split = split_reasoning(&factory, k3, "m", &pieces, answer, off, true);
+        let result = split.await.unwrap();
+        assert_eq!(
+            (result.reasoning_text.as_str(), result.normal_text.as_str()),
+            ("", answer)
+        );
+    }
+
+    /// A reply declining to think drops its closer at any length.
+    #[tokio::test]
+    async fn a_long_reply_declining_to_think_drops_its_closer() {
+        let factory = ReasoningParserFactory::new();
+        let name = crate::reasoning::marker_parser_name("</mm:think>").unwrap();
+        crate::reasoning::register_marker_parser(&factory, &name);
+        for len in [100, ONE_SHOT_MAX_BYTES + 1000] {
+            let answer = "x".repeat(len);
+            let parts = ["</mm:think>", answer.as_str()];
+            let (text, read) = (parts.concat(), pieces(&parts));
+            let split = split_reasoning(&factory, Some(&name), "m", &read, &text, None, false);
+            let result = split.await.unwrap();
+            assert_eq!(result.reasoning_text, "", "len {len}");
+            assert_eq!(result.normal_text, answer, "len {len}");
+        }
     }
 
     #[tokio::test]
