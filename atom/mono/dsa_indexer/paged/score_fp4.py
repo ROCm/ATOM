@@ -1015,7 +1015,7 @@ def _scores_tp(c, one_row, bid, max_chunks):
 @traced
 def _scores_full(c, one_row, bid, max_chunks):
     a = _stage_args(c)
-    if const_expr(c.get("world", 1) == 1 and c.get("full_only", False) and c["S"] > BLOCKS):
+    if const_expr(c.get("build_world", 1) == 1 and c.get("full_only", False) and c["S"] > BLOCKS):
         # the rank-local FULL binary's two descriptors a CTA (plan rows
         # BLOCKS + bid and 2 BLOCKS + bid)
         for q in range(1, 3, 1):

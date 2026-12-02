@@ -150,6 +150,7 @@ def _pairs(c, kind, rows):
         and (c.get("full_only", False) or c.get("reindex_share", False))
         and rows > BLOCKS
         and c.get("world", 1) == 1
+        and c.get("build_world", 1) == 1
         and c.get("compact_selected_rows", False)
         and c.get("fast_select", False)
     )
