@@ -3824,8 +3824,9 @@ class Scheduler:
     ) -> None:
         """Tell the connector how many tokens this step's forward computes.
 
-        Lets lmcache_mp emit a prefill chunk's save in the step that computes
-        it (`note_scheduled_tokens`); other connectors do not define it.
+        lmcache_mp emits a chunk's save in the step that computes it. Mooncake
+        publishes an early handoff only at the first positive prefill commit;
+        MultiConnector forwards this callback to its participating connectors.
         """
         note = getattr(self.kv_connector, "note_scheduled_tokens", None)
         if callable(note):

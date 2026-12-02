@@ -240,6 +240,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D consumer: order each receive's write request after the GPU
+    # work pending on its destination memory (pages and staging row) with one
+    # event on the compute stream per receive, recorded once that memory is
+    # assigned and polled by the write-request thread, instead of a
+    # whole-device synchronize there. The
+    # device synchronize waits for the device to go idle and, while it waits,
+    # holds up the runner thread's next launch (a DP-wide decode stall).
+    # 0 restores the device synchronize.
+    "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
     # streams the chat request first and P's kv_transfer_params as a second
@@ -251,20 +260,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
     # can receive chunked transfer (`chunked_receive`), so no D gets chunked
     # metadata it cannot serve and no model needs a per-deployment opt-out.
-    # P then answers at DP dispatch with chunked-transfer metadata (line 1 of
-    # an NDJSON body) and ends the body when the prefill ends (line 2), so the
-    # router keeps P's load guard for the whole prefill. Default 0 (never
-    # offer: legacy relay for every pair); the ATOM_PD_EARLY_HANDOFF_AT_SCHEDULE
-    # follow-up turns it on by default with its own GPU A/B.
-    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "0"),
-    # With early handoff: let an early request allocate its source before D's
-    # write request arrives when P's pool provably keeps room for every
-    # registered chunked request (see MooncakeConnectorScheduler.
-    # _may_allocate_before_d). 0 = always wait for D (the D-first gate); kept
-    # for A/B only.
-    "ATOM_PD_EARLY_HANDOFF_SPECULATIVE": lambda: _flag_env(
-        "ATOM_PD_EARLY_HANDOFF_SPECULATIVE", "1"
-    ),
+    # P then answers with chunked-transfer metadata (line 1 of an NDJSON body)
+    # when its scheduler first schedules the request's prefill, not while the
+    # request queues on P, and ends the body when the prefill ends (line 2),
+    # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
+    # never offer (legacy relay for every pair).
+    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
