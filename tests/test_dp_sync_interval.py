@@ -164,7 +164,9 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             setattr(engine, name, method.__get__(engine))
         reply_to = _drained_reply({"PAUSE_DRAINED_CMD": "d"})
         engine.is_drained = lambda e=engine, h=reply_to: h(
-            SimpleNamespace(engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)),
+            SimpleNamespace(
+                engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)
+            ),
             {},
         )["drained"]
         engine._is_engine_held = lambda e=engine: bool(
