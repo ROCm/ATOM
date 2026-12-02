@@ -199,8 +199,8 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_API_SERVERS  front-end processes on D0 (--api-server-count, default 4; one process saturates at c1024)
 #   P_TRANSFER_SLOTS  P's moriio "state_transfer_slots" (default 128, #632; 0 = off)
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
-#              draft with exact-match acceptance (default 1 at every point; measured at c192, c512 / c1024 to
-#              validate, LLM-Booster #874; P, a producer, ignores it)
+#              draft with exact-match acceptance (default 1 at c192, else 0; c512 / c1024 are LLM-Booster #874;
+#              P, a producer, ignores it)
 #   D_MEGAKERNEL  1: aiter's decode megakernel on D (AITER_MEGAKERNEL=1, ROCm/aiter#7345; LLM-Booster #865). Steps
 #              with a receive bound up to 2048 tokens (256 per rank at EP8) run dispatch, both GEMMs and combine in
 #              one launch. Default 0. Needs an aiter with #7345, and no kernel running beside it: A/B it with
@@ -318,7 +318,7 @@ D)
   export ATOM_DP_SESSION_AFFINITY=1 ATOM_LOADER_NUM_THREADS=2
   # At temperature 1.0 a greedy draft is accepted only when the target samples its argmax; lossless sampling draws the
   # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
-  [ "${D_LOSSLESS:-1}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
+  [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
   [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
   [ "${D_MOE_LOC:-0}" != 0 ] && export AITER_MOE_LOC=$D_MOE_LOC
   [ -n "${D_SPEC_LOG:-}" ] && export ATOM_SPEC_REQUEST_LOG=$D_SPEC_LOG
@@ -512,7 +512,7 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
 | P KDA transfer slots (`state_transfer_slots`) | 128 | 128 | 128 |
 | DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
-| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | on (to validate) | on (to validate) | on |
+| D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (#874) | off (#874) | on |
 | D decode megakernel (`AITER_MEGAKERNEL`, `D_MEGAKERNEL`; needs aiter#7345) | off | off | off (A/B) |
 | D IOD-local MoE weights (`AITER_MOE_LOC`, `D_MOE_LOC`; needs aiter#8728) | off (A/B) | off (A/B) | off (A/B) |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
