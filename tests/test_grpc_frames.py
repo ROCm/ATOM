@@ -9,10 +9,9 @@ import struct
 import pytest
 
 from atom.entrypoints.grpc import frames
-from atom.entrypoints.openai.protocol import DEFAULT_MAX_TOKENS
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel
 
 VERSION = frames.PROTOCOL_VERSION
 # A P instance's kv_transfer_params_output shape, with every JSON kind.
@@ -24,10 +23,6 @@ KV = {
     "first_token_id": None,
     "endpoint": {"host": "10.0.0.2", "ports": [1, -2]},
 }
-# What a request that sets no sampling field reads as.
-DEFAULTS = SamplingParams(
-    max_tokens=DEFAULT_MAX_TOKENS, max_tokens_is_default=True, logprobs=False
-)
 
 
 def le32(*ids: int) -> bytes:
@@ -84,12 +79,9 @@ def test_a_submit_batch_decodes_to_what_preprocess_takes():
         top_p=0.95,
         max_tokens=77,
         ignore_eos=True,
-        logprobs_flag=True,
-        top_logprobs=2,
         required_channel=channel,
         structured_reasoning_end="</think>",
     )
-    sampling.stop_strings.many.items.extend(["Hello world", "zu"])
     spec = pb.RequestSpec(
         seq_id=(1 << 24) - 1,
         prompt_token_ids=ref(1, 16),
@@ -110,18 +102,13 @@ def test_a_submit_batch_decodes_to_what_preprocess_takes():
     assert request == frames.SubmitRequest(
         seq_id=(1 << 24) - 1,
         prompt_token_ids=[0, 5, 70000, 2**31 - 1],
-        sampling_params=SamplingParams(
-            temperature=0.6,
-            top_k=20,
-            top_p=0.95,
-            max_tokens=77,
-            ignore_eos=True,
-            stop_strings=["Hello world", "zu"],
-            logprobs=True,
-            top_logprobs=2,
-            required_channel=RequiredChannel((1, 2), (3, 4), 2, (9,)),
-            structured_reasoning_end="</think>",
-        ),
+        sampling={"temperature": 0.6, "top_k": 20, "top_p": 0.95, "max_tokens": 77},
+        ignore_eos=True,
+        structured={
+            **frames.unstructured(),
+            "required_channel": RequiredChannel((1, 2), (3, 4), 2, (9,)),
+            "structured_reasoning_end": "</think>",
+        },
         stop_token_sequences=[[5, 6], [7]],  # an empty one would match at once
         kv_transfer_params=KV,
         request_id="cmpl-1",
@@ -131,7 +118,7 @@ def test_a_submit_batch_decodes_to_what_preprocess_takes():
     )
 
 
-def test_absent_sampling_fields_read_as_the_http_routes_fill_them():
+def test_absent_sampling_fields_are_left_to_the_admission():
     specs = [
         pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4)),
         pb.RequestSpec(
@@ -139,22 +126,20 @@ def test_absent_sampling_fields_read_as_the_http_routes_fill_them():
         ),
     ]
     _, items = frames.decode_client(submit(specs, le32(9)))
-    assert [item.sampling_params for item in items] == [DEFAULTS, DEFAULTS]
+    # Absent, as Generate's Sampling leaves them: the server applies HTTP's defaults.
+    assert [item.sampling for item in items] == [{}, {"n": 0}]
+    assert all(item.structured == frames.unstructured() for item in items)
     assert all(
         item.request_id is None and item.kv_transfer_params is None for item in items
     )
 
 
-def test_explicit_zero_and_false_sampling_fields_are_kept_not_defaulted():
-    explicit = pb.SamplingParams(
-        temperature=0.0, top_k=0, top_p=1.0, max_tokens=5, logprobs_flag=False
-    )
+def test_explicit_zero_sampling_fields_are_kept_not_defaulted():
+    given = {"temperature": 0.0, "top_k": 0, "top_p": 1.0, "max_tokens": 5}
+    explicit = pb.SamplingParams(**given)
     spec = pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 4), sampling=explicit)
     _, [item] = frames.decode_client(submit([spec], le32(9)))
-    assert item.sampling_params == SamplingParams(
-        temperature=0.0, top_k=0, top_p=1.0, max_tokens=5, logprobs=False
-    )
-    assert not item.sampling_params.max_tokens_is_default
+    assert item.sampling == given
 
 
 def test_an_abort_decodes_to_its_seq_ids():
@@ -193,32 +178,51 @@ def test_a_request_the_session_cannot_read_is_rejected_alone():
         9: {"kv_transfer_params": pb.Value(string_value="not a map")},
         10: {"kv_transfer_params": pb.Value(pickled_value=ref(1, 8))},  # never loaded
         11: {"kv_transfer_params": pb.Value(tuple_value=pb.ValueList())},
-        12: {"sampling": pb.SamplingParams(top_p=2.0)},  # SamplingParams refuses it
     }
     specs = [pb.RequestSpec(seq_id=1, prompt_token_ids=ref(1, 8))] + [
         pb.RequestSpec(**{"seq_id": n, "prompt_token_ids": ref(1, 8), **fields})
         for n, fields in unreadable.items()
     ]
     _, items = frames.decode_client(submit(specs, le32(7, 8), le32(-1)))
-    assert items[0] == frames.SubmitRequest(1, [7, 8], DEFAULTS)
+    assert items[0] == frames.SubmitRequest(1, [7, 8])
     rejected = [(type(item), item.seq_id, item.code) for item in items[1:]]
     assert rejected == [(frames.Rejection, n, frames.INVALID) for n in unreadable]
 
 
+def _stop_strings() -> pb.SamplingParams:
+    sampling = pb.SamplingParams()
+    sampling.stop_strings.single = "END"
+    return sampling
+
+
 @pytest.mark.parametrize(
-    "fields",
+    "fields, name",
     [
-        {"arrive_time": 1.5},
-        {"trace": pb.TraceContext(model="m")},
-        {"prompt_hash_chain": pb.PromptHashChain()},
-        {"parent_request_id": "p"},
+        ({"arrive_time": 1.5}, "arrive_time"),
+        ({"trace": pb.TraceContext(model="m")}, "trace"),
+        ({"prompt_hash_chain": pb.PromptHashChain()}, "prompt_hash_chain"),
+        ({"parent_request_id": "p"}, "parent_request_id"),
+        ({"multimodal_data": pb.Value(null_value=True)}, "multimodal_data"),
+        ({"mrope_position_delta": 2}, "mrope_position_delta"),
+        ({"cache_seed": 9}, "cache_seed"),
+        ({"sibling_index": 1}, "sibling_index"),
+        ({"needs_independent_noise": True}, "needs_independent_noise"),
+        # The Session serves no logprobs, and takes stops as ids only.
+        ({"sampling": pb.SamplingParams(logprobs_flag=True)}, "sampling.logprobs_flag"),
+        ({"sampling": pb.SamplingParams(logprobs_count=2)}, "sampling.logprobs_count"),
+        ({"sampling": pb.SamplingParams(top_logprobs=2)}, "sampling.top_logprobs"),
+        ({"sampling": _stop_strings()}, "sampling.stop_strings"),
+        (
+            {"sampling": pb.SamplingParams(max_tokens_is_default=True)},
+            "sampling.max_tokens_is_default",
+        ),
     ],
 )
-def test_a_field_the_session_does_not_read_is_rejected_not_dropped(fields):
+def test_a_field_the_session_does_not_read_is_rejected_not_dropped(fields, name):
     spec = pb.RequestSpec(seq_id=2, prompt_token_ids=ref(1, 4), **fields)
     _, [item] = frames.decode_client(submit([spec], le32(7)))
     assert (type(item), item.code) == (frames.Rejection, frames.INVALID)
-    assert next(iter(fields)) in item.reason
+    assert item.reason == f"the Session does not read {name}"
 
 
 def test_a_message_that_is_no_session_request_is_refused_whole():

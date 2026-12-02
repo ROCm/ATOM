@@ -11,18 +11,36 @@ from typing import NamedTuple
 import numpy as np
 from google.protobuf.message import DecodeError
 
-from atom.entrypoints.openai.protocol import DEFAULT_MAX_TOKENS
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
-from atom.sampling_params import RequiredChannel, SamplingParams
+from atom.sampling_params import RequiredChannel
 
 PROTOCOL_VERSION = 1  # engine_v1's: atom_engine::wire::PROTOCOL_VERSION in Rust
 INVALID = pb.RejectedRequest.INVALID
-_DEFAULTED = ("temperature", "top_k", "top_p")  # absent: SamplingParams' defaults
+# Generate's Sampling fields, which a Session request's sampling is read as.
+SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
+# The SamplingParams fields of a chat's structured output.
+STRUCTURED_FIELDS = (
+    "required_channel",
+    "json_schema",
+    "structured_tool_format",
+    "structured_reasoning_end",
+)
 _ROUTING = ("data_parallel_rank", "dp_session_id", "dp_parent_session_id")
-# RequestSpec fields the Session does not read: it stamps arrival on its own clock,
-# hashes the prompt itself, takes no siblings and does not trace.
-_UNREAD = ("arrive_time", "prompt_hash_chain", "parent_request_id", "trace")
+# What the Session reads of a RequestSpec and of its SamplingParams. Any other field
+# set is refused, so one engine_v1 adds later is not dropped unnoticed.
+_READ = frozenset(
+    (
+        "seq_id",
+        "prompt_token_ids",
+        "sampling",
+        "stop_token_sequences",
+        "external_request_id",
+        "kv_transfer_params",
+        *_ROUTING,
+    )
+)
+_SAMPLING_READ = frozenset((*SAMPLING_FIELDS, "ignore_eos", *STRUCTURED_FIELDS))
 _COMPLETION_SCALARS = (
     "leave_reason",
     "num_prompt_tokens",
@@ -33,17 +51,26 @@ _COMPLETION_SCALARS = (
 )
 
 
+def unstructured() -> dict:
+    """STRUCTURED_FIELDS as SamplingParams holds them for a request without any."""
+    return {**dict.fromkeys(STRUCTURED_FIELDS), "structured_reasoning_end": ""}
+
+
 class FrameError(ValueError):
     """A message, or one request in it, that this codec cannot read."""
 
 
 @dataclass
 class SubmitRequest:
-    """One RequestSpec, as `InputOutputProcessor.preprocess` takes it."""
+    """One RequestSpec: its sampling as Generate's Sampling carries it, which the
+    server admits as Generate's, and the rest as `preprocess` takes it."""
 
     seq_id: int
     prompt_token_ids: list[int]
-    sampling_params: SamplingParams
+    sampling: dict = field(default_factory=dict)  # the SAMPLING_FIELDS set
+    ignore_eos: bool = False
+    # STRUCTURED_FIELDS by name, as PrepareStructuredOutput answered them.
+    structured: dict = field(default_factory=unstructured)
     stop_token_sequences: list[list[int]] = field(default_factory=list)
     kv_transfer_params: dict | None = None
     request_id: str | None = None
@@ -87,7 +114,7 @@ def decode_client(frames) -> tuple[str, list]:
     for spec in envelope.submit.requests:
         try:
             items.append(_request(spec, frames))
-        except ValueError as e:  # FrameError, or a value SamplingParams refuses
+        except ValueError as e:  # FrameError, or a value a field's type refuses
             items.append(Rejection(spec.seq_id, str(e), INVALID))
     return body, items
 
@@ -174,12 +201,9 @@ def _read(frames, parent, name: str, dtype: str) -> np.ndarray:
     return np.frombuffer(frames[ref.frame], dtype, ref.nbytes // size, ref.offset)
 
 
-def _is_set(msg, name: str) -> bool:
-    """Whether field `name` is set: present, or not its default where it has no
-    presence."""
-    if msg.DESCRIPTOR.fields_by_name[name].has_presence:
-        return msg.HasField(name)
-    return bool(getattr(msg, name))
+def _unread(msg, read: frozenset) -> list[str]:
+    """The fields set in `msg` that are not in `read`."""
+    return sorted(f.name for f, _ in msg.ListFields() if f.name not in read)
 
 
 def _optional(msg, name: str):
@@ -190,12 +214,9 @@ def _optional(msg, name: str):
 
 
 def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
-    media = ("multimodal_data", "mrope_positions", "cache_seed")
-    if spec.mrope_position_delta or any(spec.HasField(name) for name in media):
-        raise FrameError("the Session takes text prompts; this request carries media")
-    if spec.needs_independent_noise or spec.sibling_index:
-        raise FrameError("the Session takes n=1; this request is one sibling of n")
-    unread = [name for name in _UNREAD if _is_set(spec, name)]
+    unread = _unread(spec, _READ) + [
+        f"sampling.{name}" for name in _unread(spec.sampling, _SAMPLING_READ)
+    ]
     if unread:
         raise FrameError(f"the Session does not read {', '.join(unread)}")
     prompt = _read(frames, spec, "prompt_token_ids", "<i4")
@@ -204,10 +225,15 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
     kv = _value_field(spec, "kv_transfer_params")
     if kv is not None and not isinstance(kv, dict):
         raise FrameError("kv_transfer_params must be a map")
+    sampling = spec.sampling
     return SubmitRequest(
         seq_id=spec.seq_id,
         prompt_token_ids=prompt.tolist(),
-        sampling_params=_sampling(spec.sampling),
+        sampling={
+            n: getattr(sampling, n) for n in SAMPLING_FIELDS if sampling.HasField(n)
+        },
+        ignore_eos=sampling.ignore_eos,
+        structured=_structured(sampling),
         # An empty one would match at once; the HTTP path drops it as well.
         stop_token_sequences=[list(s.ids) for s in spec.stop_token_sequences if s.ids],
         kv_transfer_params=kv,
@@ -216,37 +242,20 @@ def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
     )
 
 
-def _sampling(msg: pb.SamplingParams) -> SamplingParams:
-    """Absent fields read as the HTTP routes fill omitted ones (max_tokens their
-    default, logprobs False), and n below 1 as 1, as those routes coerce it."""
-    stops, which = msg.stop_strings, msg.stop_strings.WhichOneof("value")
-    stop_strings = None
-    if which == "single":
-        stop_strings = stops.single
-    elif which == "many":
-        stop_strings = list(stops.many.items)
+def _structured(msg: pb.SamplingParams) -> dict:
+    """The structured-output fields `msg` carries, as SamplingParams holds them."""
     channel = None
     if msg.HasField("required_channel"):
         c = msg.required_channel
         channel = RequiredChannel(
             tuple(c.after), tuple(c.opening), c.opens_at, tuple(c.end_ids)
         )
-    logprobs = msg.WhichOneof("logprobs")
-    has_max = msg.HasField("max_tokens")
-    return SamplingParams(
-        **{name: getattr(msg, name) for name in _DEFAULTED if msg.HasField(name)},
-        max_tokens=msg.max_tokens if has_max else DEFAULT_MAX_TOKENS,
-        max_tokens_is_default=msg.max_tokens_is_default or not has_max,
-        n=max(msg.n, 1),
-        ignore_eos=msg.ignore_eos,
-        stop_strings=stop_strings,
-        logprobs=False if logprobs is None else getattr(msg, logprobs),
-        required_channel=channel,
-        top_logprobs=msg.top_logprobs,
-        json_schema=_optional(msg, "json_schema"),
-        structured_tool_format=_optional(msg, "structured_tool_format"),
-        structured_reasoning_end=msg.structured_reasoning_end,
-    )
+    return {
+        "required_channel": channel,
+        "json_schema": _optional(msg, "json_schema"),
+        "structured_tool_format": _optional(msg, "structured_tool_format"),
+        "structured_reasoning_end": msg.structured_reasoning_end,
+    }
 
 
 # ---------------------------------------------------------------- values ---

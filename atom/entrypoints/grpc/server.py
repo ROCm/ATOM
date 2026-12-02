@@ -12,7 +12,7 @@ import logging
 import threading
 import time
 from argparse import Namespace
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import replace
@@ -27,13 +27,12 @@ from google.protobuf.json_format import MessageToDict
 from atom.entrypoints.grpc import atom_grpc_pb2 as pb
 from atom.entrypoints.grpc import atom_grpc_pb2_grpc as pb_grpc
 from atom.entrypoints.grpc import frames
-from atom.entrypoints.grpc.session import OUTBOX, Sessions
+from atom.entrypoints.grpc.session import Sessions
 from atom.entrypoints.openai.api_compatibility import api_compatibility_for
 from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
     CompletionRequest,
     resolve_prompt_token_ids,
-    validate_max_tokens,
 )
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
 from atom.entrypoints.openai.serving_chat import (
@@ -55,14 +54,9 @@ logger = logging.getLogger("atom")
 # Also its name in /proc, which threads it starts keep unless they name their own.
 THREAD_NAME = "AtomGrpcServer"
 # The SamplingParams fields a chat's structured output sets.
-STRUCTURED_FIELDS = (
-    "required_channel",
-    "json_schema",
-    "structured_tool_format",
-    "structured_reasoning_end",
-)
+STRUCTURED_FIELDS = frames.STRUCTURED_FIELDS
 # Sampling's optional fields: CompletionRequest's defaults stand for absent ones.
-SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
+SAMPLING_FIELDS = frames.SAMPLING_FIELDS
 # n above 1 is served unstreamed and without P/D, where atomesh's placement sends it.
 N_STREAMED = "a streamed n above 1 is not served over gRPC; send it unstreamed"
 N_TRANSFERRED = "n above 1 with kv_transfer_params (P/D) is not served over gRPC"
@@ -76,12 +70,6 @@ STRUCTURED_STOPS = (
     "Structured output does not support ignore_eos or custom stop strings"
 )
 SESSION_N = "n above 1 is not served over the Session; Generate serves it unstreamed"
-# Submissions a Session admits at once; past it, they wait in order for one to end.
-SESSION_ADMISSIONS = 64
-# Submissions that may wait so; past it, each is rejected OVERLOADED. As many as the
-# messages a client may leave unread (OUTBOX): the Session holds neither side unbounded.
-SESSION_WAITING = OUTBOX
-SESSION_BUSY = "the Session has too many submissions waiting for admission"
 
 
 class StepOutputs:
@@ -131,7 +119,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         self.api = api
         self.model_path = model_path  # --model, which the tokenizer loads from
         self.steps = StepOutputs()
-        self.sessions = Sessions(api)
+        self.sessions = Sessions(api, self._admit)
         self.live: dict[str, asyncio.Task] = {}  # request_id: its Generate work
         self.aborted: set[asyncio.Task] = set()  # the work an Abort cancelled
 
@@ -168,7 +156,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         api = self.api
         self._log(request.request_id, "request", request)
         try:
-            params, kv_transfer_params, stops = self._admission(request)
+            params, kv_transfer_params, stops = self._generate_admission(request)
             if params.n > 1 and request.stream:
                 raise ValueError(N_STREAMED)
             if params.n > 1 and kv_transfer_params is not None:
@@ -265,27 +253,34 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         """The structured-output fields a Generate with the same fields is admitted
         with, each rank's grammar prepared; a refusal answered with its status."""
         try:
-            fields = await self._structured(request, *self._admission(request))
+            admitted = self._generate_admission(request)
+            fields = await self._structured(request, *admitted)
         except Exception as error:  # noqa: BLE001 - answered as the chat route does
             error = _refusal(error, "PrepareStructuredOutput")
             return pb.PrepareStructuredOutputResponse(error=error)
         return pb.PrepareStructuredOutputResponse(sampling=_engine_v1(fields))
 
-    def _admission(self, request):
-        """The SamplingParams `_completions` admits the request's sampling with, the
-        request's kv_transfer_params, and its stop ids as given."""
-        api, sampling = self.api, request.sampling
-        kv_transfer_params = _kv_transfer_params(request)
+    def _admission(self, sampling: dict, ignore_eos: bool, kv_transfer_params):
+        """The SamplingParams `_completions` admits these sampling fields with, absent
+        ones its defaults, once the request's kv_transfer_params pass its checks.
+        Generate and the Session both admit their requests' sampling here."""
+        api = self.api
         api._validate_kv_transfer_params(kv_transfer_params)
         if kv_transfer_params and kv_transfer_params.get("early_handoff"):
             raise ValueError(EARLY_HANDOFF)
+        completion = CompletionRequest(ignore_eos=ignore_eos, **sampling)
+        return api.request_sampling_params(completion)
+
+    def _generate_admission(self, request):
+        """A Generate request's SamplingParams, kv_transfer_params and stop ids."""
+        sampling = request.sampling
         given = {
             name: getattr(sampling, name)
             for name in SAMPLING_FIELDS
             if sampling.HasField(name)
         }
-        completion = CompletionRequest(ignore_eos=sampling.ignore_eos, **given)
-        params = api.request_sampling_params(completion)
+        kv_transfer_params = _kv_transfer_params(request)
+        params = self._admission(given, sampling.ignore_eos, kv_transfer_params)
         stops = [list(stop.ids) for stop in request.stop_token_sequences]
         return params, kv_transfer_params, stops
 
@@ -350,134 +345,53 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.close()
 
     async def _read(self, session, request_iterator) -> None:
-        """Admits and aborts what the client sends, until its side ends. Each submission
+        """Submits and aborts what the client sends, until its side ends. Each submission
         is admitted in a task of its own, so an Abort is read while one is pending."""
-        admissions: set[asyncio.Task] = set()
-        # Past SESSION_ADMISSIONS, each with when it was read.
-        waiting: deque[tuple[frames.SubmitRequest, float]] = deque()
-
-        def admit(item: frames.SubmitRequest, received: float) -> None:
-            admission = asyncio.create_task(self._admit(session, item, received))
-            admissions.add(admission)
-            admission.add_done_callback(admitted)
-
-        def admitted(admission: asyncio.Task) -> None:
-            admissions.discard(admission)
-            if waiting:
-                admit(*waiting.popleft())
-
         try:
             async for message in request_iterator:
                 kind, items = frames.decode_client(message.frames)
                 received = time.time()  # its requests' arrival, as HTTP's starts
                 if kind == "abort":
-                    aborted = set(items)
-                    unstarted = [w for w in waiting if w[0].seq_id in aborted]
-                    if unstarted:  # never admitted: they end now, nothing of them ran
-                        kept = [w for w in waiting if w[0].seq_id not in aborted]
-                        waiting.clear()
-                        waiting.extend(kept)
-                        session.end_unstarted(unstarted)
                     session.abort(items)
                     continue
-                refused = []
-                for item in items:
-                    if isinstance(item, frames.Rejection):  # the codec's INVALID
-                        refused.append(item)
-                    elif (
-                        item.seq_id in session.admitting
-                        or item.seq_id in session.requests
-                    ):
-                        in_flight = ValueError(
-                            f"seq_id {item.seq_id} is already in flight"
-                        )
-                        refused.append(_rejected(item.seq_id, in_flight))
-                    elif len(admissions) < SESSION_ADMISSIONS:
-                        session.admitting[item.seq_id] = item  # an Abort waits for it
-                        admit(item, received)
-                    elif len(waiting) < SESSION_WAITING:
-                        session.admitting[item.seq_id] = item
-                        waiting.append((item, received))
-                    else:
-                        busy = v1.RejectedRequest.OVERLOADED
-                        refused.append(
-                            frames.Rejection(item.seq_id, SESSION_BUSY, busy)
-                        )
-                session.reject(refused)
+                submitted = (session.submit(item, received) for item in items)
+                session.reject([refused for refused in submitted if refused])
         finally:
             # Its side ended or it was cancelled: what runs aborts now, and its admissions
             # settle as a cancelled submission does, each aborted once it is enqueued.
             session.close()
             try:
-                for item, _ in waiting:  # never started: nothing of it to settle
-                    session.admitting.pop(item.seq_id, None)
-                    session.aborted_while_admitting.discard(item.seq_id)
-                waiting.clear()
-                for admission in admissions:
-                    admission.cancel()
-                if admissions:
-                    await asyncio.wait(admissions)
+                await session.settle()
             finally:
                 session.outbox.put_nowait(None)
 
-    async def _admit(
-        self, session, request: frames.SubmitRequest, received: float
-    ) -> None:
-        """`_submit`, refused alone; an Abort read meanwhile applies once it is added."""
-        client_id = request.seq_id
+    async def _admit(self, session, submission) -> None:
+        """`_submit`, refused alone."""
         try:
-            await self._submit(session, request, received)
+            await self._submit(session, submission)
         except Exception as error:  # noqa: BLE001 - refused as Generate is
-            # One that ended first had its Completion; its seq_id may be another's now.
-            if session.admitting.get(client_id) is request:
-                session.reject([_rejected(client_id, error)])
-        finally:
-            # Unless it ended first and the client has sent its seq_id again.
-            aborted = False
-            if session.admitting.get(client_id) is request:
-                del session.admitting[client_id]
-                aborted = client_id in session.aborted_while_admitting
-                session.aborted_while_admitting.discard(client_id)
-        if aborted:
-            session.abort([client_id])
+            session.refuse(submission, _rejected(submission.client_id, error))
 
-    async def _submit(
-        self, session, request: frames.SubmitRequest, received: float
-    ) -> None:
-        """Admits one RequestSpec as Generate admits a request, under the Session's id
-        for it, with the structured fields PrepareStructuredOutput answered. It arrived
-        at `received`, when the Session read it."""
-        api, given = self.api, request.sampling_params
-        seq_id = session.seq_id(request.seq_id)
-        # Greedy siblings collapse to one, as Generate's admission collapses them.
-        if api._coerce_n(given.n, given.temperature) > 1:
+    async def _submit(self, session, submission) -> None:
+        """Admits one RequestSpec as Generate admits a request, under its engine id, with
+        the structured fields PrepareStructuredOutput answered; the engine has it once
+        this returns, or once it is cancelled after the seq was sent."""
+        api, request = self.api, submission.request
+        kv_transfer_params = request.kv_transfer_params
+        params = self._admission(
+            request.sampling, request.ignore_eos, kv_transfer_params
+        )
+        # The Session's own limit: one sequence per request (greedy siblings collapse).
+        if params.n > 1:
             raise ValueError(SESSION_N)
-        if given.logprobs or given.top_logprobs:
-            raise ValueError("logprobs are not served over the Session")
-        if given.stop_strings and not request.stop_token_sequences:
-            raise ValueError("stop strings need their ids in stop_token_sequences")
-        # The chat route holds a required call only to the server's own channel.
-        channel = given.required_channel
+        # The structured fields arrive prepared: held to what the chat route allows.
+        structured = request.structured
+        channel = structured["required_channel"]
         if channel is not None and channel != api.required_tool_channel:
             raise ValueError("required_channel is not this server's tool-call channel")
-        # A grammar takes no custom stop, as Generate and the chat route refuse one.
-        grammar = given.json_schema or given.structured_tool_format
-        if grammar and (given.ignore_eos or request.stop_token_sequences):
+        grammar = structured["json_schema"] or structured["structured_tool_format"]
+        if grammar and (params.ignore_eos or request.stop_token_sequences):
             raise ValueError(STRUCTURED_STOPS)
-        kv_transfer_params = request.kv_transfer_params
-        api._validate_kv_transfer_params(kv_transfer_params)
-        if kv_transfer_params and kv_transfer_params.get("early_handoff"):
-            raise ValueError(EARLY_HANDOFF)
-        params = api._build_sampling_params(
-            temperature=given.temperature,
-            max_tokens=validate_max_tokens(given.max_tokens),
-            max_tokens_is_default=given.max_tokens_is_default,
-            stop_strings=None,  # they arrive as ids, which preprocess takes
-            ignore_eos=given.ignore_eos,
-            top_k=given.top_k,
-            top_p=given.top_p,
-        )
-        structured = {name: getattr(given, name) for name in STRUCTURED_FIELDS}
         params = replace(params, **structured)
         # An empty prompt buffer is an absent one, as in Generate.
         prompt = resolve_prompt_token_ids(
@@ -503,38 +417,29 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 dp_session_id=request.dp_session_id,
                 dp_parent_session_id=request.dp_parent_session_id,
                 stop_token_sequences=request.stop_token_sequences,
-                seq_id=seq_id,
+                seq_id=submission.engine_id,
             ),
         )
-        session.preparing += 1  # its seq id stays out of reuse until added or dropped
         try:
             seq = await asyncio.shield(preprocessing)
-        except asyncio.CancelledError:  # the Session ended: drop the seq once made
-            preprocessing.add_done_callback(session.abandon)
-            raise
-        except BaseException:
-            session.abandon(preprocessing)
+        except asyncio.CancelledError:  # the call ended: its seq goes once made
+            preprocessing.add_done_callback(partial(session.abandon, submission))
             raise
         if not session.open:  # closed while it preprocessed: close() aborted none of it
-            session.abandon(preprocessing)
+            session.abandon(submission, preprocessing)
             return
-        session.preparing -= 1
-        session.add(request.seq_id, seq, request.request_id, received)
-        try:
-            api._validate_sequence_context_length(seq, params)
-        except BaseException:
-            session.drop(request.seq_id, seq)
-            raise
+        submission.seq = seq
+        api._validate_sequence_context_length(seq, params)
         try:
             await api._submit_engine_requests([seq])
         except asyncio.CancelledError:
-            # It reached the engine, which aborts it: the request and its window stay
-            # held until flush delivers that end.
+            # It reached the engine, which aborts it and ends it through flush.
+            session.started(submission, aborting=True)
             raise
         except BaseException:  # a failed send may have reached one engine (P/D: decode)
             api.cleanup_stream(seq.id, aborted=True)
-            session.drop(request.seq_id, seq)
             raise
+        session.started(submission)
 
     async def _write(self, context, request, response) -> None:
         kind = "stream_chunk" if response.HasField("chunk") else "response"
