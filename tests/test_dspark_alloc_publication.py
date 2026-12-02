@@ -167,6 +167,23 @@ def test_published_pages_reach_the_fused_kernel_only_for_the_step_they_match(m):
     assert fv["draft_alloc_pages"].np[:2].tolist() == [9, 1]
 
 
+def test_pages_are_staged_into_the_ring_slot_the_step_uploads(m):
+    """Under PP the runner rings `forward_vars` (`_init_forward_vars_ring`
+    clones every buffer per slot): a step on a later slot must stage its pages
+    into THAT slot's buffer, the one its `sampling` group uploads and the fused
+    branch reads, not into the proposer's slot-0 `metadata_buffers` copy."""
+    runner, p, group, received = _setup(m)
+    slot1 = m.lossless._sampling_buffer(MAX_BS, "cpu")
+    runner.forward_vars["draft_alloc_pages"] = slot1
+    assert _step(m, runner, group, [[1] * 6, [2] * 3]) == 2
+    _propose(p, scheduled_bs=2, running_bs=2)
+    pages = received[-1][0]
+    assert isinstance(pages, torch.Tensor)
+    assert pages.data_ptr() == slot1.gpu.data_ptr()
+    assert slot1.np[:2].tolist() == [6, 3]
+    assert p.metadata_buffers["draft_alloc_pages"].np[:2].tolist() == [0, 0]
+
+
 def test_an_unfused_drafter_stages_nothing(m):
     runner, p, group, _ = _setup(m)
     p._fused_meta = False

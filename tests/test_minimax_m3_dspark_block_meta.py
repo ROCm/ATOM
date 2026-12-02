@@ -60,7 +60,7 @@ def _reference(block_tables, anchors, alloc_pages, scheduled_bs, pad_ctx):
     return pos, slots, ctx.int(), tables, lens
 
 
-@pytest.mark.parametrize("H", [1, 4])  # KV heads a rank: TP >= 4, TP1
+@pytest.mark.parametrize("H", [1, 2, 4])  # KV heads a rank: TP >= 4, TP2, TP1
 @pytest.mark.parametrize("stage", [True, False])
 @pytest.mark.parametrize(
     "running_bs,scheduled_bs", [(1, 1), (8, 5), (16, 16), (64, 61)]
