@@ -428,6 +428,15 @@ class SingleStepRunner(StepInputs):
                 f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, "
                 f"rank {self.rank}); the step's outputs are invalid"
             )
+        # the launches record their code's end PC in the cyc scratch (kernels/step.py CODE_END_OFF: +0 target, +8 draft, +24 a
+        # stage entry) for the next run's L2 code prefetch (device.code_prefetch: bounded only by that record). Each width is its
+        # own code object: a record another width left is not a bound for this one's (the draft entry prefetched past its code
+        # object from a 6-row record, the first 12-row draft launch after a 6-row step: an illegal memory access) -- cleared at
+        # every width change, stream-ordered after the previous draft launch (queued first in this ``launch``)
+        if rows != getattr(self, "_code_end_rows", rows) and not torch.cuda.is_current_stream_capturing():
+            off = self.K["step"].CODE_END_OFF
+            self.scratch["cyc"][off : off + 32].zero_()
+        self._code_end_rows = rows
         g = self._graphs.get(gk)
         if g is not None and g[0] == key:
             g[1].replay()
