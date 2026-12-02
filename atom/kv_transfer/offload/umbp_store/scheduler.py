@@ -51,6 +51,7 @@ from atom.kv_transfer.offload.miss_accounting import MissAccountant
 from atom.kv_transfer.offload.tier_index import TierIndex
 from atom.kv_transfer.offload.umbp_store import taint
 from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
+from atom.model_engine.state_lineage import StateImageLineage
 from atom.kv_transfer.offload.umbp_store.config import (
     UMBPStoreOffloadConfig,
     check_engine_compatibility,
@@ -940,6 +941,14 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
       tier lacks (spent anchors aside) are leased, so a session whose KV
       outlives its image in HBM can still resume from the tier's copy.
 
+    Superseded images (`ATOM_UMBP_SKIP_SUPERSEDED_IMAGES`, on by default): an
+    image whose boundary has a newer anchor on the same chain -- the next
+    turn of a linear session filed one, and its image is still in HBM or the
+    tier -- is neither leased (T1, T2) nor, once in the tier, touched beside
+    its KV, so UMBP's LRU ages it out. Shared prefixes are kept
+    (`StateImageLineage`). The lineage is fed by the BlockManager at every
+    filed anchor.
+
     Leases are bounded by `max_pending_saves` and reported like nominations.
     """
 
@@ -954,6 +963,35 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
         self.state_spent_anchors_skipped = 0
         self.state_leases_refused = 0
         self.state_touches_with_kv = 0
+        # Superseded images left out of T1 / T2, and tier copies not touched.
+        self.state_superseded_skipped = 0
+        self.state_superseded_cold_skipped = 0
+        self.state_superseded_touches_skipped = 0
+        self._lineage: StateImageLineage | None = None
+
+    def bind_block_manager(self, block_manager) -> None:
+        super().bind_block_manager(block_manager)
+        parts = self._state_tier_parts()
+        if parts is None or not envs.ATOM_UMBP_SKIP_SUPERSEDED_IMAGES:
+            return
+        _bm, coordinator, index = parts
+        store = coordinator.store
+
+        def holds(h: int) -> bool:
+            return store.contains_or_pending(h) or index.could_serve(h)
+
+        self._lineage = StateImageLineage(holds)
+        block_manager.state_lineage = self._lineage
+
+    def _superseded(self, h: int) -> bool:
+        return self._lineage is not None and self._lineage.superseded(h)
+
+    def _skip_cold(self, h: int) -> bool:
+        """T2's filter: a superseded image is passed over (and counted)."""
+        if self._superseded(h):
+            self.state_superseded_cold_skipped += 1
+            return True
+        return False
 
     def build_connector_meta(self):
         # Before the base builds the step: the stores leased here and by this
@@ -969,6 +1007,14 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
             "umbp_state_spent_anchors_skipped": self.state_spent_anchors_skipped,
             "umbp_state_leases_refused": self.state_leases_refused,
             "umbp_state_touches_with_kv": self.state_touches_with_kv,
+            "umbp_state_superseded_skipped": self.state_superseded_skipped,
+            "umbp_state_superseded_cold_skipped": self.state_superseded_cold_skipped,
+            "umbp_state_superseded_touches_skipped": (
+                self.state_superseded_touches_skipped
+            ),
+            "umbp_state_lineage_boundaries": (
+                len(self._lineage) if self._lineage is not None else 0
+            ),
         }
 
     def _demotion_request(
@@ -997,6 +1043,11 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
         for block_id in block_ids:
             h = blocks[block_id].hash
             if index.could_serve(h):
+                if self._superseded(h):
+                    # A newer anchor on its chain is held: no refresh, so the
+                    # server's LRU ages this copy out (UMBP has no delete).
+                    self.state_superseded_touches_skipped += 1
+                    continue
                 # The tier holds it already: keep its recency beside the KV
                 # being stored now rather than copy it out again.
                 index.want_touch(h)
@@ -1006,6 +1057,9 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
                 continue
             if coordinator.restores_of(h) == 1:
                 self.state_spent_anchors_skipped += 1
+                continue
+            if self._superseded(h):
+                self.state_superseded_skipped += 1
                 continue
             leased = bm.lease_state_store(h, self.max_pending_saves)
             if leased is None:
@@ -1025,7 +1079,11 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
         store = coordinator.store
         if store.pool.num_free >= 2 * cap * store.units_per_checkpoint:
             return
-        for h in list(coordinator.cold_offload_candidates(2 * cap)):
+        for h in list(
+            coordinator.cold_offload_candidates(
+                2 * cap, skip=self._skip_cold if self._lineage is not None else None
+            )
+        ):
             if index.could_serve(h):
                 continue
             # None: the stores in flight are at their bound, or one of this

@@ -2386,6 +2386,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verify_slot_mismatch / verify_unknown / verify_put_differs). Off by
     # default: every store and load copies its image to the host.
     "ATOM_UMBP_STATE_VERIFY": lambda: _flag_env("ATOM_UMBP_STATE_VERIFY"),
+    # umbp_store, Kimi-K3, save_policy lazy: do not store a KDA image whose
+    # boundary has a newer anchor on the same chain (one branch below it, and
+    # that anchor's image still in HBM or in the tier), with its KV (T1) or out
+    # of a tight checkpoint store (T2), and stop refreshing such an image
+    # already in the tier so its LRU ages it out. Shared prefixes (two or more
+    # branches) are kept. On by default; 0 stores them as before (A/B).
+    "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES": lambda: _flag_env(
+        "ATOM_UMBP_SKIP_SUPERSEDED_IMAGES", "1"
+    ),
     # Chunks of computed prompts the miss accounting remembers, oldest dropped.
     "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS": lambda: _nonnegative_int_env(
         "ATOM_OFFLOAD_MISS_ACCOUNTING_CHUNKS", 4_000_000

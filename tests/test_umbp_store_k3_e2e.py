@@ -1008,6 +1008,35 @@ def test_a_spent_anchor_is_not_demoted(prefill_node, server, restored):
         _assert_images(node, server, first, anchor_tokens, h)
 
 
+def test_a_newer_anchor_supersedes_the_tier_copy_and_an_older_one_still_serves(
+    prefill_node, server
+):
+    node = prefill_node(policy="lazy")
+    lineage = node.bm.state_lineage
+    assert lineage is not None  # ATOM_UMBP_SKIP_SUPERSEDED_IMAGES is on by default
+    # Turn 1's anchor image is in the tier, not in HBM.
+    first, _anchor_tokens, h1 = _sent_out_and_evicted(node)
+    assert not lineage.superseded(h1)
+    # Turn 2 resumes from it and files its own anchor, on the same chain: the
+    # BlockManager tells the lineage, and once turn 2's image is READY the
+    # tier's copy of turn 1 is superseded.
+    second = _next_turn(first)
+    node.prefill(second)
+    node.settle()
+    _tokens2, h2 = node.anchor(second)
+    assert node.bm.paged_state_checkpoints.contains(h2)
+    assert lineage.superseded(h1) and not lineage.superseded(h2)
+    # Turn 2's image is lost before it reached the tier. Turn 1's copy is the
+    # newest the session has again, and turn 3 resumes from it.
+    node.bm.paged_state_checkpoints.unindex(h2)
+    assert not lineage.superseded(h1)
+    loads = len(node.state_loads)
+    third = _next_turn(second)
+    node.prefill(third)
+    assert [ph for _rid, ph, _slot in node.state_loads[loads:]] == [h1]
+    assert node.holds(third)
+
+
 def test_an_abort_during_a_joint_load_settles(prefill_node, server):
     node = prefill_node(policy="lazy")
     first, _anchor_tokens, h = _sent_out_and_evicted(node)

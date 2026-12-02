@@ -577,6 +577,11 @@ class BlockManager:
         # `reclaim_stale_state_store_pins`.
         self._orphan_load_slots: dict[object, list[tuple[int, float]]] = {}
         self._orphan_load_slots_reclaimed: int = 0
+        # Which checkpoint images a newer anchor on the same chain made
+        # redundant (`state_lineage.StateImageLineage`), or None. Set by a
+        # lazy offload tier that wants it (UMBP's Kimi-K3 scheduler); fed here
+        # at every filed anchor (`_note_anchor_lineage`).
+        self.state_lineage = None
         # `kv_offload_enabled` is the whole switch: without a connector to
         # carry a transfer there is nothing beneath the pool, and a hash whose
         # KV left HBM could not be resumed from anyway.
@@ -1284,6 +1289,15 @@ class BlockManager:
             h = self._block_hash(seq, prompt, i, h)
             chain.append(h)
         return chain
+
+    def _note_anchor_lineage(self, seq: Sequence, blocks: int) -> None:
+        """Tell `state_lineage` an anchor was filed at `seq`'s boundary of
+        `blocks` blocks, so the images it makes redundant are not stored."""
+        if self.state_lineage is None or blocks <= 0:
+            return
+        chain = self._chain_to(seq, [], blocks)
+        if chain:
+            self.state_lineage.note_anchor(chain)
 
     def prefix_hash_chain(
         self, seq: Sequence, block_hashes: list[int], blocks: int
@@ -2781,6 +2795,8 @@ class BlockManager:
             cache.checkpoint(seq, end, h, snapshot_step)
         if kept:
             seq.last_checkpoint_pos = pos
+            if self.paged_state_checkpoints in kept:
+                self._note_anchor_lineage(seq, end)
         # The midstep half of the same moment. Here rather than at each of the
         # three prefill call sites because this is what they have in common:
         # the forward for `[base, base + num_new_tokens)` has completed, which
@@ -2812,6 +2828,8 @@ class BlockManager:
             h = chain[-1] if chain else seq.cache_seed
             self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
             seq.last_checkpoint_pos = pos
+            if self.state_lineage is not None and chain:
+                self.state_lineage.note_anchor(chain)
         return True
 
     def hash_decode_blocks(

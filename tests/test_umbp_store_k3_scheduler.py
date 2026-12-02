@@ -259,6 +259,128 @@ def test_cold_images_are_leased_only_while_the_checkpoint_store_is_short(
         sched.close()
 
 
+# --- superseded images (ATOM_UMBP_SKIP_SUPERSEDED_IMAGES) ---------------------
+# A linear session's turns: each prompt extends the last by two blocks and
+# files an anchor at its end (the chain's last hash).
+_TURNS = ([1, 2, 3], [1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6, 7])
+
+
+def _lineage_sched(monkeypatch, entries, skip="1"):
+    monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "1")
+    monkeypatch.setenv("ATOM_UMBP_SKIP_SUPERSEDED_IMAGES", skip)
+    sched = make_umbp_store_scheduler(_config())
+    bm = _k3_block_manager(entries=entries)
+    sched.bind_block_manager(bm)
+    return sched, bm
+
+
+def _file(bm, chain):
+    """An anchor at `chain[-1]`, filed and READY, as a prefill leaves it."""
+    if bm.state_lineage is not None:
+        bm.state_lineage.note_anchor(chain)
+    store = bm.paged_state_checkpoints.store
+    assert store.begin_store(chain[-1], src_slot=0) is not None
+    store.complete_inflight()
+
+
+def _blocks_of(bm, hashes):
+    """KV blocks published under `hashes`, as a demotion hands them over."""
+    ids = []
+    for h in hashes:
+        block_id = bm.kv.pop()
+        bm.kv.allocate(block_id)
+        bm.kv.publish(block_id, h, array.array("i", [h] * BLOCK))
+        ids.append(block_id)
+    return ids
+
+
+@pytest.mark.parametrize("skip", ["1", "0"])
+def test_a_linear_session_stores_only_its_latest_anchor_with_its_kv(
+    monkeypatch, skip
+):
+    sched, bm = _lineage_sched(monkeypatch, entries=8, skip=skip)
+    sched._state_max_pending_saves = 8
+    try:
+        for chain in _TURNS:
+            _file(bm, chain)
+        # T1: the three anchors' blocks are demoted together.
+        sched._lease_images_with_kv(_blocks_of(bm, [3, 5, 7]))
+        leased = sorted(op.prefix_hash for op, _units in sched._pending_state_stores)
+        if skip == "1":
+            assert leased == [7]
+            assert sched.state_superseded_skipped == 2
+            stats = sched.get_statistics()
+            assert stats["umbp_state_superseded_skipped"] == 2
+            assert stats["umbp_state_lineage_boundaries"] == 3
+        else:
+            assert bm.state_lineage is None
+            assert leased == [3, 5, 7]
+    finally:
+        sched.close()
+
+
+@pytest.mark.parametrize("skip", ["1", "0"])
+def test_a_tight_store_leases_the_latest_anchor_past_superseded_ones(
+    monkeypatch, skip
+):
+    # Four entries, one store in flight: T2 runs with one entry free, and its
+    # two-candidate window must not be spent on the session's older images.
+    sched, bm = _lineage_sched(monkeypatch, entries=4, skip=skip)
+    try:
+        for chain in _TURNS:
+            _file(bm, chain)
+        [(op, _units)] = sched.build_connector_meta().state_stores
+        if skip == "1":
+            assert op.prefix_hash == 7
+            assert sched.state_superseded_cold_skipped == 2
+        else:
+            assert op.prefix_hash == 3  # the coldest, as before
+    finally:
+        sched.close()
+
+
+def test_a_shared_prefix_with_two_branches_keeps_both_tips_and_itself(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    sched._state_max_pending_saves = 8
+    try:
+        _file(bm, [1, 2, 3])
+        _file(bm, [1, 2, 3, 4, 5])
+        _file(bm, [1, 2, 3, 8, 9])  # a second conversation forks at 3
+        sched._lease_images_with_kv(_blocks_of(bm, [3, 5, 9]))
+        leased = sorted(op.prefix_hash for op, _units in sched._pending_state_stores)
+        assert leased == [3, 5, 9]
+        assert sched.state_superseded_skipped == 0
+    finally:
+        sched.close()
+
+
+def test_a_superseded_tier_copy_is_not_touched_so_it_ages_out(monkeypatch):
+    sched, bm = _lineage_sched(monkeypatch, entries=8)
+    sched._state_max_pending_saves = 8
+    try:
+        _file(bm, [1, 2, 3])
+        anchor_block = _blocks_of(bm, [3])
+        # Turn 1's image reaches the tier beside its KV.
+        sched._lease_images_with_kv(anchor_block)
+        [(op, _units)] = sched._pending_state_stores
+        sched._pending_state_stores.clear()
+        bm.release_state_store_source(op)
+        bm.settle_state_store(op, ok=True)
+        assert bm.state_offload.could_serve(3)
+        # Its KV is demoted again while turn 1 is the newest: refreshed.
+        sched._lease_images_with_kv(anchor_block)
+        assert sched.state_touches_with_kv == 1
+        # Turn 2 files a newer anchor: the tier's copy is no longer refreshed.
+        _file(bm, [1, 2, 3, 4, 5])
+        sched._lease_images_with_kv(anchor_block)
+        assert sched.state_touches_with_kv == 1
+        assert sched.state_superseded_touches_skipped == 1
+        # Still indexed: a request whose newest image is gone resumes from it.
+        assert bm.state_offload.could_serve(3)
+    finally:
+        sched.close()
+
+
 def test_the_state_face_counts_what_it_handed_the_workers(monkeypatch):
     monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "1")
     sched = make_umbp_store_scheduler(_config())

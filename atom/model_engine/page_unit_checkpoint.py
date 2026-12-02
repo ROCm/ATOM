@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import OrderedDict, deque
-from collections.abc import Hashable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import islice
 from time import monotonic
@@ -859,7 +859,11 @@ class PageUnitCheckpointStore:
         return self.records[checkpoint_id].restores
 
     def cold_offload_candidates(
-        self, limit: int, *, scan: int | None = None
+        self,
+        limit: int,
+        *,
+        scan: int | None = None,
+        skip: Callable[[int], bool] | None = None,
     ) -> Iterator[int]:
         """Hashes of the images a lazy tier may store before they are spent:
         READY, unpinned and not a spent anchor (one restore), coldest first.
@@ -867,7 +871,10 @@ class PageUnitCheckpointStore:
         At most `limit` hashes, after looking at `scan` images (eight times the
         limit by default) from the cold end: the cold end is mostly spent
         anchors under `ATOM_STATE_CHECKPOINT_DEMOTE_FIRST_RESTORE`, and a store
-        nothing frees must not cost a walk of the whole store per step.
+        nothing frees must not cost a walk of the whole store per step. A hash
+        `skip` accepts (a tier's own refusal, e.g. a superseded image) is
+        passed over without counting against `limit`, so it cannot crowd the
+        images behind it out of the window.
         """
         if limit <= 0:
             return
@@ -883,6 +890,8 @@ class PageUnitCheckpointStore:
                 or record.pin_count
                 or record.restores == 1
             ):
+                continue
+            if skip is not None and skip(record.prefix_hash):
                 continue
             limit -= 1
             yield record.prefix_hash
@@ -1602,10 +1611,14 @@ class PagedStateCheckpointCoordinator:
         return self.store.restores_of(h)
 
     def cold_offload_candidates(
-        self, limit: int, *, scan: int | None = None
+        self,
+        limit: int,
+        *,
+        scan: int | None = None,
+        skip: Callable[[int], bool] | None = None,
     ) -> Iterator[int]:
         """Images a lazy tier may store before they are spent. See the store."""
-        return self.store.cold_offload_candidates(limit, scan=scan)
+        return self.store.cold_offload_candidates(limit, scan=scan, skip=skip)
 
     def release_offload_store_source(self, op: StateStoreOperationId) -> None:
         """The gather drained; hand the units back but keep the pin. See store."""
