@@ -637,7 +637,8 @@ def test_a_weight_sync_session_can_wait_for_the_running_requests_first(monkeypat
         weight_sync_session=weight_sync_session,
     )
     monkeypatch.setattr(
-        "atom.rollout.async_engine._abort_weight_sync", lambda *a, **k: events.append(("abort",))
+        "atom.rollout.async_engine._abort_weight_sync",
+        lambda *a, **k: events.append(("abort",)),
     )
 
     with engine.weight_sync_session(pause_mode="wait"):

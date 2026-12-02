@@ -192,7 +192,9 @@ class AsyncLLMEngine(LLMEngine):
         if pause_id not in (None, self._pause_id):
             raise RuntimeError("generation is paused by another caller")
         self.core_mgr.resume_generation(self._pause_id, timeout)
-        self._pause_id = None  # after every engine resumed: a failed resume can be retried
+        self._pause_id = (
+            None  # after every engine resumed: a failed resume can be retried
+        )
         return True
 
     def receive_weights_rdma(

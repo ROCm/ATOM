@@ -162,9 +162,16 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         }
         for name, method in {**_loop_methods(scope), **_pause_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
-        engine.is_drained = lambda e=engine, h=_drained_reply({"PAUSE_DRAINED_CMD": "d"}): h(
-            SimpleNamespace(engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)), {}
-        )["drained"]
+        engine.is_drained = lambda e=engine, h=_drained_reply(
+            {"PAUSE_DRAINED_CMD": "d"}
+        ): h(
+            SimpleNamespace(
+                engine=e, output_queue=SimpleNamespace(put_nowait=lambda r: None)
+            ),
+            {},
+        )[
+            "drained"
+        ]
         engine._is_engine_held = lambda e=engine: bool(
             e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
         )

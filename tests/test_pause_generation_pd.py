@@ -67,9 +67,7 @@ def test_a_wait_lets_a_receive_in_flight_land_then_holds_it_until_the_resume(mix
 
     assert not _drained(engine), "the transfer writes into the request's blocks"
     sched.finished_recving_kv_req_ids.append(str(seq.id))  # the receive landed
-    assert (
-        _drained(engine)
-    ), "it has produced no token: held like any waiting request"
+    assert _drained(engine), "it has produced no token: held like any waiting request"
 
     # neither path that starts a landed receive starts it during the pause
     limits = sched._promote_mixed_remote_decodes(PrefillLimits(32, 0, 0))
