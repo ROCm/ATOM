@@ -83,7 +83,8 @@ def _sparse_decode_layer(m, *, skip_index_topk):
     torch.nn.Module.__init__(layer)
     layer.kv_cache_dtype = layer.index_cache_dtype = "nvfp4"
     layer.indexer_cp_group = None
-    layer.topk, layer.init_blocks, layer.local_blocks = 16, 1, 0
+    # distinct pins, so a swapped or dropped one is caught
+    layer.topk, layer.init_blocks, layer.local_blocks = 16, 1, 2
     layer.num_kv_heads, layer.scale = 1, 1.0
     layer.index_cache, layer.layer_num, layer.sparse_layer_ordinal = None, 0, 0
     layer.nvfp4_k_scale = layer.nvfp4_v_scale = None
@@ -117,7 +118,7 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
     rescoring -- the gap Copilot found (no test ran the fused branch end to end,
     github.com/ROCm/ATOM/pull/3785#discussion_r4703422658)."""
     rows, heads = 4, 1
-    calls = {"score": 0, "select": 0, "attend": []}
+    calls = {"score": 0, "select": 0, "attend": [], "kw": []}
 
     def score_decode(
         index_q, cache, block_table, seq_lens, max_seq_len, nkv, scale, mql, scorer
@@ -132,6 +133,7 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
 
     def attend(q, k_cache, topk_idx, block_table, seq_lens, scale, *, out, **kw):
         calls["attend"].append(kw.get("index_score"))
+        calls["kw"].append(kw)
         topk_idx.fill_(5)  # the kernel's own selection, written back for skip layers
         out.fill_(1)
 
@@ -156,6 +158,12 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
     assert calls["score"] == 1 and calls["select"] == 0
     assert calls["attend"][0] is not None and bool((calls["attend"][0] == 3.0).all())
     assert bool((out1 == 1).all())
+    # what the fused route forwards beside the scores: the step's context bound and
+    # the layer's own pins (the harness's values, max_seq_len=100, pins 1 / 2)
+    fused_kw = calls["kw"][0]
+    assert fused_kw["index_max_seq_len"] == 100
+    assert fused_kw["init_blocks"] == 1
+    assert fused_kw["local_blocks"] == 2
     state = ctx.attn_metadata.sparse_attention_metadata._index_topk_cache_state
     cached_topk_idx = state["topk"]["value"][0]
     assert bool((cached_topk_idx == 5).all())  # attention's write-back, not garbage
@@ -166,6 +174,7 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
         q, k_cache, topk_idx, block_table, seq_lens, scale, *, out, **kw
     ):
         calls["attend"].append(kw.get("index_score"))
+        calls["kw"].append(kw)
         assert (
             topk_idx.data_ptr() == cached_topk_idx.data_ptr()
         )  # replayed, not rebuilt
@@ -183,4 +192,31 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
     # no rescoring and no selector call on the replay
     assert calls["score"] == 1 and calls["select"] == 0
     assert calls["attend"][1] is None  # a plain replay: no index_score kwarg this time
+    assert not {"index_max_seq_len", "init_blocks", "local_blocks"} & set(
+        calls["kw"][1]
+    )
     assert bool((out2 == 1).all())
+
+
+@pytest.mark.parametrize(
+    "shape, num_kv_heads, max_query_len",
+    [
+        ((5, 1, 8), 1, 2),  # 5 rows are not a whole number of 2-token requests
+        ((4, 2, 8), 1, 1),  # index heads != KV heads
+    ],
+)
+def test_score_decode_checks_the_decode_rows(m, shape, num_kv_heads, max_query_len):
+    """The scorer route (``minimax_m3_index_score_decode``, the fused path's only index
+    call) keeps the uniform-segment and head-count preconditions of the unfused one."""
+    with pytest.raises(AssertionError):
+        m.index_topk.minimax_m3_index_score_decode(
+            torch.zeros(shape),
+            None,
+            None,
+            None,
+            1000,
+            num_kv_heads,
+            1.0,
+            max_query_len,
+            None,
+        )
