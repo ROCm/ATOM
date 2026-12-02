@@ -961,6 +961,20 @@ def post_loads(c, TR):
     return _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
 
 
+def post_loads2(c, TR):
+    """(fpo1) ffn_post_owner's other TP-independent loads (the next layer's norm weight anv, the Engram kv words kvv), issued
+    with post_loads before the TP poll. c: t b [anw] [engkv]; -> (anv or None, kvv or None)."""
+    t = c["t"]
+    r = fx.min(t // OC, I32(TR - 1))
+    cc = fx.min(c["b"], I32(NOWN - 1)) * OC + t % OC
+    anv = hx.gload(c["anw"] + i64(cc) * 2, BF16).to(F32) if fx.const_expr("anw" in c) else None
+    kvv = None
+    if fx.const_expr("engkv" in c):
+        ekv = c["engkv"] + i64(r * (5 * H) + cc) * 2
+        kvv = [hx.gload(ekv + i64(h * H) * 2, BF16).to(F32) for h in range(5)]
+    return anv, kvv
+
+
 @ASTRewriter.transform
 def ffn_post_owner(c, TR):
     """c: t b w l sm (LDS scratch >= 6 KB), y, R, Rout, x1g, pre, post, comb, fnh, fnl, part2, cnt (or, the draft entry:
@@ -989,14 +1003,20 @@ def ffn_post_owner(c, TR):
         else:
             f, q, pp, cm = _post_loads(c["R"], c["pre"], c["post"], c["comb"], r, cc)
     if fx.const_expr("x8a" in c):   # (seam) the next layer's attention norm weight of this col
-        anv = hx.gload(c["anw"] + i64(cc) * 2, BF16).to(F32)
+        if fx.const_expr("pld2" in c):   # (fpo1) issued before the TP poll by post_loads2
+            anv = c["pld2"][0]
+        else:
+            anv = hx.gload(c["anw"] + i64(cc) * 2, BF16).to(F32)
     rq = [bf(fma(cm[3][j], f[3], fma(cm[2][j], f[2], fma(cm[1][j], f[1], fma(cm[0][j], f[0], pp[j] * x))))).to(F32) for j in range(4)]
     if fx.const_expr("engkv" in c):
         # (fx-v3) the Engram gate of the layer after (front_A's _engram_gate in the column owners): per (row, branch j)
         # sum R'^2, sum key^2, sum R' gw key over this owner's 32 cols (wave w = row), LL-published; every owner sums the
         # 160 records, gate_j = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), R'_j <- bf(R'_j + gate_j value)
         ekv = c["engkv"] + i64(r * (5 * H) + cc) * 2
-        kvv = [hx.gload(ekv + i64(h * H) * 2, BF16).to(F32) for h in range(5)]
+        if fx.const_expr("pld2" in c):   # (fpo1) issued before the TP poll by post_loads2 (the same loads)
+            kvv = list(c["pld2"][1])
+        else:
+            kvv = [hx.gload(ekv + i64(h * H) * 2, BF16).to(F32) for h in range(5)]
         if hx.unlikely(c["eng"]):   # (c1 code size: 2 layers of 40, off the hot path)
             if fx.const_expr("erecv" in c):
                 # (engtp) the columns of another rank's shard from its pushes (engram.eng_fetch); the value -> LDS

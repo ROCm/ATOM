@@ -646,6 +646,8 @@ def layer_part(E, Ly, part):
             hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
         pld5 = FS.post_loads(dict(t=tq5, b=b, R=fptr(fp, "Rout"), pre=fptr(fp, "npre"), post=fptr(fp, "npost"),
                                   comb=fptr(fp, "ncomb")), TR)
+        engkv5 = fptr(fp, "engkv") + (lfl(S.ENG_ENTRY) & (Ly != fx.Int32(S.ENG_ROWS[0]))).select(fx.Int64(ES.T * ES.EN * 2), fx.Int64(0))
+        pld52 = FS.post_loads2(dict(t=tq5, b=b, anw=ltab(fp, Ly, "anw")(), engkv=engkv5), TR)   # (fpo1) anv, the Engram kv words
         if b < FS.NOWN:   # (J) the owner's 32 cols of y2 from the 4 ranks' row partials
             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
@@ -657,11 +659,10 @@ def layer_part(E, Ly, part):
         if b < FS.NOWN:
             FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), ylds=sm + FLO + Y2L,
                                    R=fptr(fp, "Rout"), Rout=fptr(fp, "aRout"), x1g=plog(X1A),
-                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"), pld=pld5,
+                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"), pld=pld5, pld2=pld52,
                                    part2=plog(P2A), cnt=lc + i64(S.LCB + ATT_POST), pflag=apnfl, ptag=apntg,
                                    anw=ltab(fp, Ly, "anw")(), x8a=c["x8"], xsa=c["xs"],
-                                   engkv=fptr(fp, "engkv") + (lfl(S.ENG_ENTRY) & (Ly != fx.Int32(S.ENG_ROWS[0]))).select(
-                                       fx.Int64(ES.T * ES.EN * 2), fx.Int64(0)), enggw=ltab(fp, Ly, "enggw")(), eng=lfl(128),
+                                   engkv=engkv5, enggw=ltab(fp, Ly, "enggw")(), eng=lfl(128),
                                    engp=plog(ENGP), engflag=engfl, engtag=engtg, **engtp(c["recv"], rank)), TR)
             if hx.unlikely(lastL & (b < 16)):   # (c1 code size: the last layer only, off the hot path)
                 FS.xh_out(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, x1g=plog(X1A), part2=plog(P2A),
