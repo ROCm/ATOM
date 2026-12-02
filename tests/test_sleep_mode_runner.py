@@ -23,12 +23,12 @@ RLHF = "atom.rollout.model_runner_ext.RLHFModelRunner"
 
 
 def _config(**fields):
-    base = dict(
-        enable_sleep_mode=False,
-        weight_sync_runner=False,
-        enable_rapidserve=False,
-        runner_qualname=DEFAULT,
-    )
+    base = {
+        "enable_sleep_mode": False,
+        "weight_sync_runner": False,
+        "enable_rapidserve": False,
+        "runner_qualname": DEFAULT,
+    }
     config = SimpleNamespace(**{**base, **fields})
     config.select = lambda: Config._select_sleep_runner(config)
     return config
@@ -119,7 +119,6 @@ class TestRunner:
 
     def test_mono_decode_stays_on_for_it(self, classes):
         # atom/mono/runtime/deployment.py refuses any runner that takes weight updates.
-        _, _, RLHFModelRunner, SleepModelRunner = classes
         from atom.mono.runtime.deployment import _takes_weight_updates
 
         sleep = _takes_weight_updates(SimpleNamespace(runner_qualname=SLEEP))
