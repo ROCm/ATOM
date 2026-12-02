@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796239357322,
+  "lastUpdate": 1796240397264,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5790,6 +5790,46 @@ window.BENCHMARK_DATA = {
             "value": 0.7763,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46892518879 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1531 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0d1da623a472abc3204f8aa98945573be0ebb5da",
+          "message": "[recipe] DeepSeek-V4.1-Flash P/D: best measured config per concurrency up to c2048 (latest stack) (#4112)\n\n* [recipe] DeepSeek-V4.1-Flash P/D: best measured config per concurrency up to c2048 (latest stack)\n\n- c1/c32 on the Mono branch (#4032 @ 697a3bb), new c64 (P DEP4 + D DEP8 Mono)\n- c512/c768 P 2x DEP2 + D DEP8, c1280 P 3x DEP2 + D DEP8, c2048 P 2x DEP4 + D DEP8,\n  with shared latest-stack launch functions (P EPLB R16, MegaMoE A4W4,\n  D large route in graphs, D write-event fence #4064, dedicated Store)\n- latest-stack components with PR refs and states; aiter per point\n- c512 result pending; c256 kept on the 11-26 stack\n- earlier c1280/c2048 multi-P runs kept as superseded\n\n* [recipe] DeepSeek-V4.1-Flash P/D: c256 and c512 on the latest stack, Store placement note\n\n- c512 (P 2x DEP2 EPLB R=32 + D DEP8, 12 GPUs, 256 GiB Store): x 224.7,\n  y 282,778, TTFT mean 559 ms, 83,568 requests, 0 errors, no Store -800\n  (11-26 point: 203.6 / 273,135 / 1.17 s).\n- c256 on the same layout with the Store on the P node and one D API\n  server: x 265.8, y 152,884, TTFT mean 314 ms, 43,654 requests, 0 errors\n  (11-26 point: 257.7 / 151,919 / 407 ms, kept as superseded with its\n  commands).\n- Add a Mooncake Store placement note: InferenceX submissions require the\n  KV DRAM pool on a server that runs inference workers (3 TB x GPUs/8 per\n  MI355X server, no dedicated Store node); c512-c2048 used a dedicated\n  Store host, c256 a P-colocated one.",
+          "timestamp": "2026-12-02T14:41:10Z",
+          "url": "https://github.com/ROCm/ATOM/commit/0d1da623a472abc3204f8aa98945573be0ebb5da"
+        },
+        "date": 1796240396691,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9431,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46924009247 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9401 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.9007,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46924009247 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.166 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.7809,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46924009247 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1471 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
