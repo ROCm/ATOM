@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 ATOM OpenAI-compatible API Server.
@@ -13,9 +14,9 @@ Usage:
 """
 
 if __name__ == "__main__":
-    from atom.metrics.prometheus import initialize_metrics
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
 
 import asyncio
 import contextlib
@@ -64,6 +65,7 @@ from atom.multimodal.registry import get_native_multimodal_processor
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
+from atom.process_env import scoped_env, setup_api_server_launch
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
@@ -4502,7 +4504,8 @@ def main():
     if envs.ATOM_PRELOAD == "server":
         from atom.model_loader.weight_cache.preload import record_launch
 
-        record_launch()  # the runners start a daemon with it
+        # the runners start a daemon with it
+        setup_api_server_launch(record_launch())
 
     _setup_frontend(args)
     if args.grpc_port is not None:
@@ -4753,14 +4756,8 @@ def _frontend_allocator_env():
         )
         yield None
         return
-    os.environ["LD_PRELOAD"] = f"{lib}:{old}" if old else lib
-    try:
+    with scoped_env(LD_PRELOAD=f"{lib}:{old}" if old else lib):
         yield lib
-    finally:
-        if old is None:
-            os.environ.pop("LD_PRELOAD", None)
-        else:
-            os.environ["LD_PRELOAD"] = old
 
 
 def _start_frontend_workers(args) -> None:

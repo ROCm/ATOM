@@ -18,9 +18,7 @@ from types import MethodType, ModuleType, SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip(
-    "triton", reason="the dedicated CPU interpreter CI step installs Triton"
-)
+pytest.importorskip("triton", reason="the K copy kernel needs Triton")
 
 from atom.model_ops import triton_mla_prefill_k_cat as kcat
 

@@ -1753,11 +1753,11 @@ def __getattr__(name: str):
 # ---------------------------------------------------------------------------
 # Third-party / dependency env vars (documented only, NOT managed here)
 # ---------------------------------------------------------------------------
-# MASTER_ADDR, MASTER_PORT        — PyTorch distributed; set in model_runner.py
+# MASTER_ADDR, MASTER_PORT        — PyTorch distributed; set in process_env.py
 # AITER_LOG_LEVEL                 — AITER library log verbosity
-# AITER_QUICK_REDUCE_QUANTIZATION — AITER; set conditionally in model_runner.py
-# TORCHINDUCTOR_CACHE_DIR         — PyTorch Inductor; set in compiler_inferface.py
-# TRITON_CACHE_DIR                — Triton compiler; set in compiler_inferface.py
+# AITER_QUICK_REDUCE_QUANTIZATION — AITER; set conditionally in process_env.py
+# TORCHINDUCTOR_CACHE_DIR         — PyTorch Inductor; set in process_env.py
+# TRITON_CACHE_DIR                — Triton compiler; set in process_env.py
 # HF_TOKEN                        — HuggingFace Hub auth token
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics
