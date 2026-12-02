@@ -616,7 +616,7 @@ jobs:
           docker rmi "rocm/atom-dev:pre-build-${{ env.GITHUB_COMMIT_SHA }}" || true
 
   atomesh-accuracy-gate:
-    name: ${{ ((github.event_name != 'pull_request_review' && !(github.event.action == 'labeled' && !(github.event.label.name == 'ci:mesh' || (github.event.label.name == 'ci:full' && !contains(github.event.pull_request.labels.*.name, 'ci:mesh'))))) || needs.ci-gate.outputs.should_run == 'true') && 'ATOMesh Accuracy Gate' || 'ATOMesh Accuracy Gate not requested' }}
+    name: ATOMesh Accuracy Gate
     if: always()
     runs-on: ubuntu-latest
     permissions:
