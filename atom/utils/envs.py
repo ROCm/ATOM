@@ -2390,6 +2390,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verify_slot_mismatch / verify_unknown / verify_put_differs). Off by
     # default: every store and load copies its image to the host.
     "ATOM_UMBP_STATE_VERIFY": lambda: _flag_env("ATOM_UMBP_STATE_VERIFY"),
+    # umbp_store: a load's unpacks and a save's packs run on a copy stream of
+    # each copying thread's own, ordered by events (the forward stream waits
+    # for none of them; `tier_copy_stream`). 0 puts them back on the
+    # forward's stream (loads still pipelined). On by default.
+    "ATOM_UMBP_COPY_STREAM": lambda: _flag_env("ATOM_UMBP_COPY_STREAM", "1"),
     # umbp_store, Kimi-K3, save_policy lazy: do not store a KDA image whose
     # boundary has a newer anchor on the same chain (one branch below it, and
     # that anchor's image still in HBM or in the tier), with its KV (T1) or out

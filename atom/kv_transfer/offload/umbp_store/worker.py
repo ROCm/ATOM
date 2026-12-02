@@ -32,6 +32,10 @@ per boundary and PP stage, moved through image-sized lanes carved from the
 same registered pool (`umbp_store.state_staging_mib`; :mod:`.state`), so the
 worker still registers one region. Each stage puts and gets its images to the
 server its own process connects to.
+
+A load's unpacks and a save's packs run on copy streams of the copying
+threads' own (`TierCopyStream`; ``ATOM_UMBP_COPY_STREAM=0`` puts them back on
+the forward's stream), a load's completed by one reaper per worker.
 """
 
 from __future__ import annotations
@@ -72,6 +76,7 @@ from atom.kv_transfer.offload.umbp_store.state import (
     UMBPStateCodec,
     state_namespace,
 )
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -99,11 +104,20 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
     LABEL = "UMBP offload"
     POOL_CLASS = TransferSlotPool
     _state_tier_log = "UMBP K3 offload"
-    # Copies stage on the forward's stream, the shared layer's default
-    # (`STAGES_ON_FORWARD_STREAM`). Not overridden: a model UMBP accepts may
-    # run kernels that need every CU co-resident (M3's mono decode does), and
-    # a side stream's device-side wait on the producer event can hold a CU
-    # such a kernel waits for. The state images' copies follow the same rule.
+    # A load's unpacks and a save's packs run on a copy stream of the copying
+    # thread's own (`_tier_copy_streams`), ordered by events. On the forward's
+    # stream a load waited out the whole forward backlog of the moment, window
+    # after window, and its synchronous uploads and kernels, submitted from
+    # another thread, opened bubbles in a PP pipeline. A forward kernel that
+    # needs every CU co-resident (M3's mono decode) can now share the device
+    # with a copy kernel; a copy never waits for a forward kernel to finish,
+    # only for its fence, so it does not hold CUs such a kernel waits for.
+    # ``ATOM_UMBP_COPY_STREAM=0`` puts them back on the forward's stream
+    # (`STAGES_ON_FORWARD_STREAM`). The state images' copies stay there.
+
+    @classmethod
+    def _tier_copy_streams(cls) -> bool:
+        return envs.ATOM_UMBP_COPY_STREAM
 
     # -- the backend ------------------------------------------------------
     @classmethod

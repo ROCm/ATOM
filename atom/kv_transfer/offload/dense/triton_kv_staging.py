@@ -400,10 +400,17 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    metadata = torch.tensor(values, dtype=torch.int64).to(
-        device=device, non_blocking=False
+    # Pinned and non-blocking: a pageable upload holds the calling thread
+    # until everything queued before it on the current stream has run -- a
+    # load thread's copy stream waits for its load's dispatch fence, so that
+    # is up to a forward step per window. The caching host allocator keeps a
+    # pinned block until the copies reading it are done.
+    metadata = (
+        torch.tensor(values, dtype=torch.int64)
+        .pin_memory()
+        .to(device=device, non_blocking=True)
     )
-    tile_table = tile_table.to(device=device, non_blocking=False)
+    tile_table = tile_table.pin_memory().to(device=device, non_blocking=True)
     return PreparedChunkMajorGroups(
         device=device,
         metadata=metadata,
