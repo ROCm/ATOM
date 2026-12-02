@@ -109,6 +109,7 @@ def main():
     parser.add_argument(
         "--rows", default="8,16,32,64,96,120,128,144,160,176,192,256,320,512"
     )
+    parser.add_argument("--group-rows", type=int, default=None, help="64 or 80")
     parser.add_argument("--layers", type=int, default=8)
     parser.add_argument("--iters", type=int, default=50)
     args = parser.parse_args()
@@ -117,7 +118,7 @@ def main():
 
     from atom.models.kimi_k3.mono.k2_dp import K2DpKernels
 
-    kernels = K2DpKernels()
+    kernels = K2DpKernels(args.group_rows)
 
     def weights(rows, cols):
         return [
