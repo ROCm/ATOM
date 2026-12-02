@@ -121,10 +121,13 @@ def set_cache_factor(name: str, value: str, scope: tuple[str, ...] = SCOPES) -> 
     ``("compile",)``, so a weight-cache daemon whose weights it does not change stays
     valid. Call it from ``load()``. Raises if it would change what a scope's key holds
     after that key was computed in this process (the key, and the compile-cache
-    directory derived from it, are fixed then); a scope not keyed yet may still change."""
+    directory derived from it, are fixed then); a scope not keyed yet may still change.
+    """
     scope = tuple(sorted(set(scope)))
     if not scope or not set(scope) <= set(SCOPES):
-        raise ValueError(f"cache factor scope is a non-empty subset of {SCOPES}: {scope}")
+        raise ValueError(
+            f"cache factor scope is a non-empty subset of {SCOPES}: {scope}"
+        )
     held = _factors.get(name)
     changed = {s for s in scope if held is None or s not in held[1] or held[0] != value}
     if held is not None:

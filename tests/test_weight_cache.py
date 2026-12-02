@@ -2028,7 +2028,9 @@ def test_an_extensions_own_configuration_is_in_the_key(tmp_path, monkeypatch):
     extensions = _fresh_extensions(monkeypatch, {"ext": "1.0"})
     extensions.set_cache_factor("ext", "recipe-a")
     a = key.compute_key(_key_config(tmp_path), 0)
-    monkeypatch.setattr(extensions, "_factors", {"ext": ("recipe-b", extensions.SCOPES)})
+    monkeypatch.setattr(
+        extensions, "_factors", {"ext": ("recipe-b", extensions.SCOPES)}
+    )
     b = key.compute_key(_key_config(tmp_path), 0)
 
     assert key._diff_key(a, b) == [
@@ -2056,4 +2058,6 @@ def test_a_factor_for_both_scopes_or_the_weights_changes_the_key(tmp_path, monke
         extensions._factors.clear()
         extensions._factors["ext"] = ("r1", scope)
         changed = key.compute_key(_key_config(tmp_path), 0)
-        assert key._diff_key(base, changed) == ["extensions.factors.ext: daemon=<missing> client=r1"]
+        assert key._diff_key(base, changed) == [
+            "extensions.factors.ext: daemon=<missing> client=r1"
+        ]

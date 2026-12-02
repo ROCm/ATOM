@@ -147,4 +147,6 @@ def test_a_compile_factor_changes_the_hash_and_a_weights_factor_does_not(
 
     extensions._factors.clear()
     extensions._factors["model"] = ("m1", ("weights",))
-    assert _hash() == base, "a recipe that only changes the weights leaves the graph key"
+    assert (
+        _hash() == base
+    ), "a recipe that only changes the weights leaves the graph key"
