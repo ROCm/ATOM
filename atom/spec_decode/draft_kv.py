@@ -46,6 +46,18 @@ def draft_owns_kv_pool(config) -> bool:
     return attn_family(spec.draft_model_hf_config) in DRAFT_POOL_FAMILIES
 
 
+def draft_owns_paged_kv_pool(config) -> bool:
+    """Whether the draft's own KV adds PAGE regions to the target's blocks.
+
+    `draft_owns_kv_pool`, less a draft whose KV lives in the window ring
+    (`dspark_window_ring`): that one rides the target's state slots and
+    checkpoint images, and publishes no PAGE region of its own.
+    """
+    from atom.spec_decode.dspark_window_ring import dspark_window_ring
+
+    return draft_owns_kv_pool(config) and dspark_window_ring(config) is None
+
+
 @dataclass(frozen=True)
 class DraftKvPoolSpec:
     """The pool a draft declares of its own, as the draft class's
@@ -131,6 +143,13 @@ def draft_kv_builder(model_runner, draft_hf, model):
             )
         return None
     backend = get_attn_backend(family)
+
+    if spec is not None:
+        from atom.spec_decode.dspark_window_ring import dspark_window_ring
+
+        ring = dspark_window_ring(model_runner.config)
+        if ring is not None:
+            return DraftRingKvBuilder(model_runner, ring, kv_scale=spec.kv_scale)
 
     if spec is None:
         spec_kwargs, block_size, kv_scale = {}, None, None
@@ -364,3 +383,77 @@ class DraftKvBuilder(PoolRowsMixin):
             # otherwise replicated target must disable whole-object collapse.
             tp_replication_factor=1,
         )
+
+
+class DraftRingKvBuilder(DraftKvBuilder):
+    """A sliding-window draft whose KV lives in the window ring
+    (`dspark_window_ring`), which the target's builder allocates in its state
+    slots (`runner.dspark_ring_kv`).
+
+    It charges the paged pool nothing and publishes no PAGE region: the ring
+    is sized by slots, and moves with the KDA checkpoint images. What is left
+    is binding each draft layer to its K and V planes, paged at the ring's
+    page for the block read.
+    """
+
+    def __init__(self, model_runner, ring, kv_scale: float = 1.0):
+        super().__init__(model_runner, make_pool=None, kv_scale=kv_scale)
+        self.ring = ring
+
+    @property
+    def kv_pool(self):
+        raise RuntimeError("the DSpark window ring has no paged pool")
+
+    def sub_pool_specs(self) -> list[SubPoolSpec]:
+        return []
+
+    def paged_pool_bytes(self, blocks: int) -> int:
+        return 0
+
+    def allocate_kv_cache_tensors(self, *, blocks: int, buf) -> dict:
+        self.num_blocks = blocks
+        return {}
+
+    def release_kv_pools(self) -> None:
+        pass
+
+    def build_kv_cache_tensor(self, module):
+        if DRAFT_KV_ROWS not in self._module_kinds(module):
+            return None
+        runner = self.model_runner
+        layer = self.pool_rows[DRAFT_KV_ROWS][module]
+        if layer >= self.ring.layers:
+            raise ValueError(
+                f"draft layer row {layer} past the window ring's {self.ring.layers}"
+            )
+        kv = getattr(runner, "dspark_ring_kv", None)
+        if kv is None:
+            raise RuntimeError(
+                "the DSpark window ring is allocated in the target's state slots "
+                "by the Kimi-K3 MLA/GDN builders; "
+                f"{type(runner.attn_metadata_builder).__name__} allocated none"
+            )
+        k_cache, v_cache = self.ring.kv_page_view(kv, layer)
+        check_cache = getattr(module, "check_cache", None)
+        if check_cache is not None:
+            check_cache(k_cache, v_cache)
+        if self._kv_scale_tensor is None:
+            self._kv_scale_tensor = torch.full(
+                (1,), self._kv_scale, dtype=torch.float32, device=k_cache.device
+            )
+        module.k_scale = module.v_scale = self._kv_scale_tensor
+        module.max_model_len = runner.config.max_model_len
+        module.k_cache = k_cache
+        module.v_cache = v_cache
+        return KVCacheTensor(
+            layer_num=module.layer_num,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale=module.k_scale,
+            v_scale=module.v_scale,
+        )
+
+    def get_kv_transfer_tensors(self):
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+
+        return KVTransferTensors()

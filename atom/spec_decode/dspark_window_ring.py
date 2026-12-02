@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""A fixed-size window ring for a sliding-window DSpark draft's own KV.
+
+The released Kimi-K3.1 draft (`K3DSparkGQASWAModel`) attends at most the last
+``W = sliding_window`` keys of a row, so its KV need not ride the target's
+paged pool, whose per-block cost charges the draft for every token of every
+context. Each request keeps the draft's K/V in a ring of ``R`` positions
+instead, stored in the request's KDA state slot beside the recurrent state:
+
+* position ``p`` of the request in slot ``s`` sits at ring slot
+  ``s * R + p % R``, which is also its row in the flat K/V view the block read
+  pages through (``R`` is a whole number of ``page_tokens`` pages);
+* a tag plane holds, per ring slot, the position whose context K/V was last
+  written there, or -1. A context write sets it and a block row clears it. A
+  rejected verify row is tagged too; it lies inside the next block, whose
+  rows overwrite it before any read;
+* the ring is a PAGE checkpoint plane like the KDA state, so a prefix hit --
+  from HBM or restored by LMCache -- brings back the window with the state,
+  and relocation moves it with the slot.
+
+What has to hold for a read to be exact, and why it does:
+
+* After each target forward ending at ``e`` the ring holds ``[e - R, e)``:
+  the forward writes the last ``R`` of its own positions, and earlier
+  forwards wrote the rest. ``R >= W + lookahead + page_tokens`` keeps every
+  key a block row reads (``(P - W, P]``, ``P <= anchor + T``) from being
+  overwritten by the verify rows (up to ``anchor + mtp_k``) and block rows
+  written before it, with a page of slack for the page-aligned table.
+  ``R >= W + 2 * mtp_k`` keeps the same true for a decode-time image, which
+  copies the live ring as the last verify window left it.
+* A checkpoint image at ``P`` gets the window ``[P - R, P)`` exactly: the
+  runtime ring is copied into the image's slot BEFORE the forward's writes
+  (it holds ``[s - R, s)`` for a forward starting at ``s``), and the rows
+  ``[max(s, P - R), P)`` are then written into the image's slot too.
+
+The tags make the read safe beyond those invariants: a row starts no
+earlier than the first page whose whole run up to the anchor is tagged
+(its own page excepted, `fill_ring_rows`).
+
+Pure numpy/torch, so the arithmetic is testable without the GPU stack.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+# The read's page: `unified_attention`'s block over the ring's flat K/V view.
+RING_PAGE_TOKENS = 64
+
+# The draft class the ring serves: causal, windowed, and outside the target's
+# DCP group, so every rank holds every in-window position.
+RING_DRAFT_ARCHS = ("K3DSparkGQASWAModel",)
+
+
+def _cdiv(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+@dataclass(frozen=True)
+class DSparkWindowRing:
+    """One deployment's ring geometry, per rank."""
+
+    layers: int
+    kv_heads: int  # per rank
+    head_dim: int
+    window: int
+    lookahead: int  # positions past the anchor written before a read
+    page_tokens: int
+    kv_dtype: torch.dtype
+
+    @property
+    def ring_tokens(self) -> int:
+        need = max(
+            self.window + self.lookahead + self.page_tokens,
+            self.window + 2 * (self.lookahead - 1),
+        )
+        return _cdiv(need, self.page_tokens) * self.page_tokens
+
+    @property
+    def pages(self) -> int:
+        return self.ring_tokens // self.page_tokens
+
+    @property
+    def kv_plane_bytes(self) -> int:
+        """One of K or V of one layer, one slot."""
+        return self.ring_tokens * self.kv_heads * self.head_dim * self.kv_dtype.itemsize
+
+    @property
+    def tag_plane_bytes(self) -> int:
+        return self.ring_tokens * torch.int32.itemsize
+
+    @property
+    def slot_bytes(self) -> int:
+        return 2 * self.layers * self.kv_plane_bytes + self.tag_plane_bytes
+
+    def plane_shapes(self) -> list[tuple[int, int]]:
+        """`(per_layer_bytes, num_layers)` of the K/V plane, then the tag plane."""
+        return [(self.kv_plane_bytes, 2 * self.layers), (self.tag_plane_bytes, 1)]
+
+    def layout(self) -> str:
+        return (
+            f":dspark-ring=layers:{2 * self.layers},tokens:{self.ring_tokens},"
+            f"kv-heads:{self.kv_heads},head-dim:{self.head_dim},"
+            f"dtype:{self.kv_dtype},window:{self.window},tag:{torch.int32}"
+        )
+
+    def kv_page_view(self, kv: torch.Tensor, layer: int):
+        """Layer ``layer``'s K and V as ``[slots * pages, page, HKV, D]``."""
+        n = kv.shape[1] * self.pages
+        shape = (n, self.page_tokens, self.kv_heads, self.head_dim)
+        return kv[2 * layer].view(shape), kv[2 * layer + 1].view(shape)
+
+
+def dspark_window_ring(config) -> DSparkWindowRing | None:
+    """The ring this deployment runs, or None for any draft other than the
+    released sliding-window one."""
+    spec = getattr(config, "speculative_config", None)
+    if spec is None or spec.method != "dspark":
+        return None
+    hf = spec.draft_model_hf_config
+    archs = tuple(getattr(hf, "architectures", None) or ())
+    if not any(a in RING_DRAFT_ARCHS for a in archs):
+        return None
+    from atom.config import kv_cache_torch_dtype
+
+    tp = int(getattr(config, "tensor_parallel_size", 1) or 1)
+    total_kv = int(hf.num_key_value_heads)
+    head_dim = getattr(hf, "head_dim", None) or (
+        hf.hidden_size // hf.num_attention_heads
+    )
+    return DSparkWindowRing(
+        layers=int(hf.num_hidden_layers),
+        # QKVParallelLinear's per-rank count: replicated below one head a rank.
+        kv_heads=max(1, total_kv // tp),
+        head_dim=int(head_dim),
+        window=int(hf.sliding_window),
+        lookahead=int(spec.num_speculative_tokens) + 1,
+        page_tokens=RING_PAGE_TOKENS,
+        kv_dtype=kv_cache_torch_dtype(spec.draft_kv_dtype),
+    )
+
+
+# ---- host side: which rows a forward writes, and where -------------------
+
+
+def ring_ctx_slots(
+    positions: np.ndarray,  # [n] the forward's positions, request-major
+    seqlens_q: np.ndarray,  # [reqs] tokens each request scheduled
+    row_slots: np.ndarray,  # [reqs] each request's state slot, -1 for none
+    ring_tokens: int,
+    out: np.ndarray,  # [n] int64 ring slot, -1 where not written
+) -> np.ndarray | None:
+    """Ring slots for the last ``ring_tokens`` positions of each request's
+    forward, -1 for the rest. Returns the written token indices, or None when
+    every token is written (every decode, and a prefill no longer than R)."""
+    n = int(positions.shape[0])
+    if n == 0:
+        return None
+    seqlens_q = np.asarray(seqlens_q, dtype=np.int64)
+    req = np.repeat(np.arange(seqlens_q.shape[0]), seqlens_q)
+    ends = np.cumsum(seqlens_q)
+    last = positions[ends[seqlens_q > 0] - 1]
+    end_pos = np.zeros(seqlens_q.shape[0], dtype=np.int64)
+    end_pos[seqlens_q > 0] = last + 1
+    slots = np.asarray(row_slots, dtype=np.int64)[req]
+    keep = (positions >= end_pos[req] - ring_tokens) & (slots >= 0)
+    np.copyto(
+        out[:n], np.where(keep, slots * ring_tokens + positions % ring_tokens, -1)
+    )
+    if keep.all():
+        return None
+    return np.flatnonzero(keep)
+
+
+def ring_checkpoint_rows(
+    targets,  # [(row, dst_slot, offset, is_end, runtime_slot)]
+    cu_seqlens: np.ndarray,  # [reqs + 1] token offsets of the forward's rows
+    starts: np.ndarray,  # [reqs] first position of each row's forward
+    ring_tokens: int,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
+    """The extra writes that make a midstep image's window exact.
+
+    Returns the forward's token indices and ring slots of ``[max(s, P - R), P)``
+    in each target's image slot, and the ``(runtime, image)`` slot pairs whose
+    ring is copied before any write (``P = start + offset``)."""
+    toks, slots, pairs = [], [], []
+    for row, dst, off, _is_end, runtime in targets:
+        if dst == runtime:
+            continue
+        start = int(starts[row])
+        p = start + int(off)
+        first = max(start, p - ring_tokens)
+        pos = np.arange(first, p, dtype=np.int64)
+        toks.append(int(cu_seqlens[row]) + pos - start)
+        slots.append(int(dst) * ring_tokens + pos % ring_tokens)
+        pairs.append((int(runtime), int(dst)))
+    if not toks:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty, pairs
+    return np.concatenate(toks), np.concatenate(slots), pairs
+
+
+# ---- device side: the block pass -----------------------------------------
+
+
+def ring_block_slots(
+    row_slots: torch.Tensor,  # [bs] state slot per block request, -1 for none
+    block_positions: torch.Tensor,  # [bs, T]
+    scheduled_bs: int,
+    ring_tokens: int,
+    out: torch.Tensor,  # [bs, T] int64
+) -> None:
+    """The block rows' ring slots; -1 for pad rows (the store kernel's drop)."""
+    s = row_slots.to(out.dtype).view(-1, 1)
+    torch.add(s * ring_tokens, torch.remainder(block_positions, ring_tokens), out=out)
+    out.masked_fill_(s < 0, -1)
+    out[scheduled_bs:].fill_(-1)
+
+
+def ring_window_avail(
+    tags: torch.Tensor,  # [slots, R] int32
+    row_slots: torch.Tensor,  # [bs]
+    anchors: torch.Tensor,  # [bs] each request's last context position
+    window: int,
+) -> torch.Tensor:
+    """Per request, the first position from which every context position up
+    to the anchor is tagged in its ring, over the keys block row 0 reads
+    (``[anchor + 2 - W, anchor]``). Equal to the window's start when nothing
+    is missing."""
+    ring_tokens = tags.shape[1]
+    anchors = anchors.to(torch.int64)
+    lo = (anchors + 2 - window).clamp(min=0)
+    pos = lo.view(-1, 1) + torch.arange(window - 1, device=tags.device)
+    slot = row_slots.to(torch.int64).clamp(min=0).view(-1, 1)
+    have = tags.view(-1)[slot * ring_tokens + torch.remainder(pos, ring_tokens)]
+    missing = (have.to(torch.int64) != pos) & (pos <= anchors.view(-1, 1))
+    last_missing = torch.where(missing, pos, -1).amax(dim=1)
+    return torch.maximum(last_missing + 1, lo)
+
+
+def window_table_cols(window: int, page_tokens: int) -> int:
+    """Pages a row's table needs: ``window`` keys starting anywhere inside a
+    page of ``page_tokens`` span ``cdiv(window - 1, E) + 1`` pages."""
+    return (window - 1 + page_tokens - 1) // page_tokens + 1
+
+
+def fill_ring_rows(
+    row_slots: torch.Tensor,  # [bs]
+    block_positions: torch.Tensor,  # [bs, T]
+    avail: torch.Tensor,  # [bs] `ring_window_avail`
+    scheduled_bs: int,
+    window: int,
+    page_tokens: int,
+    pages: int,
+    row_tables: torch.Tensor,  # [>= bs * T, NCOL] out, int32
+    row_lens: torch.Tensor,  # [>= bs * T] out, int32
+) -> None:
+    """Each block row's page table into the ring and its key count.
+
+    Row ``(b, i)`` at ``P`` reads its window ``(P - W, P]`` from the page
+    holding its first key; the kernel's window mask trims that page's head.
+    When the ring misses a key of the window (``avail[b]`` past its start),
+    the span starts at ``avail[b]`` rounded up to a page instead, so a key the
+    ring does not hold is never inside it, except in the row's own page,
+    which a row always keeps.
+    Rows at or past ``scheduled_bs``, or without a slot, read ring page 0 with
+    one key.
+    """
+    bs, T = block_positions.shape
+    ncol = row_tables.shape[1]
+    E = page_tokens
+    pos = block_positions.to(torch.int64)
+    first = (pos - window + 1).clamp(min=0)
+    avail = avail.to(torch.int64).view(-1, 1)
+    base = torch.where(
+        avail > first,
+        torch.div(avail + E - 1, E, rounding_mode="floor"),
+        torch.div(first, E, rounding_mode="floor"),
+    )
+    # shortcut: a hole inside the anchor's own page is still read (a page table
+    # cannot drop part of a page); no normal path leaves one, and verify is
+    # lossless, so it can only cost acceptance. Upgrade to a per-row key floor
+    # if a path that punches such holes appears.
+    base = torch.minimum(base, torch.div(pos, E, rounding_mode="floor"))
+    cols = base.unsqueeze(-1) + torch.arange(ncol, device=pos.device)
+    slot = row_slots.to(torch.int64).view(bs, 1, 1)
+    pad = (slot < 0).view(bs, 1)
+    if scheduled_bs < bs:
+        pad = pad.clone()
+        pad[scheduled_bs:] = True
+    tables = row_tables[: bs * T].view(bs, T, ncol)
+    tables.copy_(slot.clamp(min=0) * pages + torch.remainder(cols, pages))
+    lens = row_lens[: bs * T].view(bs, T)
+    lens.copy_(pos - base * E + 1)
+    tables.masked_fill_(pad.view(bs, 1, 1), 0)
+    lens.masked_fill_(pad, 1)
