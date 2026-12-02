@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
@@ -59,6 +60,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
 )
@@ -416,7 +418,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # request, only for a D that declared it can receive chunked transfer.
         early_handoff = bool(self.is_producer and envs.ATOM_PD_EARLY_HANDOFF)
         self.enable_chunked_transfer = (
-            kv_transfer_config.get("enable_chunked_transfer", False) or early_handoff
+            producer_chunked_transfer(kv_transfer_config)
+            if self.is_producer
+            else kv_transfer_config.get("enable_chunked_transfer", False)
         )
         # Whether an early request may allocate before D's write request
         # (`_may_allocate_before_d`). Every use of the state below is behind it.
@@ -1257,7 +1261,6 @@ class MooncakeConnector(KVConnectorBase):
         # By default, register only with the GPU's PCIe-local NIC. Alternate-HCA
         # mode registers a single engine on multiple NICs. On rail-isolated fabrics,
         # matched-rail mode instead selects a single-HCA engine per request.
-        mooncake_hca.configure_transport(self.protocol)
         configured_ib_device = (
             kv_transfer_config.get("ib_device", "") or envs.ATOM_MOONCAKE_IB_DEVICE
         )
@@ -1295,31 +1298,7 @@ class MooncakeConnector(KVConnectorBase):
                 self.tp_rank,
             )
 
-        # The device filter independently selects the RDMA data path; the
-        # server name below is also advertised in consumer/notification metadata.
-        self.transfer_engine = TransferEngine()
-        ret = self.transfer_engine.initialize(
-            self.local_ip,
-            "P2PHANDSHAKE",
-            self.protocol,
-            ib_device,
-        )
-        if ret != 0:
-            raise RuntimeError(
-                f"Mooncake TransferEngine.initialize() failed (ret={ret}) "
-                f"on ip={self.local_ip}, protocol={self.protocol}, "
-                f"ib_device={ib_device}"
-            )
-        self.rpc_port = self.transfer_engine.get_rpc_port()
-        self.engine_id = f"{self.local_ip}:{self.rpc_port}"
-        logger.info(
-            "Mooncake TransferEngine initialized: ip=%s, protocol=%s, "
-            "ib_device=%s, rpc_port=%d",
-            self.local_ip,
-            self.protocol,
-            ib_device,
-            self.rpc_port,
-        )
+        self._init_transfer_engine(ib_device)
 
         if matched_rails and self.is_producer:
             # _resolve_matched_rails requires exactly one primary HCA.
@@ -1339,6 +1318,38 @@ class MooncakeConnector(KVConnectorBase):
                 matched_rails,
             )
 
+        self.block_len: int = config.kv_cache_block_size
+        self._kv_staging_reserve = staging_reserve_bytes(config)
+        self._page_staging_enabled = minimax_page_staging(config)
+        self._landing_spec = landing_spec(config)
+
+        # --- Producer: thread pool for RDMA writes ---
+        self._cuda_device = torch.cuda.current_device()
+        self._num_send_workers = (
+            send_worker_count(kv_transfer_config) if self.is_producer else 0
+        )
+        if self.is_producer:
+            self._send_executor = self._make_send_executor()
+        else:
+            # Consumer: write requests queue here and one daemon worker posts
+            # them, in issue order, once the device has drained
+            # (`_post_queued_write_requests`). A post it fails is raised on the
+            # engine thread at the next `get_finished`, as it was when sent
+            # inline, and is fatal to this consumer.
+            self._write_queue: list[tuple[str, list[bytes]]] = []
+            self._write_cv = threading.Condition()
+            self._write_closed = False
+            self._write_thread: threading.Thread | None = None
+            self._write_request_error: BaseException | None = None
+            # Producer side channels whose slot layout was checked
+            # (`_verify_producer`).
+            self._verified_producers: set[str] = set()
+
+        self._init_transfer_state()
+
+    def _init_transfer_state(self) -> None:
+        """What registration and the transfers fill in, from defaults that read no
+        config: the P->D send process builds it too."""
         # --- KV cache state (populated in register_kv_caches) ---
         self.kv_caches: dict[str, Any] | None = None
         self.kv_caches_base_addr: list[int] = []
@@ -1352,7 +1363,6 @@ class MooncakeConnector(KVConnectorBase):
         self._unit_plans: dict[tuple, _UnitPlan] = {}
         self._fp4_index_layout: bool = False
         self.kv_cache_shape: tuple[int, ...] | None = None
-        self.block_len: int = config.kv_cache_block_size
         self.num_blocks: int = 0
         self._per_block_bytes: int = 0
 
@@ -1386,11 +1396,8 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_staging: torch.Tensor | None = None
         self._kv_staging_slots = SlotPool()
         self._kv_source_views = {}
-        self._kv_staging_reserve = staging_reserve_bytes(config)
-        self._page_staging_enabled = minimax_page_staging(config)
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
-        self._landing_spec = landing_spec(config)
         self._landing_credits = LandingCredits() if self.is_producer else None
 
         # --- Producer: completed prefill block_ids cache ---
@@ -1482,33 +1489,6 @@ class MooncakeConnector(KVConnectorBase):
         # --- Transfer ID mapping (worker side) ---
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
 
-        # --- Producer: thread pool for RDMA writes ---
-        self._cuda_device = torch.cuda.current_device()
-        self._num_send_workers = (
-            send_worker_count(kv_transfer_config) if self.is_producer else 0
-        )
-        if self.is_producer:
-            self._send_executor = ThreadPoolExecutor(
-                max_workers=self._num_send_workers,
-                thread_name_prefix="mooncake-send-worker",
-                initializer=torch.cuda.set_device,
-                initargs=(self._cuda_device,),
-            )
-        else:
-            # Consumer: write requests queue here and one daemon worker posts
-            # them, in issue order, once the device has drained
-            # (`_post_queued_write_requests`). A post it fails is raised on the
-            # engine thread at the next `get_finished`, as it was when sent
-            # inline, and is fatal to this consumer.
-            self._write_queue: list[tuple[str, list[bytes]]] = []
-            self._write_cv = threading.Condition()
-            self._write_closed = False
-            self._write_thread: threading.Thread | None = None
-            self._write_request_error: BaseException | None = None
-            # Producer side channels whose slot layout was checked
-            # (`_verify_producer`).
-            self._verified_producers: set[str] = set()
-
         # --- ZMQ for metadata exchange ---
         self.zmq_context = zmq.Context()
 
@@ -1519,6 +1499,42 @@ class MooncakeConnector(KVConnectorBase):
         # --- Msgspec encoder/decoder for bootstrap metadata ---
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+
+    def _init_transfer_engine(self, ib_device: str) -> None:
+        # The device filter independently selects the RDMA data path; the
+        # server name below is also advertised in consumer/notification metadata.
+        with mooncake_hca.transfer_engine_env(self.protocol):
+            self.transfer_engine = TransferEngine()
+            ret = self.transfer_engine.initialize(
+                self.local_ip,
+                "P2PHANDSHAKE",
+                self.protocol,
+                ib_device,
+            )
+        if ret != 0:
+            raise RuntimeError(
+                f"Mooncake TransferEngine.initialize() failed (ret={ret}) "
+                f"on ip={self.local_ip}, protocol={self.protocol}, "
+                f"ib_device={ib_device}"
+            )
+        self.rpc_port = self.transfer_engine.get_rpc_port()
+        self.engine_id = f"{self.local_ip}:{self.rpc_port}"
+        logger.info(
+            "Mooncake TransferEngine initialized: ip=%s, protocol=%s, "
+            "ib_device=%s, rpc_port=%d",
+            self.local_ip,
+            self.protocol,
+            ib_device,
+            self.rpc_port,
+        )
+
+    def _make_send_executor(self) -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=self._num_send_workers,
+            thread_name_prefix="mooncake-send-worker",
+            initializer=torch.cuda.set_device,
+            initargs=(self._cuda_device,),
+        )
 
     # -----------------------------------------------------------------
     # KVConnectorBase: register_kv_caches
@@ -1703,6 +1719,11 @@ class MooncakeConnector(KVConnectorBase):
         else:
             self._start_layer = 0
 
+        self._register_and_serve(tt)
+
+    def _register_and_serve(self, tt) -> None:
+        """Build this rank's KV staging and landing, register them and its KV with
+        the NIC, then start its side channel."""
         # Chunk all regions for RDMA memory registration
         reg_ptrs: list[int] = []
         reg_sizes: list[int] = []
@@ -1776,28 +1797,7 @@ class MooncakeConnector(KVConnectorBase):
             # address, and before CUDA graph capture.
             self._landing.start()
 
-        # Build metadata for bootstrap exchange
-        if self._has_slot_regions:
-            self._local_metadata = MooncakeAgentMetadata(
-                engine_id=self.engine_id,
-                rpc_port=self.rpc_port,
-                num_blocks=tt.num_blocks,
-                block_len=self.block_len,
-                has_slot_regions=True,
-                block_base_addrs=[b for b, _ in self._block_regions],
-                block_bpb=[bpb for _, bpb in self._block_regions],
-                slot_base_addrs=[b for b, _ in self._slot_regions],
-                slot_bps=[bps for _, bps in self._slot_regions],
-                num_slots=tt.num_slots,
-            )
-        else:
-            self._local_metadata = MooncakeAgentMetadata(
-                engine_id=self.engine_id,
-                rpc_port=self.rpc_port,
-                kv_caches_base_addr=self.kv_caches_base_addr,
-                num_blocks=tt.num_blocks,
-                block_len=self.block_len,
-            )
+        self._local_metadata = self._make_local_metadata(tt.num_slots)
 
         logger.info(
             "Mooncake KV registration complete: role=%s, engine_id=%s, "
@@ -1854,15 +1854,9 @@ class MooncakeConnector(KVConnectorBase):
             if self._page_staging_enabled
             else max(widest, STAGING_SLOT_BYTES // widest * widest)
         )
-        slots = staging_slot_count(
-            self._num_send_workers, slot_bytes, reserve_bytes=self._kv_staging_reserve
+        region = self._alloc_kv_staging(
+            slot_bytes, next(iter(eligible.values())).device
         )
-        self._kv_staging = torch.empty(
-            (slots, slot_bytes),
-            dtype=torch.uint8,
-            device=next(iter(eligible.values())).device,
-        )
-        self._kv_staging_slots = SlotPool(slots)
         self._kv_source_views = eligible
         hint = (
             "Only transfers to TP-sharded decode ranks use it; set "
@@ -1874,17 +1868,51 @@ class MooncakeConnector(KVConnectorBase):
         logger.info(
             "PD KV staging: %d slots x %.1f MiB for %d regions, %d send workers, "
             "held back from the KV cache. %s",
-            slots,
+            len(self._kv_staging),
             slot_bytes / (1 << 20),
             len(eligible),
             self._num_send_workers,
             hint,
         )
+        return region
+
+    def _alloc_kv_staging(self, slot_bytes: int, device) -> KVTransferRegion:
+        """The staging pool: the reserve's ``slot_bytes`` slots for the send workers."""
+        slots = staging_slot_count(
+            self._num_send_workers, slot_bytes, reserve_bytes=self._kv_staging_reserve
+        )
+        self._kv_staging = torch.empty(
+            (slots, slot_bytes), dtype=torch.uint8, device=device
+        )
+        self._kv_staging_slots = SlotPool(slots)
         return KVTransferRegion(
             base_addr=self._kv_staging.data_ptr(),
             total_bytes=slots * slot_bytes,
             unit_bytes=slot_bytes,
             semantic_role="kv.staging",
+        )
+
+    def _make_local_metadata(self, num_slots: int) -> MooncakeAgentMetadata:
+        """What the bootstrap exchange tells this rank's peers about its regions."""
+        if self._has_slot_regions:
+            return MooncakeAgentMetadata(
+                engine_id=self.engine_id,
+                rpc_port=self.rpc_port,
+                num_blocks=self.num_blocks,
+                block_len=self.block_len,
+                has_slot_regions=True,
+                block_base_addrs=[b for b, _ in self._block_regions],
+                block_bpb=[bpb for _, bpb in self._block_regions],
+                slot_base_addrs=[b for b, _ in self._slot_regions],
+                slot_bps=[bps for _, bps in self._slot_regions],
+                num_slots=num_slots,
+            )
+        return MooncakeAgentMetadata(
+            engine_id=self.engine_id,
+            rpc_port=self.rpc_port,
+            kv_caches_base_addr=self.kv_caches_base_addr,
+            num_blocks=self.num_blocks,
+            block_len=self.block_len,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -1999,11 +2027,21 @@ class MooncakeConnector(KVConnectorBase):
         with self._completed_prefills_lock:
             return self._kv_cache_ready_events.get(req_id)
 
+    def _mark_done_sending(self, transfer_id: TransferId) -> None:
+        """Every write of ``transfer_id`` is done; caller holds ``_completion_lock``."""
+        self.done_sending.add(transfer_id)
+
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
         """Forget a prefill no write reads again, with its KV ready event."""
         with self._completed_prefills_lock:
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
+
+    def cache_saved_prefills(self, entries: dict) -> None:
+        """Keep saved prefills' blocks for the write listener to look up."""
+        with self._completed_prefills_cv:
+            self._completed_prefills.update(entries)
+            self._completed_prefills_cv.notify_all()
 
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
@@ -2095,13 +2133,15 @@ class MooncakeConnector(KVConnectorBase):
                             )
                         self._completed_prefills_cv.notify_all()
                     continue
-                with self._completed_prefills_cv:
-                    self._completed_prefills[req_id] = {
-                        "block_ids": meta.local_block_ids,
-                        "swa_block_ids": meta.local_swa_block_ids,
-                        "slot_index": meta.local_slot_index,
+                self.cache_saved_prefills(
+                    {
+                        req_id: {
+                            "block_ids": meta.local_block_ids,
+                            "swa_block_ids": meta.local_swa_block_ids,
+                            "slot_index": meta.local_slot_index,
+                        }
                     }
-                    self._completed_prefills_cv.notify_all()
+                )
                 logger.debug(
                     "[PRODUCER] Cached %d prefill blocks (slot=%d) for req %s",
                     len(meta.local_block_ids),
@@ -2726,7 +2766,7 @@ class MooncakeConnector(KVConnectorBase):
                 return
             self._release_count.pop(transfer_id, None)
             self._released_transfers.add(transfer_id)
-            self.done_sending.add(transfer_id)
+            self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
         logger.debug(
             "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
@@ -2953,7 +2993,7 @@ class MooncakeConnector(KVConnectorBase):
                     )
                 else:
                     with self._completion_lock:
-                        self.done_sending.add(transfer_id)
+                        self._mark_done_sending(transfer_id)
                     self._drop_completed_prefill(transfer_id)
                     logger.debug(
                         "[PRODUCER] All %d consumers served for transfer_id=%s",
