@@ -27,9 +27,21 @@ enum DispatchKind {
 
 const KINDS: [DispatchKind; 3] = [DispatchKind::Atom, DispatchKind::Vllm, DispatchKind::Sglang];
 
+/// Notifies when a request handler's future is dropped: it answered, or the
+/// router closed the connection before it did.
+struct DropSignal(Arc<Notify>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 struct GatedServer {
     worker: Arc<dyn Worker>,
     entered: Arc<Notify>,
+    /// The handler's future was dropped (see [`DropSignal`]).
+    handler_dropped: Arc<Notify>,
     captured: mpsc::UnboundedReceiver<HeaderMap>,
     bodies: mpsc::UnboundedReceiver<Bytes>,
     response: Option<oneshot::Sender<Response>>,
@@ -46,6 +58,8 @@ impl GatedServer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let entered = Arc::new(Notify::new());
         let notify = entered.clone();
+        let handler_dropped = Arc::new(Notify::new());
+        let dropped = handler_dropped.clone();
         let (tx, rx) = oneshot::channel::<Response>();
         let response = Arc::new(Mutex::new(Some(rx)));
         let (capture, captured) = mpsc::unbounded_channel();
@@ -54,10 +68,12 @@ impl GatedServer {
             "/v1/chat/completions",
             post(move |headers: HeaderMap, body: Bytes| {
                 let notify = notify.clone();
+                let dropped = dropped.clone();
                 let response = response.clone();
                 let capture = capture.clone();
                 let capture_body = capture_body.clone();
                 async move {
+                    let _signal = DropSignal(dropped);
                     capture.send(headers).unwrap();
                     capture_body.send(body).unwrap();
                     let rx = response.lock().await.take().unwrap();
@@ -75,11 +91,20 @@ impl GatedServer {
         Self {
             worker: Arc::new(worker.build()),
             entered,
+            handler_dropped,
             captured,
             bodies,
             response: Some(tx),
             task,
         }
+    }
+
+    /// Waits until the handler's future is dropped, e.g. because the router
+    /// cancelled the request before it was answered.
+    async fn wait_handler_dropped(&self) {
+        timeout(Duration::from_secs(5), self.handler_dropped.notified())
+            .await
+            .expect("the request to this worker was not dropped");
     }
 
     async fn wait_entered(&self) {
@@ -1091,10 +1116,18 @@ async fn check_vllm_prefill_failure_before_decode_headers(streaming: bool) {
     let task = dispatch(DispatchKind::Vllm, &p, &d, streaming);
     p.wait_entered().await;
     d.wait_entered().await;
-    p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    p.respond((StatusCode::SERVICE_UNAVAILABLE, "prefill overloaded").into_response());
     let response = result(task).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    drop(response);
+    // The router cancelled D, which was still waiting for KV.
+    d.wait_handler_dropped().await;
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("prefill_error"), "{body}");
+    assert!(
+        body.contains("prefill overloaded"),
+        "P's body reaches the client: {body}"
+    );
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
 }
@@ -1124,7 +1157,11 @@ async fn vllm_prefill_failure_interrupts_open_decode_stream() {
         .expect("prefill failure left the decode stream open")
         .unwrap()
         .to_bytes();
-    assert!(String::from_utf8_lossy(&bytes).contains("prefill_server_error"));
+    assert!(String::from_utf8_lossy(&bytes).contains("prefill_error"));
+    // The router dropped D's open stream.
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode stream was not dropped");
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
     drop(tx);
@@ -1142,6 +1179,10 @@ async fn vllm_prefill_failure_interrupts_buffered_decode_body() {
     let response = result(task).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(response);
+    // The router dropped D's body while it was still being read.
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode body was not dropped");
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
     drop(tx);
@@ -1154,26 +1195,35 @@ async fn vllm_prefill_failure_reports_transport_error() {
     tokio::task::yield_now().await;
     let response = result(dispatch(DispatchKind::Vllm, &p, &d, false)).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    drop(response);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("prefill_server_error"));
     wait_load(&p.worker, 0).await;
     wait_load(&d.worker, 0).await;
 }
 
+/// A 200 means P finished and its KV waits for D's pull: a body-read error
+/// after it does not fail the request.
 #[tokio::test]
-async fn vllm_prefill_failure_reports_incomplete_body() {
-    let (mut p, d) = servers().await;
+async fn vllm_prefill_body_read_error_after_success_keeps_decode() {
+    let (mut p, mut d) = servers().await;
     let task = dispatch(DispatchKind::Vllm, &p, &d, false);
     p.wait_entered().await;
     d.wait_entered().await;
     let (response, tx) = stream_response(StatusCode::OK);
     p.respond(response);
+    // Headers and a first chunk arrive, then the body breaks. Without the pause
+    // the server may reset the connection before it sends the headers, which is
+    // a transport error, not a body-read error.
+    tx.send(Ok(Bytes::from_static(b"{\"choices\":"))).unwrap();
+    sleep(Duration::from_millis(200)).await;
     tx.send(Err(std::io::Error::other("prefill body interrupted")))
         .unwrap();
     drop(tx);
-    let response = result(task).await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    drop(response);
     wait_load(&p.worker, 0).await;
+    d.respond(axum::Json(json!({"choices": []})).into_response());
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
     wait_load(&d.worker, 0).await;
 }
 

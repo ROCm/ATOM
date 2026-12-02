@@ -1193,12 +1193,14 @@ impl PDRouter {
         let prefill_headers = headers.cloned();
         let correlation_for_log = correlation_id.unwrap_or_else(|| "unknown".to_string());
         let mut canceled = placement.canceled.subscribe();
+        // A failed prefill (its status and P's body, or a transport error)
+        // ends D: D would otherwise wait for KV that never comes.
         let (failure_tx, failure_rx) = tokio::sync::oneshot::channel();
         let mut prefill_failure = Box::pin(async move {
             match failure_rx.await {
                 Ok(error) => error,
                 // Successful P completion must not interrupt D or its response body.
-                Err(_) => std::future::pending::<(StatusCode, String)>().await,
+                Err(_) => std::future::pending::<(StatusCode, &'static str, String)>().await,
             }
         });
         let work = async move {
@@ -1215,22 +1217,30 @@ impl PDRouter {
                             prefill_url_for_log, correlation_for_log, status
                         );
                     } else {
+                        // Read P's body, as handle_prefill_error_response does: it
+                        // reaches the client and records the worker's outcome.
+                        let body = res
+                            .text()
+                            .await
+                            .unwrap_or_else(|_| "Unknown prefill error".to_string());
                         warn!(
-                            "vLLM prefill {} request_id={} returned non-success status={}",
-                            prefill_url_for_log, correlation_for_log, status
+                            "vLLM prefill {} request_id={} returned non-success status={} body={}",
+                            prefill_url_for_log, correlation_for_log, status, body
                         );
                         let status = StatusCode::from_u16(status.as_u16())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
-                        let _ = failure_tx.send((status, format!("Prefill returned {status}")));
+                        let _ = failure_tx.send((
+                            status,
+                            "prefill_error",
+                            format!("Prefill server error ({status}): {body}"),
+                        ));
                         return;
                     }
-                    // Drain body so the connection can be reused.
+                    // Drain body so the connection can be reused. A 200 means P
+                    // finished (`max_tokens=1`) and its KV waits for D's pull, so a
+                    // body-read error here does not fail the request.
                     if let Err(error) = res.drain().await {
                         warn!(%error, "failed to drain prefill response");
-                        let _ = failure_tx.send((
-                            StatusCode::BAD_GATEWAY,
-                            format!("Failed to read prefill response: {error}"),
-                        ));
                     }
                 }
                 Err(e) => {
@@ -1240,6 +1250,7 @@ impl PDRouter {
                     );
                     let _ = failure_tx.send((
                         StatusCode::BAD_GATEWAY,
+                        "prefill_server_error",
                         format!("Prefill server error: {e}"),
                     ));
                 }
@@ -1277,8 +1288,8 @@ impl PDRouter {
         };
         let decode_result = tokio::select! {
             biased;
-            (status, message) = &mut prefill_failure => {
-                return error::create_error(status, "prefill_server_error", message);
+            (status, code, message) = &mut prefill_failure => {
+                return error::create_error(status, code, message);
             }
             result = self.send_worker(decode_post, decode.clone(), headers) => result,
         };
@@ -1323,10 +1334,10 @@ impl PDRouter {
                     let mut stream = stream?;
                     tokio::select! {
                         biased;
-                        (status, message) = &mut failure => {
+                        (status, code, message) = &mut failure => {
                             // Drop D immediately, including while it is waiting for KV.
                             drop(stream);
-                            let payload = json!(error::payload(status, "prefill_server_error", &message));
+                            let payload = json!(error::payload(status, code, &message));
                             let chunk = bytes::Bytes::from(format!("data: {payload}\n\ndata: [DONE]\n\n"));
                             Some((Ok(chunk), (None, failure)))
                         }
@@ -1353,8 +1364,8 @@ impl PDRouter {
             let response_headers = header_utils::preserve_response_headers(res.headers());
             let body = tokio::select! {
                 biased;
-                (status, message) = &mut prefill_failure => {
-                    return error::create_error(status, "prefill_server_error", message);
+                (status, code, message) = &mut prefill_failure => {
+                    return error::create_error(status, code, message);
                 }
                 body = res.bytes() => body,
             };
