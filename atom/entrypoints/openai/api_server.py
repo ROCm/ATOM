@@ -4349,6 +4349,194 @@ async def stop_profile():
         raise HTTPException(status_code=500, detail=f"Failed to stop profiling: {e!s}")
 
 
+# -- engine control: pause / resume / sleep / wake_up ---------------------------
+#
+# What an operator or a remote controller (an RL trainer, a hot-switch controller; vLLM has
+# /sleep and /wake_up) calls instead of reaching into the engine. They run
+# `AsyncLLMEngine`'s methods, so the server must have built that engine
+# (--enable-sleep-mode); each blocks until the operation is done, one at a time.
+_control_lock = asyncio.Lock()
+# What this server's control operations have done (read by /is_sleeping, /engine_state).
+# A failed /sleep or /wake_up leaves the mark as it was set before the call: the engines may
+# be half-way, and /wake_up is the way out.
+_control_state: dict = {"sleep_level": None, "pause_id": None, "pause_mode": None}
+_PAUSE_TIMEOUT_MAX_S = 3600.0
+_WAKE_TAGS = ("weights", "kv_cache")
+
+
+def _control_engine():
+    """The engine the control routes act on, or the HTTP error saying why not."""
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    from atom.rollout.async_engine import AsyncLLMEngine
+
+    if not isinstance(engine, AsyncLLMEngine):
+        raise HTTPException(
+            status_code=409,
+            detail="this server's engine has no pause / sleep control: "
+            "start it with --enable-sleep-mode",
+        )
+    return engine
+
+
+async def _control_body(raw_request: Request) -> dict:
+    """The JSON object of the request; an empty body is ``{}``."""
+    raw = await raw_request.body()
+    if not raw.strip():
+        return {}
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    return body
+
+
+def _control_failure(what: str, exc: Exception) -> HTTPException:
+    """An engine's refusal (409), a deadline the engines missed (504), or a fault."""
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, TimeoutError):
+        return HTTPException(status_code=504, detail=f"{what}: {exc}")
+    if isinstance(exc, (RuntimeError, ValueError)):
+        return HTTPException(status_code=409, detail=f"{what}: {exc}")
+    logger.exception("Failed to %s", what)
+    return HTTPException(status_code=500, detail=f"{what}: {exc!s}")
+
+
+@_engine_route("/pause_generation", methods=["POST"])
+async def pause_generation(raw_request: Request):
+    """Hold the engines: {"mode": "wait" | "keep", "timeout": seconds} -> {"pause_id", "mode"}.
+
+    ``wait``: the running requests finish and new ones are held until the resume;
+    returns when every engine is idle. ``keep``: schedule nothing now. A second call
+    while paused returns the pause in force.
+    """
+    body = await _control_body(raw_request)
+    mode = body.get("mode", "keep")
+    timeout = body.get("timeout", 300.0)
+    if mode not in ("wait", "keep"):
+        raise HTTPException(status_code=400, detail='mode must be "wait" or "keep"')
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= _PAUSE_TIMEOUT_MAX_S
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"timeout must be a number of seconds in (0, {_PAUSE_TIMEOUT_MAX_S:g}]",
+        )
+    target = _control_engine()
+    async with _control_lock:
+        try:
+            pause_id = await asyncio.to_thread(
+                target.pause_generation, mode, float(timeout)
+            )
+        except Exception as e:  # noqa: BLE001 - mapped to the HTTP error it is
+            raise _control_failure("pause_generation", e)
+        if _control_state["pause_id"] != pause_id:  # a second call keeps the first's mode
+            _control_state.update(pause_id=pause_id, pause_mode=mode)
+        return {"pause_id": pause_id, "mode": _control_state["pause_mode"]}
+
+
+@_engine_route("/resume_generation", methods=["POST"])
+async def resume_generation(raw_request: Request):
+    """Let the engines schedule again: {"pause_id": id} (optional) -> {"resumed": bool}.
+
+    An id that is not the pause in force is refused (409); with nothing paused the
+    answer is {"resumed": false}. An engine that is asleep stays held.
+    """
+    body = await _control_body(raw_request)
+    pause_id = body.get("pause_id")
+    if pause_id is not None and not isinstance(pause_id, str):
+        raise HTTPException(status_code=400, detail="pause_id must be a string")
+    target = _control_engine()
+    async with _control_lock:
+        try:
+            resumed = await asyncio.to_thread(
+                target.resume_generation, pause_id=pause_id
+            )
+        except Exception as e:  # noqa: BLE001 - mapped to the HTTP error it is
+            raise _control_failure("resume_generation", e)
+        if resumed:
+            _control_state.update(pause_id=None, pause_mode=None)
+        return {"resumed": bool(resumed)}
+
+
+@_engine_route("/sleep", methods=["POST"])
+async def sleep_engine(raw_request: Request):
+    """Release the engines' memory: {"level": 1} -> {"sleeping": true, "level"}.
+
+    Level 1 releases the KV pool (and drops the graphs); level 2 also the weights,
+    which only the RL runner can bring back. The engine holds itself while asleep.
+    """
+    body = await _control_body(raw_request)
+    level = body.get("level", 1)
+    if isinstance(level, bool) or level not in (1, 2):
+        raise HTTPException(status_code=400, detail="level must be 1 or 2")
+    target = _control_engine()
+    async with _control_lock:
+        if _control_state["sleep_level"] is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"already asleep (level {_control_state['sleep_level']}): "
+                "POST /wake_up first",
+            )
+        try:
+            # Marked before the call: a failure may leave the engines half-way.
+            _control_state["sleep_level"] = level
+            await asyncio.to_thread(target.sleep, level)
+        except Exception as e:  # noqa: BLE001 - mapped to the HTTP error it is
+            if isinstance(e, ValueError):  # refused before anything was released
+                _control_state["sleep_level"] = None
+            raise _control_failure("sleep", e)
+        return {"sleeping": True, "level": level}
+
+
+@_engine_route("/wake_up", methods=["POST"])
+async def wake_up_engine(raw_request: Request):
+    """Bring the memory back: {"tags": ["kv_cache"]} (optional) -> {"sleeping": false}."""
+    body = await _control_body(raw_request)
+    tags = body.get("tags")
+    if tags is not None and (
+        not isinstance(tags, list)
+        or not tags
+        or any(tag not in _WAKE_TAGS for tag in tags)
+    ):
+        raise HTTPException(
+            status_code=400, detail=f"tags must be a non-empty list of {list(_WAKE_TAGS)}"
+        )
+    target = _control_engine()
+    async with _control_lock:
+        if _control_state["sleep_level"] is None:
+            raise HTTPException(status_code=409, detail="not asleep")
+        try:
+            await asyncio.to_thread(target.wake_up, tags)
+        except Exception as e:  # noqa: BLE001 - mapped to the HTTP error it is
+            raise _control_failure("wake_up", e)
+        _control_state["sleep_level"] = None
+        return {"sleeping": False}
+
+
+@_engine_route("/is_sleeping")
+async def is_sleeping():
+    """Whether this server's /sleep is in force."""
+    return {"is_sleeping": _control_state["sleep_level"] is not None}
+
+
+@_engine_route("/engine_state")
+async def engine_state():
+    """What this server's control operations have done: asleep (level), paused (id, mode)."""
+    return {
+        "sleeping": _control_state["sleep_level"] is not None,
+        "sleep_level": _control_state["sleep_level"],
+        "paused": _control_state["pause_id"] is not None,
+        "pause_id": _control_state["pause_id"],
+        "pause_mode": _control_state["pause_mode"],
+    }
+
+
 _offload_lookups_lock = asyncio.Lock()
 
 
