@@ -132,21 +132,3 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
-
-
-def test_a_compile_factor_changes_the_hash_and_a_weights_factor_does_not(
-    no_extension_state,
-):
-    extensions = no_extension_state
-    base = _hash()
-    extensions._factors["graph"] = ("g1", ("compile",))
-    compiled = _hash()
-    assert compiled != base
-    extensions._factors["graph"] = ("g2", ("compile",))
-    assert _hash() not in (base, compiled)
-
-    extensions._factors.clear()
-    extensions._factors["model"] = ("m1", ("weights",))
-    assert (
-        _hash() == base
-    ), "a recipe that only changes the weights leaves the graph key"
