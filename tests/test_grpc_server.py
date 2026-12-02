@@ -808,18 +808,23 @@ def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve, monkeyp
     assert engine.aborted == [1] and engine.io_processor.requests == {}
 
 
+# A client that pings every second, also with no call open.
+PINGS = [
+    ("grpc.keepalive_time_ms", 1000),
+    ("grpc.keepalive_permit_without_calls", 1),
+    ("grpc.http2.max_pings_without_data", 0),
+]
+
+
 def test_a_quiet_call_outlives_a_client_s_keepalive_pings(serve, monkeypatch):
     # atomesh's client pings every 30 s, also while its calls carry no data (a
     # Session's requests waiting on a long prefill). gRPC core's server defaults
     # answer the third such ping with GOAWAY too_many_pings, ending every call on
-    # the connection. Here: a ping a second, five of them on a quiet call.
+    # the connection. Scaled down here: an interval of 0.5 s, a ping a second, five
+    # of them on a quiet call, with the server's strikes still counting.
+    monkeypatch.setattr(grpc_server, "MIN_PING_INTERVAL_MS", 500)
     engine = FakeEngine([([5], None)])  # the seq runs on after its first step
-    pings = [
-        ("grpc.keepalive_time_ms", 1000),
-        ("grpc.keepalive_permit_without_calls", 1),
-        ("grpc.http2.max_pings_without_data", 0),
-    ]
-    stop, channel = _listen(serve, monkeypatch, engine, options=pings)
+    stop, channel = _listen(serve, monkeypatch, engine, options=PINGS)
     stub = pb_grpc.AtomEngineStub(channel)
     request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
     try:
@@ -833,6 +838,32 @@ def test_a_quiet_call_outlives_a_client_s_keepalive_pings(serve, monkeypatch):
         channel.close()
         stop()
     assert engine.io_processor.requests == {}
+
+
+def test_a_connection_without_a_call_outlives_a_client_s_keepalive_pings(
+    serve, monkeypatch
+):
+    # Between requests atomesh's connection has no call open, and still pings.
+    monkeypatch.setattr(grpc_server, "MIN_PING_INTERVAL_MS", 500)
+    engine = FakeEngine()
+    engine.core_mgr.is_healthy = lambda: True
+    stop, channel = _listen(serve, monkeypatch, engine, options=PINGS)
+    stub = pb_grpc.AtomEngineStub(channel)
+    dropped = []
+    watch = dropped.append
+    try:
+        assert stub.HealthCheck(pb.HealthCheckRequest(), timeout=10).healthy
+        channel.subscribe(watch)
+        time.sleep(5.5)
+        idle = (
+            grpc.ChannelConnectivity.IDLE,
+            grpc.ChannelConnectivity.TRANSIENT_FAILURE,
+        )
+        assert not [state for state in dropped if state in idle]
+    finally:
+        channel.unsubscribe(watch)
+        channel.close()
+        stop()
 
 
 def test_model_info_leaves_an_absent_chat_template_unset(serve, monkeypatch):
