@@ -1309,6 +1309,14 @@ class _RdmaBatch:
         return True
 
 
+class _SendTransfer(threading.local):
+    """Per send-worker thread: whether its current transfer posted an RDMA
+    write. The class default (True: it may have) is what a read outside a
+    transfer sees, on every thread."""
+
+    posted = True
+
+
 class MooncakeConnector(KVConnectorBase):
     """Worker-side KV cache connector using Mooncake push-mode RDMA.
 
@@ -1677,10 +1685,11 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     _MAX_RDMA_CHUNK_BYTES = 2 * 1024 * 1024 * 1024 - 64 * 1024
     _MAX_RDMA_ENTRIES_PER_BATCH = 4096
-    # Whether the send worker's current transfer posted an RDMA write, set only
-    # while one runs. A send worker runs one transfer at a time, so per thread
-    # is per transfer.
-    _send_transfer = threading.local()
+    # Whether the send worker's current transfer posted an RDMA write: False
+    # from a transfer's start until its first post. A send worker runs one
+    # transfer at a time, so per thread is per transfer; outside a transfer it
+    # reads the class default, that a write may have been posted.
+    _send_transfer = _SendTransfer()
     # Class-level so a connector built without __init__ keeps the per-token
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
@@ -3222,7 +3231,7 @@ class MooncakeConnector(KVConnectorBase):
                     "[PRODUCER] failed to notify consumer of transfer failure"
                 )
         finally:
-            del self._send_transfer.posted
+            self._send_transfer.posted = True
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict
@@ -3449,7 +3458,7 @@ class MooncakeConnector(KVConnectorBase):
             )
             self._notify_transfer_result(request_data, success=False)
         finally:
-            del self._send_transfer.posted
+            self._send_transfer.posted = True
             state.release()
 
     def _consumer_region_map(
@@ -4673,7 +4682,7 @@ class MooncakeConnector(KVConnectorBase):
         writing: by default, whether this send worker's transfer posted any
         RDMA write; outside a transfer, that it may have."""
         if started_writes is None:
-            started_writes = success or getattr(self._send_transfer, "posted", True)
+            started_writes = success or self._send_transfer.posted
         host = request_data.get("notify_host")
         port = request_data.get("notify_port")
         req_id = request_data.get("request_id")
