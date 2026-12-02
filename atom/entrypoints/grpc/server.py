@@ -630,6 +630,16 @@ async def _serve(address: str, servicer: AtomEngineServicer, listening: Future) 
     # Without SO_REUSEPORT a second server on the port fails, not shares it; a long
     # prompt's Generate or a Session's SubmitBatch may pass gRPC's default 4 MiB.
     options = [("grpc.so_reuseport", 0), ("grpc.max_receive_message_length", -1)]
+    # A client may ping a connection whose calls carry no data: atomesh's does every
+    # 30 s, while a Session's requests wait on a long prefill or a rail's first
+    # registration. gRPC core's server defaults allow such a ping every 5 minutes
+    # and answer the third with GOAWAY "too_many_pings", which ends every call on
+    # the connection: the Session and all its requests.
+    options += [
+        ("grpc.keepalive_permit_without_calls", 1),
+        ("grpc.http2.min_recv_ping_interval_without_data_ms", 10_000),
+        ("grpc.http2.max_ping_strikes", 0),
+    ]
     try:
         server = grpc.aio.server(options=options)
         pb_grpc.add_AtomEngineServicer_to_server(servicer, server)
