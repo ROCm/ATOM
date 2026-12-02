@@ -8,8 +8,12 @@ resumes whatever the body did.
 | mode | what happens |
 | --- | --- |
 | `"keep"` (default) | the engine schedules nothing from now; what runs waits (a weight update in between preempts it, and it recomputes on the new weights after the resume) |
-| `"wait"` | the requests the scheduler has finish first; requests that arrive meanwhile are held and queue in the scheduler once the engine is held; the engine answers when it has no request left and no KV transfer pending (under DP, when every engine of the group is idle: the hold is taken together, on the round the group's vote shows no work); the running requests get `timeout`, then the engine goes on running (not held) and answers with an error |
+| `"wait"` | each engine's scheduler stops **admitting requests that have not started** (they stay in its waiting queue, in order, and run after the resume); the running requests, a chunked prefill under way and a preempted request that has produced tokens keep being scheduled and finish; `pause_generation` polls every engine until none has a request left to finish and no KV transfer pending, then returns. The running requests get `timeout`; after it the engines are serving again (admission reopened) and the call raises `TimeoutError` |
 
+- Nothing is queued beside the scheduler: a request that arrives during a `"wait"` is an ordinary waiting request that the
+  scheduler does not start yet, so aborts, shutdown, metrics and the DP load accounting see it as one. Under data
+  parallelism the engines keep stepping together (an engine with nothing to run takes dummy forwards while a peer still
+  finishes), so no group-wide state is needed.
 - A resume carries the pause id and reopens only the pause it belongs to: an engine held by another
   caller refuses it. A pause that an engine refuses (held already by another caller, in either mode;
   weights offloaded or a weight sync in progress; a P/D prefill or decode instance and
@@ -17,14 +21,7 @@ resumes whatever the body did.
   had closed, and only those. No id (callers that predate it): the resume reopens whatever holds the engine.
 - There is no lease: the caller owns the resume (`paused()` guarantees it; if the process that holds the
   manager dies, the engines go with it).
-- A request aborted while it is held is finished at once, as the scheduler finishes a request it has not
-  run yet; the requests still held when an engine stops are finished as aborted. While held (the wait phase
-  only: afterwards they queue in the scheduler and are counted like any waiting request) they are not in the
-  scheduler's queue metrics or the prefill backlog report; the manager still counts them as in flight, which is what DP
-  routing load uses.
 - In tree, `AsyncLLMEngine.weight_sync_session(pause_mode="wait")` lets the running requests finish on the old
   weights instead of preempting them, and holds new ones until the session ends.
 - Unlike vLLM, whose `"wait"` (and `"abort"`) reject new requests with `RetryableRequestError` until the resume (only
   `"keep"` queues them), `"wait"` here holds them and they run after the resume.
-- Under data parallelism the hold is group-wide (one held rank holds every rank), so the wait completes only on the
-  round the DP vote shows no unfinished work anywhere; engines with less work keep running paired steps until then.

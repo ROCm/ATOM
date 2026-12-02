@@ -7,7 +7,6 @@ import queue
 import threading
 import time
 from contextlib import ExitStack
-from typing import NamedTuple
 
 import torch
 import zmq
@@ -26,7 +25,6 @@ from atom.model_engine.dynamic_chunking import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
-    PAUSE_GENERATION_CMD,
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
 )
@@ -129,13 +127,6 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
-class _PauseWait(NamedTuple):
-    """A ``pause_generation(mode="wait")`` that waits for the running requests."""
-
-    deadline: float  # time.monotonic()
-    request_id: str | None  # the utility command it answers
-
-
 class EngineCore:
     # This process's name, for the title and every GC log line. A class
     # attribute because it is per-process state and each engine is spawned into
@@ -173,14 +164,8 @@ class EngineCore:
         self._rl_weights_inconsistent = False
         # pause_generation .. resume_generation: nothing new is scheduled.
         self._generation_paused = False
-        # Id of the pause that holds the engine (a resume of another pause leaves it);
-        # with mode="wait", the wait in progress and the requests that arrive during it.
+        # Id of the pause that holds the engine (a resume of another pause leaves it).
         self._pause_id: str | None = None
-        self._pause_wait: _PauseWait | None = None
-        self._held_reqs: list[Sequence] = []
-        # Whether the engines of the DP group are known idle (`DPEngineCoreProc`
-        # sets it from its vote); a lone engine has no peer to wait for.
-        self._dp_group_idle = True
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the
@@ -552,135 +537,55 @@ class EngineCore:
         return None
 
     def pause_generation(
-        self,
-        deadline: float,
-        mode: str = "keep",
-        pause_id: str | None = None,
-        request_id: str | None = None,
-    ) -> bool:
+        self, deadline: float, mode: str = "keep", pause_id: str | None = None
+    ) -> None:
         """Hold the engine until ``resume_generation`` (the same id, or none).
 
-        ``"keep"``: schedule nothing now; what runs stays put. ``"wait"``: let the
-        requests the scheduler has finish, hold the ones that arrive meanwhile, and
-        hold the engine once none is left; the engine answers then
-        (`_service_pause_wait`), or fails at *deadline* with the engine not held.
-        Returns whether the engine is held now (False: a wait is in progress).
+        ``"keep"``: schedule nothing now; what runs stays put. ``"wait"``: close the
+        scheduler's admission of requests that have not started (they queue as they
+        do, and run after the resume) and let the rest finish; the caller polls
+        ``is_drained``.
         """
         if mode not in ("keep", "wait"):
             raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'wait'")
         held_by = self._check_pause_owner(pause_id)
-        if self._pause_wait is not None:
-            raise RuntimeError("a pause is waiting for the running requests")
-        if mode == "keep":
+        if mode == "wait":
+            if (refusal := self._pause_wait_refusal()) is not None:
+                raise RuntimeError(refusal)
+            if self._is_engine_held():
+                raise RuntimeError(
+                    "the engine is held already (paused, weights offloaded or a "
+                    "weight sync in progress)"
+                )
+            self.scheduler.close_admission()
+        else:
             self._generation_paused = True
-            self._pause_id = pause_id if held_by is None else held_by
-            return True
-        if (refusal := self._pause_wait_refusal()) is not None:
-            raise RuntimeError(refusal)
-        if self._is_engine_held():
-            raise RuntimeError(
-                "the engine is held already (paused, weights offloaded or a weight "
-                "sync in progress)"
-            )
-        self._pause_id = pause_id
-        self._pause_wait = _PauseWait(deadline, request_id)
-        return False
+        self._pause_id = pause_id if held_by is None else held_by
+
+    def _pause_wait_refusal(self) -> str | None:
+        """Why this engine class cannot pause with mode="wait" (None: it can)."""
+        return None
 
     def _check_pause_owner(self, pause_id: str | None) -> str | None:
         """The id of the pause that holds the engine (None: none does); raises when
         *pause_id* is another caller's."""
         held_by = self._pause_id
         if pause_id is not None and held_by is not None and pause_id != held_by:
-            raise RuntimeError("generation is already paused by another caller")
+            raise RuntimeError("generation is paused by another caller")
         return held_by
 
-    def resume_generation(self, pause_id: str | None = None) -> int:
+    def is_drained(self) -> bool:
+        """Whether a ``pause_generation(mode="wait")`` has nothing left to wait for:
+        no request running or resuming, no KV transfer pending."""
+        return self.scheduler.is_finished() and not self.has_pending_kv_work()
+
+    def resume_generation(self, pause_id: str | None = None) -> None:
         """Let the engine schedule again; it reopens only the pause ``pause_id``
-        opened (no id: whatever holds it). The requests held during a wait go to
-        the scheduler."""
-        if (
-            pause_id is not None
-            and self._pause_id is not None
-            and pause_id != self._pause_id
-        ):
-            raise RuntimeError("generation is paused by another caller")
-        wait, self._pause_wait = self._pause_wait, None
+        opened (no id: whatever holds it)."""
+        self._check_pause_owner(pause_id)
         self._generation_paused = False
         self._pause_id = None
-        released = self._release_held_requests()
-        if wait is not None:
-            self._answer_pause_wait(
-                wait, error="resumed before the running requests finished"
-            )
-        return released
-
-    def _release_held_requests(self) -> int:
-        held, self._held_reqs = self._held_reqs, []
-        if held:
-            self.scheduler.extend(held)
-            self._ingested_seqs += len(held)
-            self._wake_event.set()
-        return len(held)
-
-    def _finish_held_requests(self) -> None:
-        """Answer the requests still held (the engine is going away) as aborted."""
-        held, self._held_reqs = self._held_reqs, []
-        if held:
-            for seq in held:
-                seq.status = SequenceStatus.ABORTED
-            self._release_request_resources(held)
-            self.output_queue.put_nowait(held)
-
-    def abort_held(self, req_id) -> bool:
-        """Abort a request a wait holds: it is finished at once, as the scheduler
-        finishes a request it has not run yet."""
-        for seq in self._held_reqs:
-            if seq.id == req_id:
-                self._held_reqs.remove(seq)
-                seq.status = SequenceStatus.ABORTED
-                self._release_request_resources([seq])
-                self.output_queue.put_nowait([seq])
-                return True
-        return False
-
-    def _service_pause_wait(self, now: float) -> None:
-        """Hold the engine once the scheduler has no request left, no KV transfer is
-        pending and, under DP, no engine of the group has work (the hold is
-        group-wide: a rank that held early would stop its peers' running requests);
-        fail the wait at its deadline."""
-        wait = self._pause_wait
-        if wait is None:
-            return
-        if (
-            self._dp_group_idle
-            and self.scheduler.is_finished()
-            and not self.has_pending_kv_work()
-        ):
-            self._pause_wait = None
-            self._generation_paused = True
-            released = self._release_held_requests()
-            logger.info(
-                f"{self.label}: generation paused, {released} request(s) queued"
-            )
-            self._answer_pause_wait(wait, held_requests=released)
-        elif now >= wait.deadline:
-            self._pause_wait = None
-            self._pause_id = None
-            self._release_held_requests()
-            logger.warning(f"{self.label}: pause(wait) timed out: the engine runs on")
-            self._answer_pause_wait(
-                wait,
-                error="the running requests did not finish in time; generation is "
-                "not paused",
-            )
-
-    def _answer_pause_wait(self, wait: "_PauseWait", **reply) -> None:
-        self.output_queue.put_nowait(
-            (
-                "UTILITY_RESPONSE",
-                {"cmd": PAUSE_GENERATION_CMD, "request_id": wait.request_id, **reply},
-            )
-        )
+        self.scheduler.open_admission()
 
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
@@ -776,7 +681,6 @@ class EngineCore:
                 # Teardown runs even on exceptions so the sender thread/socket
                 # don't leak. Isolate the final publish so a publisher hiccup
                 # cannot skip shutdown_kv_events().
-                self._finish_held_requests()
                 self._drain_kv_work_at_exit()
                 try:
                     self.scheduler.publish_kv_events()
@@ -1094,15 +998,11 @@ class EngineCore:
                     logger.debug(f"{self.label}: input_queue get exit engine")
                     return True
                 recv_reqs.append(seq)
-        if len(recv_reqs) > 0 and self._pause_wait is not None:
-            self._held_reqs.extend(recv_reqs)  # a pause waits for the running ones
-        elif len(recv_reqs) > 0:
+        if len(recv_reqs) > 0:
             logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
         self._apply_prefix_credit_updates(credit_updates)
-        # The wait of a pause is serviced on the loop's own clock, here.
-        self._service_pause_wait(time.monotonic())
         return False
 
     def _apply_prefix_credit_updates(self, credit_updates):
@@ -1302,9 +1202,6 @@ class DPEngineCoreProc(EngineCore):
         # self.dp_group = config.parallel_config.stateless_init_dp_group()
         super().__init__(config, input_address, output_address)
         self._shutting_down = False
-        # Unknown until the first vote: a pause(mode="wait") holds the engine only
-        # once the whole group is idle (`busy_loop`), as the hold is group-wide.
-        self._dp_group_idle = False
 
         self._init_prefill_delayer(config, self.dp_group)
         # `share_cache` routing reads each rank's own prefill backlog.
@@ -1436,14 +1333,6 @@ class DPEngineCoreProc(EngineCore):
                         False,
                         False,
                     )
-                # What a pause(mode="wait") reads in the next round's pull: the group
-                # voted idle on this (syncing) round, so every rank holds together.
-                self._dp_group_idle = (
-                    sync_now
-                    and not global_has_unfinished
-                    and not self._dp_group_hidden_work
-                )
-
                 if global_shutdown and not global_has_unfinished:
                     if self._dp_group_hidden_work:
                         # Some rank's blocked request or deferred free voted
@@ -1503,7 +1392,6 @@ class DPEngineCoreProc(EngineCore):
             try:
                 # Isolate the final publish so a publisher hiccup cannot skip
                 # shutdown_kv_events() (which closes the sender thread/socket).
-                self._finish_held_requests()
                 self._drain_kv_work_at_exit()
                 try:
                     self.scheduler.publish_kv_events()

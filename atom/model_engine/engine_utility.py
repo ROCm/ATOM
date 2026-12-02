@@ -46,6 +46,8 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# What `CoreManager.pause_generation(mode="wait")` polls: has the engine nothing left to wait for.
+PAUSE_DRAINED_CMD = "pause_drained"
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -215,6 +217,7 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        PAUSE_DRAINED_CMD: "_handle_pause_drained",
     }
 
     def __init__(
@@ -992,25 +995,22 @@ class EngineUtilityHandler:
     def _handle_release_constraints(self, args: dict):
         self.runner_mgr.call_func("release_constraints", args["request_ids"])
 
-    def _handle_pause_generation(self, args: dict) -> dict | None:
+    def _handle_pause_generation(self, args: dict) -> dict:
         """Hold the engine until ``resume_generation``.
 
         ``mode="keep"``: schedule nothing now. What is running waits. A weight update
         in between preempts it (see ``EngineCore.prepare_kv_change``), and once
         resumed it recomputes its context on the new weights, keeping the tokens
-        and logprobs it has. ``mode="wait"``: the running requests finish first and
-        new ones are held; the engine answers from its loop, once it is idle.
+        and logprobs it has. ``mode="wait"``: the scheduler stops admitting requests
+        that have not started and lets the rest finish (see ``PAUSE_DRAINED_CMD``).
         """
         args = args if isinstance(args, dict) else {}
         try:
-            held = self.engine.pause_generation(
+            self.engine.pause_generation(
                 time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S),
                 mode=args.get("mode", "keep"),
                 pause_id=args.get("pause_id"),
-                request_id=args.get("request_id"),
             )
-            if not held:
-                return None  # the engine answers when no request is left
             reply = {"cmd": PAUSE_GENERATION_CMD}
             logger.info(f"{self.label}: generation paused")
         except (ValueError, RuntimeError) as exc:
@@ -1032,6 +1032,11 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_pause_drained(self, args: dict) -> dict:
+        reply = {"cmd": PAUSE_DRAINED_CMD, "drained": self.engine.is_drained()}
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
     def _handle_abort_request(self, args: dict):
         """Cancel queued work promptly; running forwards finish via postprocess."""
         req_id = args.get("req_id") if isinstance(args, dict) else None
@@ -1046,8 +1051,6 @@ class EngineUtilityHandler:
                 if seq.id == req_id:
                     seq.status = SequenceStatus.ABORTED
                     found = True
-        if not found:
-            found = self.engine.abort_held(req_id)  # held by a pause(mode="wait")
         logger.info(f"{self.label}: abort_request req_id={req_id} found={found}")
 
     def _handle_configure_hidden_states(self, args: dict):

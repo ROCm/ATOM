@@ -51,8 +51,6 @@ def idle(monkeypatch, request):
     engine._is_rl_weights_offloaded = False
     engine._weight_sync_fenced = False
     engine._generation_paused = False
-    engine._pause_wait = None
-    engine._held_reqs = []
     engine.input_queue = queue.Queue()
     engine.utility_queue = queue.Queue()
     engine._wake_event = Event()

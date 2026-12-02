@@ -89,7 +89,6 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
         _is_engine_held=lambda: True,
         _report_held_kv_work=lambda: None,
         _drain_kv_work_at_exit=lambda: None,
-        _finish_held_requests=lambda: None,
         pull_and_process_input_queue=lambda: now[0] >= 2 * interval,
         _sync_dp_state=lambda unfinished, shutdown, offloaded, hidden=False: (
             False,
