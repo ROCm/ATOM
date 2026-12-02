@@ -1109,13 +1109,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
-    # Diagnostics: a path prefix. Each engine process with speculative decoding
-    # appends one JSON line per finished request to
-    # `<prefix>.dp<rank>.<pid>.jsonl`: its prompt (context) and cached tokens,
-    # its output tokens, k, and the speculative steps, drafts and accepted
-    # drafts it went through. For acceptance against context length; off when
-    # empty (the default).
-    "ATOM_SPEC_REQUEST_LOG": lambda: os.getenv("ATOM_SPEC_REQUEST_LOG", ""),
+    # Diagnostics: a path prefix. Each engine process appends one JSON line per
+    # finished request to `<prefix>.dp<rank>.<pid>.jsonl`: its prompt (context),
+    # cached and output tokens; TTFT and end-to-end time; on a P/D consumer, when
+    # it began waiting for its remote KV and when that KV arrived; and with
+    # speculative decoding, k and the steps, drafts and accepted drafts it went
+    # through. Off when empty (the default).
+    "ATOM_REQUEST_LOG": lambda: os.getenv("ATOM_REQUEST_LOG", ""),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft

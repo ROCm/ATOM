@@ -4666,6 +4666,8 @@ class Scheduler:
         self._count_inflight_load(seq)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
+        if not seq.pd_park_time:
+            seq.pd_park_time = time.time()
         if not getattr(seq, "_counted_as_inflight_load", False):
             if metrics := getattr(self, "metrics", None):
                 metrics.start_kv_wait(seq)
@@ -5564,13 +5566,15 @@ class Scheduler:
         self.total_generation_tokens += max(
             0, int(num_tokens) - int(seq.num_prompt_tokens)
         )
-        if self.use_spec and envs.ATOM_SPEC_REQUEST_LOG:
-            self._log_spec_request(seq, reason, num_tokens)
+        if envs.ATOM_REQUEST_LOG:
+            self._log_request(seq, reason, num_tokens)
 
-    def _log_spec_request(self, seq, reason, num_tokens) -> None:
-        """Append one JSON line per finished request: its context and its
-        speculative steps, drafts and accepted drafts (`ATOM_SPEC_REQUEST_LOG`).
-        One file per engine process; never raises into the step."""
+    def _log_request(self, seq, reason, num_tokens) -> None:
+        """Append one JSON line per finished request (`ATOM_REQUEST_LOG`): its
+        context and output tokens, its timeline (TTFT; on a P/D consumer, when
+        it began waiting for its remote KV and when the KV arrived), and, with
+        speculative decoding, its steps, drafts and accepted drafts. One file
+        per engine process; never raises into the step."""
         log = getattr(self, "_spec_request_log", None)
         if log is False:  # an earlier write failed: off for this engine
             return
@@ -5578,28 +5582,41 @@ class Scheduler:
             if log is None:
                 parallel_cfg = getattr(self.config, "parallel_config", None)
                 rank = getattr(parallel_cfg, "data_parallel_rank", None) or 0
-                path = f"{envs.ATOM_SPEC_REQUEST_LOG}.dp{rank}.{os.getpid()}.jsonl"
+                path = f"{envs.ATOM_REQUEST_LOG}.dp{rank}.{os.getpid()}.jsonl"
                 # Kept open for the engine's life, one line per finished request.
                 log = self._spec_request_log = open(  # noqa: SIM115
                     path, "a", buffering=1
                 )
+            now = time.time()
             prompt = int(seq.num_prompt_tokens)
+            arrive = float(seq.arrive_time or 0.0)
+
+            def since_arrival(mark: float) -> float | None:
+                return round((mark - arrive) * 1e3, 1) if mark and arrive else None
+
             record = {
-                "t": round(time.time(), 3),
+                "t": round(now, 3),
                 "req": str(seq.id),
                 "prompt": prompt,
                 "cached": int(seq.num_cached_tokens),
                 "out": max(0, int(num_tokens) - prompt),
-                "k": self.mtp_k,
-                "steps": seq.spec_steps,
-                "drafted": seq.spec_drafted,
-                "accepted": seq.spec_accepted,
                 "reason": str(reason),
+                "ttft_ms": since_arrival(seq.first_token_time),
+                "e2e_ms": since_arrival(now),
+                "park_ms": since_arrival(seq.pd_park_time),
+                "kv_ms": since_arrival(seq.pd_kv_ready_time),
             }
+            if self.use_spec:
+                record.update(
+                    k=self.mtp_k,
+                    steps=seq.spec_steps,
+                    drafted=seq.spec_drafted,
+                    accepted=seq.spec_accepted,
+                )
             log.write(json.dumps(record) + "\n")
         except (OSError, ValueError, TypeError, AttributeError) as error:
             # Diagnostics never stop serving: warn once and turn it off here.
-            logger.warning("ATOM_SPEC_REQUEST_LOG off for this engine: %s", error)
+            logger.warning("ATOM_REQUEST_LOG off for this engine: %s", error)
             self._spec_request_log = False
 
     def compute_detailed_aggregates(
@@ -5695,6 +5712,7 @@ class Scheduler:
         """
         if not self._pop_req_id(self.finished_recving_kv_req_ids, seq.id):
             return False
+        seq.pd_kv_ready_time = time.time()
 
         logger.debug("KV transfer finished for seq %s, ready for scheduling.", seq.id)
 

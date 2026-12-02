@@ -208,8 +208,10 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   D_MOE_LOC  AITER_MOE_LOC on D: 1 places the MoE weights IOD-locally at load (LLM-Booster #875; default 0). Needs
 #              aiter zejun/k3-455-dev-1201-iod (ROCm/aiter#8728 + #8997). On K3 only W13 (gate_up) is placed; W2 stays
 #              unplaced (N 3584). See recipes/455-k3/iod/
-#   D_SPEC_LOG  a path prefix on D: ATOM_SPEC_REQUEST_LOG, one JSON line per finished request with its context
-#              length and speculative acceptance (LLM-Booster #878). Default off
+#   D_REQ_LOG   a path prefix on D: ATOM_REQUEST_LOG, one JSON line per finished request: context length,
+#              speculative acceptance (LLM-Booster #878) and its timeline, including the wait for its KV
+#              (#883). With ATOM_MORIIO_TRANSFER_STATS=1 on both ends, the connectors log each push's
+#              queue / wait / write time (P) and each receive's gate / report / pickup time (D). Default off
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
@@ -321,7 +323,7 @@ D)
   [ "${D_LOSSLESS:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
   [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
   [ "${D_MOE_LOC:-0}" != 0 ] && export AITER_MOE_LOC=$D_MOE_LOC
-  [ -n "${D_SPEC_LOG:-}" ] && export ATOM_SPEC_REQUEST_LOG=$D_SPEC_LOG
+  [ -n "${D_REQ_LOG:-}" ] && export ATOM_REQUEST_LOG=$D_REQ_LOG
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
