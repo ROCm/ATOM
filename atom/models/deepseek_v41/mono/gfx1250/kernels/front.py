@@ -34,6 +34,7 @@ from flydsl.expr import gpu, range_constexpr
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
 from atom.models.deepseek_v41.mono.gfx1250.kernels import dims as D
 from atom.models.deepseek_v41.mono.gfx1250.kernels import engram as ES
+from atom.models.deepseek_v41.mono.gfx1250.kernels import head as HF   # (x8pre) the head's MXFP8 quantization of xh
 from atom.models.deepseek_v41.mono.gfx1250.kernels.attention import q8words, bf, cluster_sync, e8m0_of, inv_pow2, pack4, rsq, to_e4m3
 from atom.models.deepseek_v41.mono.gfx1250.kernels.moe import sched_barrier, union_count
 
@@ -646,6 +647,31 @@ def router_gate_pre(c):
 
 
 @ASTRewriter.transform
+def wait_own3(base, o0, o1, o2, tag):
+    """(ffnf P1) every lane waits for the 3 LL flags base + 8 o (its 3 owners), all peeks issued together and re-polled
+    together (as device.wait_flags, same bound and back-off); the lane's own loads follow."""
+    t0 = hx.clock()
+    a0 = base + i64(o0) * 8
+    a1 = base + i64(o1) * 8
+    a2 = base + i64(o2) * 8
+    p0 = hx.peek(a0)
+    p1 = hx.peek(a1)
+    p2 = hx.peek(a2)
+    bad = ((p0[1] != tag) | (p1[1] != tag) | (p2[1] != tag)).select(I32(1), I32(0))
+    rn = I32(0)
+    while (bad != 0) & (hx.clock() - t0 < I64(hx.POLL_TICKS)):
+        hx.s_sleep(4)
+        rn = rn + 1
+        if hx.unlikely(rn > I32(hx.BACKOFF_ROUNDS)):
+            for _ in range_constexpr(4):
+                hx.s_sleep(127)
+        p0 = hx.peek(a0)
+        p1 = hx.peek(a1)
+        p2 = hx.peek(a2)
+        bad = ((p0[1] != tag) | (p1[1] != tag) | (p2[1] != tag)).select(I32(1), I32(0))
+
+
+@ASTRewriter.transform
 def router_v2(c, TR):
     """c: t b w l sm (LDS: 4 KB scratch + EPR gate rows), gate (bf16 [NE][H]), xn (bf16 [T][H]), x8pub (counter),
     scores (LL [T][NE] x 8 B), tag (epoch32). The dot as bf16 WMMA 16x16x32 (experts as M, rows as N),
@@ -663,15 +689,16 @@ def router_v2(c, TR):
             for j in range_constexpr(3):
                 hx.lstore(sm + GL_OFF + e * GL_STR + q[j] * 16, G[e][j], align=16)
     ipf(16, nl=31)
-    if fx.const_expr(SELFN and "pflag" in c):   # (v3 e9) the 256 owners' LL flags
-        hx.wait_flags(c["pflag"], 160, c["ptag"], w, l, 11, backoff=True)
+    if fx.const_expr(SELFN and "pflag" in c):   # (ffnf P1) each lane waits for its own 3 owners' flags (no barrier past the wait)
+        hx.bar()
+        wait_own3(c["pflag"], q[0] // 4, q[1] // 4, q[2] // 4, c["ptag"])
     else:
         if t == 0:
             if fx.const_expr(SELFN):
                 hx.wait_count(c["postcnt"], 160, 11)
             else:
                 hx.wait_count(c["x8pub"], c.get("x8n", FRONT_CTAS), 11)
-    hx.bar()
+        hx.bar()
     if fx.const_expr(SELFN):
         # (rnf) the rms norm weight folded into the gate rows (gate' = bf16(nw * gate), weight prep): the raw x1 rows
         # straight into the XN slots, each (wave, row) square sum alongside; the rstd scales the dot at the end (no
@@ -1071,9 +1098,6 @@ def ffn_post_owner(c, TR):
             z = z + v4[3]
         hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 24) * 4, a)
         hx.stx_dev(c["part2"] + i64((b * 8 + wq) * 32 + 25) * 4, z)
-    # (layout) a jumped-over pad: the bytes the same-wave sums saved in this instance, so the code past it keeps its addresses
-    PQPS_W = PQPS_PADW_X8 if "x8a" in c else PQPS_PADW
-    llvm.inline_asm(None, [], "s_branch %d\n" % PQPS_W + "s_nop 0\n" * PQPS_W, "", has_side_effects=True)
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
@@ -1269,14 +1293,32 @@ def xh_out(c, TR):
         if l == 0:
             hx.lstore(sm + 6144 + w * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
+    assert TR <= 16   # (x8pre) the MXFP8 rows sit past 16 bf16 rows of the head input
     for it in range_constexpr((TR * 40 + 255) // 256):
         i = t + it * 256
+        ic = fx.min(i, I32(TR * 40 - 1))   # (x8pre) every lane computes: 4 adjacent lanes share a 32-column block's amax
+        rr = ic // 40
+        cc = b * 320 + (ic % 40) * 8
+        rs = hx.lload(sm + 6144 + rr * 4, F32)
+        xv = hx.gload(c["x1g"] + i64(rr * H + cc) * 2, BF16, 8, align=16)
+        nv = hx.gload(c["nw"] + i64(cc) * 2, BF16, 8, align=16)
+        o8 = [bf((xv[e].to(F32) * rs) * nv[e].to(F32)) for e in range(8)]
+        vals = [o8[e].to(F32) for e in range(8)]   # (x8pre) the head's quantization of these 8 columns (head_once_r8)
+        am = F32(0.0)
+        for e in range_constexpr(8):
+            am = fx.max(am, abs(vals[e]))
+        am = fx.max(am, am.shuffle_xor(1, 32))
+        am = fx.max(am, am.shuffle_xor(2, 32))
+        code = HF._e8m0_of(am)
+        inv = ((I32(254) - code) << 23).bitcast(F32)
+        cl = [fx.min(fx.max(vals[e] * inv, F32(-448.0)), F32(448.0)) for e in range(8)]
+        q8 = []
+        for k in range_constexpr(2):
+            lo = hx.cvt_pk_fp8_w(I32(0), cl[4 * k], cl[4 * k + 1], False)
+            q8.append(hx.cvt_pk_fp8_w(lo, cl[4 * k + 2], cl[4 * k + 3], True))
         if i < TR * 40:
-            rr = i // 40
-            cc = b * 320 + (i % 40) * 8
-            rs = hx.lload(sm + 6144 + rr * 4, F32)
-            xv = hx.gload(c["x1g"] + i64(rr * H + cc) * 2, BF16, 8, align=16)
-            nv = hx.gload(c["nw"] + i64(cc) * 2, BF16, 8, align=16)
-            o8 = [bf((xv[e].to(F32) * rs) * nv[e].to(F32)) for e in range(8)]
             hx.stx_dev(c["xh"] + i64(rr * H + cc) * 2, fx.Vector.from_elements(o8, BF16))
+            hx.stx_dev(c["xh"] + i64(HF.X8OFF) + i64(rr * H + cc), fx.Vector.from_elements(q8, I32))
+            if (ic % 4) == 0:
+                hx.gstore(c["xh"] + i64(HF.X8OFF + 16 * H) + i64(rr * (H // 32) + cc // 32), code.to(fx.Int8), scope="agent", align=1)
     hx.wait_storecnt0()

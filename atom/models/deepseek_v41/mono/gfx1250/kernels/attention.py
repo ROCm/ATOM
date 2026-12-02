@@ -389,7 +389,7 @@ def stage_A(c):
         rsum = ((xs4[0] + xs4[1]) + xs4[2]) + xs4[3]
         am = fx.max(am, am.shuffle_xor(1, 32))
         am = fx.max(am, am.shuffle_xor(2, 32))
-        if act:
+        if act & (c0 >= QL):   # (qdead) the bf16 copy: kv columns only (stage_kv's; the q columns' had no reader)
             c["stx"](c["qkv"] + i64(r * NQKV + cc) * 2, fx.Vector.from_elements(hb, BF16))
         if (c0 < QL) & act:
             code = e8m0_of(am)
@@ -953,13 +953,9 @@ def stage_D(c):
     # Absent (the draft launch): always poll.
     dw = "dwait" in c
     dwv = c["dwait"] if dw else None
-    if fx.const_expr("cflag" in c):   # (v3 e4) the kv ring rows first: the key rows load while C still runs
-        if cl < (TR + RPC - 1) // RPC:
-            hx.wait_flags(c["kvflag"], (TR + 3) // 4, c["kvtag"], w, l, 8)
-            hx.bar()
     if cl < (TR + RPC - 1) // RPC:
-        _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
-        # the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) fetched now, used at the end
+        # (p1a) the merge's RoPE cos / sin (last 64 dims; position -> table row: two dependent loads) and sink weight: step
+        # tables / weights only (no C output, no selection) -- issued before the kv-ring flag wait, rpos's round trip under the poll
         rrow = r0 + fx.min(t // 8, I32(QV - 1)) // HPAD   # (the merge: 8 lanes a qv)
         if fx.const_expr(WMERGE(QV)):   # (m8w) RoPE lanes l < 16 of wave w: qv 2 w + l // 8
             rrow = r0 + fx.min(w * 2 + (l % 16) // 8, I32(QV - 1)) // HPAD
@@ -967,9 +963,13 @@ def stage_D(c):
             rrow = fx.min(rrow, I32(TR - 1))
         rf0 = fx.max(jj * 32 - (HD - 64), I32(0)) // 2
         rpp = hx.gload(c["rpos"] + i64(rrow) * 8, fx.Int64)
+        msk = _d_merge_sink(c, w, l)   # (c1) the merge's sink weight too
+        if fx.const_expr("cflag" in c):   # (v3 e4) the kv ring rows first: the key rows load while C still runs
+            hx.wait_flags(c["kvflag"], (TR + 3) // 4, c["kvtag"], w, l, 8)
+            hx.bar()
         rcv = hx.gload(c["rcos"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
         rsv = hx.gload(c["rsin"] + (rpp * 32 + i64(rf0 + 2 * (t % 8))) * 2, BF16, 2)   # this lane's 2 pairs
-        msk = _d_merge_sink(c, w, l)   # (c1) the merge's sink weight too
+        _kg_rows(c, t, r0, jj, sm, o, RPC, TR)
         if fx.const_expr(kv_fp4_of(c)):   # (e1w) only the FP4 fetch reads _kg_rows' LDS ids across waves
             hx.bar()
         if fx.const_expr(kv_fp4_of(c)):   # FP4 KV: the raw key rows staged by async copies (decoded below)
@@ -1640,29 +1640,22 @@ def stage_E4(c):
                       lambda s: (Bw[s], Bs[s]), D=4)
         hx.lstore(sm + ((w * 32 + l) * 8) * 4, acc)
         hx.bar()
-        if kq == 0:
-            q = [hx.lload(sm + (((nt * 4 + qq) * 32 + l) * 8) * 4, F32, 8) for qq in range(4)]
-            for i in range_constexpr(8):
-                r = (l // 16) * 8 + i
-                s_ = (q[0][i] + q[1][i]) + (q[2][i] + q[3][i])
-                if fx.const_expr(i < TR):   # (c1 code size: rows i >= TR are never stored)
-                    if r < TR:
-                        hx.lstore(sm + 8192 + (r * 32 + nt * 16 + l % 16) * 4, s_.to(BF16).to(F32))
-        hx.bar()
-        if t < TR:
-            vq = [hx.lload(sm + 8192 + (t * 32 + 4 * k) * 4, F32, 4) for k in range(8)]
-            vals = [vq[e // 4][e % 4] for e in range(32)]
-            amax = F32(0.0)
-            for e in range_constexpr(32):
-                amax = fx.max(amax, abs(vals[e]))
+        if fx.const_expr(TR > 8):
+            raise ValueError("e4q: TR <= 8")
+        if w < TR:   # (e4q) wave r = row r, lane l = column l of the tile: sum + quantize in one pass
+            from atom.models.deepseek_v41.mono.gfx1250.kernels.front import _wmax
+            ntc = l // 16
+            qv = [hx.lload(sm + ((((ntc * 4 + qq) * 32 + l % 16) * 8) + w) * 4, F32) for qq in range(4)]
+            s_ = ((qv[0] + qv[1]) + (qv[2] + qv[3])).to(BF16).to(F32)
+            amax = _wmax(abs(s_).bitcast(I32)).bitcast(F32)
             code = e8m0_of(amax)
-            words = q8words(vals, inv_pow2(code))
+            cl = fx.min(fx.max(s_ * inv_pow2(code), F32(-448.0)), F32(448.0))
+            byte = hx.cvt_pk_fp8_w(0, cl, cl, False) & 0xFF
             blk = g * (GROUP_ROWS // 32) + tt
-            c["stx"](c["ys"] + i64(t * (NWOA // 32) + blk), code.to(fx.Int8))
-            yb = c["y8"] + i64(t * NWOA + blk * 32)
-            c["stx"](yb, fx.Vector.from_elements(words[:4], I32))
-            c["stx"](yb + i64(16), fx.Vector.from_elements(words[4:], I32))
+            c["stx"](c["y8"] + i64(w * NWOA + blk * 32 + l), byte.to(fx.Int8))
+            if l == 0:
+                c["stx"](c["ys"] + i64(w * (NWOA // 32) + blk), code.to(fx.Int8))
         hx.wait_storecnt0()
-        hx.bar()
+        hx.bar_lds()   # (e4q2) the waves' own storecnt 0 publishes y8 / ys (agent scope); no fence
         if t == 0:
             hx.put(c["eflag"] + i64(eb) * 8, I32(0), c["etag"])

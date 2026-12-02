@@ -689,6 +689,8 @@ def wait_count(addr, n, site, acq=True):
     """Spin until the agent-scope int32 counter at addr reaches n (bounded: POLL_TICKS, a timeout counted at site), then
     acquire (acquire_se) for the CTA.
     addr: an address, or a function giving it (evaluated in the loop, as the polls were written before this helper)."""
+    for _q_off in range_constexpr(0, 4 * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
+        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
     t0 = clock()
     while (gload(addr() if callable(addr) else addr, fx.Int32, scope="agent") < n) & (clock() - t0 < fx.Int64(POLL_TICKS)):
         s_sleep(1)
@@ -795,6 +797,8 @@ def wait_flags(base, n, tag, w, l, site, backoff=False):
     """(v3) Wave 0 waits for the n LL flags base + 8 i (lane l: flags l, l + 32, ..), every lane's peeks issued together
     and re-polled together (one round trip a poll, not one a flag); the caller's barrier follows. backoff: the owners'
     fan-in sites (a cold back-off past BACKOFF_ROUNDS rounds)."""
+    for _q_off in range_constexpr(0, 4 * 1024, 4096):   # (Q ipw2) the code after this wait -> I$
+        llvm.inline_asm(None, [], f"s_prefetch_inst_pc_rel {_q_off}, null, 31", "", has_side_effects=True)
     if w == 0:
         K = (n + 31) // 32
         ad = [base + I64(fx.min(l + 32 * k, I32(n - 1))) * I64(8) for k in range(K)]

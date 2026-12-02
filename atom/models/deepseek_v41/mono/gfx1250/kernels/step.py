@@ -66,6 +66,15 @@ WAVES_PER_EU = 4      # the step body's occupancy hint (FlyDSL rocdl.waves_per_e
 RECV_HALF = D.RECV_SLOTS * D.TP_TG * 16 + D.RECV_TAIL   # bytes a parity half of a receive buffer (TP regions + tail)
 STOP_OFF = 2 * RECV_HALF   # a receive buffer's STOP word, past the two halves (never zeroed a step: runner.STOP_OFF)
 assert ES.LOOK_OFF >= ST.SOFF2 + 4096 and ES.LOOK_END == RECV_HALF   # (englook) its words past the tail's
+# (build-time receive-half map check, TP4 / TP8: the offsets inside one parity half, in address order, must not overlap and must
+# fit the half; each is a constant derived from TP, so a TP change moves them)
+assert ST.SOFF == D.RECV_SLOTS * D.TP_TG * 16, "recv: sampling area not past the TP regions"
+assert CX.CX_OFF >= ST.SOFF + 4 * D.TP * ST.SF.ROWS * ST.SF.UNITS * 16 and CX.CX_OFF + CX.TPR * CX.CX_SRC <= ST.SOFF2, "recv: draft-context slots outside [sampling end, SOFF2)"
+assert ST.SOFF2 + 4096 <= ES.LOOK_OFF, "recv: Markov words overlap the Engram look block"
+assert ES.LOOK_END == RECV_HALF and RECV_HALF % 16 == 0 and STOP_OFF == 2 * RECV_HALF, "recv: half end / STOP word"
+for _tr in (6, 12):   # the served widths: the Engram look block and the Engram kv words (inside a TP slot, past tp3's words) fit
+    assert ES.look_ok(_tr), ("recv: Engram look block too large", _tr)
+    assert ES.eng_eoff(_tr) + ((_tr + 7) // 8) * ES.ENT * 32 <= ES.ETP_TG, ("recv: Engram kv words outside the slot", _tr)
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts
 # (build-time LDS map check, TP4 and TP8: the MoE's fixed absolute LDS regions, in address order, must not overlap; every one
 # of them only shrinks with TP, its start fixed)
@@ -114,8 +123,8 @@ def tp_epoch_begin(recv, fp, rank, zero=None):
     b = hx.opaque_s(fx.block_idx.x)
     zv = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
     n16 = RECV_HALF // 16
-    if zero is None:
-        zero = fx.Int32(1) != fx.Int32(0)
+    if zero is None:   # (S3 epz, S1 939c) every handoff tag carries the epoch: each half cleared every 2^20 epochs only
+        zero = (ep & fx.Int32((1 << 20) - 1)) <= fx.Int32(1)
     if zero & (t < THREADS):   # (the 16-wave CTA's helpers: none)
         for k in range_constexpr((n16 + CTAS * THREADS - 1) // (CTAS * THREADS)):   # (the last pass clamped: repeated zeros)
             hx.gstore(other + i64(fx.min(b * THREADS + t + k * (CTAS * THREADS), fx.Int32(n16 - 1))) * 16, zv, nt=True)
@@ -400,7 +409,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                 t = hx.opaque_v(fx.thread_idx.x)
                 b = hx.opaque_s(fx.block_idx.x)
                 sm = hx.lds_base()
-                ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4)
+                ST.draft(tp, t, b, sm, cnt + i64((NL + NDR) * LCB), recv, rank, head_d=4, tep=tep)   # (S3 epz)
         tp_epoch_end(fp, tep, (hi == fx.Int32(NL)) if split else None)
         hx.code_end(hx.opaque_v(fx.thread_idx.x), hx.opaque_s(fx.block_idx.x),
                     fptr(fp, "cyc") + i64(CODE_END_OFF + (8 if part == "draft" else 0)))
@@ -645,23 +654,28 @@ def layer_part(E, Ly, part):
                 MS.dn_row(cdn, ss_)
             return
         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rr_ < TR):
-            MS.push_row(cdn, ss_, par * 2 + 1, 2 * Ly + 2)
+            MS.push_row(cdn, ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
+        # (tpov2) while the peers' rows are in flight: the FFN mix's Sinkhorn count, then the attention post's TP-independent
+        # loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
+        tq5 = hx.opaque_v(fx.thread_idx.x)
+        if b < FS.NOWN:
+            if tq5 == 0:
+                hx.wait_count(lc + i64(LY.SINK_DONE), 1, 15)
+            hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
+        pld5 = FS.post_loads(dict(t=tq5, b=b, R=fptr(fp, "Rout"), pre=fptr(fp, "npre"), post=fptr(fp, "npost"),
+                                  comb=fptr(fp, "ncomb")), TR)
         if b < FS.NOWN:   # (J) the owner's 32 cols of y2 from the 4 ranks' row partials
             if Ly + 1 < LEND:   # (afpf) TP2 in flight: the next layer's FFN mix weights of this owner's cols -> L2
                 pf_rows(ltab(fp, Ly + 1, "fnh")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
                 pf_rows(ltab(fp, Ly + 1, "fnl")() + i64((b // 2) * 128), D.HID * 2, FS.NMIX * 4, 128, t)
-            MS.recv_owner(dict(t=t, b=b, rank=rank, recv=c["recv"], ytgt=fptr(fp, "y2"), ylds=sm + FLO + Y2L), par * 2 + 1, 2 * Ly + 2, TR)
+            MS.recv_owner(dict(t=t, b=b, rank=rank, recv=c["recv"], ytgt=fptr(fp, "y2"), ylds=sm + FLO + Y2L), par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)   # (S3 epz)
         hx.bar_lds()   # (nsw) LDS only: push_row's puts need no local drain (the next publish drains them)
 
         # ---- the attention mHC post of layer Ly + 1 in the 160 owners (-> apflag of Ly + 1); the last layer: xh
         if b < FS.NOWN:
-            tq5 = hx.opaque_v(fx.thread_idx.x)
-            if tq5 == 0:
-                hx.wait_count(lc + i64(LY.SINK_DONE), 1, 15)
-            hx.bar_lds()   # (nsw5) t0's count ends with acquire_se; no storecnt drain here (push_row's puts' acknowledgements)
             FS.ffn_post_owner(dict(t=tq5, b=b, w=tq5 // 32, l=tq5 % 32, sm=sm + FLO, y=fptr(fp, "y2"), ylds=sm + FLO + Y2L,
                                    R=fptr(fp, "Rout"), Rout=fptr(fp, "aRout"), x1g=plog(X1A),
-                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"),
+                                   pre=fptr(fp, "npre"), post=fptr(fp, "npost"), comb=fptr(fp, "ncomb"), pld=pld5,
                                    part2=plog(P2A), cnt=lc + i64(S.LCB + ATT_POST), pflag=apnfl, ptag=apntg,
                                    anw=ltab(fp, Ly, "anw")(), x8a=c["x8"], xsa=c["xs"],
                                    engkv=fptr(fp, "engkv") + (lfl(S.ENG_ENTRY) & (Ly != fx.Int32(S.ENG_ROWS[0]))).select(
@@ -845,12 +859,6 @@ def layer_part(E, Ly, part):
             # it: the grouped path (`early`, its last-column tasks wait for the rows' flags) or no compressor; else the
             # INDEX_QUANT handoff after the compressor rows, as before
             iqonly = early | ((lfl2 & fx.Int64(2)) == fx.Int64(0))
-            if ((lfl2 & fx.Int64(2)) != fx.Int64(0)) & (b >= CS.CROW0):   # (the compressor rows read the GEMM's partials)
-                CS.crow_wk_prefetch(dict(t=t, b=b, cwk=ltab(fp, Ly, "cwk")(), cplan=ltab(fp, Ly, "cplan")(),
-                                         ccap=fx.Int32(ltab(fp, Ly, "ccap")())))   # (wk -> L2 over the wait)
-                if t == 0:   # (c1, C3) the GEMM's own count, not the iq / iw waves'
-                    hx.wait_count(lc + i64(LY.KV_CG if (Lx["MT"] == 1 and not DRS) else LY.KV_C), CTAS, 4)
-                hx.bar()
             if (lfl2 & fx.Int64(2)) != fx.Int64(0):
                 r1b = (lfl2 & fx.Int64(4)) != fx.Int64(0)
                 cc = cwith(c, cpart=fptr(fp, "cpart"), cnw=ltab(fp, Ly, "cnw")(), cape=ltab(fp, Ly, "cape")(),
@@ -860,9 +868,17 @@ def layer_part(E, Ly, part):
                            cprow=fx.Int32(ltab(fp, Ly, "cprow")()), cplane=ltab(fp, Ly, "cplane")(), cscale=ltab(fp, Ly, "iscale")(), ckv=ltab(fp, Ly, "ckv")(),
                            cscore=ltab(fp, Ly, "cscore")(), cstate=ltab(fp, Ly, "cstate")(), btab=ltab(fp, Ly, "btab")(),
                            bstride=fx.Int32(ltab(fp, Ly, "bstride")()), slots=ltab(fp, Ly, "slots")(), crflag=crf, crtag=crtag)
-                CS.stage_crow(cc, r1b)
-                CS.crow_flag(cc)
-                CS.stage_cring(cc, r1b)
+                if b >= CS.CROW0:   # (the compressor rows read the GEMM's partials; the CTAs before CROW0 have no row)
+                    CS.crow_wk_prefetch(dict(t=t, b=b, cwk=ltab(fp, Ly, "cwk")(), cplan=ltab(fp, Ly, "cplan")(),
+                                             ccap=fx.Int32(ltab(fp, Ly, "ccap")())))   # (wk -> L2 over the wait)
+                    # (crpre) the rows' loads that need nothing of the GEMM: in flight over the wait (a 3-deep chain after it)
+                    ccp = cwith(cc, crpre=CS.crow_pre(cc, r1b))
+                    if t == 0:   # (c1, C3) the GEMM's own count, not the iq / iw waves'
+                        hx.wait_count(lc + i64(LY.KV_CG if (Lx["MT"] == 1 and not DRS) else LY.KV_C), CTAS, 4)
+                    hx.bar()
+                    CS.stage_crow(ccp, r1b)
+                    CS.crow_flag(cc)
+                    CS.stage_cring(cc, r1b)
             if ltab(fp, Ly, "ibat")() == fx.Int64(0):   # (no scorer: the INDEX_QUANT handoff here; else inside the scorer)
                 handoff(lc + i64(LY.INDEX_QUANT), t, True)
             if ltab(fp, Ly, "ibat")() != fx.Int64(0):
@@ -1088,7 +1104,7 @@ def layer_part(E, Ly, part):
             hx.code_prefetch_near(hx.opaque_v(fx.thread_idx.x), b, fptr(fp, "cyc") + i64(S.CODE_END_OFF + 8), L0_MID_KB, pc=pc0)
     AS.stage_E4(cwith(c, **v3f, **v3e))   # (wo_a with the head sum in the CTA: no fold hop)
     AS.stage_F3(cwith(c, **v3f, NEF=AS.NWOA // 32))
-    own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1)
+    own3 = AS.tp3_push(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0))   # (S3 epz)
     # (tpov1) while the peers' partials are in flight: this layer's attention-side Sinkhorn count, then the FFN post's
     # TP-independent loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
     tq6 = hx.opaque_v(fx.thread_idx.x)
@@ -1098,7 +1114,7 @@ def layer_part(E, Ly, part):
         hx.bar_lds()   # (nsw4) t0's count ends with acquire_se; no storecnt drain here (the tp3 puts' acknowledgements)
     pld = FS.post_loads(dict(t=tq6, b=b, R=fptr(fp, "aRout"), pre=fptr(fp, "pre"), post=fptr(fp, "post"),
                              comb=fptr(fp, "comb")), TR)
-    AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, 2 * Ly + 1, own3)   # (the sum -> the owner's FFN post through LDS)
+    AS.tp3_sum(cwith(c, ylds=sm + FLO + Y2L), par * 2, hx.epoch32(tep, Ly, 0), own3)   # (S3 epz)   # (the sum -> the owner's FFN post through LDS)
     hx.bar_lds()   # (nsw) LDS only: the puts to the peers need no local drain (the next publish drains them)
     if fx.const_expr(not DRS):   # (anchor F) the code past here on a 256-byte boundary
         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)

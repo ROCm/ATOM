@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
 
 from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
@@ -230,48 +231,71 @@ def fp4_main_lane4(rot):
 
 
 @ASTRewriter.transform
+def crow_pre(c, r1):
+    """(crpre) stage_crow's loads that need nothing of this step's GEMM partials, issued before the KV_CG wait: the plan
+    row, the batch's slot / page word, the norm / ape / k-norm weights, the RoPE pairs of the main row and of the key, the
+    compress ring's previous kv / score -- each lane's own (as stage_crow used to load them after the wait: a 3-deep chain
+    of dependent loads, plan -> slot -> ring). Indices clamped as there (in bounds on every CTA from CROW0)."""
+    t, b, w, l = c["t"], c["b"], c["w"], c["l"]
+    q = hx.opaque_v(b - CROW0)
+    qq = fx.max(fx.min(q, c["ccap"] - 1), I32(0))
+    rag = hx.gload(c["cplan"] + i64(qq * 4) * 4, I32)
+    bat = hx.gload(c["cplan"] + i64(qq * 4 + 1) * 4, I32)
+    pos = hx.gload(c["cplan"] + i64(qq * 4 + 2) * 4, I32)
+    wl = hx.gload(c["cplan"] + i64(qq * 4 + 3) * 4, I32)
+    ratio = r1.select(I32(1), I32(2))
+    d0 = (w % 4) * 128 + l * 4
+    posc = fx.max(pos, I32(0))
+    slot = hx.gload(c["slots"] + i64(fx.max(bat, I32(0))) * 4, I32)
+    cpos = (posc // ratio) * ratio
+    ci = posc // ratio
+    phys = hx.gload(c["btab"] + (i64(fx.max(bat, I32(0))) * i64(c["bstride"]) + i64(ci // c["crpp"])) * 4, I32)
+    nw = hx.gload(c["cnw"] + i64(d0) * 2, BF16, 4)
+    ape0 = hx.gload(c["cape"] + i64(d0) * 4, F32, 4)
+    ape1 = hx.gload(c["cape"] + i64(LAT + d0) * 4, F32, 4)
+    rps = [_rope_pair(c, cpos, fx.max((d0 + e) // 2 - 224, I32(0))) for e in range(0, 4, 2)]
+    kwp = hx.gload(c["cknw"] + i64(l * 4) * 2, BF16, 4)
+    rps2 = [_rope_pair(c, cpos, fx.max((l * 4 + jj) // 2 - 32, I32(0))) for jj in range(0, 4, 2)]
+    rs = fx.max(posc - 1, I32(0)) % RING
+    rbase = i64(slot) * i64(c["cstate"]) + i64(rs * LAT + d0) * 4
+    rkv = hx.gload(c["ckv"] + rbase, F32, 4)
+    rsc = hx.gload(c["cscore"] + rbase, F32, 4)
+    return dict(rag=rag, bat=bat, pos=pos, wl=wl, phys=phys, nw=nw, ape0=ape0, ape1=ape1, rps=rps, kwp=kwp, rps2=rps2,
+                rkv=rkv, rsc=rsc)
+
+
+@ASTRewriter.transform
 def stage_crow(c, r1):
     """A CTA a compress-plan row (CTAs CROW0 .. CROW0 + ccap - 1), its 8 waves splitting the 512 channels (2 a lane):
     each lane's loads are 1/8 of a one-wave-a-row layout (that one held a lane's 4 x 8 x 16 floats in flight, VGPR
     bound). RMSNorm: wave sums, then the 8 partials in wave order from LDS. Keys: the CTA's latent row (bf16, LDS) .
     wk^T as WMMA N tiles (wave w: keys 16 w ..), then wave 0 normalizes / quantizes the 128 keys."""
     t, b, w, l = c["t"], c["b"], c["w"], c["l"]
+    P = c["crpre"]   # (crpre) crow_pre's values, loaded before the KV_CG wait
     # the row index per lane (opaque_v): with a wave-uniform index LLVM selects a scaled-SGPR-offset global load that
     # gfx1250 rejects ("scale_offset is not supported for this instruction")
     q = hx.opaque_v(b - CROW0)
     act = (b >= CROW0) & (b - CROW0 < c["ccap"])
     qq = fx.max(fx.min(q, c["ccap"] - 1), I32(0))
-    rag = hx.gload(c["cplan"] + i64(qq * 4) * 4, I32)
-    bat = hx.gload(c["cplan"] + i64(qq * 4 + 1) * 4, I32)
-    pos = hx.gload(c["cplan"] + i64(qq * 4 + 2) * 4, I32)
-    wl = hx.gload(c["cplan"] + i64(qq * 4 + 3) * 4, I32)
+    rag, bat, pos, wl = P["rag"], P["bat"], P["pos"], P["wl"]
     live = act & (pos >= 0)
     ratio = r1.select(I32(1), I32(2))
     d0 = (w % 4) * 128 + l * 4   # waves 4..7 repeat waves 0..3's channels (only 0..3 store)
-    lb = c["sm"]                     # bf16 [16][LAT]: row 0 the latent, rows 1..15 zero (the WMMA's M padding)
+    lb = c["sm"]                     # bf16 [LAT]: the latent row (the WMMA's A operand: every lane reads it, see below)
     kb = c["sm"] + 16 * LAT * 2      # f32 [KEYS]
     red = kb + KEYS * 4              # f32 [8] the waves' sums of squares
     if live:   # (CTA-uniform) a dead plan row (pos < 0) skips the row: it stored nothing, but its loads and math ran ~11 us
         # on each of the ~60 dead rows' CTAs (L2 / L8 / L14 at c1, 3 live rows of ccap = T), ahead of their score tasks
         posc = fx.max(pos, I32(0))
-        slot = hx.gload(c["slots"] + i64(fx.max(bat, I32(0))) * 4, I32)
-        cpos = (posc // ratio) * ratio
         ci = posc // ratio
-        phys = hx.gload(c["btab"] + (i64(fx.max(bat, I32(0))) * i64(c["bstride"]) + i64(ci // c["crpp"])) * 4, I32)
-        nw = hx.gload(c["cnw"] + i64(d0) * 2, BF16, 4)
-        ape0 = hx.gload(c["cape"] + i64(d0) * 4, F32, 4)
-        ape1 = hx.gload(c["cape"] + i64(LAT + d0) * 4, F32, 4)
-        rps = [_rope_pair(c, cpos, fx.max((d0 + e) // 2 - 224, I32(0))) for e in range(0, 4, 2)]
+        phys, nw, ape0, ape1, rps = P["phys"], P["nw"], P["ape0"], P["ape1"], P["rps"]
         cur_v = _projn(c, r1, rag, d0, 0, 4)
         pv = _projn(c, r1, rag - 1, d0, 0, 4)
         ps = _projn(c, r1, rag - 1, d0, LAT, 4)
         cs_ = _projn(c, r1, rag, d0, LAT, 4)
         s_prev = posc - 1
         from_ring = wl > 0
-        rs = fx.max(s_prev, I32(0)) % RING
-        rbase = i64(slot) * i64(c["cstate"]) + i64(rs * LAT + d0) * 4
-        rkv = hx.gload(c["ckv"] + rbase, F32, 4)
-        rsc = hx.gload(c["cscore"] + rbase, F32, 4)
+        rkv, rsc = P["rkv"], P["rsc"]
         ok0 = s_prev >= 0
         comp = []
         for e in range_constexpr(4):
@@ -315,17 +339,16 @@ def stage_crow(c, r1):
                 c["stx"](c["kv"] + (mrow * LAT + i64(d0)) * 2, fx.Vector.from_elements([rot[e].to(BF16) for e in range(4)], BF16).bitcast(fx.Int64)[0])
         if w < 4:
             hx.lstore(lb + d0 * 2, fx.Vector.from_elements([live.select(nrm[e], F32(0.0)).to(BF16) for e in range(4)], BF16))
-        # M padding rows 1..15 of lb: zero (15 x 1024 B, 16 B a thread x 4)
-        for it in range_constexpr(4):
-            i = t + it * 256
-            if i < 15 * LAT * 2 // 16:
-                hx.lstore(lb + LAT * 2 + i * 16, fx.Vector.filled(4, 0, I32))
         hx.bar()
         wkr = c["cwk"] + i64((w * 16 + l % 16) * LAT) * 2
         bvs = [hx.gload(wkr + i64(ks * 32 + (l // 16) * 16) * 2, BF16, 16) for ks in range(LAT // 32)]
         acc = fx.Vector.filled(8, 0.0, F32)
         for ks in range_constexpr(LAT // 32):
-            av = hx.lload(lb + ((l % 16) * LAT + ks * 32 + (l // 16) * 16) * 2, BF16, 16)
+            # (lbc) every lane reads row 0: one address a half-wave, an LDS broadcast. The 16 M rows at 1 KB apart (row 0 the
+            # latent, rows 1..15 zero) were one bank group: 16-way conflicts, ~4.7 -> 2.3 us for this loop (CT18_C4COMP).
+            # The A rows 1..15 now repeat row 0; only output row 0 (acc[0]) is used, and a WMMA output row depends on its own A
+            # row alone (bit for bit)
+            av = hx.lload(lb + (ks * 32 + (l // 16) * 16) * 2, BF16, 16)
             acc = hx.wmma_bf16(av, bvs[ks], acc)
         if l < 16:   # lane l (< 16): row 0 (i = 0) of key 16 w + l
             hx.lstore(kb + (w * 16 + l) * 4, acc[0])
@@ -337,7 +360,7 @@ def stage_crow(c, r1):
             for jj in range_constexpr(4):
                 sk = sk + key[jj] * key[jj]
             rk = rsq(_lane_sum(sk) * F32(1.0 / KEYS) + F32(D.RMS_EPS))
-            kw = hx.gload(c["cknw"] + i64(l * 4) * 2, BF16, 4)
+            kw = P["kwp"]
             kn = [((key[jj] * rk) * kw[jj].to(F32)).to(BF16).to(F32) for jj in range(4)]
             ratio2 = r1.select(I32(1), I32(2))
             cpos2 = (posc // ratio2) * ratio2
@@ -345,13 +368,13 @@ def stage_crow(c, r1):
             for jj in range_constexpr(0, 4, 2):
                 j = l * 4 + jj
                 ip = fx.max(j // 2 - 32, I32(0))
-                cs2, sn2 = _rope_pair(c, cpos2, ip)
+                cs2, sn2 = P["rps2"][jj // 2]   # (cpos2 = cpos: the same ratio)
                 isr2 = j >= KEYS - 64
                 ev, od = kn[jj], kn[jj + 1]
                 kr.append(isr2.select((ev * cs2 - od * sn2).to(BF16).to(F32), ev))
                 kr.append(isr2.select((od * cs2 + ev * sn2).to(BF16).to(F32), od))
             row = posc // ratio2
-            phys2 = hx.gload(c["btab"] + (i64(fx.max(bat, I32(0))) * i64(c["bstride"]) + i64(row // c["crpp"])) * 4, I32)
+            phys2 = phys   # (row = ci: the main row's page word)
             flat = i64(phys2) * i64(c["crpp"]) + i64(row % c["crpp"])
             a4 = fx.max(fx.max(abs(kr[0]), abs(kr[1])), fx.max(abs(kr[2]), abs(kr[3])))
             if fx.const_expr(c["ifp4"]):   # FP4 natural plane: 64 B of E2M1 at flat * 64, an E8M0 a 32 dims at flat * 4

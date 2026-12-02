@@ -95,7 +95,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
                             P['sids'], P['s2'])
     else:
         SPF.sample_once_p(P['logits'], P['s0'], P['s1'], P['s2'], P['s3'], P['sids'], tc + i64(LY.SAMPLE), t, b, sm, HF.VR,
-                          [r + i64(SOFF) for r in recv], rank, 1, tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
+                          [r + i64(SOFF) for r in recv], rank, (1 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 2), 0)), tptr(tp, 'sparam'), tptr(tp, 'qlog'), P['dids'],
                           tptr(tp, 'prow'), P['outtok'], P['verdict'], P['anc'], tptr(tp, 'qids'), com=tptr(tp, 'tcom'),
                           outsl=tptr(tp, 'outsl'), outh=tptr(tp, 'outh'), dpg=P['s2'])
     # done: the verify's outputs reach the rest of this launch (one launch: the draft entry reads them); a launch that
@@ -105,10 +105,10 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
 
 
 @ASTRewriter.transform
-def draft(tp, t, b, sm, tc, recv, rank, head_d=4):
+def draft(tp, t, b, sm, tc, recv, rank, head_d=4, tep=None):
     P = {k: tptr(tp, k) for k in ('hw', 'anc', 'dh', 'dlog', 'mw1', 'mw2', 'mids', 'memb', 'mbest')}
     HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.ROWS)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     MPF.head_local(t)   # (no DRAFT_HEAD_DONE all-CTA handoff: Markov CTA b reads only head CTA b's tiles)
     MPF.markov_once(P['dlog'], P['anc'], P['mw1'], P['mw2'], P['mids'], P['memb'], P['mbest'], tc + i64(LY.MARKOV),
-                    [r + i64(SOFF2) for r in recv], rank, 101, t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),
+                    [r + i64(SOFF2) for r in recv], rank, (101 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 3), 0)), t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),
                     ids64=tptr(tp, 'mids64'))

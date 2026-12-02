@@ -893,6 +893,12 @@ def rank_desc(sm, off, t, n, key, col):
     return beats
 
 
+
+def _mfk_use(p):
+    """(mfkeep3) asm volatile("" :: "v"(p)): the 64-bit address read (kept live) here, not written."""
+    hx.llvm.inline_asm(None, [hx._v(fx.Int64(p))], "", "v", has_side_effects=True)
+
+
 @ASTRewriter.transform
 def select_mf(c, ctr, G, mf, kp):
     """A FULL layer's rows (c1): select_mc's row groups (G CTAs a row, CTA g: keys [g CH, (g + 1) CH)), the first radix
@@ -989,8 +995,10 @@ def select_mf(c, ctr, G, mf, kp):
                     i = base + t
                     ok = i < i1
                     x = xn
-                    xn = hx.gload(rowp + i64(fx.min(i + 256, i1 - 1)) * 4, I32)
+                    adn = rowp + i64(fx.min(i + 256, i1 - 1)) * 4   # (mfkeep)
+                    xn = hx.gload(adn, I32)
                     bn = _ma_bin(x, lo, inv)
+                    _mfk_use(adn)   # (mfkeep3) a read-only use of the address past the bin math (no write: no xcnt)
                     isw = ok & (bn > j)
                     ism = ok & (bn == j)
                     pos = I32(0)
