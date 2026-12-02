@@ -295,9 +295,7 @@ def _blocks_of(bm, hashes):
 
 
 @pytest.mark.parametrize("skip", ["1", "0"])
-def test_a_linear_session_stores_only_its_latest_anchor_with_its_kv(
-    monkeypatch, skip
-):
+def test_a_linear_session_stores_only_its_latest_anchor_with_its_kv(monkeypatch, skip):
     sched, bm = _lineage_sched(monkeypatch, entries=8, skip=skip)
     sched._state_max_pending_saves = 8
     try:
@@ -320,9 +318,7 @@ def test_a_linear_session_stores_only_its_latest_anchor_with_its_kv(
 
 
 @pytest.mark.parametrize("skip", ["1", "0"])
-def test_a_tight_store_leases_the_latest_anchor_past_superseded_ones(
-    monkeypatch, skip
-):
+def test_a_tight_store_leases_the_latest_anchor_past_superseded_ones(monkeypatch, skip):
     # Four entries, one store in flight: T2 runs with one entry free, and its
     # two-candidate window must not be spent on the session's older images.
     sched, bm = _lineage_sched(monkeypatch, entries=4, skip=skip)

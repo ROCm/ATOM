@@ -51,7 +51,6 @@ from atom.kv_transfer.offload.miss_accounting import MissAccountant
 from atom.kv_transfer.offload.tier_index import TierIndex
 from atom.kv_transfer.offload.umbp_store import taint
 from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
-from atom.model_engine.state_lineage import StateImageLineage
 from atom.kv_transfer.offload.umbp_store.config import (
     UMBPStoreOffloadConfig,
     check_engine_compatibility,
@@ -60,6 +59,7 @@ from atom.kv_transfer.offload.umbp_store.config import (
     rank_lookup_addresses,
     store_namespace,
 )
+from atom.model_engine.state_lineage import StateImageLineage
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -972,7 +972,13 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
     def bind_block_manager(self, block_manager) -> None:
         super().bind_block_manager(block_manager)
         parts = self._state_tier_parts()
-        if parts is None or not envs.ATOM_UMBP_SKIP_SUPERSEDED_IMAGES:
+        if parts is None:
+            return
+        if not envs.ATOM_UMBP_SKIP_SUPERSEDED_IMAGES:
+            logger.info(
+                "UMBP offload: superseded Kimi-K3 images are stored as before "
+                "(ATOM_UMBP_SKIP_SUPERSEDED_IMAGES=0)"
+            )
             return
         _bm, coordinator, index = parts
         store = coordinator.store
@@ -982,6 +988,10 @@ class UMBPK3LazyStoreScheduler(_UMBPKimiK3, UMBPLazyStoreScheduler):
 
         self._lineage = StateImageLineage(holds)
         block_manager.state_lineage = self._lineage
+        logger.info(
+            "UMBP offload: superseded Kimi-K3 images are not stored or refreshed "
+            "(ATOM_UMBP_SKIP_SUPERSEDED_IMAGES=1); shared prefixes kept"
+        )
 
     def _superseded(self, h: int) -> bool:
         return self._lineage is not None and self._lineage.superseded(h)
