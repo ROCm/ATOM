@@ -332,7 +332,7 @@
 </section>
 <section id="published-release-image-recommended-for-the-examples">
 <h2>Published release image (recommended for the examples)<a class="headerlink" href="#published-release-image-recommended-for-the-examples" title="Link to this heading">¶</a></h2>
-<p>The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> is validated in it:</p>
+<p>The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> lists which examples have a recorded pass in it; the long-run and not-yet-run rows do not:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
 <span class="nb">cd</span><span class="w"> </span>ATOM/atomrl
 docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
@@ -384,7 +384,7 @@ bash<span class="w"> </span>atomrl/docker/build.sh<span class="w"> </span>--dev
 <span class="c1"># Equivalent direct build</span>
 docker<span class="w"> </span>build<span class="w"> </span>--pull<span class="w"> </span>--no-cache<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--build-arg<span class="w"> </span><span class="nv">BASE_IMAGE</span><span class="o">=</span>rocm/atom-dev:vllm-latest<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-f<span class="w"> </span>atomrl/docker/Dockerfile.dev<span class="w"> </span>-t<span class="w"> </span>atomrl:latest<span class="w"> </span>.
+<span class="w">  </span>-f<span class="w"> </span>atomrl/docker/Dockerfile.dev<span class="w"> </span>-t<span class="w"> </span>atomrl:dev<span class="w"> </span>.
 </pre></div>
 </div>
 <p>The development layer extends the published ATOM vLLM image <code class="docutils literal notranslate"><span class="pre">rocm/atom-dev:vllm-latest</span></code>. Megatron workflows use a fixed ROCm Megatron-LM revision, while AITER and the Lumen HIP extensions are built from their latest source revisions in the container.</p>

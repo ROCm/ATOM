@@ -308,12 +308,12 @@
 </thead>
 <tbody>
 <tr class="row-even"><td><p><strong>Megatron-LM</strong></p></td>
-<td><p>Spec patching through <code class="docutils literal notranslate"><span class="pre">atomrl/lumen/models/megatron.py</span></code>; FP8 parameter and gradient buffers aligned with the distributed optimizer; a patch registry for Megatron source and runtime changes</p></td>
+<td><p>Spec patching through <code class="docutils literal notranslate"><span class="pre">lumen/models/megatron.py</span></code>; FP8 parameter and gradient buffers aligned with the distributed optimizer; a patch registry for Megatron source and runtime changes</p></td>
 <td><p>TP / PP / DP / EP, sequence parallelism</p></td>
 <td><p>Large-scale pretraining, MoE, DeepSeek-V4</p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>PyTorch FSDP / FSDP2</strong></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">atomrl/lumen/models/fsdp.py</span></code>: FP8 or packed-FP4 parameter all-gather, FP8 parameter storage, optimizer hooks</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">lumen/models/fsdp.py</span></code>: FP8 or packed-FP4 parameter all-gather, FP8 parameter storage, optimizer hooks</p></td>
 <td><p>Full / grad-op sharding, DP × EP for MoE</p></td>
 <td><p>Hugging Face models, LoRA SFT, Qwen3-30B-A3B</p></td>
 </tr>

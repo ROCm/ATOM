@@ -312,7 +312,7 @@
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119</span></code> (published)</p></td>
 <td><p><a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/docker/Dockerfile.release"><code class="docutils literal notranslate"><span class="pre">atomrl/docker/Dockerfile.release</span></code></a></p></td>
-<td><p>The release image: the <code class="docutils literal notranslate"><span class="pre">Dockerfile.dev</span></code> stack with source revisions fixed for reproducibility. Every example in the <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> is validated in it.</p></td>
+<td><p>The release image: the <code class="docutils literal notranslate"><span class="pre">Dockerfile.dev</span></code> stack with source revisions fixed for reproducibility. The <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> marks which examples have a recorded pass in it.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">atomrl:latest</span></code> / <code class="docutils literal notranslate"><span class="pre">atomrl:dev</span></code></p></td>
 <td><p><a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/docker/Dockerfile.dev"><code class="docutils literal notranslate"><span class="pre">atomrl/docker/Dockerfile.dev</span></code></a></p></td>
@@ -347,7 +347,7 @@
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
 </pre></div>
 </div>
-<p>It pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The <code class="docutils literal notranslate"><span class="pre">run.sh</span></code> harness runs every example in it; a site file can swap in a local build under the <code class="docutils literal notranslate"><span class="pre">images</span></code> key. How it is built and validated: <a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md"><code class="docutils literal notranslate"><span class="pre">release/VALIDATION.md</span></code></a>.</p>
+<p>It pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The <code class="docutils literal notranslate"><span class="pre">run.sh</span></code> harness runs the catalog examples in it; a site file can swap in a local build under the <code class="docutils literal notranslate"><span class="pre">images</span></code> key. How it is built and validated: <a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md"><code class="docutils literal notranslate"><span class="pre">release/VALIDATION.md</span></code></a>.</p>
 </section>
 <section id="development-image">
 <h2>Development image<a class="headerlink" href="#development-image" title="Link to this heading">¶</a></h2>

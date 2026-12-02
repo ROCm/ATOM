@@ -10,8 +10,8 @@
 - **End-to-end low precision** — FP8 rollout (blockwise W8A8), FP8 KV cache, FP8 training through Lumen (hybrid E4M3/E5M2, blockwise 2D), MXFP8 / MXFP4 inference, and TIS / MIS rollout correction. See {doc}`/advance/fp8_quantization`.
 - **MoE RL** — R3 routing replay, fused routing with aux loss, expert parallelism and MORI MoE dispatch. See {doc}`/advance/moe_r3`.
 - **Multi-node** — disaggregated training and rollout across nodes, with a site file that describes the hosts. See {doc}`/environment/clusters`.
-- **Framework integrations** — in-tree plugins let verl and vime use the AtomRL training engines and ATOM rollout. See {doc}`/advance/plugins`.
-- **Reproducible examples** — every example runs with one command in the published release image and is judged against recorded references. See {doc}`/examples/catalog`.
+- **Framework integrations** — in-tree plugins let verl and vime use the AtomRL training engines and ATOM rollout (verl's automatic plugin discovery ships with ROCm/ATOM#3847). See {doc}`/advance/plugins`.
+- **Reproducible examples** — each example runs with one command in the published release image; the validated ones pass against recorded references, and the catalog marks long-run and not-yet-run rows. See {doc}`/examples/catalog`.
 - **AMD kernels and communication** — [AITER](https://github.com/ROCm/aiter) (ASM / FlyDSL / HIP / Triton), [MORI](https://github.com/ROCm/mori) and [Mooncake](https://github.com/kvcache-ai/Mooncake).
 
 ## Planned / in progress

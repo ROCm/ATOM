@@ -345,7 +345,7 @@
 </section>
 <section id="other-models">
 <h2>Other models<a class="headerlink" href="#other-models" title="Link to this heading">¶</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">LumenConfig(...).enable(model)</span></code> patches <code class="docutils literal notranslate"><span class="pre">nn.Linear</span></code>, attention and normalization modules in place, so other Hugging Face-style models can use Lumen without model code changes. On Megatron, architectures go through Lumen’s spec patching (<code class="docutils literal notranslate"><span class="pre">atomrl/lumen/models/megatron.py</span></code>). Validate numerics on a new architecture with a short run against a BF16 baseline before relying on it.</p>
+<p><code class="docutils literal notranslate"><span class="pre">LumenConfig(...).enable(model)</span></code> patches <code class="docutils literal notranslate"><span class="pre">nn.Linear</span></code>, attention and normalization modules in place, so other Hugging Face-style models can use Lumen without model code changes. On Megatron, architectures go through Lumen’s spec patching (<code class="docutils literal notranslate"><span class="pre">lumen/models/megatron.py</span></code>). Validate numerics on a new architecture with a short run against a BF16 baseline before relying on it.</p>
 <p>Training kernels for Kimi-K3 / K3.1 and GLM-5.3 are tracked on the <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p>
 </section>
 <section id="hardware">

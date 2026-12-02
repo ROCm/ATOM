@@ -300,8 +300,9 @@
 <section id="qwen3-8b-lora-sft-fsdp-fp8-blockwise2d">
 <span id="qwen3-8b-lora-sft--fsdp--fp8-blockwise2d"></span><h2>Qwen3-8B LoRA SFT — FSDP + FP8 blockwise2d<a class="headerlink" href="#qwen3-8b-lora-sft-fsdp-fp8-blockwise2d" title="Link to this heading">¶</a></h2>
 <p>LoRA SFT on 8 GPUs with PyTorch FSDP for sharding and Lumen FP8 <strong>blockwise2d</strong> (128×128 tiles) on the linears; attention and norm stay BF16. The data is alpaca-style jsonl <code class="docutils literal notranslate"><span class="pre">{instruction,</span> <span class="pre">input,</span> <span class="pre">output}</span></code> rendered through the Qwen3 chat template with an answer-only loss mask.</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>scripts/download_model.py<span class="w">   </span>--model_name<span class="w"> </span>Qwen/Qwen3-8B<span class="w"> </span>--output_dir<span class="w"> </span>/data/Qwen3-8B
-python<span class="w"> </span>scripts/download_dataset.py<span class="w"> </span>--dataset_name<span class="w"> </span>tatsu-lab/alpaca<span class="w"> </span>--output_dir<span class="w"> </span>/data/alpaca
+<p>From <code class="docutils literal notranslate"><span class="pre">atomrl/lumen/</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/qwen3/scripts/download_model.py<span class="w">   </span>--model_name<span class="w"> </span>Qwen/Qwen3-8B<span class="w"> </span>--output_dir<span class="w"> </span>/data/Qwen3-8B
+python<span class="w"> </span>examples/qwen3/scripts/download_dataset.py<span class="w"> </span>--dataset_name<span class="w"> </span>tatsu-lab/alpaca<span class="w"> </span>--output_dir<span class="w"> </span>/data/alpaca
 
 <span class="nv">HOST_MODEL</span><span class="o">=</span>/data/Qwen3-8B<span class="w"> </span><span class="nv">HOST_DATA</span><span class="o">=</span>/data/alpaca<span class="w"> </span><span class="se">\</span>
 <span class="nv">TRAIN_FILE</span><span class="o">=</span>train.jsonl<span class="w"> </span><span class="nv">VAL_FILE</span><span class="o">=</span>validation.jsonl<span class="w"> </span><span class="se">\</span>

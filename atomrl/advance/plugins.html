@@ -309,7 +309,7 @@
 </thead>
 <tbody>
 <tr class="row-even"><td><p><a class="reference external" href="https://github.com/verl-project/verl">verl</a></p></td>
-<td><p>In-tree adapter, example validated in its own image</p></td>
+<td><p>In-tree adapter; call <code class="docutils literal notranslate"><span class="pre">register()</span></code> explicitly on <code class="docutils literal notranslate"><span class="pre">main</span></code>, automatic discovery ships with <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3847">ROCm/ATOM#3847</a></p></td>
 <td><p>Python entry point <code class="docutils literal notranslate"><span class="pre">verl.plugins</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>vime</p></td>
@@ -333,12 +333,18 @@
 </section>
 <section id="verl">
 <h2>verl<a class="headerlink" href="#verl" title="Link to this heading">¶</a></h2>
-<p>On <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">verl</span></code>, verl discovers the AtomRL entry point and runs <code class="docutils literal notranslate"><span class="pre">atomrl.plugin.verl.register:register()</span></code>:</p>
+<p>verl discovers plugins on <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">verl</span></code> through the <code class="docutils literal notranslate"><span class="pre">verl.plugins</span></code> entry point. <code class="docutils literal notranslate"><span class="pre">atomrl/pyproject.toml</span></code> on <code class="docutils literal notranslate"><span class="pre">main</span></code> does not declare it yet; <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3847">ROCm/ATOM#3847</a> adds:</p>
 <div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[project.entry-points.</span><span class="s2">"verl.plugins"</span><span class="k">]</span>
 <span class="n">atomrl</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"atomrl.plugin.verl.register:register"</span>
 </pre></div>
 </div>
-<p>It registers:</p>
+<p>Until it merges, register the plugin yourself before verl builds its engines, as <a class="reference external" href="https://github.com/ROCm/ATOM/blob/main/atomrl/examples/plugin/verl/verify_plugin.py"><code class="docutils literal notranslate"><span class="pre">examples/plugin/verl/verify_plugin.py</span></code></a> does:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.plugin.verl.register</span><span class="w"> </span><span class="kn">import</span> <span class="n">register</span>
+
+<span class="n">register</span><span class="p">()</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">register()</span></code> registers:</p>
 <ul class="simple">
 <li><p>the <code class="docutils literal notranslate"><span class="pre">atomrl_fsdp2</span></code> (and <code class="docutils literal notranslate"><span class="pre">atomrl_fsdp</span></code>) training engine in verl’s <code class="docutils literal notranslate"><span class="pre">EngineRegistry</span></code>, wrapping AtomRL’s FSDP2 engine with Lumen FP8 support;</p></li>
 <li><p>the <code class="docutils literal notranslate"><span class="pre">atomrl_megatron</span></code> engine, wrapping AtomRL’s Megatron engine;</p></li>
@@ -353,7 +359,7 @@
 <span class="w">    </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">atomrl_fsdp2</span><span class="w">   </span><span class="c1"># or atomrl_megatron</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">VERL_USE_EXTERNAL_PLUGINS=atomrl</span></code> loads only AtomRL; <code class="docutils literal notranslate"><span class="pre">VERL_USE_EXTERNAL_PLUGINS=none</span></code> disables all external plugins.</p>
+<p>Once the entry point is declared, <code class="docutils literal notranslate"><span class="pre">VERL_USE_EXTERNAL_PLUGINS=atomrl</span></code> loads only AtomRL and <code class="docutils literal notranslate"><span class="pre">VERL_USE_EXTERNAL_PLUGINS=none</span></code> disables all external plugins.</p>
 <section id="example-qwen3-8b-grpo-with-verl-0-9-0">
 <span id="example-qwen3-8b-grpo-with-verl-090"></span><h3>Example: Qwen3-8B GRPO with verl 0.9.0<a class="headerlink" href="#example-qwen3-8b-grpo-with-verl-0-9-0" title="Link to this heading">¶</a></h3>
 <p>3-step GRPO on Qwen3-8B-Base, 8× MI300X (<a class="reference external" href="https://github.com/ROCm/ATOM/tree/main/atomrl/examples/plugin/verl"><code class="docutils literal notranslate"><span class="pre">examples/plugin/verl</span></code></a>):</p>
@@ -378,9 +384,7 @@
 </table>
 </div>
 <p>With ATOM, step 1 takes about 90 s (kernel JIT) and steps 2–3 about 40 s each.</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>bash<span class="w"> </span>examples/run.sh<span class="w"> </span>verl-plugin-qwen3-8b-vllm<span class="w">      </span><span class="c1"># in the published image, judged</span>
-</pre></div>
-</div>
+<p>These runs used the plugin’s own image (<code class="docutils literal notranslate"><span class="pre">examples/plugin/verl/Dockerfile</span></code>). The harness entry <code class="docutils literal notranslate"><span class="pre">verl-plugin-qwen3-8b-vllm</span></code> has not been run through <code class="docutils literal notranslate"><span class="pre">run.sh</span></code> yet, and its launcher expects automatic registration, so it needs #3847.</p>
 <p>Known issues: installing verl replaces the image’s ROCm torch with PyPI’s CUDA torch (the test Dockerfile backs it up and restores it); verl’s <code class="docutils literal notranslate"><span class="pre">FSDPEngineConfig</span></code> only accepts <code class="docutils literal notranslate"><span class="pre">fsdp</span></code> / <code class="docutils literal notranslate"><span class="pre">fsdp2</span></code> (remove the strategy assertion); Ray needs <code class="docutils literal notranslate"><span class="pre">amdsmi</span></code> to see AMD GPUs; verl’s v1 trainer imports <code class="docutils literal notranslate"><span class="pre">transfer_queue</span></code>, which is not on PyPI (<code class="docutils literal notranslate"><span class="pre">trainer.use_v1:</span> <span class="pre">false</span></code>).</p>
 </section>
 </section>

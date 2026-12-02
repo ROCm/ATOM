@@ -19,7 +19,7 @@ Match your PyTorch wheel to the ROCm version on the host or inside the container
 
 ## Published release image (recommended for the examples)
 
-The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in {doc}`/examples/catalog` is validated in it:
+The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The {doc}`/examples/catalog` lists which examples have a recorded pass in it; the long-run and not-yet-run rows do not:
 
 ```bash
 git clone https://github.com/ROCm/ATOM.git
@@ -82,7 +82,7 @@ bash atomrl/docker/build.sh --dev
 # Equivalent direct build
 docker build --pull --no-cache \
   --build-arg BASE_IMAGE=rocm/atom-dev:vllm-latest \
-  -f atomrl/docker/Dockerfile.dev -t atomrl:latest .
+  -f atomrl/docker/Dockerfile.dev -t atomrl:dev .
 ```
 
 The development layer extends the published ATOM vLLM image `rocm/atom-dev:vllm-latest`. Megatron workflows use a fixed ROCm Megatron-LM revision, while AITER and the Lumen HIP extensions are built from their latest source revisions in the container.

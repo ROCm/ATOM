@@ -4,7 +4,7 @@ AtomRL's plugin layer (`atomrl/plugin/`) lets external RL frameworks use ATOM ro
 
 | Framework | Status on `main` | Mechanism |
 |---|---|---|
-| [verl](https://github.com/verl-project/verl) | In-tree adapter, example validated in its own image | Python entry point `verl.plugins` |
+| [verl](https://github.com/verl-project/verl) | In-tree adapter; call `register()` explicitly on `main`, automatic discovery ships with [ROCm/ATOM#3847](https://github.com/ROCm/ATOM/pull/3847) | Python entry point `verl.plugins` |
 | vime | In-tree adapter | Hook functions named on the vime command line |
 | [slime](https://github.com/THUDM/slime), [MILES](https://github.com/radixark/miles) | External compatibility targets, no in-tree adapter yet | Adapters in review ([ROCm/ATOM#3847](https://github.com/ROCm/ATOM/pull/3847)) |
 
@@ -16,14 +16,22 @@ AtomRL's plugin layer (`atomrl/plugin/`) lets external RL frameworks use ATOM ro
 
 ## verl
 
-On `import verl`, verl discovers the AtomRL entry point and runs `atomrl.plugin.verl.register:register()`:
+verl discovers plugins on `import verl` through the `verl.plugins` entry point. `atomrl/pyproject.toml` on `main` does not declare it yet; [ROCm/ATOM#3847](https://github.com/ROCm/ATOM/pull/3847) adds:
 
 ```toml
 [project.entry-points."verl.plugins"]
 atomrl = "atomrl.plugin.verl.register:register"
 ```
 
-It registers:
+Until it merges, register the plugin yourself before verl builds its engines, as [`examples/plugin/verl/verify_plugin.py`](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/plugin/verl/verify_plugin.py) does:
+
+```python
+from atomrl.plugin.verl.register import register
+
+register()
+```
+
+`register()` registers:
 
 - the `atomrl_fsdp2` (and `atomrl_fsdp`) training engine in verl's `EngineRegistry`, wrapping AtomRL's FSDP2 engine with Lumen FP8 support;
 - the `atomrl_megatron` engine, wrapping AtomRL's Megatron engine;
@@ -39,7 +47,7 @@ trainer:
     backend: atomrl_fsdp2   # or atomrl_megatron
 ```
 
-`VERL_USE_EXTERNAL_PLUGINS=atomrl` loads only AtomRL; `VERL_USE_EXTERNAL_PLUGINS=none` disables all external plugins.
+Once the entry point is declared, `VERL_USE_EXTERNAL_PLUGINS=atomrl` loads only AtomRL and `VERL_USE_EXTERNAL_PLUGINS=none` disables all external plugins.
 
 ### Example: Qwen3-8B GRPO with verl 0.9.0
 
@@ -52,9 +60,7 @@ trainer:
 
 With ATOM, step 1 takes about 90 s (kernel JIT) and steps 2–3 about 40 s each.
 
-```bash
-bash examples/run.sh verl-plugin-qwen3-8b-vllm      # in the published image, judged
-```
+These runs used the plugin's own image (`examples/plugin/verl/Dockerfile`). The harness entry `verl-plugin-qwen3-8b-vllm` has not been run through `run.sh` yet, and its launcher expects automatic registration, so it needs #3847.
 
 Known issues: installing verl replaces the image's ROCm torch with PyPI's CUDA torch (the test Dockerfile backs it up and restores it); verl's `FSDPEngineConfig` only accepts `fsdp` / `fsdp2` (remove the strategy assertion); Ray needs `amdsmi` to see AMD GPUs; verl's v1 trainer imports `transfer_queue`, which is not on PyPI (`trainer.use_v1: false`).
 

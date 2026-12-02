@@ -6,7 +6,7 @@ AtomRL runs in containers. Most users only need the published release image; the
 
 | Image | Dockerfile | Use |
 |---|---|---|
-| `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119` (published) | [`atomrl/docker/Dockerfile.release`](https://github.com/ROCm/ATOM/blob/main/atomrl/docker/Dockerfile.release) | The release image: the `Dockerfile.dev` stack with source revisions fixed for reproducibility. Every example in the {doc}`/examples/catalog` is validated in it. |
+| `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119` (published) | [`atomrl/docker/Dockerfile.release`](https://github.com/ROCm/ATOM/blob/main/atomrl/docker/Dockerfile.release) | The release image: the `Dockerfile.dev` stack with source revisions fixed for reproducibility. The {doc}`/examples/catalog` marks which examples have a recorded pass in it. |
 | `atomrl:latest` / `atomrl:dev` | [`atomrl/docker/Dockerfile.dev`](https://github.com/ROCm/ATOM/blob/main/atomrl/docker/Dockerfile.dev) | Development: extends `rocm/atom-dev:vllm-latest` with AtomRL, Lumen, AITER and Megatron, plus pytest, Ruff and MyPy |
 | `qwen3-30b-a3b:trainer` / `:rollout` | [`atomrl/examples/GRPO/docker/Dockerfile`](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/GRPO/docker/Dockerfile) | Manual two-node GRPO deployment |
 | `dsv4-flash:trainer` | [`atomrl/examples/GRPO/docker/Dockerfile.dsv4`](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/GRPO/docker/Dockerfile.dsv4) | DeepSeek-V4-Flash GRPO |
@@ -20,7 +20,7 @@ AtomRL runs in containers. Most users only need the published release image; the
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
 ```
 
-It pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The `run.sh` harness runs every example in it; a site file can swap in a local build under the `images` key. How it is built and validated: [`release/VALIDATION.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md).
+It pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. The `run.sh` harness runs the catalog examples in it; a site file can swap in a local build under the `images` key. How it is built and validated: [`release/VALIDATION.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/release/VALIDATION.md).
 
 ## Development image
 

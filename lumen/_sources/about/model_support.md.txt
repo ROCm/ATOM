@@ -15,7 +15,7 @@ Each model below has launch scripts under [`atomrl/lumen/examples`](https://gith
 
 ## Other models
 
-`LumenConfig(...).enable(model)` patches `nn.Linear`, attention and normalization modules in place, so other Hugging Face-style models can use Lumen without model code changes. On Megatron, architectures go through Lumen's spec patching (`atomrl/lumen/models/megatron.py`). Validate numerics on a new architecture with a short run against a BF16 baseline before relying on it.
+`LumenConfig(...).enable(model)` patches `nn.Linear`, attention and normalization modules in place, so other Hugging Face-style models can use Lumen without model code changes. On Megatron, architectures go through Lumen's spec patching (`lumen/models/megatron.py`). Validate numerics on a new architecture with a short run against a BF16 baseline before relying on it.
 
 Training kernels for Kimi-K3 / K3.1 and GLM-5.3 are tracked on the {doc}`/roadmap`.
 

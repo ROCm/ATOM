@@ -307,7 +307,7 @@
 <li><p><strong>Low-precision end to end</strong>: FP8 rollout and FP8 training through Lumen and <a class="reference external" href="https://github.com/ROCm/aiter">AITER</a> kernels, with rollout correction to keep training stable; Lumen also trains in MXFP4 on gfx950.</p></li>
 <li><p><strong>Scale with Megatron-Core or FSDP2</strong>: TP / PP / EP / CP for MoE models such as Qwen3-30B-A3B and DeepSeek-V4-Flash.</p></li>
 <li><p><strong>Integration with existing frameworks</strong>: verl and vime can use the AtomRL engines and ATOM rollout through in-tree plugins.</p></li>
-<li><p><strong>Reproducibility</strong>: every example runs with one command in a published release image and is judged against recorded references.</p></li>
+<li><p><strong>Reproducibility</strong>: each example runs with one command in a published release image; 15 examples and the unit tests pass against recorded references there.</p></li>
 </ul>
 <p>For measured results see <a class="reference internal" href="about/performance.html"><span class="doc">Performance</span></a>; for the design, see <a class="reference internal" href="architecture.html"><span class="doc">Architecture</span></a>.</p>
 </section>
@@ -349,7 +349,7 @@
 <section id="news">
 <h2>News<a class="headerlink" href="#news" title="Link to this heading">¶</a></h2>
 <ul class="simple">
-<li><p><strong>[2026/11]</strong> AtomRL ships inside <a class="reference external" href="https://github.com/ROCm/ATOM">ROCm/ATOM</a> (<code class="docutils literal notranslate"><span class="pre">atomrl/</span></code>, <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>) with a published release image and one-command reproduction of every example. See <a class="reference internal" href="examples/catalog.html"><span class="doc">Example Catalog</span></a>.</p></li>
+<li><p><strong>[2026/11]</strong> AtomRL ships inside <a class="reference external" href="https://github.com/ROCm/ATOM">ROCm/ATOM</a> (<code class="docutils literal notranslate"><span class="pre">atomrl/</span></code>, <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>) with a published release image and a one-command launcher for each example. See <a class="reference internal" href="examples/catalog.html"><span class="doc">Example Catalog</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> ATOM rollout can <strong>pause and resume generation</strong> around a weight update and <strong>receive trained weights over RCCL</strong> into resident GPU memory (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/3059">ROCm/ATOM#3059</a>, <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3058">ROCm/ATOM#3058</a>). See <a class="reference internal" href="advance/weight_sync.html"><span class="doc">Weight Sync</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> <strong>One-step off-policy and fully async training</strong> on the Ray controller path: 2.7× faster on Qwen3-30B-A3B DAPO at matching accuracy. See <a class="reference internal" href="advance/async_training.html"><span class="doc">Asynchronous Training</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> <strong>Diffusion RL</strong>: Qwen-Image full-parameter FlowGRPO on 8× MI350X reaches validation reward 0.978; Lumen actor patches cut actor time by 8%. See <a class="reference internal" href="examples/flowgrpo_training.html"><span class="doc">FlowGRPO on Qwen-Image</span></a>.</p></li>

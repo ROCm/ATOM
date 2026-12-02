@@ -338,7 +338,7 @@ Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 </tr>
 <tr class="row-even"><td><p>MoE training</p></td>
 <td><p>Limited</p></td>
-<td><p>Yes (validated: Qwen3-30B-A3B EP=8, DeepSeek-V4-Flash TP4/PP4/EP4)</p></td>
+<td><p>Yes (validated: Qwen3-30B-A3B EP=8; DeepSeek-V4-Flash TP4/PP4/EP4 is a long-run recipe with no recorded pass)</p></td>
 </tr>
 <tr class="row-odd"><td><p>FP8 rollout (ATOM)</p></td>
 <td><p>Yes</p></td>
@@ -369,7 +369,7 @@ Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 </div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8) and DeepSeek-V4-Flash (Megatron). Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.</p>
+<p>The validated MoE recipes are Qwen3-30B-A3B (FSDP2 and Megatron EP=8). DeepSeek-V4-Flash (Megatron) ships as a three-node long-run recipe with no recorded pass yet. Other routed-MoE checkpoints go through the generic Megatron GPT bridge; validate each architecture before use.</p>
 </div>
 </section>
 <section id="training-and-rollout-placement">
