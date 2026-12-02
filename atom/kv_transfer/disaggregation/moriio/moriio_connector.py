@@ -73,6 +73,54 @@ if _MORIIO_AVAILABLE:
 
 logger = logging.getLogger("atom")
 
+# Bytes the verify digests widen to int64 at a time. The digests' memory is
+# bounded by this, not by the request: a whole-request widening (8 bytes a
+# byte, and as many weights) ran a C192 decode rank out of memory.
+_DIGEST_CHUNK = 1 << 22  # 4 MiB a slice, 32 MiB once widened
+# A device's weights, `position % 65521 + 1` from position 0, one period past a
+# slice: a slice starting anywhere reads its weights as a window of them.
+_DIGEST_WEIGHTS: dict[Any, Any] = {}
+
+
+def _weighted_sum(flat: Any, offset: int = 0) -> Any:
+    """sum(byte * (position % 65521 + 1)) of the uint8 tensor ``flat``, whose
+    first byte sits at ``position = offset`` of the row being digested, as a
+    0-d int64 tensor on its device (no host sync). Sliced, so its scratch is
+    bounded by `_DIGEST_CHUNK`; exact, as the sum stays far inside int64."""
+    import torch
+
+    device = flat.device
+    base = _DIGEST_WEIGHTS.get(device)
+    if base is None:
+        base = (
+            torch.arange(_DIGEST_CHUNK + 65520, dtype=torch.int64, device=device)
+            % 65521
+            + 1
+        )
+        _DIGEST_WEIGHTS[device] = base
+    total = torch.zeros((), dtype=torch.int64, device=device)
+    for lo in range(0, flat.numel(), _DIGEST_CHUNK):
+        part = flat[lo : lo + _DIGEST_CHUNK]
+        start = (offset + lo) % 65521
+        total += torch.sum(part.to(torch.int64) * base[start : start + part.numel()])
+    return total
+
+
+def _select_sum(view: Any, ids: Any) -> Any:
+    """`_weighted_sum` of ``view.index_select(0, ids)`` read as bytes, without
+    selecting more than ~`_DIGEST_CHUNK` bytes of rows at a time."""
+    import torch
+
+    if ids.numel() == 0:
+        return torch.zeros((), dtype=torch.int64, device=view.device)
+    row_bytes = max(view[0].numel() * view.element_size(), 1)
+    group = max(1, _DIGEST_CHUNK // row_bytes)
+    total = torch.zeros((), dtype=torch.int64, device=view.device)
+    for g in range(0, ids.numel(), group):
+        part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
+        total += _weighted_sum(part, g * row_bytes)
+    return total
+
 
 # ===================================================================
 # MoRIIOConnector — worker-side connector (runs inside each TP rank)
@@ -110,6 +158,8 @@ class MoRIIOConnector(KVConnectorBase):
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
+        # Sets `state_transfer_slots` (the runner, after sizing the pools).
+        self._config = config
         self.transfer_mode = self._transfer_mode_from(kv_transfer_config)
         if (
             self.transfer_mode == "write"
@@ -195,6 +245,11 @@ class MoRIIOConnector(KVConnectorBase):
         self._state_tensors: dict[str, tuple[bytes, int, Any]] = {}
         self._num_state_slots = 0
         self._built_state_sessions: dict[str, list[tuple[Any, int]]] = {}
+        # Producer: slots from here up are transfer slots, and each staged
+        # transfer's event after the copy that filled its slot.
+        self._first_transfer_slot = 0
+        self._has_transfer_slots = False
+        self._staged_sources: dict[TransferId, Any] = {}
 
         # Session cache: remote_engine_id -> list[session]
         self._built_sessions: defaultdict[str, list] = defaultdict(list)
@@ -361,6 +416,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.blocks_per_chunk,
         )
         if self._state_tensors:
+            self._locate_transfer_slots()
             if not self.is_producer and self.transfer_mode == "read":
                 raise NotImplementedError(
                     "moriio read mode moves block-addressed KV only, and this "
@@ -661,6 +717,45 @@ class MoRIIOConnector(KVConnectorBase):
                 meta,
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def _locate_transfer_slots(self) -> None:
+        """A producer's transfer slots are the top `state_transfer_slots` of its
+        state pool; a push from one waits for its copy (`note_state_stages`)."""
+        transfer_slots = self._config.state_transfer_slots
+        self._first_transfer_slot = self._num_state_slots - transfer_slots
+        self._has_transfer_slots = transfer_slots > 0
+        if self._has_transfer_slots:
+            # Main's `get_finished` otherwise; the runner calls it by name.
+            self.get_finished = self._get_finished_forgetting_stages
+
+    def _get_finished_forgetting_stages(self) -> KVConnectorOutput:
+        """`get_finished`, then forget the staged copy of every send it released:
+        a push that finished, or a consumer that failed before asking."""
+        output = type(self).get_finished(self)
+        for transfer_id in output.finished_sending:
+            self._staged_sources.pop(int(transfer_id), None)
+        return output
+
+    def note_state_stages(self, stages: dict) -> None:
+        """Mark the transfers whose state the runner just copied to a transfer slot.
+
+        The copies were enqueued on this stream before this call; a push reads
+        the slot only once the event recorded after them has fired.
+        """
+        import torch
+
+        landed = torch.cuda.Event()
+        landed.record()
+        for transfer_id in stages:
+            self._staged_sources[int(transfer_id)] = landed
+
+    def _state_source_ready(self, request: dict[str, Any]) -> bool:
+        """Whether the push may read its state slot: a live slot at once, a
+        transfer slot once the copy that filled it has landed."""
+        if int(request.get("src_slot_index", -1)) < self._first_transfer_slot:
+            return True
+        landed = self._staged_sources.get(int(request["transfer_id"]))
+        return landed is not None and landed.query()
 
     def _issue_ready_reads(self) -> None:
         """Issue the reads whose handshake finished; fail those that cannot start."""
@@ -1108,28 +1203,10 @@ class MoRIIOConnector(KVConnectorBase):
         import torch
 
         names = list(self.layer_name_to_local_kv_cache_metadata)
-        sample = self.kv_caches[names[0]].k_cache
-        row_bytes = sample[0].numel() * sample.element_size()
-        # Weights stay below 2**16, so even a full 32k-token prompt sums far
-        # inside int64.
-        weights = (
-            torch.arange(
-                rows.numel() * row_bytes, dtype=torch.int64, device=sample.device
-            )
-            % 65521
-            + 1
-        )
-        sums = [
-            torch.sum(
-                self.kv_caches[name]
-                .k_cache.index_select(0, rows)
-                .view(torch.uint8)
-                .reshape(-1)
-                .to(torch.int64)
-                * weights
-            )
-            for name in names
-        ]
+        # A few rows at a time (`_select_sum`): the scratch stays bounded
+        # however long the prompt. Weights stay below 2**16, so even a full
+        # 1M-token prompt sums far inside int64.
+        sums = [_select_sum(self.kv_caches[name].k_cache, rows) for name in names]
         return dict(zip(names, torch.stack(sums).tolist()))
 
     def _verify_landed(self, req_id: ReqId) -> None:
@@ -1171,20 +1248,10 @@ class MoRIIOConnector(KVConnectorBase):
         """
         import torch
 
-        rows = [
-            tensor[slot].reshape(-1).view(torch.uint8)
+        sums = [
+            _weighted_sum(tensor[slot].reshape(-1).view(torch.uint8))
             for _, _, tensor in self._state_tensors.values()
         ]
-        weights = (
-            torch.arange(
-                max(row.numel() for row in rows),
-                dtype=torch.int64,
-                device=rows[0].device,
-            )
-            % 65521
-            + 1
-        )
-        sums = [torch.sum(row.to(torch.int64) * weights[: row.numel()]) for row in rows]
         return dict(zip(self._state_tensors, torch.stack(sums).tolist()))
 
     def _verify_state_landed(self, req_id: ReqId) -> None:
@@ -1531,6 +1598,17 @@ class MoRIIOConnector(KVConnectorBase):
                 continue
             if not ready:
                 self._finish_write(request, ok=False)
+                continue
+            if self._has_transfer_slots and not self._state_source_ready(request):
+                if time.monotonic() - queued_at > self._handshake_timeout_s:
+                    logger.error(
+                        "transfer %s: its state never reached transfer slot %s",
+                        request["transfer_id"],
+                        request.get("src_slot_index"),
+                    )
+                    self._finish_write(request, ok=False)
+                else:
+                    waiting.append((request, queued_at))
                 continue
             try:
                 statuses = self._write_blocks(request, self._write_engine_id(request))
@@ -2121,6 +2199,17 @@ class MoRIIOConnector(KVConnectorBase):
 # ===================================================================
 
 
+class MoRIIOConnectorMetadata(ConnectorMetadata):
+    """A step's snapshot; a producer's state copies (`state_stages`) ride along."""
+
+    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + ("state_stages",)
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Transfer id -> (live slot, transfer slot), copied by the runner this step.
+        self.state_stages: dict[TransferId, tuple[int, int]] = {}
+
+
 class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """Scheduler-side KV connector that tracks transfer lifecycle.
 
@@ -2155,6 +2244,11 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Source-block ownership -- see `MooncakeConnectorScheduler` for why
         # the claim is taken in `request_finished` rather than at alloc.
         self._awaiting_send: set[str] = set()
+        # Producer: state copies into transfer slots, until the next metadata.
+        self._state_stages: dict[TransferId, tuple[int, int]] = {}
+        self._has_transfer_slots = config.state_transfer_slots > 0
+        if self._has_transfer_slots:
+            self.build_connector_meta = self._build_staging_connector_meta
 
         # Bidirectional transfer_id <-> request_id mapping
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -2181,6 +2275,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         The returned object is passed to the worker-side connector
         for RDMA operations.  The internal pending queue is cleared.
+        A producer with state transfer slots builds through
+        `_build_staging_connector_meta` instead (bound in `__init__`).
         """
         meta = ConnectorMetadata()
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
@@ -2200,6 +2296,21 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             list(self._reqs_need_recv.keys()),
         )
         self._reqs_need_recv.clear()
+        return meta
+
+    def _build_staging_connector_meta(self) -> ConnectorMetadata:
+        """A producer's snapshot with its state copies into transfer slots, less
+        those of sends already released. A producer receives nothing."""
+        meta = MoRIIOConnectorMetadata()
+        meta.request_id_to_transfer_id = self.request_id_to_transfer_id
+        if self._state_stages:
+            stages, self._state_stages = self._state_stages, {}
+            kept = {}
+            for tid, pair in stages.items():
+                # A send released before its copy: the release hands the slot back.
+                if str(tid) in self._awaiting_send:
+                    kept[tid] = pair
+            meta.state_stages = kept
         return meta
 
     def update_state_after_alloc(self, seq: Sequence) -> None:
@@ -2285,6 +2396,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
+
+    def stage_state_for_send(self, seq: Sequence, src_slot: int, dst_slot: int):
+        """Have the worker copy ``seq``'s state into its transfer slot.
+
+        The scheduler already re-pointed ``seq`` at ``dst_slot``, which
+        `request_finished` advertises; the push reads it once the copy landed.
+        """
+        self._state_stages[seq.id] = (int(src_slot), int(dst_slot))
 
     def send_finished(self, req_id) -> None:
         self._awaiting_send.discard(str(req_id))

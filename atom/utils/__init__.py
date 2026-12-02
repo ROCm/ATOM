@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import contextlib
 import copy
@@ -33,12 +34,11 @@ from packaging import version
 from packaging.version import Version
 from transformers import PretrainedConfig
 
+from atom.process_env import scoped_env
 from atom.utils.custom_register import direct_register_custom_op
 
 if TYPE_CHECKING:
     from atom.config import Config
-
-from unittest.mock import patch
 
 logger = logging.getLogger("atom")
 
@@ -124,7 +124,7 @@ def set_device_control_env_var(config: "Config", local_dp_rank: int):
     logger.debug(
         "%s=%s for local DP rank %d (inert placeholder)", evar, value, local_dp_rank
     )
-    with patch.dict(os.environ, values=((evar, value),)):
+    with scoped_env(VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER=value):
         yield
 
 

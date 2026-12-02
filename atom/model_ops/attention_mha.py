@@ -20,6 +20,7 @@ from atom.model_ops.base_attention import (
     dense_decode_splits,
     flydsl_decode_seqs,
     gluon_decode_over_limit,
+    reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
 )
@@ -199,30 +200,7 @@ class PagedAttentionImpl(nn.Module):
         return q.shape[1] % k.shape[1] == 0
 
     def _reject_per_token_scales_on_unified(self, k_scale, v_scale, phase: str):
-        """unified_attention carries one descale for the whole tensor.
-
-        Feeding it a per-token cache is not an error downstream, just wrong
-        numbers, so it has to be refused here. Both phases route into unified on
-        the same conditions, so both check.
-        """
-        if (k_scale is not None and k_scale.numel() > 1) or (
-            v_scale is not None and v_scale.numel() > 1
-        ):
-            if phase == "decode" and not pa_decode_gluon_supports_arch():
-                reason = (
-                    "set ATOM_PA_FLYDSL=1"
-                    if not envs.ATOM_PA_FLYDSL
-                    else "FlyDSL paged decode did not take this call"
-                )
-                raise NotImplementedError(
-                    f"layer {self.layer_num} cannot decode its per-token FP8 KV "
-                    f"cache on this GPU: {reason}, unified_attention cannot "
-                    "carry per-token KV scales, and there is no gluon fallback"
-                )
-            raise NotImplementedError(
-                f"layer {self.layer_num} takes unified_attention for {phase}, "
-                "which cannot carry its per-token KV scales"
-            )
+        reject_per_token_scales_on_unified(self.layer_num, k_scale, v_scale, phase)
 
     def forward_impl(
         self,
@@ -1723,9 +1701,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return (selected, None, None) if self.kv_cache_dtype == "nvfp4" else selected
 
     def _metadata_rows(self, q, covered: int) -> int:
-        """The rows of ``q`` this step's sparse metadata covers: what the selector writes
-        and so all attention may read, in decode and prefill (a DP step can hand ``q``
-        more). Only the FP4 indexes keep to it; the others run every row."""
+        """The rows of ``q`` this prefill's sparse metadata covers: what the selector
+        writes and so all attention may read (a DP step can hand ``q`` more). Only the
+        FP4 indexes keep to it; the others run every row."""
         if self.index_cache_dtype not in FP4_CACHE_DTYPES:
             return q.shape[0]
         assert covered <= q.shape[0], (covered, q.shape)
@@ -2036,8 +2014,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             max_query_len,
             sparse_metadata.max_seq_len,
         )
-        # after the cache key: skip-index layers hold only the full shape
-        rows = self._metadata_rows(q, decode_md.seq_lens.shape[0] * max_query_len)
+        # after the cache key: skip-index layers hold only the full shape. Every index
+        # cache runs the rows the decode metadata covers (`finish_decode`).
+        rows = decode_md.seq_lens.shape[0] * max_query_len
+        assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
         if cached_topk is None:
             if index_q is None:
