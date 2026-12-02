@@ -29,6 +29,11 @@
 ATOMESH_GPOOL_BIN="${ATOMESH_GPOOL_BIN:-/share_nfs/yajizhan/gpu-pool/bin/gpool}"
 HELD_LEASE=""
 HELD_WORKER_PIDS=()
+HELD_ACQUIRE_PID=""
+HELD_ENV_FILE=""
+# 1 from the first worker's start until the last one has ended: only then is
+# there anything of this job's to stop on the nodes.
+HELD_WORKERS_STARTED=0
 HELD_SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new)
 
 held_log() { echo "[held] $*"; }
@@ -83,15 +88,24 @@ held_acquire_lease() {
   fi
   for node in "${NODE_ARRAY[@]}"; do short_nodes+=("${node##*-}"); done
   held_log "asking the pool for ${NUM_NODES} whole node(s) among ${short_nodes[*]} (queueing up to ${ATOMESH_HELD_LEASE_WAIT:-12h})"
-  out="$("${ATOMESH_GPOOL_BIN}" acquire -n "${NUM_NODES}" -g 8 \
+  # In the background and waited for: bash runs a trap only between foreground
+  # commands, and a cancelled cell must not sit in the queue until it is killed.
+  # gpool withdraws the request when its acquire gets TERM.
+  local answer="${SLURM_STATUS_DIR}/held-acquire.out"
+  "${ATOMESH_GPOOL_BIN}" acquire -n "${NUM_NODES}" -g 8 \
     --node "$(IFS=,; echo "${short_nodes[*]}")" -t "$(held_lease_estimate)" \
     --wait --timeout "${ATOMESH_HELD_LEASE_WAIT:-12h}" \
-    -p "atomesh CI ${ATOMESH_CELL_ID} (run ${GITHUB_RUN_ID:-local}, ${GITHUB_ACTOR:-$(id -un)})" 2>&1)" || {
-    echo "${out}"
+    -p "atomesh CI ${ATOMESH_CELL_ID} (run ${GITHUB_RUN_ID:-local}, ${GITHUB_ACTOR:-$(id -un)})" \
+    > "${answer}" 2>&1 &
+  HELD_ACQUIRE_PID="$!"
+  rc=0; wait "${HELD_ACQUIRE_PID}" || rc=$?
+  HELD_ACQUIRE_PID=""
+  out="$(cat "${answer}")"
+  echo "${out}"
+  if (( rc != 0 )); then
     echo "ERROR: no pool lease for ${NODE_LIST}" >&2
     return 1
-  }
-  echo "${out}"
+  fi
   HELD_LEASE="$(grep -o 'GRANTED L[0-9a-f]*' <<< "${out}" | head -n 1 | cut -d' ' -f2)"
   if [[ -z "${HELD_LEASE}" ]]; then
     echo "ERROR: could not read the lease id from gpool's answer" >&2
@@ -111,32 +125,54 @@ held_release_lease() {
     fi
     # gpool refuses while the GPUs still hold memory; the containers are gone,
     # the driver frees the memory a little later.
-    sleep 20
+    sleep "${ATOMESH_HELD_RELEASE_RETRY_SECONDS:-20}"
   done
   echo "WARNING: could not release pool lease ${HELD_LEASE}; release it by hand: gpool release ${HELD_LEASE}" >&2
 }
 
 # The environment a worker inherits from srun, written once to shared storage.
+# LOG_ROOT is copied into the cell's results and uploaded, so the file is
+# removed before the submitter returns (held_drop_env), and a variable whose
+# name reads like a credential is never written (the run token is the cell's
+# own random id, which the workers need).
 held_write_env() {
   local file="$1"
-  export -p | grep -Ev '^declare -x (PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|HOSTNAME|TMPDIR|TERM|SHLVL|MAIL|_|LS_COLORS|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|RUNNER_TEMP|RUNNER_TOOL_CACHE)=' > "${file}"
-  chmod 0600 "${file}"
+  ( umask 077
+    export -p \
+      | grep -Ev '^declare -x (PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|HOSTNAME|TMPDIR|TERM|SHLVL|MAIL|_|LS_COLORS|SSH_[A-Z_]*|XDG_[A-Z_]*|DBUS_[A-Z_]*|RUNNER_TEMP|RUNNER_TOOL_CACHE)=' \
+      | grep -Ev '^declare -x ([A-Za-z0-9]+_)*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|API_KEY|PRIVATE_KEY)(_[A-Za-z0-9_]*)?=' \
+      > "${file}"
+    printf 'declare -x ATOMESH_RUN_TOKEN=%q\n' "${ATOMESH_RUN_TOKEN}" >> "${file}" )
+  HELD_ENV_FILE="${file}"
 }
 
+held_drop_env() {
+  [[ -n "${HELD_ENV_FILE}" ]] || return 0
+  rm -f "${HELD_ENV_FILE}"
+  HELD_ENV_FILE=""
+}
+
+# Stops what this job started and nothing else: its containers by name, its
+# workers by the pid each one wrote on its node. Several cells take the same
+# nodes one after another, so the CI account can have another cell's workers
+# there.
 held_stop_workers() {
+  (( HELD_WORKERS_STARTED )) || return 0
   local pid
   for pid in "${HELD_WORKER_PIDS[@]}"; do
     kill -TERM "${pid}" 2>/dev/null || true
   done
   # A killed ssh does not take the remote worker with it: stop this job's
   # containers by name, which ends the workers through their own cleanup.
-  local idx node suffix
+  local idx node suffix pid_file
   for idx in "${!NODE_ARRAY[@]}"; do
     node="${NODE_ARRAY[$idx]}"
     for suffix in "" "-benchmark" "-eval"; do
       "${HELD_SSH[@]}" "${node}" "docker rm -f atomesh-${ATOMESH_CELL_ID}-${JOB_ID}-${idx}${suffix}" >/dev/null 2>&1 || true
     done
-    "${HELD_SSH[@]}" "${node}" "pkill -TERM -f 'pd_slurm_job.sh --spur-worker.*' -u \"\$(id -u)\"" >/dev/null 2>&1 || true
+    # -F with -f: the pid in the file, and only while it still is a worker.
+    pid_file="${SLURM_STATUS_DIR}/held-rank-${idx}.pid"
+    "${HELD_SSH[@]}" "${node}" "pkill -TERM -F $(printf '%q' "${pid_file}") -f -- '--spur-worker'" >/dev/null 2>&1 || true
   done
 }
 
@@ -152,10 +188,13 @@ held_on_signal() {
   trap - EXIT
   local log="${SLURM_STATUS_DIR:-${LOG_ROOT}}/held-cleanup.log"
   echo "=== held submit interrupted; stopping workers on ${NODE_LIST} and releasing ${HELD_LEASE:-no lease} (log: ${log}) ===" >&2
+  # Still queueing for the lease: TERM makes gpool withdraw the request.
+  [[ -z "${HELD_ACQUIRE_PID}" ]] || kill -TERM "${HELD_ACQUIRE_PID}" 2>/dev/null || true
   env -u RUNNER_TRACKING_ID setsid bash -c "
-    $(declare -p ATOMESH_GPOOL_BIN ATOMESH_CELL_ID JOB_ID HELD_LEASE NODE_ARRAY HELD_SSH HELD_WORKER_PIDS)
-    $(declare -f held_log held_stop_workers held_release_lease)
+    $(declare -p ATOMESH_GPOOL_BIN ATOMESH_CELL_ID JOB_ID HELD_LEASE NODE_ARRAY HELD_SSH HELD_WORKER_PIDS HELD_WORKERS_STARTED HELD_ENV_FILE SLURM_STATUS_DIR)
+    $(declare -f held_log held_stop_workers held_release_lease held_drop_env)
     held_stop_workers
+    held_drop_env
     held_release_lease interrupted
   " < /dev/null >> "${log}" 2>&1 &
   exit 143
@@ -176,7 +215,7 @@ held_submit() {
   mkdir -p "${SLURM_STATUS_DIR}"
 
   trap held_on_signal INT TERM HUP
-  trap 'held_stop_workers; held_release_lease "submitter exited"' EXIT
+  trap 'held_stop_workers; held_drop_env; held_release_lease "submitter exited"' EXIT
   held_acquire_lease || return $?
 
   for node in "${NODE_ARRAY[@]}"; do
@@ -193,7 +232,6 @@ held_submit() {
   export SPUR_JOB_ID="${JOB_ID}"
   export SPUR_PEER_NODES="$(IFS=,; echo "${peers[*]}")"
   export SPUR_NODELIST="${NODE_LIST}"
-  export ATOMESH_HELD_SUBMIT=1
   export ATOMESH_KILL_GPU_HOLDERS=0
   export GITHUB_WORKSPACE="${REPO_ROOT}"
   env_file="${LOG_ROOT}/held-env-${JOB_ID}.sh"
@@ -208,6 +246,7 @@ held_submit() {
   done
   if [[ "${preflight_rc}" -ne 0 ]]; then
     echo "=== held job ${JOB_ID}: GPU preflight failed; busy: $(ls "${SLURM_STATUS_DIR}/gpu-busy" 2>/dev/null | paste -sd, -) ===" >&2
+    held_drop_env
     held_release_lease "not started: GPUs busy"
     SLURM_STATE=FAILED; SLURM_EXIT_CODE="${preflight_rc}:0"; SLURM_JOB_RC="${preflight_rc}"; SBATCH_RC="${preflight_rc}"
     return 0
@@ -221,12 +260,14 @@ held_submit() {
     "${ATOMESH_GPOOL_BIN}" touch "${HELD_LEASE}" >/dev/null 2>&1 || true
   fi
   echo "=== held job ${JOB_ID}: starting ${NUM_NODES} node worker(s) on ${NODE_LIST} ==="
+  HELD_WORKERS_STARTED=1
   for idx in "${!NODE_ARRAY[@]}"; do
     (
       set -o pipefail
       rank_rc=0
+      # The worker replaces the remote shell, so the pid written is its own.
       "${HELD_SSH[@]}" "${NODE_ARRAY[$idx]}" \
-        "${remote}; SPUR_TASK_OFFSET=${idx} bash $(printf '%q' "${JOB_SCRIPT}") --spur-worker" \
+        "${remote}; export SPUR_TASK_OFFSET=${idx}; echo \$\$ > $(printf '%q' "${SLURM_STATUS_DIR}/held-rank-${idx}.pid"); exec bash $(printf '%q' "${JOB_SCRIPT}") --spur-worker" \
         2>&1 | tee "${SLURM_STATUS_DIR}/held-rank-${idx}.out" | sed -u "s/^/[held:${idx}] /" || rank_rc=$?
       # The submitter reads each rank's code from here: `wait -n` loses the
       # code of a rank that ended before it was called.
@@ -266,7 +307,8 @@ held_submit() {
   done
   wait 2>/dev/null || true
   HELD_WORKER_PIDS=()
-  install_slurm_cancel_traps
+  HELD_WORKERS_STARTED=0
+  held_drop_env
 
   if (( worker_rc == 0 )); then SLURM_STATE=COMPLETED; else SLURM_STATE=FAILED; fi
   SLURM_EXIT_CODE="${worker_rc}:0"
@@ -274,5 +316,10 @@ held_submit() {
   SBATCH_RC="${worker_rc}"
   echo "held_state=${SLURM_STATE}"
   echo "held job exit code: ${SBATCH_RC}"
+  # Under the held traps still: the release retries while GPU memory frees,
+  # and a cancel in that window must end in a release as well.
   held_release_lease "cell ${ATOMESH_CELL_ID}: ${SLURM_STATE} rc=${worker_rc}"
+  install_slurm_cancel_traps
+  # JOB_ID is made up: the scheduler has no job of this cell's to cancel.
+  SCANCEL_SENT=1
 }
