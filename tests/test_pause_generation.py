@@ -10,7 +10,6 @@ context on the new weights.
 
 import queue
 import threading
-import time
 from collections import deque
 from types import SimpleNamespace
 
@@ -23,6 +22,7 @@ with stubbed_aiter():
     from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.model_engine.engine_utility import (
+    PAUSE_DRAINED_CMD,
     PAUSE_GENERATION_CMD,
     RESUME_GENERATION_CMD,
     EngineUtilityHandler,
@@ -61,9 +61,6 @@ def _engine(scheduler, cls=EngineCore):
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
     engine._pause_id = None
-    engine._pause_wait = None
-    engine._held_reqs = []
-    engine._dp_group_idle = True
     engine._ingested_seqs = 0
     engine._wake_event = threading.Event()
     engine.input_queue = queue.Queue()
@@ -195,7 +192,6 @@ def test_one_held_dp_rank_holds_every_rank():
         _sync_dp_state=sync_dp_state,
         _validate_dp_sync_interval=lambda interval: interval,
         _drain_kv_work_at_exit=lambda: None,
-        _finish_held_requests=lambda: None,
         scheduler=SimpleNamespace(
             heartbeat_throughput=lambda _: None,
             is_finished=lambda: False,  # requests are waiting
@@ -327,113 +323,95 @@ def test_pause_returns_the_id_and_resume_ends_only_that_pause():
     assert engine.resume_generation("stale") is False
 
 
-# ── mode="wait": the running requests finish, new ones are held ─────────────
-
-
-def _finished(sched, state):
-    sched.is_finished = lambda: state["idle"]
-    return state
-
-
-def _waiting_engine(n=2):
-    sched, seqs = _running(n)
-    engine = _engine(sched)
-    state = _finished(sched, {"idle": False})
-    out = queue.Queue()
-    handler = EngineUtilityHandler(None, out, label="test", scheduler=sched)
-    return engine, handler, out, seqs, state
-
-
-def _pause(engine, handler, out, **args):
-    pending = queue.Queue()
-    pending.put_nowait((PAUSE_GENERATION_CMD, args))
-    engine._has_pending_utility = True
-    handler.process_queue(pending, engine)
-
-
-def _arrive(engine, *seqs):
-    engine.input_queue.put(list(seqs))
-    engine.pull_and_process_input_queue()
-
-
-def _replies(engine):
-    out = []
-    while not engine.output_queue.empty():
-        out.append(engine.output_queue.get_nowait())
-    return out
+# ── mode="wait": admission closes, what has started finishes ──────────────────
 
 
 def _new_seq():
     return Sequence([1, 2, 3, 4, 5], 4, SamplingParams(max_tokens=8))
 
 
-def test_a_wait_answers_when_the_scheduler_is_idle_and_holds_the_new_requests():
-    engine, handler, out, _, state = _waiting_engine()
+def _wait(engine, pause_id="p1"):
+    reply = _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait", "pause_id": pause_id})
+    assert reply == {"cmd": PAUSE_GENERATION_CMD}
+    return reply
 
-    _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1")
 
-    assert out.empty(), "the engine answers from its loop, once it is idle"
-    assert not engine._generation_paused and engine._pause_wait is not None
+def test_a_wait_closes_admission_a_new_request_queues_and_starts_after_the_resume():
+    sched, _ = _running(2)
+    engine = _engine(sched)
+
+    _wait(engine)
+
+    assert sched._admission_closed and not engine._generation_paused
     assert engine._pause_id == "p1"
     new = _new_seq()
-    _arrive(engine, new)
-    assert engine._held_reqs == [new] and new not in engine.scheduler.waiting
-    assert _replies(engine) == [], "a request is still running"
+    sched.add(new)  # an ordinary arrival: the waiting queue, nothing beside it
+    assert new in sched.waiting and not engine.is_drained(), "two are running"
+    _, active = sched.schedule()
+    assert new.id not in active and new in sched.waiting
+    sched.running.clear()  # the running requests have finished
+    assert engine.is_drained(), "a request that has not started is not work"
+    assert not sched.schedule()[1] and not sched.has_forward_work()
+    assert new in sched.waiting
 
-    state["idle"] = True
-    engine._service_pause_wait(time.monotonic())
+    assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
 
-    assert engine._generation_paused and engine._pause_wait is None
-    assert list(engine.scheduler.waiting)[-1] is new, "queued, so counted as waiting"
-    ((kind, reply),) = _replies(engine)
-    assert kind == "UTILITY_RESPONSE" and reply["request_id"] == "rid"
-    assert reply["cmd"] == PAUSE_GENERATION_CMD and reply["held_requests"] == 1
-    assert "error" not in reply
+    assert not sched._admission_closed
+    _, active = sched.schedule()
+    assert new.id in active
+
+
+def test_a_preempted_request_that_has_produced_tokens_finishes_while_admission_is_closed():
+    sched, (victim,) = _running(1)
+    victim.num_placeholder_tokens = 0  # the token the step produced is a committed one
+    sched.running.remove(victim)
+    assert sched.preempt(victim)  # back to waiting, to recompute its context
+    assert victim.num_tokens > victim.num_prompt_tokens
+    engine = _engine(sched)
+    _wait(engine)
+    new = _new_seq()
+    sched.add(new)
+    sched.waiting.remove(new)
+    sched.waiting.appendleft(new)  # as the worst case, in front of it
+
+    assert not engine.is_drained(), "the preempted request still has to finish"
+    _, active = sched.schedule()
+
+    assert victim.id in active and new.id not in active
+    assert list(sched.waiting) == [new], "the held request keeps its place"
+
+
+def test_an_abort_of_a_waiting_request_during_the_pause_finishes_it_through_the_queue():
+    sched, _ = _running(1)
+    sched.running.clear()
+    engine = _engine(sched)
+    _wait(engine)
+    kept, aborted = _new_seq(), _new_seq()
+    sched.add(kept)
+    sched.add(aborted)
+    handler = EngineUtilityHandler(None, queue.Queue(), label="test", scheduler=sched)
+    handler.engine = engine
+
+    handler._handle_abort_request({"req_id": aborted.id})
+
+    assert aborted not in sched.waiting and kept in sched.waiting
+    assert not engine.is_drained(), "the finished request is still to be reported"
+    assert sched.take_rejected() == [
+        aborted
+    ]  # answered as a rejected waiting request is
+    assert list(sched.waiting) == [kept] and engine.is_drained()
 
 
 def test_a_wait_waits_for_pending_kv_transfers_too():
-    engine, handler, out, _, state = _waiting_engine()
-    state["idle"] = True
+    sched, _ = _running(1)
+    sched.running.clear()
+    engine = _engine(sched)
     engine.has_pending_kv_work = lambda: True
-    _pause(engine, handler, out, mode="wait", request_id="rid")
+    _wait(engine)
 
-    engine._service_pause_wait(time.monotonic())
-
-    assert not engine._generation_paused and _replies(engine) == []
-
-
-def test_a_wait_that_times_out_fails_and_leaves_the_engine_running():
-    engine, handler, out, _, _ = _waiting_engine()
-    _pause(
-        engine, handler, out, mode="wait", request_id="rid", pause_id="p1", timeout=0
-    )
-    new = _new_seq()
-    _arrive(engine, new)
-
-    engine._service_pause_wait(time.monotonic() + 1)
-
-    ((_, reply),) = _replies(engine)
-    assert "did not finish in time" in reply["error"] and reply["request_id"] == "rid"
-    assert not engine._generation_paused and engine._pause_wait is None
-    assert engine._pause_id is None and engine._held_reqs == []
-    assert new in engine.scheduler.waiting, "the held request reaches the scheduler"
-
-
-def test_resume_releases_the_held_requests_and_ends_a_wait_in_progress():
-    engine, handler, out, _, _ = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1")
-    new = _new_seq()
-    _arrive(engine, new)
-
-    reply = _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
-
-    assert reply == {"cmd": RESUME_GENERATION_CMD}
-    assert engine._pause_wait is None and engine._held_reqs == []
-    assert new in engine.scheduler.waiting
-    ((_, wait_reply),) = _replies(engine)
-    assert (
-        "resumed before" in wait_reply["error"]
-    ), "the waiting caller is not left hanging"
+    assert not engine.is_drained()
+    engine.has_pending_kv_work = lambda: False
+    assert engine.is_drained()
 
 
 def test_a_resume_reopens_only_the_pause_it_belongs_to():
@@ -446,29 +424,24 @@ def test_a_resume_reopens_only_the_pause_it_belongs_to():
     assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "A"})
     assert not engine._generation_paused
 
-    _run(engine, PAUSE_GENERATION_CMD, {"pause_id": "A"})
+    _wait(engine, "A")
+    assert engine.scheduler._admission_closed
+    refused = _run(engine, RESUME_GENERATION_CMD, {"pause_id": "B"})
+    assert "another caller" in refused["error"] and engine.scheduler._admission_closed
     assert "error" not in _run(
         engine, RESUME_GENERATION_CMD
     )  # no id: whatever holds it
-    assert not engine._generation_paused and engine._pause_id is None
+    assert not engine.scheduler._admission_closed and engine._pause_id is None
 
 
 def test_one_hold_state_a_second_caller_is_refused_in_either_mode():
-    engine, handler, out, _, state = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="r1", pause_id="A")
-    # a pause while a wait is in progress, of any mode
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    _wait(engine, "A")
     for mode in ("keep", "wait"):
         refused = _run(engine, PAUSE_GENERATION_CMD, {"mode": mode, "pause_id": "B"})
         assert "another caller" in refused["error"]
-    assert engine._pause_id == "A" and engine._pause_wait is not None
-    state["idle"] = True
-    engine._service_pause_wait(time.monotonic())
-    _replies(engine)
-    # a wait while held, and a keep by another caller
-    for mode in ("wait", "keep"):
-        refused = _run(engine, PAUSE_GENERATION_CMD, {"mode": mode, "pause_id": "B"})
-        assert "error" in refused
-    assert engine._generation_paused and engine._pause_id == "A"
+    assert engine._pause_id == "A" and engine.scheduler._admission_closed
+    assert not engine._generation_paused, "a second caller's keep did not hold it"
 
 
 @pytest.mark.parametrize("hold", ["_is_rl_weights_offloaded", "_weight_sync_fenced"])
@@ -476,17 +449,13 @@ def test_a_resume_reopens_only_its_own_hold_the_others_keep_the_engine_held(hold
     # pause(wait) -> a sleep (or a weight sync) -> resume_generation -> the wake. The
     # engine is held until every hold is gone, whichever order they are lifted in:
     # the pause id owns only the pause (the KV-pool release holds the same way).
-    engine, handler, out, _, state = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="rid", pause_id="p1")
-    state["idle"] = True
-    engine._service_pause_wait(time.monotonic())
-    assert engine._generation_paused and engine._is_engine_held()
-    _replies(engine)
+    engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
+    _wait(engine)
 
     setattr(engine, hold, True)  # the sleep / sync that follows the pause
     assert "error" not in _run(engine, RESUME_GENERATION_CMD, {"pause_id": "p1"})
 
-    assert not engine._generation_paused
+    assert not engine.scheduler._admission_closed
     assert engine._is_engine_held(), "resuming generation must not wake the sleep"
     setattr(engine, hold, False)  # the wake
     assert not engine._is_engine_held()
@@ -509,7 +478,8 @@ def test_a_wait_is_refused_where_the_engine_is_held_already():
 
     reply = _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait"})
 
-    assert "held already" in reply["error"] and engine._pause_wait is None
+    assert "held already" in reply["error"]
+    assert not engine.scheduler._admission_closed
 
 
 @pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
@@ -525,73 +495,27 @@ def test_a_wait_is_refused_by_the_engines_that_cannot_wait(cls):
     reply = _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait"})
 
     assert "cannot pause with mode='wait'" in reply["error"]
-    assert not engine._generation_paused and engine._pause_wait is None
-
-
-def test_aborting_a_held_request_finishes_it_at_once():
-    engine, handler, out, _, _ = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="rid")
-    kept, aborted = _new_seq(), _new_seq()
-    _arrive(engine, kept, aborted)
-    handler.engine = engine
-
-    handler._handle_abort_request({"req_id": aborted.id})
-
-    assert engine._held_reqs == [kept]
-    (finished,) = _replies(engine)
-    assert finished == [aborted]
-    assert aborted.status.name == "ABORTED"
-
-
-def test_the_requests_still_held_are_finished_when_the_engine_stops():
-    engine, handler, out, _, _ = _waiting_engine()
-    _pause(engine, handler, out, mode="wait", request_id="rid")
-    held = [_new_seq(), _new_seq()]
-    _arrive(engine, *held)
-
-    engine._finish_held_requests()
-
-    assert engine._held_reqs == []
-    (finished,) = _replies(engine)
-    assert finished == held and all(s.status.name == "ABORTED" for s in held)
-
-
-def test_both_busy_loops_finish_the_held_requests_before_they_exit():
-    import ast
-    import inspect
-
-    tree = ast.parse(inspect.getsource(engine_core))
-    for cls_name in ("EngineCore", "DPEngineCoreProc"):
-        cls = next(
-            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name
-        )
-        loop = next(
-            n
-            for n in cls.body
-            if isinstance(n, ast.FunctionDef) and n.name == "busy_loop"
-        )
-        calls = {}
-        for node in ast.walk(loop):
-            if isinstance(node, ast.Call):
-                calls.setdefault(ast.unparse(node.func), node.lineno)
-        assert (
-            calls["self._finish_held_requests"] < calls["self._drain_kv_work_at_exit"]
-        ), cls_name
+    assert not engine._generation_paused and not engine.scheduler._admission_closed
 
 
 # ── the manager ────────────────────────────────────────────────────────────
 
 
-def _manager(sent, fail=()):
+def _manager(sent, fail=(), drained=None):
+    """A manager whose engines answer ``drained`` (a list of per-poll replies, one entry per
+    engine; none: every engine is drained at once)."""
     from atom.model_engine.engine_core_mgr import CoreManager
 
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
+    polls = iter(drained or [])
 
     def sync(cmd, timeout=300.0, **kwargs):
         sent.append((cmd, kwargs))
         if cmd in fail:
             raise RuntimeError("engine 0: another caller holds it")
+        if cmd == PAUSE_DRAINED_CMD:
+            return [{"cmd": cmd, "drained": d} for d in next(polls, [True])]
         return [{"cmd": cmd}]
 
     mgr.broadcast_utility_command_sync = sync
@@ -605,9 +529,62 @@ def test_the_manager_pause_returns_the_id_its_resume_must_carry():
     pause_id = mgr.pause_generation("wait", timeout=20.0)
     mgr.resume_generation(pause_id)
 
-    assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD]
+    assert [c for c, _ in sent] == [
+        PAUSE_GENERATION_CMD,
+        PAUSE_DRAINED_CMD,
+        RESUME_GENERATION_CMD,
+    ]
     assert sent[0][1] == {"mode": "wait", "pause_id": pause_id}
-    assert sent[1][1] == {"pause_id": pause_id}
+    assert sent[2][1] == {"pause_id": pause_id}
+
+
+def test_the_manager_polls_every_engine_until_all_are_drained():
+    sent = []
+    # uneven DP load: engine 1 drains first, engine 0 still has running requests
+    mgr = _manager(sent, drained=[[False, False], [False, True], [True, True]])
+
+    pause_id = mgr.pause_generation("wait", timeout=20.0)
+
+    assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD] + [PAUSE_DRAINED_CMD] * 3
+    assert RESUME_GENERATION_CMD not in [
+        c for c, _ in sent
+    ], "held until the caller resumes"
+    assert sent[0][1] == {"mode": "wait", "pause_id": pause_id}
+
+
+def test_a_keep_pause_does_not_poll():
+    sent = []
+    _manager(sent).pause_generation("keep")
+    assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD]
+
+
+def test_a_wait_that_times_out_reopens_admission_and_raises():
+    sent = []
+    mgr = _manager(sent, drained=[[False]] * 1000)
+
+    with pytest.raises(TimeoutError, match="did not finish in time"):
+        mgr.pause_generation("wait", timeout=0.2)
+
+    pause_id = sent[0][1]["pause_id"]
+    assert sent[-1] == (RESUME_GENERATION_CMD, {"pause_id": pause_id})
+
+
+def test_a_timed_out_wait_leaves_the_engines_serving_again():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    _wait(engine, "p1")
+    new = _new_seq()
+    sched.add(new)
+    _, active = sched.schedule()
+    assert new.id not in active and sched._admission_closed
+
+    _run(
+        engine, RESUME_GENERATION_CMD, {"pause_id": "p1"}
+    )  # what the manager sends on a timeout
+
+    assert not sched._admission_closed and engine._pause_id is None
+    _, active = sched.schedule()
+    assert new.id in active, "the held request runs"
 
 
 def test_a_refused_pause_reopens_only_what_it_closed_and_raises():
@@ -631,6 +608,7 @@ def test_paused_resumes_after_the_body_even_when_it_raises():
         raise KeyError("body")
     assert [c for c, _ in sent] == [
         PAUSE_GENERATION_CMD,
+        PAUSE_DRAINED_CMD,
         RESUME_GENERATION_CMD,
         PAUSE_GENERATION_CMD,
         RESUME_GENERATION_CMD,

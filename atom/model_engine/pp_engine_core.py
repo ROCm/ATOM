@@ -134,12 +134,8 @@ class PPEngineCoreProc(EngineCore):
         return "pipeline parallelism cannot recapture"
 
     def pause_generation(
-        self,
-        deadline: float,
-        mode: str = "keep",
-        pause_id: str | None = None,
-        request_id: str | None = None,
-    ) -> bool:
+        self, deadline: float, mode: str = "keep", pause_id: str | None = None
+    ) -> None:
         """On the head, schedule nothing more and retire what is in flight.
 
         Only the head schedules, so a later stage has nothing to pause; it
@@ -150,7 +146,7 @@ class PPEngineCoreProc(EngineCore):
         if mode != "keep":
             raise RuntimeError(self._pause_wait_refusal())
         if not self.is_head:
-            return True
+            return
         held_by = self._check_pause_owner(pause_id)
         self._generation_paused = True
         self._pause_id = pause_id if held_by is None else held_by
@@ -160,7 +156,6 @@ class PPEngineCoreProc(EngineCore):
             self._generation_paused = False
             self._pause_id = None
             raise
-        return True
 
     def prepare_weight_sync(self, deadline: float) -> None:
         """The head retires the batches in the pipeline before a sync's first

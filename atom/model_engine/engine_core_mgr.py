@@ -62,6 +62,7 @@ from atom.model_engine.dp_routing.topology import (
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
     FIRE_AND_FORGET_UTILITY_CMDS,
+    PAUSE_DRAINED_CMD,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     RESUME_GENERATION_CMD,
@@ -83,6 +84,8 @@ from atom.utils import (
 
 logger = logging.getLogger("atom")
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
+# How often `pause_generation(mode="wait")` asks the engines whether they have drained.
+_DRAIN_POLL_S = 0.05
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
 _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
@@ -2157,18 +2160,22 @@ class CoreManager:
     def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
         """Hold every engine until `resume_generation` and return the pause id.
 
-        ``"keep"``: schedule nothing now; what runs waits. ``"wait"``: the requests
-        the engines have finish first, the ones that arrive meanwhile are held (they
-        queue in the scheduler once the engine is held), and this returns when every
-        engine is idle. An engine that cannot (held already by another caller, a P/D
+        ``"keep"``: schedule nothing now; what runs waits. ``"wait"``: each engine's
+        scheduler stops admitting requests that have not started (they queue, and run
+        after the resume) and the running ones finish; this polls every engine until
+        all are drained, or raises ``TimeoutError`` at *timeout* with the engines
+        serving again. An engine that cannot (held already by another caller, a P/D
         instance, pipeline parallelism) refuses; the engines this call had closed are
         then reopened, and only those.
         """
         pause_id = uuid.uuid4().hex
+        deadline = time.monotonic() + timeout
         try:
             self.broadcast_utility_command_sync(
                 PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
             )
+            while mode == "wait" and not self._drained(deadline):
+                time.sleep(_DRAIN_POLL_S)
         except Exception:
             try:
                 self.resume_generation(pause_id)
@@ -2176,6 +2183,19 @@ class CoreManager:
                 logger.debug("%s: no engine held by pause %s", self.label, pause_id)
             raise
         return pause_id
+
+    def _drained(self, deadline: float) -> bool:
+        """Whether every engine reports nothing left to wait for; raises at *deadline*."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"{self.label}: the running requests did not finish in time; "
+                f"generation is not paused"
+            )
+        replies = self.broadcast_utility_command_sync(
+            PAUSE_DRAINED_CMD, timeout=remaining
+        )
+        return all(r.get("drained") for r in replies)
 
     def resume_generation(
         self, pause_id: str | None = None, timeout: float = 300.0

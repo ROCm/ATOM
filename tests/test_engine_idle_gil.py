@@ -30,7 +30,6 @@ def _idle_engine(passes):
         has_pending_kv_work=lambda: False,
         _wait_for_input=lambda: None,
         _drain_kv_work_at_exit=lambda: None,
-        _finish_held_requests=lambda: None,
         scheduler=SimpleNamespace(
             heartbeat_throughput=lambda _: None,
             is_finished=lambda: True,  # nothing to schedule: every pass is idle

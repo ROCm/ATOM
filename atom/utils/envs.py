@@ -230,6 +230,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_MLA_LANDING": lambda: _flag_env("ATOM_PD_MLA_LANDING", "1"),
     # MiniMax PP/TP1 -> TP landing, independent of incremental chunk transfer.
     "ATOM_PD_MINIMAX_LANDING": lambda: _flag_env("ATOM_PD_MINIMAX_LANDING", "0"),
+    # P->D sends of a MiniMax page-staging Mooncake producer from a process of
+    # their own per stage (`send_process.py`); 0 keeps them in the stage process.
+    "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
     # Mooncake and MoRIIO P/D: how long a failed transfer may still land. A
     # decode holds a failed receive's KV pages this long before reporting the
     # failure; a Mooncake prefill keeps a landing slot whose write failed out
@@ -1256,6 +1259,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP
     # draft step; everything else falls back to the replicated local argmax.
+    # DeepSeek-V4.1's DSpark greedy block takes it too, with the Markov pick
+    # over the DP group and the GEMM padded to stay bit-identical
+    # (`dp_vocab_shard_pad`).
     "ATOM_DP_DRAFT_ARGMAX": lambda: (
         os.getenv("ATOM_DP_DRAFT_ARGMAX", "1").lower() in ("1", "true")
     ),

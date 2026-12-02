@@ -378,7 +378,6 @@ class Loop:
         p.has_pending_kv_work = lambda: bool(scheduler.deferred_free_blocks)
         p._advance_idle_kv_transfer = lambda *a, **k: self.events.append("drain")
         p._drain_kv_work_at_exit = lambda: self.events.append("exit")
-        p._finish_held_requests = lambda: None
         p._report_held_kv_work = lambda: None
         scheduler.heartbeat_throughput = lambda now: None
         scheduler.engine_stats = SimpleNamespace(

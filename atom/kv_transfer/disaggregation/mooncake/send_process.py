@@ -7,7 +7,11 @@ unchanged, in a process of its own over one HIP IPC mapping of the stage's paged
 
 from __future__ import annotations
 
+import functools
+import logging
 import math
+import os
+import queue
 import threading
 import time
 from collections import OrderedDict
@@ -17,9 +21,24 @@ from typing import Any
 import numpy as np
 import torch
 
-from atom.kv_transfer.disaggregation.pd_producer import STAGING_SLOT_BYTES
+from atom.kv_transfer.disaggregation.pd_producer import (
+    STAGING_SLOT_BYTES,
+    mooncake_producer_connectors,
+    producer_chunked_transfer,
+)
+from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
 
 READY, SAVED, STOP = "ready", "saved", "stop"
+BOUND, DONE, FATAL = "bound", "done", "fatal"
+# Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
+# staging, warm-up and bind. A child that dies is seen at once (EOF).
+BOUND_TIMEOUT_S = 300.0
+# The child's HIP context, allocator and kernels: 298-386 MiB measured on MI355X;
+# every GPU run used this 1 GiB. Its staging is in the staging reserve.
+SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
@@ -30,6 +49,25 @@ STATE_KEYS = (
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
     "_kv_staging_reserve", "_num_send_workers", "_cuda_device",
 )  # fmt: skip
+
+
+def send_process_enabled(config) -> bool:
+    """Whether the Mooncake producer of ``config`` sends from a send process; the
+    flag on a producer that cannot is refused, not ignored."""
+    if not envs.ATOM_PD_SEND_PROCESS:
+        return False
+    producers = mooncake_producer_connectors(config)
+    if not producers:
+        return False
+    if not minimax_page_staging(config) or any(
+        producer_chunked_transfer(c) for c in producers
+    ):
+        raise RuntimeError(
+            "ATOM_PD_SEND_PROCESS serves a MiniMax page-staging Mooncake producer "
+            "(ATOM_PD_MINIMAX_LANDING, TP1) without chunked transfer only "
+            "(no enable_chunked_transfer, ATOM_PD_EARLY_HANDOFF=0)"
+        )
+    return True
 
 
 @dataclass
@@ -58,6 +96,187 @@ def export_views(views: dict[int, torch.Tensor]) -> tuple[bytes, list]:
         (i, v.data_ptr() - base, tuple(v.shape)) for i, v in sorted(views.items())
     ]
     return get_ipc_handle(base), placed
+
+
+def start(stage, views: dict[int, torch.Tensor]) -> StageLink:
+    """Spawn ``stage``'s send process over ``views`` and wait until it serves."""
+    handle, placed = export_views(views)
+    state = {key: getattr(stage, key) for key in STATE_KEYS}
+    return StageLink(
+        SendProcessSpec(state, handle, placed, f"pd-send-pp{stage.pp_rank}")
+    )
+
+
+class StageLink:
+    """The stage's end: the child, the relay thread (the only writer to the
+    child) and the DONE / FATAL reader (the stage's main thread only)."""
+
+    def __init__(self, spec: SendProcessSpec) -> None:
+        from atom.utils import get_mp_context
+
+        ctx = get_mp_context()
+        child_in, self._to_child = ctx.Pipe(duplex=False)
+        self._from_child, child_out = ctx.Pipe(duplex=False)
+        self.label = spec.label
+        # Started from the runner's main thread, which PDEATHSIG follows.
+        self.proc = ctx.Process(
+            target=child_main,
+            args=(spec, child_in, child_out),
+            name=spec.label,
+            daemon=True,
+        )
+        started = time.monotonic()
+        self.proc.start()
+        child_in.close()
+        child_out.close()
+        try:
+            self._await_bound(started)
+        except BaseException:
+            self.proc.kill()
+            self.proc.join(5)
+            raise
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._error: BaseException | None = None
+        self._relay = threading.Thread(
+            target=self._relay_loop, name="pd-send-relay", daemon=True
+        )
+        self._relay.start()
+
+    def _await_bound(self, started: float) -> None:
+        if not self._from_child.poll(BOUND_TIMEOUT_S):
+            raise RuntimeError(f"{self.label} did not bind within {BOUND_TIMEOUT_S}s")
+        try:
+            kind, payload = self._from_child.recv()
+        except EOFError as exc:
+            raise RuntimeError(
+                f"{self.label} exited ({self.proc.exitcode}) before it bound"
+            ) from exc
+        if kind != BOUND:
+            raise RuntimeError(f"{self.label} failed to start: {payload}")
+        logger.info(
+            "%s serves this stage's P->D sends (engine %s), bound %.1fs after spawn",
+            self.label,
+            payload,
+            time.monotonic() - started,
+        )
+
+    def saved(self, entries: dict) -> None:
+        self._queue.put((SAVED, entries))
+
+    def ready(self, event, req_ids: list) -> None:
+        self._queue.put((READY, (event, list(req_ids))))
+
+    def _relay_loop(self) -> None:
+        try:
+            while True:
+                kind, payload = self._queue.get()
+                if kind == READY:
+                    event, payload = payload
+                    # The forward that wrote these pages has completed.
+                    event.synchronize()
+                self._to_child.send((kind, payload))
+                if kind == STOP:
+                    return
+        except BaseException as exc:  # noqa: BLE001 - raised by poll_done
+            self._error = exc
+
+    def poll_done(self) -> set:
+        """Transfers released since the last call; raises once the child or the
+        relay is gone. The stage's main thread, once per step."""
+        if self._error is not None:
+            raise RuntimeError(f"{self.label} relay failed") from self._error
+        done: set = set()
+        try:
+            while self._from_child.poll(0):
+                kind, payload = self._from_child.recv()
+                if kind != DONE:
+                    raise RuntimeError(f"{self.label} failed: {payload}")
+                done.update(payload)
+        except EOFError as exc:
+            raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})") from exc
+        if not self.proc.is_alive():
+            raise RuntimeError(f"{self.label} exited ({self.proc.exitcode})")
+        return done
+
+    def close(self) -> None:
+        """STOP behind the queued hand-offs, then the child is gone."""
+        self._queue.put((STOP, None))
+        self.proc.join(5)
+        if self.proc.is_alive():
+            self.proc.terminate()
+            self.proc.join(5)
+
+
+@functools.cache
+def stage_class():
+    """`SendProcessStage`, built once on first use: the connector needs AITER."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+    class SendProcessStage(mc.MooncakeConnector):
+        """A Mooncake producer stage whose P->D sends run in its send process: no
+        engine, send workers or NIC registration of its own."""
+
+        _send_process: StageLink | None = None
+
+        @classmethod
+        def kv_budget_reserve_bytes(cls, config) -> int:
+            reserve = super().kv_budget_reserve_bytes(config)
+            return reserve + SEND_PROCESS_RESERVE_BYTES
+
+        def _init_transfer_engine(self, ib_device: str) -> None:
+            if mc._resolve_matched_rails(
+                self.protocol, self.ib_devices, envs.ATOM_MOONCAKE_MATCHED_RAILS
+            ):
+                raise RuntimeError("ATOM_PD_SEND_PROCESS runs no matched rails")
+            # The send process starts the P->D engine; this process needs none.
+            self.transfer_engine, self.rpc_port, self.engine_id = None, 0, "pd-send"
+
+        def _make_send_executor(self) -> None:
+            return None
+
+        def _register_and_serve(self, tt) -> None:
+            """Hand the stage's P->D sends to its send process; staged pages only."""
+            views = dict(enumerate(tt.block_tensor_views))
+            if (
+                self._has_slot_regions
+                or tt.swa_block_regions
+                or tt.index_staging_region is not None
+                or not views
+                or len(views) != len(tt.block_regions)
+                or not all(
+                    v.is_cuda and v.dtype == torch.uint8 and v.is_contiguous()
+                    for v in views.values()
+                )
+            ):
+                raise RuntimeError(
+                    "ATOM_PD_SEND_PROCESS sends staged PAGE regions only: no slot, "
+                    "window or index staging regions"
+                )
+            self._send_process = start(self, views)
+
+        def record_kv_cache_ready(self, req_ids: list) -> None:
+            if req_ids:
+                # Its relay thread waits on it, then tells the send process.
+                event = torch.cuda.Event(blocking=True)
+                event.record(torch.cuda.current_stream(self._cuda_device))
+                self._send_process.ready(event, req_ids)
+
+        def cache_saved_prefills(self, entries: dict) -> None:
+            self._send_process.saved(entries)
+
+        def get_finished(self):
+            released = self._send_process.poll_done()  # raises once it is gone
+            if released:
+                with self._completion_lock:
+                    self.done_sending.update(released)
+            return super().get_finished()
+
+        def close(self) -> None:
+            if self._send_process is not None:
+                self._send_process.close()
+            super().close()
+
+    return SendProcessStage
 
 
 class ReadyTable:
@@ -159,11 +378,6 @@ def _connector_class():
                             plan,
                         )
 
-        def cache_saved_prefills(self, entries: dict) -> None:
-            with self._completed_prefills_cv:
-                self._completed_prefills.update(entries)
-                self._completed_prefills_cv.notify_all()
-
         def _execute_transfer(self, request_data: dict) -> None:
             transfer = self._transfer
             transfer.deadline = request_data.get("_deadline")
@@ -232,6 +446,55 @@ def _device_view(address: int, shape, device: torch.device) -> torch.Tensor:
 
     nbytes = math.prod(shape)
     return torch.as_tensor(DeviceBytes(address, nbytes), device=device).view(shape)
+
+
+class _LogPrefix(logging.Filter):
+    def __init__(self, prefix: str) -> None:
+        super().__init__()
+        self._prefix = prefix
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = f"{self._prefix} {record.msg}"
+        return True
+
+
+def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
+    """The send process: serve the stage's transfers until STOP, EOF or a fault."""
+    from atom.utils import enable_orphan_reaping, set_process_title
+
+    enable_orphan_reaping()  # first: a dead stage takes this process with it
+    set_process_title(spec.label)
+    logger.addFilter(_LogPrefix(f"[pd-send pp{spec.state['pp_rank']}]"))
+    lock = threading.Lock()
+
+    def report(kind: str, payload) -> None:
+        with lock:
+            to_stage.send((kind, payload))
+
+    started = time.monotonic()
+    try:
+        torch.cuda.set_device(spec.state["_cuda_device"])
+        views = _open_views(spec)
+        connector = _connector_class().create(
+            spec.state, views, lambda tid: report(DONE, [tid])
+        )
+        listener = connector.serve()
+    except BaseException as exc:
+        logger.exception("failed to start")
+        try:
+            report(FATAL, repr(exc))
+        finally:
+            os._exit(1)
+    logger.info("set up in %.1fs after its imports", time.monotonic() - started)
+    report(BOUND, connector.engine_id)
+
+    def watch_listener() -> None:
+        listener.join()
+        report(FATAL, f"write listener exited: {connector._listener_error!r}")
+
+    threading.Thread(target=watch_listener, name="pd-send-watch", daemon=True).start()
+    _follow_stage(connector, from_stage)
+    os._exit(0)
 
 
 def _follow_stage(connector, from_stage) -> None:

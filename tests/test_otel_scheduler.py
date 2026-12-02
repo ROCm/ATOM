@@ -201,7 +201,6 @@ def test_engine_teardown_always_flushes_traces(monkeypatch, engine_kind, failure
     )
     core.pull_and_process_input_queue = lambda: True
     core._drain_kv_work_at_exit = lambda: cleanup("drain")
-    core._finish_held_requests = lambda: None
     core.scheduler = SimpleNamespace(
         heartbeat_throughput=lambda now: None,
         is_finished=lambda: True,

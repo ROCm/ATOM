@@ -1035,6 +1035,8 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # `pause_generation(mode="wait")`: requests that have not started stay queued.
+        self._admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -2095,7 +2097,7 @@ class Scheduler:
         # before EngineCore drains `_rejected` via take_rejected(), and
         # llm.generate() blocks forever.
         return (
-            not self.waiting
+            not self._has_waiting_work()
             and not self.running
             and not self._rejected
             and not self.deferred_free_blocks
@@ -2104,6 +2106,30 @@ class Scheduler:
     def has_running_decode(self) -> bool:
         """Whether `running` holds anything besides partial prefills."""
         return len(self.running) > self._partial_prefill_count
+
+    def close_admission(self) -> None:
+        """Stop starting requests (``pause_generation(mode="wait")``): one that has not
+        started stays in ``waiting``, in order, and runs after ``open_admission``; the
+        running ones, a chunked prefill under way and a preempted request that has
+        produced tokens are scheduled as before, so they finish."""
+        self._admission_closed = True
+
+    def open_admission(self) -> None:
+        self._admission_closed = False
+
+    def _held_back(self, seq: Sequence) -> bool:
+        """Whether ``seq`` waits for ``open_admission``: it has produced no token (an
+        aborted one is reclaimed as always)."""
+        return (
+            self._admission_closed
+            and seq.status != SequenceStatus.ABORTED
+            and seq.num_tokens == seq.num_prompt_tokens
+        )
+
+    def _has_waiting_work(self) -> bool:
+        if not self._admission_closed:
+            return bool(self.waiting)
+        return any(not self._held_back(seq) for seq in self.waiting)
 
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.
@@ -2138,7 +2164,7 @@ class Scheduler:
                 del blocked_since[sid]
         if self.running or self._rejected:
             return True
-        if not self.waiting:
+        if not self._has_waiting_work():
             return False
         conn = self.kv_connector
         if conn is not None:
@@ -2153,6 +2179,8 @@ class Scheduler:
         # Phase 2's order: rejection first, then the load, the P/D admission
         # gate and the lookup.
         for seq in self.waiting:
+            if self._held_back(seq):
+                continue
             if seq.status == SequenceStatus.ABORTED:
                 return True  # reclaimed by a pass
             if self._unschedulable_reason(seq) is not None:
@@ -2910,6 +2938,11 @@ class Scheduler:
             # `deallocate` is a no-op for a seq that really held nothing.
             if seq.status == SequenceStatus.ABORTED:
                 self._finish_rejected_waiting(seq)
+                continue
+
+            if self._held_back(seq):
+                prefix_waiters.append(seq)  # keeps its place, bounds nothing
+                early_waiting += 1
                 continue
 
             # Drop seqs the static-capacity check at submit-time flagged as
