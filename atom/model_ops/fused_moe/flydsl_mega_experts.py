@@ -241,6 +241,25 @@ def _warn_shared_expert_layout(reason: str) -> None:
     )
 
 
+def _aiter_takes_shared_in() -> bool:
+    """Whether this AITER's MegaMoE takes ``shared_in`` (ROCm/aiter#8878)."""
+    try:
+        from aiter.ops.flydsl.kernels.mega_moe.weights import (  # noqa: F401
+            SharedExpertInput,
+        )
+    except ImportError:
+        return False
+    return True
+
+
+@functools.cache
+def _warn_no_shared_in() -> None:
+    logger.warning(
+        "MegaMoE: this AITER has no shared_in (SharedExpertInput); the shared "
+        "expert stays a dense pass beside the routed call"
+    )
+
+
 def attach_mega_shared_expert(
     layer,
     shared_expert,
@@ -259,8 +278,9 @@ def attach_mega_shared_expert(
     where every routed call of the layer reaches ``run_mega_moe`` on this
     rank's own rows with nothing reduced after it: the Mega method, no
     comm-fused or sequence-parallel MegaMoE, no reduction after the combine
-    (``FusedMoE.combine_output_is_reduced``); and only for weights in the
-    layout AITER reads (a warning, once per reason, where they are not).
+    (``FusedMoE.combine_output_is_reduced``); only with an AITER that takes
+    ``shared_in``; and only for weights in the layout AITER reads (a warning,
+    once per reason, where they are not).
     Returns whether it did; the caller's forward runs the shared expert itself
     otherwise.
     """
@@ -277,6 +297,9 @@ def attach_mega_shared_expert(
         or sp_is_enabled()
         or layer.combine_output_is_reduced()
     ):
+        return False
+    if not _aiter_takes_shared_in():
+        _warn_no_shared_in()
         return False
     reason = _shared_expert_layout_mismatch(shared_expert)
     if reason is not None:

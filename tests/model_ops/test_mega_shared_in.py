@@ -69,8 +69,10 @@ def env(modules, monkeypatch):
     monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
     monkeypatch.delenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", raising=False)
     modules.mega._warn_shared_expert_layout.cache_clear()
+    modules.mega._warn_no_shared_in.cache_clear()
     yield state
     modules.mega._warn_shared_expert_layout.cache_clear()
+    modules.mega._warn_no_shared_in.cache_clear()
 
 
 def _proj(modules, **overrides):
@@ -200,6 +202,20 @@ def test_other_layers_keep_their_shared_expert(modules, env, case):
     expert = None if case.get("no_expert") else _Expert(modules)
     assert not _attach(modules, layer, expert, **case.get("attach", {}))
     assert layer._shared_in_expert is None
+
+
+def test_an_aiter_without_shared_in_keeps_the_shared_expert_and_warns_once(
+    modules, env, monkeypatch, caplog
+):
+    # An AITER before ROCm/aiter#8878: the weights module has no SharedExpertInput.
+    weights = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
+    monkeypatch.setitem(sys.modules, weights.__name__, weights)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for _ in range(2):
+            layer = _layer(modules)
+            assert not _attach(modules, layer, _Expert(modules))
+            assert layer._shared_in_expert is None
+    assert sum("has no shared_in" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_row_major_weights_are_not_attached_and_warn_once(
