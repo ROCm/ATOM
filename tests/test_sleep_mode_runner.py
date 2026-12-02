@@ -182,7 +182,10 @@ def test_the_weight_cache_serves_the_runners_that_write_no_weights(runner):
     assert preload.unsupported(_launch(runner_qualname=runner)) == []
 
 
-@pytest.mark.parametrize("runner", [RLHF, "atom.model_engine.model_runner.RapidServeModelRunner", "my.Runner"])
+@pytest.mark.parametrize(
+    "runner",
+    [RLHF, "atom.model_engine.model_runner.RapidServeModelRunner", "my.Runner"],
+)
 def test_the_weight_cache_still_refuses_a_runner_that_may_write_weights(runner):
     from atom.model_loader.weight_cache import preload
 
@@ -219,14 +222,19 @@ def _release(reply, tags):
 def test_a_release_every_rank_refused_leaves_the_engine_serving():
     from atom.model_engine.collective_rpc import RpcResult
 
-    refused = lambda payload, rank: RpcResult(  # noqa: E731
-        payload.request_id, rank, error="held by the daemon", refused_before_writing=True
+    refused = lambda payload, rank: RpcResult(
+        payload.request_id,
+        rank,
+        error="held by the daemon",
+        refused_before_writing=True,
     )
 
     engine, reply = _release(refused, ["weights"])
 
     assert reply["refused_before_writing"] is True and "daemon" in reply["error"]
-    assert not engine._is_rl_weights_offloaded, "nothing was released: nothing to resume"
+    assert (
+        not engine._is_rl_weights_offloaded
+    ), "nothing was released: nothing to resume"
 
 
 def test_a_release_that_failed_on_a_rank_still_holds_the_engine():
@@ -238,7 +246,9 @@ def test_a_release_that_failed_on_a_rank_still_holds_the_engine():
     engine, reply = _release(failed, ["weights"])
 
     assert reply["refused_before_writing"] is False
-    assert engine._is_rl_weights_offloaded, "a rank may have released: held until resumed"
+    assert (
+        engine._is_rl_weights_offloaded
+    ), "a rank may have released: held until resumed"
 
 
 class TestSleepRunner:
@@ -268,7 +278,8 @@ class TestSleepRunner:
         monkeypatch.setattr(
             MemoryManagerMixin,
             "release_memory",
-            lambda self, tags=None: released.append(tags) or {"weights_discarded": False},
+            lambda self, tags=None: released.append(tags)
+            or {"weights_discarded": False},
         )
         runner = runner_class.__new__(runner_class)
         runner._weights_held_by_daemon = True
@@ -277,14 +288,17 @@ class TestSleepRunner:
 
         assert released == [["kv_cache"]]
 
-    def test_without_a_daemon_it_releases_what_it_is_asked(self, runner_class, monkeypatch):
+    def test_without_a_daemon_it_releases_what_it_is_asked(
+        self, runner_class, monkeypatch
+    ):
         from atom.rollout.memory_manager import MemoryManagerMixin
 
         released = []
         monkeypatch.setattr(
             MemoryManagerMixin,
             "release_memory",
-            lambda self, tags=None: released.append(tags) or {"weights_discarded": True},
+            lambda self, tags=None: released.append(tags)
+            or {"weights_discarded": True},
         )
         runner = runner_class.__new__(runner_class)
         runner._weights_held_by_daemon = False
