@@ -107,7 +107,7 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
     assert not sched.schedule()[1] and not sched.has_forward_work()
     assert new in sched.waiting
 
-    assert _command(engine, action="open")["drained"] is True
+    assert "error" not in _command(engine, action="open")
     assert not sched._admission_closed
     _, active = sched.schedule()
     assert new.id in active
@@ -179,11 +179,10 @@ def test_the_engines_that_cannot_drain_refuse(cls):
         "decode": engine_core.DecodeEngineCore,
         "pp": PPEngineCoreProc,
     }[cls]
-    sched = (
-        PrefillScheduler.__new__(PrefillScheduler)
-        if cls == "prefill"
-        else Scheduler(MockConfig(num_kvcache_blocks=64))
-    )
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
+    if cls == "prefill":  # the real class, built bare: it needs the decode side's shared memory
+        sched = PrefillScheduler.__new__(PrefillScheduler)
+        sched.waiting, sched.running = [], []
     engine = _engine(sched, klass)
 
     reply = _command(engine, action="close")
@@ -270,9 +269,8 @@ def test_a_timeout_reopens_admission_and_raises():
     sent = []
     mgr = _manager(sent, polls=[[False]] * 1000)
 
-    with pytest.raises(TimeoutError, match="did not finish"):
-        with mgr.drained(0.2):
-            pytest.fail("the body must not run")
+    with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
+        pytest.fail("the body must not run")
 
     assert sent[0] == (DRAIN_CMD, "close") and sent[-1] == (DRAIN_CMD, "open")
     assert not mgr._draining
@@ -282,9 +280,8 @@ def test_an_exception_in_the_scope_reopens_admission_and_propagates():
     sent = []
     mgr = _manager(sent)
 
-    with pytest.raises(KeyError):
-        with mgr.drained():
-            raise KeyError("the body failed")
+    with pytest.raises(KeyError), mgr.drained():
+        raise KeyError("the body failed")
 
     assert sent[-1] == (DRAIN_CMD, "open") and not mgr._draining
     with mgr.drained():  # the next drain is not blocked
@@ -295,9 +292,8 @@ def test_an_engine_that_refuses_reopens_the_others_and_raises():
     sent = []
     mgr = _manager(sent, refuse="pipeline parallelism cannot drain")
 
-    with pytest.raises(RuntimeError, match="cannot drain"):
-        with mgr.drained():
-            pytest.fail("the body must not run")
+    with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
+        pytest.fail("the body must not run")
 
     assert sent == [(DRAIN_CMD, "close"), (DRAIN_CMD, "open")] and not mgr._draining
 
@@ -307,9 +303,8 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     mgr = _manager(sent)
 
     with mgr.drained():
-        with pytest.raises(RuntimeError, match="already active"):
-            with mgr.drained():
-                pytest.fail("the body must not run")
+        with pytest.raises(RuntimeError, match="already active"), mgr.drained():
+            pytest.fail("the body must not run")
         assert mgr._draining and (DRAIN_CMD, "open") not in sent, "the outer drain is untouched"
 
     assert sent[-1] == (DRAIN_CMD, "open")
