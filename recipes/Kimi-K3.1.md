@@ -127,7 +127,8 @@ inference has not been validated.
 > its own PR, and this section is updated as they merge.
 
 Precision follows the submission policy: BF16 linear layers, shared expert,
-MoE combine and collectives; MXFP4 routed-expert weights; FP8 KV cache.
+MoE combine and collectives; MXFP4 routed-expert weights with FP4 activations
+(A4W4); FP8 KV cache; FP4 DSA index cache.
 
 ```bash
 export AITER_LOG_LEVEL=WARNING
@@ -138,6 +139,7 @@ export ATOM_STATE_CHECKPOINT_DEMAND=0 ATOM_PREFILL_DECODE_INTERVAL=12
 export ATOM_PREFILL_DELAYER_STALL_TICKS=3
 export AITER_FLYDSL_USE_HERD=1 AITER_FLYDSL_HERD_MIN_M=64
 export AITER_CUSTOM_AR_DISABLE_LAMPORT=1 AITER_REUSE_IDENTICAL_COMM_GROUPS=0
+export AITER_SITUV2_A4W4=1
 
 python -m atom.entrypoints.openai_server \
   --model /data/Kimi-K3.1-Pro --trust-remote-code -tp 8 \
