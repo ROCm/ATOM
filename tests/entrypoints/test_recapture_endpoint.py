@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 REPORT = {
     "recaptured": True,
     "drained": True,
+    "restart_required": False,
     "phases": {"drain_s": 1.0, "capture_s": 2.7, "total_s": 3.9},
     "engines": [
         {
@@ -34,8 +35,8 @@ class _Engine:
     def __init__(self):
         self.calls, self.outcome = [], REPORT
 
-    def recapture(self, drain, timeout):
-        self.calls.append((drain, timeout))
+    def recapture(self, drain, timeout, capture_timeout):
+        self.calls.append((drain, timeout, capture_timeout))
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -58,7 +59,7 @@ def test_the_defaults_drain_for_five_minutes_and_the_report_is_the_reply(server)
     reply = client.post("/recapture")
 
     assert reply.status_code == 200 and reply.json() == REPORT
-    assert fake.calls == [(True, 300.0)]
+    assert fake.calls == [(True, 300.0, 120.0)]
 
 
 def test_the_body_sets_drain_and_the_drain_timeout(server):
@@ -66,7 +67,7 @@ def test_the_body_sets_drain_and_the_drain_timeout(server):
 
     client.post("/recapture", json={"drain": False, "timeout": 20})
 
-    assert fake.calls == [(False, 20.0)]
+    assert fake.calls == [(False, 20.0, 120.0)]
 
 
 @pytest.mark.parametrize(

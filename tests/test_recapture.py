@@ -574,6 +574,7 @@ def _ok(i, **extra):
 def _llm(mgr):
     engine = LLMEngine.__new__(LLMEngine)
     engine.core_mgr = mgr
+    engine.recapture_wedged = None
     return engine
 
 
