@@ -36,6 +36,9 @@ import pytest
 ROWS = (1, 3, 4, 13, 16, 64, 100, 256, 257, 512, 1024, 4096, 7168, 8192)
 GRAPH_ROWS = (3, 16, 256, 512)
 HIDDEN, INTER_GLOBAL, ROUTED, TOP_K, LIMIT, SCALE = 6144, 3072, 128, 4, 7.0, 2.0
+# MegaMoE vs the standard path below 256 rows, relative L2 (both bf16
+# activations, each ~0.003 from the fp32 truth).
+MEGA_VS_STD_BF16 = 0.01
 # Replay vs eager, relative L2: rounding only (see the graph check).
 GRAPH_REPLAY_BOUND = 1e-3
 
@@ -331,6 +334,16 @@ def _worker():
         err_mega = rel_l2(out, truth)
         err_std = rel_l2(ref, truth)
         bound = 0.10 if a4 else 0.02
+        # MegaMoE against the standard path: below 256 rows both run bf16
+        # activations and sit ~0.003 from the fp32 truth (measured), so they
+        # must agree within MEGA_VS_STD_BF16. From 256 rows the kernel
+        # quantizes the shared expert's activations to MXFP4 and the standard
+        # path does not: they differ by that quantization, which is the
+        # standard path's distance to the a4 truth (0.19 measured), so the
+        # bound is that distance plus the mega bound -- a gross error (wrong
+        # routing, a dropped or doubled shared expert or all-reduce) is O(1).
+        err_vs_std = rel_l2(out, ref)
+        bound_vs_std = err_std + bound if a4 else MEGA_VS_STD_BF16
         gathered = [torch.empty_like(out) for _ in range(tp)]
         dist.all_gather(gathered, out)
         same = all(torch.equal(gathered[0], g) for g in gathered)
@@ -338,6 +351,7 @@ def _worker():
         dist.all_reduce(flags, op=dist.ReduceOp.MAX)
         ok = (
             err_mega <= bound
+            and err_vs_std <= bound_vs_std
             and routes_ok
             and same
             and not int(flags[0])
@@ -347,7 +361,8 @@ def _worker():
             print(
                 f"rows={rows:4d} truth={'a4' if a4 else 'fp32'} "
                 f"mega-vs-truth={err_mega:.4f} standard-vs-truth={err_std:.4f} "
-                f"bound={bound:.4f} "
+                f"bound={bound:.4f} mega-vs-standard={err_vs_std:.4f} "
+                f"bound={bound_vs_std:.4f} "
                 f"routes={routes_ok} ranks-equal={same} watchdog={int(flags[0])} "
                 f"{'ok' if ok else 'FAIL'}",
                 flush=True,
@@ -359,6 +374,9 @@ def _worker():
     # memory per row count (AITER's own padding would keep ~38 MB a count).
     gen = torch.Generator(device=device).manual_seed(3)
     sweep = range(3073, 3105)
+    # (the correctness loop's last tensors -- 8192 rows of input, output and
+    # references -- out of the baseline, as the sweep's own are out of the end)
+    del x, logits, out, ref, truth, gathered
     torch.cuda.synchronize()
     mem0 = torch.cuda.memory_allocated()
     for rows in sweep:
