@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import os
 import sys
 import textwrap
 import threading
@@ -876,6 +877,37 @@ def test_tracing_initializes_off_event_loop_before_lifespan_yields(monkeypatch):
     assert events == ["initialize", "serving", "shutdown"]
 
 
+def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
+    """A gRPC call still running when the engine closes waits forever."""
+    events = []
+    for name in (
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "freeze_gc_heap",
+        "arm_reclaim_watch",
+        "initialize_tracing",
+        "shutdown_tracing",
+    ):
+        monkeypatch.setattr(api_server, name, lambda *a, **k: None)
+    engine = SimpleNamespace(close=lambda: events.append("engine closed"))
+    monkeypatch.setattr(api_server, "engine", engine)
+
+    async def no_metrics():
+        pass
+
+    monkeypatch.setattr(api_server, "_refresh_metrics_once", no_metrics)
+    monkeypatch.setattr(
+        api_server, "_stop_grpc_server", lambda: events.append("grpc stopped")
+    )
+
+    async def drive():
+        async with api_server.lifespan(api_server.app):
+            pass
+
+    asyncio.run(drive())
+    assert events == ["grpc stopped", "engine closed"]
+
+
 # ---- /kv_event_sources: where a router follows each DP rank's KV events ----
 
 
@@ -1094,7 +1126,51 @@ def test_engine_routes_are_the_management_endpoints():
         "/server_info",
         "/start_profile",
         "/stop_profile",
+        "/offload/lookups",
     }
+
+
+_APPLIED = {"applied": True, "enabled": False}
+
+
+@pytest.mark.parametrize(
+    "ranks,body,expected",
+    [
+        (None, {"enabled": False}, 503),
+        ([_APPLIED] * 2, b"not json", 400),
+        ([_APPLIED] * 2, {"enabled": "no"}, 400),
+        (RuntimeError("rank 3 did not answer"), {"enabled": False}, 500),
+        ([_APPLIED] * 2, {"enabled": False}, 200),
+        ([_APPLIED, {"applied": False, "enabled": False}], {"enabled": False}, 409),
+        ([_APPLIED, {"applied": True, "enabled": True}], {"enabled": False}, 409),
+    ],
+)
+def test_offload_lookups_succeeds_only_when_every_rank_applied_it(
+    monkeypatch, ranks, body, expected
+):
+    from fastapi.testclient import TestClient
+
+    calls = []
+
+    def switch(enabled):
+        calls.append(enabled)
+        if isinstance(ranks, Exception):
+            raise ranks
+        return ranks
+
+    engine = None if ranks is None else SimpleNamespace(set_offload_lookups=switch)
+    monkeypatch.setattr(api_server, "engine", engine)
+    client = TestClient(api_server.app)
+    if isinstance(body, bytes):
+        reply = client.post("/offload/lookups", content=body)
+    else:
+        reply = client.post("/offload/lookups", json=body)
+    assert reply.status_code == expected
+    assert calls == ([False] if expected in (200, 409, 500) else [])
+    if expected == 200:
+        assert reply.json() == {"status": "success", "enabled": False, "ranks": ranks}
+    if expected == 409:
+        assert reply.json()["detail"] == {"enabled": False, "ranks": ranks}
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Unix socket")
@@ -1368,3 +1444,121 @@ def test_reasoning_and_tool_setup_publishes_every_module_global(
     assert api_server.preserve_tool_call_arguments is preserve
     assert api_server.required_tool_channel == "channel"
     assert api_server.mid_system_supported is False
+
+
+# --api-server-count > 1: the front-end workers are spawned with jemalloc
+# preloaded, and only they are.
+
+
+@pytest.fixture
+def no_preload(monkeypatch):
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+
+
+def test_preload_is_set_only_while_the_workers_are_spawned(monkeypatch, no_preload):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with api_server._frontend_allocator_env() as lib:
+        assert lib == "libjemalloc.so.2"
+        assert os.environ["LD_PRELOAD"] == "libjemalloc.so.2"
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_an_existing_preload_is_kept_behind_jemalloc_and_restored(monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/lib/libother.so")
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with api_server._frontend_allocator_env():
+        assert os.environ["LD_PRELOAD"] == "libjemalloc.so.2:/lib/libother.so"
+    assert os.environ["LD_PRELOAD"] == "/lib/libother.so"
+
+
+def test_a_preload_that_already_has_jemalloc_is_left_alone(monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/opt/libjemalloc.so.2")
+    monkeypatch.setattr(
+        api_server, "_find_jemalloc", lambda: pytest.fail("must not search")
+    )
+    with api_server._frontend_allocator_env() as lib:
+        assert lib == "/opt/libjemalloc.so.2"
+    assert os.environ["LD_PRELOAD"] == "/opt/libjemalloc.so.2"
+
+
+def test_without_jemalloc_the_workers_keep_glibc(monkeypatch, no_preload, caplog):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: None)
+    with api_server._frontend_allocator_env() as lib:
+        assert lib is None
+        assert "LD_PRELOAD" not in os.environ
+    assert "LD_PRELOAD" not in os.environ
+    assert any("libjemalloc.so.2 not found" in r.message for r in caplog.records)
+
+
+def test_the_preload_is_restored_when_a_spawn_fails(monkeypatch, no_preload):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with pytest.raises(RuntimeError), api_server._frontend_allocator_env():
+        raise RuntimeError("spawn failed")
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_the_workers_are_started_with_jemalloc_preloaded(monkeypatch, no_preload):
+    # The spawn loop must run inside _frontend_allocator_env: each worker
+    # inherits LD_PRELOAD as it is when its start() runs.
+    preload_at_start = []
+
+    class FakeProcess:
+        def __init__(self, **kwargs):
+            self.pid = len(preload_at_start)
+
+        def start(self):
+            preload_at_start.append(os.environ.get("LD_PRELOAD"))
+
+    class FakeHub:
+        admin_uds = "/tmp/hub.sock"
+        stats = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def connection_info(self, index):
+            return {"index": index}
+
+        def wait_for_workers(self, processes):
+            pass
+
+    from atom.entrypoints.openai import frontend_workers
+
+    monkeypatch.setattr(frontend_workers, "FrontendHub", FakeHub)
+    monkeypatch.setattr(
+        "multiprocessing.get_context",
+        lambda method: SimpleNamespace(Process=FakeProcess),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(_flush_stream_batch_fn=None),
+            config=None,
+            prepare_structured_request=None,
+        ),
+    )
+    monkeypatch.setattr(
+        api_server._metrics_exporter, "attach_frontend_board", lambda stats: None
+    )
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    monkeypatch.setattr(api_server, "_frontend_hub", None)
+    args = SimpleNamespace(api_server_count=2, host="0.0.0.0", server_port=8000)
+
+    api_server._start_frontend_workers(args)
+
+    assert preload_at_start == ["libjemalloc.so.2", "libjemalloc.so.2"]
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_the_loaded_allocator_is_read_from_the_process_maps(tmp_path):
+    maps = tmp_path / "maps"
+    libc = "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libc.so.6\n"
+    jemalloc = "7f02-7f03 r-xp 00000000 08:01 2 /usr/lib/libjemalloc.so.2\n"
+    maps.write_text(libc + jemalloc)
+    assert api_server._loaded_allocator(maps) == "/usr/lib/libjemalloc.so.2"
+    maps.write_text(libc)
+    assert api_server._loaded_allocator(maps) == "glibc malloc"

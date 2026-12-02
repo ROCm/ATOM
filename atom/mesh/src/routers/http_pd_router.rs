@@ -30,7 +30,7 @@ use crate::{
     core::{
         placement::{
             backend::{
-                atom::{AtomAdapter, AtomPrefillInfo},
+                atom::{offers_early_handoff, AtomAdapter, AtomChunkedReceive, AtomPrefillInfo},
                 sglang::SglangAdapter,
                 vllm::{VllmAdapter, VllmPrefillInfo},
                 BackendAdapter, PairCtx,
@@ -70,7 +70,53 @@ pub struct PDRouter {
     pub adapter: Arc<dyn BackendAdapter>,
     /// Set when backend == Atom. enrich_decode_kv is ATOM-specific and not on the trait.
     atom_adapter: Option<Arc<AtomAdapter>>,
+    /// `--atom-pd-concurrent` (ATOM backend only): relay-mode chat requests open
+    /// the D leg at the same time as the P leg and send P's KV metadata as a
+    /// late line.
+    atom_pd_concurrent: bool,
 }
+
+/// D route that accepts a two-line body: the request, then `{"kv_transfer_params": ...}`.
+const ATOM_LATE_KV_PATH: &str = "/v1/pd/late_kv/chat/completions";
+
+/// Whether the request already carries prompt IDs, so D needs no echo from P.
+fn body_carries_prompt_ids(body: &Value) -> bool {
+    body.get("prompt_token_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| !ids.is_empty())
+}
+
+/// One newline-terminated JSON line. Compact serde output escapes every
+/// control character inside strings, so the only raw `\n` is the terminator.
+fn json_line(value: &Value) -> Result<bytes::Bytes, serde_json::Error> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(line.into())
+}
+
+/// Line 2 of a late-kv body. Takes `kv` by value and moves it into a one-entry
+/// object, so P's echoed `prompt_token_ids` are serialized in place, not copied.
+fn late_kv_line(kv: Value) -> Result<bytes::Bytes, serde_json::Error> {
+    let mut line = serde_json::Map::with_capacity(1);
+    line.insert("kv_transfer_params".to_string(), kv);
+    json_line(&Value::Object(line))
+}
+
+/// The serial relay's decode body, rebuilt from the two late-kv lines.
+fn relay_body(head: &[u8], kv_line: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+    let mut body: Value = serde_json::from_slice(head)?;
+    let mut late: Value = serde_json::from_slice(kv_line)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "kv_transfer_params".to_string(),
+            late["kv_transfer_params"].take(),
+        );
+    }
+    serde_json::to_vec(&body)
+}
+
+static LATE_KV_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl std::fmt::Debug for PDRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,6 +220,11 @@ impl Drop for WorkerOutcome {
     }
 }
 
+/// A server error, or no response (`None`): the session may be placed again.
+fn dispatch_failed(status: Option<StatusCode>) -> bool {
+    status.is_none_or(|status| status.is_server_error())
+}
+
 struct WorkerResponse {
     inner: reqwest::Response,
     outcome: WorkerOutcome,
@@ -207,6 +258,15 @@ impl WorkerResponse {
         Ok(())
     }
 
+    /// Reads and discards a response whose request the caller re-sends to the
+    /// same worker under the same dispatch: no outcome, error or completion is
+    /// recorded for it. Canceled while reading, it completes as a cancellation.
+    async fn discard_for_resend(self) {
+        let Self { inner, mut outcome } = self;
+        let _ = inner.bytes().await;
+        outcome.worker.take();
+    }
+
     async fn text(self) -> Result<String, reqwest::Error> {
         let Self { inner, mut outcome } = self;
         let result = inner.text().await;
@@ -219,6 +279,17 @@ impl WorkerResponse {
         let result = inner.json().await;
         outcome.finish(result.is_ok());
         result
+    }
+
+    /// Read the body line by line (an early-handoff prefill's NDJSON answer).
+    fn into_lines(self) -> NdjsonLines {
+        let Self { inner, outcome } = self;
+        NdjsonLines {
+            stream: inner.bytes_stream().boxed(),
+            buf: Vec::new(),
+            scanned: 0,
+            outcome,
+        }
     }
 
     fn bytes_stream(
@@ -248,6 +319,111 @@ impl WorkerResponse {
             },
         )
     }
+}
+
+/// Set by an ATOM prefill that answered before its prefill ended (early
+/// handoff): its body is NDJSON, the handoff on line 1 and
+/// `{"atom_pd_prefill_done": {"ok": bool, "finish_reason": ...}}` on line 2.
+const ATOM_EARLY_HANDOFF_HEADER: &str = "x-atom-pd-early-handoff";
+
+/// A worker response body read line by line. Lines have no size limit: an
+/// early handoff's first line can carry a long prompt's token ids.
+struct NdjsonLines {
+    stream: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
+    buf: Vec<u8>,
+    /// Bytes of `buf` already searched for a newline.
+    scanned: usize,
+    outcome: WorkerOutcome,
+}
+
+impl NdjsonLines {
+    /// The next line without its '\n'; an unterminated tail is the last line.
+    async fn next_line(&mut self) -> Result<Option<Vec<u8>>, reqwest::Error> {
+        loop {
+            if let Some(pos) = memchr::memchr(b'\n', &self.buf[self.scanned..]) {
+                let end = self.scanned + pos;
+                let rest = self.buf.split_off(end + 1);
+                let mut line = std::mem::replace(&mut self.buf, rest);
+                line.pop();
+                self.scanned = 0;
+                return Ok(Some(line));
+            }
+            self.scanned = self.buf.len();
+            match self.stream.next().await {
+                Some(chunk) => self.buf.extend_from_slice(&chunk?),
+                None if self.buf.is_empty() => return Ok(None),
+                None => {
+                    self.scanned = 0;
+                    return Ok(Some(std::mem::take(&mut self.buf)));
+                }
+            }
+        }
+    }
+
+    /// The next line that is not blank.
+    async fn next_json_line(&mut self) -> Result<Option<Vec<u8>>, reqwest::Error> {
+        loop {
+            match self.next_line().await? {
+                Some(line) if line.trim_ascii().is_empty() => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// Wait for the prefill's end: Ok once P reports `ok: true` (and its body
+    /// ends), Err if it reports a failure or its body ends or fails first.
+    async fn prefill_done(mut self) -> Result<(), String> {
+        loop {
+            let line = match self.next_json_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.outcome.finish(false);
+                    return Err("prefill ended without atom_pd_prefill_done".to_string());
+                }
+                Err(e) => {
+                    self.outcome.finish(false);
+                    return Err(format!("prefill stream failed: {e}"));
+                }
+            };
+            let done = serde_json::from_slice::<Value>(&line)
+                .ok()
+                .and_then(|mut v| v.get_mut("atom_pd_prefill_done").map(Value::take));
+            let Some(done) = done else {
+                debug!(
+                    "ignoring an early-handoff prefill line without atom_pd_prefill_done: {}",
+                    String::from_utf8_lossy(&line[..line.len().min(256)])
+                );
+                continue;
+            };
+            if done.get("ok").and_then(Value::as_bool) != Some(true) {
+                self.outcome.finish(false);
+                return Err(format!(
+                    "prefill failed after its early handoff: finish_reason={}",
+                    done.get("finish_reason").unwrap_or(&Value::Null)
+                ));
+            }
+            // P ends its body right after the terminal line. A body that fails
+            // here is a failed prefill too: the caller answers 502 for it.
+            while let Some(chunk) = self.stream.next().await {
+                if let Err(e) = chunk {
+                    self.outcome.finish(false);
+                    return Err(format!(
+                        "prefill stream failed after atom_pd_prefill_done: {e}"
+                    ));
+                }
+            }
+            self.outcome.finish(true);
+            return Ok(());
+        }
+    }
+}
+
+/// The rest of an early-handoff prefill after its line 1: the wait for line 2
+/// (the prefill's end) and P's load guard, held until that end. Dropping it
+/// hangs up on P, which aborts the prefill.
+struct PrefillEnd {
+    done: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>,
+    guard: WorkerLoadGuard,
 }
 
 /// Cancel prefill on dispatch errors; successful streams can detach its drain.
@@ -391,9 +567,10 @@ impl PDRouter {
                 Arc::new(VllmAdapter::new(info))
             }
             BackendType::Atom => {
-                let info =
-                    Arc::new(Self::fetch_atom_prefill_info(&worker_registry, &client).await?);
-                let a = Arc::new(AtomAdapter::new(info));
+                let mut info = Self::fetch_atom_prefill_info(&worker_registry, &client).await?;
+                info.decode_receive =
+                    Self::fetch_atom_decode_receive(&worker_registry, &client).await;
+                let a = Arc::new(AtomAdapter::new(Arc::new(info)));
                 atom_adapter = Some(a.clone());
                 a
             }
@@ -418,6 +595,7 @@ impl PDRouter {
             planner,
             policies,
             adapter,
+            atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             atom_adapter,
         })
     }
@@ -675,6 +853,7 @@ impl PDRouter {
 
         let mut tp_sizes = HashMap::new();
         let mut chunked_transfer = HashMap::new();
+        let mut early_handoff = HashSet::new();
         let mut queried_base_urls = HashSet::new();
         for worker in &prefill_workers {
             let worker_url = worker.url().to_string();
@@ -682,6 +861,9 @@ impl PDRouter {
             if !queried_base_urls.insert(base_url.clone()) {
                 if let Some(tp) = tp_sizes.get(&base_url).copied() {
                     tp_sizes.insert(worker_url.clone(), tp);
+                }
+                if early_handoff.contains(&base_url) {
+                    early_handoff.insert(worker_url.clone());
                 }
                 if let Some(meta) = chunked_transfer.get(&base_url).cloned() {
                     chunked_transfer.insert(worker_url, meta);
@@ -716,10 +898,18 @@ impl PDRouter {
                     base_url, kv_role
                 ));
             }
-            info!("ATOM prefill {} tp_size={}", base_url, tp);
+            let offers_early = offers_early_handoff(&data);
+            info!(
+                "ATOM prefill {} tp_size={} early_handoff={}",
+                base_url, tp, offers_early
+            );
             if let Some(meta) = data.get("chunked_transfer").filter(|v| v.is_object()) {
                 chunked_transfer.insert(base_url.clone(), meta.clone());
                 chunked_transfer.insert(worker_url.clone(), meta.clone());
+            }
+            if offers_early {
+                early_handoff.insert(base_url.clone());
+                early_handoff.insert(worker_url.clone());
             }
             tp_sizes.insert(base_url, tp);
             tp_sizes.insert(worker_url, tp);
@@ -727,7 +917,77 @@ impl PDRouter {
         Ok(AtomPrefillInfo {
             tp_sizes,
             chunked_transfer,
+            early_handoff,
+            ..Default::default()
         })
+    }
+
+    /// Query each ATOM decode's `chunked_receive`. Never fatal: a decode
+    /// that cannot be queried, or does not answer one, keeps the legacy relay.
+    async fn fetch_atom_decode_receive(
+        worker_registry: &WorkerRegistry,
+        client: &Client,
+    ) -> HashMap<String, AtomChunkedReceive> {
+        let mut receive = HashMap::new();
+        let mut queried = HashMap::<String, Option<AtomChunkedReceive>>::new();
+        for worker in worker_registry.get_decode_workers() {
+            let worker_url = worker.url().to_string();
+            let base_url = worker.base_url().trim_end_matches('/').to_string();
+            let found = match queried.get(&base_url) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = Self::query_atom_decode_receive(client, &base_url).await;
+                    queried.insert(base_url.clone(), found.clone());
+                    found
+                }
+            };
+            if let Some(found) = found {
+                receive.insert(base_url, found.clone());
+                receive.insert(worker_url, found);
+            }
+        }
+        receive
+    }
+
+    async fn query_atom_decode_receive(
+        client: &Client,
+        base_url: &str,
+    ) -> Option<AtomChunkedReceive> {
+        let info_url = format!("{}/kv_transfer_info", base_url);
+        let data: Value = match client
+            .get(&info_url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .and_then(|resp| resp.error_for_status())
+        {
+            Ok(resp) => match resp.json().await {
+                Ok(data) => data,
+                Err(e) => {
+                    warn!("ATOM decode {info_url}: unparsable response ({e}); early handoff off for it");
+                    return None;
+                }
+            },
+            Err(e) => {
+                warn!("ATOM decode {info_url} failed ({e}); early handoff off for it");
+                return None;
+            }
+        };
+        let found = AtomChunkedReceive::from_kv_transfer_info(&data);
+        match &found {
+            Some(r) => info!(
+                "ATOM decode {} chunked_receive accepts={} tp_size={} reason={}",
+                base_url,
+                r.accepts,
+                r.tp_size,
+                data["chunked_receive"]["reason"]
+            ),
+            None => warn!(
+                "ATOM decode {} has no usable v1 chunked_receive (kv_role={}); early handoff off for it",
+                base_url, data["kv_role"]
+            ),
+        }
+        found
     }
 
     fn handle_serialization_error(error: impl std::fmt::Display) -> Response {
@@ -1085,6 +1345,22 @@ impl PDRouter {
                 )
                 .await;
         }
+        if self.atom_pd_concurrent
+            && context.route == "/v1/chat/completions"
+            && decode_request_json.is_object()
+        {
+            return self
+                .dispatch_atom_late_kv_internal(
+                    headers,
+                    prefill_request_json,
+                    decode_request_json,
+                    context,
+                    placement,
+                    ctx,
+                    correlation_id,
+                )
+                .await;
+        }
         // Take the reserved pair before the first await, including streaming requests.
         // D remains reserved while P runs because this request already selected D.
         let prefill = placement.prefill.clone();
@@ -1118,113 +1394,20 @@ impl PDRouter {
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
 
-        let prefill_result = self
-            .send_worker(prefill_post, prefill.clone(), headers)
-            .await;
-        let prefill_resp = match prefill_result {
-            Ok(r) => r,
-            Err(e) => {
-                error!(
-                    "ATOM prefill {} request_id={} failed: {}",
-                    prefill.url(),
-                    correlation_for_log,
-                    e
-                );
-
-                return error::bad_gateway(
-                    "prefill_server_error",
-                    format!("Prefill server error: {}", e),
-                );
-            }
+        let (kv_params, prefill_end) = match self
+            .atom_prefill_kv(
+                prefill_post,
+                &placement,
+                prefill_guard,
+                headers,
+                &ctx,
+                &correlation_for_log,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(response) => return response,
         };
-
-        let prefill_status = prefill_resp.status();
-
-        if !prefill_status.is_success() {
-            let body_text = prefill_resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<unreadable>".to_string());
-            error!(
-                "ATOM prefill {} request_id={} status={} body={}",
-                prefill.url(),
-                correlation_for_log,
-                prefill_status,
-                body_text
-            );
-            let code = StatusCode::from_u16(prefill_status.as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return error::create_error(
-                code,
-                "prefill_error",
-                format!("Prefill server error ({}): {}", prefill_status, body_text),
-            );
-        }
-
-        let prefill_body: Value = match prefill_resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                error!(
-                    "ATOM prefill {} request_id={} response parse failed: {}",
-                    prefill.url(),
-                    correlation_for_log,
-                    e
-                );
-                return error::bad_gateway(
-                    "prefill_parse_error",
-                    format!("Prefill response parse error: {}", e),
-                );
-            }
-        };
-
-        // P has completed its work; D's output stream must not keep P loaded.
-        drop(prefill_guard);
-
-        // ATOM's prefill answers without a handoff as `"kv_transfer_params": null`.
-        let mut kv_params = match prefill_body.get("kv_transfer_params").cloned() {
-            Some(v) if !v.is_null() => v,
-            _ => {
-                error!(
-                    "ATOM prefill {} request_id={} response missing kv_transfer_params",
-                    prefill.url(),
-                    correlation_for_log
-                );
-                return error::bad_gateway(
-                    "prefill_missing_kv_transfer_params",
-                    "Prefill response missing kv_transfer_params",
-                );
-            }
-        };
-
-        let atom_adapter = match self.atom_adapter.as_ref() {
-            Some(a) => a,
-            None => {
-                error!("atom_adapter is None but backend == Atom — programming error");
-                return error::internal_error(
-                    "atom_adapter_missing",
-                    "Internal: ATOM adapter not initialized",
-                );
-            }
-        };
-        if let Err(e) = atom_adapter.enrich_decode_kv(&mut kv_params, &ctx) {
-            error!(
-                "ATOM enrich_decode_kv failed for prefill {} request_id={}: {}",
-                prefill.url(),
-                correlation_for_log,
-                e
-            );
-            return error::internal_error(
-                "enrich_decode_kv_failed",
-                format!("Failed to enrich decode kv: {}", e),
-            );
-        }
-        let carried_ids = AtomAdapter::carry_prompt_token_ids(&prefill_body, &mut kv_params);
-        debug!(
-            "ATOM PD request_id={} carried {} prompt token ids to decode {}",
-            correlation_for_log,
-            carried_ids,
-            decode.url()
-        );
 
         let decode_obj = match decode_request_json.as_object_mut() {
             Some(o) => o,
@@ -1251,7 +1434,23 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
-        let decode_result = self.send_worker(decode_post, decode.clone(), headers).await;
+        let decode_send = self.send_worker(decode_post, decode.clone(), headers);
+        let decode_result = match prefill_end {
+            None => decode_send.await,
+            // A P still prefilling ends with D's request if D did not answer
+            // with success (the unused end is dropped here).
+            Some(end) => match Self::send_decode_during_early_prefill(
+                decode_send,
+                end,
+                prefill.url(),
+                &correlation_for_log,
+            )
+            .await
+            {
+                Ok((result, _)) => result,
+                Err(response) => return response,
+            },
+        };
         events::RequestReceivedEvent {}.emit();
 
         let res = match decode_result {
@@ -1272,6 +1471,468 @@ impl PDRouter {
 
         self.finish_atom_decode_response(res, context, decode, decode_guard)
             .await
+    }
+
+    /// P's leg of an ATOM relay, from the send to D's `kv_transfer_params`:
+    /// P's status and body are checked, P's load is released once it has
+    /// answered, and the params are enriched for `ctx` with P's prompt-id echo
+    /// carried over. Every failure is logged with `request_id`. Shared by the
+    /// serial relay and the concurrent (late-kv) dispatch.
+    ///
+    /// An NDJSON early handoff (P answered at DP dispatch and is still
+    /// prefilling) also returns its `PrefillEnd`: P's load stays reserved
+    /// until P reports the prefill's end on line 2.
+    async fn atom_prefill_kv(
+        &self,
+        prefill_post: reqwest::RequestBuilder,
+        placement: &ReservedPair,
+        prefill_guard: WorkerLoadGuard,
+        headers: Option<&HeaderMap>,
+        ctx: &PairCtx,
+        request_id: &str,
+    ) -> Result<(Value, Option<PrefillEnd>), Response> {
+        let prefill = &placement.prefill;
+        let prefill_resp = self
+            .send_prefill(prefill_post, placement, headers)
+            .await
+            .map_err(|e| {
+                error!(
+                    "ATOM prefill {} request_id={} failed: {}",
+                    prefill.url(),
+                    request_id,
+                    e
+                );
+                error::bad_gateway(
+                    "prefill_server_error",
+                    format!("Prefill server error: {}", e),
+                )
+            })?;
+
+        let prefill_status = prefill_resp.status();
+        if !prefill_status.is_success() {
+            let body_text = prefill_resp
+                .text()
+                .await
+                .unwrap_or_else(|_| "<unreadable>".to_string());
+            error!(
+                "ATOM prefill {} request_id={} status={} body={}",
+                prefill.url(),
+                request_id,
+                prefill_status,
+                body_text
+            );
+            let code = StatusCode::from_u16(prefill_status.as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(error::create_error(
+                code,
+                "prefill_error",
+                format!("Prefill server error ({}): {}", prefill_status, body_text),
+            ));
+        }
+
+        let (prefill_body, prefill_end) = if Self::is_ndjson_early_handoff(prefill_resp.headers()) {
+            let mut lines = prefill_resp.into_lines();
+            let parsed = match lines.next_json_line().await {
+                Ok(Some(line)) => serde_json::from_slice::<Value>(&line).map_err(|e| e.to_string()),
+                Ok(None) => Err("prefill ended before its handoff".to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match parsed {
+                Ok(body) => {
+                    let end = PrefillEnd {
+                        done: Box::pin(lines.prefill_done()),
+                        guard: prefill_guard,
+                    };
+                    (body, Some(end))
+                }
+                Err(e) => {
+                    // A malformed line 1, or a body that ended or failed before
+                    // the handoff, is P's failure (as on every `prefill_done`
+                    // path), not a cancellation: dropping the 200 response
+                    // unfinished would record nothing in P's circuit breaker.
+                    lines.outcome.finish(false);
+                    error!(
+                        "ATOM prefill {} request_id={} early handoff parse failed: {}",
+                        prefill.url(),
+                        request_id,
+                        e
+                    );
+                    return Err(error::bad_gateway(
+                        "prefill_parse_error",
+                        format!("Prefill response parse error: {}", e),
+                    ));
+                }
+            }
+        } else {
+            let prefill_body: Value = prefill_resp.json().await.map_err(|e| {
+                error!(
+                    "ATOM prefill {} request_id={} response parse failed: {}",
+                    prefill.url(),
+                    request_id,
+                    e
+                );
+                error::bad_gateway(
+                    "prefill_parse_error",
+                    format!("Prefill response parse error: {}", e),
+                )
+            })?;
+            // P has completed its work; D's output stream must not keep P loaded.
+            drop(prefill_guard);
+            (prefill_body, None)
+        };
+
+        // ATOM's prefill answers without a handoff as `"kv_transfer_params": null`.
+        let mut kv_params = match prefill_body.get("kv_transfer_params").cloned() {
+            Some(v) if !v.is_null() => v,
+            _ => {
+                error!(
+                    "ATOM prefill {} request_id={} response missing kv_transfer_params",
+                    prefill.url(),
+                    request_id
+                );
+                return Err(error::bad_gateway(
+                    "prefill_missing_kv_transfer_params",
+                    "Prefill response missing kv_transfer_params",
+                ));
+            }
+        };
+
+        let Some(atom_adapter) = self.atom_adapter.as_ref() else {
+            error!("atom_adapter is None but backend == Atom — programming error");
+            return Err(error::internal_error(
+                "atom_adapter_missing",
+                "Internal: ATOM adapter not initialized",
+            ));
+        };
+        if let Err(e) = atom_adapter.enrich_decode_kv(&mut kv_params, ctx) {
+            error!(
+                "ATOM enrich_decode_kv failed for prefill {} request_id={}: {}",
+                prefill.url(),
+                request_id,
+                e
+            );
+            return Err(error::internal_error(
+                "enrich_decode_kv_failed",
+                format!("Failed to enrich decode kv: {}", e),
+            ));
+        }
+        let carried_ids = AtomAdapter::carry_prompt_token_ids(&prefill_body, &mut kv_params);
+        debug!(
+            "ATOM PD request_id={} carried {} prompt token ids to decode",
+            request_id, carried_ids
+        );
+        Ok((kv_params, prefill_end))
+    }
+
+    /// Relay mode with D dispatched concurrently (`--atom-pd-concurrent`).
+    ///
+    /// D gets a streamed two-line body on `ATOM_LATE_KV_PATH`: line 1 is the
+    /// prepared decode request, sent at once so D parses it while P works;
+    /// line 2 is P's `kv_transfer_params`, sent once P has answered. P's leg
+    /// is the serial relay's (`atom_prefill_kv`). A D that answers 404 (no
+    /// late-kv route, or `ATOM_PD_LATE_KV=0`) gets the serial relay's body on
+    /// the same dispatch.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_atom_late_kv_internal(
+        &self,
+        headers: Option<&HeaderMap>,
+        mut prefill_request_json: Value,
+        mut decode_request_json: Value,
+        context: PDRequestContext<'_>,
+        placement: Arc<ReservedPair>,
+        ctx: PairCtx,
+        correlation_id: Option<String>,
+    ) -> Response {
+        let prefill = placement.prefill.clone();
+        let decode = placement.decode.clone();
+        let [prefill_guard, decode_guard] = match placement.take_load() {
+            Ok(guards) => guards,
+            Err(response) => return response,
+        };
+        events::RequestPDSentEvent {
+            prefill_url: prefill.url(),
+            decode_url: decode.url(),
+        }
+        .emit();
+        let request_id = correlation_id.unwrap_or_else(|| "unknown".to_string());
+
+        // P's answer is the only source of D's KV metadata, as in the serial
+        // relay (which overwrites the field); D rejects a request line that
+        // carries one.
+        if let Some(obj) = decode_request_json.as_object_mut() {
+            obj.remove("kv_transfer_params");
+        }
+        // A text-only request whose body already has the prompt IDs: D uses
+        // them as is, so P need not echo them and the router need not forward
+        // a second list. A media request keeps the echo: P may expand its
+        // placeholders into IDs that differ from the client's, and D must
+        // check the client's against P's.
+        if context.media_count == 0 && body_carries_prompt_ids(&decode_request_json) {
+            if let Some(obj) = prefill_request_json.as_object_mut() {
+                obj.insert("return_token_ids".to_string(), Value::Bool(false));
+            }
+        }
+        let prefill_post = match self
+            .build_worker_post_with_headers(
+                &self.client,
+                prefill.as_ref(),
+                context.route,
+                prefill_request_json,
+                headers,
+                false,
+            )
+            .await
+        {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        };
+        let (prepared, decode_headers) = match self
+            .prepare_worker_request(decode.as_ref(), context.route, decode_request_json, headers)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(resp) => return resp,
+        };
+        let head = match json_line(&prepared) {
+            Ok(line) => line,
+            Err(e) => return Self::handle_serialization_error(e),
+        };
+        drop(prepared);
+
+        // Capacity 2: line 1, then either line 2 or the abort, so no send blocks.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
+        let _ = tx.try_send(Ok(head.clone()));
+        let late_post = self
+            .client
+            .post(decode.endpoint_url(ATOM_LATE_KV_PATH))
+            .headers(decode_headers.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap_stream(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ));
+        // One dispatch for D: the 404 fallback re-sends under it.
+        let decode_policy = self.dispatch(&decode, headers);
+
+        let flow_request_id = request_id.clone();
+        let flow_pair = Arc::clone(&placement);
+        let prefill_url = prefill.url().to_string();
+        let mut prefill_flow = Box::pin(async move {
+            // An early-handoff P answers at DP dispatch, so line 2 reaches D
+            // while P still prefills; its `PrefillEnd` comes back with it.
+            let answer = match self
+                .atom_prefill_kv(
+                    prefill_post,
+                    &flow_pair,
+                    prefill_guard,
+                    headers,
+                    &ctx,
+                    &flow_request_id,
+                )
+                .await
+            {
+                Ok((kv, end)) => late_kv_line(kv)
+                    .map(|line| (line, end))
+                    .map_err(Self::handle_serialization_error),
+                Err(response) => Err(response),
+            };
+            // D may already have answered (an error) and closed its body.
+            match &answer {
+                Ok((line, _)) => {
+                    let _ = tx.try_send(Ok(line.clone()));
+                }
+                // Abort D's body instead of ending it: D sees a disconnect
+                // (499), not a short body, and has enqueued nothing.
+                Err(_) => {
+                    let _ = tx.try_send(Err(std::io::Error::other("prefill failed")));
+                }
+            }
+            answer
+        });
+        let decode_send = Self::send(late_post, decode.clone(), decode_policy.clone(), headers);
+        let mut decode_send = std::pin::pin!(decode_send);
+
+        // A P failure ends the request at once; D's body is aborted above.
+        // An early-handoff P's end is raced against D's answer, as in the
+        // serial relay; it stays pending only if D did not answer with success.
+        let (kv_line, prefill_end, decode_result) = tokio::select! {
+            p = &mut prefill_flow => match p {
+                Err(response) => return response,
+                Ok((line, None)) => (Some(line), None, decode_send.await),
+                Ok((line, Some(end))) => match Self::send_decode_during_early_prefill(
+                    decode_send.as_mut(),
+                    end,
+                    &prefill_url,
+                    &request_id,
+                )
+                .await
+                {
+                    Ok((result, end)) => (Some(line), end, result),
+                    Err(response) => return response,
+                },
+            },
+            d = &mut decode_send => (None, None, d),
+        };
+        let res = match decode_result {
+            Ok(r) => r,
+            Err(e) => {
+                error!(
+                    decode_url = %decode.url(),
+                    request_id = %request_id,
+                    error = %e,
+                    "ATOM decode request failed"
+                );
+                return error::bad_gateway(
+                    "decode_server_error",
+                    format!("Decode server error: {}", e),
+                );
+            }
+        };
+
+        if res.status() != StatusCode::NOT_FOUND {
+            // Only the fallback needs line 1 and line 2. If D answered before
+            // P (an error, as D waits for line 2), cancel P: dropping its flow
+            // (or an early-handoff P's pending end) releases P's load without
+            // counting a failure.
+            drop((head, kv_line, prefill_flow, prefill_end));
+            events::RequestReceivedEvent {}.emit();
+            return self
+                .finish_atom_decode_response(res, context, decode, decode_guard)
+                .await;
+        }
+
+        // D has no late-kv route (it predates it or runs ATOM_PD_LATE_KV=0):
+        // finish P, then send the serial relay's body on the same dispatch.
+        if !LATE_KV_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!(
+                "decode {} answered 404 on {}; falling back to relay dispatch",
+                decode.url(),
+                ATOM_LATE_KV_PATH
+            );
+        }
+        let (kv_line, prefill_end) = match kv_line {
+            Some(line) => (line, prefill_end),
+            None => match prefill_flow.await {
+                Ok(answer) => answer,
+                // Dropping the 404 completes D's dispatch as a cancellation.
+                Err(response) => return response,
+            },
+        };
+        res.discard_for_resend().await;
+        let body = match relay_body(&head, &kv_line) {
+            Ok(body) => body,
+            Err(e) => return Self::handle_serialization_error(e),
+        };
+        drop((head, kv_line));
+        let relay_post = self
+            .client
+            .post(decode.endpoint_url(context.route))
+            .headers(decode_headers)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body);
+        let relay_send = Self::send(relay_post, decode.clone(), decode_policy, headers);
+        let relay_result = match prefill_end {
+            None => relay_send.await,
+            Some(end) => {
+                match Self::send_decode_during_early_prefill(
+                    relay_send,
+                    end,
+                    &prefill_url,
+                    &request_id,
+                )
+                .await
+                {
+                    Ok((result, _)) => result,
+                    Err(response) => return response,
+                }
+            }
+        };
+        let res = match relay_result {
+            Ok(r) => r,
+            Err(e) => {
+                error!(
+                    decode_url = %decode.url(),
+                    request_id = %request_id,
+                    error = %e,
+                    "ATOM decode request failed"
+                );
+                return error::bad_gateway(
+                    "decode_server_error",
+                    format!("Decode server error: {}", e),
+                );
+            }
+        };
+        events::RequestReceivedEvent {}.emit();
+        self.finish_atom_decode_response(res, context, decode, decode_guard)
+            .await
+    }
+
+    fn is_ndjson_early_handoff(headers: &HeaderMap) -> bool {
+        headers
+            .get(ATOM_EARLY_HANDOFF_HEADER)
+            .is_some_and(|v| v.as_bytes() == b"1")
+    }
+
+    /// Send D while an early-handoff P is still prefilling. P's load guard is
+    /// released at P's line 2 (the prefill's end). Before D's headers, a P
+    /// failure answers 502 `prefill_error` and drops D's request. After D's
+    /// headers, a success leaves P's end to a detached watcher that releases
+    /// the guard and logs a failure (D then fails on its own). If D did not
+    /// answer with success, P's still-pending end is handed back: the caller
+    /// drops it (P aborts its prefill) or, on the late-kv 404 fallback, keeps
+    /// it for the relay's resend.
+    async fn send_decode_during_early_prefill(
+        decode_send: impl std::future::Future<Output = Result<WorkerResponse, reqwest::Error>>,
+        end: PrefillEnd,
+        prefill_url: &str,
+        correlation: &str,
+    ) -> Result<(Result<WorkerResponse, reqwest::Error>, Option<PrefillEnd>), Response> {
+        tokio::pin!(decode_send);
+        let PrefillEnd { done, guard } = end;
+        let mut prefill_end = Some(done);
+        let mut guard = Some(guard);
+        let decode_result = loop {
+            tokio::select! {
+                done = async { prefill_end.as_mut().unwrap().await }, if prefill_end.is_some() => {
+                    // P's prefill ended: release its load now, not at D's answer.
+                    prefill_end = None;
+                    guard = None;
+                    if let Err(e) = done {
+                        error!(
+                            "ATOM prefill {} request_id={} {} before decode answered",
+                            prefill_url, correlation, e
+                        );
+                        return Err(error::bad_gateway("prefill_error", e));
+                    }
+                }
+                result = &mut decode_send => break result,
+            }
+        };
+        // P already ended (its load was released above).
+        let (Some(prefill_end), Some(guard)) = (prefill_end, guard) else {
+            return Ok((decode_result, None));
+        };
+        let decode_ok = decode_result
+            .as_ref()
+            .is_ok_and(|res| res.status().is_success());
+        if !decode_ok {
+            let end = PrefillEnd {
+                done: prefill_end,
+                guard,
+            };
+            return Ok((decode_result, Some(end)));
+        }
+        let prefill_url = prefill_url.to_string();
+        let correlation = correlation.to_string();
+        tokio::spawn(crate::observability::route_trace::carry(async move {
+            if let Err(e) = prefill_end.await {
+                warn!(
+                    "ATOM prefill {} request_id={} {} after decode answered",
+                    prefill_url, correlation, e
+                );
+            }
+            drop(guard);
+        }));
+        Ok((decode_result, None))
     }
 
     async fn dispatch_atom_chunked_internal(
@@ -1328,7 +1989,7 @@ impl PDRouter {
         let results = tokio::try_join!(
             async {
                 let response = self
-                    .send_worker(p, prefill.clone(), headers)
+                    .send_prefill(p, &placement, headers)
                     .await
                     .map_err(|e| error::bad_gateway("prefill_server_error", e.to_string()))?;
                 if !response.status().is_success() {
@@ -1842,7 +2503,29 @@ impl PDRouter {
         headers: Option<&HeaderMap>,
     ) -> Result<WorkerResponse, reqwest::Error> {
         let policy = self.dispatch(&worker, headers);
-        Self::send(request, worker, policy).await
+        Self::send(request, worker, policy, headers).await
+    }
+
+    /// Sends an ATOM prefill. Under idx2idx the prefill rank follows the decode
+    /// rank, so a failed prefill also releases the decode binding; otherwise
+    /// every retry maps back to the same prefill rank.
+    async fn send_prefill(
+        &self,
+        request: reqwest::RequestBuilder,
+        placement: &ReservedPair,
+        headers: Option<&HeaderMap>,
+    ) -> Result<WorkerResponse, reqwest::Error> {
+        let (prefill, decode) = (&placement.prefill, &placement.decode);
+        let follows_decode = self.atom_pd_rank_mapping_policy == AtomPdRankMappingPolicy::Idx2Idx
+            && prefill.dp_rank().is_some()
+            && prefill.dp_rank() == decode.dp_rank();
+        let response = self.send_worker(request, prefill.clone(), headers).await;
+        if follows_decode && dispatch_failed(response.as_ref().ok().map(WorkerResponse::status)) {
+            self.policy_registry
+                .get_decode_policy()
+                .on_dispatch_failed(headers, decode);
+        }
+        response
     }
 
     /// Runs the dispatch hooks right before the request is sent to `worker`,
@@ -1872,17 +2555,22 @@ impl PDRouter {
         request: reqwest::RequestBuilder,
         worker: Arc<dyn Worker>,
         policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
+        headers: Option<&HeaderMap>,
     ) -> Result<WorkerResponse, reqwest::Error> {
         let mut outcome = WorkerOutcome {
             worker: Some(worker),
             policy,
             status: None,
         };
-        match request.send().await {
-            Ok(inner) => {
-                outcome.status = Some(inner.status());
-                Ok(WorkerResponse { inner, outcome })
+        let response = request.send().await;
+        outcome.status = response.as_ref().ok().map(reqwest::Response::status);
+        if dispatch_failed(outcome.status) {
+            if let Some(worker) = &outcome.worker {
+                outcome.policy.on_dispatch_failed(headers, worker);
             }
+        }
+        match response {
+            Ok(inner) => Ok(WorkerResponse { inner, outcome }),
             Err(error) => {
                 outcome.finish(false);
                 Err(error)
@@ -1899,6 +2587,28 @@ impl PDRouter {
         headers: Option<&HeaderMap>,
         connection_close: bool,
     ) -> Result<reqwest::RequestBuilder, Response> {
+        let (prepared_request, headers) = self
+            .prepare_worker_request(worker, route, json_request, headers)
+            .await?;
+        let mut request = client
+            .post(worker.endpoint_url(route))
+            .headers(headers)
+            .json(&prepared_request);
+        if connection_close {
+            request = request.header("Connection", "close");
+        }
+        Ok(request)
+    }
+
+    /// The worker's prepared body and the resolved headers of a request to
+    /// `worker` on `route`.
+    async fn prepare_worker_request(
+        &self,
+        worker: &dyn Worker,
+        route: &str,
+        json_request: Value,
+        headers: Option<&HeaderMap>,
+    ) -> Result<(Value, HeaderMap), Response> {
         let prepared_request = worker.prepare_request(json_request).await.map_err(|e| {
             error!(
                 worker_url = %worker.url(),
@@ -1926,14 +2636,7 @@ impl PDRouter {
             worker.record_outcome(false);
             error.response(route)
         })?;
-        let mut request = client
-            .post(worker.endpoint_url(route))
-            .headers(headers)
-            .json(&prepared_request);
-        if connection_close {
-            request = request.header("Connection", "close");
-        }
-        Ok(request)
+        Ok((prepared_request, headers))
     }
 
     // Helper to merge logprobs from prefill and decode responses
@@ -2420,6 +3123,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             ..Default::default()
         };
@@ -2548,6 +3252,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             ..Default::default()
         };
@@ -2604,6 +3309,822 @@ mod tests {
         server.abort();
     }
 
+    // --- --atom-pd-concurrent (late-kv concurrent dispatch) ---
+
+    #[test]
+    fn late_kv_helpers() {
+        assert!(body_carries_prompt_ids(
+            &json!({"prompt_token_ids": [1, 2]})
+        ));
+        assert!(!body_carries_prompt_ids(&json!({"prompt_token_ids": []})));
+        assert!(!body_carries_prompt_ids(&json!({"prompt_token_ids": null})));
+        assert!(!body_carries_prompt_ids(&json!({"messages": []})));
+        // Newlines inside strings stay escaped: the terminator is the only raw one.
+        let head = json_line(&json!({"messages": [{"content": "a\nb\r\n"}]})).unwrap();
+        assert_eq!(head.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(*head.last().unwrap(), b'\n');
+        let line = late_kv_line(json!({"remote_dp_rank": 2})).unwrap();
+        let back: Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(back, json!({"kv_transfer_params": {"remote_dp_rank": 2}}));
+        // The 404 fallback's body: line 1's request with line 2's params.
+        let body = relay_body(&json_line(&json!({"model": "m"})).unwrap(), &line).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"model": "m", "kv_transfer_params": {"remote_dp_rank": 2}})
+        );
+    }
+
+    #[test]
+    fn late_kv_line_bytes_match_the_json_macro() {
+        // Moving kv into a one-entry object must not change the wire bytes.
+        let kv = json!({
+            "remote_dp_rank": 2,
+            "remote_engine_id": "p-0",
+            "prompt_token_ids": (0..1000).collect::<Vec<u32>>(),
+            "nested": {"z": [1.5, null, true], "a": "x\ny\"\u{1}"},
+        });
+        let expected = json_line(&json!({ "kv_transfer_params": kv.clone() })).unwrap();
+        assert_eq!(late_kv_line(kv).unwrap(), expected);
+        for kv in [json!(null), json!({}), json!([1, 2]), json!("s")] {
+            let expected = json_line(&json!({ "kv_transfer_params": kv.clone() })).unwrap();
+            assert_eq!(late_kv_line(kv).unwrap(), expected);
+        }
+    }
+
+    #[derive(Default)]
+    struct LateKvState {
+        prefill_bodies: Vec<Value>,
+        prefill_replied: Option<Instant>,
+        head_at: Option<Instant>,
+        late_hits: usize,
+        plain_hits: usize,
+        kv_seen: bool,
+        aborted: bool,
+        plain_bodies: Vec<Value>,
+        decode_headers: Vec<HeaderMap>,
+    }
+    type Shared = Arc<std::sync::Mutex<LateKvState>>;
+
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    /// P mock: answers after `delay_ms` with ATOM-style kv params.
+    async fn prefill_mock(state: Shared, delay_ms: u64, status: StatusCode) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let state = state.clone();
+                async move {
+                    let echo = body["return_token_ids"] == true;
+                    state.lock().unwrap().prefill_bodies.push(body);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    state.lock().unwrap().prefill_replied = Some(Instant::now());
+                    let mut reply = json!({"kv_transfer_params": {
+                        "do_remote_prefill": true, "do_remote_decode": false,
+                        "transfer_id": "xfer-1", "dp_rank": 3}});
+                    if echo {
+                        reply["prompt_token_ids"] = json!([7, 8, 9]);
+                    }
+                    (status, axum::Json(reply))
+                }
+            }),
+        ))
+        .await
+    }
+
+    /// Reads a late-kv body to its end: (line 1, line 2).
+    async fn read_late_body(
+        state: Shared,
+        mut stream: axum::body::BodyDataStream,
+    ) -> (Option<Value>, Option<Value>) {
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                state.lock().unwrap().aborted = true;
+                break;
+            };
+            buf.extend_from_slice(&chunk);
+            if buf.contains(&b'\n') {
+                state
+                    .lock()
+                    .unwrap()
+                    .head_at
+                    .get_or_insert_with(Instant::now);
+            }
+        }
+        let mut lines = buf.split(|b| *b == b'\n').filter(|l| !l.is_empty());
+        let head = lines.next().map(|l| serde_json::from_slice(l).unwrap());
+        let kv: Option<Value> = lines.next().map(|l| serde_json::from_slice(l).unwrap());
+        state.lock().unwrap().kv_seen |= kv.is_some();
+        (head, kv)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum LateRoute {
+        Serve,
+        /// No late-kv route: axum answers 404.
+        Missing,
+        /// Answers at once, then keeps reading the body to see if a kv line follows.
+        Reject(StatusCode),
+    }
+
+    /// D mock: the plain route, and the two-line route unless `Missing`.
+    async fn decode_mock(state: Shared, late: LateRoute) -> String {
+        let s1 = state.clone();
+        let mut app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let state = s1.clone();
+                    async move {
+                        let mut st = state.lock().unwrap();
+                        st.plain_hits += 1;
+                        st.decode_headers.push(headers);
+                        st.plain_bodies.push(body.clone());
+                        axum::Json(json!({"plain": body}))
+                    }
+                },
+            ),
+        );
+        if late != LateRoute::Missing {
+            let s2 = state.clone();
+            app = app.route(
+                ATOM_LATE_KV_PATH,
+                axum::routing::post(move |req: Request| {
+                    let state = s2.clone();
+                    async move {
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.late_hits += 1;
+                            st.decode_headers.push(req.headers().clone());
+                        }
+                        let read = read_late_body(state, req.into_body().into_data_stream());
+                        if let LateRoute::Reject(status) = late {
+                            tokio::spawn(read);
+                            let error = json!({"error": {"message": "rejected"}});
+                            return (status, axum::Json(error)).into_response();
+                        }
+                        let (Some(head), Some(kv)) = read.await else {
+                            return (StatusCode::BAD_REQUEST, axum::Json(json!({})))
+                                .into_response();
+                        };
+                        if head["stream"] == true {
+                            let sse = format!("data: {}\n\ndata: [DONE]\n\n", json!({"late": kv}));
+                            return ([(CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                        }
+                        axum::Json(json!({"head": head, "late": kv})).into_response()
+                    }
+                }),
+            );
+        }
+        serve(app).await
+    }
+
+    fn atom_test_router(prefill_url: &str, concurrent: bool) -> PDRouter {
+        let mut router = create_test_pd_router();
+        let mut info = AtomPrefillInfo::default();
+        info.tp_sizes.insert(prefill_url.to_string(), 1);
+        let a = Arc::new(AtomAdapter::new(Arc::new(info)));
+        router.backend = BackendType::Atom;
+        router.adapter = a.clone();
+        router.atom_adapter = Some(a);
+        router.atom_pd_concurrent = concurrent;
+        router
+    }
+
+    #[derive(Default)]
+    struct LateKvRun {
+        media_count: usize,
+        is_stream: bool,
+        headers: Option<HeaderMap>,
+        decode_api_key: Option<&'static str>,
+    }
+
+    struct LateKvResult {
+        status: StatusCode,
+        out: Value,
+        elapsed: Duration,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+    }
+
+    impl LateKvResult {
+        /// Both load reservations, P's prefill tokens included, were released.
+        fn assert_released(&self) {
+            assert_eq!(self.prefill.load(), 0);
+            assert_eq!(self.prefill.prefill_tokens(), 0);
+            assert_eq!(self.decode.load(), 0);
+        }
+    }
+
+    async fn run_atom_pd(
+        router: &PDRouter,
+        prefill_url: &str,
+        decode_url: &str,
+        body: Value,
+        run: LateKvRun,
+    ) -> LateKvResult {
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(prefill_url)
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: None,
+                })
+                .build(),
+        );
+        let mut decode = BasicWorkerBuilder::new(decode_url).worker_type(WorkerType::Decode);
+        if let Some(key) = run.decode_api_key {
+            decode = decode.api_key(key);
+        }
+        let decode: Arc<dyn Worker> = Arc::new(decode.build());
+        let ctx = router
+            .adapter
+            .prepare_pair(prefill.as_ref(), decode.as_ref())
+            .unwrap();
+        let mut prefill_body = body.clone();
+        let mut decode_body = body;
+        router
+            .adapter
+            .inject_prefill_fields(&mut prefill_body, &ctx)
+            .unwrap();
+        router
+            .adapter
+            .inject_decode_fields(&mut decode_body, &ctx)
+            .unwrap();
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill: prefill.clone(),
+                    decode: decode.clone(),
+                    prefill_policy: "round_robin",
+                    decode_policy: "round_robin",
+                    prefill_tokens: 5,
+                },
+                None,
+            )
+            .unwrap();
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: run.is_stream,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: run.media_count,
+            model_id: None,
+            headers: None,
+        };
+        let started = Instant::now();
+        let response = router
+            .dispatch_atom_relay_internal(
+                run.headers.as_ref(),
+                prefill_body,
+                decode_body,
+                context,
+                placement,
+                ctx,
+                started,
+                None,
+            )
+            .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let out = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        LateKvResult {
+            status,
+            out,
+            elapsed: started.elapsed(),
+            prefill,
+            decode,
+        }
+    }
+
+    #[tokio::test]
+    async fn late_kv_dispatches_decode_before_prefill_answers() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 150, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        // A client-sent kv_transfer_params never reaches D's request line.
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "x\ny"}],
+                          "prompt_token_ids": [1, 2, 3], "max_tokens": 9,
+                          "kv_transfer_params": {"stale": true}});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        r.assert_released();
+        let out = &r.out;
+        let st = state.lock().unwrap();
+        // D had the full request while P was still working.
+        assert!(st.head_at.unwrap() < st.prefill_replied.unwrap());
+        assert_eq!((st.late_hits, st.plain_hits), (1, 0));
+        // The ids ride in D's own body: P is told not to echo them.
+        assert_eq!(st.prefill_bodies[0]["return_token_ids"], false);
+        assert_eq!(st.prefill_bodies[0]["max_tokens"], 1);
+        assert_eq!(out["head"]["prompt_token_ids"], json!([1, 2, 3]));
+        assert_eq!(out["head"]["max_tokens"], 9);
+        assert!(out["head"].get("kv_transfer_params").is_none());
+        let kv = &out["late"]["kv_transfer_params"];
+        assert_eq!(kv["remote_dp_rank"], 3);
+        assert_eq!(kv["remote_tp_size"], 1);
+        assert_eq!(kv["remote_dp_size"], 1);
+        assert_eq!(kv["transfer_id"], "xfer-1");
+        assert!(kv.get("prompt_token_ids").is_none());
+    }
+
+    #[tokio::test]
+    async fn late_kv_without_client_ids_keeps_the_echo() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        assert_eq!(
+            state.lock().unwrap().prefill_bodies[0]["return_token_ids"],
+            true
+        );
+        assert_eq!(
+            r.out["late"]["kv_transfer_params"]["prompt_token_ids"],
+            json!([7, 8, 9])
+        );
+    }
+
+    #[tokio::test]
+    async fn late_kv_media_request_keeps_the_echo_with_client_ids() {
+        // P may expand image placeholders into ids that differ from the
+        // client's, so D must get P's ids to check the client's against.
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": [
+                              {"type": "image_url", "image_url": {"url": "data:,"}}]}],
+                          "prompt_token_ids": [1, 2, 3]});
+        let run = LateKvRun {
+            media_count: 1,
+            ..Default::default()
+        };
+        let r = run_atom_pd(&router, &p, &d, body, run).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        let st = state.lock().unwrap();
+        assert_eq!((st.late_hits, st.plain_hits), (1, 0));
+        assert_eq!(st.prefill_bodies[0]["return_token_ids"], true);
+        assert_eq!(r.out["head"]["prompt_token_ids"], json!([1, 2, 3]));
+        assert_eq!(
+            r.out["late"]["kv_transfer_params"]["prompt_token_ids"],
+            json!([7, 8, 9])
+        );
+    }
+
+    #[tokio::test]
+    async fn late_kv_streaming_request() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 20, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [1], "stream": true});
+        let run = LateKvRun {
+            is_stream: true,
+            ..Default::default()
+        };
+        let r = run_atom_pd(&router, &p, &d, body, run).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        let text = r.out.as_str().unwrap();
+        assert!(text.contains("\"transfer_id\":\"xfer-1\""), "{text}");
+        assert!(text.contains("data: [DONE]"), "{text}");
+        r.assert_released();
+        assert_eq!(state.lock().unwrap().late_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn late_kv_prefill_failure_aborts_decode() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 30, StatusCode::SERVICE_UNAVAILABLE).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [1]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        r.assert_released();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = state.lock().unwrap();
+        assert_eq!(st.late_hits, 1);
+        assert!(!st.kv_seen, "D must never receive kv for a failed prefill");
+        // D sees a cut body (a disconnect), not a clean end after line 1.
+        assert!(st.aborted);
+        assert_eq!(st.plain_hits, 0);
+    }
+
+    #[tokio::test]
+    async fn late_kv_early_decode_error_cancels_prefill() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 800, StatusCode::OK).await;
+        let d = decode_mock(
+            state.clone(),
+            LateRoute::Reject(StatusCode::UNPROCESSABLE_ENTITY),
+        )
+        .await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [1]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        // D's error comes back without waiting for P.
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.out);
+        assert!(r.elapsed < Duration::from_millis(500), "{:?}", r.elapsed);
+        r.assert_released();
+        // The canceled P is not a worker failure.
+        assert_eq!(r.prefill.circuit_breaker().total_failures(), 0);
+        // Past P's delay: neither a kv line nor the serial fallback was sent.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let st = state.lock().unwrap();
+        assert_eq!(st.prefill_bodies.len(), 1);
+        assert_eq!((st.late_hits, st.plain_hits), (1, 0));
+        assert!(!st.kv_seen);
+    }
+
+    #[tokio::test]
+    async fn late_kv_falls_back_to_relay_when_decode_lacks_route() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 20, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Missing).await;
+        let router = atom_test_router(&p, true);
+        let decode_policy = Arc::new(CompletionPolicy::default());
+        router
+            .policy_registry
+            .set_decode_policy(decode_policy.clone());
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [4, 5]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        r.assert_released();
+        // One dispatch, completed once by the relay; the 404 is no D failure.
+        assert_eq!(*decode_policy.0.lock().unwrap(), vec![true]);
+        assert_eq!(r.decode.circuit_breaker().total_failures(), 0);
+        let st = state.lock().unwrap();
+        assert_eq!(st.plain_hits, 1);
+        let sent = &st.plain_bodies[0];
+        assert_eq!(sent["prompt_token_ids"], json!([4, 5]));
+        assert_eq!(sent["kv_transfer_params"]["remote_dp_rank"], 3);
+        assert_eq!(sent["kv_transfer_params"]["transfer_id"], "xfer-1");
+    }
+
+    /// An early-handoff P mock: answers NDJSON at once with the handoff on
+    /// line 1, and reports the prefill's end (`ok`) on line 2 after `done_ms`.
+    async fn early_prefill_mock(state: Shared, done_ms: u64, ok: bool) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let state = state.clone();
+                async move {
+                    state.lock().unwrap().prefill_bodies.push(body);
+                    let (tx, rx) =
+                        tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
+                    let handoff = json!({"kv_transfer_params": {
+                        "do_remote_prefill": true, "do_remote_decode": false,
+                        "chunked_transfer": true, "transfer_id": "xfer-1", "dp_rank": 3}});
+                    let _ = tx.try_send(Ok(bytes::Bytes::from(format!("{handoff}\n"))));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(done_ms)).await;
+                        state.lock().unwrap().prefill_replied = Some(Instant::now());
+                        let done = json!({"atom_pd_prefill_done": {"ok": ok}});
+                        let _ = tx.send(Ok(bytes::Bytes::from(format!("{done}\n")))).await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    Response::builder()
+                        .header(CONTENT_TYPE, "application/x-ndjson")
+                        .header(ATOM_EARLY_HANDOFF_HEADER, "1")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn late_kv_with_early_handoff_holds_prefill_load_until_line_two() {
+        let state: Shared = Default::default();
+        let p = early_prefill_mock(state.clone(), 400, true).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [1, 2]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        // D got P's line 1 as its kv line and answered while P still prefills.
+        let kv = &r.out["late"]["kv_transfer_params"];
+        assert_eq!(kv["transfer_id"], "xfer-1");
+        assert_eq!(kv["remote_dp_rank"], 3);
+        assert_eq!(kv["chunked_transfer"], true);
+        assert!(state.lock().unwrap().prefill_replied.is_none());
+        // P stays charged until its line 2.
+        assert_eq!(r.prefill.load(), 1);
+        assert_eq!(r.decode.load(), 0);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(state.lock().unwrap().prefill_replied.is_some());
+        r.assert_released();
+        assert_eq!(r.prefill.circuit_breaker().total_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn late_kv_fallback_keeps_an_early_prefill_running() {
+        let state: Shared = Default::default();
+        let p = early_prefill_mock(state.clone(), 400, true).await;
+        let d = decode_mock(state.clone(), LateRoute::Missing).await;
+        let router = atom_test_router(&p, true);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [4, 5]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        {
+            let st = state.lock().unwrap();
+            // D's 404 did not hang up on P: the relay resent with P's handoff.
+            assert_eq!(st.plain_hits, 1);
+            let sent = &st.plain_bodies[0]["kv_transfer_params"];
+            assert_eq!(sent["transfer_id"], "xfer-1");
+            assert_eq!(sent["remote_dp_rank"], 3);
+            assert!(st.prefill_replied.is_none());
+        }
+        assert_eq!(r.prefill.load(), 1);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        r.assert_released();
+        assert_eq!(r.prefill.circuit_breaker().total_failures(), 0);
+        assert_eq!(r.decode.circuit_breaker().total_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn early_handoff_line_one_failure_is_recorded_as_a_prefill_failure() {
+        // P answers 200 with the early-handoff header, then line 1 is malformed,
+        // the body ends before any line, or the body fails: a 502, and one
+        // failure (not a cancellation) in P's circuit breaker.
+        for case in ["malformed", "eof", "cut"] {
+            let p = serve(axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move || async move {
+                    let (tx, rx) =
+                        tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
+                    match case {
+                        "malformed" => {
+                            let _ = tx.try_send(Ok(bytes::Bytes::from_static(b"not json\n")));
+                        }
+                        "cut" => {
+                            let _ = tx.try_send(Err(std::io::Error::other("cut")));
+                        }
+                        _ => {}
+                    }
+                    drop(tx);
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    Response::builder()
+                        .header(CONTENT_TYPE, "application/x-ndjson")
+                        .header(ATOM_EARLY_HANDOFF_HEADER, "1")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            ))
+            .await;
+            let router = atom_test_router(&p, false);
+            let prefill = early_test_worker(
+                &p,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            );
+            let decode = early_test_worker("http://decode.invalid", WorkerType::Decode);
+            let ctx = router
+                .adapter
+                .prepare_pair(prefill.as_ref(), decode.as_ref())
+                .unwrap();
+            let post = router
+                .client
+                .post(format!("{p}/v1/chat/completions"))
+                .json(&json!({}));
+            let guard = WorkerLoadGuard::new(prefill.clone(), None);
+            let placement = ReservedPair {
+                prefill: prefill.clone(),
+                decode: decode.clone(),
+                load: parking_lot::Mutex::new(None),
+                canceled: tokio::sync::watch::channel(false).0,
+            };
+            let result = router
+                .atom_prefill_kv(post, &placement, guard, None, &ctx, "req-1")
+                .await;
+            let response = match result {
+                Ok(_) => panic!("{case}: a broken line 1 must fail the prefill"),
+                Err(response) => response,
+            };
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{case}");
+            assert_eq!(prefill.circuit_breaker().total_failures(), 1, "{case}");
+            assert_eq!(prefill.circuit_breaker().total_successes(), 0, "{case}");
+            assert_eq!(prefill.load(), 0, "{case}");
+        }
+    }
+
+    /// An early-handoff P whose body reports `ok` on line 2 after `done_ms`,
+    /// then (`cut`) fails instead of ending cleanly.
+    async fn early_prefill_body_mock(done_ms: u64, cut: bool) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+                let _ = tx.try_send(Ok(bytes::Bytes::from_static(b"{\"handoff\":1}\n")));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(done_ms)).await;
+                    let done = json!({"atom_pd_prefill_done": {"ok": true}});
+                    let _ = tx.send(Ok(bytes::Bytes::from(format!("{done}\n")))).await;
+                    if cut {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = tx.send(Err(std::io::Error::other("cut"))).await;
+                    }
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                Response::builder()
+                    .header(CONTENT_TYPE, "application/x-ndjson")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        ))
+        .await
+    }
+
+    /// A D that sends its headers only after `delay_ms`.
+    async fn slow_decode_mock(delay_ms: u64) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                axum::Json(json!({"decoded": true}))
+            }),
+        ))
+        .await
+    }
+
+    fn early_test_worker(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .build(),
+        )
+    }
+
+    /// Posts to the early-handoff P mock and reads its line 1: what is left
+    /// is the wait for line 2 and P's load guard.
+    async fn early_prefill_end(p_url: &str, prefill: &Arc<dyn Worker>) -> PrefillEnd {
+        let policy: Arc<dyn crate::policies::LoadBalancingPolicy> =
+            Arc::new(CompletionPolicy::default());
+        let request = Client::new()
+            .post(format!("{p_url}/v1/chat/completions"))
+            .json(&json!({}));
+        let guard = WorkerLoadGuard::new(prefill.clone(), None);
+        let response = PDRouter::send(request, prefill.clone(), policy, None)
+            .await
+            .unwrap();
+        let mut lines = response.into_lines();
+        assert!(lines.next_json_line().await.unwrap().is_some());
+        PrefillEnd {
+            done: Box::pin(lines.prefill_done()),
+            guard,
+        }
+    }
+
+    fn slow_decode_send(
+        d_url: &str,
+        decode: &Arc<dyn Worker>,
+    ) -> impl std::future::Future<Output = Result<WorkerResponse, reqwest::Error>> {
+        let policy: Arc<dyn crate::policies::LoadBalancingPolicy> =
+            Arc::new(CompletionPolicy::default());
+        let request = Client::new()
+            .post(format!("{d_url}/v1/chat/completions"))
+            .json(&json!({}));
+        PDRouter::send(request, decode.clone(), policy, None)
+    }
+
+    #[tokio::test]
+    async fn early_prefill_body_failing_after_its_done_line_is_a_prefill_error() {
+        // P reports ok, then its body fails, all before D's headers: that is
+        // a failed prefill (502 prefill_error), not a success to wait D out.
+        let p_url = early_prefill_body_mock(30, true).await;
+        let d_url = slow_decode_mock(1500).await;
+        let prefill = early_test_worker(
+            &p_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = early_test_worker(&d_url, WorkerType::Decode);
+        let end = early_prefill_end(&p_url, &prefill).await;
+        let started = Instant::now();
+        let result = PDRouter::send_decode_during_early_prefill(
+            slow_decode_send(&d_url, &decode),
+            end,
+            &p_url,
+            "rid",
+        )
+        .await;
+        let Err(response) = result else {
+            panic!("a P body that fails after its done line must answer 502");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("prefill_error"));
+        assert_eq!(prefill.load(), 0);
+        assert_eq!(prefill.circuit_breaker().total_failures(), 1);
+    }
+
+    #[tokio::test]
+    async fn early_prefill_success_releases_its_load_before_decode_answers() {
+        // P completes successfully long before D's headers: P's load guard
+        // goes at P's end, not at D's answer.
+        let p_url = early_prefill_body_mock(30, false).await;
+        let d_url = slow_decode_mock(600).await;
+        let prefill = early_test_worker(
+            &p_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = early_test_worker(&d_url, WorkerType::Decode);
+        let end = early_prefill_end(&p_url, &prefill).await;
+        assert_eq!(prefill.load(), 1);
+        let (result, load_while_d_runs) = tokio::join!(
+            PDRouter::send_decode_during_early_prefill(
+                slow_decode_send(&d_url, &decode),
+                end,
+                &p_url,
+                "rid",
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                prefill.load()
+            }
+        );
+        assert_eq!(load_while_d_runs, 0, "P stayed charged until D answered");
+        let Ok((Ok(response), None)) = result else {
+            panic!("D's answer must come back with P's end already consumed");
+        };
+        assert!(response.status().is_success());
+        assert_eq!(prefill.circuit_breaker().total_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn late_kv_forwards_headers_and_worker_key() {
+        for late in [LateRoute::Serve, LateRoute::Missing] {
+            let state: Shared = Default::default();
+            let p = prefill_mock(state.clone(), 10, StatusCode::OK).await;
+            let d = decode_mock(state.clone(), late).await;
+            let router = atom_test_router(&p, true);
+            let mut headers = HeaderMap::new();
+            headers.insert("x-request-id", HeaderValue::from_static("rid-7"));
+            headers.insert("authorization", HeaderValue::from_static("Bearer client"));
+            let run = LateKvRun {
+                headers: Some(headers),
+                decode_api_key: Some("dkey"),
+                ..Default::default()
+            };
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let r = run_atom_pd(&router, &p, &d, body, run).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+            let st = state.lock().unwrap();
+            // The late request (Serve) or the fallback relay (Missing).
+            assert_eq!(st.decode_headers.len(), 1);
+            let sent = &st.decode_headers[0];
+            assert_eq!(sent["authorization"], "Bearer dkey");
+            assert_eq!(sent["x-request-id"], "rid-7");
+        }
+    }
+
+    #[tokio::test]
+    async fn late_kv_off_keeps_the_serial_relay() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 20, StatusCode::OK).await;
+        let d = decode_mock(state.clone(), LateRoute::Serve).await;
+        let router = atom_test_router(&p, false);
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                          "prompt_token_ids": [4, 5]});
+        let r = run_atom_pd(&router, &p, &d, body, LateKvRun::default()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.out);
+        let st = state.lock().unwrap();
+        assert_eq!((st.late_hits, st.plain_hits), (0, 1));
+        // Unchanged default: P is asked to echo and the router carries the ids.
+        assert_eq!(st.prefill_bodies[0]["return_token_ids"], true);
+        assert_eq!(
+            st.plain_bodies[0]["kv_transfer_params"]["prompt_token_ids"],
+            json!([7, 8, 9])
+        );
+    }
+
     pub(super) fn create_test_pd_router() -> PDRouter {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
@@ -2627,6 +4148,7 @@ mod tests {
             policies,
             adapter,
             atom_adapter: None,
+            atom_pd_concurrent: false,
         }
     }
 
@@ -2790,7 +4312,8 @@ mod tests {
 
         // The session stays pinned to prefill rank 2; idx2idx runs it on the decode rank.
         for decode_rank in [5, 5, 2] {
-            assert_eq!(prefill_policy.select_worker(&prefill, &info).await, Some(0));
+            let (selected, _) = prefill_policy.select_with_decision(&prefill, &info).await;
+            assert_eq!(selected, Some(0));
             let decode =
                 create_test_dp_worker("http://decode", decode_rank, 8, WorkerType::Decode, true);
             let pair = router
@@ -2824,6 +4347,121 @@ mod tests {
             changes(),
             [r#"mesh_session_worker_change_total{pool="prefill",reason="rank_mapping"} 1"#]
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_a_transport_error_releases_the_session_binding() {
+        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let router = create_test_pd_router();
+        let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+        router
+            .policy_registry
+            .set_decode_policy(decode_policy.clone());
+        let decode: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|rank| create_test_dp_worker("http://decode", rank, 2, WorkerType::Decode, true))
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        let (selected, _) = decode_policy.select_with_decision(&decode, &info).await;
+        assert_eq!(selected, Some(0));
+        let result = router
+            .send_worker(
+                router.client.get(&closed),
+                decode[0].clone(),
+                Some(&headers),
+            )
+            .await;
+        assert!(result.is_err());
+        let (selected, decision) = decode_policy.select_with_decision(&decode, &info).await;
+        assert_eq!((selected, decision.branch), (Some(1), "rebind"));
+    }
+
+    #[tokio::test]
+    async fn test_idx2idx_prefill_failure_releases_the_decode_binding() {
+        use crate::policies::{DpStickyPolicy, LoadBalancingPolicy, SelectWorkerInfo};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let failing = || async { (StatusCode::SERVICE_UNAVAILABLE, "{}") };
+            axum::serve(listener, axum::Router::new().fallback(failing))
+                .await
+                .unwrap();
+        });
+        let decode: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|rank| create_test_dp_worker("http://decode", rank, 2, WorkerType::Decode, true))
+            .collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("session-1"));
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+
+        for (mapping, released) in [
+            (AtomPdRankMappingPolicy::Idx2Idx, true),
+            (AtomPdRankMappingPolicy::None, false),
+        ] {
+            let mut router = create_test_pd_router();
+            router.backend = BackendType::Atom;
+            router.atom_pd_rank_mapping_policy = mapping;
+            let decode_policy: Arc<dyn LoadBalancingPolicy> = Arc::new(DpStickyPolicy::new());
+            router
+                .policy_registry
+                .set_decode_policy(decode_policy.clone());
+            let (selected, _) = decode_policy.select_with_decision(&decode, &info).await;
+            assert_eq!(selected, Some(0));
+
+            // The prefill runs on decode's rank 0 and fails.
+            let prefill = create_test_dp_worker(
+                "http://prefill",
+                0,
+                2,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            );
+            let pair = router
+                .reserve_pair(
+                    PlacementPlan::Pair {
+                        prefill,
+                        decode: decode[0].clone(),
+                        prefill_policy: "round_robin",
+                        decode_policy: "dp_sticky",
+                        prefill_tokens: 0,
+                    },
+                    Some(&headers),
+                )
+                .unwrap();
+            let response = router
+                .send_prefill(router.client.get(&url), &pair, Some(&headers))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            drop(response);
+
+            let (selected, decision) = decode_policy.select_with_decision(&decode, &info).await;
+            let expected = if released {
+                (Some(1), "rebind")
+            } else {
+                (Some(0), "hit")
+            };
+            assert_eq!((selected, decision.branch), expected, "{mapping:?}");
+        }
         server.abort();
     }
 

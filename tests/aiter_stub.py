@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Import ATOM modules without a GPU AITER build: `stubbed_aiter` for engine
 modules that bind a few `aiter.dist` names, `atom_under_stubs` /
 `atom_without_aiter` for model code that needs AITER's enums and Triton."""
@@ -14,6 +16,17 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
+
+
+def importable(name: str) -> bool:
+    """True if the package imports here, which `importlib.util.find_spec`
+    does not tell: a package can be found and still fail to import (a
+    package directory without its build)."""
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        return False
+    return True
 
 
 @contextmanager
@@ -46,13 +59,45 @@ def stubbed_aiter(*extra: str):
     re-imported the module, got a different class, and raised
     ``PicklingError``.
 
-    A stand-in another test module left in ``sys.modules`` -- no file, no
-    ``__getattr__`` -- holds only what that module needed: ``test_pd_pp``
-    leaves ``aiter.dist.parallel_state`` with two functions, for connectors
-    that look them up at call time. It is kept, and for the duration also
-    serves every other name, as the stubs here do; a ``from ... import`` of
-    one it lacks raised ImportError at collection otherwise.
+    A stand-in a test put in ``sys.modules`` itself -- no file, no
+    ``__getattr__`` -- holds only what that test needed (an
+    ``aiter.dist.parallel_state`` with the two functions a connector looks
+    up at call time). It is kept, and for the duration also serves every
+    other name, as the stubs here do; a ``from ... import`` of one it lacks
+    raised ImportError otherwise.
+
+    AITER names `atom.quant_spec` resolves lazily and keeps are put back as
+    they were too (`_lazy_aiter_names_kept`).
     """
+    with _lazy_aiter_names_kept(), _aiter_modules_stubbed(extra):
+        yield
+
+
+@contextmanager
+def _lazy_aiter_names_kept():
+    """Put `atom.quant_spec`'s lazily resolved AITER names back as they were.
+
+    `_LazyAiterAttr` keeps what its first read resolved for the life of the
+    process, so a first read under a stand-in -- `QuantType.No` while a test's
+    fake `aiter` is installed -- would serve the stand-in's object to every
+    later test, and a test that needs the real one would pass or fail by
+    whichever file ran first in its process.
+    """
+    quant_spec = importlib.import_module("atom.quant_spec")
+    resolved = {
+        lazy: lazy._value
+        for lazy in vars(quant_spec).values()
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
+    }
+    try:
+        yield
+    finally:
+        for lazy, value in resolved.items():
+            lazy._value = value
+
+
+@contextmanager
+def _aiter_modules_stubbed(extra: tuple[str, ...]):
     before = set(sys.modules)
     installed = []
     served = []
@@ -284,7 +329,8 @@ def stubbed_external_kernel_modules():
 @contextmanager
 def atom_under_stubs():
     """`importlib.import_module` against the stand-ins. ATOM modules first
-    imported here are dropped again afterwards, so no later test sees them."""
+    imported here are dropped again afterwards, and `atom.quant_spec`'s lazy
+    AITER names put back, so no later test sees them."""
     existing_atom_modules = {
         name: module
         for name, module in sys.modules.items()
@@ -293,7 +339,7 @@ def atom_under_stubs():
     # A package imported before keeps what it picks up meanwhile (a lazily
     # cached export, a submodule attribute) unless its namespace is put back.
     namespaces = {name: dict(vars(m)) for name, m in existing_atom_modules.items()}
-    with stubbed_external_kernel_modules():
+    with _lazy_aiter_names_kept(), stubbed_external_kernel_modules():
         try:
             yield importlib.import_module
         finally:

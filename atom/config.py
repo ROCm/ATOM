@@ -89,6 +89,9 @@ class KVCacheTensor:
     replay_buf_k: torch.Tensor = None
     replay_buf_u: torch.Tensor = None
     replay_buf_g: torch.Tensor = None
+    # Flush scratch is local to this layer's pool, not transferred with state.
+    replay_flush_arrivals: torch.Tensor = None
+    replay_flush_wait: str | None = None
     # True when the tensors above are a hybrid's PER-REQUEST state (GDN/KDA
     # recurrent state) rather than paged KV. Only the GDN and KDA linear-attn
     # forwards set it (`gdn_attn.py`, `kimi_mla_gdn_attn.py`, and the rtpllm/
@@ -1102,8 +1105,9 @@ class ParallelConfig:
     apart leaves the request socket with a single writer thread, so admitting a
     request needs no synchronization. Populated by launch_engine_core."""
     pp_kv_status_addr: str = ""
-    """ZMQ endpoint where the head receives KV offload status from downstream
-    PP stages. All downstream stages PUSH; the head PULLs."""
+    """ZMQ endpoint where the head receives KV offload status: downstream stages'
+    polls and, where stages push, every stage's load terminals. Senders PUSH;
+    the head PULLs."""
     data_parallel_master_port: int = 29500
     """Port of the data parallel master."""
 
@@ -1495,11 +1499,6 @@ class SpeculativeConfig:
         form is converted to a length and everything downstream reads only
         ``synthetic_acceptance_rates``.
         """
-        # Local import: the schedule lives next to the kernel that consumes it,
-        # and that module pulls in triton, which has no business loading just
-        # because someone imported a config.
-        from atom.model_ops.rejection_sampler import acceptance_length_to_rates
-
         if (
             self.synthetic_acceptance_length is not None
             and self.synthetic_acceptance_rate is not None
@@ -1511,6 +1510,9 @@ class SpeculativeConfig:
         length = self.synthetic_acceptance_length
         if self.synthetic_acceptance_rate is None and length is None:
             return
+        # Below the return: the rejection sampler pulls in triton, which a config
+        # without forced acceptance has no business loading.
+        from atom.model_ops.rejection_sampler import acceptance_length_to_rates
 
         n = self.num_speculative_tokens
         if not n:
@@ -2234,20 +2236,20 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
-def _resolve_mono_poll_sleep_units(kv_copies: bool) -> None:
-    """The Mono mailbox retry spacing of this deployment, fixed before this
-    process or the workers it spawns import ``atom.mono.polling`` (which reads
-    it once; only the variable's vocabulary, ``polling_env``, is imported
-    here): ``COPY_SAFE`` where a KV transfer or offload connector copies beside
-    the Mono kernels (``kv_copies``) and ATOM_MONO_POLL_SLEEP_UNITS is unset,
-    else as set or ``DEFAULT``. A bad value is rejected; one below
-    ``COPY_SAFE`` beside such copies is warned about once."""
+def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
+    """The Mono mailbox retry spacing a model runner of this deployment sets
+    before it imports ``atom.mono.polling`` (which reads it once; only the
+    variable's vocabulary, ``polling_env``, is imported here):
+    ``COPY_SAFE`` where a KV transfer or offload connector copies beside the
+    Mono kernels (``kv_copies``) and ATOM_MONO_POLL_SLEEP_UNITS is unset;
+    None: the variable as the runner inherits it (as set, or ``DEFAULT``). A
+    bad value is rejected; one below ``COPY_SAFE`` beside such copies is
+    warned about once."""
     units = polling_env.units(os.environ.get(polling_env.ENV))
     if not kv_copies:
-        return
+        return None
     if not os.environ.get(polling_env.ENV, "").strip():
-        os.environ[polling_env.ENV] = str(polling_env.COPY_SAFE)
-        return
+        return polling_env.COPY_SAFE
     if units < polling_env.COPY_SAFE:
         logger.warning(
             "%s=%d beside a KV transfer or offload connector: Mono mailbox "
@@ -2258,6 +2260,7 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> None:
             polling_env.COPY_SAFE,
             polling_env.COPY_SAFE,
         )
+    return None
 
 
 @dataclass
@@ -2307,7 +2310,9 @@ class Config:
     scheduler_delay_factor: float = 0.0
     # Prefill admission (`--prefill-admit-policy`): "interval" keeps
     # ATOM_PREFILL_DECODE_INTERVAL and the coalescer; "adaptive" replaces both
-    # with the rent-or-buy rule in prefill_delayer.py.
+    # with the rent-or-buy rule in prefill_delayer.py. With a positive interval
+    # or "adaptive", ATOM_PREFILL_INITIAL_RAMP=1 releases full chunks ahead of
+    # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
     max_model_len: int | None = None
@@ -2350,6 +2355,10 @@ class Config:
     num_kvcache_blocks: int = -1
     # A MoRIIO producer's state transfer slots, sized by the runner.
     state_transfer_slots: int = field(default=0, init=False)
+    # The Mono mailbox retry spacing a model runner's entrypoint sets before
+    # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
+    # as the runner inherits it.
+    mono_poll_sleep_units: int | None = field(default=None, init=False)
     kv_cache_dtype: str = "bf16"
     index_cache_dtype: str | None = None
     # FP4 physical layout, resolved before config is sent to scheduler/workers.
@@ -2417,6 +2426,11 @@ class Config:
     # default must stay in sync with engine_core_mgr.DP_LB_DEFAULT (config.py
     # cannot import it without a cycle: engine_core_mgr imports Config).
     dp_load_balance: str = "least_requests"
+    # `share_cache` only: place by the lockstep step time a request adds
+    # (`LockstepCostPlacement`) on an aggregated engine loading a Mooncake
+    # Store, instead of the backlog rule. Off by default; its costs were fitted
+    # on DeepSeek-V4.1-Flash DEP8.
+    dp_share_cache_lockstep: bool = False
     # MoE expert-parallel layout policy. When True, MoE EP computes ranks in the
     # flattened DP x TP device space (and shared-expert fusion is disabled,
     # because the fused shared expert assumes the per-DP MoE layout). The vLLM
@@ -2472,6 +2486,8 @@ class Config:
 
     # Intra-GPU prefill/decode disaggregation
     enable_rapidserve: bool = False
+    # Serve the vision encoder alone, without an engine core (`encoder_only.py`)
+    encoder_only: bool = False
     # ZMQ IPC address: decode PUSH → prefill PULL (BlockAssignment messages)
     disagg_d2p_addr: str = ""
     # ZMQ IPC address: prefill PUSH → decode PULL (PrefillDone messages)
@@ -3003,7 +3019,9 @@ class Config:
             validate_multi_config(self.kv_transfer_config)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
-        _resolve_mono_poll_sleep_units(bool(self.kv_transfer_config))
+        self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
+            bool(self.kv_transfer_config)
+        )
         if self.sequence_parallel_size > 1:
             self._init_sequence_parallel()
         # transformers 5+ exposes rope_parameters; <5 often only rope_scaling + rope_theta.
@@ -4053,6 +4071,16 @@ def local_device_index(config: Config, rank: int) -> int:
     ) * config.pipeline_parallel_size + pc.pipeline_parallel_rank
     stage_span = config.tp_world_size * config.pcp_group_size
     return engine_index * stage_span + rank - config.tp_rank_start
+
+
+def quick_reduce_int4(config: Config) -> bool:
+    """Whether a model runner of ``config`` quantizes AITER's quick
+    all-reduce to INT4: a Llama model in bf16 or fp16."""
+    model_type = get_hf_text_config(config.hf_config).model_type
+    return model_type == "llama" and config.torch_dtype in (
+        torch.bfloat16,
+        torch.float16,
+    )
 
 
 _current_atom_config: Config | None = None

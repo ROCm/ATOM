@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Build a rank's model, in the steps ModelRunner takes: the process state
 building needs (``init_model_env``), the model (``get_model``, with
 ``build_model`` and ``load_weights`` for its loader) and the drafter
@@ -14,7 +15,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
-from aiter.dist.utils import get_distributed_init_method
+from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 from torch import nn
 
 from atom.config import Config, local_device_index, set_current_atom_config
@@ -78,8 +79,6 @@ def init_model_env(
     )
 
     torch.cuda.set_device(device)
-    os.environ["MASTER_ADDR"] = config.master_addr
-    os.environ["MASTER_PORT"] = str(config.port)
     distributed_init_method = get_distributed_init_method(
         config.parallel_config.data_parallel_master_ip,
         config.parallel_config.data_parallel_base_port,
@@ -94,9 +93,14 @@ def init_model_env(
         config.parallel_config._managed_distributed_store
         and not torch.distributed.is_initialized()
     ):
-        # Preserve AITER's environment setup when preinitializing its group.
-        visible = config.tp_size_local if config.is_multinode_tp else world_size
-        os.environ.setdefault("HIP_VISIBLE_DEVICES", ",".join(map(str, range(visible))))
+        # Preserve AITER's environment setup when preinitializing its group:
+        # init_distributed_environment, which this bypasses, sets the device
+        # list through update_environment_variables when it is unset.
+        if "HIP_VISIBLE_DEVICES" not in os.environ:
+            visible = config.tp_size_local if config.is_multinode_tp else world_size
+            update_environment_variables(
+                {"HIP_VISIBLE_DEVICES": ",".join(map(str, range(visible)))}
+            )
         store = managed_store_client(config)
         torch.distributed.init_process_group(
             backend="nccl", store=store, rank=global_rank, world_size=world_size
@@ -113,7 +117,7 @@ def init_model_env(
         local_rank=local_device_rank,
         data_parallel_size=dp_size,
         prefill_context_model_parallel_size=config.pcp_group_size,
-        decode_context_parallel_size=getattr(config, "decode_context_parallel_size", 1),
+        decode_context_parallel_size=config.decode_context_parallel_size,
         disable_custom_all_reduce=config.disable_custom_all_reduce,
         device_communicators=device_communicators,
     )
