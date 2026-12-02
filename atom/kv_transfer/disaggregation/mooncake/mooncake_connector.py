@@ -380,6 +380,8 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
+    # The draft keeps its window as a ring (`draft_window`), not in pages.
+    draft_window_state: bool = False
 
 
 def producer_slot_bps(
@@ -1357,8 +1359,16 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # How this side keeps a sliding-window draft (`draft_window`), and whether
+    # its model has one: a pair must agree (`_verify_producer`).
+    _draft_window_state: bool = False
+    _windowed_draft: bool = False
 
     def __init__(self, config: Config) -> None:
+        from atom.spec_decode.draft_window import draft_window, windowed_draft
+
+        self._draft_window_state = draft_window(config) is not None
+        self._windowed_draft = windowed_draft(config) is not None
         self.tp_rank = get_tp_group().rank_in_group
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_size = get_tp_group().world_size
@@ -2126,6 +2136,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
                 tp_size=self.tp_size,
+                draft_window_state=self._draft_window_state,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2133,6 +2144,7 @@ class MooncakeConnector(KVConnectorBase):
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
+            draft_window_state=self._draft_window_state,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -2756,7 +2768,7 @@ class MooncakeConnector(KVConnectorBase):
         after its pages already moved. The producer re-checks per transfer
         for layouts this cannot map (pipeline-parallel producer stages).
         """
-        if not self._has_slot_regions:
+        if not (self._has_slot_regions or self._windowed_draft):
             return
         sock = self.zmq_context.socket(zmq.DEALER)
         try:
@@ -2774,6 +2786,15 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
+        if meta.draft_window_state != self._draft_window_state:
+            raise RuntimeError(
+                f"Mooncake producer at {addr} keeps the draft's window "
+                f"{'as a ring' if meta.draft_window_state else 'in pages'}, this "
+                f"consumer {'as a ring' if self._draft_window_state else 'in pages'}: "
+                "an offload tier that cannot keep it, or RapidServe, on one side only"
+            )
+        if not self._has_slot_regions:
+            return
         mine = [bps for _, bps in self._slot_regions]
         theirs = list(meta.slot_bps or [])
         segments = self._slot_region_tp_segments or [None] * len(mine)

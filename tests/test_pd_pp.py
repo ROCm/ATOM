@@ -1059,6 +1059,57 @@ def test_nothing_is_posted_after_close_returns(monkeypatch):
     assert result == {"more": False}
 
 
+@pytest.mark.parametrize("consumer_ring", [True, False], ids=["ring", "pages"])
+def test_consumer_refuses_a_producer_keeping_the_draft_window_otherwise(
+    monkeypatch, consumer_ring
+):
+    """An offload tier that cannot keep the window (or RapidServe) on one side
+    only leaves the draft a ring there and its pages on the other: refused on
+    first contact, before any write request goes out."""
+    mc, conn = _queue_only_consumer()
+    conn.__dict__.update(
+        _windowed_draft=True,
+        _draft_window_state=consumer_ring,
+        _has_slot_regions=consumer_ring,
+        _slot_regions=[(0, 4096)] if consumer_ring else [],
+        _decoder=mc.msgspec.msgpack.Decoder(mc.MooncakeAgentMetadata),
+    )
+    producer = mc.MooncakeAgentMetadata(
+        engine_id="p",
+        rpc_port=1,
+        has_slot_regions=not consumer_ring,
+        slot_bps=None if consumer_ring else [4096],
+        draft_window_state=not consumer_ring,
+    )
+    sock = MagicMock()
+    sock.poll.return_value = 1
+    sock.recv_multipart.return_value = [b"", mc.msgspec.msgpack.encode(producer)]
+    conn.zmq_context = MagicMock()
+    conn.zmq_context.socket.return_value = sock
+    sent = []
+    conn._send_on_socket = lambda addr, parts: sent.append(parts)
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: None)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])])
+    assert not conn._post_queued_write_requests()
+    assert sent == []
+    theirs = "in pages" if consumer_ring else "as a ring"
+    assert f"keeps the draft's window {theirs}" in str(conn._write_request_error)
+
+
+def test_a_producer_says_how_it_keeps_the_draft_window():
+    _mc, conn = _queue_only_consumer()
+    conn.__dict__.update(
+        engine_id="p",
+        rpc_port=1,
+        kv_caches_base_addr=[0],
+        num_blocks=4,
+        block_len=8,
+        _has_slot_regions=False,
+        _draft_window_state=True,
+    )
+    assert conn._make_local_metadata(0).draft_window_state
+
+
 def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
     """Checked once, on first contact, before any write request goes out."""
     mc, conn = _queue_only_consumer()

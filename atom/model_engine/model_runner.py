@@ -1069,7 +1069,9 @@ class ModelRunner:
         # never assign them a slot, and the builder will silently read
         # tensor[-1] on first decode. Catch the misconfiguration up front
         # rather than producing wrong outputs at inference time.
-        if self._state_pool_names():
+        from atom.spec_decode.draft_window import draft_window
+
+        if self._state_pool_names() and draft_window(self.config) is None:
             from atom.model_engine.llm_engine import InputOutputProcessor as _IOProc
 
             mt = self.config.hf_config.model_type
@@ -1116,6 +1118,9 @@ class ModelRunner:
             else None
         )
         self._served = None
+        self._declare_draft_window_state()
+        # Every builder exists from here on: settle which one holds the state.
+        self.attn_metadata_builder.state_owner = self._draft_state_owner()
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -2002,6 +2007,46 @@ class ModelRunner:
             specs += self.draft_kv_builder.sub_pool_specs()
         return specs
 
+    def _declare_draft_window_state(self) -> None:
+        """Declare a draft window kept as state on every PP stage (no bytes where
+        the draft is not), before the forward variables are cloned."""
+        from atom.spec_decode.draft_window import draft_window
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        window = draft_window(self.config)
+        if window is None:
+            return
+        builder = getattr(self, "draft_kv_builder", None)
+        if builder is None:
+            builder = self.draft_kv_builder = DraftWindowStateBuilder(
+                self, None, window
+            )
+        builder.declare_step_buffers(self.forward_vars)
+
+    def _draft_state_owner(self):
+        """The draft's builder when it keeps its KV as per-request state of its
+        own (a STATE class), else None. Both declaring one is refused."""
+        draft = getattr(self, "draft_kv_builder", None)
+        if draft is None or not any(
+            spec.pool is Pool.STATE for spec in draft.sub_pool_specs()
+        ):
+            return None
+        if any(
+            spec.pool is Pool.STATE
+            for spec in self.attn_metadata_builder.sub_pool_specs()
+        ):
+            raise RuntimeError(
+                "the target and its draft both declare per-request state; one "
+                "state slot per request cannot hold both"
+            )
+        return draft
+
+    @property
+    def state_builder(self):
+        """The builder that holds the per-request state: the target's, or its
+        draft's (`AttentionMetadataBuilder.state_owner`)."""
+        return self.attn_metadata_builder.state_owner or self.attn_metadata_builder
+
     def _state_pool_names(self) -> list[str]:
         """The per-request STATE classes the attached builders declare.
 
@@ -2120,7 +2165,7 @@ class ModelRunner:
     ) -> PagedStateCheckpointSpec:
         """This worker's own checkpoint geometry, before any PP agreement."""
         # None means the backend has not narrowed its image: carry it all.
-        narrowed = self.attn_metadata_builder.checkpoint_image_bytes()
+        narrowed = self.state_builder.checkpoint_image_bytes()
         return PagedStateCheckpointSpec(
             page_unit_bytes=published_page_unit_bytes(self.attn_metadata_builder),
             slot_bytes=slot_bytes,
@@ -2142,9 +2187,9 @@ class ModelRunner:
         PP group, which holds one rank per stage in stage order.
 
         A stage that holds none of the state passes None and takes the joint
-        units with a 0-byte image. An offload state tier keeps no 0-byte image,
-        so with one on, such a stage is refused; so is a run where no stage
-        holds any. Every stage refuses with the same error, since one raising
+        units with a 0-byte image. An offload state tier other than the
+        Mooncake Store's keeps no 0-byte image, so with one on, such a stage is
+        refused; so is a run where no stage holds any. Every stage refuses with the same error, since one raising
         alone would leave the others waiting here for its geometry.
         """
         pp = get_pp_group()
@@ -2170,7 +2215,8 @@ class ModelRunner:
                 "so there is nothing for PAGE-backed state checkpoints to keep"
             )
         stateless = [i for i, entry in enumerate(stages) if entry is None]
-        if stateless and state_tier_capability(self.config).hosts_state_tier:
+        tier = state_tier_capability(self.config)
+        if stateless and tier.hosts_state_tier and not tier.keeps_empty_images:
             raise RuntimeError(
                 f"PP stages {stateless} hold no per-request state, and the "
                 "offload state tier keeps no 0-byte image; turn the offload "
@@ -2189,6 +2235,10 @@ class ModelRunner:
             op_bytes,
             layout_id,
         )
+        # Named only when a stage holds none: an image is all the others' parts.
+        holders = tuple(i for i, entry in enumerate(stages) if entry is not None)
+        if len(holders) == len(stages):
+            holders = ()
         if spec is None:
             return PagedStateCheckpointSpec(
                 page_unit_bytes=published_page_unit_bytes(self.attn_metadata_builder),
@@ -2197,19 +2247,35 @@ class ModelRunner:
                 layout_id=layout_id,
                 pipeline_units=units,
                 pipeline_op_bytes=op_bytes,
+                pipeline_holders=holders,
             )
-        return spec.for_pipeline(layout_id, units, op_bytes)
+        return spec.for_pipeline(layout_id, units, op_bytes, holders)
+
+    def _agree_pipeline_transfer(self, transfer) -> None:
+        """Every PP stage declares the same kind of state transfer, checked
+        before any stage branches on it: a stage that skipped the checkpoint
+        agreement would leave the others waiting in it."""
+        pp = get_pp_group()
+        kinds: list = [None] * pp.world_size
+        torch.distributed.all_gather_object(kinds, transfer.kind, group=pp.cpu_group)
+        if len(set(kinds)) != 1:
+            raise RuntimeError(
+                f"PP stages declare different per-request state transfers "
+                f"{kinds}; every stage must declare the model's"
+            )
 
     def _state_runtime_for_plan(self, plan: PoolPlan) -> StateRuntime:
         config = self.config
         # Keep runtime state metadata out of Config.
-        transfer = self.attn_metadata_builder.state_transfer()
+        transfer = self.state_builder.state_transfer()
+        if config.pipeline_parallel_size > 1:
+            self._agree_pipeline_transfer(transfer)
         uses_paged_state = transfer.copies
         if (
             uses_paged_state
             and config.pipeline_parallel_size > 1
             and not getattr(
-                self.attn_metadata_builder, "paged_checkpoints_span_pipeline", False
+                self.state_builder, "paged_checkpoints_span_pipeline", False
             )
         ):
             raise RuntimeError(
@@ -2409,7 +2475,7 @@ class ModelRunner:
         config.pool_entries = dict(plan.entries)
         config.pool_entries_per_req = dict(plan.entries_per_req)
         # Read by BlockManager (shipped below) and by a producer's connector.
-        config.state_transfer_slots = self.attn_metadata_builder.state_transfer_slots()
+        config.state_transfer_slots = self.state_builder.state_transfer_slots()
         warn_unsized_state_transfer_slots(
             config.kv_transfer_config, config.state_transfer_slots
         )
@@ -2638,15 +2704,19 @@ class ModelRunner:
         # `{"mamba_k_cache": ..., "mamba_v_cache": ...}`; for stateless
         # attentions it returns an empty dict (no-op). Values are setattr'd
         # on `self` so model layers can access them as `model_runner.<name>`.
-        per_req_state = self.attn_metadata_builder.allocate_per_req_cache(
-            self.pool_plan.entries
-        )
-        for name, value in per_req_state.items():
-            setattr(self, name, value)
+        # The state owner allocates it; the target always gets the call, as a
+        # stateless one answers with nothing.
+        builders = [self.attn_metadata_builder]
+        if self.state_builder is not self.attn_metadata_builder:
+            builders.append(self.state_builder)
+        for builder in builders:
+            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            for name, value in per_req_state.items():
+                setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the
         # earliest the builder can touch its own addresses — and the last
-        # moment before a request could.
-        self.attn_metadata_builder.warmup_per_req_cache()
+        # moment before a request could. Only the owner warms its state copies.
+        self.state_builder.warmup_per_req_cache()
 
         # Build KVCacheConfig
         # lirong TODO: This is a simple solution to build KVCacheConfig,
@@ -2665,7 +2735,7 @@ class ModelRunner:
             # The tier is built inside `register_kv_caches` and needs
             # `state_entry_views` to name the bytes it packs. This is the only
             # place the builder and the connector are both in scope.
-            transfer_tensors.state_backend = self.attn_metadata_builder
+            transfer_tensors.state_backend = self.state_builder
         if hasattr(self, "draft_kv_builder") and transfer_tensors is not None:
             transfer_tensors.merge_pages(
                 self.draft_kv_builder.get_kv_transfer_tensors()
@@ -2679,7 +2749,7 @@ class ModelRunner:
             transfer_tensors.set_block_count(num_kvcache_blocks)
         if (
             self._kv_pool_memory().shares_blocks
-            and not self.attn_metadata_builder.state_transfer().replays
+            and not self.state_builder.state_transfer().replays
         ):
             # Another rank's block carries PAGE only; without bounded replay a
             # hit would need a STATE checkpoint it lacks.
@@ -4432,7 +4502,7 @@ class ModelRunner:
             if stages:
                 # Ahead of the next forward on this stream, which may reuse
                 # the live slots these copies read.
-                self.attn_metadata_builder.relocate_state_slots(list(stages.values()))
+                self.state_builder.relocate_state_slots(list(stages.values()))
                 connector.note_state_stages(stages)
             connector.start_load_kv(connector_meta_output)
 
@@ -5419,7 +5489,7 @@ class RapidServeModelRunner(ModelRunner):
         # Decode in disagg mode owns no GPU memory — kvcache is imported from
         # prefill.
         if self.config.disagg_is_decode:
-            transfer = self.attn_metadata_builder.state_transfer()
+            transfer = self.state_builder.state_transfer()
             if transfer.copies:
                 raise RuntimeError(
                     "PAGE-backed state checkpoints do not yet support RapidServe "

@@ -263,12 +263,11 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 # --- images found by key ------------------------------------------------------
 
 
-def _bind_state(scheduler, *, can_load=True):
+def _bind_state(scheduler, *, can_load=True, holders=()):
     """Bind `scheduler` to an engine with copy checkpoints and a state index."""
     index = state_offload.StateOffloadIndex(can_load=can_load)
-    coordinator = SimpleNamespace(
-        store=SimpleNamespace(spec=SimpleNamespace(layout_id=LAYOUT_ID)),
-    )
+    spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
+    coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
     scheduler.bind_block_manager(
         SimpleNamespace(
             paged_state_checkpoints=coordinator,
@@ -341,6 +340,20 @@ def test_under_pp_every_rank_holds_an_image_part(cluster):
         assert probe._prefixes == [
             store_k3.state_key_prefixes(namespace, rank, 4, LAYOUT_ID)[0]
             for rank in range(4)
+        ]
+    finally:
+        scheduler.close()
+
+
+def test_under_pp_only_the_stages_holding_state_are_asked(cluster):
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=2, tp=2))
+    try:
+        _bind_state(scheduler, holders=(1,))
+        probe = scheduler._lookup_client.backend.image_probe
+        namespace = scheduler._namespace
+        assert probe._prefixes == [
+            store_k3.state_key_prefixes(namespace, rank, 4, LAYOUT_ID)[0]
+            for rank in (2, 3)
         ]
     finally:
         scheduler.close()
@@ -1048,6 +1061,44 @@ def test_two_state_tier_hosts_under_multi_are_refused():
     }
     with pytest.raises(ValueError, match="lists 2 offload connectors"):
         state_offload.state_tier_capability(_k3_config(kv_transfer_config=kvc))
+
+
+def _windowed(monkeypatch, windowed=True):
+    """An M3 model whose DSpark draft keeps its window as per-request state."""
+    from atom.spec_decode import draft_window as dw
+
+    window = dw.DraftWindow(window=40, read_page=4, lookahead=4, block_size=4)
+    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "m3")
+    monkeypatch.setattr(dw, "draft_window", lambda _c: window if windowed else None)
+
+
+@pytest.mark.parametrize("windowed", [True, False])
+def test_m3_hosts_a_store_state_tier_only_for_a_draft_window(monkeypatch, windowed):
+    from atom.kv_transfer.offload.mooncake_store.config import store_state_tier
+
+    _windowed(monkeypatch, windowed)
+    config = _config(kv_transfer_config=_store_kvc())
+    assert store_state_tier(config) is windowed
+    capability = state_offload.state_tier_capability(config)
+    assert capability.hosts_state_tier is windowed
+
+
+def test_m3_draft_window_state_stays_off_lmcache(monkeypatch):
+    _windowed(monkeypatch)
+    config = _config(
+        kv_transfer_config={"kv_connector": "lmcache_offload", "kv_role": "offload"}
+    )
+    assert not state_offload.state_tier_capability(config).hosts_state_tier
+
+
+def test_a_stage_holding_no_state_answers_every_image_whole():
+    codec = store_k3.NullStateCodec()
+    released = []
+    assert codec.put(1, [0, 1], on_source_released=lambda: released.append(1))
+    assert released == [1]
+    assert codec.get(1, 0)
+    assert codec.touch(1) is TouchResult.PRESENT
+    assert codec.touch_many([1, 2]) == [TouchResult.PRESENT] * 2
 
 
 def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):

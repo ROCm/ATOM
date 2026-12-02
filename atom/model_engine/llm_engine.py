@@ -770,7 +770,13 @@ class InputOutputProcessor:
             self.num_speculative_tokens = (
                 self.config.speculative_config.num_speculative_tokens
             )
-        if self.config.hf_config.model_type in self._per_req_cache_model_types():
+        from atom.spec_decode.draft_window import draft_window
+
+        if (
+            self.config.hf_config.model_type in self._per_req_cache_model_types()
+            or draft_window(self.config) is not None
+        ):
+            # A draft window kept as per-request state is state too.
             self.has_per_req_cache = True
         # `BlockManager.hash_block_size`, for shipping the prompt hash chain;
         # 0 = no prefix cache. The engine rehashes on a mismatch.
@@ -794,7 +800,8 @@ class InputOutputProcessor:
         sanity check, which asserts that any model whose attention builder
         declares a per-request state sub-pool has its model_type
         registered here. Adding a new stateful-attention model means
-        adding its model_type to this set.
+        adding its model_type to this set. A model whose draft keeps its
+        window as state (`draft_window`) holds state without being listed.
         """
         return frozenset(
             {
