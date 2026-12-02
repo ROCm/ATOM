@@ -917,3 +917,49 @@ def test_pd_store_requires_bounded_replay_for_the_offload_leaf():
             kv_cache_block_size=256,
         )
     )
+
+
+def test_moriio_fabric_producer_is_admitted_beside_the_store_only():
+    from atom.models.deepseek_v41.config import validate_runtime_config
+
+    def beside_store(**moriio):
+        return runtime_config(
+            kv_transfer_config={
+                "kv_connector": "multi",
+                "connectors": [
+                    {"kv_connector": "moriio", **moriio},
+                    {"kv_connector": "mooncake_store", "kv_role": "offload"},
+                ],
+            },
+            enable_encoder_swa_bounded_replay=True,
+            kv_cache_block_size=256,
+        )
+
+    validate_runtime_config(
+        beside_store(kv_role="kv_producer", moriio_backend="fabric")
+    )
+    refused = "KV transfer other than lmcache_mp, mooncake_store, mooncake, umbp_pool"
+    for moriio in (
+        {"kv_role": "kv_consumer", "moriio_backend": "fabric", "moriio_mode": "write"},
+        {"kv_role": "kv_producer"},
+        {"kv_role": "kv_producer", "moriio_backend": "rdma"},
+    ):
+        with pytest.raises(ValueError, match=refused):
+            validate_runtime_config(beside_store(**moriio))
+    # A fabric producer composes with the Store alone, not with Mooncake P/D.
+    with pytest.raises(ValueError, match=refused):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {
+                            "kv_connector": "moriio",
+                            "kv_role": "kv_producer",
+                            "moriio_backend": "fabric",
+                        },
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                    ],
+                },
+            )
+        )

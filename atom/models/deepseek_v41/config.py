@@ -433,10 +433,14 @@ def validate_runtime_config(config):
             # like the Store; it provides the pool, so it stands alone.
             # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
             # STATE slot in one batch, like Mooncake; it also provides the pool.
+            # Beside the Store it may only produce: the Store allocates its own
+            # transfer slots and copies PAGEs out of the fabric pool, and a
+            # consumer next to an offload tier is refused by `multi` itself.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
                 "umbp_pool or moriio with moriio_backend fabric (multi: "
-                "mooncake plus one offload tier)"
+                "mooncake plus one offload tier, or a moriio fabric producer "
+                "plus mooncake_store)"
             ),
             names is None
             or any(
@@ -453,18 +457,23 @@ def validate_runtime_config(config):
             or any(
                 name == "moriio"
                 and (
-                    is_multi
-                    or str(
-                        leaf.kv_transfer_config.get("moriio_backend", "rdma")
-                    ).lower()
+                    str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
                     != "fabric"
+                    or (
+                        is_multi
+                        and leaf.kv_transfer_config.get("kv_role") != "kv_producer"
+                    )
                 )
                 for name, leaf in leaves or ()
             )
             or (
                 is_multi
                 and names
-                not in (["lmcache_mp", "mooncake"], ["mooncake", "mooncake_store"])
+                not in (
+                    ["lmcache_mp", "mooncake"],
+                    ["mooncake", "mooncake_store"],
+                    ["mooncake_store", "moriio"],
+                )
             ),
         ),
         (
