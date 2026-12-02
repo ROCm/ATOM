@@ -78,14 +78,33 @@ def pack_token_ids(tokens: array) -> msgspec.Raw:
     return msgspec.Raw(head + packed.tobytes())
 
 
+def _encode_token_array(obj: Any) -> msgspec.Raw:
+    """The event encoder's `enc_hook`: a token array as `pack_token_ids` lays
+    it out. msgspec has no encoding of its own for an `array`."""
+    if isinstance(obj, array):
+        return pack_token_ids(obj)
+    raise NotImplementedError(f"KV events cannot encode a {type(obj).__name__}")
+
+
+def event_encoder() -> msgspec.msgpack.Encoder:
+    """The msgpack encoder of KV event batches.
+
+    An event's `token_ids` may be the `array("i")` a sequence keeps its tokens
+    in: it goes out as the same msgpack array a list would, so producers hand
+    over a slice and the wire layout stays here.
+    """
+    return msgspec.msgpack.Encoder(enc_hook=_encode_token_array)
+
+
 class BlockStored(KVCacheEvent):
     """A run of contiguous prefix-cacheable blocks just became resident."""
 
     block_hashes: list[int]
     parent_block_hash: int | None
-    # A decoder reads a list. An event being published may instead hold the
-    # array already encoded, as `pack_token_ids` returns it.
-    token_ids: list[int] | msgspec.Raw
+    # A decoder reads a list. A producer may hand over the `array("i")` a
+    # sequence keeps its tokens in: `event_encoder` writes it as the same
+    # msgpack array.
+    token_ids: list[int]
     block_size: int
     lora_id: int | None
     medium: str | None
@@ -281,7 +300,7 @@ class ZmqEventPublisher(EventPublisher):
 
         self._dp_rank = data_parallel_rank
         self._topic_bytes = topic.encode("utf-8")
-        self._encoder = encoder or msgspec.msgpack.Encoder()
+        self._encoder = encoder or event_encoder()
         # Queue items are (seq, payload) tuples; None is the shutdown sentinel.
         self._queue: queue.Queue[tuple[int, bytes] | None] = queue.Queue(
             maxsize=buffer_steps

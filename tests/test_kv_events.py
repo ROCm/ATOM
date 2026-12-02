@@ -38,6 +38,7 @@ from atom.distributed.kv_events import (
     EventBatch,
     NullEventPublisher,
     ZmqEventPublisher,
+    event_encoder,
     make_publisher,
     offset_endpoint,
     pack_token_ids,
@@ -67,10 +68,9 @@ def _bm_with_events(**overrides) -> BlockManager:
 
 
 def _token_ids(event: BlockStored) -> list[int]:
-    """An event's tokens as a decoder reads them: a loaded prefix's are
-    already encoded (`pack_token_ids`)."""
-    tokens = event.token_ids
-    return msgspec.msgpack.decode(tokens) if isinstance(tokens, msgspec.Raw) else tokens
+    """An event's tokens as a decoder reads them: a loaded prefix's are the
+    `array("i")` its sequence keeps them in."""
+    return list(event.token_ids)
 
 
 def _dcp_bm_with_events(monkeypatch) -> BlockManager:
@@ -445,16 +445,18 @@ class TestBlockManagerHooks:
             event = BlockStored(
                 block_hashes=[1],
                 parent_block_hash=None,
-                token_ids=pack_token_ids(tokens),
+                token_ids=tokens,
                 block_size=max(n, 1),
                 lora_id=None,
                 medium=MEDIUM_GPU,
                 lora_name=None,
             )
-            wire = msgspec.msgpack.Decoder(BlockStored).decode(
-                msgspec.msgpack.encode(event)
-            )
+            # The publisher's encoder packs the array; a list encodes to the
+            # same value.
+            packed = event_encoder().encode(event)
+            wire = msgspec.msgpack.Decoder(BlockStored).decode(packed)
             assert wire.token_ids == tokens.tolist(), n
+            assert msgspec.msgpack.decode(pack_token_ids(tokens)) == tokens.tolist()
 
     def test_record_remote_store_carries_token_offset(self, seq_factory):
         bm = _bm_with_events()
