@@ -1,36 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796224183274,
+  "lastUpdate": 1796233456725,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Jasen2201",
-            "username": "Jasen2201",
-            "email": "yajizhan@amd.com"
-          },
-          "committer": {
-            "name": "Jasen2201",
-            "username": "Jasen2201",
-            "email": "yajizhan@amd.com"
-          },
-          "id": "28acab2ec2bc982e27873d560f6496a22e984dc2",
-          "message": "ci(atomesh): k3_infx DSpark4 points keep on-demand state checkpoints and the 128 GB state cap, as #4311\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-10-30T21:16:35Z",
-          "url": "https://github.com/ROCm/ATOM/commit/28acab2ec2bc982e27873d560f6496a22e984dc2"
-        },
-        "date": 1793424026850,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "Atomesh::Kimi-K3-MXFP4 mi355x_atomesh-atom_mxfp4_1p2d_tp8_dcp8_dspark4 1048576/1024 c=48 perf point",
-            "value": 69.3085,
-            "unit": "point",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/41130582483 | docker_image=rocm/atom-dev:k3-infx-sweep-20261030 | precision=MXFP4 | display_topology=1P2D-TP8-DCP8-DSPARK4 | perf_point=%7B%22accuracy_fewshot%22%3A5%2C%22accuracy_metric%22%3A%22flexible-extract%22%2C%22accuracy_score%22%3A0.9659%2C%22accuracy_score_raw%22%3A%220.9659%22%2C%22accuracy_strict%22%3A0.9666%2C%22accuracy_task%22%3A%22gsm8k%22%2C%22accuracy_threshold%22%3A0.5%2C%22backend%22%3A%22atomesh-atom%22%2C%22benchmark_kind%22%3A%22aiperf_agentic%22%2C%22cache_hit_rate%22%3A0.9683%2C%22cache_hit_tokens%22%3A867272704%2C%22cache_total_tokens%22%3A895627885%2C%22chart_group%22%3A%22atomesh-model-performance%22%2C%22chart_label%22%3A%22MI355X%20%28atomesh-atom%20MXFP4%29%22%2C%22client_bench%22%3A%22inferencemax%20bench%22%2C%22completed%22%3A5900%2C%22concurrency%22%3A48%2C%22config_label%22%3A%22mi355x_atomesh-atom_mxfp4_1p2d_tp8_dcp8_dspark4%22%2C%22decode_dcp%22%3A8%2C%22decode_dpa%22%3Afalse%2C%22decode_tp%22%3A8%2C%22decode_workers%22%3A2%2C%22disaggregated%22%3Atrue%2C%22duration%22%3A3616.9799%2C%22e2el_ms%22%3A12897.0526%2C%22e2el_p90%22%3A27651.6663%2C%22e2el_p99%22%3A89874.1132%2C%22gsm8k%22%3A0.9659%2C%22hardware%22%3A%22mi355x%22%2C%22image%22%3A%22rocm%2Fatom-dev%3Ak3-infx-sweep-20261030%22%2C%22input_tput%22%3A247617.5926%2C%22input_tput_per_gpu%22%3A10317.3997%2C%22interactivity%22%3A25.5807%2C%22interactivity_method%22%3A%22p90_e2e_normalized%22%2C%22interactivity_n_requests%22%3A5899%2C%22interactivity_p90_itl%22%3A82.4704%2C%22isl%22%3A1048576%2C%22itl_ms%22%3A9.6394%2C%22itl_p90%22%3A12.1256%2C%22median_e2el_ms%22%3A7300.8665%2C%22median_itl_ms%22%3A9.5301%2C%22median_tpot_ms%22%3A9.5301%2C%22median_ttft_ms%22%3A1663.2424%2C%22model%22%3A%22Kimi-K3-MXFP4%22%2C%22num_decode_gpu%22%3A16%2C%22num_prefill_gpu%22%3A8%2C%22num_speculative_tokens%22%3A4%2C%22osl%22%3A1024%2C%22output_tput%22%3A1663.4029%2C%22output_tput_per_gpu%22%3A69.3085%2C%22precision%22%3A%22mxfp4%22%2C%22prefill_dcp%22%3A8%2C%22prefill_dpa%22%3Afalse%2C%22prefill_tp%22%3A8%2C%22prefill_workers%22%3A1%2C%22public_dataset%22%3A%22semianalysis_cc_traces_weka_062126%22%2C%22ratio%22%3A0.8%2C%22req_tput%22%3A1.6312%2C%22rocm%22%3A%22%22%2C%22run_id%22%3A%22pd-atom-Kimi-K3-MXFP4-1p2d-isl1048576-osl1024-conc48-0.8%22%2C%22run_url%22%3A%22https%3A%2F%2Fgithub.com%2FROCm%2FATOM%2Factions%2Fruns%2F41130582483%22%2C%22scenario%22%3A%22agentx%22%2C%22slurm_job%22%3A%22%22%2C%22source%22%3A%22ATOMesh%22%2C%22speculative_method%22%3A%22dspark-4%22%2C%22total_gpu%22%3A24%2C%22total_tput%22%3A249280.9955%2C%22tpot_ms%22%3A9.6394%2C%22tpot_p90%22%3A12.1256%2C%22tpot_p99%22%3A13.7315%2C%22tput_per_gpu%22%3A10386.7081%2C%22ttft_ms%22%3A2979.8761%2C%22ttft_p90%22%3A6996.5577%2C%22ttft_p99%22%3A18580.3354%7D"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -271825,6 +271797,64 @@ window.BENCHMARK_DATA = {
             "value": 0.9007,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46836687749 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612011644 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1622 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0d1da623a472abc3204f8aa98945573be0ebb5da",
+          "message": "[recipe] DeepSeek-V4.1-Flash P/D: best measured config per concurrency up to c2048 (latest stack) (#4112)\n\n* [recipe] DeepSeek-V4.1-Flash P/D: best measured config per concurrency up to c2048 (latest stack)\n\n- c1/c32 on the Mono branch (#4032 @ 697a3bb), new c64 (P DEP4 + D DEP8 Mono)\n- c512/c768 P 2x DEP2 + D DEP8, c1280 P 3x DEP2 + D DEP8, c2048 P 2x DEP4 + D DEP8,\n  with shared latest-stack launch functions (P EPLB R16, MegaMoE A4W4,\n  D large route in graphs, D write-event fence #4064, dedicated Store)\n- latest-stack components with PR refs and states; aiter per point\n- c512 result pending; c256 kept on the 11-26 stack\n- earlier c1280/c2048 multi-P runs kept as superseded\n\n* [recipe] DeepSeek-V4.1-Flash P/D: c256 and c512 on the latest stack, Store placement note\n\n- c512 (P 2x DEP2 EPLB R=32 + D DEP8, 12 GPUs, 256 GiB Store): x 224.7,\n  y 282,778, TTFT mean 559 ms, 83,568 requests, 0 errors, no Store -800\n  (11-26 point: 203.6 / 273,135 / 1.17 s).\n- c256 on the same layout with the Store on the P node and one D API\n  server: x 265.8, y 152,884, TTFT mean 314 ms, 43,654 requests, 0 errors\n  (11-26 point: 257.7 / 151,919 / 407 ms, kept as superseded with its\n  commands).\n- Add a Mooncake Store placement note: InferenceX submissions require the\n  KV DRAM pool on a server that runs inference workers (3 TB x GPUs/8 per\n  MI355X server, no dedicated Store node); c512-c2048 used a dedicated\n  Store host, c256 a P-colocated one.",
+          "timestamp": "2026-12-02T14:41:10Z",
+          "url": "https://github.com/ROCm/ATOM/commit/0d1da623a472abc3204f8aa98945573be0ebb5da"
+        },
+        "date": 1796233455868,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
+            "value": 0.9553,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.956 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.7908,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.7703 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8294,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8143 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.8757,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.859 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.8666,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8491 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
+            "value": 0.9765,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46922379933 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261202 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9742 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
           }
         ]
       }
