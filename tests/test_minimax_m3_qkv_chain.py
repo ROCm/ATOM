@@ -189,35 +189,22 @@ def test_qkv_front_off_a_chain_step_runs_the_linear(monkeypatch, m):
         (True, True, torch.ones(1), False),
     ],
 )
-def test_forward_routes_a_chain_layer_through_the_m3_op(
+def test_forward_routes_a_chain_layer_through_qkv_front(
     monkeypatch, m, step, chain, x_scale, via_op
 ):
     layer = _layer(m, chain)
     seen = []
 
-    def op(x, name):
-        seen.append(name)
+    def front(x):
+        seen.append("front")
         return torch.ones((x.shape[0], 16))
 
-    monkeypatch.setattr(m.model, "minimax_m3_qkv_front", op)
+    layer.qkv_front = front
     layer.attn = lambda q, k, v, positions, qkv: q
     layer.o_proj = lambda x: x
     layer.forward(torch.zeros(2), torch.zeros(2, 8), x_scale, qkv_chain=step)
-    assert seen == (["L.self_attn"] if via_op else [])
+    assert seen == (["front"] if via_op else [])
     assert len(layer.qkv_proj.calls) == (0 if via_op else 1)
-
-
-def test_the_op_and_its_fake_find_the_layer_by_name(monkeypatch, m):
-    layer = _layer(m)
-    cfg = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context={"L": layer})
-    )
-    monkeypatch.setattr(m.model, "get_current_atom_config", lambda: cfg)
-    monkeypatch.setattr(layer, "qkv_front", lambda x: x + 1, raising=False)
-    assert torch.equal(
-        m.model._minimax_m3_qkv_front(torch.zeros(2, 3), "L"), torch.ones(2, 3)
-    )
-    assert m.model._minimax_m3_qkv_front_fake(torch.zeros(4, 3), "L").shape == (4, 16)
 
 
 @pytest.mark.parametrize(
@@ -253,13 +240,13 @@ def _m3_model(m, rows=None):
     "rows_fn, compiling, flag, rows_ok, want",
     [
         (False, False, True, True, False),  # no chain layer: nothing is read
-        (True, True, False, False, True),  # compiling: the op decides per step
+        (True, True, True, True, False),  # compiled code never holds the chain
         (True, False, True, True, True),
         (True, False, False, True, False),  # prefill / token graph
         (True, False, True, False, False),  # rows aiter does not serve
     ],
 )
-def test_the_model_decides_the_chain_once_per_step(
+def test_the_model_decides_the_chain_once_per_step_and_never_compiled(
     monkeypatch, m, rows_fn, compiling, flag, rows_ok, want
 ):
     reads = []
@@ -333,6 +320,58 @@ def test_the_model_binds_the_row_window_only_with_a_chain_layer(
     ]
     m.model.MiniMaxM3Model.post_load(model)
     assert model._qkv_chain_rows is (m.qkv_chain.chain_supported if eligible else None)
+
+
+@pytest.mark.parametrize(
+    "rows_fn, in_hipgraph, step, want",
+    [
+        (False, True, True, False),  # no chain layer
+        (True, False, True, False),  # not a capture: the compiled code runs
+        (True, True, False, False),  # a capture the chain does not take
+        (True, True, True, True),  # a captured chain decode step: eager forward
+    ],
+)
+def test_only_a_captured_chain_decode_step_runs_the_eager_forward(
+    monkeypatch, m, rows_fn, in_hipgraph, step, want
+):
+    model = _m3_model(m, (lambda r: True) if rows_fn else None)
+    asked = []
+    monkeypatch.setattr(
+        m.model,
+        "get_forward_context",
+        lambda: SimpleNamespace(in_hipgraph=in_hipgraph),
+    )
+    monkeypatch.setattr(
+        type(model), "_qkv_chain_step", lambda self, rows: asked.append(rows) or step
+    )
+    assert model.runs_eager(torch.zeros(6), torch.zeros(6)) is want
+    assert asked == ([6] if rows_fn and in_hipgraph else [])
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_the_compile_wrapper_runs_the_eager_forward_where_the_model_asks(eager):
+    with atom_without_aiter() as load:
+        decorators = load("atom.utils.decorators")
+
+        class Toy(torch.nn.Module):
+            def forward(self, x: torch.Tensor):
+                return "eager"
+
+            def runs_eager(self, x):
+                return eager
+
+        Toy = decorators._support_torch_compile(Toy, {"x": 0})
+        toy = object.__new__(Toy)
+        torch.nn.Module.__init__(toy)
+        toy.do_not_compile = False
+        toy.compiled_codes = [object()]
+        toy.use_custom_dispatcher = True
+        toy.dispatch_to_code = lambda i: pytest.fail("the compiled code ran")
+        if eager:
+            assert toy(torch.zeros(2)) == "eager"
+        else:
+            with pytest.raises(pytest.fail.Exception, match="compiled code ran"):
+                toy(torch.zeros(2))
 
 
 @pytest.mark.parametrize("dummy", [False, True])

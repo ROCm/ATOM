@@ -610,7 +610,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | GEMM + split + cat (FP8) | KV_b_proj GEMM, split K_nope/V, cat K_rope | `ATOM_USE_TRITON_GEMM=True` + FP8 weights | `fused_gemm_a8w8_blockscale_preshuffle_split_cat` |
 | FP8 BMM + RoPE + cache (MLA) | Batched FP8 BMM, RoPE, MLA KV cache write | MLA decode with FP8 | `fused_fp8_bmm_rope_cat_and_cache_mla` |
 | FP4 BMM + RoPE + cache (MLA) | Batched FP4 BMM, RoPE, MLA KV cache write | MLA decode with MXFP4 | `fused_fp4_bmm_rope_cat_and_cache_mla` |
-| MiniMax-M3 QKV front chain | QKV MXFP8 GEMM, q/k/index RMSNorm, partial RoPE, NVFP4 K/V/index-K insert (1-128 decode rows) | `MiniMaxM3SparseAttention.qkv_front` (TP4, NVFP4 K/V + index caches, preshuffled 1x32 MXFP8 qkv weight; decode steps, `MiniMaxM3SparseMetadata.qkv_chain`) | `qkv_chain_insert` (`aiter.ops.flydsl.kernels.qkv_chain`) |
+| MiniMax-M3 QKV front chain | QKV MXFP8 GEMM, q/k/index RMSNorm, partial RoPE, NVFP4 K/V/index-K insert (1-128 decode rows) | `MiniMaxM3SparseAttention.qkv_front` (TP4, NVFP4 K/V + index caches, preshuffled 1x32 MXFP8 qkv weight; eager decode steps and CUDA-graph captured decode via `MiniMaxM3Model.runs_eager`, never compiled code) | `qkv_chain_insert` (`aiter.ops.flydsl.kernels.qkv_chain`) |
 
 ## Source files
 
@@ -649,7 +649,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `required_channel.py` | `DeviceChannel` and the pure-torch twins of the channel kernels — `tool_choice="required"` channel mask (Kimi-K3) |
 | `triton_required_channel.py` | `constrain_logits`, `advance_states` — the channel mask kernels |
 | `base_config.py` | `QuantizeMethodBase` abstract class |
-| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call decision (`takes_chain`), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front` / `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
+| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call row check (`takes_chain`; the per-step decision is `MiniMaxM3Model._qkv_chain_step`), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front` / `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
 | `utils.py` | Helper utilities: `shuffle_weights`, `normalize_e4m3fn_to_e4m3fnuz`, `per_tensor_dequantize`, etc. |
 
 ### `atom/spec_decode/` (lossless sampling)

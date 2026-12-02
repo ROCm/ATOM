@@ -4,10 +4,15 @@
 """MiniMax-M3.1 decode QKV front chain: aiter's ``qkv_chain_insert`` (QKV MXFP8 GEMM + q / k / index RMSNorm + partial
 RoPE + NVFP4 K / V / index-K insert) in place of the qkv linear + ``fused_qknorm_idxrqknorm``.
 
-The M3 sparse attention layer owns the path (``MiniMaxM3SparseAttention.qkv_front``): on a step whose sparse metadata
-allows it (``MiniMaxM3SparseMetadata.qkv_chain``, decode only) and whose row count aiter serves (``chain_supported``),
-its qkv front only quantizes the activation (``quant_activation``) and parks the codes on the layer's own attention
-impl, whose ``rope_cache`` runs the chain on them. Every other step runs the qkv linear unchanged.
+Scope: the eager forward only -- an eager deployment's decode steps and the CUDA-graph capture of a decode step
+(``MiniMaxM3Model.runs_eager`` makes ``support_torch_compile`` record the eager forward there). Compiled code holds no
+chain: a compiled step runs the qkv linear and pays nothing for it.
+
+The M3 sparse attention layer owns the path (``MiniMaxM3SparseAttention.qkv_front``): on a step the model lets take
+the chain (``MiniMaxM3Model._qkv_chain_step``, once per step: ``MiniMaxM3SparseMetadata.qkv_chain``, decode only, and
+aiter's ``chain_supported``), its qkv front only quantizes the activation (``quant_activation``) and parks the codes on
+the layer's own attention impl, whose ``rope_cache`` runs the chain on them. Every other step runs the qkv linear
+unchanged.
 
 Static eligibility (``layer_ok`` / ``linear_ok``) is the kernel's TP4 head layout, NVFP4 K / V and index caches (which
 ``minimax_m3/config.py`` accepts on gfx950 only) and a native 1x32 MXFP8 qkv weight; the weight also has to be the
