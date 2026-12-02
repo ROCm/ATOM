@@ -3,6 +3,7 @@
 
 CSA and SWA have independent row spaces. A prefill's SWA source contains
 the current batch's rings followed by the current chunk; decode uses the ring directly.
+The fused MXFP8 path consumes the same independent data/scale planes.
 AITER's wrapper also accepts legacy packed rows; the BF16-query attention
 takes only contiguous `(data, scale)` planes.
 
@@ -19,6 +20,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from aiter.ops.fused_norm_rope_attn_rope_cast import (
+    fused_norm_rope_attn_rope_cast,
+    is_fused_norm_rope_attn_rope_cast_supported,
+)
 from aiter.ops.mla_sparse_prefill import (
     get_mla_sparse_prefill_v41_backend,
     mla_sparse_prefill_v41,
@@ -36,6 +41,9 @@ from .fp8_sparse_attention import _planes, sparse_attn_v41_paged_2src_fp8kv
 from .packed_rows import decode_rows
 
 logger = logging.getLogger("atom")
+
+# Re-export the AITER predicate; the operator owns its capability rules.
+fused_attention_available = is_fused_norm_rope_attn_rope_cast_supported
 
 # Decoded rows held at once by the BF16 adapter (256 MiB at D=512).
 _SCRATCH_ROWS = 1 << 18
@@ -334,6 +342,47 @@ def sparse_attn_v41_paged_2src_bf16(
         softmax_scale,
         out=out,
     )
+
+
+@mark_trace
+def fused_sparse_attn_v41_paged_2src(
+    query,
+    pool,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    *,
+    rope,
+    positions,
+    out=None,
+    out_scale=None,
+):
+    """Raw BF16 Q to inverse-rotated MXFP8 output."""
+    dim = query.shape[-1]
+    output, output_scale, _ = fused_norm_rope_attn_rope_cast(
+        query,
+        *_split(pool, dim),
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        *_split(kv, dim),
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        out=out,
+        out_scale=out_scale,
+        cos=rope.cos_cache,
+        sin=rope.sin_cache,
+        positions=positions.flatten(),
+        q_is_rotated=False,
+        q_norm=False,
+        num_splits=0,
+    )
+    return output, output_scale
 
 
 def dequantize_rows(values, scales):

@@ -279,9 +279,9 @@ RUN if [ "${ATOM_BASE_IMAGE}" = "rocm10-base" ]; then \
 # installs Triton from the ROCm 10 SDK channel (ROCM_TRITON_VERSION) and
 # force-reinstalling a rocm7.2.0 wheel there would break the stack, so the
 # rocm10-base flavor is excluded.
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
-ARG TRITON_PIN_VERSION="3.8.0+amd.rocm7.2.0.git7cb7b059"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git7cb7b059"
+ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
+ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
+ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"
 RUN if [ "${ATOM_BASE_IMAGE}" != "rocm10-base" ] && [ -n "${TRITON_PIN_VERSION}" ]; then \
         echo "========== [base] Pin Triton ${TRITON_PIN_VERSION} (index ${TRITON_INDEX_URL}) =========="; \
         pip install --index-url "${TRITON_INDEX_URL}" --force-reinstall --no-deps \
@@ -650,11 +650,12 @@ ARG CACHEBUST=1
 ARG ATOM_MESH_FEATURES=""
 # The vLLM image built on this one pins llguidance <1.8 and downgrades it; there
 # vLLM's own structured output serves. ATOM's native backend needs 1.9.1.
+# The grpc extra: this image serves --grpc-port, which atomesh's gRPC mode needs.
 RUN git clone $ATOM_REPO /app/ATOM && \
     cd /app/ATOM && \
     git checkout $ATOM_COMMIT && \
     ulimit -n 65536 && \
-    ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES="${ATOM_MESH_FEATURES}" python -m pip install -e .
+    ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES="${ATOM_MESH_FEATURES}" python -m pip install -e ".[grpc]"
 RUN pip show atom || true
 RUN python -c "import llguidance, re2; from importlib.metadata import version; print('structured output: llguidance', version('llguidance'))"
 
@@ -837,9 +838,9 @@ print('component imports ok: mori, atom (aiter needs a GPU: runtime-only; amdsmi
 # installs Triton from the ROCm 10 SDK channel (ROCM_TRITON_VERSION) and
 # force-reinstalling a rocm7.2.0 wheel there would break the stack, so the
 # rocm10-base flavor is excluded.
-ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release_0914/rocm-7.2.0/simple/"
-ARG TRITON_PIN_VERSION="3.8.0+amd.rocm7.2.0.git7cb7b059"
-ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git7cb7b059"
+ARG TRITON_INDEX_URL="https://pypi.amd.com/triton/release-1031/rocm-7.2.0/simple/"
+ARG TRITON_PIN_VERSION="3.9.0+amd.rocm7.2.0.git24d5394c"
+ARG TRITON_KERNELS_PIN_VERSION="1.0.0+amd.rocm7.2.0.git24d5394c"
 RUN if [ "${ATOM_BASE_IMAGE}" != "rocm10-base" ] && [ -n "${TRITON_PIN_VERSION}" ]; then \
         cur="$("${VENV_PYTHON}" -c 'import importlib.metadata as m; print(m.version("triton"))' 2>/dev/null || echo none)"; \
         if [ "${cur}" != "${TRITON_PIN_VERSION}" ]; then \

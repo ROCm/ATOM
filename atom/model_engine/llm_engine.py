@@ -13,6 +13,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
 from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
@@ -474,9 +475,12 @@ class LLMEngine:
             return num / den if den else 0.0
 
         compressed = totals["compressed_tokens"]
+        chains = self.io_processor.token_prefix_chains
         return {
             "enabled": bool(rank_stats),
             **totals,
+            # This frontend's chain work for token-id prompts, not summed over ranks.
+            "token_prefix_chains": None if chains is None else chains.stats(),
             "hit": rate(totals["cached_tokens"]),
             "compressed_hit": rate(compressed),
             "lost_to_checkpoint": rate(
@@ -700,6 +704,7 @@ def serves_greedy_ids(params: SamplingParams) -> bool:
 class InputOutputProcessor:
     # Class default: a processor built without `__init__` ships nothing.
     prefix_hash_block_size = 0
+    token_prefix_chains: TokenPrefixChains | None = None
 
     def __init__(self, config, tokenizer, block_size):
         self.config = config
@@ -741,6 +746,11 @@ class InputOutputProcessor:
             self.prefix_hash_block_size = hash_block_size_for(
                 block_size, config.decode_context_parallel_size
             )
+            self.token_prefix_chains = TokenPrefixChains(
+                envs.ATOM_TOKENIZE_CACHE_MB << 20,
+                self.prefix_hash_block_size,
+                self._reuse_block_hashes,
+            )
 
     @staticmethod
     def _per_req_cache_model_types() -> frozenset[str]:
@@ -776,6 +786,7 @@ class InputOutputProcessor:
         data_parallel_rank: int | None = None,
         dp_session_id: str | None = None,
         dp_parent_session_id: str | None = None,
+        stop_token_sequences: list[list[int]] | None = None,
     ):
         """responsible for:
         1) Tokenize
@@ -800,6 +811,7 @@ class InputOutputProcessor:
             data_parallel_rank=data_parallel_rank,
             dp_session_id=dp_session_id,
             dp_parent_session_id=dp_parent_session_id,
+            stop_token_sequences=stop_token_sequences,
         )
         return seqs[0]
 
@@ -860,6 +872,7 @@ class InputOutputProcessor:
         data_parallel_rank: int | None = None,
         dp_session_id: str | None = None,
         dp_parent_session_id: str | None = None,
+        stop_token_sequences: list[list[int]] | None = None,
     ) -> list[Sequence]:
         """Tokenize once and materialize ``sampling_params.n`` Sequences.
 
@@ -920,6 +933,9 @@ class InputOutputProcessor:
                 enable_dp_attention=self.config.enable_dp_attention,
             )
         n = max(1, int(getattr(sampling_params, "n", 1)))
+        token_prompt = multimodal_data is None and not isinstance(
+            prompt_or_tokens, (str, PrefixEncoding)
+        )
 
         if isinstance(prompt_or_tokens, str):
             prompt_or_tokens = self.encode_prompt(
@@ -954,17 +970,14 @@ class InputOutputProcessor:
                 multimodal_data,
             )
 
-        stop_token_sequences = []
-        if sampling_params.stop_strings:
-            stops = (
-                [sampling_params.stop_strings]
-                if isinstance(sampling_params.stop_strings, str)
-                else sampling_params.stop_strings
-            )
-            for stop_str in stops:
-                stop_tokens = self.tokenizer.encode(stop_str, add_special_tokens=False)
-                if stop_tokens:
-                    stop_token_sequences.append(stop_tokens)
+        if stop_token_sequences is None:  # not given as ids: encode the stop strings
+            stops = sampling_params.stop_strings or []
+            stops = [stops] if isinstance(stops, str) else stops
+            stop_token_sequences = [
+                self.tokenizer.encode(stop, add_special_tokens=False) for stop in stops
+            ]
+        # An empty sequence would match at once, ending the request at its first token.
+        stop_token_sequences = [s for s in stop_token_sequences if len(s)]
 
         if sampling_params.required_channel is not None:
             sampling_params = replace(
@@ -1022,12 +1035,19 @@ class InputOutputProcessor:
         # Runs in an executor or submit thread, not the event loop. Siblings
         # share a prompt and seed, so one chain serves them all.
         if self.prefix_hash_block_size:
+            block_hashes = (
+                None if prefix_encoding is None else prefix_encoding.block_hashes
+            )
+            chains = self.token_prefix_chains
+            if (
+                token_prompt
+                and chains is not None
+                and chains.enabled
+                and envs.ATOM_FRONTEND_PREFIX_HASH
+            ):
+                block_hashes = chains.block_hashes(seqs[0].token_ids)
             ship_prompt_hash_chain(
-                seqs[0],
-                self.prefix_hash_block_size,
-                block_hashes=(
-                    None if prefix_encoding is None else prefix_encoding.block_hashes
-                ),
+                seqs[0], self.prefix_hash_block_size, block_hashes=block_hashes
             )
             for seq in seqs[1:]:
                 seq.prompt_hash_chain = seqs[0].prompt_hash_chain
