@@ -298,3 +298,32 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+@pytest.mark.parametrize("interval", [1, 8])
+def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
+    """``pause_generation(mode="wait")`` closes the scheduler's admission and flips no hold, so the loop
+    is the one it always was: a rank that drained early (its ``is_finished`` is what the manager's
+    ``is_drained`` poll reads) takes dummy steps while a peer still finishes, and every rank steps in
+    lockstep until the last one is done."""
+    busy_until = (10, 3, 0, 0)
+    drained_at = {}
+
+    def work(rank, tick):
+        busy = tick < busy_until[rank]
+        if not busy:
+            drained_at.setdefault(rank, tick)
+        return busy
+
+    engines, failures = _run([interval] * 4, work)
+
+    assert not failures
+    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
+    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
+    assert any(kind == "dummy" for kind, _ in engines[1].events)
+    assert not any(e._generation_paused for e in engines), "no rank was held"
