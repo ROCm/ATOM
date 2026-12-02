@@ -46,6 +46,8 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# Record the CUDA graphs again, in place, in one command.
+RECAPTURE_CMD = "recapture"
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -67,6 +69,10 @@ def kv_change(cmd: str, args) -> str | None:
     # A resume reallocates the pool too, so the block tables running sequences
     # hold no longer point at their KV.
     if cmd in ("release_memory", "resume_memory") and "kv_cache" in memory_tags(args):
+        return "kv"
+    # A recapture runs the model again over the pool, and the attention builders may
+    # zero it (`reset_cache_after_capture`): the prefix index is dropped too.
+    if cmd == RECAPTURE_CMD:
         return "kv"
     return None
 
@@ -203,6 +209,7 @@ class EngineUtilityHandler:
         "release_memory": "_handle_release_memory",
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
+        RECAPTURE_CMD: "_handle_recapture",
         "configure_hidden_states": "_handle_configure_hidden_states",
         "start_profile": "_handle_start_profile",
         "stop_profile": "_handle_stop_profile",
@@ -1017,6 +1024,93 @@ class EngineUtilityHandler:
         except Exception as exc:  # noqa: BLE001 - recorded as the reason
             reasons = [repr(exc)]
         self.graphs_failed = "; ".join(reasons) or None
+
+    def _handle_recapture(self, args: dict) -> dict:
+        """Record this engine's CUDA graphs again, in place, over the KV pool it holds.
+
+        ``CoreManager`` sends it once the requests are drained, and under DP to every
+        engine in the same round of their busy loops (``dp_sync``): the model's
+        collectives run inside the capture. The pool is not released or moved; what
+        runs after the capture may zero it, so the command is a KV change (running
+        requests are preempted, the prefix index is dropped).
+
+        The engines end alike. Once the ranks have answered, the engines vote
+        (`EngineCore.agree_across_dp`: every rank of every engine recorded its
+        graphs); when any did not, every runner that did drops them too and the whole
+        group serves eagerly together (``graphs_failed``), the state a later
+        recapture or wake retries from. The reply says how it went and is never
+        raised as an error once a runner was asked: ``status`` ``"ok"``;
+        ``"degraded"``, the graphs are not back (this engine's or a peer's) and the
+        engine serves eagerly; ``"failed"``, a runner raised (the graphs of the
+        others are dropped and it is degraded too: still serving). An engine that
+        cannot (PP, P/D) refuses before anything is dropped.
+        """
+        engine = self.engine
+        if (refusal := engine._recapture_refusal()) is not None:
+            return self._refuse(RECAPTURE_CMD, args, refusal)
+        payload = RpcPayload(request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}")
+        started = time.monotonic()
+        replies, error = [], None
+        try:
+            replies = self.runner_mgr.utility_rpc(
+                "recapture_graphs", payload, timeout=_remaining_timeout(args, 600.0)
+            )
+        except Exception as exc:  # noqa: BLE001 - reported in the result
+            error = repr(exc)
+        failed = [reply for reply in replies if not reply.ok]
+        if failed:
+            error = "; ".join(f"TP rank {r.tp_rank}: {r.error}" for r in failed)
+        values = [reply.value for reply in replies] if error is None else []
+        graph_errors = [v["graph_error"] for v in values if v["graph_error"]]
+        # Every engine takes part, whatever happened here: a peer waits for it.
+        everyone_ok = engine.agree_across_dp(error is None and not graph_errors)
+        reason = error or "; ".join(graph_errors) or None
+        if not everyone_ok:
+            reason = reason or "a peer engine failed to record its graphs"
+            # Ranks whose capture worked drop theirs: the group runs alike.
+            self._degrade_runners(reason)
+        if error is not None:
+            result = {"status": "failed", "graphs": "failed", "error": error}
+            logger.error(f"{self.label}: recapture failed: {error}")
+        else:
+            result = {
+                "status": "ok" if everyone_ok else "degraded",
+                "graphs": (
+                    "failed"
+                    if not everyone_ok
+                    else (
+                        "captured"
+                        if all(v["graphs"] == "captured" for v in values)
+                        else "eager"
+                    )
+                ),
+                "capture_s": max(v["capture_s"] for v in values),
+                "error": reason,
+            }
+            logger.info(
+                f"{self.label}: recapture {result['status']}, graphs "
+                f"{result['graphs']}, {time.monotonic() - started:.1f}s"
+            )
+        self.graphs_failed = None if everyone_ok else reason
+        reply = {"cmd": RECAPTURE_CMD, "result": result}
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _degrade_runners(self, reason: str) -> None:
+        """Have every runner of this engine serve eagerly (`ModelRunner.degrade_graphs`:
+        one that already has, keeps its own reason)."""
+        payload = RpcPayload(
+            request_id=f"degrade_graphs-{uuid.uuid4().hex}", args=(reason,)
+        )
+        try:
+            replies = self.runner_mgr.utility_rpc(
+                "degrade_graphs", payload, timeout=60.0
+            )
+            problems = [r.error for r in replies if not r.ok]
+        except Exception as exc:  # noqa: BLE001 - logged: the reply already says it
+            problems = [repr(exc)]
+        if problems:
+            logger.error(f"{self.label}: degrade_graphs failed: {problems}")
 
     def _handle_clear_kv_cache(self, args: dict) -> dict:
         """Handle KV cache clear command."""

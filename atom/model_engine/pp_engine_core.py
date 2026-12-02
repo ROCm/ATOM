@@ -130,6 +130,9 @@ class PPEngineCoreProc(EngineCore):
     def _pause_wait_refusal(self) -> str:
         return "pipeline parallelism cannot pause with mode='wait'"
 
+    def _recapture_refusal(self) -> str:
+        return "pipeline parallelism cannot recapture"
+
     def pause_generation(
         self,
         deadline: float,

@@ -1127,6 +1127,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
+        "/recapture",
     }
 
 

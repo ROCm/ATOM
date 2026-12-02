@@ -4349,6 +4349,64 @@ async def stop_profile():
         raise HTTPException(status_code=500, detail=f"Failed to stop profiling: {e!s}")
 
 
+# One call at a time: a second one waits for the first to end.
+_recapture_lock = asyncio.Lock()
+_RECAPTURE_DRAIN_TIMEOUT_MAX_S = 3600.0
+
+
+@_engine_route("/recapture", methods=["POST"])
+async def recapture(raw_request: Request):
+    """Drain the engines and record their CUDA graphs again over the KV pool they
+    hold: {"drain": true, "timeout": seconds}, both optional (``LLMEngine.recapture``).
+
+    200 with the report when every engine has its graphs again. 409: an engine cannot
+    (PP, P/D, held already), nothing changed. 504: the drain or the command missed its
+    deadline. 500 with the report: an engine serves eagerly because its graphs could not
+    be recorded (every engine of a DP group together); a later call tries again. 503:
+    no engine.
+    """
+    raw = await raw_request.body()
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    drain = body.get("drain", True)
+    timeout = body.get("timeout", 300.0)
+    if not isinstance(drain, bool):
+        raise HTTPException(status_code=400, detail="drain must be true or false")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= _RECAPTURE_DRAIN_TIMEOUT_MAX_S
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="timeout must be a number of seconds in "
+            f"(0, {_RECAPTURE_DRAIN_TIMEOUT_MAX_S:g}]",
+        )
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is not initialized")
+    async with _recapture_lock:
+        try:
+            report = await asyncio.to_thread(engine.recapture, drain, float(timeout))
+        except TimeoutError as e:
+            raise HTTPException(status_code=504, detail=f"recapture: {e}")
+        except (RuntimeError, ValueError) as e:
+            raise HTTPException(status_code=409, detail=f"recapture: {e}")
+        except Exception as e:
+            logger.exception("Failed to recapture")
+            raise HTTPException(status_code=500, detail=f"recapture: {e!s}")
+    if not report["recaptured"]:
+        bad = [e for e in report["engines"] if e["status"] != "ok"]
+        reason = "; ".join(f"engine {e['engine']}: {e['error']}" for e in bad)
+        return JSONResponse(
+            status_code=500, content={"detail": f"recapture: {reason}", **report}
+        )
+    return report
+
+
 _offload_lookups_lock = asyncio.Lock()
 
 

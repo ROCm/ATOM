@@ -13,6 +13,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
+from atom.model_engine.engine_utility import RECAPTURE_CMD
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
 from atom.model_engine.prefix_hash import hash_block_size_for, ship_prompt_hash_chain
 from atom.model_engine.segment_tokenizer import PrefixEncoding, SegmentTokenizer
@@ -89,6 +90,10 @@ def prepare_config(model, tokenizer=None, **kwargs):
             "DP-attention, or -dp N --enable-dp-attention without -pcp)."
         )
     return config, tokenizer
+
+
+# What the engines are given to record their graphs again.
+_RECAPTURE_TIMEOUT_S = 600.0
 
 
 class LLMEngine:
@@ -262,6 +267,51 @@ class LLMEngine:
 
     def is_finished(self):
         return not self.io_processor.has_pending_requests()
+
+    def recapture(self, drain: bool = True, timeout: float = 300.0) -> dict:
+        """Drain the engines, record their CUDA graphs again over the KV pool they hold,
+        and let the requests they held run.
+
+        For when what a graph replays has to be read again with nothing else changed
+        (the runner changed what it calls, the weights were rewritten in place, an
+        operator wants the graphs refreshed), and the retry of a capture that failed.
+        ``drain``: the running requests finish and new ones are held
+        (``pause_generation("wait")``) for at most *timeout* seconds; without it, what
+        is running is preempted and recomputes (a KV change does that). The prefix
+        index is dropped (the capture may zero the pool).
+
+        Returns ``{"recaptured": bool, "drained": bool, "phases": {...seconds},
+        "engines": [{"engine", "status", "graphs", "capture_s", "error"}]}``.
+        ``recaptured`` is False when an engine's status is not ``"ok"``: ``"degraded"``
+        and ``"failed"`` leave every engine of a DP group serving eagerly together
+        (``atom:cudagraph_degraded_engines``), and the next call, or a wake, records
+        the graphs again. Raises ``RuntimeError`` with the reason, nothing changed, when
+        an engine cannot (pipeline parallelism, a P/D instance, held already), and
+        ``TimeoutError`` when the drain or the command missed its deadline.
+        """
+        started = time.perf_counter()
+        pause_id = self.core_mgr.pause_generation("wait", timeout) if drain else None
+        drained = time.perf_counter()
+        try:
+            # Every DP engine runs it in the same round of its loop: the capture runs
+            # the model's collectives (see `AsyncLLMEngine.wake_up`).
+            replies = self.core_mgr.broadcast_utility_command_sync(
+                RECAPTURE_CMD, timeout=_RECAPTURE_TIMEOUT_S, dp_sync=True
+            )
+        finally:
+            if pause_id is not None:
+                self.core_mgr.resume_generation(pause_id)
+        engines = [{"engine": i, **reply["result"]} for i, reply in enumerate(replies)]
+        return {
+            "recaptured": all(e["status"] == "ok" for e in engines),
+            "drained": drain,
+            "phases": {
+                "drain_s": drained - started,
+                "capture_s": max((e.get("capture_s", 0.0) for e in engines), default=0.0),
+                "total_s": time.perf_counter() - started,
+            },
+            "engines": engines,
+        }
 
     def reset_prefix_cache(self) -> bool:
         """Drop all rank-local KV/prefix-cache state.

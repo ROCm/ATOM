@@ -61,7 +61,12 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine.cudagraph_lifecycle import degrade_cudagraphs, graphs_are_off
+from atom.model_engine.cudagraph_lifecycle import (
+    degrade_cudagraphs,
+    drop_cudagraphs,
+    graphs_are_off,
+    recapture_cudagraphs,
+)
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -4476,8 +4481,41 @@ class ModelRunner:
     def degrade_graphs(self, reason: str) -> None:
         """Drop the graphs and serve eagerly until a recapture succeeds: for a runner
         whose own capture worked while a peer's failed, so that every rank of a
-        group runs alike (`cudagraph_lifecycle.degrade_cudagraphs`)."""
-        degrade_cudagraphs(self, reason)
+        group runs alike (`cudagraph_lifecycle.degrade_cudagraphs`). One already
+        degraded keeps the reason it has."""
+        if self.graphs_failed is None:
+            degrade_cudagraphs(self, reason)
+
+    def recapture_graphs(self) -> dict:
+        """Drop the CUDA graphs and record them again over the weights and the KV pool
+        this runner holds, and say how it went; the engine's ``recapture`` command
+        (`EngineUtilityHandler._handle_recapture`), with nothing running.
+
+        What a graph replays is read again when it is recorded, so this is how a
+        change of what the forward calls reaches the graphs, and the retry of a
+        capture that failed (``graphs_failed``: the runner serves eagerly until one
+        succeeds). The pool is not moved; the capture may zero it
+        (`reset_cache_after_capture`). A runner started eager (``enforce_eager``) has
+        no graphs and reports so. A capture that fails leaves the runner degraded
+        (`recapture_cudagraphs`) and is reported, not raised.
+        """
+        if self.enforce_eager:
+            return {"graphs": "eager", "graph_error": None, "capture_s": 0.0}
+        started = time.perf_counter()
+        try:
+            torch.cuda.synchronize()
+            drop_cudagraphs(self)
+            torch.cuda.empty_cache()  # the graph pool goes back before the next one
+            recapture_cudagraphs(self)
+        except Exception as exc:  # noqa: BLE001 - reported; the runner is degraded
+            logger.exception(f"[{self.rank_name}] recapture of the CUDA graphs failed")
+            if self.graphs_failed is None:  # failed before the capture: drop what is left
+                degrade_cudagraphs(self, repr(exc))
+        return {
+            "graphs": "captured" if self.graphs_failed is None else "failed",
+            "graph_error": self.graphs_failed,
+            "capture_s": time.perf_counter() - started,
+        }
 
     @torch.inference_mode()
     def _tr_hybrid_active(self) -> bool:

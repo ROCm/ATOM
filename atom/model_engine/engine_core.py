@@ -559,6 +559,17 @@ class EngineCore:
         """Why this engine class cannot pause with mode="wait" (None: it can)."""
         return None
 
+    def agree_across_dp(self, ok: bool) -> bool:
+        """Whether *ok* holds on every engine of the DP group: one verdict they all
+        read. A lone engine's is its own. The engines call it in the same round of
+        their loops (``dp_sync``), so none is left waiting for peers."""
+        return ok
+
+    def _recapture_refusal(self) -> str | None:
+        """Why this engine class cannot record its graphs again in one command
+        (None: it can)."""
+        return None
+
     def pause_generation(
         self,
         deadline: float,
@@ -1733,6 +1744,18 @@ class DPEngineCoreProc(EngineCore):
             return local_has_unfinished, True, local_held, None
 
 
+    def agree_across_dp(self, ok: bool) -> bool:
+        try:
+            verdict = torch.tensor([int(ok)], dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                verdict, op=torch.distributed.ReduceOp.MIN, group=self.dp_group
+            )
+            return bool(verdict.item())
+        except RuntimeError as e:
+            logger.warning(f"{self.label}: agree_across_dp failed: {e}")
+            return False
+
+
 # ---------------------------------------------------------------------------
 # Disaggregated prefill/decode engine cores
 # ---------------------------------------------------------------------------
@@ -1757,6 +1780,9 @@ class PrefillEngineCore(EngineCore):
 
     def _pause_wait_refusal(self) -> str:
         return "a prefill instance of a P/D pair cannot pause with mode='wait'"
+
+    def _recapture_refusal(self) -> str:
+        return "a prefill instance of a P/D pair cannot recapture"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
 
@@ -2001,6 +2027,9 @@ class DecodeEngineCore(EngineCore):
 
     def _pause_wait_refusal(self) -> str:
         return "a decode instance of a P/D pair cannot pause with mode='wait'"
+
+    def _recapture_refusal(self) -> str:
+        return "a decode instance of a P/D pair cannot recapture"
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self._disagg_d2p_addr = config.disagg_d2p_addr  # PUSH: send BlockAssignment
