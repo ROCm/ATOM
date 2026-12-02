@@ -1042,6 +1042,49 @@ class ProfilerConfig:
 
 
 @dataclass
+class InsightEventBusConfig:
+    """Bounds on each Insight sink's queue."""
+
+    queue_size: int = 65536  # events per sink; a full queue drops the new event
+    max_queue_mb: float = 64.0  # estimated bytes per sink
+    shutdown_timeout_s: float = 5.0
+
+
+def _insight_sinks() -> dict[str, Any]:
+    return {"jsonl": {"enabled": True, "flush_interval_s": 2.0}}
+
+
+def _insight_collectors() -> dict[str, Any]:
+    return {
+        "engine": {
+            "enabled": True,
+            "backend": "auto",
+            "interval_s": 2.0,
+            "timeout_s": 5.0,
+        }
+    }
+
+
+@dataclass
+class InsightConfig:
+    """AtomRL Insight: RL observability, off by default.
+
+    Each plugin section is keyed by the plugin's name, so one override switches
+    a plugin: ``insight.collectors.engine.enabled=false``. Analyzers and
+    reporters run offline and are chosen on ``python -m atomrl.insight``'s
+    command line.
+    """
+
+    enabled: bool = False
+    output_dir: str = "outputs/insight"
+    run_id: str = ""  # empty: generated; an existing run's id continues it
+    event_bus: InsightEventBusConfig = field(default_factory=InsightEventBusConfig)
+    sinks: dict[str, Any] = field(default_factory=_insight_sinks)
+    collectors: dict[str, Any] = field(default_factory=_insight_collectors)
+    profilers: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class AtomRLConfig:
     """Top-level configuration for AtomRL."""
 
@@ -1062,6 +1105,7 @@ class AtomRLConfig:
     assembly: RuntimeAssemblyConfig = field(default_factory=RuntimeAssemblyConfig)
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    insight: InsightConfig = field(default_factory=InsightConfig)
     num_training_steps: int = 1000
     seed: int = 42
     val_dataset: str = ""

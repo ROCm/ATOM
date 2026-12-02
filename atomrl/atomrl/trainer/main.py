@@ -88,6 +88,7 @@ def main() -> None:
     from atomrl.architecture.assembly.runtime_assembler import RuntimeAssembler
     from atomrl.core.config import AtomRLConfig
     from atomrl.core.types import AlgorithmName
+    from atomrl.insight.integration.bootstrap import bootstrap
     from atomrl.trainer.callbacks import (
         CheckpointCallback,
         EvalCallback,
@@ -165,22 +166,35 @@ def main() -> None:
 
     trainer.callbacks = cbs
 
+    # Insight starts before setup(), where the worker groups are launched, and
+    # its callback runs first so W&B sees the step metrics it adds.
+    insight = bootstrap(config)
+    trainer.observer = insight.observer
+    if insight.callback is not None:
+        trainer.callbacks.insert(0, insight.callback)
+
+    run_state = "failed"
     try:
         trainer.setup()
         _replay = os.environ.get("LUMEN_REPLAY_DUMP")
         if _replay:
             trainer.replay_compare(_replay)
+            run_state = "complete"
             return
         trainer.train()
+        run_state = "complete"
     except KeyboardInterrupt:
+        run_state = "interrupted"
         logger.info("Training interrupted by user.")
     except Exception:
         logger.exception("Training failed.")
         sys.exit(1)
     finally:
+        insight.stop_collectors()
         trainer.cleanup()
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+        insight.close(run_state)
 
     logger.info("AtomRL finished.")
 

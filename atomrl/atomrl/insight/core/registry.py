@@ -91,4 +91,9 @@ def builtin_registry() -> PluginRegistry:
     """A registry with the built-in plugins of this release."""
     registry = PluginRegistry()
     registry.register("sink", "jsonl", "atomrl.insight.plugins.sinks.jsonl:JsonlSink")
+    registry.register(
+        "collector",
+        "engine",
+        "atomrl.insight.plugins.collectors.engine:EngineCollector",
+    )
     return registry

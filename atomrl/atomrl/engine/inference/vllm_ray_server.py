@@ -36,6 +36,9 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
+from atomrl.insight.api.engine import BOUNDARIES, COUNTER_KEYS, GAUGE_KEYS
+
 logger = logging.getLogger(__name__)
 # A Ray actor configures no logging at all, so records fall through to
 # `logging.lastResort`, which drops anything below WARNING. Everything
@@ -83,6 +86,8 @@ def _copy_vllm_runtime_env(env_vars: dict[str, str]) -> None:
 class VLLMRayServer:
     """Ray actor hosting one vLLM AsyncLLM engine on a single pinned GPU."""
 
+    _insight_instance: str | None = None  # which engine process, for Insight
+
     def __init__(
         self,
         model_name: str,
@@ -104,6 +109,25 @@ class VLLMRayServer:
         self.engine = None
         self._http_task = None
         self._http_ready = False
+        self._insight_instance = uuid4().hex[:12]
+
+    def get_process_info(self, attempt_dir: str | None = None) -> dict[str, Any]:
+        """This server's process, host and GPU identity, for Insight's manifest."""
+        from atomrl.utils.process_info import process_info
+
+        return {"replica": self.replica_rank, **process_info(attempt_dir)}
+
+    def engine_stats(self) -> dict[str, Any]:
+        """Insight's snapshot. vLLM's statistics come later, so every value is None."""
+        return {
+            "replica": self.replica_rank,
+            "instance": self._insight_instance,
+            "read_wall_ns": time.time_ns(),
+            "resolution_s": None,
+            "boundary": None,
+            **{key: None for key in COUNTER_KEYS + GAUGE_KEYS},
+            BOUNDARIES: [],
+        }
 
     def _log_kv_pool(self) -> None:
         """Say how many KV blocks this engine actually got.
@@ -540,7 +564,7 @@ class VLLMRayServer:
         return True
 
 
-class VLLMReplicaManager:
+class VLLMReplicaManager(EngineStatsPollMixin):
     """Driver-side controller for a fleet of colocated ``VLLMRayServer`` actors.
 
     Mirrors verl's ``vLLMReplica`` placement + ``LLMServerManager`` fan-out +

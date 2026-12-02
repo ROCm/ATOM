@@ -227,6 +227,12 @@ class BaseWorker(ABC):
             "gpu_ids": [str(g) for g in gpu_ids],
         }
 
+    def get_process_info(self, attempt_dir: str | None = None) -> dict[str, Any]:
+        """This worker's process, host and GPU identity, for Insight's manifest."""
+        from atomrl.utils.process_info import process_info
+
+        return {"rank": self.rank, **process_info(attempt_dir)}
+
     def setup_distributed(
         self,
         rank: int,
