@@ -216,6 +216,7 @@ class CheckpointRecord:
     unit_ids: tuple[int, ...]
     state: str = COPYING
     pin_count: int = 0
+    restores: int = 0
     # The image the storing request resumed from, or -1. Demoted the first
     # time this one is restored; see
     # `PagedStateCheckpointCoordinator.rerank_checkpoints`.
@@ -477,13 +478,14 @@ class PageUnitCheckpointStore:
 
     def demote(self, prefix_hash: int) -> bool:
         """Make `prefix_hash`'s READY image the first to evict; False if it is
-        no longer held.
+        no longer held, or if more than one request has resumed from it (a
+        shared prefix, not one conversation's superseded turn).
 
         Not released: a request that shares the prefix may still restore it,
         and `begin_restore` then moves it back to the warm end.
         """
         checkpoint_id = self.lookup(prefix_hash)
-        if checkpoint_id < 0:
+        if checkpoint_id < 0 or self.records[checkpoint_id].restores > 1:
             return False
         self._lru.move_to_end(checkpoint_id, last=False)
         self._lru[checkpoint_id] = float("-inf")
@@ -544,6 +546,7 @@ class PageUnitCheckpointStore:
             return None
         record = self.records[checkpoint_id]
         record.pin_count += 1
+        record.restores += 1
         self._lru.move_to_end(checkpoint_id)
         self._lru[checkpoint_id] = monotonic()
         op = CheckpointRestoreOp(
