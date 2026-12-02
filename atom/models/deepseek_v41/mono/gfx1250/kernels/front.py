@@ -1292,7 +1292,10 @@ def x8_self(c, TR):
             for o in range_constexpr(5):
                 s = s + s.shuffle_xor(16 >> o, 32)
             if l == 0:
-                hx.lstore(sm + X8LS_ + X8RS(TR) + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+                if fx.const_expr(TR <= 14):
+                    hx.lstore(sm + X8LS_ + X8RS(TR) + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
+                else:   # (c4) the x8 rows go to global: LDS X8LO.. holds only the rows' rstd
+                    hx.lstore(sm + X8LO + rowoff(w, p) * 4, rsq(s * F32(1.0 / H) + F32(c["norm_eps"])))
     hx.bar()
     NBK = TR * (H // 32)
     for it in range_constexpr((NBK + 255) // 256):
@@ -1300,7 +1303,10 @@ def x8_self(c, TR):
         if blk < NBK:
             rr = blk // (H // 32)
             bc = blk % (H // 32)
-            rs = hx.lload(sm + X8LS_ + X8RS(TR) + rr * 4, F32)
+            if fx.const_expr(TR <= 14):
+                rs = hx.lload(sm + X8LS_ + X8RS(TR) + rr * 4, F32)
+            else:
+                rs = hx.lload(sm + X8LO + rr * 4, F32)
             xv = [hx.gload(c["x1g"] + i64(rr * H + bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             nv = [hx.gload(c["nw"] + i64(bc * 32 + 8 * h) * 2, BF16, 8, align=16) for h in range(4)]
             vals = [bf((xv[h][e].to(F32) * rs) * nv[h][e].to(F32)).to(F32) for h in range(4) for e in range(8)]
@@ -1309,9 +1315,16 @@ def x8_self(c, TR):
                 am = fx.max(am, abs(vals[e]))
             code = e8m0_of(am)
             words = q8words(vals, inv_pow2(code))
-            hx.lstore(sm + X8LO + rr * H + bc * 32, fx.Vector.from_elements(words[:4], I32), align=16)
-            hx.lstore(sm + X8LO + rr * H + bc * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
-            hx.lstore(sm + X8LS_ + rr * (H // 32) + bc, code.to(fx.Int8))
+            if fx.const_expr(TR <= 14):
+                hx.lstore(sm + X8LO + rr * H + bc * 32, fx.Vector.from_elements(words[:4], I32), align=16)
+                hx.lstore(sm + X8LO + rr * H + bc * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
+                hx.lstore(sm + X8LS_ + rr * (H // 32) + bc, code.to(fx.Int8))
+            else:   # (c4) TR > 14: the TR x 5120 B rows do not fit the LDS: every shared CTA writes them to the global x8 / xs itself
+                hx.stx_dev(c["x8"] + i64(rr * H + bc * 32), fx.Vector.from_elements(words[:4], I32))
+                hx.stx_dev(c["x8"] + i64(rr * H + bc * 32 + 16), fx.Vector.from_elements(words[4:], I32))
+                hx.gstore(c["xs"] + i64(rr * (H // 32) + bc), code.to(fx.Int8), scope="agent", align=1)
+    if fx.const_expr(TR > 14):
+        hx.wait_storecnt0()
     hx.bar()
 
 

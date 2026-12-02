@@ -30,7 +30,7 @@ def rowoff(x, p):
 def X8LS(TR):
     """LDS offset of the x8_self code rows: X8LO + TR rows x 5120 (c1: 250720). TR <= 14 only
     (codes + rstd end below RKEEP = 294912)."""
-    return 220000 + max(TR, 6) * 5120   # (a draft launch has TR = 5 rows: the c1 layout, 250720)
+    return 220000 + max(min(TR, 14), 6) * 5120   # (a draft launch has TR = 5 rows: the c1 layout, 250720; past 14 rows the rows are global: f0_row's one LDS row only)
 
 
 def RSTR(TR):

@@ -1271,11 +1271,17 @@ def layer_part(E, Ly, part):
     shc, rr_, ss_ = MS.rslot(b)
     if shc:   # the shared expert's UG (all rows), then (6 of them) the FFN mix sums + Sinkhorn
         FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(PM.x1f), part2=plog(PM.p2f), nw=ltab(fp, Ly, "nw")(),
-                        norm_eps=D.RMS_EPS, **fpf), TR)
+                        norm_eps=D.RMS_EPS, **({"x8": fptr(fp, "fx8"), "xs": fptr(fp, "fxs")} if TR > 14 else {}), **fpf), TR)
         jsh = b - MS.SC0
         ip = jsh * MS.NRC
         if (jsh < TR) & ((ip < MS.SC0).select(ip, ip + MS.NSC) >= FS.RCTA0):   # a row whose (r, 0) CTA routes: its x8 out
-            MS.x8_pub(cr, jsh, jsh)   # from here (x8_self: every row already in LDS)
+            if fx.const_expr(TR <= 14):
+                MS.x8_pub(cr, jsh, jsh)   # from here (x8_self: every row already in LDS)
+            else:   # (c4) the rows are global already (x8_self): the flag only; rows 16.. are this CTA's too
+                MS.x8_flag(cr, jsh)
+        if fx.const_expr(TR > 16):
+            if jsh + 16 < TR:
+                MS.x8_flag(cr, jsh + 16)
         MS.shared_ug(cr, b - MS.SC0, TR)
         if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
             FS.mix_l1(dict(t=t, part2=plog(PM.p2f), part3=plog(PM.p3f), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1), TR=TR),

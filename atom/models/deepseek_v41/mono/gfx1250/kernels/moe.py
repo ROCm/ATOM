@@ -1416,7 +1416,7 @@ def shared_ug(c, j, TR):
             iu2 = kk * SMX + q
             if fx.const_expr(iu2 + NBX < NU):
                 sha_issue(iu2 + NBX)
-        if fx.const_expr(RW):   # (S5 h24) the routed worker: B from the global x8 rows (X8LO is dead in its UG)
+        if fx.const_expr(RW or TR > 14):   # (S5 h24) the routed worker: B from the global x8 rows (X8LO is dead in its UG); (c4) TR > 14: every x8 row is global
             bq, bs = ldb_g(c["x8"] + i64(rowx) * H, c["xs"] + i64(rowx) * (H // 32), ks0 + kk, l)
         else:
             p = sm + X8LO + rowx * H + (ks0 + kk) * 128 + (l // 16) * 16
@@ -1541,6 +1541,16 @@ def sh_act_q8(c, r, l, sm):
         hx.lstore(sm + SHAL + l * 32, zv, align=16)
         hx.lstore(sm + SHAL + l * 32 + 16, zv, align=16)
         hx.lstore(sm + SHAL + 640 + l, I32(1).to(fx.Int8))
+
+
+@ASTRewriter.transform
+def x8_flag(c, r):
+    """(c4, TR > 14) x8_self already wrote this CTA's rows to the global x8 / xs: the row's LL flag only (the union UG's B rows)."""
+    t = c["t"]
+    hx.wait_storecnt0()
+    hx.bar()
+    if t == 0:
+        hx.put(c["xflag"] + i64(r) * 8, I32(0), c["xtag"])
 
 
 @ASTRewriter.transform
