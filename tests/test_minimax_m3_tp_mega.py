@@ -6,8 +6,11 @@ once a step.
 
 Every step runs the kernel, which all-reduces in the same launch, so
 whatever reads the output next -- the next layer's input norm, the final
-norm, the DSpark tap -- skips its own all-reduce statically, for every row
-count.
+norm, the DSpark tap -- skips its own all-reduce, by a flag the real
+constructors set from the config. The layers and the model are built through
+their real `__init__` (attention / MoE / MLP stand-ins inside), and the norms
+run the real `fused_allreduce_gemma_rms_norm[_quant]` at TP 4 with only the
+collective ops replaced, so each all-reduce is counted where it happens.
 """
 
 from __future__ import annotations
@@ -19,42 +22,266 @@ import torch
 from aiter_stub import atom_without_aiter
 from torch import nn
 
-SERVED_MAX = 64
+TP = 4
 
 
 @pytest.fixture(scope="module")
-def m3():
-    """The model module; on a host without a usable AITER (the CPU job)
-    against its stand-ins."""
+def mods():
+    """The model and layernorm modules; on a host without a usable AITER (the
+    CPU job) against its stand-ins."""
     with atom_without_aiter() as load:
-        yield load("atom.models.minimax_m3.model")
+        yield SimpleNamespace(
+            m3=load("atom.models.minimax_m3.model"),
+            ln=load("atom.model_ops.layernorm"),
+        )
 
 
 @pytest.fixture
-def reductions(monkeypatch, m3):
-    """A log of every all-reduce: by the kernel, the block, or a consumer
-    (a fused all-reduce norm called without ``reduced``, the DSpark tap)."""
+def m3(mods):
+    return mods.m3
+
+
+class _Norm(nn.Module):
+    """A Gemma RMSNorm stand-in: add, no math (the counts are the point)."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.ones(8)
+        self.variance_epsilon = 1e-6
+
+    def forward(self, x, residual=None):
+        if residual is None:
+            return x
+        return x + residual, x + residual
+
+
+class _Attention(nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.qkv_proj = "qkv"
+
+    def forward(self, positions, hidden_states, hidden_states_scale=None):
+        return hidden_states
+
+
+class _Block(nn.Module):
+    """The MoE block / dense MLP stand-in: its output as is."""
+
+    def __init__(self, config=None, layer_id=-1, **kwargs):
+        super().__init__()
+        self.gate_up_proj = "gate_up"
+        self.tp_mega = False
+
+    def forward(self, hidden_states, x_scale=None):
+        return hidden_states
+
+
+@pytest.fixture
+def world(monkeypatch, mods):
+    """TP 4 with every collective replaced by a counter: the fused all-reduce
+    norms (plain and FP8 quant) and the plain all-reduce (the DSpark tap).
+    Returns the log and a switch for `--moe-backend mega`."""
+    m3, ln = mods.m3, mods.ln
     log = []
+    backend = {"name": "mega"}
+
+    def fused(hidden, residual, weight, eps, gemma_norm):
+        log.append("fused_allreduce_rmsnorm")
+        return hidden + residual, hidden + residual
+
+    def fused_quant(hidden, residual, weight, eps, quant_type, gemma_norm):
+        log.append("fused_allreduce_rmsnorm_quant")
+        return hidden + residual, hidden + residual, None
 
     def all_reduce(hidden):
         log.append("all_reduce")
         return hidden
 
-    def fused(hidden, residual, norm, reduced=False):
-        log.append(("norm", norm, reduced))
-        if not reduced:
-            log.append("all_reduce")
-        return hidden + residual, hidden + residual
+    import aiter
 
-    def fused_quant(hidden, residual, norm, reduced=False):
-        out, residual_out = fused(hidden, residual, norm, reduced)
-        return out, None, residual_out
-
+    monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: TP)
+    monkeypatch.setattr(ln, "tensor_model_parallel_fused_allreduce_rmsnorm", fused)
+    monkeypatch.setattr(
+        ln, "tensor_model_parallel_fused_allreduce_rmsnorm_quant", fused_quant
+    )
+    # (the reduced quant path quantizes after the norm)
+    monkeypatch.setattr(
+        aiter,
+        "get_hip_quant",
+        lambda quant_type: lambda x, quant_dtype: (x, None),
+        raising=False,
+    )
     monkeypatch.setattr(m3, "tensor_model_parallel_all_reduce", all_reduce)
-    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm", fused)
-    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm_quant", fused_quant)
-    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
-    return log
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: TP)
+    monkeypatch.setattr(
+        m3,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            moe_backend=backend["name"],
+            sequence_parallel_size=1,
+            enable_expert_parallel=False,
+        ),
+    )
+    monkeypatch.setattr(m3, "MiniMaxM3Attention", _Attention)
+    monkeypatch.setattr(m3, "MiniMaxM3SparseAttention", _Attention)
+    monkeypatch.setattr(m3, "MiniMaxM3MLP", _Block)
+
+    def moe(config, layer_id, **kwargs):
+        # the real block's flag, from the same predicate its __init__ uses
+        block = _Block()
+        block.tp_mega = m3._tp_mega_layer(config, layer_id)
+        return block
+
+    monkeypatch.setattr(m3, "MiniMaxM3MoE", moe)
+    return SimpleNamespace(log=log, backend=backend)
+
+
+def _config(moe_layers):
+    """A text config whose layer `i` is MoE where `moe_layers[i]`."""
+    return SimpleNamespace(
+        hidden_size=8,
+        rms_norm_eps=1e-6,
+        dense_intermediate_size=16,
+        num_hidden_layers=len(moe_layers),
+        moe_layer_freq=[int(moe) for moe in moe_layers],
+    )
+
+
+def _layer(m3, config, layer_num):
+    """A decoder layer from the real constructor, its norms swapped for the
+    stand-in after construction (the flags stay the constructor's)."""
+    layer = m3.MiniMaxM3DecoderLayer(
+        config, f"model.layers.{layer_num}", layer_num=layer_num
+    )
+    layer.input_layernorm = _Norm()
+    layer.post_attention_layernorm = _Norm()
+    return layer
+
+
+# -- the real fused norms ------------------------------------------------------
+
+
+@pytest.mark.parametrize("quant", [False, True])
+@pytest.mark.parametrize("reduced", [False, True])
+def test_the_real_fused_norm_skips_its_all_reduce_only_when_reduced(
+    mods, world, quant, reduced
+):
+    """At TP 4, `reduced=True` runs add + norm (+ quant) with no collective;
+    `reduced=False` runs the fused all-reduce norm."""
+    ln = mods.ln
+    fn = (
+        ln.fused_allreduce_gemma_rms_norm_quant
+        if quant
+        else ln.fused_allreduce_gemma_rms_norm
+    )
+    hidden, residual = torch.ones(3, 8), torch.ones(3, 8)
+    fn(hidden, residual, _Norm(), reduced=reduced)
+    want = "fused_allreduce_rmsnorm_quant" if quant else "fused_allreduce_rmsnorm"
+    assert world.log == ([] if reduced else [want])
+
+
+# -- the decoder layer, built from the config ---------------------------------
+
+
+@pytest.mark.parametrize("backend", ["mega", "standard"])
+def test_the_constructor_sets_input_reduced_after_a_tp_mega_layer(m3, world, backend):
+    """Layers: dense, MoE, MoE, dense. Under TP MegaMoE the layer after each
+    MoE layer takes its input reduced; nothing else does."""
+    world.backend["name"] = backend
+    config = _config([False, True, True, False])
+    flags = [_layer(m3, config, i).input_reduced for i in range(4)]
+    mega = backend == "mega"
+    assert flags == [False, False, mega, mega]
+
+
+@pytest.mark.parametrize("fp8_qkv", [False, True])
+@pytest.mark.parametrize("backend", ["mega", "standard"])
+def test_a_layer_after_a_tp_mega_layer_reduces_only_its_attention_output(
+    m3, monkeypatch, world, backend, fp8_qkv
+):
+    """Layer 2 follows the MoE layer 1. Its input norm (plain, or with the FP8
+    quant its qkv_proj takes) all-reduces only without TP MegaMoE; the
+    post-attention norm always does (the attention output is TP-partial)."""
+    world.backend["name"] = backend
+    monkeypatch.setattr(
+        m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
+    )
+    layer = _layer(m3, _config([False, True, True, False]), 2)
+    x = torch.ones(5, 8)
+    layer.forward(None, x, torch.zeros_like(x))
+    input_norm = (
+        ["fused_allreduce_rmsnorm_quant"] if fp8_qkv else ["fused_allreduce_rmsnorm"]
+    )
+    expected = [] if backend == "mega" else input_norm
+    assert world.log == [*expected, "fused_allreduce_rmsnorm"]
+
+
+@pytest.mark.parametrize("backend", ["mega", "standard"])
+def test_the_dspark_tap_reduces_only_a_partial_output(m3, world, backend):
+    world.backend["name"] = backend
+    layer = _layer(m3, _config([False, True]), 1)
+    out = layer.aux_hidden_state((torch.ones(4, 8), torch.ones(4, 8)))
+    torch.testing.assert_close(out, torch.full((4, 8), 2.0))
+    assert world.log == ([] if backend == "mega" else ["all_reduce"])
+
+
+# -- the model's final norm ----------------------------------------------------
+
+
+class _Layer(nn.Module):
+    def __init__(self, config, prefix, **kwargs):
+        super().__init__()
+
+    def forward(self, positions, hidden_states, residual):
+        return hidden_states, residual
+
+
+@pytest.mark.parametrize("last_moe", [True, False])
+@pytest.mark.parametrize("backend", ["mega", "standard"])
+def test_the_final_norm_after_a_tp_mega_last_layer_does_not_reduce(
+    m3, monkeypatch, world, backend, last_moe
+):
+    """`MiniMaxM3Model` built by its real constructor, its forward run
+    through the final norm (a last PP stage, layers as stand-ins): the final
+    norm all-reduces unless the last layer is a TP MegaMoE layer."""
+    from atom.config import CompilationLevel
+
+    world.backend["name"] = backend
+    monkeypatch.setattr(m3, "pp_holds_embedding", lambda atom_config: False)
+    monkeypatch.setattr(
+        m3,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+    )
+
+    def make_layers(num, layer_fn, prefix, layer_num_offset=0):
+        layers = [layer_fn(prefix=f"{prefix}.{i}", layer_num=i) for i in range(num)]
+        return 0, num, nn.ModuleList(layers)
+
+    monkeypatch.setattr(m3, "make_layers", make_layers)
+    config = _config([True, last_moe])
+    atom_config = SimpleNamespace(
+        hf_config=config,
+        kv_cache_dtype="fp8",
+        index_cache_dtype="fp8",
+        quant_config=None,
+        torch_dtype=torch.bfloat16,
+        max_num_batched_tokens=64,
+        compilation_config=SimpleNamespace(level=CompilationLevel.NO_COMPILATION),
+    )
+    model = m3.MiniMaxM3Model(atom_config, prefix="model", layer_type=_Layer)
+    model.norm = _Norm()
+    reduced = backend == "mega" and last_moe
+    assert model.norm_input_reduced is reduced
+    x = torch.ones(3, 8)
+    out = model.forward(
+        None, None, intermediate_tensors={"hidden_states": x, "residual": x}
+    )
+    torch.testing.assert_close(out, x * 2)
+    assert world.log == ([] if reduced else ["fused_allreduce_rmsnorm"])
+
+
+# -- the block -----------------------------------------------------------------
 
 
 def _moe(m3, backend):
@@ -67,90 +294,39 @@ def _moe(m3, backend):
     return moe
 
 
-def _backend(reductions, calls):
-    def forward(experts, hidden, logits, shared):
-        calls.append((hidden.shape[0], shared))
-        reductions.append("all_reduce")  # inside the kernel's launch
-        return hidden * 3
-
-    return SimpleNamespace(forward=forward)
-
-
 @pytest.mark.parametrize("rows", [1, 897, 1024, 6145, 8192, 32768])
-def test_every_step_runs_the_kernel_and_is_reduced_once(m3, reductions, rows):
+def test_every_step_runs_the_kernel_and_is_reduced_once(m3, world, rows):
     """No fallback to the standard MoE: whatever the row count, the block's
     output comes from the kernel, all-reduced there and nowhere else."""
     calls = []
-    moe = _moe(m3, _backend(reductions, calls))
+
+    def forward(experts, hidden, logits, shared):
+        calls.append((hidden.shape[0], shared))
+        return hidden * 3
+
+    moe = _moe(m3, SimpleNamespace(forward=forward))
     moe._forward = None  # the standard path must not run (None: TypeError)
     hidden = torch.ones(rows, 4)
     out = moe.tp_mega_forward(hidden)
     torch.testing.assert_close(out, hidden * 3)
-    assert reductions == ["all_reduce"]
+    assert world.log == []
     # The block hands the backend its own shared expert, explicitly.
     assert calls == [(rows, moe.tp_mega_shared)]
 
 
-def _decoder(m3, monkeypatch, input_reduced, tp_mega, fp8_qkv=False):
-    """A MoE decoder layer; ``fp8_qkv``: its qkv_proj takes per-token FP8, so
-    the input norm is the fused all-reduce + norm + quant."""
-    layer = object.__new__(m3.MiniMaxM3DecoderLayer)
-    nn.Module.__init__(layer)
-    monkeypatch.setattr(
-        m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
-    )
-    layer.self_attn = lambda positions, hidden_states, hidden_states_scale: (
-        hidden_states
-    )
-    layer.self_attn.qkv_proj = "qkv"  # (read by the stubbed check only)
-    layer.is_moe_layer = True
-    layer.block_sparse_moe = lambda hidden: hidden
-    layer.block_sparse_moe.tp_mega = tp_mega
-    layer.input_layernorm = "input_layernorm"
-    layer.post_attention_layernorm = "post_attention_layernorm"
-    layer.input_reduced = input_reduced
-    return layer
-
-
-@pytest.mark.parametrize("fp8_qkv", [True, False])
-@pytest.mark.parametrize("input_reduced", [True, False])
-def test_the_input_norm_after_a_tp_mega_layer_skips_its_all_reduce(
-    m3, monkeypatch, reductions, input_reduced, fp8_qkv
-):
-    layer = _decoder(m3, monkeypatch, input_reduced, False, fp8_qkv)
-    x = torch.ones(SERVED_MAX + 1, 4)
-    layer.forward(None, x, torch.zeros_like(x))
-    norms = [entry for entry in reductions if isinstance(entry, tuple)]
-    assert norms == [
-        ("norm", "input_layernorm", input_reduced),
-        # The attention output is TP-partial: that norm always reduces it.
-        ("norm", "post_attention_layernorm", False),
-    ]
-
-
-@pytest.mark.parametrize("tp_mega", [True, False])
-def test_the_dspark_tap_reduces_only_a_partial_output(
-    m3, monkeypatch, reductions, tp_mega
-):
-    layer = _decoder(m3, monkeypatch, False, tp_mega)
-    out = layer.aux_hidden_state((torch.ones(4, 4), torch.ones(4, 4)))
-    torch.testing.assert_close(out, torch.full((4, 4), 2.0))
-    assert reductions == ([] if tp_mega else ["all_reduce"])
-
-
 @pytest.mark.parametrize("selected", [True, False])
-def test_the_reduced_flags_follow_the_layer_before(m3, monkeypatch, selected):
-    """`_tp_mega_layer` is what sets `input_reduced` (layer i - 1) and the
-    final norm's flag (the last layer): MoE layers under TP MegaMoE only."""
+def test_tp_mega_layer_is_the_moe_layers_under_the_mega_backend(
+    m3, monkeypatch, selected
+):
     monkeypatch.setattr(m3, "tp_mega_moe_selected", lambda config: selected)
     monkeypatch.setattr(m3, "get_current_atom_config", lambda: None)
     monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
-    monkeypatch.setattr(m3, "_is_moe_layer", lambda config, i: i != 1)
-    assert [m3._tp_mega_layer(None, i) for i in (-1, 0, 1, 2)] == [
+    config = _config([True, False, True])
+    assert [m3._tp_mega_layer(config, i) for i in (-1, 0, 1, 2)] == [
         False,
         selected,
         False,
         selected,
     ]
     monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
-    assert not m3._tp_mega_layer(None, 0)
+    assert not m3._tp_mega_layer(config, 0)

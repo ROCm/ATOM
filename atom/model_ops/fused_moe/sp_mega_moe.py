@@ -4,7 +4,8 @@
 Enabled by `--moe-backend mega` with `--sequence-parallel-size` > 1. On pure TP
 (no EP, no SP) it runs the same kernel in its `ar` mode (`TPMegaMoE`), with
 the MXFP8 shared expert computed inside the kernel (AITER's ``w1_shared``).
-`FusedMoE.forward_impl` hands it the row counts it serves, on every MoE layer.
+Under SP `FusedMoE.forward_impl` hands it the row counts it serves; on TP the
+model's MoE block calls it on every step.
 One runtime is shared by the sequential MoE layers; its collective buffers and
 launch epochs must survive layer/graph boundaries.
 Large token shards are tiled locally, with the same tiles on every SP rank.
@@ -108,7 +109,7 @@ def _unsupported_layer(layer, tp=False, shared=None):
         or method.intermediate_pad != 0
     ):
         return "needs MXFP4 FlyDSL experts without Triton MoE, GU interleave or padding"
-    # TP: the MoE block all-reduces a step the kernel does not take itself.
+    # TP: the kernel all-reduces; a FusedMoE that also reduced would do it twice.
     if (
         layer.reduce_results
         or layer.expert_layout.uses_dispatch_remap
@@ -535,7 +536,13 @@ def _plan(config, layers, shared=None):
 
 
 def _refuse(reason, mode="Ulysses SP"):
-    return RuntimeError(f"--moe-backend mega with {mode}: {reason}")
+    hint = (
+        " (on pure TP it serves MiniMax-M3 MoE layers; other models run "
+        "MegaMoE with --enable-expert-parallel)"
+        if mode == "TP"
+        else ""
+    )
+    return RuntimeError(f"--moe-backend mega with {mode}: {reason}{hint}")
 
 
 def initialize_sp_mega_moe(model, config):
@@ -576,38 +583,34 @@ def initialize_sp_mega_moe(model, config):
 
     tile = tp_local_token_tile if tp else local_token_tile
     max_local_rows = tile(config.max_num_batched_tokens, group.world_size)
-    runtime = None
-    try:
-        runtime = MegaMoeTP(
-            MegaMoeTPConfig(
-                rank=group.rank_in_group,
-                world_size=group.world_size,
-                model_dim=hidden,
-                inter_dim=inter,
-                experts=experts,
-                topk=top_k + 1,
-                max_local_tokens=max_local_rows,
-                activation=activation,
-                swiglu_limit=swiglu_limit,
-                fit_max_local=True,
-                **(TP_CONFIG if tp else SP_CONFIG),
-            ),
-            **_weights(layers[0], shared[layers[0]] if tp else None),
-            group=group.cpu_group,
-            device=layers[0].w13_weight.device,
-        )
-        # Every local row count of the small-batch engine, so no graph bucket
-        # compiles during capture; it also sets up and warms the big-M path.
-        if tp:
-            small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
-            runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
-        else:
-            runtime.prepare_all()
-    except BaseException:
-        # AITER's own error, unchanged; a half-built runtime is closed first.
-        if runtime is not None:
-            runtime.close()
-        raise
+    # A setup failure raises AITER's own exception as is: startup exits, and
+    # process teardown frees a half-built runtime (its close() is collective,
+    # so a rank that failed alone must not wait in it).
+    runtime = MegaMoeTP(
+        MegaMoeTPConfig(
+            rank=group.rank_in_group,
+            world_size=group.world_size,
+            model_dim=hidden,
+            inter_dim=inter,
+            experts=experts,
+            topk=top_k + 1,
+            max_local_tokens=max_local_rows,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            fit_max_local=True,
+            **(TP_CONFIG if tp else SP_CONFIG),
+        ),
+        **_weights(layers[0], shared[layers[0]] if tp else None),
+        group=group.cpu_group,
+        device=layers[0].w13_weight.device,
+    )
+    # Every local row count of the small-batch engine, so no graph bucket
+    # compiles during capture; it also sets up and warms the big-M path.
+    if tp:
+        small = runtime.bigm_m - 1 if runtime.bigm_m else runtime.max_local_tokens
+        runtime.prepare(range(1, min(small, runtime.max_local_tokens) + 1))
+    else:
+        runtime.prepare_all()
     # The big-M warmup leaves a timed-out wait in the sticky bits only.
     bits = group_max(runtime.poll_errors(), group.cpu_group)
     if bits:

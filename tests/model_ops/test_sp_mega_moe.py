@@ -246,11 +246,13 @@ class _AiterError(RuntimeError):
 
 
 @pytest.mark.parametrize("tp", [False, True])
-def test_a_setup_error_propagates_unchanged_and_closes_the_runtime(
+def test_a_setup_error_propagates_unchanged_without_a_collective_close(
     monkeypatch, sp_modules, tp
 ):
     """AITER's own exception reaches the caller as raised (same object, no
-    wrapping), after the half-built runtime is closed."""
+    wrapping). The half-built runtime is not closed: close() is collective,
+    and a rank whose warmup failed alone would wait in it while its peers are
+    still in prepare's collectives; startup exits and teardown frees it."""
     error = _AiterError("MegaMoeTP.prepare: warmup launches timed out")
     runtime = Mock(max_local_tokens=256, bigm_m=0)
     runtime.prepare_all.side_effect = runtime.prepare.side_effect = error
@@ -264,11 +266,11 @@ def test_a_setup_error_propagates_unchanged_and_closes_the_runtime(
         initialize()
     assert raised.value is error
     assert factory.call_args.args[0]["max_local_tokens"] == 256
-    runtime.close.assert_called_once_with()
+    runtime.close.assert_not_called()
     assert layer.sp_mega_moe is None
 
 
-def test_a_construction_error_propagates_with_nothing_to_close(monkeypatch, sp_modules):
+def test_a_construction_error_propagates_unchanged(monkeypatch, sp_modules):
     error = _AiterError("MegaMoeTP: no IPC")
     _, initialize = _initialize(monkeypatch, sp_modules, Mock(side_effect=error))
     with pytest.raises(_AiterError) as raised:
@@ -691,8 +693,10 @@ def test_tp_runtime_is_the_ar_kernel_with_the_shared_expert(monkeypatch, sp_modu
 
 def test_tp_refuses_a_fused_shared_expert(monkeypatch, sp_modules):
     _, initialize = _initialize(monkeypatch, sp_modules, Mock(), tp=True)
-    with pytest.raises(RuntimeError, match="with TP: experts: needs the MXFP8"):
+    with pytest.raises(RuntimeError, match="with TP: experts: needs the MXFP8") as e:
         initialize()
+    # Other models run MegaMoE under EP: the refusal says so.
+    assert "--enable-expert-parallel" in str(e.value)
 
 
 def test_tp_routing_memory_is_one_scratch_for_every_step(monkeypatch):

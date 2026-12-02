@@ -3807,7 +3807,8 @@ class FusedMoE(torch.nn.Module):
         self.moe_parallel_config = FusedMoEParallelConfig.make(
             tp_size, dp_size, atom_config
         )
-        # Attached by `initialize_sp_mega_moe` under -sp --moe-backend mega.
+        # Attached by `initialize_sp_mega_moe` under --moe-backend mega with -sp
+        # or on pure TP.
         self.sp_mega_moe = None
         self._comm_fused_moe = None
         if enable_comm_fused:
