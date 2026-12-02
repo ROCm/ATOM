@@ -989,6 +989,7 @@ mod e_generation_payload {
             stream: false,
             return_hidden_states: false,
             log_metrics: false,
+            structured_output: None,
             dp_session_id: None,
             dp_parent_session_id: None,
             chat_template: None,
@@ -1140,6 +1141,8 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            reads_as_atom: false,
+            usage_on_finish: false,
         }
     }
 
@@ -1188,6 +1191,8 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            reads_as_atom: false,
+            usage_on_finish: false,
         };
         assert_eq!(ctx.headers.as_ref().unwrap().get("x-trace").unwrap(), "abc");
     }
@@ -1211,6 +1216,8 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
+            reads_as_atom: false,
+            usage_on_finish: false,
         };
         assert!(ctx.processed_messages.is_none());
     }
@@ -1325,6 +1332,26 @@ mod h_prepare_chat_generate {
             pm.text
         );
         assert_eq!(payload.text, pm.text);
+    }
+
+    #[test]
+    fn test_prepare_chat_records_its_template_and_encode_stages() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let components = test_mocks::app_context_with_hf_tokenizer("m");
+        prepare_chat(
+            chat_req(false),
+            None,
+            Some("m".to_string()),
+            components.as_ref(),
+        )
+        .expect("HF tokenizer must succeed");
+        let rendered = metrics.render();
+        for stage in ["template", "encode"] {
+            let count = format!("mesh_prepare_stage_seconds_count{{stage=\"{stage}\"}} 1");
+            assert!(rendered.lines().any(|line| line == count), "{rendered}");
+        }
     }
 
     #[test]
@@ -1650,5 +1677,692 @@ mod h_prepare_chat_generate {
     fn test_prepare_no_mesh_grpc_in_returned_types() {
         assert!(!std::any::type_name::<GenerationPayload>().contains("mesh_grpc"));
         assert!(!std::any::type_name::<ResponseContext>().contains("mesh_grpc"));
+    }
+}
+
+mod i_atom_structured_output {
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+
+    use crate::core::{worker::RuntimeType, BasicWorkerBuilder};
+    use crate::protocols::chat::ChatCompletionRequest;
+    use crate::routers::prepare::{
+        generation_payload::GenerationPayload,
+        message_tools::MessageTools,
+        prepare_chat, prepare_chat_with,
+        response_context::{ProtocolRequest, ResponseContext},
+    };
+    use crate::routers::test_mocks;
+
+    /// `body` prepared for model "m", whose one worker runs `runtime` with `labels`.
+    fn prepare(body: Value, runtime: RuntimeType, labels: &[(&str, &str)]) -> GenerationPayload {
+        prepared(body, runtime, labels).0
+    }
+
+    /// As `prepare`, with its response context.
+    fn prepared(
+        body: Value,
+        runtime: RuntimeType,
+        labels: &[(&str, &str)],
+    ) -> (GenerationPayload, ResponseContext) {
+        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+        let mut worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(runtime)
+            .model_id("m")
+            // An ATOM worker reporting none has its chats refused.
+            .label("chat_template", "{{ messages }}");
+        test_mocks::app_context::loaded_with_worker_template(&ctx, "m", "{{ messages }}");
+        for (key, value) in labels {
+            worker = worker.label(*key, *value);
+        }
+        ctx.worker_registry.register(Arc::new(worker.build()));
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        prepare_chat(Arc::new(request), None, Some("m".into()), &ctx).unwrap()
+    }
+
+    fn parsed(json: Option<String>) -> Option<Value> {
+        json.map(|json| serde_json::from_str(&json).unwrap())
+    }
+
+    #[test]
+    fn an_atom_chats_reasoning_effort_reaches_its_kwargs_as_atoms_http_chat_applies_it() {
+        let toggle = (
+            "reasoning_toggle_json",
+            r#"["enable_thinking", false, true]"#,
+        );
+        let defaults = (
+            "default_chat_template_kwargs_json",
+            r#"{"enable_thinking": true}"#,
+        );
+        let kwargs = |effort: &str, labels: &[(&str, &str)]| {
+            let body = json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": effort,
+            });
+            let (payload, _) = prepared(body, RuntimeType::Atom, labels);
+            parsed(Some(
+                payload.structured_output.unwrap().chat_template_kwargs_json,
+            ))
+        };
+        // "none" switches reasoning off over a default that has it on, and sets no effort.
+        let off = Some(json!({"enable_thinking": false}));
+        assert_eq!(kwargs("none", &[toggle, defaults]), off);
+        assert_eq!(kwargs("none", &[toggle]), off);
+        // A template effort is `thinking_effort`; another one is dropped.
+        let high = Some(json!({"enable_thinking": true, "thinking_effort": "high"}));
+        assert_eq!(kwargs("high", &[toggle, defaults]), high);
+        assert_eq!(kwargs("medium", &[toggle]), Some(json!({})));
+    }
+
+    #[test]
+    fn an_atom_chats_thinking_reaches_its_kwargs_as_atoms_http_chat_resolves_it() {
+        let kwargs = |controls: Value, default_on: bool| {
+            let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+            let defaults = json!({"enable_thinking": default_on}).to_string();
+            let worker = BasicWorkerBuilder::new("grpc://worker:1")
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+                .label("chat_template", "{{ messages }}")
+                .label(
+                    "reasoning_toggle_json",
+                    r#"["enable_thinking", false, true]"#,
+                )
+                .label("default_chat_template_kwargs_json", defaults);
+            ctx.worker_registry.register(Arc::new(worker.build()));
+            test_mocks::app_context::loaded_with_worker_template(&ctx, "m", "{{ messages }}");
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(controls.as_object().unwrap().clone());
+            let sent = body.as_object().unwrap().clone();
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let model = Some("m".to_string());
+            let prepared =
+                prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+            let carried = prepared.unwrap().0.structured_output.unwrap();
+            parsed(Some(carried.chat_template_kwargs_json)).unwrap()
+        };
+        let disabled = json!({"thinking": {"type": "disabled"}});
+        assert_eq!(kwargs(disabled, true), json!({"enable_thinking": false}));
+        let enabled = json!({"thinking": {"type": "enabled"}});
+        assert_eq!(kwargs(enabled, false), json!({"enable_thinking": true}));
+        // thinking.effort sets the effort; a top-level "none" still switches it off.
+        let effort = json!({"thinking": {"effort": "high"}});
+        let expected = json!({"enable_thinking": true, "thinking_effort": "high"});
+        assert_eq!(kwargs(effort, true), expected);
+        let none = json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"});
+        assert_eq!(kwargs(none, true), json!({"enable_thinking": false}));
+    }
+
+    /// A `thinking` that is no object is refused before either path renders, as ATOM's
+    /// request model refuses it: its worker reads only the kwargs derived from it.
+    #[test]
+    fn an_atom_chats_thinking_that_is_no_object_is_refused() {
+        use crate::routers::prepare::chat_render::ChatControls;
+
+        for encoder in [false, true] {
+            let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+            let id = ctx.tokenizer_registry.get_by_name("m").unwrap().id;
+            if encoder {
+                ctx.chat_controls
+                    .write()
+                    .insert(id, ChatControls::DeepseekV41);
+            }
+            test_mocks::app_context::loaded_with_worker_template(&ctx, "m", "{{ messages }}");
+            let worker = BasicWorkerBuilder::new("grpc://worker:1")
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+                .label("chat_template", "{{ messages }}")
+                .label(
+                    "reasoning_toggle_json",
+                    r#"["enable_thinking", false, true]"#,
+                );
+            ctx.worker_registry.register(Arc::new(worker.build()));
+            for thinking in [json!(false), json!("disabled"), json!(0), json!([])] {
+                let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                  "thinking": thinking});
+                let sent = body.as_object().unwrap().clone();
+                let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+                let model = Some("m".to_string());
+                let prepared =
+                    prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+                let status = prepared.err().map(|refused| refused.status());
+                let expected = Some(http::StatusCode::BAD_REQUEST);
+                assert_eq!(status, expected, "{thinking} (encoder: {encoder})");
+            }
+        }
+    }
+
+    /// An encoder's prompt and the kwargs its ATOM worker reads come from one resolution,
+    /// the worker's defaults included: V4.1's HTTP chat admits these forced calls.
+    #[test]
+    fn an_encoder_chat_carries_the_kwargs_its_prompt_renders_with() {
+        use crate::routers::prepare::chat_render::ChatControls;
+
+        let kwargs = |controls: Value, defaults: &str| {
+            let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+            let id = ctx.tokenizer_registry.get_by_name("m").unwrap().id;
+            let v41 = ChatControls::DeepseekV41;
+            ctx.chat_controls.write().insert(id, v41);
+            let worker = BasicWorkerBuilder::new("grpc://worker:1")
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+                .label(
+                    "reasoning_toggle_json",
+                    r#"["thinking_mode", "chat", "thinking"]"#,
+                )
+                .label("default_chat_template_kwargs_json", defaults);
+            ctx.worker_registry.register(Arc::new(worker.build()));
+            let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+            let mut body = json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tools": [tool], "tool_choice": "required",
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(controls.as_object().unwrap().clone());
+            let sent = body.as_object().unwrap().clone();
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let model = Some("m".to_string());
+            let prepared =
+                prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+            let carried = prepared.unwrap().0.structured_output.unwrap();
+            parsed(Some(carried.chat_template_kwargs_json)).unwrap()
+        };
+        let off = json!({"thinking_mode": "chat", "tool_choice": "required"});
+        let none = json!({"thinking": {"effort": "none"}});
+        assert_eq!(kwargs(none, "{}"), off);
+        assert_eq!(kwargs(json!({}), r#"{"thinking_mode": "chat"}"#), off);
+    }
+
+    /// An ATOM chat's prompt renders with its `response_format` and a string `tool_choice`
+    /// over its own kwargs, as ATOM's HTTP chat renders it, from a template or an encoder.
+    #[tokio::test]
+    async fn an_atom_chat_renders_with_its_response_format_and_tool_choice() {
+        use crate::{
+            routers::prepare::chat_render::ChatControls,
+            tokenizer::{
+                huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
+            },
+        };
+
+        let template =
+            "{{ tool_choice }}|{% if response_format %}{{ response_format.type }}{% endif %}";
+        for controls in [None, Some(ChatControls::KimiK3)] {
+            let config = json!({ "chat_template": template });
+            let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, config);
+            let path = dir.path().join("tokenizer.json");
+            let tokenizer: Arc<dyn Tokenizer> =
+                Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+            let registry = Arc::new(TokenizerRegistry::new());
+            let id = TokenizerRegistry::generate_id();
+            let loaded = registry.load(&id, "m", "t", || async { Ok(tokenizer) });
+            loaded.await.unwrap();
+            let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+            if let Some(controls) = controls {
+                app.chat_controls.write().insert(id, controls);
+            }
+            let worker = BasicWorkerBuilder::new("grpc://worker:1")
+                .runtime_type(RuntimeType::Atom)
+                .model_id("m")
+                .label("chat_template", template);
+            app.worker_registry.register(Arc::new(worker.build()));
+            let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+            let body = json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tools": [tool], "tool_choice": "required",
+                "response_format": {"type": "json_object"},
+                "chat_template_kwargs": {"tool_choice": "auto", "response_format": {"type": "text"}},
+            });
+            let sent = body.as_object().unwrap().clone();
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let model = Some("m".to_string());
+            let prepared =
+                prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent), false);
+            let text = prepared.unwrap().0.text;
+            assert_eq!(text, "required|json_object", "{controls:?}");
+        }
+    }
+
+    /// Kimi-K3's prompt with thinking off ends on its answer opener: the reply is read
+    /// after it, but it opens no reasoning, as ATOM's `prompt_starts_in_reasoning` reads it.
+    #[tokio::test]
+    async fn a_kimi_k3_prompt_s_answer_opener_opens_no_reasoning() {
+        use crate::{
+            routers::prepare::chat_render::ChatControls,
+            tokenizer::{
+                huggingface::HuggingFaceTokenizer, registry::TokenizerRegistry, traits::Tokenizer,
+            },
+        };
+
+        let template =
+            json!({"chat_template": "<|open|>{{ 'think' if thinking else 'response' }}<|sep|>"});
+        let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, template);
+        let path = dir.path().join("tokenizer.json");
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        let registry = Arc::new(TokenizerRegistry::new());
+        let id = TokenizerRegistry::generate_id();
+        let loaded = registry.load(&id, "m", "k3", || async { Ok(tokenizer) });
+        loaded.await.unwrap();
+        let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+        app.chat_controls.write().insert(id, ChatControls::KimiK3);
+        let markers = r#"["<|open|>think<|sep|>", "<mm:think>", "<think>"]"#;
+        let worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(RuntimeType::Atom)
+            .model_id("m")
+            .label("reasoning_open_markers", markers);
+        app.worker_registry.register(Arc::new(worker.build()));
+        for (thinking, opener, opens) in [
+            ("enabled", "<|open|>think<|sep|>", true),
+            ("disabled", "<|open|>response<|sep|>", false),
+        ] {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                              "thinking": {"type": thinking}});
+            let sent = body.as_object().unwrap().clone();
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let model = Some("m".to_string());
+            let prepared =
+                prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent), false);
+            let (payload, ctx) = prepared.unwrap();
+            assert_eq!(ctx.prompt_opener.as_deref(), Some(opener), "{thinking}");
+            let carried = payload.structured_output.unwrap();
+            assert_eq!(carried.prompt_opens_reasoning, opens, "{thinking}");
+        }
+    }
+
+    #[test]
+    fn an_atom_chat_carries_its_fields_as_sent_its_kwargs_and_its_reasoning_opening() {
+        let tool =
+            |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {}}});
+        let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
+        // The named choice narrows the tools atomesh renders, not those it carries.
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": "d", "tools": [tool("lookup")]},
+                {"role": "user", "content": "hi <think>\n"},
+            ],
+            "tools": [tool("ping"), tool("pong")],
+            "tool_choice": {"type": "function", "function": {"name": "pong"}},
+            "response_format": format,
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"flag": "request"},
+        });
+        let labels = [
+            (
+                "default_chat_template_kwargs_json",
+                r#"{"flag": "default", "kept": 1}"#,
+            ),
+            ("reasoning_open_markers", r#"["<mm:think>", "<think>"]"#),
+        ];
+        let (payload, ctx) = prepared(body.clone(), RuntimeType::Atom, &labels);
+
+        assert!(payload.text.ends_with("hi <think>\n"), "{}", payload.text);
+        // The marker it ends on is read before the reply.
+        assert_eq!(ctx.prompt_opener.as_deref(), Some("<think>"));
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        assert_eq!(parsed(carried.tools_json), Some(body["tools"].clone()));
+        assert_eq!(
+            parsed(carried.tool_choice_json),
+            Some(body["tool_choice"].clone())
+        );
+        assert_eq!(parsed(carried.response_format_json), Some(format));
+        let message_tools = json!([[tool("lookup")], null]);
+        assert_eq!(parsed(carried.message_tools_json), Some(message_tools));
+        let kwargs = json!({
+            "flag": "request", "kept": 1, "response_format": body["response_format"],
+            "thinking_effort": "high",
+        });
+        assert_eq!(
+            parsed(Some(carried.chat_template_kwargs_json)),
+            Some(kwargs)
+        );
+        assert!(carried.prompt_opens_reasoning);
+    }
+
+    #[test]
+    fn a_plain_atom_chat_carries_no_fields_and_its_prompt_opens_no_reasoning() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "<think> hi"}]});
+        let labels = [("reasoning_open_markers", r#"["<think>"]"#)];
+        let (payload, ctx) = prepared(body, RuntimeType::Atom, &labels);
+        assert_eq!(ctx.prompt_opener, None);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+
+        let fields = [
+            carried.tools_json,
+            carried.tool_choice_json,
+            carried.response_format_json,
+            carried.message_tools_json,
+        ];
+        assert_eq!(fields, [None, None, None, None]);
+        assert_eq!(carried.chat_template_kwargs_json, "{}");
+        assert!(!carried.prompt_opens_reasoning);
+    }
+
+    /// DeepSeek-R1's template closes a <think> it never opens: its reply starts in
+    /// reasoning, unless the render switched reasoning off.
+    #[test]
+    fn an_atom_chat_reads_an_implicit_opener_unless_reasoning_is_switched_off() {
+        let labels = [
+            ("reasoning_open_markers", r#"["<think>"]"#),
+            ("implicit_reasoning_opener", "<think>"),
+            ("reasoning_toggle_json", r#"["thinking", false, true]"#),
+        ];
+        let chat = |kwargs: Value| {
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                   "chat_template_kwargs": kwargs})
+        };
+        for (kwargs, opener) in [
+            (json!({}), Some("<think>")),
+            (json!({"thinking": true}), Some("<think>")),
+            (json!({"thinking": false}), None),
+        ] {
+            let (payload, ctx) = prepared(chat(kwargs.clone()), RuntimeType::Atom, &labels);
+            assert_eq!(ctx.prompt_opener.as_deref(), opener, "{kwargs}");
+            // The prompt itself opens none; ATOM adds the implicit start itself.
+            assert!(!payload.structured_output.unwrap().prompt_opens_reasoning);
+        }
+    }
+
+    /// A chat for a model with an ATOM worker keeps its body as sent, where ATOM reads the
+    /// tools any message declares and `thinking`; one for another backend, without encoder
+    /// controls, does not.
+    #[test]
+    fn a_chat_body_is_kept_as_sent_for_a_model_with_an_atom_worker() {
+        use crate::routers::prepare::sent_chat_body;
+
+        let body = json!({"model": "m", "messages": [], "thinking": {"type": "enabled"}});
+        let sent = serde_json::to_vec(&body).unwrap();
+        for (runtime, kept) in [(RuntimeType::Atom, true), (RuntimeType::Sglang, false)] {
+            let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+            let worker = BasicWorkerBuilder::new("grpc://worker:1")
+                .runtime_type(runtime)
+                .model_id("m")
+                .build();
+            ctx.worker_registry.register(Arc::new(worker));
+            let found = sent_chat_body(&sent, Some("m"), &ctx).unwrap();
+            assert_eq!(found.is_some(), kept, "ATOM worker: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_chat_to_an_sglang_or_vllm_worker_carries_none() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        for runtime in [RuntimeType::Sglang, RuntimeType::Vllm] {
+            let payload = prepare(body.clone(), runtime, &[]);
+            assert!(payload.structured_output.is_none());
+        }
+    }
+
+    /// `body` prepared for model "m" with its body as sent, as the gRPC routers prepare
+    /// it; its one worker runs `runtime`.
+    fn prepared_as_sent(body: Value, runtime: RuntimeType) -> (GenerationPayload, ResponseContext) {
+        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+        let worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(runtime)
+            .model_id("m")
+            .label("chat_template", "{{ messages }}");
+        ctx.worker_registry.register(Arc::new(worker.build()));
+        test_mocks::app_context::loaded_with_worker_template(&ctx, "m", "{{ messages }}");
+        let sent = body.as_object().unwrap().clone();
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let model = Some("m".to_string());
+        prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false).unwrap()
+    }
+
+    fn tool_names(ctx: &ResponseContext) -> Vec<String> {
+        let ProtocolRequest::Chat(req) = &ctx.original else {
+            unreachable!()
+        };
+        let tools = req.tools.iter().flatten();
+        tools.map(|tool| tool.function.name.clone()).collect()
+    }
+
+    #[test]
+    fn an_atom_chat_carries_the_tools_a_message_of_any_role_declares() {
+        let tool =
+            |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {}}});
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief", "tools": [tool("lookup")]},
+                {"role": "user", "content": "hi", "tools": [tool("fetch")]},
+            ],
+            "tools": [tool("ping")],
+        });
+        // The typed request keeps a message's tools on a developer message only.
+        let typed: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(serde_json::to_value(&typed.messages).unwrap()[0]
+            .get("tools")
+            .is_none());
+
+        let (payload, ctx) = prepared_as_sent(body, RuntimeType::Atom);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        let declared = json!([[tool("lookup")], [tool("fetch")]]);
+        assert_eq!(parsed(carried.message_tools_json), Some(declared));
+        // The reply's tool calls are read against all of them.
+        assert_eq!(tool_names(&ctx), ["ping", "lookup", "fetch"]);
+    }
+
+    #[test]
+    fn a_tool_declared_again_is_read_with_its_last_declaration() {
+        let search = |limit: &str| {
+            json!({"type": "function", "function": {"name": "search", "parameters":
+                {"type": "object", "properties": {"limit": {"type": limit}}}}})
+        };
+        let fetch = json!({"type": "function", "function": {"name": "fetch", "parameters": {}}});
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be brief", "tools": [search("string"), fetch]},
+                {"role": "user", "content": "hi"},
+            ],
+            "tools": [search("integer")],
+        });
+        let (payload, ctx) = prepared_as_sent(body, RuntimeType::Atom);
+        // ATOM gets both declarations as sent; the reply is read with the last.
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        let declared = json!([[search("string"), fetch], null]);
+        assert_eq!(parsed(carried.message_tools_json), Some(declared));
+        assert_eq!(tool_names(&ctx), ["search", "fetch"]);
+        let ProtocolRequest::Chat(req) = &ctx.original else {
+            unreachable!()
+        };
+        let read = serde_json::to_value(&req.tools.as_ref().unwrap()[0]).unwrap();
+        assert_eq!(read, search("string"));
+    }
+
+    /// A namespaced tool reaches the template and ATOM as sent, and its calls are read
+    /// as `namespace::name`, as ATOM's HTTP chat reads them, so two namespaces' `search`
+    /// stay apart.
+    #[test]
+    fn a_namespaced_message_tool_keeps_its_namespace() {
+        let search = |namespace: Value| {
+            json!({"type": "function", "namespace": namespace,
+                "function": {"name": "search", "parameters": {}}})
+        };
+        let (files, web) = (search(json!("files")), search(json!({"name": "web"})));
+        let body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief", "tools": [files.clone(), web.clone()]},
+            {"role": "user", "content": "hi"},
+        ]});
+        let (payload, ctx) = prepared_as_sent(body.clone(), RuntimeType::Atom);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        let declared = json!([[files, web], null]);
+        assert_eq!(parsed(carried.message_tools_json), Some(declared));
+        assert_eq!(tool_names(&ctx), ["files::search", "web::search"]);
+
+        use crate::routers::prepare::chat_template::process_chat_messages_with_kwargs;
+        use crate::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(test_mocks::tokenizer::hf_tokenizer_path()).unwrap();
+        let template = "{% for m in messages %}{% for t in m.tools or [] %}\
+            {{ t.namespace.name or t.namespace }}.{{ t.function.name }};{% endfor %}{% endfor %}";
+        tokenizer.set_chat_template(template.to_string()).unwrap();
+        let declared = MessageTools::read(body.as_object().unwrap()).unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let kwargs = Default::default();
+        let rendered =
+            process_chat_messages_with_kwargs(&request, &tokenizer, &kwargs, Some(&declared));
+        assert_eq!(rendered.unwrap().text, "files.search;web.search;");
+    }
+
+    /// A namespaced top-level tool reaches the template and ATOM as sent, and its calls
+    /// are read as `namespace::name`, as ATOM's HTTP chat reads them.
+    #[test]
+    fn a_namespaced_top_level_tool_keeps_its_namespace() {
+        let search = |namespace: &str| {
+            json!({"type": "function", "namespace": namespace,
+                "function": {"name": "search", "parameters": {}}})
+        };
+        let (files, web) = (search("files"), search("web"));
+        let body = json!({"model": "m", "tools": [files.clone(), web.clone()],
+            "messages": [{"role": "user", "content": "hi"}]});
+        let (payload, ctx) = prepared_as_sent(body.clone(), RuntimeType::Atom);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        assert_eq!(parsed(carried.tools_json), Some(json!([files, web])));
+        assert_eq!(carried.message_tools_json, None);
+        assert_eq!(tool_names(&ctx), ["files::search", "web::search"]);
+
+        use crate::routers::prepare::chat_template::process_chat_messages_with_kwargs;
+        use crate::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(test_mocks::tokenizer::hf_tokenizer_path()).unwrap();
+        let template = "{% for t in tools %}{{ t.namespace }}.{{ t.function.name }};{% endfor %}";
+        tokenizer.set_chat_template(template.to_string()).unwrap();
+        let declared = MessageTools::read(body.as_object().unwrap()).unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let kwargs = Default::default();
+        let rendered =
+            process_chat_messages_with_kwargs(&request, &tokenizer, &kwargs, Some(&declared));
+        assert_eq!(rendered.unwrap().text, "files.search;web.search;");
+    }
+
+    /// A named choice with a namespace reaches ATOM as sent, which reads it as
+    /// `files::search` beside the tool it names, and the prompt keeps that tool alone.
+    #[test]
+    fn a_namespaced_named_choice_keeps_its_namespace() {
+        let search = |namespace: &str| {
+            json!({"type": "function", "namespace": namespace,
+                "function": {"name": "search", "parameters": {}}})
+        };
+        let choice = json!({"type": "function", "namespace": "files",
+            "function": {"name": "search"}});
+        let body = json!({"model": "m", "tools": [search("files"), search("web")],
+            "tool_choice": choice.clone(), "messages": [{"role": "user", "content": "hi"}]});
+        let (payload, _) = prepared_as_sent(body.clone(), RuntimeType::Atom);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        assert_eq!(parsed(carried.tool_choice_json), Some(choice));
+
+        use crate::routers::prepare::chat_template::process_chat_messages_with_kwargs;
+        use crate::routers::prepare::tool_constraints::filter_chat_request_by_tool_choice;
+        use crate::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(test_mocks::tokenizer::hf_tokenizer_path()).unwrap();
+        let template = "{% for t in tools %}{{ t.namespace }}.{{ t.function.name }};{% endfor %}";
+        tokenizer.set_chat_template(template.to_string()).unwrap();
+        let declared = MessageTools::read(body.as_object().unwrap()).unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let kept = filter_chat_request_by_tool_choice(&request);
+        let kwargs = Default::default();
+        let rendered =
+            process_chat_messages_with_kwargs(&kept, &tokenizer, &kwargs, Some(&declared));
+        assert_eq!(rendered.unwrap().text, "files.search;");
+    }
+
+    #[test]
+    fn a_tool_with_two_namespaces_is_refused() {
+        let tool = json!({"type": "function", "namespace": "files",
+            "function": {"name": "web::search", "parameters": {}}});
+        let body = json!({"messages": [{"role": "system", "tools": [tool]}]});
+        let read = MessageTools::read(body.as_object().unwrap());
+        assert!(read.is_err_and(|e| e.contains("conflicting tool namespaces")));
+    }
+
+    #[test]
+    fn a_message_declaring_an_empty_tool_list_leaves_tool_parsing_off() {
+        // ATOM's HTTP chat parses no tool call when the chat declares no tool.
+        let body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief", "tools": []},
+            {"role": "user", "content": "hi"},
+        ]});
+        let (payload, ctx) = prepared_as_sent(body, RuntimeType::Atom);
+        let carried = payload.structured_output.expect("an ATOM chat carries one");
+        assert_eq!(parsed(carried.message_tools_json), Some(json!([[], null])));
+        let ProtocolRequest::Chat(req) = &ctx.original else {
+            unreachable!()
+        };
+        assert!(req.tools.is_none());
+    }
+
+    /// An empty top-level tool list without a `tool_choice` leaves a message's tools on,
+    /// as ATOM's HTTP chat reads it: ingress normalization's `"none"` is not sent.
+    #[test]
+    fn an_empty_tool_list_without_a_choice_keeps_a_message_s_tools_on() {
+        use crate::routers::prepare::inference::ParsedInference;
+
+        let tool = json!({"type": "function", "function": {"name": "lookup", "parameters": {}}});
+        let body = json!({"model": "m", "tools": [], "messages": [
+            {"role": "system", "content": "be brief", "tools": [tool]},
+            {"role": "user", "content": "hi"},
+        ]});
+        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+        let worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(RuntimeType::Atom)
+            .model_id("m")
+            .label("chat_template", "{{ messages }}");
+        ctx.worker_registry.register(Arc::new(worker.build()));
+        test_mocks::app_context::loaded_with_worker_template(&ctx, "m", "{{ messages }}");
+        // Parsed as every ingress parses a chat, normalization included.
+        let parsed = ParsedInference::parse("/v1/chat/completions", body.to_string().as_bytes());
+        let Ok(ParsedInference::Chat(request)) = parsed else {
+            unreachable!()
+        };
+        let (sent, model) = (body.as_object().unwrap().clone(), Some("m".to_string()));
+        let prepared = prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+        let (payload, ctx) = prepared.unwrap();
+        assert_eq!(payload.structured_output.unwrap().tool_choice_json, None);
+        let ProtocolRequest::Chat(req) = &ctx.original else {
+            unreachable!()
+        };
+        assert!(req.tool_choice.is_none(), "{:?}", req.tool_choice);
+        assert_eq!(tool_names(&ctx), ["lookup"]);
+    }
+
+    #[test]
+    fn the_template_sees_each_message_s_own_tools() {
+        use crate::routers::prepare::chat_template::process_chat_messages_with_kwargs;
+        use crate::tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(test_mocks::tokenizer::hf_tokenizer_path()).unwrap();
+        let template = "{% for m in messages %}{{ m.role }}\
+            {% for t in m.tools or [] %}+{{ t.function.name }}{% endfor %};{% endfor %}";
+        tokenizer.set_chat_template(template.to_string()).unwrap();
+        let tool = json!({"type": "function", "function": {"name": "lookup", "parameters": {}}});
+        let body = json!({"model": "m", "messages": [
+            {"role": "system", "content": "be brief", "tools": [tool]},
+            {"role": "user", "content": "hi"},
+        ]});
+        let declared = MessageTools::read(body.as_object().unwrap()).unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let kwargs = Default::default();
+        let rendered =
+            process_chat_messages_with_kwargs(&request, &tokenizer, &kwargs, Some(&declared));
+        assert_eq!(rendered.unwrap().text, "system+lookup;user;");
+    }
+
+    #[test]
+    fn a_chat_to_an_sglang_worker_keeps_its_top_level_tools() {
+        let tool = json!({"type": "function", "function": {"name": "lookup", "parameters": {}}});
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "system", "content": "be brief", "tools": [tool]}],
+        });
+        let (payload, ctx) = prepared_as_sent(body, RuntimeType::Sglang);
+        assert!(!payload.text.contains("lookup"), "{}", payload.text);
+        assert!(tool_names(&ctx).is_empty());
     }
 }
