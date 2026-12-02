@@ -1035,7 +1035,7 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
-        # `pause_generation(mode="wait")`: requests that have not started stay queued.
+        # `CoreManager.drained`: requests that have not started stay queued.
         self._admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
@@ -2105,7 +2105,7 @@ class Scheduler:
         )
 
     def close_admission(self) -> None:
-        """Stop starting requests (``pause_generation(mode="wait")``): one that has not
+        """Stop starting requests (``CoreManager.drained``): one that has not
         started stays in ``waiting``, in order, and runs after ``open_admission``; the
         running ones, a chunked prefill under way and a preempted request that has
         produced tokens are scheduled as before, so they finish."""
@@ -6854,10 +6854,10 @@ class PrefillScheduler:
         return not self.waiting and not self.running
 
     def close_admission(self) -> None:
-        """Nothing to close: a prefill instance refuses ``pause_generation(mode="wait")``."""
+        """Nothing to close: a prefill instance refuses to drain (``EngineCore.begin_drain``)."""
 
     def open_admission(self) -> None:
-        """Nothing to reopen; ``resume_generation`` of a ``keep`` pause calls it on every scheduler."""
+        """Nothing to reopen; ``CoreManager.drained`` reopens every engine on exit."""
 
     def has_requests(self) -> bool:
         return bool(self.waiting) or bool(self.running)

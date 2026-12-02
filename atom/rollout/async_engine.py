@@ -7,7 +7,9 @@ from contextlib import ExitStack, contextmanager
 from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
 from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.engine_utility import (
+    PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_STREAM_TIMEOUT_S,
 )
 from atom.model_engine.llm_engine import LLMEngine
@@ -42,7 +44,6 @@ class AsyncLLMEngine(LLMEngine):
         )
         kwargs.setdefault("weight_sync_runner", True)
         super().__init__(model, **kwargs)
-        self._pause_id: str | None = None  # of the pause_generation in force
 
     def collective_rpc(
         self,
@@ -105,20 +106,19 @@ class AsyncLLMEngine(LLMEngine):
         return EngineCapabilities.from_workers(config=self.config, workers=workers)
 
     @contextmanager
-    def weight_sync_session(self, pause_mode: str | None = None):
+    def weight_sync_session(self, drain_timeout: float | None = None):
         """Own one atomic bucketed reload and discard it if its sender fails.
 
         The engine managers fence generation while applying the buckets. The
         final bucket commits the new weights; any exception between buckets
         explicitly discards rank-local scratch so a later reload cannot inherit
-        part of this one. ``pause_mode="wait"`` first lets the running requests
-        finish on the old weights (instead of preempting them) and holds new ones
-        until the session ends.
+        part of this one. With *drain_timeout* the running requests first finish on
+        the old weights (instead of being preempted) and new ones wait until the
+        session ends (``CoreManager.drained``).
         """
         with ExitStack() as stack:
-            if pause_mode is not None:
-                pause_id = self.core_mgr.pause_generation(pause_mode)
-                stack.callback(self.core_mgr.resume_generation, pause_id)
+            if drain_timeout is not None:
+                stack.enter_context(self.core_mgr.drained(drain_timeout))
             stack.enter_context(self.core_mgr.weight_sync_session())
             try:
                 yield
@@ -165,37 +165,21 @@ class AsyncLLMEngine(LLMEngine):
         self.core_mgr.broadcast_utility_command_sync("resume_memory", tags=tags)
         logger.info("AsyncLLMEngine wake_up: completed")
 
-    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
-        """Hold every engine until ``resume_generation`` and return the pause id; a
-        second call while paused does nothing and returns the id of the pause in force.
+    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:
+        """Schedule nothing on any engine until ``resume_generation``.
 
-        ``"keep"``: schedule nothing now. What is running waits; a weight update in
-        between preempts it, and once resumed it recomputes its context on the new
-        weights; new requests queue. ``"wait"``: the running requests finish first
-        and this returns when every engine (every DP engine) is idle; new requests
-        are held, not rejected (vLLM's ``"wait"`` rejects them with
-        ``RetryableRequestError``) and queue once the engines are held. An engine
-        that cannot (a P/D instance, pipeline parallelism, held already) refuses.
+        What is running waits; a weight update in between preempts it, and once
+        resumed it recomputes its context on the new weights. Only ``"keep"``.
         """
-        if self._pause_id is None:
-            self._pause_id = self.core_mgr.pause_generation(mode, timeout)
-        return self._pause_id
-
-    def resume_generation(
-        self, pause_id: str | None = None, timeout: float = 300.0
-    ) -> bool:
-        """Let every engine schedule again after ``pause_generation``. ``pause_id``
-        names the pause to end (None: the one in force); another's is refused. Returns
-        whether a pause was ended (False: none was in force)."""
-        if self._pause_id is None:
-            return False
-        if pause_id not in (None, self._pause_id):
-            raise RuntimeError("generation is paused by another caller")
-        self.core_mgr.resume_generation(self._pause_id, timeout)
-        self._pause_id = (
-            None  # after every engine resumed: a failed resume can be retried
+        self.core_mgr.broadcast_utility_command_sync(
+            PAUSE_GENERATION_CMD, timeout=timeout, mode=mode
         )
-        return True
+
+    def resume_generation(self, timeout: float = 300.0) -> None:
+        """Let every engine schedule again after ``pause_generation``."""
+        self.core_mgr.broadcast_utility_command_sync(
+            RESUME_GENERATION_CMD, timeout=timeout
+        )
 
     def receive_weights_rdma(
         self,
