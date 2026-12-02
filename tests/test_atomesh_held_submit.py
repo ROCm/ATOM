@@ -242,7 +242,6 @@ class HeldSubmitTest(unittest.TestCase):
             RUNNER_TRACKING_ID="github_test",
         )
         self.assertEqual(rc, 143, log)
-        self.assertNotIn("release", self.gpool_calls())
         self.wait_for(lambda: "release" in self.gpool_calls())
         self.assertEqual(self.gpool_calls()[-1], "release")
         self.assertIn("--note interrupted", self.calls.read_text().splitlines()[-1])
@@ -255,17 +254,23 @@ class HeldSubmitTest(unittest.TestCase):
 
     def test_a_cell_cancelled_while_its_release_is_refused_still_releases(self):
         # The workers are done and the pool refuses the release while GPU
-        # memory frees: a cancel in the retries must not keep the lease.
-        Path(f"{self.calls}.refusals").write_text("3\n")
-        rc, log = self.cancel_held(
-            lambda: "release" in self.gpool_calls(),
-            ATOMESH_HELD_RELEASE_RETRY_SECONDS="1",
-        )
+        # memory frees: a cancel in the retry wait must not keep the lease,
+        # and must not sit the wait out (the runner kills the step's process
+        # tree some ten seconds after the cancel).
+        Path(f"{self.calls}.refusals").write_text("1\n")
+        cancelled = []
+
+        def refused():
+            if "release" in self.gpool_calls():
+                cancelled.append(time.monotonic())
+            return bool(cancelled)
+
+        rc, log = self.cancel_held(refused, ATOMESH_HELD_RELEASE_RETRY_SECONDS="45")
         self.assertEqual(rc, 143, log)
-        self.wait_for(lambda: Path(f"{self.calls}.refusals").read_text() == "0\n")
-        self.wait_for(lambda: len(self.gpool_calls()) >= 7)
+        self.assertLess(time.monotonic() - cancelled[0], 10, log)
+        self.wait_for(lambda: self.gpool_calls().count("release") >= 2)
         calls = self.calls.read_text().splitlines()
-        self.assertGreaterEqual(len([c for c in calls if c.startswith("release")]), 4)
+        self.assertEqual(self.gpool_calls().count("release"), 2, calls)
         self.assertIn("--note interrupted", calls[-1])
         self.assertFalse(any(" scancel " in call for call in self.stop_calls()))
 
