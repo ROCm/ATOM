@@ -47,6 +47,50 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/start_profile` | Start torch profiler on the engine |
 | `POST` | `/stop_profile` | Stop torch profiler and flush traces |
 | `POST` | `/offload/lookups` | Turn an `lmcache_mp` tier's lookups for new requests on or off (`{"enabled": bool}`) |
+| `POST` | `/pause_generation` | Hold the engines: `{"mode": "wait"\|"keep", "timeout": s}` -> `{"pause_id", "mode"}` (see Engine control) |
+| `POST` | `/resume_generation` | Let them schedule again: `{"pause_id"}` (optional) -> `{"resumed": bool}` |
+| `POST` | `/sleep` | Release the KV pool: `{"level": 1}` -> `{"sleeping": true, "level"}` |
+| `POST` | `/wake_up` | Bring it back: `{"tags": ["kv_cache"]}` (optional) -> `{"sleeping": false}` |
+| `GET`  | `/is_sleeping`, `/engine_state` | What those calls have done: asleep (level), paused (id, mode) |
+
+### Engine control: pause, sleep, wake
+
+For an operator or a remote controller (an RL trainer, a model hot-switch); vLLM has
+`/sleep` and `/wake_up` too. The routes call `AsyncLLMEngine`'s `pause_generation`,
+`resume_generation`, `sleep` and `wake_up`, so the server must be started with
+`--enable-sleep-mode` (otherwise 409 with that advice). They are answered by the engine-owning
+process (relayed from front-end workers under `--api-server-count > 1`), block until done, and
+run one at a time. Bodies are JSON objects (empty where every field is optional); errors are
+`{"detail": reason}`:
+
+| Status | Meaning |
+|--------|---------|
+| 400 | malformed body or a value out of range |
+| 409 | the engine refuses in its state or configuration (the reason is the engine's: held by another caller, `wait` with pipeline parallelism or P/D, `level=2`, already asleep, not asleep, `--enable-sleep-mode` missing) |
+| 503 | engine not initialized |
+| 504 | the engines missed the `timeout` (nothing is paused) |
+
+- `POST /pause_generation` `{"mode": "wait"|"keep" (default "keep"), "timeout": seconds in (0, 3600] (default 300)}`:
+  `wait` lets the running requests finish, holds new ones (not rejected; they run after the
+  resume) and returns when every engine is idle; `keep` schedules nothing from now. Returns
+  `{"pause_id", "mode"}`; a second call while paused returns the pause in force.
+- `POST /resume_generation` `{"pause_id": id}`: an id that is not the pause in force is a 409;
+  with nothing paused the answer is `{"resumed": false}`. An engine that is asleep stays held.
+- `POST /sleep` `{"level": 1}`: releases the KV pool and drops the graphs (level 2, the weights,
+  is refused under `--enable-sleep-mode`). The engine holds itself while asleep; pause with
+  `wait` first to let running requests finish. A failed call leaves the server marked asleep:
+  `POST /wake_up` is the way out.
+- `POST /wake_up` `{"tags": ["kv_cache"]}` (default `["weights", "kv_cache"]`): 409 when not asleep.
+- `GET /is_sleeping` -> `{"is_sleeping"}`; `GET /engine_state` -> `{"sleeping", "sleep_level",
+  "paused", "pause_id", "pause_mode"}`: what *this server's* control calls have done.
+
+```bash
+curl -s -X POST localhost:8000/pause_generation -H 'Content-Type: application/json' -d '{"mode":"wait","timeout":120}'
+curl -s -X POST localhost:8000/sleep
+# ... change something while the KV pool is released ...
+curl -s -X POST localhost:8000/wake_up -d '{"tags":["kv_cache"]}'
+curl -s -X POST localhost:8000/resume_generation -d '{"pause_id":"<id>"}'
+```
 
 ### Request models
 
