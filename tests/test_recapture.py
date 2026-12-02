@@ -318,7 +318,9 @@ def test_the_preflight_is_voted_on_a_cpu_group_before_the_capture_starts():
     runners.utility_rpc = lambda m, p, timeout: order.append(("rpc", m)) or real(
         m, p, timeout
     )
-    engine.vote_across_dp = lambda level, timeout: order.append(("vote", level)) or level
+    engine.vote_across_dp = (
+        lambda level, timeout: order.append(("vote", level)) or level
+    )
 
     _recapture(engine, runners)
 
@@ -352,9 +354,10 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
     kinds = [out.get_nowait()[0] for _ in range(out.qsize())]
     assert kinds == ["UTILITY_RESPONSE", "METRICS"]
     assert handler.collect_metrics()["wedged"] == 1
-    assert handler.runner_mgr.asked == ["recapture_preflight", "recapture_graphs"], (
-        "no degrade of runners that may be stuck"
-    )
+    assert handler.runner_mgr.asked == [
+        "recapture_preflight",
+        "recapture_graphs",
+    ], "no degrade of runners that may be stuck"
 
 
 def test_a_peer_that_wedged_wedges_this_engine_too():

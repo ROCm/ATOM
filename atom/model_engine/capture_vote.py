@@ -70,7 +70,7 @@ class CaptureVote:
         the next vote, not raised (the rank stays in step with its peers)."""
         try:
             yield
-        except Exception as exc:  # noqa: BLE001 - brought to the next vote
+        except Exception as exc:
             self.failure = repr(exc)
             logger.exception(f"{self.label}: capture step failed; voting no")
 

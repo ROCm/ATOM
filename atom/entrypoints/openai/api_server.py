@@ -4396,8 +4396,10 @@ async def recapture(raw_request: Request):
         ("timeout", timeout, _RECAPTURE_DRAIN_TIMEOUT_MAX_S),
         ("capture_timeout", capture_timeout, _RECAPTURE_CAPTURE_TIMEOUT_MAX_S),
     ):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (
-            0 < value <= limit
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not (0 < value <= limit)
         ):
             raise HTTPException(
                 status_code=400,

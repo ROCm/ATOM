@@ -407,7 +407,9 @@ class Drafter(abc.ABC):
         runner = self.runner
         capture_sizes = sorted(runner.capture_sizes)  # capture leaves it descending
         start = time.time()
-        vote = runner.capture_vote  # every rank agrees before each warmup (`capture_vote`)
+        vote = (
+            runner.capture_vote
+        )  # every rank agrees before each warmup (`capture_vote`)
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
                 if not vote.proceed():  # the pass's warmup runs the model's collectives

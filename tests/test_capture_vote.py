@@ -119,7 +119,9 @@ def test_a_failure_in_the_last_step_is_caught_by_the_verdict(world):
     assert logs[1] == logs[2] == list(range(6)), "nothing is left to stop: it all ran"
 
 
-def test_two_ranks_failing_at_different_buckets_stop_at_the_first_vote_that_hears(world):
+def test_two_ranks_failing_at_different_buckets_stop_at_the_first_vote_that_hears(
+    world,
+):
     def capture(rank, vote, log):
         for k in range(8):
             if not vote.proceed():
@@ -133,7 +135,9 @@ def test_two_ranks_failing_at_different_buckets_stop_at_the_first_vote_that_hear
 
     assert all(max(log, default=-1) <= 2 for log in logs), "stopped at vote 3"
     assert "rank 1 bucket 2" in outcomes[1][0]
-    assert "a peer rank failed" in outcomes[3][0], "rank 3 never got to its own bucket 4"
+    assert (
+        "a peer rank failed" in outcomes[3][0]
+    ), "rank 3 never got to its own bucket 4"
 
 
 def test_a_lone_rank_votes_for_itself_and_runs_no_collective(monkeypatch):

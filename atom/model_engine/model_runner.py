@@ -4852,7 +4852,9 @@ class ModelRunner:
                         break  # a rank failed: every rank stops here, paired
                     with vote.guard():
                         if self.rank == 0:
-                            capture_range.set_description(f"Capturing {bs=}, {max_q_len=}")
+                            capture_range.set_description(
+                                f"Capturing {bs=}, {max_q_len=}"
+                            )
 
                         # The bucket's rows, which every DP rank records alike.
                         running_tokens = bs * max_q_len

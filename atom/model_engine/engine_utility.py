@@ -1075,7 +1075,9 @@ class EngineUtilityHandler:
         engine = self.engine
         if self.wedged is not None:
             return self._refuse(
-                RECAPTURE_CMD, args, f"this engine is wedged, restart required: {self.wedged}"
+                RECAPTURE_CMD,
+                args,
+                f"this engine is wedged, restart required: {self.wedged}",
             )
         if (refusal := engine._recapture_refusal()) is not None:
             return self._refuse(RECAPTURE_CMD, args, refusal)
@@ -1088,7 +1090,9 @@ class EngineUtilityHandler:
 
         # 1. Preflight: nothing dropped, no collective yet.
         ready_reason = self._preflight()
-        ready = engine.vote_across_dp(int(ready_reason is None), _PREFLIGHT_TIMEOUT_S * 2)
+        ready = engine.vote_across_dp(
+            int(ready_reason is None), _PREFLIGHT_TIMEOUT_S * 2
+        )
         if ready < 1:
             reason = ready_reason or "a peer engine is not ready to capture"
             logger.error(f"{self.label}: recapture refused before capturing: {reason}")
@@ -1178,9 +1182,11 @@ class EngineUtilityHandler:
         except Exception as exc:  # noqa: BLE001 - a reason
             return repr(exc)
         problems = [
-            f"TP rank {r.tp_rank}: {r.error}"
-            if not r.ok
-            else f"TP rank {r.tp_rank}: {r.value['reason']}"
+            (
+                f"TP rank {r.tp_rank}: {r.error}"
+                if not r.ok
+                else f"TP rank {r.tp_rank}: {r.value['reason']}"
+            )
             for r in replies
             if not r.ok or not r.value["ok"]
         ]
