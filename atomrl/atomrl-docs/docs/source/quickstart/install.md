@@ -1,4 +1,4 @@
-# Installation
+# Installation and Prerequisites
 
 This page covers hardware and software requirements, the published release image, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.
 
@@ -72,7 +72,7 @@ remain available.
 
 ## Developer install
 
-Build the development image (pytest, Ruff and MyPy included) from the ATOM repository root:
+The image built above is the development image (pytest, Ruff and MyPy included); `--dev` builds the same image tagged `atomrl:dev`. All images are listed in {doc}`/containers/docker`.
 
 ```bash
 git clone https://github.com/ROCm/ATOM.git

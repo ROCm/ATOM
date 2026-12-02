@@ -1,4 +1,4 @@
-# Example catalog and release image
+# Example Catalog
 
 Every AtomRL example runs with one command and is judged against recorded reference metrics; together the examples form AtomRL's regression suite. The source of truth is [`atomrl/examples/README.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/examples/README.md); `bash examples/run.sh list` prints the live catalog.
 

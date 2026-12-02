@@ -1,4 +1,4 @@
-# Framework integrations
+# Framework Integrations
 
 AtomRL's plugin layer (`atomrl/plugin/`) lets external RL frameworks use ATOM rollout and the AtomRL/Lumen training engines without forking them. The full guide is [`docs/plugin-integration.md`](https://github.com/ROCm/ATOM/blob/main/atomrl/docs/plugin-integration.md).
 

@@ -1,4 +1,4 @@
-# Roadmap and work in review
+# Roadmap
 
 This page lists AtomRL work that is **open or in draft and not merged into `main`**. Nothing here is available in the release image yet; descriptions and numbers are as reported in each pull request and may change during review. Last updated: 2026-12-02.
 

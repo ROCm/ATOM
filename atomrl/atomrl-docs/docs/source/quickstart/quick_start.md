@@ -1,4 +1,4 @@
-# Quick start
+# Quick Start
 
 This guide starts with the one-command examples in the release image, then runs GRPO in BF16 and FP8 regimes from the repository configs, and shows SDDD draft distillation and multi-node SLURM launch.
 

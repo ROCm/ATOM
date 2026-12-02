@@ -1,4 +1,4 @@
-# Distributed training
+# Distributed Training
 
 AtomRL scales along two axes: **training backend parallelism** (FSDP2 vs Megatron-Core) and **cluster orchestration** (Ray placement, multi-node SLURM). This page summarizes how the pieces fit together.
 
@@ -19,7 +19,7 @@ Strengths:
 Megatron-Core engine. Configure tensor, pipeline, and context parallel sizes via
 `policy.training.megatron_cfg` (`MegatronConfig` in {doc}`/api/config`).
 
-Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequence parallelism. MoE dispatch can go through MORI (`ENABLE_MORI=true` in the DAPO launcher), and architectures resolve through a `ModelSpec` registry that includes the DeepSeek-V3 family; DeepSeek-V4-Flash runs at TP4 / PP4 / EP4.
+Megatron-Native supports TP / PP / CP / EP, the distributed optimizer and sequence parallelism. MoE dispatch can go through MORI (`ENABLE_MORI=true` in the DAPO launcher), and architectures resolve through a `ModelSpec` registry that includes the DeepSeek-V3 family. Two sibling engines share the Megatron-Core base: `megatron` (used by the two-node GRPO examples) and `megatron_lumen_dsv4` (DeepSeek-V4-Flash at TP4 / PP4 / EP4 on Lumen's DeepSeek-V4 layer spec); see {doc}`/about/backends`.
 
 ## Backend support matrix
 

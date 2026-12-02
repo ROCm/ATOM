@@ -1,4 +1,4 @@
-# Weight synchronization
+# Weight Sync
 
 After every policy update the rollout engine has to serve the new weights. AtomRL picks the transport from the placement of the trainer and the rollout replicas, and ATOM checks that every sync leaves the weights whole.
 

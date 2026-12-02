@@ -1,4 +1,4 @@
-# GRPO training example
+# GRPO Training
 
 Group Relative Policy Optimization (GRPO) normalizes rewards within each prompt’s sample group and applies a clipped surrogate policy loss—no critic network is required. This page covers the single-GPU quick-start recipe, then the full-size GRPO examples where the trainer and the rollout engine run on separate nodes.
 
