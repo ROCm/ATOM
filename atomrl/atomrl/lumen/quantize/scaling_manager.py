@@ -281,7 +281,7 @@ class ScalingManager:
         self._fp8_param_cache: dict[str, FP8Descriptor | None] = {}
         self._fp8_param_stale: set[str] = set()
         self._fp8_step_counter: int = -1
-        self._hooked_optimizers: weakref.WeakSet = weakref.WeakSet()
+        self._hooked_optimizers: dict[int, weakref.ReferenceType] = {}
         self._sdma_allgather = None
 
         # Batch scale precomputation (delayed + MOST_RECENT only).
@@ -818,7 +818,9 @@ class ScalingManager:
         The next forward pass will lazily re-quantize from the updated
         master weights — no explicit call needed in the training loop.
         """
-        if optimizer in self._hooked_optimizers:
+        optimizer_id = id(optimizer)
+        existing = self._hooked_optimizers.get(optimizer_id)
+        if existing is not None and existing() is optimizer:
             return self
 
         def _on_post_step():
@@ -846,7 +848,17 @@ class ScalingManager:
             logger.info(
                 "ScalingManager: wrapped optimizer.step() for FP8 staleness (no register_step_post_hook)"
             )
-        self._hooked_optimizers.add(optimizer)
+        self_ref = weakref.ref(self)
+
+        def _drop_optimizer(_reference, *, key=optimizer_id):
+            manager = self_ref()
+            if manager is not None:
+                manager._hooked_optimizers.pop(key, None)
+
+        self._hooked_optimizers[optimizer_id] = weakref.ref(
+            optimizer,
+            _drop_optimizer,
+        )
         return self
 
     @property

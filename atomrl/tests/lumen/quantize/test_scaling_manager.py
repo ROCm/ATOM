@@ -318,6 +318,11 @@ def test_quantize_returns_descriptor():
 
 
 class TestFP8ParamLifecycle:
+    def test_none_descriptor_has_no_shared_quant_payload(self):
+        from atomrl.lumen.quantize import _descriptor_payload
+
+        assert _descriptor_payload(None) is None
+
     def test_shared_input_quant_cache_rejects_different_input(self):
         from atomrl.lumen.quantize import (
             _shared_input_quant_get,
@@ -368,6 +373,23 @@ class TestFP8ParamLifecycle:
         mgr.register_fp8_optimizer_hook(second)
 
         assert len(mgr._hooked_optimizers) == 2
+
+    def test_optimizer_hook_accepts_unhashable_optimizer(self, monkeypatch):
+        class UnhashableSGD(torch.optim.SGD):
+            __hash__ = None
+
+            def __eq__(self, other):
+                return self is other
+
+        monkeypatch.setenv("LUMEN_STEP_BATCH_SCALES", "1")
+        manager = ScalingManager(recipe="delayed")
+        parameter = torch.nn.Parameter(torch.tensor(1.0, device="cuda"))
+        optimizer = UnhashableSGD([parameter], lr=0.1)
+
+        manager.register_fp8_optimizer_hook(optimizer)
+        manager.register_fp8_optimizer_hook(optimizer)
+
+        assert len(manager._hooked_optimizers) == 1
 
     def test_blockwise2d_param_cache_stores_transposed_dgrad_operand(self):
         cfg = QuantConfig(

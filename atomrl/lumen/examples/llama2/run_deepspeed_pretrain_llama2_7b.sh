@@ -209,7 +209,6 @@ if [[ "${PRECISION}" == "fp8" ]]; then
     fi
     if [[ "${FUSED_MLP}" == "1" ]]; then
         export LUMEN_FUSED_SWIGLU_QUANT=1
-        export LUMEN_HF_FUSED_SWIGLU_QUANT=1
     fi
 fi
 torchrun \

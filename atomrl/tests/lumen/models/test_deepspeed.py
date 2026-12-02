@@ -5,6 +5,7 @@
 """CPU contracts for the optional DeepSpeed integration."""
 
 import os
+import shutil
 import sys
 import types
 from types import SimpleNamespace
@@ -142,6 +143,41 @@ def test_model_provider_uses_zero_init_for_stage3():
     assert entered[0]["config_dict_or_path"]["zero_optimization"]["stage"] == 3
 
 
+def test_zero3_pretrained_provider_avoids_nested_zero_init():
+    from atomrl.lumen.models.deepspeed import make_lumen_deepspeed_model_provider
+
+    entered = []
+
+    class ZeroInit:
+        def __init__(self, **kwargs):
+            entered.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_deepspeed = types.ModuleType("deepspeed")
+    fake_deepspeed.zero = SimpleNamespace(Init=ZeroInit)
+    model = nn.Linear(4, 4)
+    config = LumenConfig(scaling="none")
+    args = SimpleNamespace(model_name_or_path="/models/llama")
+    with (
+        patch.dict(sys.modules, {"deepspeed": fake_deepspeed}),
+        patch.object(config, "enable", return_value=(None, model)),
+    ):
+        provider = make_lumen_deepspeed_model_provider(
+            lambda _args: model,
+            config,
+            _ds_config(3),
+        )
+        _, prepared = provider(args)
+
+    assert prepared is model
+    assert entered == []
+
+
 def test_build_config_calculates_global_batch_and_bf16():
     from atomrl.lumen.models.deepspeed import build_deepspeed_config
 
@@ -219,11 +255,74 @@ def test_hf_mlp_patch_preserves_parameters_and_matches_reference():
         {"aiter.ops.triton.fusions.activation": activation},
     ):
         LumenConfig._patch_hf_mlp(model)
+        patched_forward = model.forward
+        LumenConfig._patch_hf_mlp(model)
     actual = model(inputs)
 
     torch.testing.assert_close(actual, expected)
     assert [id(param) for param in model.parameters()] == parameter_ids
     assert model._lumen_fused_mlp_patched is True
+    assert model.forward is patched_forward
+
+
+def test_bf16_linear_patch_does_not_use_fp8_output_layer_gate(monkeypatch):
+    linear_module = types.ModuleType("atomrl.lumen.ops.quantize.linear")
+    linear_module.dispatch_gemm = (
+        lambda inputs, weight, scaling_type, bias: torch.nn.functional.linear(
+            inputs,
+            weight,
+            bias,
+        )
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.lumen.ops.quantize.linear",
+        linear_module,
+    )
+    model = nn.Module()
+    model.proj = nn.Linear(4, 4)
+    model.lm_head = nn.Linear(4, 4)
+    model.output_layer = nn.Linear(4, 4)
+
+    LumenConfig(
+        scaling="none",
+        lumen_linear=True,
+        quantize_output_layer=False,
+    )._patch_linear(model)
+
+    assert model.proj._lumen_linear_patched is True
+    assert model.lm_head._lumen_linear_patched is True
+    assert model.output_layer._lumen_linear_patched is True
+
+
+def test_runtime_patch_verification_requires_calls_after_baseline():
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import DeepSpeedTrainer
+
+    trainer = DeepSpeedTrainer.__new__(DeepSpeedTrainer)
+    trainer.args = SimpleNamespace(
+        hf_attn_patch=True,
+        lumen_fused_rope=False,
+        lumen_fused_mlp=False,
+        lumen_norm=False,
+        lumen_linear=False,
+        linear_fp8=False,
+    )
+    trainer.engine = SimpleNamespace(module=nn.Linear(2, 2))
+    trainer.rank = 0
+    attention_package = types.ModuleType("atomrl.lumen.ops.attention")
+    attention_package.__path__ = []
+    hf_patch = types.ModuleType("atomrl.lumen.ops.attention.hf_patch")
+    hf_patch.get_sdpa_patch_calls = lambda: 5
+    with patch.dict(
+        sys.modules,
+        {
+            "atomrl.lumen.ops.attention": attention_package,
+            "atomrl.lumen.ops.attention.hf_patch": hf_patch,
+        },
+    ):
+        trainer._capture_patch_call_baseline(trainer.engine.module)
+        with pytest.raises(RuntimeError, match="no training call reached"):
+            trainer._verify_runtime_patch_calls()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
@@ -508,3 +607,164 @@ def test_real_deepspeed_zero2_fp8_smoke(monkeypatch):
     finally:
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("ATOMRL_DEEPSPEED_DISTRIBUTED_SMOKE") != "1",
+    reason="explicit distributed DeepSpeed smoke opt-in required",
+)
+def test_real_world2_checkpoint_resume_and_dp_amax():
+    deepspeed = pytest.importorskip("deepspeed")
+    from atomrl.lumen.models.deepspeed import (
+        build_deepspeed_config,
+        initialize_deepspeed,
+        make_lumen_deepspeed_model_provider,
+    )
+
+    deepspeed.init_distributed(dist_backend="nccl")
+    rank = torch.distributed.get_rank()
+    world_size = torch.distributed.get_world_size()
+    assert world_size == 2
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    checkpoint_dir = os.environ["ATOMRL_DEEPSPEED_SMOKE_DIR"]
+    if rank == 0:
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
+    torch.distributed.barrier()
+
+    args = _args(
+        micro_batch_size=2,
+        gradient_accumulation_steps=1,
+        zero_stage=2,
+        deepspeed_fp8_weight_cache=False,
+    )
+    ds_config = build_deepspeed_config(args, world_size=world_size)
+
+    def create_engine():
+        config = LumenConfig(
+            format="fp8_e4m3",
+            scaling="dynamic",
+            reduce_amax=True,
+        )
+        provider = make_lumen_deepspeed_model_provider(
+            lambda: torch.nn.Linear(128, 128).cuda().to(torch.bfloat16),
+            config,
+            ds_config,
+        )
+        manager, model = provider()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        engine, _, _ = initialize_deepspeed(
+            model,
+            args,
+            optimizer=optimizer,
+            manager=manager,
+        )
+        return engine, manager
+
+    engine, manager = create_engine()
+    assert manager._dp_group is not None
+    inputs = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    loss = engine(inputs).float().square().mean()
+    engine.backward(loss)
+    engine.step()
+    manager.register_fp8_param("smoke", next(engine.module.parameters()))
+    manager.update_amax_value(
+        "smoke",
+        torch.tensor(float(rank + 1), device="cuda"),
+    )
+    manager._reduce_fp8_amax_dist()
+    assert manager.amax_history["smoke"][-1] == float(world_size)
+
+    local_state = {"scaling_manager": manager.state_dict()}
+    rank_states = [None] * world_size
+    torch.distributed.all_gather_object(rank_states, local_state)
+    engine.save_checkpoint(
+        checkpoint_dir,
+        tag="global_step1",
+        client_state={"global_step": 1, "rank_states": rank_states},
+    )
+    torch.distributed.barrier()
+
+    restored_engine, restored_manager = create_engine()
+    load_path, client_state = restored_engine.load_checkpoint(
+        checkpoint_dir,
+        tag="global_step1",
+    )
+    assert load_path is not None
+    restored_manager.load_state_dict(
+        client_state["rank_states"][rank]["scaling_manager"]
+    )
+    assert restored_manager.amax_history["smoke"][-1] == float(world_size)
+    torch.distributed.barrier()
+    if rank == 0:
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
+
+
+@pytest.mark.skipif(
+    os.environ.get("ATOMRL_DEEPSPEED_DISTRIBUTED_SMOKE") != "1",
+    reason="explicit distributed DeepSpeed smoke opt-in required",
+)
+def test_real_world2_zero3_pretrained_loading():
+    deepspeed = pytest.importorskip("deepspeed")
+    from atomrl.lumen.models.deepspeed import (
+        build_deepspeed_config,
+        initialize_deepspeed,
+        make_lumen_deepspeed_model_provider,
+    )
+    from atomrl.lumen.models.llama2.deepspeed.pretrain import build_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    deepspeed.init_distributed(dist_backend="nccl")
+    rank = torch.distributed.get_rank()
+    world_size = torch.distributed.get_world_size()
+    assert world_size == 2
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    model_dir = os.path.join(
+        os.environ["ATOMRL_DEEPSPEED_SMOKE_DIR"],
+        "tiny-llama",
+    )
+    if rank == 0:
+        shutil.rmtree(model_dir, ignore_errors=True)
+        LlamaForCausalLM(
+            LlamaConfig(
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                vocab_size=128,
+                max_position_embeddings=32,
+            )
+        ).save_pretrained(model_dir)
+    torch.distributed.barrier()
+
+    args = _args(
+        model_name_or_path=model_dir,
+        gradient_checkpointing=False,
+        zero_stage=3,
+        deepspeed_fp8_weight_cache=False,
+    )
+    args._deepspeed_config = build_deepspeed_config(
+        args,
+        world_size=world_size,
+    )
+    provider = make_lumen_deepspeed_model_provider(
+        build_model,
+        LumenConfig(scaling="none"),
+        args._deepspeed_config,
+    )
+    manager, model = provider(args)
+    assert manager is None
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    engine, _, _ = initialize_deepspeed(
+        model,
+        args,
+        optimizer=optimizer,
+    )
+    input_ids = torch.randint(0, 128, (2, 16), device="cuda")
+    loss = engine(input_ids=input_ids, labels=input_ids).loss
+    engine.backward(loss)
+    engine.step()
+    assert torch.isfinite(loss)
+    torch.distributed.barrier()
+    if rank == 0:
+        shutil.rmtree(model_dir, ignore_errors=True)

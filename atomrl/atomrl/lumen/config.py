@@ -614,6 +614,8 @@ class LumenConfig:
         for module in model.modules():
             if type(module).__name__ != "LlamaMLP":
                 continue
+            if getattr(module, "_lumen_fused_mlp_patched", False):
+                continue
             if not all(
                 hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
             ):
@@ -705,13 +707,8 @@ class LumenConfig:
                 return grad_input, grad_weight, grad_bias
 
         count = 0
-        for name, module in model.named_modules():
+        for _name, module in model.named_modules():
             if isinstance(module, nn.Linear):
-                if (
-                    not self.quantize_output_layer
-                    and name.rsplit(".", 1)[-1] == "lm_head"
-                ):
-                    continue
 
                 def _make_aiter_forward(mod):
                     def _aiter_forward(input):

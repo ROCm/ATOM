@@ -398,93 +398,107 @@ class DeepSpeedTrainer:
             "linear_fp8": bool(self.args.linear_fp8),
             "gradient_checkpointing": bool(self.args.gradient_checkpointing),
         }
+        self._capture_patch_call_baseline(model)
 
-    def _verify_runtime_patch_calls(self) -> None:
-        sdpa_calls = 0
-        rope_calls = 0
-        mlp_calls = 0
-        norm_calls = 0
-        linear_calls = 0
-        fp8_linear_calls = 0
-        shared_quant_hits = 0
+    def _patch_call_counts(self, model: nn.Module) -> dict[str, int]:
+        counts = {
+            "sdpa": 0,
+            "rope": 0,
+            "mlp": 0,
+            "norm": 0,
+            "linear": 0,
+            "fp8_linear": 0,
+            "shared_quant": 0,
+        }
         if self.args.hf_attn_patch:
             from atomrl.lumen.ops.attention.hf_patch import get_sdpa_patch_calls
 
-            sdpa_calls = get_sdpa_patch_calls()
-            if sdpa_calls <= 0:
-                raise RuntimeError(
-                    "Lumen/AITER SDPA was installed but no training call reached it"
-                )
+            counts["sdpa"] = get_sdpa_patch_calls()
         if self.args.lumen_fused_rope:
             from transformers.models.llama import modeling_llama
 
-            rope_calls = int(getattr(modeling_llama, "_lumen_rope_calls", 0))
-            if rope_calls <= 0:
-                raise RuntimeError(
-                    "Lumen/AITER RoPE was installed but no training call reached it"
-                )
+            counts["rope"] = int(getattr(modeling_llama, "_lumen_rope_calls", 0))
         if self.args.lumen_fused_mlp:
-            mlp_calls = sum(
+            counts["mlp"] = sum(
                 int(getattr(module, "_lumen_fused_mlp_calls", 0))
-                for module in self.engine.module.modules()
+                for module in model.modules()
             )
-            if mlp_calls <= 0:
-                raise RuntimeError(
-                    "Lumen fused MLP was installed but no training call reached it"
-                )
         if self.args.lumen_norm:
-            norm_calls = sum(
+            counts["norm"] = sum(
                 int(getattr(module, "_lumen_norm_calls", 0))
-                for module in self.engine.module.modules()
+                for module in model.modules()
             )
-            if norm_calls <= 0:
-                raise RuntimeError(
-                    "Lumen norm was installed but no training call reached it"
-                )
         if self.args.lumen_linear:
-            linear_calls = sum(
+            counts["linear"] = sum(
                 int(getattr(module, "_lumen_linear_calls", 0))
-                for module in self.engine.module.modules()
+                for module in model.modules()
             )
-            if linear_calls <= 0:
-                raise RuntimeError(
-                    "Lumen BF16 Linear was installed but no training call reached it"
-                )
         if self.args.linear_fp8:
-            fp8_linear_calls = sum(
+            counts["fp8_linear"] = sum(
                 int(getattr(module, "_lumen_quant_linear_calls", 0))
-                for module in self.engine.module.modules()
+                for module in model.modules()
             )
-            if fp8_linear_calls <= 0:
-                raise RuntimeError(
-                    "Lumen FP8 Linear was installed but no training call reached it"
-                )
             if os.environ.get("LUMEN_SHARED_INPUT_QUANT", "0") == "1":
                 shared_quant_modules = [
                     module
-                    for module in self.engine.module.modules()
+                    for module in model.modules()
                     if hasattr(module, "_lumen_shared_quant")
                 ]
-                shared_quant_hits = sum(
+                counts["shared_quant"] = sum(
                     int(getattr(module, "_lumen_shared_quant_hits", 0))
                     for module in shared_quant_modules
                 )
-                if shared_quant_modules and shared_quant_hits <= 0:
-                    raise RuntimeError(
-                        "Shared FP8 input quantization was enabled but never reused"
-                    )
+                counts["shared_quant_modules"] = len(shared_quant_modules)
+        return counts
+
+    def _capture_patch_call_baseline(self, model: nn.Module) -> None:
+        self._patch_call_baseline = self._patch_call_counts(model)
+
+    def _verify_runtime_patch_calls(self) -> None:
+        current = self._patch_call_counts(self.engine.module)
+        baseline = getattr(
+            self,
+            "_patch_call_baseline",
+            {name: 0 for name in current},
+        )
+        calls = {
+            name: value - int(baseline.get(name, 0))
+            for name, value in current.items()
+            if name != "shared_quant_modules"
+        }
+        required = {
+            "sdpa": self.args.hf_attn_patch,
+            "rope": self.args.lumen_fused_rope,
+            "mlp": self.args.lumen_fused_mlp,
+            "norm": self.args.lumen_norm,
+            "linear": self.args.lumen_linear,
+            "fp8_linear": self.args.linear_fp8,
+        }
+        for name, enabled in required.items():
+            if enabled and calls[name] <= 0:
+                raise RuntimeError(
+                    f"Lumen {name} patch was installed but no training call reached it"
+                )
+        if (
+            self.args.linear_fp8
+            and current.get("shared_quant_modules", 0) > 0
+            and calls["shared_quant"] <= 0
+        ):
+            raise RuntimeError(
+                "Shared FP8 input quantization was enabled but never reused"
+            )
         if self.rank == 0:
             logger.info(
                 "Verified Lumen runtime patches | sdpa_calls=%d | rope_calls=%d | "
                 "mlp_calls=%d | norm_calls=%d | linear_calls=%d | "
                 "fp8_linear_calls=%d | shared_quant_hits=%d",
-                sdpa_calls,
-                rope_calls,
-                mlp_calls,
-                norm_calls,
-                linear_calls,
-                fp8_linear_calls,
-                shared_quant_hits,
+                calls["sdpa"],
+                calls["rope"],
+                calls["mlp"],
+                calls["norm"],
+                calls["linear"],
+                calls["fp8_linear"],
+                calls["shared_quant"],
             )
 
     def train(self) -> None:

@@ -326,7 +326,7 @@ example image:
 
 ```bash
 pip install hjson==3.1.0
-pip install --no-deps deepspeed==0.19.8
+pip install --no-deps accelerate==1.14.0 deepspeed==0.19.8
 pip install --no-deps -e ./atomrl
 
 docker build -f atomrl/lumen/examples/llama2/Dockerfile.deepspeed \

@@ -88,6 +88,13 @@ def _shared_input_quant_put(group, input_tensor, value) -> None:
     cache[group] = (input_tensor, value)
 
 
+def _descriptor_payload(descriptor):
+    """Return a reusable ``(data, scale)`` pair when quantization produced one."""
+    if descriptor is None:
+        return None
+    return descriptor.data, descriptor.scale
+
+
 __all__ = [
     "GRAD_QUANT_TYPES",
     "AmaxAlgo",
@@ -781,13 +788,14 @@ def _replace_forward(
                         manager,
                         _act_tensor_id,
                     )
-                    pre_quantized_input = (descriptor.data, descriptor.scale)
-                    _shared_input_quant_put(
-                        group,
-                        input_tensor,
-                        pre_quantized_input,
-                    )
-                    module._lumen_shared_quant_puts += 1
+                    pre_quantized_input = _descriptor_payload(descriptor)
+                    if pre_quantized_input is not None:
+                        _shared_input_quant_put(
+                            group,
+                            input_tensor,
+                            pre_quantized_input,
+                        )
+                        module._lumen_shared_quant_puts += 1
                 else:
                     pre_quantized_input = _shared_input_quant_get(
                         group,

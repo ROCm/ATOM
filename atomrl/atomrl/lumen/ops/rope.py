@@ -163,7 +163,10 @@ def fused_rope(
 
 def _rope_cached_bhsd(x, cos4, sin4, public_fn):
     """Apply public AITER cached RoPE to a ``[B,H,S,D]`` tensor."""
-    x_sbhd = x.permute(2, 0, 1, 3).contiguous()
+    # AITER's public wrapper preserves arbitrary tensor strides; keep both
+    # layout conversions as metadata-only views to avoid two full activation
+    # copies per layer.
+    x_sbhd = x.permute(2, 0, 1, 3)
     out_sbhd = public_fn(
         x_sbhd,
         cos4,
@@ -172,6 +175,9 @@ def _rope_cached_bhsd(x, cos4, sin4, public_fn):
         False,
         False,
     )
+    # HF attention consumes contiguous BHSD. The public AITER wrapper owns a
+    # contiguous SBHD output, so one output-layout materialization remains;
+    # the former input copy is eliminated.
     return out_sbhd.permute(1, 2, 0, 3).contiguous()
 
 

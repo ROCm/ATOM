@@ -16,7 +16,9 @@ ENV DS_BUILD_OPS=0 \
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-cache-dir "hjson==3.1.0" && \
-    pip install --no-cache-dir --no-deps "deepspeed==0.19.8" && \
+    pip install --no-cache-dir --no-deps \
+        "accelerate==1.14.0" \
+        "deepspeed==0.19.8" && \
     pip install --no-build-isolation --no-deps -e /workspace/ATOM/atomrl && \
     python -c "import deepspeed, torch; assert torch.version.hip is not None"
 

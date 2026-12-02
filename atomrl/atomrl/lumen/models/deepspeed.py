@@ -204,11 +204,16 @@ def make_lumen_deepspeed_model_provider(
     *,
     backend: str = "aiter",
 ) -> Callable[..., tuple[Any, nn.Module]]:
-    """Build and patch a model, using ``deepspeed.zero.Init`` for ZeRO-3."""
+    """Build and patch a model, using ``deepspeed.zero.Init`` for scratch ZeRO-3."""
     validate_deepspeed_quant_config(config, deepspeed_config)
 
     def model_provider(*args, **kwargs):
-        if get_zero_stage(deepspeed_config) == 3:
+        builder_args = args[0] if args else kwargs.get("args")
+        hf_pretrained_load = bool(
+            builder_args is not None
+            and getattr(builder_args, "model_name_or_path", None)
+        )
+        if get_zero_stage(deepspeed_config) == 3 and not hf_pretrained_load:
             deepspeed = _load_deepspeed()
             build_context = deepspeed.zero.Init(
                 config_dict_or_path=dict(_as_dict(deepspeed_config))
