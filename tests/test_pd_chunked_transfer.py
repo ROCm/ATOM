@@ -15,6 +15,7 @@ from aiter_stub import stubbed_aiter
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
+from atom.config import KVCacheTensor
 from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.chunked_prefill import (
     ChunkedPrefill,
@@ -688,7 +689,9 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
             num_slots=len(slots) // 4,
         )
         transfer.set_block_count(12)
-        connector.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+        connector.register_kv_caches(
+            {"layer": KVCacheTensor(0)}, transfer_tensors=transfer
+        )
 
     meta = ConnectorMetadata()
     meta.add_new_req_to_recv(
@@ -772,7 +775,7 @@ def test_producer_registers_every_rail_before_its_write_listener_starts():
         num_slots=0,
     )
     transfer.set_block_count(12)
-    p.register_kv_caches({"layer": None}, transfer_tensors=transfer)
+    p.register_kv_caches({"layer": KVCacheTensor(0)}, transfer_tensors=transfer)
 
     assert [name for name, *_ in order.mock_calls] == [
         "rail_pool.set_regions",

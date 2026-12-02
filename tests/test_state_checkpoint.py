@@ -20,6 +20,7 @@ import pytest
 from conftest import MockConfig
 from test_state_offload_index import STALE
 
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.block_manager import (
     AdmissionProbe,
@@ -113,11 +114,24 @@ def make_block_manager(
     config,
     *,
     state_runtime=DEFAULT_STATE_RUNTIME,
+    kv_connector=None,
 ):
     return BlockManager(
         config,
         state_runtime=state_runtime,
+        kv_connector=kv_connector,
     )
+
+
+class _ReceivingConnector(KVConnectorSchedulerBase):
+    """A P/D consumer whose receives bring each request's state whole."""
+
+    def supplies_state(self, seq):
+        return bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+
+
+_ReceivingConnector.__abstractmethods__ = frozenset()
+RECEIVING_CONNECTOR = _ReceivingConnector()
 
 
 def make_scheduler(
@@ -1432,6 +1446,57 @@ class TestPagedCopyCheckpoint:
         assert third.state_slot == dst
         assert bm.take_state_maintenance_ops().checkpoint_restores == ()
 
+    def test_a_pd_receive_keeps_a_kv_hit_no_image_backs(self):
+        """Its producer sends the state whole, so only the KV gates the hit."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+            kv_connector=RECEIVING_CONNECTOR,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, first.num_prompt_tokens - first.num_cached_tokens)
+
+        local = stateful_seq(list(range(48)))
+        assert bm.can_allocate(local, record=False) == 0
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        assert bm.can_allocate(receive, record=False) == 40 // BLOCK
+
+    def test_a_pd_receive_restores_no_image_of_this_node(self):
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+            kv_connector=RECEIVING_CONNECTOR,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        hit = bm.can_allocate(receive)
+        assert hit > 0
+        assert bm.allocate(receive, hit)
+        assert receive.num_cached_tokens == hit * BLOCK
+        checkpoint_id = bm.paged_state_checkpoints.store.lookup(h)
+        assert bm.paged_state_checkpoints.store.records[checkpoint_id].pin_count == 0
+        assert bm.take_state_maintenance_ops().checkpoint_restores == ()
+
+    def test_without_a_supplying_connector_a_receive_is_gated_as_local(self):
+        """The receive's KV-only hit is the connector's answer, not the params'."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, first.num_prompt_tokens - first.num_cached_tokens)
+
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        assert bm.can_allocate(receive, record=False) == 0
+
     # ── the CPU tier's leg of a PAGE resume ────────────────────────────
 
     class _TierIndex:
@@ -1609,6 +1674,31 @@ class TestPagedCopyCheckpoint:
         assert second.offload_joint.boundary_tokens == 8 * BLOCK
         # The KV leg has real work: the walk stopped well below the boundary.
         assert hbm_hit * BLOCK < second.offload_joint.kv_tokens
+
+    def test_a_pd_receive_takes_no_joint_boundary(self):
+        """Its producer writes the state whole: under `multi` (P/D beside an
+        offload tier) no tier image is fetched for it, and the KV hit below
+        the tier's rung is kept rather than given up for one."""
+        bm = self._joint_bm()
+        bm._kv_connector = RECEIVING_CONNECTOR
+        first, h = self._prompt_with_a_rung_at(bm, 8)
+
+        victim = first.block_table[1]
+        bm.deallocate(first)
+        self._break_the_kv_chain_at(bm, victim)
+        bm.paged_state_checkpoints.unindex(h)
+        self._with_tier(bm, h)
+        self._reset_joint_counters(bm)
+
+        receive = stateful_seq(PROMPT)
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        receive.offload_joint.kv_prefix_tokens = len(PROMPT)
+        hit = bm.can_allocate(receive)
+
+        assert bm.joint_boundaries == 0
+        assert bm.joint_skips["state_supplied"] == 1
+        assert receive.offload_joint.boundary_hash == -1
+        assert hit == 1  # the block below the evicted one, KV only
 
     def test_an_unaligned_hbm_hit_still_reaches_the_rung_above_it(self):
         """A hit that is not a multiple of the KV chunk used to refuse the

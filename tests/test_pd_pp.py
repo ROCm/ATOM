@@ -414,11 +414,10 @@ def test_symmetric_dcp_keeps_incremental_transfer():
     assert seq.kv_transfer_params["src_block_skip_factor"] == 1
 
 
-def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
-    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state rules
-    # out a block-only delta, so the transfer is full -- but the producer still
-    # pairs dcp_size source blocks with each destination block, and rejects
-    # the transfer outright if told the ratio is one.
+def test_per_request_state_keeps_its_delta_at_the_dcp_block_ratio():
+    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state moves
+    # whole as a slot, so the blocks the decode holds are skipped; the producer
+    # pairs dcp_size source blocks with each destination block.
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
@@ -430,7 +429,7 @@ def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
 
     sched.update_state_after_alloc(seq)
 
-    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+    assert seq.kv_transfer_params["num_computed_blocks"] == 2
     assert seq.kv_transfer_params["src_block_skip_factor"] == 4
 
 
@@ -759,6 +758,9 @@ def _queue_only_consumer():
     conn._write_request_error = None
     conn._verified_producers = set()
     conn._has_slot_regions = False
+    conn._slot_region_tp_segments = None
+    conn._slot_region_tp_replicated = None
+    conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
     return mc, conn
 
@@ -858,6 +860,92 @@ def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
         assert conn2._post_queued_write_requests()
     assert sent == [[b"r0"], [b"r1"]]
     assert sock.send_multipart.call_count == 2
+
+    # A TP4 consumer of a head-split slot takes a quarter of a TP1 producer's.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[8192],
+                tp_size=1,
+            )
+        ),
+    ]
+    _, conn3 = _queue_only_consumer()
+    conn3.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn3._enqueue_write_requests([("tcp://p:1", [b"r2"])])
+    assert conn3._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+
+    # From a TP2 producer the split slot is refused before any write: receives
+    # pair ranks round robin, which matches a split slot's owner only at TP1.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn4 = _queue_only_consumer()
+    conn4.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn4._enqueue_write_requests([("tcp://p:1", [b"r3"])])
+    assert not conn4._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn4._write_request_error)
+
+    # A PP-stage producer, whose region count differs, is refused alike.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096, 4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn5 = _queue_only_consumer()
+    conn5.__dict__.update(
+        {k: conn4.__dict__[k] for k in ("_has_slot_regions", "_slot_regions")},
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn5._enqueue_write_requests([("tcp://p:1", [b"r4"])])
+    assert not conn5._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn5._write_request_error)
 
 
 def test_mooncake_tcp_disables_rdma_device_even_when_configured():
@@ -1188,7 +1276,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn.done_sending = set()
     conn._wait_for_prefill_data = lambda _transfer_id: dict(prefill_data)
     conn._execute_block_slot_transfer = (
-        lambda request, target, src, dst, data, req_id, *, engine=None: captured.append(
+        lambda request, target, src, dst, data, req_id, *, engine=None, **_: captured.append(
             (request, target, src, dst, data, req_id, engine)
         )
         or True
@@ -2628,7 +2716,7 @@ def test_concurrent_pd_requests_keep_their_selected_engine(has_slot_data, matche
         conn._rail_pool = SimpleNamespace(get=engines.__getitem__)
     barrier = threading.Barrier(2)
 
-    def transfer(data, target, *_args, engine=None):
+    def transfer(data, target, *_args, engine=None, **_):
         # Both selections must finish before either write. Mutating the
         # connector's shared engine here would send a request on the wrong rail.
         barrier.wait(timeout=10)
@@ -2745,3 +2833,42 @@ def test_staged_index_write_preserves_selected_engine(monkeypatch):
     )
     staging_stream.synchronize.assert_called_once()
     conn._index_staging_slots.release.assert_called_once_with(3)
+
+
+def test_mooncake_refuses_per_request_state_it_cannot_move():
+    """GDN/KDA state moves only through slot regions: a model whose backend
+    publishes none is refused at registration, before any receive."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.types import (
+        KVTransferRegion,
+        KVTransferTensors,
+        PageRegion,
+    )
+
+    pages = [PageRegion(KVTransferRegion(1 << 20, 64, 16))]
+    transfer = KVTransferTensors(pages=pages, slot_regions=[], num_slots=0)
+    conn = object.__new__(mc.MooncakeConnector)
+    state = SimpleNamespace(per_request_state=True)
+    with pytest.raises(NotImplementedError, match="moriio"):
+        conn.register_kv_caches({"gdn": state}, transfer_tensors=transfer)
+
+
+def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    mine = [1146880, 1146880, 64]
+    segments = [(32768,) * 35, (32768,) * 35, (64,)]
+    replicated = [False, False, True]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 1) == [
+        4587520,
+        4587520,
+        64,
+    ]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 4) == mine
+    assert mc.producer_slot_bps(mine, None, None, 4, 1) == mine
+    # A producer that predates the field publishes no TP: read as equal.
+    assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine

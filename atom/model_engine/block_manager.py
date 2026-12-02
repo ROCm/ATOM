@@ -236,6 +236,8 @@ class BlockManager:
         kv_connector: Any = None,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
+        # Asked whether a P/D receive brings a request's state whole.
+        self._kv_connector = kv_connector
         block_size = config.kv_cache_block_size
         num_blocks = config.num_kvcache_blocks
         assert num_blocks > 0
@@ -1094,6 +1096,9 @@ class BlockManager:
         # nothing hands the state back unless the two are fetched together.
         if not seq.has_per_req_cache or self.paged_state_checkpoints is None:
             return self._no_joint("no_paged_checkpoints")
+        # A receive's producer writes the state whole: no boundary needs ours.
+        if self.receives_state_whole(seq):
+            return self._no_joint("state_supplied")
         hbs = self._hash_block_size()
         # Resolved once from config at construction (`state_tier_chunk_tokens`),
         # not off the connector object: the scheduler holds whatever
@@ -1347,7 +1352,11 @@ class BlockManager:
         # so a boundary is only resumable where somebody checkpointed the state.
         # `_gated_hit` settles the two gates jointly; neither can be applied to
         # the other's answer.
-        resumable = self._gated_hit(seq, compressed_hit, block_hashes)
+        resumable = (
+            compressed_hit
+            if self.receives_state_whole(seq)
+            else self._gated_hit(seq, compressed_hit, block_hashes)
+        )
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1750,13 +1759,22 @@ class BlockManager:
                 return -1
         return h
 
+    def receives_state_whole(self, seq: Sequence) -> bool:
+        """A connector writes `seq`'s per-request state whole (a P/D receive),
+        so the hit here is KV-only and no state of this node's is resumed."""
+        conn = self._kv_connector
+        return conn is not None and conn.supplies_state(seq)
+
     def _state_resume_hash(self, seq: Sequence, joint_hash: int, hit_hash: int) -> int:
         """The hash whose state `seq` resumes from, or -1 for none.
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, so it resumes from none.
+        state instead of restoring it, so it resumes from none, and a P/D
+        receive takes it from its producer.
         """
+        if self.receives_state_whole(seq):
+            return -1
         if joint_hash != -1:
             return joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash

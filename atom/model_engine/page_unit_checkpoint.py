@@ -55,13 +55,15 @@ class PagedStateCheckpointSpec:
     pipeline_op_bytes: int = 0
 
     def __post_init__(self) -> None:
-        for name, value in (
-            ("page_unit_bytes", self.page_unit_bytes),
-            ("slot_bytes", self.slot_bytes),
-            ("image_bytes", self.image_bytes),
+        # A PP stage holding none of a joint image has a 0-byte slot and image.
+        floor = 0 if self.pipeline_units else 1
+        for name, value, least in (
+            ("page_unit_bytes", self.page_unit_bytes, 1),
+            ("slot_bytes", self.slot_bytes, floor),
+            ("image_bytes", self.image_bytes, floor),
         ):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
+            if not isinstance(value, int) or isinstance(value, bool) or value < least:
+                raise ValueError(f"{name} must be an integer >= {least}")
         if self.image_bytes > self.slot_bytes:
             raise ValueError(
                 f"image_bytes {self.image_bytes} exceeds the {self.slot_bytes} "
