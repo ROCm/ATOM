@@ -26,7 +26,6 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
-    graph_capture,
 )
 from torch.profiler import record_function
 
@@ -154,6 +153,7 @@ from atom.utils import (
     resolve_obj_by_qualname,
     worker_process_name,
 )
+from atom.utils.capture_stream import graph_capture
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
 from atom.utils.forward_context import (
     Context,
