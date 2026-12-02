@@ -32,10 +32,14 @@ pub(crate) fn tool_call_parser(format: &str) -> Option<&'static str> {
     })
 }
 
-/// atomesh's reasoning parser for the marker that ends ATOM's reasoning channel:
-/// qwen3 for `</think>`, which leaves the prompt to say where a reply starts.
-pub(crate) fn reasoning_parser(end_marker: &str) -> Option<&'static str> {
-    (end_marker == "</think>").then_some("qwen3")
+/// atomesh's reasoning parser for the marker that ends ATOM's reasoning channel: qwen3
+/// for `</think>`, kimi_k3 for Kimi-K3's channel, else one read from the marker itself.
+pub(crate) fn reasoning_parser(end_marker: &str) -> Option<String> {
+    match end_marker {
+        "</think>" => Some("qwen3".to_string()),
+        "<|close|>think<|sep|>" => Some("kimi_k3".to_string()),
+        _ => crate::reasoning::marker_parser_name(end_marker),
+    }
 }
 
 /// One ATOM instance's `AtomEngine` service.

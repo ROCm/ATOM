@@ -202,11 +202,14 @@ impl ModelInfo {
             let format = info.tool_call_format.as_deref();
             let end_marker = info.reasoning_end_marker.as_deref();
             for (key, parser) in [
-                ("tool_call_parser", format.and_then(tool_call_parser)),
+                (
+                    "tool_call_parser",
+                    format.and_then(tool_call_parser).map(str::to_string),
+                ),
                 ("reasoning_parser", end_marker.and_then(reasoning_parser)),
             ] {
                 if let Some(parser) = parser {
-                    labels.insert(key.to_string(), parser.to_string());
+                    labels.insert(key.to_string(), parser);
                 }
             }
         }
