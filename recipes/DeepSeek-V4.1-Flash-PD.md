@@ -192,10 +192,18 @@ they were not part of the measured points.
   the diagnostic `ATOM_PD_EARLY_HANDOFF_SPECULATIVE` switch is removed.
   Existing ladder commands retain their measured settings. C1024 lifecycle
   validation is reported separately, without claiming a new steady-state
-  performance point from the earlier warmup-only run. Merge after #4044: on
-  `main`, lazy rail initialization can stall a cold-started deployment's chunked
-  sources past the 60 s lookup timeout, which with this default returns empty
-  responses until every rail is registered.
+  performance point from the earlier warmup-only run. Relies on #4044's
+  startup rail registration. On a build without it, a cold rail can stall a
+  chunked source past the 60 s lookup timeout and return empty responses; set
+  `ATOM_PD_EARLY_HANDOFF=0` there, or warm every rail first.
+- **`--timeout-keep-alive 75` on P and D.** Pass it to every P and D
+  `openai_server`: it must be longer than the router's 50 s
+  `pool_idle_timeout`. With uvicorn's 5 s default, the router retries sends
+  on connections the server has just closed (see the
+  [C1024 validation](#early-handoff-c1024-functional-lifecycle-validation-2026-12-01)).
+  The measured P/D commands in this recipe predate this setting and are left
+  as they were run; the `--timeout-keep-alive 600` in them belongs to
+  the external ingress, not to P or D.
 
 ### Software stack (identical on P and D, every point)
 
