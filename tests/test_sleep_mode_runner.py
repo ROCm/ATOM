@@ -322,7 +322,11 @@ def test_the_flag_makes_create_engine_build_the_engine_that_can_sleep(monkeypatc
         "atom.rollout.async_engine.AsyncLLMEngine",
         type("AsyncLLMEngine", (_Engine,), {}),
     )
-    monkeypatch.setattr(arg_utils.EngineArgs, "_get_engine_kwargs", lambda self: {"enable_sleep_mode": self.enable_sleep_mode})
+    monkeypatch.setattr(
+        arg_utils.EngineArgs,
+        "_get_engine_kwargs",
+        lambda self: {"enable_sleep_mode": self.enable_sleep_mode},
+    )
 
     arg_utils.EngineArgs(model="m").create_engine()
     arg_utils.EngineArgs(model="m", enable_sleep_mode=True).create_engine()
