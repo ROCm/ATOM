@@ -5207,7 +5207,13 @@ class ModelRunner:
             context.scheduled_tokens_gpu = batch_info.gpu[1:2]
             self.h2d_owner.finish()
         except BaseException:
-            self.h2d_owner.fail()
+            # Nothing was served from this step: abandon the window and keep the owner
+            # usable, so a capture that fails leaves the runner able to serve eagerly
+            # and to capture again (`fail` would need the owner rebuilt).
+            try:
+                self.h2d_owner.abort()
+            except BaseException:
+                self.h2d_owner.fail()
             raise
         return built
 

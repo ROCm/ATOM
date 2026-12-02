@@ -278,6 +278,26 @@ class PublicationOwner:
         """Retain storage and reject reuse after partially submitted failures."""
         self._state = "failed"
 
+    def abort(self):
+        """Close the open epoch of a step that is abandoned, and stay usable.
+
+        For a step nothing was served from (the synthetic step a CUDA graph capture
+        stages and then fails to run): wait for the copies it queued, so every source
+        may be written again, and go back to idle. `fail` is for a real step that may be
+        half published, and needs the owner rebuilt."""
+        self._check_active()
+        try:
+            if self.completion is not None:
+                self.completion.record(self._stream)
+                self.completion.synchronize()
+        except BaseException:
+            self._state = "failed"
+            raise
+        for group in self._groups:
+            group._header_busy = False
+            group._after_publish = []
+        self._state = "idle"
+
     def drain(self):
         """Drain failed work; the owner remains failed and must be rebuilt."""
         if self._state != "failed":
