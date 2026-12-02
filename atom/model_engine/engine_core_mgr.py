@@ -315,6 +315,10 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # P/D decode consumer placement by decode load (set in __init__ from
+    # --dp-decode-ctx-tokens-per-request / --dp-session-move-margin).
+    _decode_ctx_per_req = None
+    _session_move = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -453,6 +457,23 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.get("session_migrate_margin") if sharing else None
         )
+        # A P/D decode consumer holds each request's whole context while it
+        # decodes, and a turn moved to another rank costs only the producer's
+        # push of its prompt. There, --dp-decode-ctx-tokens-per-request weighs a
+        # rank's context in its decode load, and --dp-session-move-margin lets a
+        # session leave a rank that much heavier than the lightest one.
+        from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+
+        if disaggregated_kv_role(config) == "kv_consumer":
+            self._decode_ctx_per_req = getattr(
+                config, "dp_decode_ctx_tokens_per_request", None
+            )
+            move_margin = getattr(config, "dp_session_move_margin", None)
+            if move_margin is not None and move_margin >= 0:
+                self._session_move = (
+                    float(move_margin),
+                    float(getattr(config, "dp_session_move_cooldown", 60.0)),
+                )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
         self._backlog = (
@@ -1682,6 +1703,16 @@ class CoreManager:
         """The `least_tokens` score: queued prefill plus decode slots."""
         return self._rank_tokens[rank] + self._dp_lb_req_equiv * self._rank_reqs[rank]
 
+    def _rank_decode_loads(self) -> list[float]:
+        """Each rank's decode load in request-equivalents: its in-flight
+        requests, plus their context at --dp-decode-ctx-tokens-per-request
+        tokens a request when that is set. Caller holds _lb_lock."""
+        n = self._routable_engine_count
+        per_req = self._decode_ctx_per_req
+        if not per_req:
+            return [float(r) for r in self._rank_reqs[:n]]
+        return [self._rank_reqs[r] + self._rank_ctx[r] / per_req for r in range(n)]
+
     def _stable_session_rank(self, session_id: str) -> int:
         """Map a session to a stable rank with rendezvous hashing.
 
@@ -1716,8 +1747,11 @@ class CoreManager:
         best_rank = 0
         best_load = None
         best_hash = -1
+        # A P/D consumer with a decode cost places by decode load: its queued
+        # "prefill" is only KV landing from the producer.
+        decode = self._rank_decode_loads() if self._decode_ctx_per_req else None
         for rank in range(self._routable_engine_count):
-            load = self._rank_load(rank)
+            load = decode[rank] if decode is not None else self._rank_load(rank)
             tie_hash = int.from_bytes(
                 hashlib.blake2b(
                     session_key + rank.to_bytes(4, "little"), digest_size=8
@@ -1804,6 +1838,8 @@ class CoreManager:
                 # along: the ranks share their pools, and a margin was set.
                 margin = self._session_migrate_margin
                 migrate = margin is not None
+                # Elsewhere, a P/D consumer moves a turn by decode load.
+                move = None if migrate else self._session_move
                 policy = SessionPolicy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1813,6 +1849,9 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    rank_load=self._rank_decode_loads if move else None,
+                    move_margin=move[0] if move else 1.0,
+                    move_cooldown=move[1] if move else 60.0,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

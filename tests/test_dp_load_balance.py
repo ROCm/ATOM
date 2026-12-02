@@ -2675,3 +2675,80 @@ def test_without_a_shared_pool_a_crowded_session_stays():
     )
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
     assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+# ── P/D decode consumer: placement and moves by decode load ────────────────
+def _consumer_mgr(n_ranks=2, ctx_per_req=100_000, move=(1.0, 60.0)):
+    """A session-affinity manager as a P/D decode consumer builds it."""
+    mgr = _make_mgr(n_ranks, session_affinity=True)
+    mgr._decode_ctx_per_req = ctx_per_req
+    mgr._session_move = move
+    return mgr
+
+
+def _pin(mgr, seq_id, rank, tokens=1_000):
+    """Charge an in-flight request on `rank` (an explicit placement)."""
+    _route(mgr, [_FakeSeq(seq_id, tokens, data_parallel_rank=rank)])
+
+
+def test_pd_consumer_new_session_goes_to_the_least_decode_load():
+    mgr = _consumer_mgr(ctx_per_req=100_000)
+    _pin(mgr, "long", 0, tokens=300_000)  # rank 0: 1 + 3.0
+    _pin(mgr, "s1", 1)
+    _pin(mgr, "s2", 1)  # rank 1: 2 + 0.02
+    rank = _route(mgr, [_FakeSeq("new", 100, dp_session_id="new-session")])[0]
+    assert rank == 1  # by requests alone rank 0 (1 request) would win
+
+
+def test_pd_consumer_session_stays_within_the_margin():
+    mgr = _consumer_mgr()
+    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
+    mgr._release_seq("t1")
+    _pin(mgr, "x", owner, tokens=0)  # owner 1.0 vs 0: not past a margin of 1
+    assert _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0] == owner
+    assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+def test_pd_consumer_session_moves_past_the_margin_then_cools_down():
+    mgr = _consumer_mgr()
+    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
+    now = [100.0]
+    mgr._get_dp_policy().clock = lambda: now[0]
+    mgr._release_seq("t1")
+    for i in range(2):
+        _pin(mgr, f"p{i}", owner)  # owner 2.02 vs 0: past 1
+    moved = _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0]
+    assert moved != owner and mgr._dp_session_owners["s"] == moved
+    assert mgr._dp_route_counters["affinity_spill_total"] == 1
+    mgr._release_seq("t2")
+    for i in range(2):
+        mgr._release_seq(f"p{i}")
+        _pin(mgr, f"q{i}", moved)  # now the new owner is the crowded one
+    now[0] += 59.0
+    assert _route(mgr, [_FakeSeq("t3", 1_000, dp_session_id="s")])[0] == moved
+    mgr._release_seq("t3")
+    now[0] += 1.0
+    assert _route(mgr, [_FakeSeq("t4", 1_000, dp_session_id="s")])[0] == owner
+    assert mgr._dp_route_counters["affinity_spill_total"] == 2
+
+
+def test_pd_consumer_without_a_move_margin_keeps_sessions_strict():
+    mgr = _consumer_mgr(move=None)
+    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
+    mgr._release_seq("t1")
+    for i in range(4):
+        _pin(mgr, f"p{i}", owner)
+    assert _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])[0] == owner
+    assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+def test_pd_consumer_reset_forgets_the_move_times():
+    mgr = _consumer_mgr()
+    owner = _route(mgr, [_FakeSeq("t1", 1_000, dp_session_id="s")])[0]
+    mgr._release_seq("t1")
+    for i in range(2):
+        _pin(mgr, f"p{i}", owner)
+    _route(mgr, [_FakeSeq("t2", 1_000, dp_session_id="s")])
+    assert mgr._get_dp_policy().moved_at
+    mgr._get_dp_policy().reset()
+    assert not mgr._get_dp_policy().moved_at
