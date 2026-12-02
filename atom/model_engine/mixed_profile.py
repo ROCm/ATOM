@@ -156,6 +156,13 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
             runner.config.max_model_len - _profile_lookahead(runner),
         )
     ]
+    if runner.config.enable_dp_attention:
+        # Only DP-unified pure decode runs the sharded LM head and its
+        # collective buffers. Use full verification width for its maximum
+        # row count, charging each request its complete scheduled draft span.
+        decode_bs = min(runner.config.max_num_seqs, runner.warmup_max_tokens() // width)
+        if decode_bs:
+            shapes.append((0, decode_bs, width))
     if not shapes:
         return torch.cuda.max_memory_allocated(), 0
     # Enough private pages for all current writes plus shared zero history.

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -159,11 +160,14 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 
 @pytest.mark.parametrize("fail_unsplit", [False, True])
 @pytest.mark.parametrize("confidence", [False, True])
+@pytest.mark.parametrize("dp_attention", [False, True])
+@pytest.mark.parametrize("token_budget", [17, 64])
 def test_profile_budgets_reserved_peak_and_releases_scratch(
-    monkeypatch, fail_unsplit, confidence
+    monkeypatch, fail_unsplit, confidence, dp_attention, token_budget
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
+    from atom.utils.forward_context import ForwardMode
 
     verify = VerifyScheduler.__new__(VerifyScheduler)
     verify._ell_map = {}
@@ -171,12 +175,22 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     config = SimpleNamespace(
         max_num_seqs=4,
-        max_model_len=128,
-        speculative_config=None,
+        max_model_len=16384,
+        speculative_config=(
+            SimpleNamespace(use_dspark=lambda: True) if confidence else None
+        ),
+        enable_dp_attention=dp_attention,
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
+    decode_contexts = []
     pool_open = False
+
+    def all_gather(outputs, local, group):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
 
     @contextmanager
     def temporary_pool(pages):
@@ -192,31 +206,65 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     def forward(batch):
         assert runner.gpu_forward_metrics is None
         observed.append(memory["reserved"])
+        pure_decode = not batch.has_prefill
+        if pure_decode:
+            # Exercise the real batch, including the full-K metadata that
+            # postprocess/drafting need. No profile-only forward argument.
+            assert not batch.is_mixed and not batch.is_dummy_run
+            width = 8 if confidence else 1
+            assert batch.num_spec_step == width - 1
+            assert batch.total_seqs_num_decode == (
+                2 if confidence and token_budget == 17 else 4
+            )
+            assert batch.total_tokens_num == batch.total_seqs_num_decode * width
+            assert batch.total_tokens_num <= token_budget
+            if confidence:
+                assert batch.scheduled_spec_decode_tokens.shape == (
+                    batch.total_seqs_num_decode,
+                    width - 1,
+                )
+            else:
+                assert batch.scheduled_spec_decode_tokens is None
+            assert (batch.num_scheduled_tokens == width).all()
+            mode = ForwardMode.decide(
+                batch=batch,
+                dp_size=2,
+                dp_group=None,
+                enforce_eager=False,
+                step_needs_eager=False,
+                capture_sizes=np.asarray([0], dtype=np.int32),
+                is_block_drafter=confidence,
+                tbo_on=False,
+                local_tbo=(False, False, 0, 0),
+                max_seqlen_q=width,
+                running_tokens_per_dp_rank=np.zeros(2, dtype=np.int32),
+            )
+            assert mode.running_tokens_are_unified and not mode.is_prefill
+            assert mode.running_tokens == batch.total_tokens_num
+            assert not mode.use_cudagraph  # KV profiling precedes graph capture.
+            decode_contexts.append(max(batch.context_lens))
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
-        if fail_unsplit:
+        if fail_unsplit and (pure_decode or not dp_attention):
             raise RuntimeError("unsplit forward failed")
-        allocated, reserved = 128, 140
+        allocated, reserved = (148, 170) if pure_decode else (128, 140)
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
+        memory["non_torch"] = 13 if pure_decode else 7
 
     runner = SimpleNamespace(
         config=config,
         gpu_forward_metrics=object(),
         max_bs=4,
         block_size=16,
-        warmup_max_tokens=lambda: 64,
+        warmup_max_tokens=lambda: token_budget,
+        pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
         tokenID_processor=SimpleNamespace(clean=lambda: None),
         forward=forward,
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
-    monkeypatch.setattr(
-        mixed_profile,
-        "_batch",
-        lambda *args, **kwargs: (SimpleNamespace(context_lens=[64, 64]), 1),
-    )
     cuda = mixed_profile.torch.cuda
     monkeypatch.setattr(cuda, "synchronize", lambda: None)
     monkeypatch.setattr(cuda, "reset_peak_memory_stats", lambda: None)
@@ -228,7 +276,9 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     monkeypatch.setattr(cuda, "max_memory_allocated", lambda: memory["peak"])
     monkeypatch.setattr(cuda, "max_memory_reserved", lambda: memory["reserved_peak"])
     monkeypatch.setattr(
-        cuda, "mem_get_info", lambda: (1000 - memory["reserved"] - 7, 1000)
+        cuda,
+        "mem_get_info",
+        lambda: (1000 - memory["reserved"] - memory["non_torch"], 1000),
     )
 
     original_metrics = runner.gpu_forward_metrics
@@ -237,7 +287,14 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             mixed_profile.profile_mixed_memory(runner)
     else:
         # Include the unsplit reserved peak, excluding the temporary pool.
-        assert mixed_profile.profile_mixed_memory(runner) == (80 + (140 - 100), 7)
+        reserved_peak = 170 if dp_attention else 140
+        assert mixed_profile.profile_mixed_memory(runner) == (
+            80 + (reserved_peak - 100),
+            13 if dp_attention else 7,
+        )
+        # Both context sweeps reach pure decode, and neither does without DPA.
+        max_context = 16377 if confidence else 16384
+        assert decode_contexts == ([8192, max_context] if dp_attention else [])
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed

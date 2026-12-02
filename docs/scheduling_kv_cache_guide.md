@@ -947,8 +947,13 @@ maximum valid context. The remaining histories stay short, bounding logical
 KV work instead of multiplying the context limit by maximum concurrency.
 Both sweeps retain the full scheduled token and sequence shapes; the persistent
 decode logits workspace is already included in the memory baseline.
-DSpark covers both full-width verification and q=1, retaining the full draft
-width in both cases. Allocator caches are retained across the sampled shapes.
+Mixed DSpark shapes cover both full-width verification and q=1, retaining the
+full draft width in both cases. With DPA, both sweeps also run a pure decode
+batch on every rank: only this DP-unified path exercises the sharded LM head
+and its collective buffers. Its request count is bounded by both the sequence
+limit and the token budget divided by the full verification width (K+1 with
+DSpark, 1 without speculation). Allocator caches are retained across the
+sampled shapes.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
