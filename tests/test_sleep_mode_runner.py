@@ -306,3 +306,25 @@ class TestSleepRunner:
         runner.release_memory(["weights"])
 
         assert released == [["weights"]]
+
+
+def test_the_flag_makes_create_engine_build_the_engine_that_can_sleep(monkeypatch):
+    with stubbed_aiter():
+        from atom.model_engine import arg_utils
+    built = []
+
+    class _Engine:
+        def __init__(self, model, **kwargs):
+            built.append((type(self).__name__, model, kwargs.get("enable_sleep_mode")))
+
+    monkeypatch.setattr(arg_utils, "LLMEngine", type("LLMEngine", (_Engine,), {}))
+    monkeypatch.setattr(
+        "atom.rollout.async_engine.AsyncLLMEngine",
+        type("AsyncLLMEngine", (_Engine,), {}),
+    )
+    monkeypatch.setattr(arg_utils.EngineArgs, "_get_engine_kwargs", lambda self: {"enable_sleep_mode": self.enable_sleep_mode})
+
+    arg_utils.EngineArgs(model="m").create_engine()
+    arg_utils.EngineArgs(model="m", enable_sleep_mode=True).create_engine()
+
+    assert built == [("LLMEngine", "m", False), ("AsyncLLMEngine", "m", True)]

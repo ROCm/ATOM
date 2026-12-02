@@ -1139,4 +1139,11 @@ class EngineArgs:
             from atom.model_engine.tp_multinode import serve_remote_tp_ranks
 
             raise SystemExit(serve_remote_tp_ranks(self))
+        if self.enable_sleep_mode:
+            # The engine whose methods are sleep / wake_up (and pause / resume).
+            from atom.rollout.async_engine import AsyncLLMEngine
+
+            return AsyncLLMEngine(
+                self.model, tokenizer=tokenizer, **self._get_engine_kwargs()
+            )
         return LLMEngine(self.model, tokenizer=tokenizer, **self._get_engine_kwargs())
