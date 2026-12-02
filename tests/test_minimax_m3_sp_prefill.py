@@ -554,6 +554,52 @@ def test_sp_stays_within_the_chains_bound(sp, tp4, run_as, chain_limits, prefill
             assert (sp.plan_model(model, n) is not None) is runs_sp
 
 
+@pytest.mark.parametrize("step", ["decode", "capture"])
+def test_sp_only_on_eager_prefill_steps(
+    sp, load, tp4, run_as, prefill_model, monkeypatch, step
+):
+    """A decode step, or a step under graph capture, runs the regular forward."""
+    model = prefill_model(chain=False)
+    run_as(None)
+    assert sp.plan_model(model, 8192) is not None
+    if step == "decode":
+        forward_context = load("atom.utils.forward_context")
+        decode = NS(context=NS(is_prefill=False))
+        monkeypatch.setattr(forward_context, "get_forward_context", lambda: decode)
+    else:
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert sp.plan_model(model, 8192) is None
+
+
+def test_forward_pre_hooks_keep_sp_off(sp, tp4, run_as, prefill_model):
+    """A layer's forward pre-hook (DSpark's input capture) never fires on an SP
+    step, so the first SP-sized step turns SP off for good."""
+    model = prefill_model(chain=False)
+    model.layers[1].register_forward_pre_hook(lambda layer, args: None)
+    run_as(None)
+    assert sp.plan_model(model, 8192) is None
+    assert model.sp_state.supported is False
+    assert sp.plan_model(model, 8192) is None
+
+
+def test_aux_hidden_state_takes_sp_gathered_output(sp, load, monkeypatch):
+    """`MiniMaxM3DecoderLayer.aux_hidden_state` returns SP's gathered post-layer
+    state as is; a TP layer's partial output is all-reduced and the residual
+    added."""
+    m3 = load("atom.models.minimax_m3.model")
+    reduced = []
+    monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(
+        m3, "tensor_model_parallel_all_reduce", lambda x: reduced.append(x) or 4 * x
+    )
+    full, h, r = torch.ones(3, 2), torch.ones(3, 2), torch.full((3, 2), 2.0)
+    aux = m3.MiniMaxM3DecoderLayer.aux_hidden_state
+    assert aux(sp.GatheredLayerOutput((full, None))) is full
+    assert reduced == []
+    torch.testing.assert_close(aux((h, r)), 4 * h + r)
+    assert len(reduced) == 1
+
+
 def test_no_chain_needs_no_chain_module(sp, tp4, run_as, prefill_model, monkeypatch):
     """With no layer on the chain (``ATOM_M3_SP_FLYDSL_MOE=0``) SP plans without
     importing aiter's prefill module."""

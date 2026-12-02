@@ -798,6 +798,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+    # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP
+    # steps (its tests compare against a hand-written TP loop): change both.
     def forward(
         self,
         positions: torch.Tensor,
@@ -970,6 +972,8 @@ class MiniMaxM3Model(nn.Module):
             return False
         return qkv_chain_step() and chain_rows(positions.shape[-1])
 
+    # `sp_prefill.forward` mirrors this loop (aux taps, final norm) on SP
+    # steps: change both.
     def forward(
         self,
         input_ids: torch.Tensor,
