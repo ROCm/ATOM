@@ -603,8 +603,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
         states = self.cache.state_regions
+        # MoRIIO is admitted only with `moriio_backend` fabric
+        # (`validate_runtime_config`), which moves these in the PAGE batch.
         p_d = any(
-            name == "mooncake"
+            name in ("mooncake", "moriio")
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(

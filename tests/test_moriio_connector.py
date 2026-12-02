@@ -887,6 +887,71 @@ class WritePathTest(unittest.TestCase):
             ),
         )
 
+    def page_batch_conn(self):
+        """A producer with two PAGE regions: 16 B and 4 B units, 8 blocks each,
+        at pool offsets 0 and 1000; the peer's sit at 64 and 5000."""
+        import sys
+
+        region = sys.modules[self.connector.__module__]._Region
+        conn = self.make(producer=True)
+        conn._page_regions = [
+            region("page.0.k", "page", 0, 128, 16, False, 128),
+            region("page.1.k_scale", "page", 0, 32, 4, False, 32),
+        ]
+        conn._page_offsets = [0, 1000]
+        return conn, list(conn._page_regions), [64, 5000]
+
+    def test_a_fabric_batch_never_writes_a_block_twice(self):
+        conn, remote, offsets = self.page_batch_conn()
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2, 3, 7], [3, 4, 0], remote, offsets, into_remote=True
+        )
+        # Blocks 2 and 3 are contiguous on both ends and merge.
+        self.assertEqual(l_offs, [32, 112, 1008, 1028])
+        self.assertEqual(r_offs, [112, 64, 5012, 5000])
+        self.assertEqual(sizes, [32, 16, 8, 4])
+        with self.assertRaisesRegex(ValueError, r"remote blocks \[4\] appear more"):
+            conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=True)
+        # A read writes the local blocks; a source read twice is allowed.
+        conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=False)
+        with self.assertRaisesRegex(ValueError, r"local blocks \[2\] appear more"):
+            conn._page_batch([2, 3, 2], [4, 5, 6], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_refuses_a_block_outside_the_pool(self):
+        conn, remote, offsets = self.page_batch_conn()
+        with self.assertRaisesRegex(ValueError, "page.0.k: unit 8 is out of range"):
+            conn._page_batch([2], [8], remote, offsets, into_remote=True)
+        with self.assertRaisesRegex(ValueError, "unit -1 is out of range"):
+            conn._page_batch([-1], [2], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_moves_the_state_slot(self):
+        """A SLOT region (V4.1's STATE) moves one unit, slot to slot."""
+        import sys
+
+        region = sys.modules[self.connector.__module__]._Region
+        conn, remote, offsets = self.page_batch_conn()
+        conn._page_regions.append(
+            region("slot.0.state", "slot", 0, 400, 100, False, 400)
+        )
+        conn._page_offsets.append(2000)
+        remote = list(conn._page_regions)
+        offsets = offsets + [9000]
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2],
+            [3],
+            remote,
+            offsets,
+            into_remote=True,
+            local_slot=1,
+            remote_slot=3,
+        )
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+        # No slot named: refused before anything is posted.
+        with self.assertRaisesRegex(ValueError, "slot.0.state: unit -1"):
+            conn._page_batch([2], [3], remote, offsets, into_remote=True)
+
     def test_the_producer_refuses_a_short_source(self):
         conn = self.make(producer=True)
         conn._get_or_build_sessions = lambda engine_id: ([], None)
