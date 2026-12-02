@@ -8,22 +8,26 @@ parameters and a 1M-token context. ATOM serves its MXFP4 checkpoint (`Amazon-FMR
 
 ```bash
 python -m atom.entrypoints.openai_server --model Amazon-FMR/Ergo -tp 4 --kv_cache_dtype fp8
+python -m atom.entrypoints.openai_server --model Amazon-FMR/Ergo -tp 8 --kv_cache_dtype fp8
 ```
 
-The checkpoint fits 4 x MI355X (about 157 GB of weights a GPU). `--kv_cache_dtype bf16` works as well.
+The checkpoint fits 4 x MI355X (about 157 GB of weights a GPU); TP8 halves that and leaves more room for the KV
+cache. The 256 routed experts are split across the ranks whole (expert parallel): 64 a rank at TP4, 32 at TP8.
+`--kv_cache_dtype bf16` works as well.
 transformers does not need Ergo support: ATOM loads `model_type: ergo` itself (`atom/models/ergo_config.py`).
 
 ## Validation
 
-MI355X, TP4, CUDA graphs, `rocm/atom-dev:nightly_202612011644`:
+MI355X, CUDA graphs, `rocm/atom-dev:nightly_202612011644`:
 
-| KV cache | gsm8k, 3-shot, flexible-extract (1319) | strict-match |
-|---|---|---|
-| FP8 | 0.9310 +- 0.0070 | 0.9287 |
-| BF16 | 0.9340 +- 0.0068 | 0.9318 |
+| TP | KV cache | gsm8k, 3-shot, flexible-extract (1319) | strict-match |
+|---|---|---|---|
+| 4 | FP8 | 0.9310 +- 0.0070 | 0.9287 |
+| 4 | BF16 | 0.9340 +- 0.0068 | 0.9318 |
+| 8 | FP8 | 0.9265 +- 0.0072 | 0.9234 |
 
 The same as CI's accuracy job: `lm_eval --model local-completions --tasks gsm8k --num_fewshot 3`. A long-context
-needle beyond the 512-token sliding window is found with either KV cache.
+needle beyond the 512-token sliding window is found in every row.
 
 ## Not supported yet
 
