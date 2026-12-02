@@ -12,7 +12,7 @@ from the child processes it spawns.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -97,3 +97,24 @@ def not_gathered(
             )
         )
     return missing
+
+
+def launches_without_artifacts(
+    manifest: Mapping[str, Any], producer: str, artifacts: Iterable[TraceArtifact]
+) -> list[str]:
+    """Launches a producer patched that left nothing where the controller looks.
+
+    A profiler injected into a worker that never loaded it, or a worker that
+    died before writing, shows up here. Launches on hosts that can't see the
+    attempt directory are left out: they're listed as not gathered instead.
+    """
+    found = {artifact.launch_id for artifact in artifacts}
+    sources = manifest.get("sources", {})
+    missing = []
+    for launch_id, launch in manifest.get("launches", {}).items():
+        if producer not in launch.get("plugins", []) or launch_id in found:
+            continue
+        source = sources.get(f"{launch.get('role')}-r{launch.get('rank')}", {})
+        if source.get("attempt_dir_visible") is not False:
+            missing.append(launch_id)
+    return sorted(missing)

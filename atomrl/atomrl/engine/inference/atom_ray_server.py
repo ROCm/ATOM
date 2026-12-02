@@ -188,9 +188,14 @@ class ATOMRayServer:
     def ready(self) -> bool:
         return self.engine is not None
 
-    def get_process_info(self, attempt_dir: str | None = None) -> dict[str, Any]:
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]:
         """This server's process, host and GPU identity, for Insight's manifest."""
-        return {"replica": self.replica_rank, **process_info(attempt_dir)}
+        return {
+            "replica": self.replica_rank,
+            **process_info(attempt_dir, attempt_token),
+        }
 
     def wall_time_ns(self) -> int:
         """This process's wall clock, for Insight's cross-host clock calibration."""

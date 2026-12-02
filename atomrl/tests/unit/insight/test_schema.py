@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 
 import pytest
 from atomrl.insight.api.events import (
@@ -84,6 +85,17 @@ def test_size_estimate_grows_with_payload() -> None:
     small = estimate_bytes(freeze_attrs({"a": 1}))
     large = estimate_bytes(freeze_attrs({"a": list(range(1000))}))
     assert large > small > 0
+
+
+def test_size_estimate_covers_what_numbers_hold_in_memory() -> None:
+    frozen = freeze_attrs(
+        {"x": [i + 0.5 for i in range(1000)], "n": list(range(10_000, 11_000))}
+    )
+    held = sum(
+        sys.getsizeof(frozen[key]) + sum(sys.getsizeof(v) for v in frozen[key])
+        for key in ("x", "n")
+    )
+    assert estimate_bytes(frozen) >= held
 
 
 def test_size_estimate_counts_text_inside_containers() -> None:

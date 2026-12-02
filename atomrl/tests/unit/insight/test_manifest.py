@@ -10,6 +10,7 @@ import json
 import os
 import re
 
+from atomrl.insight.api.context import ATTEMPT_MARKER
 from atomrl.insight.core.manifest import (
     REDACTED,
     Manifest,
@@ -74,6 +75,42 @@ def test_config_hash_is_order_independent_and_ignores_secrets() -> None:
     b = {"y": {"z": 2}, "x": 1, "token": "two"}
     assert config_hash(a) == config_hash(b)
     assert config_hash(a) != config_hash({"x": 2, "y": {"z": 2}})
+
+
+def test_settings_that_only_mention_a_credential_are_kept() -> None:
+    def config(max_tokens: int) -> dict:
+        return {
+            "policy": {
+                "max_token_len_per_gpu": max_tokens,
+                "tokenizer": "Qwen3",
+                "generation": {"vllm_cfg": {"max_num_batched_tokens": 8192}},
+                "hf_token": "hf_secret",
+            },
+            "logger": {"wandb_api_key": "k", "author": "me"},
+            "client_secret": "x",
+            "db_password": "y",
+        }
+
+    clean = redact(config(8192))
+    assert clean["policy"]["max_token_len_per_gpu"] == 8192
+    assert clean["policy"]["tokenizer"] == "Qwen3"
+    assert clean["policy"]["generation"]["vllm_cfg"]["max_num_batched_tokens"] == 8192
+    assert clean["logger"]["author"] == "me"
+    for secret in (
+        clean["policy"]["hf_token"],
+        clean["logger"]["wandb_api_key"],
+        clean["client_secret"],
+        clean["db_password"],
+    ):
+        assert secret == REDACTED
+    assert config_hash(config(8192)) != config_hash(config(32768))
+
+
+def test_each_attempt_has_its_own_token_in_its_marker(tmp_path) -> None:
+    first = open_attempt(tmp_path, "run")
+    second = open_attempt(tmp_path, "run")
+    assert re.fullmatch(r"[0-9a-f]{32}", first.token) and first.token != second.token
+    assert (first.attempt_dir / ATTEMPT_MARKER).read_text() == first.token
 
 
 def test_dataset_fingerprint_and_hash(tmp_path) -> None:

@@ -31,7 +31,7 @@ from atomrl.insight.api.engine import (
 from atomrl.insight.api.events import KIND_ENGINE
 from atomrl.insight.api.plugins import PLUGIN_API_VERSION
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
-from atomrl.insight.core.config import validate_options
+from atomrl.insight.core.config import OptionError, validate_options
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,9 @@ class EngineCollector:
 
     def __init__(self, options: Mapping[str, Any]) -> None:
         self._options = validate_options("collector engine", options, DEFAULTS)
+        for name in ("interval_s", "timeout_s"):
+            if self._options[name] <= 0:
+                raise OptionError(f"collector engine: {name} must be above zero")
         self._source: Any = None
         self._observer: Any = None
         self._stop = threading.Event()

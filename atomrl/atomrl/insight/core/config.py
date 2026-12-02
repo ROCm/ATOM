@@ -28,7 +28,8 @@ def validate_options(
     """Merge options over a plugin's defaults, rejecting unknown keys.
 
     A value's type must match its default's, except that ints are accepted
-    where floats are expected and ``None`` defaults accept anything.
+    where floats are expected. Only an option whose default is ``None``
+    accepts ``None``, or anything else.
 
     Raises:
         OptionError: For an unknown key or a mistyped value.
@@ -43,7 +44,7 @@ def validate_options(
         if key == ENABLED_KEY:
             continue
         default = defaults[key]
-        if default is not None and value is not None:
+        if default is not None:
             expected = float if isinstance(default, float) else type(default)
             ok = isinstance(value, expected) or (
                 expected is float

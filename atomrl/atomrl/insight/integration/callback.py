@@ -88,13 +88,24 @@ class InsightCallback(Callback):
 
     def _record_processes(self, trainer: Any) -> None:
         attempt_dir = str(self._manager.attempt_dir)
+        token = self._manager.attempt_token
         local = process_identity()
         seen: set[int] = set()
         unshared: set[str] = set()
+        not_loaded: list[str] = []
         # One clock probe per remote machine. A rollout server is preferred: it
         # answers concurrently, while a training worker runs one call at a time.
         worker_probes: dict[str, Callable[[], int]] = {}
         server_probes: dict[str, Callable[[], int]] = {}
+
+        def note(source_id: str, info: Mapping[str, Any]) -> None:
+            self._manager.add_source(source_id, info)
+            if info.get("attempt_dir_visible") is False:
+                unshared.add(str(info.get("host")))
+            # A profiler injected at launch that the process never loaded.
+            if info.get("hsa_tools_lib") and info.get("hsa_tools_lib_loaded") is False:
+                not_loaded.append(source_id)
+
         for default_role, attr in (("actor", "_actor_wg"), ("ref", "_ref_wg")):
             group = getattr(trainer, attr, None)
             if group is None:
@@ -108,7 +119,7 @@ class InsightCallback(Callback):
             role = str(getattr(group, "role", default_role))
             try:
                 infos = ray.get(
-                    group.execute_all_async("get_process_info", attempt_dir),
+                    group.execute_all_async("get_process_info", attempt_dir, token),
                     timeout=PROCESS_INFO_TIMEOUT_S,
                 )
             except Exception as exc:  # noqa: BLE001 -- identity is best-effort
@@ -116,11 +127,7 @@ class InsightCallback(Callback):
                 continue
             call = getattr(group, "call_single_async", None)
             for rank, info in enumerate(infos):
-                self._manager.add_source(
-                    f"{role}-r{rank}", {"role": role, "rank": rank, **info}
-                )
-                if info.get("attempt_dir_visible") is False:
-                    unshared.add(str(info.get("host")))
+                note(f"{role}-r{rank}", {"role": role, "rank": rank, **info})
                 if (
                     callable(call)
                     and info.get("host")
@@ -135,18 +142,19 @@ class InsightCallback(Callback):
         if servers:
             try:
                 infos = ray.get(
-                    [server.get_process_info.remote(attempt_dir) for server in servers],
+                    [
+                        server.get_process_info.remote(attempt_dir, token)
+                        for server in servers
+                    ],
                     timeout=PROCESS_INFO_TIMEOUT_S,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Insight couldn't read rollout process info: %s", exc)
                 infos = []
             for replica, info in enumerate(infos):
-                self._manager.add_source(
+                note(
                     f"rollout-r{replica}", {"role": "rollout", "rank": replica, **info}
                 )
-                if info.get("attempt_dir_visible") is False:
-                    unshared.add(str(info.get("host")))
                 method = getattr(servers[replica], "wall_time_ns", None)
                 remote = getattr(method, "remote", None)
                 if (
@@ -163,7 +171,16 @@ class InsightCallback(Callback):
                 sorted(unshared),
                 attempt_dir,
             )
-        self._manager.update_manifest(storage={"unshared_hosts": sorted(unshared)})
+        if not_loaded:
+            logger.warning(
+                "Insight: %s were launched with HSA_TOOLS_LIB but haven't loaded it, "
+                "so no profiler is tracing them",
+                not_loaded,
+            )
+        self._manager.update_manifest(
+            storage={"unshared_hosts": sorted(unshared)},
+            hsa_tools_not_loaded=not_loaded,
+        )
 
     def on_step_end(self, trainer: Any, step: int, metrics: dict[str, float]) -> None:
         """Add the engine's step metrics, then publish the step's metrics."""

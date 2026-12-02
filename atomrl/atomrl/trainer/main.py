@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from typing import Any
 
 import torch
 
@@ -191,16 +192,30 @@ def main() -> None:
         logger.exception("Training failed.")
         sys.exit(1)
     finally:
-        try:
-            insight.stop_collectors()
-            trainer.cleanup()
-            if torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
-        finally:
-            # A failing teardown must not leave the attempt unclosed.
-            insight.close(run_state)
+        _teardown(trainer, insight, run_state)
 
     logger.info("AtomRL finished.")
+
+
+def _teardown(trainer: Any, insight: Any, run_state: str) -> None:
+    """Release the trainer and its process group, then close Insight.
+
+    Insight is closed even when teardown raises. A run whose training had
+    completed is then recorded as failed, or interrupted for Ctrl-C, and the
+    exception still propagates.
+    """
+    try:
+        insight.stop_collectors()
+        trainer.cleanup()
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+    except BaseException as exc:
+        if run_state == "complete":
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            run_state = "interrupted" if interrupted else "failed"
+        raise
+    finally:
+        insight.close(run_state)
 
 
 if __name__ == "__main__":

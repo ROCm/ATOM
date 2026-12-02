@@ -12,6 +12,11 @@ from typing import Any
 
 CONTROLLER_SOURCE = "controller"
 
+# The file an attempt directory keeps its token in. A process that reads the
+# same token there shares the controller's storage; a directory of that name
+# alone proves nothing, since a profiler creates its output's parents locally.
+ATTEMPT_MARKER = ".attempt-token"
+
 
 @dataclass(frozen=True)
 class RunContext:

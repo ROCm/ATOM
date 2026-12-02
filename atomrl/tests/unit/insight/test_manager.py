@@ -92,11 +92,40 @@ class FakeProfiler:
         return [TraceArtifact(path="trace.db", producer="fake", role="actor", rank=0)]
 
 
+class TracingProfiler(FakeProfiler):
+    """Leaves one trace per launch, except for the ranks in ``silent_ranks``."""
+
+    artifact_dir = "profilers/tracing"
+
+    def __init__(self, options) -> None:
+        super().__init__(options)
+        self.launches: dict[str, int] = {}
+
+    def prepare_worker(self, spec):
+        self.launches[spec.launch_id] = spec.rank
+        return super().prepare_worker(spec)
+
+    def artifacts(self):
+        silent = set(self.options.get("silent_ranks", ()))
+        return [
+            TraceArtifact(
+                path=f"{self.artifact_dir}/{launch_id}.db",
+                producer="tracing",
+                role="actor",
+                rank=rank,
+                launch_id=launch_id,
+            )
+            for launch_id, rank in self.launches.items()
+            if rank not in silent
+        ]
+
+
 def _registry() -> PluginRegistry:
     registry = builtin_registry()
     registry.register("sink", "memory", MemorySink)
     registry.register("collector", "fake", FakeCollector)
     registry.register("profiler", "fake", FakeProfiler)
+    registry.register("profiler", "tracing", TracingProfiler)
     registry.register("analyzer", "fake", lambda options: object())
     return registry
 
@@ -303,6 +332,39 @@ def test_a_failing_clock_probe_is_counted_and_warned_about_once(
         if r.levelno == logging.WARNING and "host-x" in r.getMessage()
     ]
     assert len(warnings) == 1
+
+
+def test_a_profiler_skipped_for_a_conflict_is_warned_about_once(
+    tmp_path, caplog
+) -> None:
+    manager = _manager(tmp_path, profilers={"fake": {"enabled": True}})
+    for rank in range(3):
+        spec = WorkerSpec(role="actor", rank=rank, env={"TRACE_OUT": "/elsewhere.db"})
+        assert manager.launch_hook.prepare_worker(spec).empty
+    manager.close("complete")
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "TRACE_OUT" in r.getMessage()
+    ]
+    assert len(warnings) == 1 and "actor rank 0" in warnings[0]
+    launches = _manifest_of(manager)["launches"].values()
+    assert [launch["conflicts"] for launch in launches] == [
+        [{"plugin": "fake", "variables": "TRACE_OUT"}]
+    ] * 3
+
+
+def test_launches_that_left_no_trace_are_reported(tmp_path, caplog) -> None:
+    manager = _manager(
+        tmp_path, profilers={"tracing": {"enabled": True, "silent_ranks": [1, 2]}}
+    )
+    for rank in range(3):
+        manager.launch_hook.prepare_worker(WorkerSpec(role="actor", rank=rank))
+    # Rank 2's host can't see the attempt, so its trace is "not gathered" instead.
+    manager.add_source("actor-r2", {"host": "far", "attempt_dir_visible": False})
+    manager.close("complete")
+    assert _manifest_of(manager)["missing_artifacts"] == {"tracing": ["a0l1"]}
+    assert "a0l1" in caplog.text
 
 
 def test_a_relative_output_dir_is_made_absolute(tmp_path, monkeypatch) -> None:

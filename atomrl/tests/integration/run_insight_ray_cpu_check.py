@@ -8,6 +8,8 @@ The unit tests stand in for Ray. This runs the real thing without a GPU:
 
 - A launch hook's patch reaches a ``RayWorkerGroup`` actor's environment,
   including a ``${VAR}`` prepend that Ray expands from the inherited value.
+- A worker proves it shares the attempt directory only by reading its token,
+  and reports whether the ``HSA_TOOLS_LIB`` it was given is loaded.
 - A graceful-exit budget lets an actor run its exit handlers, which is how
   rocm-trace-lite writes its last records; ``ray.kill`` alone skips them.
 - ``EngineStatsPollMixin`` never waits, keeps one request per replica, and the
@@ -38,8 +40,10 @@ from atomrl.insight.api.engine import BOUNDARIES, COUNTER_KEYS, GAUGE_KEYS
 from atomrl.insight.api.launch import EMPTY_PATCH, LaunchPatch, WorkerSpec
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
 from atomrl.insight.core.clock import calibrate
+from atomrl.insight.core.manifest import open_attempt
 from atomrl.insight.integration.callback import clock_probe
 from atomrl.insight.plugins.collectors.engine import EngineCollector
+from atomrl.utils.process_info import process_info
 
 logger = logging.getLogger(__name__)
 
@@ -60,22 +64,43 @@ class CheckWorker:
     def env(self) -> dict[str, str | None]:
         return {name: os.environ.get(name) for name in (ENV, PATH_LIST)}
 
+    def process_info(self, attempt_dir: str, token: str) -> dict[str, Any]:
+        return process_info(attempt_dir, token)
+
     def wall_time_ns(self) -> int:
         return time.time_ns()
 
 
-class RankZeroHook:
-    """Patches rank 0 only, so one actor is traced and one isn't."""
+class CheckHook:
+    """Rank 0 gets the traced worker's patch, rank 1 none, rank 2 a tools
+    library it never loads."""
+
+    def __init__(self, loaded_library: str) -> None:
+        self.loaded_library = loaded_library
 
     def prepare_worker(self, spec: WorkerSpec) -> LaunchPatch:
-        if spec.rank != 0:
+        if spec.rank == 1:
             return EMPTY_PATCH
+        if spec.rank == 2:
+            return LaunchPatch(env={"HSA_TOOLS_LIB": "/nonexistent/librtl.so"})
         return LaunchPatch(
             launch_id="a0l0",
-            env={ENV: f"{spec.role}-r{spec.rank}"},
+            env={
+                ENV: f"{spec.role}-r{spec.rank}",
+                "HSA_TOOLS_LIB": self.loaded_library,
+            },
             env_prepend={PATH_LIST: "/front"},
             graceful_exit_s=EXIT_BUDGET_S,
         )
+
+
+def _libc() -> str:
+    """The C library this machine's Python processes all have mapped."""
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        path = line.split()[-1]
+        if path.startswith("/") and ("/libc.so" in path or "/libc-" in path):
+            return path
+    raise RuntimeError("no libc in /proc/self/maps")
 
 
 @ray.remote(num_cpus=0, max_concurrency=4)
@@ -126,19 +151,35 @@ def _wait_for(predicate, timeout_s: float) -> bool:
 
 
 def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
-    pool = ResourcePool(name="insight_check", num_gpus=0, process_on_nodes=[2])
+    attempt = open_attempt(marker_dir, "insight-check")
+    pool = ResourcePool(name="insight_check", num_gpus=0, process_on_nodes=[3])
     group = RayWorkerGroup(
         CheckWorker,
         pool,
-        2,
+        3,
         worker_kwargs={"marker_dir": marker_dir},
         role="actor",
-        launch_hook=RankZeroHook(),
+        launch_hook=CheckHook(_libc()),
     )
     group.start()
-    patched, plain = ray.get([actor.env.remote() for actor in group.actors])
+    patched, plain, _ = ray.get([actor.env.remote() for actor in group.actors])
     logger.info("rank 0 environment: %s", patched)
     logger.info("rank 1 environment: %s", plain)
+    attempt_dir = str(attempt.attempt_dir)
+    infos = ray.get(
+        [
+            actor.process_info.remote(attempt_dir, attempt.token)
+            for actor in group.actors
+        ]
+    )
+    wrong_token = ray.get(group.actors[0].process_info.remote(attempt_dir, "0" * 32))
+    for rank, info in enumerate(infos):
+        logger.info(
+            "rank %d: attempt_dir_visible=%s hsa_tools_lib_loaded=%s",
+            rank,
+            info["attempt_dir_visible"],
+            info["hsa_tools_lib_loaded"],
+        )
     probe = clock_probe(functools.partial(group.call_single_async, 0, "wall_time_ns"))
     estimate = calibrate(probe)
     logger.info(
@@ -150,9 +191,9 @@ def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
     marker = Path(marker_dir)
     graceful = _wait_for((marker / "exited-r0").exists, EXIT_BUDGET_S)
     time.sleep(1.0)
-    killed_clean = not (marker / "exited-r1").exists()
+    killed_clean = not any((marker / f"exited-r{r}").exists() for r in (1, 2))
     logger.info(
-        "exit handlers: rank 0 (10 s budget) ran=%s, rank 1 (ray.kill) ran=%s",
+        "exit handlers: rank 0 (10 s budget) ran=%s, ranks 1-2 (ray.kill) ran=%s",
         graceful,
         not killed_clean,
     )
@@ -161,6 +202,13 @@ def check_launch_hook_and_graceful_exit(marker_dir: str) -> dict[str, bool]:
         "${VAR} prepend keeps the inherited value": patched[PATH_LIST]
         == "/front:/base",
         "an unpatched actor is unchanged": plain == {ENV: None, PATH_LIST: "/base"},
+        "a worker reads the attempt's token": infos[0]["attempt_dir_visible"] is True,
+        "a wrong token isn't shared storage": wrong_token["attempt_dir_visible"]
+        is False,
+        "a loaded HSA_TOOLS_LIB is seen as loaded": infos[0]["hsa_tools_lib_loaded"]
+        is True,
+        "an HSA_TOOLS_LIB never loaded is reported": infos[2]["hsa_tools_lib_loaded"]
+        is False,
         "clock offset on one machine is near zero": abs(estimate.offset_ns) < 50e6,
         "graceful exit runs exit handlers": graceful,
         "ray.kill skips exit handlers": killed_clean,

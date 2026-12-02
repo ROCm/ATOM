@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from atomrl.insight.api.context import ATTEMPT_MARKER
 from atomrl.insight.api.events import SCHEMA_VERSION
 from atomrl.insight.api.plugins import PLUGIN_API_VERSION
 
@@ -29,10 +30,12 @@ MANIFEST_FILE = "manifest.json"
 ATTEMPTS_DIR = "attempts"
 REDACTED = "<redacted>"
 
-# A second guard behind the allowlist: any key whose name suggests a
-# credential is redacted wherever it appears.
+# A second guard behind the allowlist: a key that names a credential is
+# redacted wherever it appears. The name must end the key, so a setting that
+# only mentions one, such as max_token_len_per_gpu, still reaches the hash.
 _CREDENTIAL_KEY = re.compile(
-    r"(token|secret|passw(or)?d|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth)",
+    r"(^|[_.-])(token|secret|passw(or)?d|credentials?|api[_-]?key"
+    r"|access[_-]?key|private[_-]?key|auth)$",
     re.IGNORECASE,
 )
 _UNSAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -66,12 +69,13 @@ def generate_run_id(prefix: str, when: datetime | None = None) -> str:
 
 @dataclass(frozen=True)
 class AttemptPaths:
-    """Where an attempt's files go."""
+    """Where an attempt's files go, and the token its marker file holds."""
 
     run_id: str
     run_dir: Path
     attempt_id: int
     attempt_dir: Path
+    token: str
 
 
 def open_attempt(output_dir: str | Path, run_id: str) -> AttemptPaths:
@@ -79,7 +83,8 @@ def open_attempt(output_dir: str | Path, run_id: str) -> AttemptPaths:
 
     An existing run continues as its next attempt, which is how a resumed run
     stays in one directory. The attempt directory is created exclusively, so
-    two processes can't take the same attempt.
+    two processes can't take the same attempt. It gets a random token in its
+    ``ATTEMPT_MARKER`` file, which workers read to show they share it.
     """
     run_dir = Path(output_dir) / run_id
     attempts_dir = run_dir / ATTEMPTS_DIR
@@ -92,6 +97,8 @@ def open_attempt(output_dir: str | Path, run_id: str) -> AttemptPaths:
             break
         except FileExistsError:
             attempt_id += 1
+    token = secrets.token_hex(16)
+    (attempt_dir / ATTEMPT_MARKER).write_text(token, encoding="utf-8")
     run_file = run_dir / RUN_FILE
     info = (
         read_json(run_file)
@@ -110,7 +117,7 @@ def open_attempt(output_dir: str | Path, run_id: str) -> AttemptPaths:
         }
     )
     write_json_atomic(run_file, info)
-    return AttemptPaths(run_id, run_dir, attempt_id, attempt_dir)
+    return AttemptPaths(run_id, run_dir, attempt_id, attempt_dir, token)
 
 
 def close_attempt(paths: AttemptPaths, state: str) -> None:

@@ -7,12 +7,15 @@
 ``main.py`` calls :func:`bootstrap` before ``trainer.setup()``, which is where
 the worker groups are created, and closes the session in its ``finally``
 block. A failure while opening disables Insight; it never stops training.
+Under torchrun, rank 0 opens the job's one attempt and the other ranks get
+the inert stand-ins.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -135,13 +138,27 @@ def provenance(config: Any) -> dict[str, Any]:
     }
 
 
+def distributed_rank() -> int:
+    """This process's rank in a torch.distributed job, 0 outside one.
+
+    ``main.py`` sets up torchrun's process group before Insight starts, so the
+    group answers when there is one; ``RANK`` covers a group not yet joined.
+    """
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return int(torch.distributed.get_rank())
+    try:
+        return int(os.environ.get("RANK") or 0)
+    except ValueError:
+        return 0
+
+
 def bootstrap(config: Any) -> InsightSession:
     """Open an Insight attempt for ``config``, or return inert stand-ins.
 
     Args:
         config: The run's ``AtomRLConfig``.
     """
-    if not config.insight.enabled:
+    if not config.insight.enabled or distributed_rank() != 0:
         return InsightSession()
     try:
         plain = dataclasses.asdict(config)

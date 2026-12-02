@@ -384,8 +384,10 @@ class StreamingRollout:
         if not self._observer.enabled:
             return
         with self._cv:
-            # Counted after the join, so a group that finished meanwhile is in
-            # them. Retained groups never consumed have expired. Groups an exited
+            # Counted after the join and under the lock _record() pops groups
+            # with, so each group is counted once wherever it finished: one that
+            # finished before this point is retained, the rest still in flight.
+            # Retained groups never consumed have expired. Groups an exited
             # thread left generating are cancelled, their tokens unknown; a
             # thread still running may finish some, so its groups are unresolved.
             unresolved = len(self._inflight) if self._thread.is_alive() else 0

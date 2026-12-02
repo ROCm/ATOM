@@ -14,6 +14,7 @@ from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
 from atomrl.engine.inference.vllm_ray_server import VLLMRayServer
 from atomrl.insight.api.engine import COUNTER_KEYS, GAUGE_KEYS
 from atomrl.insight.api.services import ENGINE_STATS_SOURCE, RuntimeServices
+from atomrl.insight.core.config import OptionError
 from atomrl.insight.plugins.collectors.engine import (
     STEP_KV_USAGE_MAX,
     STEP_PREEMPTIONS,
@@ -261,6 +262,15 @@ def test_a_replacement_request_that_runs_late_counts_again(collector) -> None:
     collector.poll_once()
     health = collector.health()
     assert health["timeouts"] == 2 and health["timed_out_now"] == 1
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"interval_s": 0.0}, {"interval_s": -1.0}, {"timeout_s": 0}, {"interval_s": None}],
+)
+def test_a_collector_that_would_spin_or_never_poll_is_refused(options) -> None:
+    with pytest.raises(OptionError):
+        EngineCollector(options)
 
 
 def test_errors_are_counted(collector) -> None:

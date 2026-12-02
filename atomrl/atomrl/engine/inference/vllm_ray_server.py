@@ -118,11 +118,16 @@ class VLLMRayServer:
         self._http_ready = False
         self._insight_instance = uuid4().hex[:12]
 
-    def get_process_info(self, attempt_dir: str | None = None) -> dict[str, Any]:
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]:
         """This server's process, host and GPU identity, for Insight's manifest."""
         from atomrl.utils.process_info import process_info
 
-        return {"replica": self.replica_rank, **process_info(attempt_dir)}
+        return {
+            "replica": self.replica_rank,
+            **process_info(attempt_dir, attempt_token),
+        }
 
     def wall_time_ns(self) -> int:
         """This process's wall clock, for Insight's cross-host clock calibration."""

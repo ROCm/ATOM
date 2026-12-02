@@ -10,18 +10,21 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import ray
 from atomrl.core.config import AtomRLConfig
+from atomrl.insight.api.context import ATTEMPT_MARKER
 from atomrl.insight.api.launch import NULL_LAUNCH_HOOK
 from atomrl.insight.api.observer import NULL_OBSERVER
 from atomrl.insight.core.manifest import process_identity
 from atomrl.insight.core.schema import read_events_file
-from atomrl.insight.integration.bootstrap import bootstrap
+from atomrl.insight.integration.bootstrap import bootstrap, distributed_rank
 from atomrl.insight.integration.callback import scalar_metrics
 from atomrl.insight.plugins.sinks.jsonl import events_file_name
+from atomrl.trainer.main import _teardown
 from atomrl.utils.process_info import process_info
 from atomrl.workers.base_worker import BaseWorker
 
@@ -102,6 +105,7 @@ class Group:
         self.infos = infos
         self.actors = actors if actors is not None else [object() for _ in infos]
         self.info_calls = 0
+        self.info_args: tuple = ()
         self.clock_reads: list[int] = []
         if role is not None:
             self.role = role
@@ -109,6 +113,7 @@ class Group:
     def execute_all_async(self, method, *args):
         assert method == "get_process_info"
         self.info_calls += 1
+        self.info_args = args
         return self.infos
 
     def call_single_async(self, rank, method):
@@ -120,8 +125,16 @@ class Group:
 class Server:
     def __init__(self, info) -> None:
         self.clock_reads = 0
-        self.get_process_info = SimpleNamespace(remote=lambda d: info)
+        self.info_args: tuple = ()
+        self.get_process_info = SimpleNamespace(remote=self._info(info))
         self.wall_time_ns = SimpleNamespace(remote=self._read)
+
+    def _info(self, info):
+        def remote(*args):
+            self.info_args = args
+            return info
+
+        return remote
 
     def _read(self) -> int:
         self.clock_reads += 1
@@ -195,6 +208,9 @@ def test_callback_records_workers_starts_collectors_and_publishes_steps(
     assert set(manifest["sources"]) == {"actor-r0", "actor-r1", "rollout-r0"}
     assert manifest["storage"]["unshared_hosts"] == ["b"]
     assert actor.info_calls == 1
+    token = session.manager.attempt_token
+    assert actor.info_args == (str(attempt), token)
+    assert trainer._ray_rollout_mgr.servers[0].info_args == (str(attempt), token)
     events, _ = read_events_file(attempt / events_file_name("controller"))
     step = next(e for e in events if e.kind == "step")
     assert step.step == 3 and step.attrs["metrics"]["loss"] == 0.5
@@ -273,6 +289,94 @@ def test_a_failing_group_never_stops_train_begin(
     assert set(_manifest(session)["sources"]) == {"rollout-r0"}
 
 
+def test_a_profiler_the_worker_never_loaded_is_reported(
+    config_file, tmp_path, no_ray, caplog
+) -> None:
+    session = bootstrap(_config(config_file, tmp_path, "insight.enabled=true"))
+    lib = "/opt/rtl/lib/librtl.so"
+    workers = Group(
+        [
+            {"pid": 1, "host": "a", "hsa_tools_lib": lib, "hsa_tools_lib_loaded": True},
+            {
+                "pid": 2,
+                "host": "a",
+                "hsa_tools_lib": lib,
+                "hsa_tools_lib_loaded": False,
+            },
+            {
+                "pid": 3,
+                "host": "a",
+                "hsa_tools_lib": None,
+                "hsa_tools_lib_loaded": None,
+            },
+        ]
+    )
+    session.callback.on_train_begin(SimpleNamespace(_actor_wg=workers))
+    session.close("complete")
+    assert _manifest(session)["hsa_tools_not_loaded"] == ["actor-r1"]
+    assert "actor-r1" in caplog.text and "HSA_TOOLS_LIB" in caplog.text
+
+
+@pytest.mark.parametrize(("env", "rank"), [("1", 1), ("", 0), ("x", 0), (None, 0)])
+def test_the_distributed_rank_comes_from_rank(monkeypatch, env, rank) -> None:
+    if env is None:
+        monkeypatch.delenv("RANK", raising=False)
+    else:
+        monkeypatch.setenv("RANK", env)
+    assert distributed_rank() == rank
+
+
+def test_only_rank_zero_opens_the_attempt(config_file, tmp_path, monkeypatch) -> None:
+    config = _config(config_file, tmp_path, "insight.enabled=true")
+    monkeypatch.setenv("RANK", "3")
+    session = bootstrap(config)
+    assert not session.enabled and session.observer is NULL_OBSERVER
+    assert not (tmp_path / "insight").exists()
+    monkeypatch.setenv("RANK", "0")
+    session = bootstrap(config)
+    assert session.enabled
+    session.close("complete")
+
+
+class Teardown:
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error
+        self.closed: list[str] = []
+        self.stopped = False
+
+    def stop_collectors(self) -> None:
+        self.stopped = True
+
+    def cleanup(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    def close(self, state: str) -> None:
+        self.closed.append(state)
+
+
+@pytest.mark.parametrize(
+    ("run_state", "error", "closed"),
+    [
+        ("complete", None, "complete"),
+        ("complete", RuntimeError("cleanup"), "failed"),
+        ("complete", KeyboardInterrupt(), "interrupted"),
+        ("failed", RuntimeError("cleanup"), "failed"),
+        ("interrupted", None, "interrupted"),
+    ],
+)
+def test_teardown_always_closes_insight_with_the_true_state(
+    run_state, error, closed
+) -> None:
+    fake = Teardown(error)
+    if error is None:
+        _teardown(fake, fake, run_state)
+    else:
+        with pytest.raises(type(error)):
+            _teardown(fake, fake, run_state)
+    assert fake.stopped and fake.closed == [closed]
+
+
 def test_scalar_metrics_keep_only_what_an_event_carries() -> None:
     kept, skipped = scalar_metrics({"a": 1.0, "b": "x", "c": [1], "d": None})
     assert kept == {"a": 1.0, "b": "x", "d": None} and skipped == 1
@@ -292,3 +396,33 @@ def test_process_info(tmp_path) -> None:
     worker = Worker(rank=3, world_size=4)
     assert worker.get_process_info(str(tmp_path))["rank"] == 3
     assert abs(worker.wall_time_ns() - time.time_ns()) < 1e9
+
+
+def test_a_local_directory_without_the_token_isnt_shared_storage(tmp_path) -> None:
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()  # as a profiler creates its output's parents on any host
+    assert process_info(str(attempt), "t0k3n")["attempt_dir_visible"] is False
+    (attempt / ATTEMPT_MARKER).write_text("another attempt")
+    assert process_info(str(attempt), "t0k3n")["attempt_dir_visible"] is False
+    (attempt / ATTEMPT_MARKER).write_text("t0k3n")
+    assert process_info(str(attempt), "t0k3n")["attempt_dir_visible"] is True
+    worker = Worker(rank=0, world_size=1)
+    assert worker.get_process_info(str(attempt), "t0k3n")["attempt_dir_visible"]
+
+
+def _a_mapped_library() -> str:
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        path = line.split()[-1]
+        if path.startswith("/") and (path.endswith(".so") or ".so." in path):
+            return path
+    pytest.skip("no shared library is mapped")
+
+
+def test_process_info_says_whether_hsa_tools_lib_is_loaded(monkeypatch, tmp_path):
+    monkeypatch.delenv("HSA_TOOLS_LIB", raising=False)
+    info = process_info()
+    assert info["hsa_tools_lib"] is None and info["hsa_tools_lib_loaded"] is None
+    monkeypatch.setenv("HSA_TOOLS_LIB", _a_mapped_library())
+    assert process_info()["hsa_tools_lib_loaded"] is True
+    monkeypatch.setenv("HSA_TOOLS_LIB", str(tmp_path / "librtl.so"))
+    assert process_info()["hsa_tools_lib_loaded"] is False

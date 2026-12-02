@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from atomrl.insight.api.context import ATTEMPT_MARKER
+
 
 def _boot_id() -> str | None:
     try:
@@ -72,19 +74,48 @@ def _gpus() -> list[dict[str, Any]]:
     return gpus
 
 
-def process_info(attempt_dir: str | None = None) -> dict[str, Any]:
+def _sees_attempt(attempt_dir: str, token: str | None) -> bool:
+    if token is None:
+        return os.path.isdir(attempt_dir)
+    try:
+        marker = Path(attempt_dir) / ATTEMPT_MARKER
+        return marker.read_text(encoding="utf-8").strip() == token
+    except OSError:
+        return False
+
+
+def _mapped(library: str | None) -> bool | None:
+    """Whether a shared library is mapped into this process; ``None`` if unknown."""
+    if not library:
+        return None
+    try:
+        maps = Path("/proc/self/maps").read_text()
+    except OSError:
+        return None
+    return os.path.realpath(library) in maps or library in maps
+
+
+def process_info(
+    attempt_dir: str | None = None, attempt_token: str | None = None
+) -> dict[str, Any]:
     """Describe this process for Insight's manifest.
 
     Args:
         attempt_dir: Insight's attempt directory. When given, the result says
             whether this process can see it, which is how a node without the
             shared storage multi-node runs need is detected.
+        attempt_token: The token the controller wrote to the attempt's marker
+            file. When given, the directory counts as seen only if this
+            process reads the same token, because a profiler can create a
+            local directory of the same name.
 
     Returns:
         The PID and start time, host name, boot id, Ray node id,
-        ``MORI_NODE_ID``, visible devices, and each visible GPU's index,
-        name, UUID and PCI bus ID.
+        ``MORI_NODE_ID``, visible devices, each visible GPU's index, name,
+        UUID and PCI bus ID, and the ``HSA_TOOLS_LIB`` a profiler was
+        launched with and whether it's loaded.
     """
+    tools_lib = os.environ.get("HSA_TOOLS_LIB")
     info: dict[str, Any] = {
         "pid": os.getpid(),
         "start_ticks": _start_ticks(),
@@ -94,7 +125,9 @@ def process_info(attempt_dir: str | None = None) -> dict[str, Any]:
         "mori_node_id": os.environ.get("MORI_NODE_ID"),
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "gpus": _gpus(),
+        "hsa_tools_lib": tools_lib,
+        "hsa_tools_lib_loaded": _mapped(tools_lib),
     }
     if attempt_dir is not None:
-        info["attempt_dir_visible"] = os.path.isdir(attempt_dir)
+        info["attempt_dir_visible"] = _sees_attempt(attempt_dir, attempt_token)
     return info

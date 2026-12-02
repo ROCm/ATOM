@@ -189,6 +189,19 @@ def test_the_batch_being_written_when_abandoned_is_counted_once() -> None:
     assert after["state"] == STATE_ABANDONED and after["in_flight"] == 0
 
 
+def test_a_full_queue_drops_the_new_event_and_keeps_the_old() -> None:
+    sink = BlockingSink()
+    channel = _channel(sink, max_events=10)
+    channel.offer(_event(0, kind="step"), 1)
+    _wait(sink.entered.is_set)
+    accepted = [channel.offer(_event(seq, kind="step"), 1) for seq in range(1, 30)]
+    assert accepted == [True] * 10 + [False] * 19
+    sink.release.set()
+    channel.begin_close()
+    assert channel.join(5.0)
+    assert [e.sequence_id for e in sink.events] == list(range(11))
+
+
 class SlowSink(RecordingSink):
     def write_batch(self, events) -> None:
         time.sleep(0.002)

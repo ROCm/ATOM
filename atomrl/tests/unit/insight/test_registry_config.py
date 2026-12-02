@@ -88,6 +88,10 @@ def test_option_validation() -> None:
         validate_options("p", {"mode": 3}, defaults)
     with pytest.raises(OptionError):
         validate_options("p", {"interval_s": True}, defaults)
+    for key in ("interval_s", "ranks", "force", "mode"):
+        with pytest.raises(OptionError, match="got NoneType"):
+            validate_options("p", {key: None}, defaults)
+    assert validate_options("p", {"limit": None}, defaults)["limit"] is None
 
 
 def test_settings_keep_only_enabled_plugins() -> None:

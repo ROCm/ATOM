@@ -34,7 +34,10 @@ from atomrl.insight.api.plugins import (
     CATEGORY_SINK,
 )
 from atomrl.insight.api.services import RuntimeServices
-from atomrl.insight.core.artifact_store import not_gathered
+from atomrl.insight.core.artifact_store import (
+    launches_without_artifacts,
+    not_gathered,
+)
 from atomrl.insight.core.clock import CALIBRATION_INTERVAL_S, calibrate
 from atomrl.insight.core.config import InsightSettings
 from atomrl.insight.core.event_bus import EventBus, SinkChannel
@@ -239,6 +242,7 @@ class InsightManager:
         self._clock_pending: set[str] = set()
         self._clock_wake = threading.Event()
         self._clock_failures: dict[str, int] = {}
+        self._warned: set[tuple[str, ...]] = set()
         self._background: list[threading.Thread] = []
         self._paths: AttemptPaths | None = None
         self._context: RunContext | None = None
@@ -365,6 +369,13 @@ class InsightManager:
         return self._paths.attempt_dir
 
     @property
+    def attempt_token(self) -> str:
+        """The token in the attempt's marker file, for workers to check against."""
+        if self._paths is None:
+            raise RuntimeError("open() the manager first")
+        return self._paths.token
+
+    @property
     def launch_hook(self) -> _ManagerLaunchHook:
         """The hook launchers call for each worker."""
         return _ManagerLaunchHook(self)
@@ -373,6 +384,11 @@ class InsightManager:
     def plugin_states(self) -> list[dict[str, str]]:
         """Every plugin's state, for the manifest and the health record."""
         return [handle.describe() for handle in self._handles]
+
+    def _warn_once(self, key: tuple[str, ...], message: str, *args: Any) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(message, *args)
 
     # -- manifest helpers -----------------------------------------------
 
@@ -628,6 +644,14 @@ class InsightManager:
                 patch = handle.plugin.prepare_worker(spec)
             except Exception as exc:  # noqa: BLE001
                 conflicts.append({"plugin": handle.name, "error": str(exc)})
+                self._warn_once(
+                    (handle.name, "error"),
+                    "Insight: %s failed to prepare %s rank %d: %s",
+                    handle.name,
+                    spec.role,
+                    spec.rank,
+                    exc,
+                )
                 continue
             if patch is None or patch.empty:
                 continue
@@ -638,7 +662,17 @@ class InsightManager:
                 or (key in env and env[key] != value)
             )
             if clash:
-                conflicts.append({"plugin": handle.name, "variables": ",".join(clash)})
+                variables = ",".join(clash)
+                conflicts.append({"plugin": handle.name, "variables": variables})
+                self._warn_once(
+                    (handle.name, variables),
+                    "Insight: %s isn't applied where the launcher already sets %s, "
+                    "first at %s rank %d; the manifest's launches list every case",
+                    handle.name,
+                    variables,
+                    spec.role,
+                    spec.rank,
+                )
                 continue
             env.update(patch.env)
             for key, value in patch.env_prepend.items():
@@ -749,3 +783,12 @@ class InsightManager:
                 snapshot = self._manifest.snapshot()
                 for artifact in not_gathered(snapshot, handle.name, subdir):
                     self._manifest.add_artifact(artifact.to_dict())
+                missing = launches_without_artifacts(snapshot, handle.name, artifacts)
+                if missing:
+                    self._manifest_set("missing_artifacts", handle.name, missing)
+                    logger.warning(
+                        "Insight: %s found nothing from launches %s it was applied "
+                        "to; they may not have loaded it, or died before writing",
+                        handle.name,
+                        missing,
+                    )
