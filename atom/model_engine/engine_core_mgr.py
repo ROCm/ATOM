@@ -83,8 +83,6 @@ from atom.utils import (
 
 logger = logging.getLogger("atom")
 _WEIGHT_SYNC_FINISH_TIMEOUT_S = 30.0
-# How often `pause_generation(mode="wait")` asks the engines whether they have drained.
-_DRAIN_POLL_S = 0.05
 # Only the sync that owns them sends these. A FINISH unfences every engine,
 # and a DISCARD aborts whichever sync is between its buckets.
 _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
@@ -2170,19 +2168,15 @@ class CoreManager:
             self.broadcast_utility_command_sync(
                 PAUSE_GENERATION_CMD, timeout=timeout, mode=mode, pause_id=pause_id
             )
-            while mode == "wait":
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"{self.label}: the running requests did not finish in time; "
-                        f"generation is not paused"
-                    )
-                replies = self.broadcast_utility_command_sync(
-                    PAUSE_DRAINED_CMD, timeout=remaining
+            while mode == "wait" and not all(
+                r.get("drained")
+                for r in self.broadcast_utility_command_sync(
+                    PAUSE_DRAINED_CMD, timeout=max(deadline - time.monotonic(), 0.01)
                 )
-                if all(r.get("drained") for r in replies):
-                    break
-                time.sleep(_DRAIN_POLL_S)
+            ):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{self.label}: the running requests did not finish in time")
+                time.sleep(0.05)
         except Exception:
             try:
                 self.resume_generation(pause_id)
