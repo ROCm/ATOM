@@ -9,7 +9,7 @@ from contextlib import nullcontext
 
 import numpy as np
 import torch
-from aiter.dist.utils import get_distributed_init_method
+from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.model_engine.model_runner import ModelRunner
@@ -155,13 +155,12 @@ class RLHFModelRunner(
         )
 
         if "HIP_VISIBLE_DEVICES" not in os.environ:
-            os.environ["HIP_VISIBLE_DEVICES"] = ",".join(
-                str(i) for i in range(num_gpus)
+            # through AITER's own setter, as its get_cuda_visible_devices does
+            update_environment_variables(
+                {"HIP_VISIBLE_DEVICES": ",".join(str(i) for i in range(num_gpus))}
             )
 
         torch.cuda.set_device(self.device)
-        os.environ["MASTER_ADDR"] = config.master_addr
-        os.environ["MASTER_PORT"] = str(config.port)
         distributed_init_method = get_distributed_init_method(
             config.parallel_config.data_parallel_master_ip,
             dp_port,

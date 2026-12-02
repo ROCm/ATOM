@@ -25,6 +25,7 @@ import zmq.asyncio
 from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
@@ -49,7 +50,10 @@ from atom.model_engine.dp_routing.route import (
     PREFIX_OWNER,
     Route,
 )
-from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
+from atom.model_engine.dp_routing.share_cache import (
+    ShareCacheRouter,
+    lockstep_tier,
+)
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
     shared_prefix_routing_enabled,
@@ -1284,7 +1288,14 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        return ShareCacheRouter(tier, self._dp_lb_req_equiv)
+        if disaggregated_kv_role(config) is not None or not lockstep_tier(
+            KVConnectorFactory.leaf_connectors(config)
+        ):
+            # A P/D prefill or decode engine does not run both halves of a
+            # request, and the lockstep costs were fitted on a Mooncake Store
+            # only: keep the backlog rule. An offload tier alone is not P/D.
+            return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
+        return ShareCacheRouter(tier)
 
     @property
     def _routable_engine_count(self) -> int:

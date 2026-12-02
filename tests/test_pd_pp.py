@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # PD-disaggregation + pipeline-parallel unit tests (GPU-free).
 
 import logging
@@ -7,55 +9,31 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-from atom.utils import mooncake_hca
-
-# Ensure aiter.dist.parallel_state exposes symbols mooncake_connector needs.
-# The top-level name is taken back down below.
-_ps = sys.modules.get("aiter.dist.parallel_state")
-_stubbed: list[str] = []
-if _ps is not None:
-    for _fn in ("get_dp_group", "get_tp_group"):
-        if not hasattr(_ps, _fn):
-            setattr(_ps, _fn, MagicMock())
-else:
-    _aiter_pkg = types.ModuleType("aiter")
-    _aiter_pkg.__path__ = []
-    _dist = types.ModuleType("aiter.dist")
-    _dist.__path__ = []
-    _ps_stub = types.ModuleType("aiter.dist.parallel_state")
-    for _fn in ("get_dp_group", "get_tp_group"):
-        setattr(_ps_stub, _fn, MagicMock())
-    for _name, _mod in (
-        ("aiter", _aiter_pkg),
-        ("aiter.dist", _dist),
-        ("aiter.dist.parallel_state", _ps_stub),
-    ):
-        if _name not in sys.modules:
-            sys.modules[_name] = _mod
-            _stubbed.append(_name)
+from aiter_stub import stubbed_aiter
 
 from atom.kv_transfer.disaggregation.port_offset import (
     consumer_region_indices,
     side_channel_port_offset,
 )
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.utils import mooncake_hca
 
-# Drop the top-level name now that the imports above are bound. The submodules
-# stay -- the connectors reach for them lazily, at call time -- but `aiter`
-# itself has no reader here, and leaving it is what made
-# `pytest.importorskip("aiter")` succeed in every module collected after this
-# one: the skip did not fire, and the real `from aiter import ...` inside the
-# module under test then raised ImportError during collection, which takes the
-# whole run down instead of skipping one file.
-if "aiter" in _stubbed:
-    del sys.modules["aiter"]
+
+@pytest.fixture(scope="module", autouse=True)
+def _aiter_stand_ins():
+    """The Mooncake connector and the engine cores, imported in a test, bind
+    `aiter.dist` (and `aiter.ops.communication`) names at import, and the
+    connectors look `parallel_state` up again at call time: both against
+    stand-ins for this file's tests, dropped with the modules that bound them
+    after. Module scope: a test's own `monkeypatch` of such a module is
+    undone before the stand-ins go, so the module still binds them then."""
+    with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -888,9 +866,15 @@ def test_mooncake_tcp_disables_rdma_device_even_when_configured():
 
 
 def test_mooncake_tcp_forces_transfer_engine_transport(monkeypatch):
+    """Only while the TCP engine initializes: an engine the process builds
+    later with its own transport (a Mooncake store, a rail engine) is not
+    forced to TCP."""
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    mooncake_hca.configure_transport(" TCP ")
-    assert os.environ["MC_FORCE_TCP"] == "true"
+    with mooncake_hca.transfer_engine_env(" TCP "):
+        assert os.environ["MC_FORCE_TCP"] == "true"
+    assert "MC_FORCE_TCP" not in os.environ
+    with mooncake_hca.transfer_engine_env("rdma"):
+        assert "MC_FORCE_TCP" not in os.environ
 
 
 def test_mooncake_rdma_preserves_explicit_device():
@@ -1643,17 +1627,7 @@ def _fake_batch(req_ids, meta, *, pp_completion_ack=False):
 
 
 def _pp_engine_core_cls():
-    # The aiter stubs above shadow the real package; fill in the submodules the
-    # engine-core import chain reaches for.
-    for name, attrs in (
-        ("aiter.dist.shm_broadcast", ("MessageQueue",)),
-        ("aiter.ops.communication", ("set_custom_all_reduce",)),
-    ):
-        if name not in sys.modules:
-            mod = types.ModuleType(name)
-            for attr in attrs:
-                setattr(mod, attr, MagicMock())
-            sys.modules[name] = mod
+    # Against the test's AITER stand-ins (`_aiter_stand_ins`).
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
     return PPEngineCoreProc
