@@ -89,16 +89,24 @@ from atom.utils.region_graph import (
 
 
 @lru_cache(maxsize=32)
-def _log_kda_wave_bound(tp_size, max_seqs, num_heads, num_cus):
-    # Deduplicate the same geometry across layers.
-    logging.getLogger("atom").info(
-        "Fused KDA one-wave guard: at most %d padded requests per step "
-        "(tp=%d, local_heads=%d, CUs=%d); larger batches use the split fallback.",
-        max_seqs,
-        tp_size,
-        num_heads,
-        num_cus,
-    )
+def _log_kda_wave_bound(tp_size, max_seqs, num_heads, fused):
+    # After pool qualification; deduplicate the same geometry across layers.
+    log = logging.getLogger("atom")
+    if fused:
+        log.info(
+            "Fused KDA one-wave guard: at most %d padded requests per step "
+            "(tp=%d, local_heads=%d); larger batches use the split fallback.",
+            max_seqs,
+            tp_size,
+            num_heads,
+        )
+    else:
+        log.info(
+            "Fused KDA off: f_b_proj or the ReplaySSM pool does not qualify "
+            "(tp=%d, local_heads=%d); decode and verify use the split path.",
+            tp_size,
+            num_heads,
+        )
 
 
 def _text_config(config):
@@ -1326,10 +1334,6 @@ class KimiKDAAttention(nn.Module):
         # One program per sequence/head; admit only batches that fit one wave.
         num_cus = get_cu_num() if supported else 0
         self._fused_kda_max_seqs = num_cus // self.num_local_heads
-        if supported and self.tp_rank == 0:
-            _log_kda_wave_bound(
-                self.tp_size, self._fused_kda_max_seqs, self.num_local_heads, num_cus
-            )
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1363,6 +1367,13 @@ class KimiKDAAttention(nn.Module):
                 else conv.shape[1]
             )
             capacity = min(8, window - 2, records.shape[2] // 2)
+        if self.tp_rank == 0:
+            _log_kda_wave_bound(
+                self.tp_size,
+                self._fused_kda_max_seqs,
+                self.num_local_heads,
+                capacity > 0,
+            )
         # Parent post-load precedes f_b's online quantization. First use sees
         # its final weight; weak references do not retain replaced allocations.
         self._fused_kda_pool = (

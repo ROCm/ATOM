@@ -63,7 +63,8 @@ def make_inputs(lens, write_pos, seed=0):
         "flush_arrivals": torch.zeros(SLOTS, HV, device=DEV, dtype=torch.int32),
         "flush_wait": replayssm_flush_wait(),
         "fb_w": torch.randint(-8, 9, (LP, D), **bf16) / 64,
-        "conv_w": (torch.randn(3 * LP, 4, device=DEV) * 0.5).to(torch.bfloat16),
+        # fp32, as the model's conv_weight
+        "conv_w": torch.randn(3 * LP, 4, device=DEV) * 0.5,
         "A_log": torch.randn(HV, device=DEV),
         "dt_bias": torch.randn(LP, device=DEV),
         "state": {
