@@ -691,6 +691,8 @@ async fn the_client_connects_and_reads_health_and_model_and_server_info() {
         ("max_context_length", "4096"),
         ("eos_token_ids", "[2,7]"),
         ("usage_on_finish", "true"),
+        // No tool-call format: ATOM parses none, and neither does atomesh.
+        ("tool_call_parser", "passthrough"),
     ];
     assert_eq!(
         labels,
