@@ -248,3 +248,157 @@ def test_kernel_layout_covers_every_weight_row():
     assert stages.UP_CTAS * pair_rows == k2_dp.HIDDEN
     assert stages.FRONT_CTAS <= 256 and stages.UP_CTAS <= 256
     assert stages.MAX_ROWS == 512
+
+
+# --------------------------------------------------------------- K1-DP gate
+
+
+def _shuffle_16x16(w):
+    """AITER's 2-D ``shuffle_weight(w, (16, 16))`` for one-byte elements."""
+    n, k = w.shape
+    return (
+        w.view(torch.uint8)
+        .view(n // 16, 16, k // 32, 2, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(n, k)
+        .view(w.dtype)
+    )
+
+
+def _fp8_f_b(seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    rows, cols = k2_dp.KDA_HEADS * k2_dp.HEAD_DIM, k2_dp.HEAD_DIM
+    plain = (torch.randn(rows, cols, generator=generator) * 4).to(torch.float8_e4m3fn)
+    exponents = torch.randint(110, 135, (rows // 128, cols // 128), generator=generator)
+    scale = exponents.to(torch.uint8).view(torch.float8_e8m0fnu)
+    weight = _shuffle_16x16(plain)
+    weight.is_shuffled = True
+    module = SimpleNamespace(weight=weight, weight_scale=scale)
+    want = (
+        plain.float() * torch.exp2(exponents.float() - 127).repeat_interleave(128, 0)
+    ).to(torch.bfloat16)
+    return module, want
+
+
+def test_f_b_dequant_is_exact():
+    module, want = _fp8_f_b()
+    got = k2_dp._f_b_bf16(module, "layer 3 f_b_proj")
+    assert got.dtype == torch.bfloat16 and got.is_contiguous()
+    assert torch.equal(got, want)
+    # every value survives the round trip back to FP8 at its block's scale
+    assert torch.equal(got.float(), want.float())
+
+
+def test_f_b_kept_where_it_is_bf16():
+    weight = torch.zeros(
+        k2_dp.KDA_HEADS * k2_dp.HEAD_DIM, k2_dp.HEAD_DIM, dtype=torch.bfloat16
+    )
+    got = k2_dp._f_b_bf16(SimpleNamespace(weight=weight), "layer 3 f_b_proj")
+    assert got.data_ptr() == weight.data_ptr()
+
+
+def test_f_b_refusals():
+    module, _ = _fp8_f_b()
+    module.weight_scale = module.weight_scale.view(torch.uint8)
+    with pytest.raises(k2_dp.K2DpUnsupported, match="E8M0"):
+        k2_dp._f_b_bf16(module, "layer 3 f_b_proj")
+    shard = SimpleNamespace(weight=torch.zeros(1536, 128, dtype=torch.bfloat16))
+    with pytest.raises(k2_dp.K2DpUnsupported, match="not"):
+        k2_dp._f_b_bf16(shard, "layer 3 f_b_proj")
+
+
+def _attn(heads=96, f_b=None):
+    module = f_b if f_b is not None else _fp8_f_b()[0]
+    return SimpleNamespace(
+        num_local_heads=heads, head_dim=128, f_b_proj=module, k1_dp_f_b=None
+    )
+
+
+def test_gate_binds_every_kda_layer(monkeypatch):
+    monkeypatch.setattr(k2_dp, "_gate_kernel_takes_f_b", lambda: True)
+    kda, shard = _attn(), _attn(heads=12)
+    layers = [
+        SimpleNamespace(self_attn=kda),
+        SimpleNamespace(self_attn=SimpleNamespace()),  # an MLA layer
+        SimpleNamespace(self_attn=shard),
+    ]
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    assert k2_dp.install_k1_dp_gate(model) == 1
+    assert kda.k1_dp_f_b.shape == (k2_dp.KDA_HEADS * k2_dp.HEAD_DIM, k2_dp.HEAD_DIM)
+    assert kda.k1_dp_gate_stub.shape == (1, 1, k2_dp.KDA_HEADS, k2_dp.HEAD_DIM)
+    assert shard.k1_dp_f_b is None
+
+
+def test_gate_off_without_the_kernel_option(monkeypatch):
+    monkeypatch.setattr(k2_dp, "_gate_kernel_takes_f_b", lambda: False)
+    kda = _attn()
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=kda)])
+    )
+    assert k2_dp.install_k1_dp_gate(model) == 0
+    assert kda.k1_dp_f_b is None
+
+
+@pytest.mark.parametrize(
+    "parts, gate, k2",
+    [("k2,gate", True, True), ("k2", False, True), ("gate", True, False)],
+)
+def test_parts_switch(switched_on, monkeypatch, parts, gate, k2):
+    monkeypatch.setenv("ATOM_KIMI_MONO_DP_PARTS", parts)
+    monkeypatch.setattr(k2_dp, "deployment_refusal", lambda config: None)
+    monkeypatch.setattr(k2_dp, "K2DpKernels", lambda: _KERNELS)
+    monkeypatch.setattr(k2_dp, "_gate_kernel_takes_f_b", lambda: True)
+    kda, moe = _attn(), _moe(prefix="layers.1.block_sparse_moe")
+    layer = SimpleNamespace(self_attn=kda, block_sparse_moe=moe)
+    model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    k2_dp.install_k2_dp(model, _config())
+    assert (kda.k1_dp_f_b is not None) == gate
+    assert (moe.k2_dp is not None) == k2
+
+
+def test_fused_gate_reaches_the_gluon_kernel_or_nothing(monkeypatch):
+    """``replayssm_kda_conv_hip`` hands f_a and the bf16 f_b_proj weight to the
+    Gluon kernel; one it refuses is False (the caller makes the gate), never the
+    HIP kernel, which has no gate of its own."""
+    rs = gpu_stack_import("atom.model_ops.fla_ops.replayssm")
+    calls = []
+    op = SimpleNamespace(
+        replayssm_kda_conv_gluon_supported=lambda *args: True,
+        replayssm_kda_conv_gluon=lambda *args, **kwargs: calls.append(kwargs),
+    )
+    monkeypatch.setattr(rs, "_kda_gluonconv_op", lambda: op)
+    monkeypatch.setenv("ATOM_REPLAYSSM_KDA_GLUONCONV", "1")
+    monkeypatch.setenv("ATOM_REPLAYSSM_KDA_HIP", "1")
+    names = [
+        "mixed_qkv",
+        "conv_state",
+        "conv_weight",
+        "conv_state_indices",
+        "conv_state_indices_in",
+        "num_accepted_tokens",
+        "a",
+        "b",
+        "A_log",
+        "dt_bias",
+        "ckpt",
+        "buf_k",
+        "buf_u",
+        "buf_g",
+        "write_pos",
+        "slot_idx",
+        "cu_seqlens",
+    ]
+    call = {name: object() for name in names}
+    call.update(max_query_len=8, o=SimpleNamespace(shape=(160, 96, 128)))
+    assert rs.replayssm_kda_conv_hip(**call, f_a="f_a", f_b_weight="f_b") is True
+    assert (calls[-1]["f_a"], calls[-1]["f_b_weight"]) == ("f_a", "f_b")
+    assert rs.replayssm_kda_conv_hip(**call) is True
+    assert calls[-1]["f_b_weight"] is None
+
+    def no_hip():
+        raise AssertionError("the HIP kernel took a fused gate")
+
+    op.replayssm_kda_conv_gluon_supported = lambda *args: False
+    monkeypatch.setattr(rs, "_kda_hip_op", no_hip)
+    assert rs.replayssm_kda_conv_hip(**call, f_a="f_a", f_b_weight="f_b") is False

@@ -790,6 +790,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # another, in place of the production BF16 GEMMs. Independent of
     # ATOM_MONO_ENABLE; default off.
     "ATOM_KIMI_MONO_DP": lambda: os.getenv("ATOM_KIMI_MONO_DP", "0") == "1",
+    # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
+    # router + latent projections, "gate" the KDA verify's f_b_proj inside the
+    # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    "ATOM_KIMI_MONO_DP_PARTS": lambda: frozenset(
+        part
+        for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")
+        if part
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)

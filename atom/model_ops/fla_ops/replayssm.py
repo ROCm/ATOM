@@ -2025,6 +2025,8 @@ def replayssm_kda_conv_hip(
     use_qk_l2norm_in_kernel: bool = False,
     lower_bound: float | None = None,
     fork_slots: torch.Tensor | None = None,
+    f_a: torch.Tensor | None = None,
+    f_b_weight: torch.Tensor | None = None,
 ) -> bool:
     """Speculative verify of a KDA layer as one aiter HIP kernel.
 
@@ -2037,6 +2039,11 @@ def replayssm_kda_conv_hip(
     rest as in the two calls it replaces.  Returns False, touching nothing,
     when the flag is off or the kernel does not cover the call: the caller
     then runs the two calls.
+
+    ``f_a`` ``[T, head_dim]`` (rows dense) and ``f_b_weight`` (bf16
+    ``[H * 128, head_dim]``): the Gluon kernel computes the gate
+    ``a = f_b_proj(f_a)`` itself, and ``a`` is only read by its support check;
+    no other kernel takes that call (False).
     """
     if envs.ATOM_REPLAYSSM_KDA_GLUONCONV:
         gc = _kda_gluonconv_op()
@@ -2077,9 +2084,11 @@ def replayssm_kda_conv_hip(
                 o=o,
                 use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
                 lower_bound=lower_bound,
+                f_a=f_a,
+                f_b_weight=f_b_weight,
             )
             return True
-    if not envs.ATOM_REPLAYSSM_KDA_HIP:
+    if f_b_weight is not None or not envs.ATOM_REPLAYSSM_KDA_HIP:
         return False
     hip = _kda_hip_op()
     if hip is None or not hasattr(hip, "kda_replayssm_decode_conv"):
