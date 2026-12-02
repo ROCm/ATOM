@@ -1203,6 +1203,7 @@ class ModelRunner:
             # A weight cache daemon's weights, if it can give them.
             model = load_from_cache(config, model_class, device, rank=self.rank)
             if model is not None:
+                self._weights_held_by_daemon = True
                 return model
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
@@ -1224,6 +1225,7 @@ class ModelRunner:
                 self.config, self.device, self, self.model, rank=self.rank
             )
             if drafter is not None:
+                self._weights_held_by_daemon = True
                 return drafter
         drafter = construct_drafter(self.config, self.device, self)
         logger.info("Loading drafter model...")

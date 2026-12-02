@@ -12,6 +12,7 @@ import torch
 from aiter.dist.utils import get_distributed_init_method
 
 from atom.distributed.pp_comm import init_pp_aware_dist_env
+from atom.model_engine.collective_rpc import MemoryReleaseRefused
 from atom.model_engine.model_runner import ModelRunner
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput
 from atom.rollout.capabilities import CapabilityProviderMixin
@@ -36,7 +37,22 @@ class SleepModelRunner(ModelRunner, MemoryManagerMixin):
 
     def __init__(self, rank: int, config):
         self._init_memory_manager()
+        # Set by the load when a weight-cache daemon's weights are mapped
+        # (`ModelRunner._build_and_load_model`).
+        self._weights_held_by_daemon = False
         super().__init__(rank, config)
+
+    def release_memory(self, tags: list[str] | None = None) -> dict:
+        """Release *tags*, the KV pool only when the weights are a weight-cache
+        daemon's: releasing them would free memory that daemon and the other servers
+        of its launch share, and no weight sync here brings it back."""
+        if self._weights_held_by_daemon and (tags is None or "weights" in tags):
+            raise MemoryReleaseRefused(
+                "the weights are held by the weight-cache daemon (ATOM_PRELOAD), "
+                "shared with the other servers: they cannot be released; release "
+                "the KV pool only (sleep level 1)"
+            )
+        return super().release_memory(tags)
 
 
 class RLHFModelRunner(

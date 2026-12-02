@@ -111,11 +111,17 @@ def unsupported(config) -> list[str]:
     builds without its weights (--fake-eplb makes a tensor from one), and
     streaming online quantization swaps parameters the daemon's diff holds.
     Every rank of a launch gets the same answer, on every node."""
-    default_runner = "atom.model_engine.model_runner.ModelRunner"
+    # The default runner, and the one `enable_sleep_mode` selects: neither writes
+    # weights (the sleep runner releases the KV pool, and refuses to release weights
+    # a daemon holds: `SleepModelRunner.release_memory`).
+    writes_no_weights = (
+        "atom.model_engine.model_runner.ModelRunner",
+        "atom.rollout.model_runner_ext.SleepModelRunner",
+    )
     streams = envs.ATOM_ONLINE_QUANT_STREAMING and config.online_quant_config
     pc = config.parallel_config
     checks = (
-        (config.runner_qualname, config.runner_qualname != default_runner),
+        (config.runner_qualname, config.runner_qualname not in writes_no_weights),
         ("EPLB", config.eplb_enable),
         ("--fake-eplb", config.fake_eplb),
         ("streaming online quantization", bool(streams)),

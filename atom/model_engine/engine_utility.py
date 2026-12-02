@@ -313,7 +313,7 @@ class EngineUtilityHandler:
                     # Its sync wrote earlier buckets, so it fails as a sync.
                     reply = self._refuse(cmd, args, refusal)
                 # Track sleep/wake transitions
-                if cmd == "release_memory":
+                if cmd == "release_memory" and not _wrote_nothing(reply):
                     if "weights" in memory_tags(args):
                         # Some ranks may already have released their weights
                         # before a peer reports failure. Conservatively stop
@@ -943,6 +943,10 @@ class EngineUtilityHandler:
                 "cmd": cmd,
                 "error": "; ".join(
                     f"TP rank {reply.tp_rank}: {reply.error}" for reply in failed
+                ),
+                # Every failing rank refused before it did anything: nothing happened.
+                "refused_before_writing": all(
+                    reply.refused_before_writing for reply in failed
                 ),
             }
         return {"cmd": cmd, "result": replies[0].value}

@@ -9,6 +9,7 @@ runner had them (and that runner switches V4.1 mono decode off). The flag select
 runner with the memory manager and nothing else.
 """
 
+import queue
 from types import SimpleNamespace
 
 import pytest
@@ -153,3 +154,141 @@ def test_sleep_level_2_still_releases_the_weights_on_the_rl_runner():
     engine.sleep(level=2)
 
     assert sent[-1] == ("release_memory", {"tags": ["weights"]})
+
+
+# -- with the weight-cache daemon (ATOM_PRELOAD) ------------------------------------
+
+
+def _launch(**fields):
+    base = {
+        "runner_qualname": DEFAULT,
+        "eplb_enable": False,
+        "fake_eplb": False,
+        "online_quant_config": None,
+        "pipeline_parallel_size": 1,
+        "sequence_parallel_size": 1,
+        "is_multinode_tp": False,
+        "parallel_config": SimpleNamespace(
+            data_parallel_size=1, data_parallel_size_local=1
+        ),
+    }
+    return SimpleNamespace(**{**base, **fields})
+
+
+@pytest.mark.parametrize("runner", [DEFAULT, SLEEP])
+def test_the_weight_cache_serves_the_runners_that_write_no_weights(runner):
+    from atom.model_loader.weight_cache import preload
+
+    assert preload.unsupported(_launch(runner_qualname=runner)) == []
+
+
+@pytest.mark.parametrize("runner", [RLHF, "atom.model_engine.model_runner.RapidServeModelRunner", "my.Runner"])
+def test_the_weight_cache_still_refuses_a_runner_that_may_write_weights(runner):
+    from atom.model_loader.weight_cache import preload
+
+    assert preload.unsupported(_launch(runner_qualname=runner)) == [runner]
+
+
+class _Runners:
+    def __init__(self, reply):
+        self.reply = reply
+
+    def utility_rpc(self, method, payload, timeout=300.0):
+        return [self.reply(payload, rank) for rank in range(2)]
+
+
+def _release(reply, tags):
+    from atom.model_engine.engine_utility import EngineUtilityHandler
+
+    engine = SimpleNamespace(
+        _has_pending_utility=True,
+        _is_rl_weights_offloaded=False,
+        _weight_sync_fenced=False,
+        _rl_weights_inconsistent=False,
+        prepare_kv_change=lambda **kw: None,
+        prepare_weight_sync=lambda deadline: None,
+    )
+    out = queue.Queue()
+    handler = EngineUtilityHandler(_Runners(reply), out, label="test")
+    pending = queue.Queue()
+    pending.put_nowait(("release_memory", {"tags": tags}))
+    handler.process_queue(pending, engine)
+    return engine, out.get_nowait()[1]
+
+
+def test_a_release_every_rank_refused_leaves_the_engine_serving():
+    from atom.model_engine.collective_rpc import RpcResult
+
+    refused = lambda payload, rank: RpcResult(  # noqa: E731
+        payload.request_id, rank, error="held by the daemon", refused_before_writing=True
+    )
+
+    engine, reply = _release(refused, ["weights"])
+
+    assert reply["refused_before_writing"] is True and "daemon" in reply["error"]
+    assert not engine._is_rl_weights_offloaded, "nothing was released: nothing to resume"
+
+
+def test_a_release_that_failed_on_a_rank_still_holds_the_engine():
+    from atom.model_engine.collective_rpc import RpcResult
+
+    def failed(payload, rank):
+        return RpcResult(payload.request_id, rank, error="boom")
+
+    engine, reply = _release(failed, ["weights"])
+
+    assert reply["refused_before_writing"] is False
+    assert engine._is_rl_weights_offloaded, "a rank may have released: held until resumed"
+
+
+class TestSleepRunner:
+    @pytest.fixture(scope="class")
+    def runner_class(self):
+        pytest.importorskip("aiter", reason="the runner module reaches AITER")
+        try:
+            from atom.rollout.model_runner_ext import SleepModelRunner
+        except Exception as exc:  # noqa: BLE001 - the GPU stack fails in many ways
+            pytest.skip(f"needs a GPU stack: {type(exc).__name__}")
+        return SleepModelRunner
+
+    @pytest.mark.parametrize("tags", [None, ["weights"], ["weights", "kv_cache"]])
+    def test_it_refuses_to_release_weights_a_daemon_holds(self, runner_class, tags):
+        from atom.model_engine.collective_rpc import MemoryReleaseRefused
+
+        runner = runner_class.__new__(runner_class)
+        runner._weights_held_by_daemon = True
+
+        with pytest.raises(MemoryReleaseRefused, match="weight-cache daemon"):
+            runner.release_memory(tags)
+
+    def test_the_kv_pool_is_released_with_a_daemon(self, runner_class, monkeypatch):
+        from atom.rollout.memory_manager import MemoryManagerMixin
+
+        released = []
+        monkeypatch.setattr(
+            MemoryManagerMixin,
+            "release_memory",
+            lambda self, tags=None: released.append(tags) or {"weights_discarded": False},
+        )
+        runner = runner_class.__new__(runner_class)
+        runner._weights_held_by_daemon = True
+
+        runner.release_memory(["kv_cache"])
+
+        assert released == [["kv_cache"]]
+
+    def test_without_a_daemon_it_releases_what_it_is_asked(self, runner_class, monkeypatch):
+        from atom.rollout.memory_manager import MemoryManagerMixin
+
+        released = []
+        monkeypatch.setattr(
+            MemoryManagerMixin,
+            "release_memory",
+            lambda self, tags=None: released.append(tags) or {"weights_discarded": True},
+        )
+        runner = runner_class.__new__(runner_class)
+        runner._weights_held_by_daemon = False
+
+        runner.release_memory(["weights"])
+
+        assert released == [["weights"]]

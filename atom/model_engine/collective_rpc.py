@@ -32,6 +32,13 @@ class WeightReloadRefused(RuntimeError):
     first write. Its reply says so in ``RpcResult.refused_before_writing``."""
 
 
+class MemoryReleaseRefused(WeightReloadRefused):
+    """A rank refused to release memory before releasing any of it (the weights it
+    holds are a weight-cache daemon's, shared with other servers). Its reply says so
+    the same way (``RpcResult.refused_before_writing``), so the engine does not take
+    the release for one that may have happened."""
+
+
 # The runner methods the public collective_rpc runs, and so the ones a
 # capability report advertises. An allowlist: the rest of a runner -- its
 # profiler, KV allocation, graph capture, dummy forwards -- has engine state
