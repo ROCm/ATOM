@@ -39,6 +39,7 @@ def setup(monkeypatch, impl):
         hf_config=hf,
         quant_config=impl.config.QuantizationConfig(),
         model="unused-checkpoint",
+        moe_backend="standard",
         enable_expert_parallel=False,
         parallel_config=SimpleNamespace(data_parallel_size=1),
         moe_ep_flatten_tp_across_dp=False,

@@ -27,10 +27,6 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     routed_expert_prefix: str | None = None,
 ) -> bool:
     config = get_current_atom_config()
-    if is_internode_mega(config):
-        # The internode kernel owns contiguous routed experts; shared experts
-        # retain their independent MLP and quantization.
-        return False
     if quant_config is None:
         quant_config = config.quant_config
 
@@ -38,6 +34,10 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # Shared-expert fusion is incompatible with the flattened DP x TP MoE-EP
     # layout (set by the vLLM plugin under DP+EP); disable it there.
     if dp_size > 1 and config.moe_ep_flatten_tp_across_dp:
+        return False
+    # The internode kernel owns contiguous routed experts; shared experts
+    # retain their independent MLP and quantization.
+    if dp_size > 1 and is_internode_mega(config):
         return False
     # Only the selected MoRI transport needs this switch; the TP fusion is a
     # different mechanism, and an explicitly selected RCCL/none backend must

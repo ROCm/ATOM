@@ -22,7 +22,11 @@ def test_mega_method_is_mxfp4_specialization():
 def test_mxfp4_method_selection(monkeypatch, backend_name, sp):
     standard_method = object()
     mega_method = object()
-    config = SimpleNamespace(moe_backend=backend_name)
+    config = SimpleNamespace(
+        moe_backend=backend_name,
+        sequence_parallel_size=1,
+        parallel_config=SimpleNamespace(is_multinode_dp=False),
+    )
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: sp)
     monkeypatch.setattr(moe_mod, "Mxfp4MoEMethod", lambda *_args: standard_method)

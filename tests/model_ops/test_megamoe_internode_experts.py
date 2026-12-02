@@ -40,6 +40,13 @@ def internode(atom_modules, monkeypatch):
 
     kernel = importlib.import_module("aiter.ops.flydsl.kernels.mega_moe_internode")
     monkeypatch.setattr(kernel, "MegaMoEInternode", Operator)
+    # One ActivationType, as in production: the backend imports it from aiter
+    # at call time, and an earlier test may have imported `moe` against another.
+    monkeypatch.setattr(
+        importlib.import_module("aiter"),
+        "ActivationType",
+        atom_modules.moe.ActivationType,
+    )
     monkeypatch.setattr(module, "_INSTANCES", {})
     monkeypatch.setattr(module, "_AGREED_BUDGETS", {})
     monkeypatch.setattr(module, "_rank_world", lambda: (0, 16))
@@ -278,7 +285,11 @@ def test_chunk_forwards_actual_views_and_invalid_routes(internode, start, rows):
     assert torch.equal(actual_x, x[start : start + rows])
     assert torch.equal(actual_weights, weights[start : start + rows])
     assert torch.equal(actual_ids, ids[start : start + rows])
-    instance["op"].bind_weights.assert_called_once()
+    layer = _weights()
+    internode.module._run_chunk(instance, layer, x, ids, weights, start, rows)
+    bound = instance["op"].bind_weights.call_args.args
+    expected = (layer._mi_w1, layer._mi_w1_scale, layer._mi_w2, layer._mi_w2_scale)
+    assert all(a is b for a, b in zip(bound, expected, strict=True))
 
 
 @pytest.mark.parametrize("local_rows", [0, 3, 10])
@@ -498,6 +509,7 @@ def test_unflattened_dp_is_rejected_before_loading_weights():
         ("mega", 1, 8, 8, False),
         ("mega", 1, 16, 8, True),
         ("mega", 2, 1, 1, False),
+        ("mega", 2, 16, 8, False),
     ],
 )
 def test_mega_implementation_is_selected_by_topology(backend, sp, dp, local, expected):
@@ -781,3 +793,122 @@ def test_closing_agrees_on_the_budget_again(internode, monkeypatch):
         _weights(), model_dim=64, inter_dim=32, max_tokens=128
     )
     assert calls == [128, 128]
+
+
+def test_silu_and_situv2_layers_of_one_shape_get_separate_operators(internode):
+    shared = {"swiglu_limit": 0.0, "situ_beta": 1.0, "situ_linear_beta": 1.0}
+    silu = _instance(internode, activation="silu", **shared)
+    assert _instance(internode, activation="situv2", **shared) is not silu
+    assert [op.settings["act"] for op in internode.built] == ["silu", "situv2"]
+
+
+def _call(backend, rows=1, **overrides):
+    kwargs = {
+        "hidden_states": torch.zeros(rows, 64, dtype=torch.bfloat16),
+        "topk_weights": torch.ones(rows, 2),
+        "topk_ids": torch.zeros(rows, 2, dtype=torch.int32),
+        "global_num_experts": 256,
+        "moe_extra_args": SILU,
+    }
+    return backend(**(kwargs | overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"x_scale": torch.ones(1)}, AssertionError),
+        ({"apply_router_weight_on_input": True}, NotImplementedError),
+    ],
+)
+def test_quantized_rows_and_input_side_router_weights_are_refused(
+    internode, monkeypatch, overrides, error
+):
+    backend = internode.module.MegaInternodeFusedExperts(
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+    )
+    monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
+    with pytest.raises(error):
+        _call(backend, **overrides)
+    assert not any(op.calls for op in internode.built)
+
+
+def test_local_rows_past_the_group_rows_are_refused(internode, monkeypatch):
+    backend = internode.module.MegaInternodeFusedExperts(
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+    )
+    monkeypatch.setattr(internode.module, "_group_rows", lambda: 2)
+    with pytest.raises(RuntimeError, match="local rows 3 > group rows 2"):
+        _call(backend, rows=3)
+    assert not any(op.calls for op in internode.built)
+
+
+def test_a_layer_selects_its_operators_once(internode, monkeypatch):
+    backend = internode.module.MegaInternodeFusedExperts(
+        _weights(), model_dim=64, inter_dim=32, max_tokens=8
+    )
+    monkeypatch.setattr(internode.module, "_group_rows", lambda: 1)
+    _call(backend)
+    looked_up = Mock(side_effect=AssertionError("looked up again"))
+    monkeypatch.setattr(internode.module, "_get_instance", looked_up)
+    _call(backend)
+    _call(backend, rows=1)
+    assert sum(len(op.calls) for op in internode.built) == 3
+
+
+def test_the_method_builds_its_backend_for_the_scheduler_budget(internode, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        internode.module,
+        "MegaInternodeFusedExperts",
+        lambda layer, **kwargs: seen.update(kwargs),
+    )
+    method = object.__new__(internode.moe.MegaInternodeMxfp4MoEMethod)
+    method.moe = SimpleNamespace(max_num_tokens=96)
+    method.hidden_size, method.intermediate_size = 64, 32
+    monkeypatch.setattr(method, "get_fused_moe_quant_config", lambda layer: None)
+    method.init_prepare_finalize(_weights())
+    assert seen == {"model_dim": 64, "inter_dim": 32, "max_tokens": 96}
+
+
+def test_eplb_moves_the_internode_weights_in_op_order(internode):
+    method = object.__new__(internode.moe.MegaInternodeMxfp4MoEMethod)
+    layer = _weights(
+        _mi_w1=torch.zeros(2, 6),
+        _mi_w1_scale=torch.zeros(2, 3),
+        _mi_w2=torch.zeros(2, 4),
+        _mi_w2_scale=torch.zeros(2, 2),
+        local_num_experts=2,
+    )
+    views = method.get_eplb_weight_views(layer)
+    expected = (layer._mi_w1, layer._mi_w1_scale, layer._mi_w2, layer._mi_w2_scale)
+    assert [v.data_ptr() for v in views] == [t.data_ptr() for t in expected]
+    assert [v.shape[1] for v in views] == [6, 3, 4, 2]
+
+
+@pytest.mark.parametrize("two_node", [False, True])
+def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
+    atom_modules, monkeypatch, two_node
+):
+    topk = importlib.import_module("atom.model_ops.topK")
+    spec = SimpleNamespace(quant_dtype="fp4", quant_type="1x32", is_dynamic=True)
+    config = SimpleNamespace(
+        moe_backend="mega" if two_node else "standard",
+        sequence_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=16, is_multinode_dp=True),
+        moe_ep_flatten_tp_across_dp=False,
+        moe_all2all_backend="none",
+        enable_expert_parallel=True,
+        quant_config=None,
+    )
+    monkeypatch.setattr(topk, "get_current_atom_config", lambda: config)
+    quant = SimpleNamespace(get_layer_quant_config=lambda *a, **k: spec)
+    fuses = topk.is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
+        quant, "model.layers.3.ffn.shared_experts", "model.layers.3.ffn.experts"
+    )
+    assert fuses is not two_node
+
+
+def test_mono_decode_gets_no_routed_expert_copies(internode):
+    method = object.__new__(internode.moe.MegaInternodeMxfp4MoEMethod)
+    with pytest.raises(NotImplementedError, match="no routed-expert copies"):
+        method.routed_expert_copies(_weights())

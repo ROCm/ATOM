@@ -244,6 +244,9 @@ class MegaInternodeFusedExperts:
         rounded_tokens = 1 << (max_tokens - 1).bit_length()
         self._prefill_mtpr = min(_PREFILL_MTPR, max(_DECODE_MTPRS[0], rounded_tokens))
         self._decode_mtprs = tuple(m for m in _DECODE_MTPRS if m < self._prefill_mtpr)
+        # (prefill, decode capacities), built on the first call: a layer's
+        # activation parameters reach this backend only through its calls.
+        self._instances = None
 
     def __call__(
         self,
@@ -287,20 +290,24 @@ class MegaInternodeFusedExperts:
         topk = int(topk_ids.shape[1])
         ids = topk_ids.to(torch.int32).contiguous()
         wts = topk_weights.to(torch.float32).contiguous()
-        build = {
-            "model_dim": self._model_dim,
-            "inter_dim": self._inter_dim,
-            "experts": global_num_experts,
-            "topk": topk,
-            "layer": layer,
-            "activation": act,
-            "swiglu_limit": limit,
-            "situ_beta": beta,
-            "situ_linear_beta": linear_beta,
-        }
-        # Same construction order on every rank (symmetric allocations).
-        inst_p = _get_instance(self._prefill_mtpr, **build)
-        inst_ds = [_get_instance(m, **build) for m in self._decode_mtprs]
+        if self._instances is None:
+            build = {
+                "model_dim": self._model_dim,
+                "inter_dim": self._inter_dim,
+                "experts": global_num_experts,
+                "topk": topk,
+                "layer": layer,
+                "activation": act,
+                "swiglu_limit": limit,
+                "situ_beta": beta,
+                "situ_linear_beta": linear_beta,
+            }
+            # Same construction order on every rank (symmetric allocations).
+            self._instances = (
+                _get_instance(self._prefill_mtpr, **build),
+                [_get_instance(m, **build) for m in self._decode_mtprs],
+            )
+        inst_p, inst_ds = self._instances
 
         group_rows = _group_rows()
         if rows > group_rows:
