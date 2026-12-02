@@ -1,10 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MoRI v2 MegaMoE glue, without a GPU or aiter: MegaMoE, aiter's recipe
 types, the cco communicators and triton_mega_moe are stand-ins, so what is
 checked is ATOM's side -- the Triton-experts branch, how layers share one
 MegaMoE, and the teardown order."""
 
 import enum
-import importlib.util
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -12,10 +14,9 @@ from typing import ClassVar
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import importable, stubbed_aiter
 
-_NO_TRITON = importlib.util.find_spec("triton") is None
-_FAKE_TRITON = ("triton", "triton.language") if _NO_TRITON else ()
+_FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
 with stubbed_aiter("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON):
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
 
