@@ -2396,20 +2396,18 @@ class CoreManager:
         if self._draining:
             raise RuntimeError(f"{self.label}: a drain is already active")
         self._draining = True
-        deadline = time.monotonic() + timeout
+        deadline, action = time.monotonic() + timeout, "close"  # then just ask
         try:
-            replies = self.broadcast_utility_command_sync(
-                DRAIN_CMD, timeout, action="close"
-            )
-            while not all(r["drained"] for r in replies):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"{self.label}: the running requests did not finish in time"
-                    )
-                time.sleep(0.05)
-                replies = self.broadcast_utility_command_sync(
-                    DRAIN_CMD, max(deadline - time.monotonic(), 0.01)
+            while not all(
+                r["drained"]
+                for r in self.broadcast_utility_command_sync(
+                    DRAIN_CMD, max(deadline - time.monotonic(), 0.01), action=action
                 )
+            ):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{self.label}: the running requests did not finish")
+                action = None
+                time.sleep(0.05)
             yield
         finally:
             self._draining = False
