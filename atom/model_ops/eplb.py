@@ -2629,6 +2629,45 @@ def record_eplb_expert_load(layer: Any, topk_physical: torch.Tensor) -> None:
 if _EPLB_HAS_TRITON:
 
     @triton.jit
+    def _eplb_map_ids(
+        lid,  # int64 logical ids; < 0 (pad) kept, >= num_logical: tail
+        row,  # the ids' row, for the forced-remote spread
+        mask,  # lanes to load for
+        dispatch_ptr,
+        l2p_ptr,
+        cnt_ptr,
+        num_logical,
+        id_delta,
+        R,
+        dp_size,
+        dp_rank,
+    ):
+        """Logical -> physical ids, as `eplb_map_logical_to_physical`."""
+        valid = (lid >= 0) & (lid < num_logical)
+        is_tail = lid >= num_logical
+        safe_lid = tl.where(valid, lid, 0)
+        # dispatch: this rank's local physical slot, or -1 => forced remote.
+        mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
+            tl.int64
+        )
+        # Forced-remote (mapped < 0): spread this rank's tokens across the
+        # expert's replicas at TOKEN granularity via a deterministic Knuth
+        # multiplicative hash of the row's index across the DP group --
+        # each DP rank routes its own rows, so its row r is r * dp_size +
+        # dp_rank (cudagraph-safe, no RNG/counter).
+        need_spread = valid & (mapped < 0)
+        cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
+        cnt = tl.maximum(cnt, 1)
+        token_idx = row.to(tl.int64) * dp_size + dp_rank
+        replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
+        remote = tl.load(
+            l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
+        ).to(tl.int64)
+        mapped = tl.where(need_spread, remote, mapped)
+        # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
+        return tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
+
+    @triton.jit
     def _eplb_route_kernel(
         ids_ptr,  # [rows, TOP_K]    logical routed ids (in dtype)
         w_ptr,  # [rows, TOP_K]      routed weights (NUM_SHARED only)
@@ -2674,29 +2713,19 @@ if _EPLB_HAS_TRITON:
             tl.store(out_w_ptr + offs, w, mask=mask)
         phys = lid
         if MAP:
-            valid = (lid >= 0) & (lid < num_logical)
-            is_tail = lid >= num_logical
-            safe_lid = tl.where(valid, lid, 0)
-            # dispatch: this rank's local physical slot, or -1 => forced remote.
-            mapped = tl.load(dispatch_ptr + safe_lid, mask=mask & valid, other=0).to(
-                tl.int64
+            phys = _eplb_map_ids(
+                lid,
+                row,
+                mask,
+                dispatch_ptr,
+                l2p_ptr,
+                cnt_ptr,
+                num_logical,
+                id_delta,
+                R,
+                dp_size,
+                dp_rank,
             )
-            # Forced-remote (mapped < 0): spread this rank's tokens across the
-            # expert's replicas at TOKEN granularity via a deterministic Knuth
-            # multiplicative hash of the row's index across the DP group --
-            # each DP rank routes its own rows, so its row r is r * dp_size +
-            # dp_rank (cudagraph-safe, no RNG/counter).
-            need_spread = valid & (mapped < 0)
-            cnt = tl.load(cnt_ptr + safe_lid, mask=mask & valid, other=1).to(tl.int64)
-            cnt = tl.maximum(cnt, 1)
-            token_idx = row.to(tl.int64) * dp_size + dp_rank
-            replica_idx = ((token_idx * 2654435769) & 0xFFFFFFFF) % cnt
-            remote = tl.load(
-                l2p_ptr + safe_lid * R + replica_idx, mask=mask & need_spread, other=0
-            ).to(tl.int64)
-            mapped = tl.where(need_spread, remote, mapped)
-            # valid -> mapped; tail -> lid + id_delta; invalid(<0) -> lid (keep)
-            phys = tl.where(valid, mapped, tl.where(is_tail, lid + id_delta, lid))
         tl.store(out_ids_ptr + offs, phys, mask=mask)
         if RECORD:
             # Histogram-aggregated: one atomic per distinct slot a block saw.

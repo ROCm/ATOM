@@ -28,11 +28,11 @@ that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
 )
 from atom.model_ops.deepseek_v41.router import router_supported
-from atom.model_ops.fused_moe.fused_route import FusedRoute
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.topK import mm_topk, topk_meta_rows
 from atom.model_ops.utils import atom_parameter
@@ -85,11 +85,13 @@ class MoE(V4MoE):
         )
 
         self.experts.custom_routing_function = self._topk
-        # `_topk` on a text-only step, in one launch with the placement.
+        # `_topk` on a text-only step (its bias and scaling factor), in one
+        # launch with the placement.
         self.experts.fused_route = FusedRoute.for_layer(
             self.experts,
+            self.gate.e_score_correction_bias,
+            self.routed_scaling_factor,
             applies=_text_only_step,
-            routed_scaling_factor=self.routed_scaling_factor,
         )
 
     def _topk(self, hidden_states, gating_output, topk, renormalize):

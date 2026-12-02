@@ -19,7 +19,7 @@ if not torch.cuda.is_available() or torch.version.hip is None:
 aiter = pytest.importorskip("aiter")
 
 from atom.model_ops import eplb
-from atom.model_ops.fused_moe import fused_route
+from atom.model_ops.deepseek_v41 import fused_route
 from atom.model_ops.fused_moe.shared_expert_dispatch import (
     remap_topk_to_dispatch,
 )
@@ -29,7 +29,7 @@ EXPERTS, TOP_K, EP, SCALE = 384, 6, 8, 1.5
 PER_RANK = EXPERTS // EP
 
 
-def _layer(rank, bias, num_shared):
+def _layer(rank, num_shared):
     layout = SimpleNamespace(
         num_routed=EXPERTS,
         num_routed_physical=EXPERTS,
@@ -37,10 +37,11 @@ def _layer(rank, bias, num_shared):
     )
     return SimpleNamespace(
         expert_layout=layout,
-        e_score_correction_bias=bias,
+        # The owner's bias routes (`FusedRoute(bias=...)`), not this one, which
+        # `--fake-eplb` zeroes.
+        e_score_correction_bias=torch.zeros(EXPERTS, device="cuda"),
         top_k=TOP_K,
         num_fused_shared_experts=num_shared,
-        routed_scaling_factor=SCALE,
         shared_dispatch_base=rank * (PER_RANK + 1) + PER_RANK,
         shared_expert_weight=1.0,
     )
@@ -70,14 +71,14 @@ def _tables(spread, record):
     )
 
 
-def _reference(layer, logits, num_valid, tables, dp):
+def _reference(layer, bias, logits, num_valid, tables, dp):
     ids = torch.empty(logits.shape[0], TOP_K, dtype=torch.int32, device="cuda")
     weights = torch.empty(logits.shape[0], TOP_K, dtype=torch.float32, device="cuda")
     aiter.topk_gating(
         weights,
         ids,
         logits,
-        layer.e_score_correction_bias,
+        bias,
         True,
         SCALE,
         score_func="sqrtsoftplus",
@@ -179,7 +180,7 @@ def test_routes_match_the_separate_launches(
     bias = (torch.randn(EXPERTS, device="cuda") * 0.05).float()
     if ties == "lane":
         bias = bias[:64].repeat(EXPERTS // 64)
-    layer = _layer(rank, bias, num_shared)
+    layer = _layer(rank, num_shared)
     num_valid = (
         torch.tensor([rows - pad], dtype=torch.int32, device="cuda") if pad else None
     )
@@ -191,8 +192,8 @@ def test_routes_match_the_separate_launches(
         forward_context, "pass_scheduled_tokens_gpu", lambda _rows: num_valid
     )
 
-    w_ref, id_ref, load_ref = _reference(layer, logits, num_valid, tables, dp)
-    w, ids = fused_route.FusedRoute(layer)(logits)
+    w_ref, id_ref, load_ref = _reference(layer, bias, logits, num_valid, tables, dp)
+    w, ids = fused_route.FusedRoute(layer, bias, SCALE)(logits)
     torch.cuda.synchronize()
 
     assert ids.shape == (rows, TOP_K + num_shared)
@@ -203,7 +204,7 @@ def test_routes_match_the_separate_launches(
 
 
 def test_wider_steps_keep_the_separate_launches():
-    layer = _layer(0, torch.zeros(EXPERTS, device="cuda"), 0)
-    route = fused_route.FusedRoute(layer)
+    layer = _layer(0, 0)
+    route = fused_route.FusedRoute(layer, torch.zeros(EXPERTS, device="cuda"), SCALE)
     assert route.runs(torch.zeros(fused_route.MAX_ROWS, EXPERTS, device="cuda"))
     assert route(torch.zeros(fused_route.MAX_ROWS + 1, EXPERTS, device="cuda")) is None

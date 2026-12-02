@@ -62,7 +62,6 @@ from atom.model_ops.fused_moe.expert_layout import (
     zero_pad_tail,
     zero_unpacked_expert_padding,
 )
-from atom.model_ops.fused_moe.fused_route import FusedRoute
 from atom.model_ops.fused_moe.modular_kernel import (
     FusedMoEModularKernel,
     FusedMoEPrepareAndFinalize,
@@ -3759,9 +3758,12 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
-    # Set by a model whose routing `FusedRoute` implements: the placed routes
-    # in one launch where no gather comes between routing and placement.
-    fused_route: FusedRoute | None = None
+    # Set by a model that routes and places a step in one launch (V4.1's
+    # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
+    # does not take. Used where no gather comes between routing and placement.
+    fused_route: (
+        Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None
+    ) = None
 
     def __init__(
         self,
