@@ -462,26 +462,26 @@ def _host_sparse_kv_indptr(builder, attn_metadata, prefix):
 
 
 def _sparse_prefill_q_plan(
-    builder, attn_metadata, host_indptr, num_heads, last_page_lens, work
+    builder, attn_metadata, prefix, num_heads, last_page_lens, work
 ) -> None:
     """A "q" (rank-local keys) sparse prefill plan over
-    ``attn_metadata.sparse_kv_indptr``, whose host copy is ``host_indptr``
-    (None: unknown). Under DCP, where aiter's plan would be one whole-row work
-    item a query row, dealt out evenly over the workgroups (page size 1, every
-    row within the split granularity, enough rows to fill every workgroup), it
-    is written here on the device from the indptr instead (8.5 us against
+    ``attn_metadata.sparse_kv_indptr``. Under DCP, where aiter's plan would be
+    one whole-row work item a query row, dealt out evenly over the workgroups
+    (page size 1, every row within the split granularity, enough rows to fill
+    every workgroup) and the indptr was uploaded from the host, it is written
+    here on the device from the indptr instead (8.5 us against
     aiter's 2.7 ms for a 16K-row step on MI355X). The first such plan in a
     process is checked against aiter's, and aiter plans from then on if they
     differ."""
     rows_per_cu = None
     if (
-        host_indptr is not None
-        and builder.dcp_world_size > 1
+        builder.dcp_world_size > 1
         and builder.block_size == 1
         and getattr(builder, "_whole_row_plan_ok", True)
+        and (host := _host_sparse_kv_indptr(builder, attn_metadata, prefix)) is not None
     ):
         rows_per_cu = whole_row_plan_rows_per_cu(
-            host_indptr,
+            host,
             builder._sparse_prefill_kv_granularity,
             work["work_indptr"].numel() - 1,
         )
@@ -2490,7 +2490,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             _sparse_prefill_q_plan(
                 self,
                 attn_metadata,
-                _host_sparse_kv_indptr(self, attn_metadata, prefix),
+                prefix,
                 num_heads,
                 last_page_lens,
                 work,
