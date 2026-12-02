@@ -14,6 +14,12 @@ resumes whatever the body did.
   scheduler does not start yet, so aborts, shutdown, metrics and the DP load accounting see it as one. Under data
   parallelism the engines keep stepping together (an engine with nothing to run takes dummy forwards while a peer still
   finishes), so no group-wide state is needed.
+- With a KV connector (P/D, offload): a request whose remote-KV receive is **in flight** is already admitted (its
+  blocks are allocated and the transfer writes into them), so the wait lets the receive land (`is_drained` is false
+  until it does) and the pause returns only then; a request whose receive has landed (or failed) has produced no token
+  and is held like any other: no path starts it (neither the admission pass nor the mixed-decode promotion) until the
+  resume. The dedicated P/D prefill and decode instances (`PrefillEngineCore`, `DecodeEngineCore`) refuse `"wait"`
+  but accept `"keep"` and its resume (their schedulers have no admission to close or reopen).
 - A resume carries the pause id and reopens only the pause it belongs to: an engine held by another
   caller refuses it. A pause that an engine refuses (held already by another caller, in either mode;
   weights offloaded or a weight sync in progress; a P/D prefill or decode instance and

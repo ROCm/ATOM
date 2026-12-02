@@ -562,10 +562,6 @@ class EngineCore:
             self._generation_paused = True
         self._pause_id = pause_id if held_by is None else held_by
 
-    def _pause_wait_refusal(self) -> str | None:
-        """Why this engine class cannot pause with mode="wait" (None: it can)."""
-        return None
-
     def _check_pause_owner(self, pause_id: str | None) -> str | None:
         """The id of the pause that holds the engine (None: none does); raises when
         *pause_id* is another caller's."""

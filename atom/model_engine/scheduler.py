@@ -1622,6 +1622,7 @@ class Scheduler:
                 seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or str(seq.id) not in ready
                 or len(self.running) >= self.max_num_seqs
+                or self._held_back(seq)  # a wait pause: it starts after the resume
             ):
                 self.waiting.append(seq)
                 continue
@@ -2097,11 +2098,15 @@ class Scheduler:
 
     def _held_back(self, seq: Sequence) -> bool:
         """Whether ``seq`` waits for ``open_admission``: it has produced no token (an
-        aborted one is reclaimed as always)."""
+        aborted one is reclaimed as always). A remote-KV receive in flight is not held
+        back: it is already admitted (its blocks are allocated and the transfer writes
+        into them), so the wait lets it land; once it has landed it is held back like the
+        rest and starts after the resume."""
         return (
             self._admission_closed
             and seq.status != SequenceStatus.ABORTED
             and seq.num_tokens == seq.num_prompt_tokens
+            and not self._still_loading(seq)
         )
 
     def _has_waiting_work(self) -> bool:
@@ -6809,6 +6814,12 @@ class PrefillScheduler:
 
     def is_finished(self) -> bool:
         return not self.waiting and not self.running
+
+    def close_admission(self) -> None:
+        """Nothing to close: a prefill instance refuses ``pause_generation(mode="wait")``."""
+
+    def open_admission(self) -> None:
+        """Nothing to reopen; ``resume_generation`` of a ``keep`` pause calls it on every scheduler."""
 
     def has_requests(self) -> bool:
         return bool(self.waiting) or bool(self.running)

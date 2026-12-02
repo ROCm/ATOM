@@ -323,6 +323,22 @@ def test_pause_returns_the_id_and_resume_ends_only_that_pause():
     assert engine.resume_generation("stale") is False
 
 
+def test_a_failed_resume_leaves_the_pause_in_force_so_it_can_be_retried():
+    sent = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine._pause_id = None
+    engine.core_mgr = _manager(sent, fail=(RESUME_GENERATION_CMD,))
+    held = engine.pause_generation()
+
+    with pytest.raises(RuntimeError, match="another caller holds it"):
+        engine.resume_generation()
+    assert engine._pause_id == held, "the engines are still held: the id must survive"
+
+    engine.core_mgr = _manager(sent)  # the engines answer now
+    assert engine.resume_generation() is True
+    assert engine._pause_id is None and sent[-1][1]["pause_id"] == held
+
+
 # ── mode="wait": admission closes, what has started finishes ──────────────────
 
 

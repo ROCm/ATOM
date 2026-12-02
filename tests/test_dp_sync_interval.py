@@ -51,13 +51,12 @@ class _Group:
         return [max(column) for column in zip(*(x[2] for x in entries))]
 
 
-def _loop_methods(scope):
+def _class_methods(scope, class_name, names):
     cls = next(
         node
         for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
     methods = [
         node
         for node in cls.body
@@ -69,8 +68,32 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
+def _loop_methods(scope):
+    return _class_methods(
+        scope,
+        "DPEngineCoreProc",
+        {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"},
+    )
+
+
+def _pause_methods(scope):
+    """The repository's own pause / resume of ``EngineCore``: what a pause command runs."""
+    return _class_methods(
+        scope,
+        "EngineCore",
+        {
+            "pause_generation",
+            "resume_generation",
+            "is_drained",
+            "_check_pause_owner",
+            "_pause_wait_refusal",
+        },
+    )
+
+
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
-    """A command enters on its specified round and is consumed on a sync round."""
+    """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
+    attribute of the engine, a callable is run with the engine (a command that reaches the real handlers)."""
     group = _Group(len(intervals))
     engines, failures = [], []
     commands = commands or {}
@@ -87,6 +110,8 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
+            _pause_id=None,
+            admission=[],
             label=f"rank-{rank}",
             dp_group=group,
             utility_queue=None,
@@ -127,8 +152,11 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
         }
-        for name, method in _loop_methods(scope).items():
+        for name, method in {**_loop_methods(scope), **_pause_methods(scope)}.items():
             setattr(engine, name, method.__get__(engine))
+        engine._is_engine_held = lambda e=engine: bool(
+            e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
+        )
 
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
@@ -136,8 +164,11 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             return e.tick >= shutdown_at
 
         def process_queue(_queue, _engine, e=engine):
-            for attr, value in e.pending:
-                setattr(e, attr, value)
+            for command in e.pending:
+                if callable(command):
+                    command(e)
+                else:
+                    setattr(e, *command)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -166,6 +197,8 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
+            close_admission=lambda e=engine: e.admission.append("close"),
+            open_admission=lambda e=engine: e.admission.append("open"),
             engine_stats=SimpleNamespace(
                 note_busy=lambda now: None,
                 note_idle=lambda now: None,
@@ -304,12 +337,14 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
 def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
     interval,
 ):
-    """``pause_generation(mode="wait")`` closes the scheduler's admission and flips no hold, so the loop
-    is the one it always was: a rank that drained early (its ``is_finished`` is what the manager's
-    ``is_drained`` poll reads) takes dummy steps while a peer still finishes, and every rank steps in
-    lockstep until the last one is done."""
+    """A ``pause_generation(mode="wait")`` that reaches every rank through the loop's command gate (the
+    repository's own ``pause_generation`` / ``resume_generation`` run on each rank) closes the scheduler's
+    admission and flips no hold, so the loop is the one it always was: a rank that drained early (its
+    ``is_finished`` is what the manager's ``is_drained`` poll reads) takes dummy steps while a peer still
+    finishes, every rank steps in lockstep until the last one is done, and the resume reopens admission."""
     busy_until = (10, 3, 0, 0)
     drained_at = {}
+    probes = {}
 
     def work(rank, tick):
         busy = tick < busy_until[rank]
@@ -317,9 +352,28 @@ def test_a_wait_pause_needs_no_group_state_uneven_ranks_drain_apart_and_stay_pai
             drained_at.setdefault(rank, tick)
         return busy
 
-    engines, failures = _run([interval] * 4, work)
+    def pause(e):
+        e.pause_generation(0.0, "wait", "p1")
+        probes[e.rank] = (e.tick, e.is_drained())
+
+    def resume(e):
+        e.resume_generation("p1")
+
+    commands = {}
+    for rank in range(4):
+        commands[rank, 1] = pause
+        commands[rank, 12] = resume
+    engines, failures = _run([interval] * 4, work, commands)
 
     assert not failures
+    assert all(e.admission == ["close", "open"] for e in engines), "paused, then resumed"
+    assert all(
+        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
+    ), "both commands went through the gate"
+    assert all(e._pause_id is None for e in engines)
+    assert all(
+        drained == (tick >= busy_until[rank]) for rank, (tick, drained) in probes.items()
+    ), probes
     assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
     steps = [
         [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
