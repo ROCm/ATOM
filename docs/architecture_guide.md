@@ -305,7 +305,9 @@ which has them with the weight updater; the default runner has none, so a
 deployment that only wants to sleep and wake sets `enable_sleep_mode`:
 `Config` then selects `SleepModelRunner` (the base `ModelRunner` plus the mixin),
 and `AsyncLLMEngine` injects nothing. That runner has no `update_weights`, so
-V4.1's mono decode (which refuses runners that take weight updates) stays on.
+V4.1's mono decode (which refuses runners that take weight updates) stays on. Having no weight
+sync, it cannot sleep the weights: `sleep(level=2)` is refused there (released weights come back as
+empty placeholders that only a weight sync fills).
 
 An RDMA stream is decided by the runners. Each waits for every broadcast for
 at most its weight group's ``timeout_s``, and the group is built to abort its

@@ -818,9 +818,9 @@ class EngineArgs:
             "--enable-sleep-mode",
             action="store_true",
             help="Run the serving model runner with memory release / resume, so "
-            "AsyncLLMEngine.sleep() / wake_up() work on it (release the KV pool, "
-            "and with level 2 the weights, and bring them back). Unlike the RL "
-            "runner AsyncLLMEngine uses by default, it takes no weight sync and "
+            "AsyncLLMEngine.sleep(level=1) / wake_up() work on it (release the KV pool "
+            "and bring it back). Unlike the RL runner AsyncLLMEngine uses by default, "
+            "it takes no weight sync, so it cannot sleep the weights (level 2), and it "
             "leaves V4.1 mono decode on. Not with RapidServe or weight sync.",
         )
         parser.add_argument(

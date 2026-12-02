@@ -132,7 +132,15 @@ class AsyncLLMEngine(LLMEngine):
 
         Args:
             level: 1 = release KV cache only, 2 = release KV cache + weights
+                (not with ``enable_sleep_mode``: released weights come back as empty
+                placeholders that only a weight sync fills, and that runner has none)
         """
+        if level >= 2 and self.config.enable_sleep_mode:
+            raise ValueError(
+                "sleep(level=2) discards the weights and only a weight sync brings "
+                "them back; enable_sleep_mode has no weight sync. Use level 1 (the KV "
+                "pool), or the RL runner (no enable_sleep_mode)"
+            )
         logger.info(f"AsyncLLMEngine sleep: level={level}")
 
         if level >= 1:

@@ -124,3 +124,32 @@ class TestRunner:
         sleep = _takes_weight_updates(SimpleNamespace(runner_qualname=SLEEP))
         rl = _takes_weight_updates(SimpleNamespace(runner_qualname=RLHF))
         assert sleep is False and rl is True
+
+
+def test_sleep_level_2_is_refused_with_the_flag_before_anything_is_sent():
+    sent = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine.config = SimpleNamespace(enable_sleep_mode=True)
+    engine.core_mgr = SimpleNamespace(
+        broadcast_utility_command_sync=lambda cmd, **kw: sent.append(cmd)
+    )
+
+    with pytest.raises(ValueError, match="weight sync"):
+        engine.sleep(level=2)
+
+    assert sent == [], "nothing was released"
+    engine.sleep(level=1)
+    assert sent == ["clear_kv_cache", "release_memory"]
+
+
+def test_sleep_level_2_still_releases_the_weights_on_the_rl_runner():
+    sent = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine.config = SimpleNamespace(enable_sleep_mode=False)
+    engine.core_mgr = SimpleNamespace(
+        broadcast_utility_command_sync=lambda cmd, **kw: sent.append((cmd, kw))
+    )
+
+    engine.sleep(level=2)
+
+    assert sent[-1] == ("release_memory", {"tags": ["weights"]})
