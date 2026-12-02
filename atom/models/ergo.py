@@ -191,9 +191,6 @@ class ErgoAttention(nn.Module):
             rotary_emb=None if self.is_global else rotary_emb,
             prefix=f"{prefix}.attn",
             config=atom_config,
-            # A query sees itself and the sliding_window - 1 keys before it,
-            # in the prefill as in the decode kernels.
-            prefill_window_left=None if self.is_global else config.sliding_window - 1,
         )
 
     def _load_wqkv(self, param: nn.Parameter, loaded_weight: torch.Tensor):
