@@ -1116,6 +1116,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # speculative decoding, k and the steps, drafts and accepted drafts it went
     # through. Off when empty (the default).
     "ATOM_REQUEST_LOG": lambda: os.getenv("ATOM_REQUEST_LOG", ""),
+    # Tokens of context a paged DSpark draft block attends: the newest W
+    # (including the block's own rows), 0 (default) = the whole context.
+    "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
+        os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
+    ),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
