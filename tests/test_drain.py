@@ -179,7 +179,10 @@ def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
 
     reply = _command(engine, action="close")
 
-    assert "cannot drain: the engine is held" in reply["error"] and not engine.scheduler._admission_closed
+    assert (
+        "cannot drain: the engine is held" in reply["error"]
+        and not engine.scheduler._admission_closed
+    )
 
 
 @pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
