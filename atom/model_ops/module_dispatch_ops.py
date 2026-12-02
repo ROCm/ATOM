@@ -21,6 +21,7 @@ the methods listed in each op's docstring.
 Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
   - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
+  - torch.ops.aiter.k3_k2dp_front / k3_k2dp_norm_up — K3 MoE latent projections (K2-DP)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
 """
 
@@ -167,6 +168,69 @@ direct_register_custom_op(
     op_func=maybe_dual_stream_split_forward,
     mutates_args=(),
     fake_impl=_maybe_dual_stream_split_forward_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# ---------------------------------------------------------------------------
+# K3 K2-DP: the MoE block's router + latent down-projection, and its routed
+# norm + latent up-projection, each one opaque op, so the block's traced path
+# (`split_moe_forward`, single stream) reaches them as its eager one does.
+# ---------------------------------------------------------------------------
+#
+# Caller contract (the K3 MoE block looked up by `layer_name`):
+#   - `k2_dp_front(hidden_states) -> (router_logits, routed_input)` and
+#     `k2_dp_norm_up(routed_output) -> Tensor`: the K2-DP launches where they
+#     serve the call, else the production modules, so the op always answers;
+#   - `num_experts`, `moe_hidden_size` and `hidden_dim` for the fake shapes.
+
+
+def _moe_block(layer_name: str):
+    return get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+
+
+def k3_k2dp_front(
+    hidden_states: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _moe_block(layer_name).k2_dp_front(hidden_states)
+
+
+def _k3_k2dp_front_fake(
+    hidden_states: torch.Tensor, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    block = _moe_block(layer_name)
+    rows = hidden_states.shape[0]
+    return (
+        hidden_states.new_empty(rows, block.num_experts),
+        hidden_states.new_empty(rows, block.moe_hidden_size),
+    )
+
+
+direct_register_custom_op(
+    op_name="k3_k2dp_front",
+    op_func=k3_k2dp_front,
+    mutates_args=(),
+    fake_impl=_k3_k2dp_front_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def k3_k2dp_norm_up(routed_output: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return _moe_block(layer_name).k2_dp_norm_up(routed_output)
+
+
+def _k3_k2dp_norm_up_fake(routed_output: torch.Tensor, layer_name: str) -> torch.Tensor:
+    block = _moe_block(layer_name)
+    return routed_output.new_empty(routed_output.shape[0], block.hidden_dim)
+
+
+direct_register_custom_op(
+    op_name="k3_k2dp_norm_up",
+    op_func=k3_k2dp_norm_up,
+    mutates_args=(),
+    fake_impl=_k3_k2dp_norm_up_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
