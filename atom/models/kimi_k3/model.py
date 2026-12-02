@@ -688,6 +688,10 @@ class KimiSparseMoeBlock(nn.Module):
         normed = self.routed_expert_norm(routed_output)
         if k2_dp.serves_up(normed):
             return k2_dp.up(normed)
+        if isinstance(normed, tuple):
+            # a quant-folding norm (K2-DP binds none): as the production path
+            normed, normed_scale = normed
+            return self.routed_expert_up_proj(normed, x_scale=normed_scale)
         return self.routed_expert_up_proj(normed)
 
     def _apply_routed_norm_and_up_proj(
