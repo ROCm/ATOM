@@ -278,6 +278,7 @@ def assert_same(child, inproc):
 
 
 def write_done(pp_rank, success, landed_slots):
+    # Every failure here fails before posting a write.
     return {
         "request_id": 21,
         "pp_rank": pp_rank,
@@ -286,6 +287,7 @@ def write_done(pp_rank, success, landed_slots):
         "success": success,
         "landed_slots": landed_slots,
         "prefill_handoff": None,
+        "started_writes": success,
     }
 
 
