@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 from atom.model_engine.capabilities import EngineCapabilities, WorkerCapabilities
 from atom.model_engine.collective_rpc import RpcResult
@@ -106,20 +106,15 @@ class AsyncLLMEngine(LLMEngine):
         return EngineCapabilities.from_workers(config=self.config, workers=workers)
 
     @contextmanager
-    def weight_sync_session(self, drain_timeout: float | None = None):
+    def weight_sync_session(self):
         """Own one atomic bucketed reload and discard it if its sender fails.
 
         The engine managers fence generation while applying the buckets. The
         final bucket commits the new weights; any exception between buckets
         explicitly discards rank-local scratch so a later reload cannot inherit
-        part of this one. With *drain_timeout* the running requests first finish on
-        the old weights (instead of being preempted) and new ones wait until the
-        session ends (``CoreManager.drained``).
+        part of this one.
         """
-        with ExitStack() as stack:
-            if drain_timeout is not None:
-                stack.enter_context(self.core_mgr.drained(drain_timeout))
-            stack.enter_context(self.core_mgr.weight_sync_session())
+        with self.core_mgr.weight_sync_session():
             try:
                 yield
             except BaseException as exc:

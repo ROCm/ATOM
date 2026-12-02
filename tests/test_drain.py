@@ -10,8 +10,6 @@ manager whose engines answer from a script.
 
 import queue
 import threading
-from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 from aiter_stub import stubbed_aiter
@@ -31,7 +29,6 @@ from atom.model_engine.scheduler import (
     Scheduler,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
-from atom.rollout.async_engine import AsyncLLMEngine
 from atom.sampling_params import SamplingParams
 
 
@@ -353,46 +350,3 @@ def test_a_concurrent_drain_from_another_thread_is_refused():
         thread.join(5)
 
     assert outcome == ["mgr: a drain is already active"]
-
-
-# ── weight_sync_session(drain_timeout=...) ────────────────────────────────────────
-
-
-def test_a_weight_sync_session_can_drain_first(monkeypatch):
-    events = []
-
-    @contextmanager
-    def drained(timeout):
-        events.append(("drain", timeout))
-        try:
-            yield
-        finally:
-            events.append(("reopen",))
-
-    @contextmanager
-    def weight_sync_session():
-        events.append(("sync",))
-        yield
-
-    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
-    engine.core_mgr = SimpleNamespace(
-        drained=drained, weight_sync_session=weight_sync_session
-    )
-    monkeypatch.setattr(
-        "atom.rollout.async_engine._abort_weight_sync",
-        lambda *a, **k: events.append(("abort",)),
-    )
-
-    with engine.weight_sync_session(drain_timeout=30.0):
-        events.append(("buckets",))
-    assert events == [("drain", 30.0), ("sync",), ("buckets",), ("reopen",)]
-
-    events.clear()
-    with engine.weight_sync_session():
-        pass
-    assert events == [("sync",)]
-
-    events.clear()
-    with pytest.raises(KeyError), engine.weight_sync_session(drain_timeout=5.0):
-        raise KeyError("sender failed")
-    assert events == [("drain", 5.0), ("sync",), ("abort",), ("reopen",)]
