@@ -913,8 +913,9 @@ class MiniMaxM3MoE(nn.Module):
         if self._front_fusion:
             return self.experts.forward_fused_router(hidden_states, self.gate.weight)
         router_logits = self.gate(hidden_states)
-        # ROUTED_FIRST without the fused router (EP MegaMoE): the shared MLP forks after the gate
-        # GEMM, so a captured graph keeps the routed chain and the combine on the parent's stream
+        # ROUTED_FIRST without the fused router (e.g. EP MegaMoE): the shared MLP is launched
+        # after the gate GEMM (same fork point), so a captured graph keeps the routed chain on
+        # the parent's stream
         _run_after_router_hook()
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
 

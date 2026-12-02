@@ -249,8 +249,9 @@ _AFTER_ROUTER_TLS = threading.local()
 @contextlib.contextmanager
 def moe_after_router_hook(fn: Callable[[], None]):
     """Run ``fn`` once, right after the routed MoE's router launch inside the
-    block (``forward_impl_fused_router``; eager callers only, e.g. the
-    dual-stream op). A caller that sees ``fn`` not run must run it itself."""
+    block (``forward_impl_fused_router``, or MiniMax-M3's gate GEMM when the
+    fused router is not used; eager callers only, e.g. the dual-stream op).
+    A caller that sees ``fn`` not run must run it itself."""
     prev = getattr(_AFTER_ROUTER_TLS, "fn", None)
     _AFTER_ROUTER_TLS.fn = fn
     try:
