@@ -79,6 +79,8 @@ class DSparkProposer(Drafter):
     #: The block pass with the greedy head, declared beside ``block`` only
     #: when lossless sampling arms without DP; see `_declare_draft_graphs`.
     block_greedy: DraftGraph | None = None
+    # The block builds its own attention metadata (`_build_paged_block_metadata`).
+    reads_dense_decode_metadata = False
 
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
@@ -237,9 +239,9 @@ class DSparkProposer(Drafter):
         anchor_positions.zero_()
         stage = None
         if self._fused_block(fc):
-            # Serving stages the anchors in the metadata kernel itself
-            # (`propose`), a variant of its own: warm THAT one, with the
-            # dtypes serving hands over (int32 token ids and anchor rows, int64
+            # The fused route always stages the anchors in the metadata kernel
+            # (`propose` does): stage them here the same way, with the dtypes
+            # serving hands over (int32 token ids and anchor rows, int64
             # positions), so a served step compiles nothing. Token 0 at row 0
             # of zero positions stages the same anchors at 0.
             ids = torch.zeros(running_bs, dtype=torch.int32, device=self.device)
@@ -1052,7 +1054,7 @@ class DSparkProposer(Drafter):
         fused = self._fused_block(forward_context)
         # Warmup and serving both stage the anchors in the fused launch, into
         # the same buffers the capture reads.
-        assert fused or stage is None, "anchors staged only by the fused route"
+        assert fused == (stage is not None), "the fused route always stages"
         if fused:
             # Everything below for a non-MLA block, in one launch (MiniMax-M3.1).
             published, self._alloc_published = self._alloc_published, 0

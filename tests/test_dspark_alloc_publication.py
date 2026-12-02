@@ -115,13 +115,23 @@ def _step(m, runner, group, tables):
     return group.counts[group.indices["draft_alloc_pages"]]
 
 
+STAGE = (
+    torch.zeros(MAX_BS, dtype=torch.int32),  # next token ids
+    torch.zeros(1, dtype=torch.int64),  # the step's positions
+    torch.zeros(MAX_BS, dtype=torch.int32),  # each anchor's row in them
+    torch.zeros(MAX_BS, dtype=torch.int32),  # the anchor ids out
+)
+
+
 def _propose(p, scheduled_bs, running_bs):
+    """The fused route, which always stages its anchors (`propose`)."""
     p._build_paged_block_metadata(
         SimpleNamespace(),
         SimpleNamespace(),
         torch.zeros(running_bs, dtype=torch.int64),
         scheduled_bs=scheduled_bs,
         max_seqlen_k=1 + T,
+        stage=STAGE,
     )
 
 
@@ -137,7 +147,7 @@ def test_published_pages_reach_the_fused_kernel_only_for_the_step_they_match(m):
     assert _step(m, runner, group, [[1] * 7, [2] * 5, [3] * 2]) == 3
     _propose(p, scheduled_bs=3, running_bs=4)
     pages, sched, stage = received[-1]
-    assert isinstance(pages, torch.Tensor) and sched == 3 and stage is None
+    assert isinstance(pages, torch.Tensor) and sched == 3 and stage is STAGE
     assert pages.data_ptr() == fv["draft_alloc_pages"].gpu.data_ptr()
     assert pages.shape == (4,)
     assert fv["draft_alloc_pages"].np[:3].tolist() == [7, 5, 2]

@@ -31,7 +31,8 @@ and per-token fp8 cache format.
 The block attention is ``B * T`` independent q_len=1 paged decode rows --
 non-causal by construction -- over each request's ``[context | block]``,
 through the per-row ASM / Gluon decode the target's sparse layers run and a
-page-16 table ``prepare_paged_block`` builds outside the graph; the block's own K/V
+page-16 table built outside the graph (``build_block_metadata``, one launch, with
+a sliding window; ``prepare_paged_block`` without one); the block's own K/V
 are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
 captured like the other drafts. The per-row decode takes one KV head a row: a
@@ -184,14 +185,14 @@ def _window_rows(
     ],
 )
 def _block_meta_kernel(
-    anchor_ptr,  # [running_bs] int64, each row's anchor position; STAGE: written
+    anchor_ptr,  # [running_bs] int64 out: each row's anchor position
     bt_ptr,  # [running_bs, W] int32 page-128 ids, row stride bt_stride
     bt_stride,
     alloc_ptr,  # [running_bs] int32, pages each row holds (pad rows: read as 1)
-    next_ids_ptr,  # STAGE: [scheduled_bs] each row's verified anchor token
-    positions_ptr,  # STAGE: the target step's positions
-    rows_ptr,  # STAGE: [scheduled_bs] each anchor's row in them
-    ids_out_ptr,  # STAGE: [running_bs] the block's anchor ids (0 on pad rows)
+    next_ids_ptr,  # [scheduled_bs] each row's verified anchor token
+    positions_ptr,  # the target step's positions
+    rows_ptr,  # [scheduled_bs] each anchor's row in them
+    ids_out_ptr,  # [running_bs] out: the block's anchor ids (0 on pad rows)
     vocab_max,
     pos_ptr,  # [running_bs, T] int64 out: the block's positions
     slot_ptr,  # [running_bs, T] int64 out: its KV slots, -1 dropped
@@ -210,7 +211,6 @@ def _block_meta_kernel(
     SUB: tl.constexpr,  # page-16 pages per page-128 entry (PAGES_PER_SPARSE_BLOCK)
     PAGE: tl.constexpr,  # tokens per page-16 page (ASM_PAGE_SIZE)
     H: tl.constexpr,  # KV heads on the rank: H rows per block position
-    STAGE: tl.constexpr,
 ):
     """One request row of the block's metadata, everything the generic torch
     path (``DSparkProposer._build_paged_block_metadata`` + ``prepare_paged_block``)
@@ -222,24 +222,20 @@ def _block_meta_kernel(
     count, so the read is the same. With ``H`` KV heads on the rank each block
     position is ``H`` rows, position-major, over the cache view that folds the
     KV head into the page (page = phys16 * H + head), as `prepare_paged_block`
-    builds them. ``STAGE``: also stages the row's anchor id
-    and position (``stage_anchor_row``, as ``_stage_anchors_kernel``) before
-    using them."""
+    builds them. It first stages the row's anchor id and position
+    (``stage_anchor_row``, as ``_stage_anchors_kernel``), then uses them."""
     i = tl.program_id(0)
     real = i < scheduled_bs
-    if STAGE:
-        anchor = stage_anchor_row(
-            ids_out_ptr,
-            anchor_ptr,
-            next_ids_ptr,
-            positions_ptr,
-            rows_ptr,
-            i,
-            real,
-            vocab_max,
-        ).to(tl.int64)
-    else:
-        anchor = tl.load(anchor_ptr + i)
+    anchor = stage_anchor_row(
+        ids_out_ptr,
+        anchor_ptr,
+        next_ids_ptr,
+        positions_ptr,
+        rows_ptr,
+        i,
+        real,
+        vocab_max,
+    ).to(tl.int64)
     # `real` selects but does not suppress the load, so a padded program
     # (i >= scheduled_bs) must not read past a device `allocated_pages` that
     # only holds the scheduled rows: mask the load and fall back to 1 page,
@@ -553,7 +549,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     reference embeds with the target's table as is.
     """
 
-    # Per-row MHA decode; its tables are built in `prepare_paged_block`.
+    # Per-row MHA decode; its tables are built in `build_block_metadata` (with
+    # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
 
     weights_mapping: ClassVar[dict[str, str]] = {
@@ -621,10 +618,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             if getattr(config, "enable_confidence_head", False)
             else None
         )
-        # Only a confidence-scheduled verify reads the head (the proposer drops
-        # it otherwise), so the block skips its GEMM.
-        self.emit_confidence = self.confidence_head is not None and bool(
-            atom_config.dspark.confidence_schedule
+        self.emit_confidence = self.emits_confidence(
+            self.confidence_head, atom_config.dspark
         )
 
         # Bound by share_with_target(); the checkpoint ships neither.
@@ -862,15 +857,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         scheduled_bs: int,
         entry_tokens: int,
         pad_ctx_len: int,
-        stage=None,  # (next_token_ids, positions, rows, ids_out): stage the anchors too
+        stage,  # (next_token_ids, positions, rows, ids_out): the anchors to stage
     ) -> None:
         """The block's metadata in one launch (`_block_meta_kernel`): what the
         proposer's generic path and `prepare_paged_block` build, with compact
         window tables. Buffers are allocated at ``max_num_seqs`` on the first
         call (the warmup, ahead of any capture) and only sliced after.
         ``allocated_pages`` as a device tensor (published with the step's
-        inputs) skips the host-to-device copy; ``stage`` writes the anchor ids
-        and positions in the same launch."""
+        inputs) skips the host-to-device copy. ``stage`` is where the anchor ids
+        and positions come from: the launch writes them into ``stage[3]`` and
+        ``anchor_positions`` (every caller, warmup included, stages)."""
         running_bs, T = block_positions.shape
         W = block_tables.shape[1]
         pw = triton.cdiv(self.sliding_window + T + ASM_PAGE_SIZE, ASM_PAGE_SIZE) + 1
@@ -896,10 +892,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         assert rows <= self._meta_rows_bt.shape[0], (running_bs, T)
         rows_bt = self._meta_rows_bt[:rows]
         rows_len = self._meta_rows_len[:rows]
-        if stage is None:
-            next_ids = positions = anchor_rows = ids_out = anchor_positions
-        else:
-            next_ids, positions, anchor_rows, ids_out = stage
+        next_ids, positions, anchor_rows, ids_out = stage
         _block_meta_kernel[(running_bs,)](
             anchor_positions, block_tables, block_tables.stride(0), alloc,
             next_ids, positions, anchor_rows, ids_out, int(self.vocab_size) - 1,
@@ -908,11 +901,19 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             T=T, TP=triton.next_power_of_2(T), ENTRY=entry_tokens,
             WINDOW=self.sliding_window, PW=pw, PWP=triton.next_power_of_2(pw),
             PAD_CTX=pad_ctx_len, SUB=PAGES_PER_SPARSE_BLOCK, PAGE=ASM_PAGE_SIZE,
-            H=self.kv_heads_per_rank, STAGE=stage is not None,
+            H=self.kv_heads_per_rank,
             num_warps=4,  # [T, PW] tiles of one request row; more warps only idle
         )  # fmt: skip
         attn_metadata.dspark_bt16_rows = rows_bt
         attn_metadata.dspark_ctx_rows = rows_len
+
+    @staticmethod
+    def emits_confidence(confidence_head, dspark_config) -> bool:
+        """Whether the block computes the confidence head: only a
+        confidence-scheduled verify reads it (the proposer drops it otherwise),
+        so without the schedule the block skips its GEMM and may take the
+        sharded greedy path (`_sharded_markov_sample`)."""
+        return confidence_head is not None and bool(dspark_config.confidence_schedule)
 
     def _sharded_markov_sample(self) -> bool:
         """Whether the block is sampled off this rank's vocab shard: the ranks

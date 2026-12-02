@@ -594,7 +594,9 @@ class DSparkDraftModel(nn.Module):
     supports_block_graph = True
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
-    # M3.1's per-row MHA decode) builds what it reads in `prepare_paged_block`.
+    # M3.1's per-row MHA decode) builds what it reads itself: in
+    # `build_block_metadata` where `fused_block_metadata_ok()`, else in
+    # `prepare_paged_block`.
     block_attention_is_mla = True
     # A pool of the draft's own, outside the target's DCP group. None is the
     # generic pool, inside the group.
@@ -801,8 +803,30 @@ class DSparkDraftModel(nn.Module):
         return hidden
 
     def fused_block_metadata_ok(self) -> bool:
-        """Whether ``build_block_metadata`` serves this draft's block."""
+        """Whether ``build_block_metadata`` serves this draft's block. A draft
+        that returns True must provide it (see ``build_block_metadata``)."""
         return False
+
+    def build_block_metadata(
+        self,
+        attn_metadata,
+        block_tables: torch.Tensor,  # [running_bs, W] page ids
+        anchor_positions: torch.Tensor,  # [running_bs] int64 out
+        block_positions: torch.Tensor,  # [running_bs, T] int64 out
+        slots: torch.Tensor,  # [running_bs, T] int64 out
+        ctx_lens: torch.Tensor,  # [running_bs] int32 out
+        allocated_pages,  # [>= scheduled_bs] host, or a device int32 tensor
+        scheduled_bs: int,
+        entry_tokens: int,
+        pad_ctx_len: int,
+        stage,  # (next_token_ids, positions, rows, ids_out): the anchors to stage
+    ) -> None:
+        """The block's whole paged metadata, anchors staged, in place of the
+        proposer's generic build and ``prepare_paged_block``; called by
+        `DSparkProposer._build_paged_block_metadata` only where
+        ``fused_block_metadata_ok()`` (MiniMax-M3.1:
+        `MiniMaxM3DSpark.build_block_metadata`)."""
+        raise NotImplementedError(type(self).__name__)
 
     def embed_block(self, input_ids: torch.Tensor, num_draft: int) -> torch.Tensor:
         """The default ``block_backbone``'s embedded block: ``[anchor, MASK,

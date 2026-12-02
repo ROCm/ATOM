@@ -144,6 +144,29 @@ def test_sharded_markov_sample_truth_table(monkeypatch, m, change, want):
     assert model._sharded_markov_sample() is want
 
 
+@pytest.mark.parametrize(
+    "head, schedule, want",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ],
+)
+def test_the_confidence_flag_follows_the_schedule(monkeypatch, m, head, schedule, want):
+    """`emit_confidence` comes from `atom_config.dspark.confidence_schedule`
+    (`MiniMaxM3DSpark.emits_confidence`, the constructor's own call): a draft
+    that ships a confidence head keeps the sharded greedy path unless the
+    verify is confidence-scheduled."""
+    flag = m.dspark.MiniMaxM3DSpark.emits_confidence(
+        object() if head else None, SimpleNamespace(confidence_schedule=schedule)
+    )
+    assert flag is want
+    monkeypatch.setattr(m.dspark, "sp_is_enabled", lambda: False)
+    monkeypatch.setattr(m.dspark, "markov_weights_unsupported", lambda w1, w2: None)
+    assert _model(m, emit_confidence=flag)._sharded_markov_sample() is not want
+
+
 def _stub_dense_path(model, bs, seen):
     """The all-gathered path: a head returning [bs * T, V] logits, a Markov
     head writing ids and returning its W1 rows, a confidence head."""
