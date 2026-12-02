@@ -583,8 +583,17 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._ctx_rows[:rows],
             self._kv_heads,
         )
-        attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
-        attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
+        self._publish_block_rows(
+            attn_metadata, self._bt16_rows[:rows], self._ctx_rows[:rows]
+        )
+
+    def _publish_block_rows(self, attn_metadata, bt_rows, ctx_rows) -> None:
+        """Hand the block's per-row tables to its attention. Both
+        `prepare_paged_block` and `prepare_paged_block_fused` end here, on the
+        host and outside any recording, so a per-step host check of the draft
+        belongs here rather than in either path."""
+        attn_metadata.dspark_bt16_rows = bt_rows
+        attn_metadata.dspark_ctx_rows = ctx_rows
 
     def prepare_paged_block_fused(
         self,
@@ -638,8 +647,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             scheduled_bs=scheduled_bs,
             pad_ctx_len=pad_ctx_len,
         )
-        attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
-        attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
+        self._publish_block_rows(
+            attn_metadata, self._bt16_rows[:rows], self._ctx_rows[:rows]
+        )
 
     @staticmethod
     def emits_confidence(confidence_head, dspark_config) -> bool:

@@ -2347,12 +2347,22 @@ def test_first_attention_layer_num_follows_the_kv_binding():
 _DRAFT_TP = 4
 
 
-def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_size):
+def _non_mla_draft(
+    monkeypatch,
+    module,
+    cls_name,
+    *,
+    dcp,
+    max_model_len,
+    block_size,
+    max_num_seqs=8,
+    sliding_window=None,
+):
     """A non-MLA block draft at a toy width, built by its own constructor.
 
     Returns the draft and its config. The TP group is a stand-in, and
     `get_rope` returns a cache of `max_model_len` rows, which is all the
-    constructors read off it.
+    constructors read off it. `sliding_window`, when given, is the config's.
     """
     mod = importlib.import_module(module)
     group = types.SimpleNamespace(rank_in_group=0, world_size=_DRAFT_TP)
@@ -2387,9 +2397,11 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         dspark_noise_token_id=255,
         dspark_markov_rank=8,
     )
+    if sliding_window is not None:
+        hf.sliding_window = sliding_window
     atom_config = types.SimpleNamespace(
         hf_config=hf,
-        max_num_seqs=8,
+        max_num_seqs=max_num_seqs,
         max_model_len=max_model_len,
         kv_cache_block_size=block_size,
         decode_context_parallel_size=dcp,
@@ -2443,6 +2455,8 @@ def _paged_proposer(
     model=None,
     draft_hf=None,
     dcp=1,
+    device="cpu",
+    max_num_seqs=8,
 ):
     """A DSparkProposer carrying only what `_build_paged_block_metadata` reads.
 
@@ -2454,18 +2468,19 @@ def _paged_proposer(
     `model` is a built draft in place of the MLA stand-in, with `draft_hf` its
     config; its builder comes from `draft_kv_builder`, as in the proposer's
     `__init__`. `dcp` is the target's DCP size; this proposer is rank 0.
+    `device` holds its buffers and the block tables.
     """
     import atom.model_ops.attentions.aiter_mla as mod_mla
     import atom.spec_decode.dspark_proposer as mod
     from atom.spec_decode.dspark_proposer import DSparkProposer
 
     p = DSparkProposer.__new__(DSparkProposer)
-    p.device = torch.device("cpu")
+    p.device = torch.device(device)
     p.mtp_k = 7
     p.dcp_world_size = dcp
     p.dcp_rank = 0
     p.config = types.SimpleNamespace(
-        max_num_seqs=8,
+        max_num_seqs=max_num_seqs,
         max_model_len=max_model_len,
         kv_cache_dtype="auto",
     )
@@ -3244,6 +3259,130 @@ def test_non_mla_block_drafts_skip_the_csr_and_the_mla_plan(
         assert md.dspark_ctx_rows.tolist() == [n for n in capped for _ in range(T)]
     assert md.causal is False
     assert md.kv_indices is None and md.kv_indptr is None
+
+
+def _block_meta_batch(seed, running_bs, scheduled_bs, W, e, T):
+    """Each request's page ids and every row's anchor for one batch.
+
+    A request holds 1 to W pages. Its anchor puts the block inside its pages,
+    across the end of its allocation, past the end of the table, or anywhere
+    in the table. Pad rows anchor at 0, as `_stage_anchors` stages them.
+    """
+    rng = np.random.default_rng(seed)
+    pages, anchors = [], []
+    for _ in range(scheduled_bs):
+        n = int(rng.integers(1, W + 1))
+        pages.append(
+            rng.choice(np.arange(1, 4 * W + 1), size=n, replace=False).tolist()
+        )
+        kind = int(rng.integers(0, 4))
+        if kind == 0:
+            a = rng.integers(0, n * e)
+        elif kind == 1:
+            a = n * e - 1 - rng.integers(0, T)
+        elif kind == 2:
+            a = W * e - 1 - rng.integers(0, T)
+        else:
+            a = rng.integers(0, W * e)
+        anchors.append(max(int(a), 0))
+    return pages, anchors + [0] * (running_bs - scheduled_bs)
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize(
+    "running_bs,scheduled_bs,W,window",
+    [
+        pytest.param(1, 1, 4, None, id="one_request"),
+        pytest.param(4, 3, 4, None, id="packed_pad"),
+        pytest.param(8, 8, 6, 300, id="packed_window"),
+        pytest.param(12, 9, 6, None, id="staged_pad"),
+        pytest.param(16, 16, 5, 1000, id="staged_window"),
+        # 160 columns are 1280 page-16 entries: two chunks of a window row.
+        pytest.param(6, 4, 160, 2048, id="two_chunk_table"),
+    ],
+)
+def test_minimax_one_launch_block_metadata_equals_the_per_op_path(
+    monkeypatch, running_bs, scheduled_bs, W, window, seed
+):
+    """MiniMax-M3.1's one-launch block metadata (`prepare_paged_block_fused`)
+    against the per-op path it replaces, through the real
+    `_build_paged_block_metadata`: the positions, slots, context lengths and
+    both page-16 tables are equal element for element.
+
+    The batches cover packed (up to 8 requests) and staged page counts, pad
+    rows, sliding windows, blocks across the end of the allocation and past
+    the table, and a table two kernel chunks wide. Rows of the flat page-16
+    tables past the batch start with the same stale values in both paths,
+    since both read them as stored."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU: the one-launch metadata is a Triton kernel")
+    module = "atom.models.minimax_m3.dspark"
+    sub_pages = importlib.import_module(module).PAGES_PER_SPARSE_BLOCK
+    block_size, max_bs, dev = 128, 16, torch.device("cuda")
+    out = []
+    for fused in (False, True):
+        draft, hf = _non_mla_draft(
+            monkeypatch,
+            module,
+            "MiniMaxM3DSpark",
+            dcp=1,
+            max_model_len=W * block_size,
+            block_size=block_size,
+            max_num_seqs=max_bs,
+            sliding_window=window,
+        )
+        assert draft.fuses_block_metadata  # one KV head per rank
+        draft.fuses_block_metadata = fused
+        p, _, _ = _paged_proposer(
+            monkeypatch,
+            max_model_len=W * block_size,
+            block_size=block_size,
+            model=draft,
+            draft_hf=hf,
+            device=dev,
+            max_num_seqs=max_bs,
+        )
+        T = p.draft_tokens_per_seq
+        draft._alloc_block_rows(sub_pages * W, T, dev)
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        stale = torch.randint(
+            0, 1 << 20, draft._bt16_flat.shape, generator=gen, device=dev
+        )
+        draft._bt16_flat.copy_(stale)
+        pages, anchors = _block_meta_batch(
+            seed, running_bs, scheduled_bs, W, block_size, T
+        )
+        tables = p.runner.forward_vars["block_tables"]
+        block_table_state(tables).prepare(pages, pad_to=running_bs)
+        tables.copy_to_gpu()
+        md = AttentionMetaData()
+        p._build_paged_block_metadata(
+            _paged_fc(),
+            md,
+            torch.tensor(anchors, device=dev),
+            scheduled_bs=scheduled_bs,
+            max_seqlen_k=W * block_size,
+        )
+        torch.cuda.synchronize()
+        out.append(
+            {
+                "positions": p._blk_positions[:running_bs].clone(),
+                "slots": md.slot_mapping.clone(),
+                "context_lens": md.context_lens.clone(),
+                "capped_lens": draft._ctx_eff[:running_bs].clone(),
+                "page16_tables": draft._bt16_flat.clone(),
+                "row_tables": md.dspark_bt16_rows.clone(),
+                "row_lens": md.dspark_ctx_rows.clone(),
+                "block_tables": md.block_tables.clone(),
+                "cu_seqlens_q": md.cu_seqlens_q.clone(),
+                "scalars": (md.max_seqlen_q, md.max_seqlen_k, md.causal),
+            }
+        )
+    per_op, one_launch = out
+    for name, want in per_op.items():
+        got = one_launch[name]
+        same = want == got if name == "scalars" else torch.equal(want, got)
+        assert same, f"{name} differs from the per-op path"
 
 
 def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
