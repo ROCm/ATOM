@@ -38,10 +38,10 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
             let model_id = worker.model_id().to_string();
             let worker_url = worker.url();
 
-            // Remove from cache-aware policy
+            // Forget it in the cache_aware and agentic trees
             app_context
                 .policy_registry
-                .remove_worker_from_cache_aware(&model_id, worker_url);
+                .remove_worker_from_trees(&model_id, worker_url);
 
             // Notify policy registry
             app_context.policy_registry.on_worker_removed(&model_id);
