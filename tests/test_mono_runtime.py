@@ -16,13 +16,16 @@ import torch.multiprocessing as mp
 from atom.distributed.group_agreement import group_agree, group_min_each
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.compile import (
-    _COMPILE_ONLY,
     compile_only,
     kernel_names,
     kernel_resources,
     scratch_bytes,
 )
 
+# FlyDSL's compile-only switch, which compile_only() sets
+COMPILE_ONLY = "COMPILE_ONLY"
+# FlyDSL's location depth, which srcloc.scoped() sets
+DEPTH_ENV = "FLYDSL_DEBUG_MAX_LOC_DEPTH"
 FRAMEWORK = pathlib.Path(__file__).resolve().parents[1] / "atom" / "mono"
 
 
@@ -90,13 +93,13 @@ def test_check_rejects_a_launcher_without_stream():
 @pytest.mark.parametrize("before", [None, "0"])
 def test_compile_only_is_scoped(monkeypatch, before):
     if before is None:
-        monkeypatch.delenv(_COMPILE_ONLY, raising=False)
+        monkeypatch.delenv(COMPILE_ONLY, raising=False)
     else:
-        monkeypatch.setenv(_COMPILE_ONLY, before)
+        monkeypatch.setenv(COMPILE_ONLY, before)
     with pytest.raises(RuntimeError), compile_only():
-        assert os.environ[_COMPILE_ONLY] == "1"
+        assert os.environ[COMPILE_ONLY] == "1"
         raise RuntimeError
-    assert os.environ.get(_COMPILE_ONLY) == before
+    assert os.environ.get(COMPILE_ONLY) == before
 
 
 def test_agree_alone():
@@ -719,12 +722,12 @@ def test_srcloc_scoped_keeps_depth_frames_then_flydsls_own_setting(monkeypatch, 
     from atom.mono.runtime import srcloc
 
     if before is None:
-        monkeypatch.delenv(srcloc._DEPTH_ENV, raising=False)
+        monkeypatch.delenv(DEPTH_ENV, raising=False)
     else:
-        monkeypatch.setenv(srcloc._DEPTH_ENV, before)
+        monkeypatch.setenv(DEPTH_ENV, before)
     with srcloc.scoped():
-        assert os.environ[srcloc._DEPTH_ENV] == str(srcloc.DEPTH)
-    assert os.environ.get(srcloc._DEPTH_ENV) == before
+        assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
+    assert os.environ.get(DEPTH_ENV) == before
 
 
 def test_srcloc_unlocated_captures_no_location_in_any_holder(monkeypatch):
@@ -748,9 +751,9 @@ def test_srcloc_unlocated_keeps_locations_when_debug_info_is_on(monkeypatch):
     from atom.mono.runtime import srcloc
 
     monkeypatch.setenv("FLYDSL_DEBUG_ENABLE_DEBUG_INFO", "1")
-    monkeypatch.delenv(srcloc._DEPTH_ENV, raising=False)
+    monkeypatch.delenv(DEPTH_ENV, raising=False)
     before = [mod.capture_user_location for mod in srcloc._HOLDERS]
     with srcloc.unlocated():
         assert [mod.capture_user_location for mod in srcloc._HOLDERS] == before
-        assert os.environ[srcloc._DEPTH_ENV] == str(srcloc.DEPTH)
-    assert srcloc._DEPTH_ENV not in os.environ
+        assert os.environ[DEPTH_ENV] == str(srcloc.DEPTH)
+    assert DEPTH_ENV not in os.environ
