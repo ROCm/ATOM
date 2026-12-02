@@ -5,11 +5,13 @@
 
 Every wake recaptures the decode graphs (`release_cudagraphs`, then `_recapture_cudagraphs_if_needed`), and every
 decode graph of up to 128 rows runs aiter's `qkv_chain_insert`. Its one-launch tier (up to 64 rows) keeps
-cross-workgroup completion counters in aiter, one set per captured graph; aiter returns a graph's set when the graph is
-destroyed (ROCm/aiter#9074). Before that it never did, so a capture failed after 512 such graphs and the recapture
-fell back to `enforce_eager` for good, here at the 42nd wake (12 one-launch graphs a wake). ATOM manages no counters:
-this test only drives the mixin's own release / recapture on graphs that run the chain, 50 times, and checks that the
-runner stays on graphs and that a replay after the last wake still equals the eager call.
+cross-workgroup completion counters in aiter. Since ROCm/aiter#9074 that is one set per stream, shared by the eager
+warmup forward and the capture that follows it on the capture stream (as `capture_cudagraph` runs them); before, every
+captured graph took a set of 512 that was never returned, so the recapture failed and fell back to `enforce_eager` for
+good, here at the 39th wake (12 one-launch graphs and the warmup stream a wake). ATOM manages no counters: this test only drives the
+mixin's own release / recapture, 50 times, with a capture shaped like `capture_cudagraph`'s (a fresh capture stream per
+pass, an eager warmup forward on it, then the recording on it), and checks that the runner stays on graphs and that a
+replay after the last wake still equals the eager call.
 
 GPU only (gfx950, aiter's chain kernels): the CPU job has no aiter to run.
 """
@@ -141,12 +143,19 @@ def test_the_chain_survives_repeated_graph_release_and_recapture():
             self.captures = 0
 
         def capture_cudagraph(self):
+            # as `ModelRunner.capture_cudagraph` under `graph_capture()`: a new stream per pass, and per bucket
+            # a warmup forward on it, then the recording on it
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
             pool = torch.cuda.graph_pool_handle()
-            for m in SIZES:
-                g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=pool):
+            with torch.cuda.stream(stream):
+                for m in SIZES:
                     chain(m)
-                self.req_graph.graphs[m] = g
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=pool, stream=stream):
+                        chain(m)
+                    self.req_graph.graphs[m] = g
+            torch.cuda.current_stream().wait_stream(stream)
             self.captures += 1
 
     runner = _Runner()

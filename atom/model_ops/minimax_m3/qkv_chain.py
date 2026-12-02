@@ -113,8 +113,8 @@ _warmed: set[torch.device] = set()
 
 
 def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
-    """Eager calls at load, once per device: compile every row count ``qkv_chain_insert`` serves and create its
-    counter pool outside graph capture (a first call inside capture raises). Every slot is -1: no page is written.
+    """Eager calls at load, once per device: compile every row count ``qkv_chain_insert`` serves, so no kernel is
+    built mid-serving or inside a graph capture. Every slot is -1: no page is written.
     """
     dev = weight.device
     if dev in _warmed:
