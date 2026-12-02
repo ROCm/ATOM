@@ -132,8 +132,9 @@ def world(monkeypatch, mods):
         block.tp_mega = m3._tp_mega_layer(config, layer_id)
         return block
 
+    real_moe = m3.MiniMaxM3MoE
     monkeypatch.setattr(m3, "MiniMaxM3MoE", moe)
-    return SimpleNamespace(log=log, backend=backend)
+    return SimpleNamespace(log=log, backend=backend, real_moe=real_moe)
 
 
 def _config(moe_layers):
@@ -284,8 +285,8 @@ def test_the_final_norm_after_a_tp_mega_last_layer_does_not_reduce(
 # -- the block -----------------------------------------------------------------
 
 
-def _moe(m3, backend):
-    moe = object.__new__(m3.MiniMaxM3MoE)
+def _moe(cls, backend):
+    moe = object.__new__(cls)
     nn.Module.__init__(moe)
     moe.tp_mega = True
     moe.tp_mega_shared = {"w1_shared": torch.ones(1)}
@@ -304,7 +305,7 @@ def test_every_step_runs_the_kernel_and_is_reduced_once(m3, world, rows):
         calls.append((hidden.shape[0], shared))
         return hidden * 3
 
-    moe = _moe(m3, SimpleNamespace(forward=forward))
+    moe = _moe(world.real_moe, SimpleNamespace(forward=forward))
     moe._forward = None  # the standard path must not run (None: TypeError)
     hidden = torch.ones(rows, 4)
     out = moe.tp_mega_forward(hidden)
