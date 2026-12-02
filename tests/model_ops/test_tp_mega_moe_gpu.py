@@ -374,10 +374,23 @@ def _worker():
     # memory per row count (AITER's own padding would keep ~38 MB a count).
     gen = torch.Generator(device=device).manual_seed(3)
     sweep = range(3073, 3105)
+
+    def settle():
+        # AITER's small-batch engine keeps the last launch's arguments, its
+        # input among them, until a forward with other ones (a multiple-of-tp
+        # step hands it the caller's tensor; another is padded into the
+        # backend's persistent buffer). So the two measurements are each taken
+        # right after the same 4-row step, and hold the same 4-row input:
+        # what is left is what the sweep kept, not the last step's input.
+        x4 = torch.randn((4, HIDDEN), dtype=torch.bfloat16, device=device)
+        dist.broadcast(x4, src=0)
+        backend.forward(layer, x4, logits_for(4, gen), shared)
+        torch.cuda.synchronize()
+
     # (the correctness loop's last tensors -- 8192 rows of input, output and
     # references -- out of the baseline, as the sweep's own are out of the end)
     del x, logits, out, ref, truth, gathered
-    torch.cuda.synchronize()
+    settle()
     mem0 = torch.cuda.memory_allocated()
     for rows in sweep:
         x = torch.randn(
@@ -386,7 +399,7 @@ def _worker():
         dist.broadcast(x, src=0)
         backend.forward(layer, x, logits_for(rows, gen), shared)
     del x
-    torch.cuda.synchronize()
+    settle()
     grown = torch.cuda.memory_allocated() - mem0
     if rank == 0:
         print(
