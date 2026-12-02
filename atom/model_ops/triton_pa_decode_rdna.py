@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Wave32-friendly Triton 5D-SHUFFLE Split-KV paged attention decode for RDNA / non-gluon GPUs.
+"""Wave32-friendly Triton 5D-SHUFFLE Split-KV paged attention decode for gfx1201.
 
-Reads ATOM's 5D SHUFFLE KV cache directly without layout conversion or host sync
-(HIP Graph capture safe):
+Why this kernel lives in ATOM (for now):
+  - Native ATOM MHA decode and vLLM plugin BF16 decode (#4040) already route
+    non-Gluon GPUs to ``aiter.ops.triton.unified_attention`` (see also
+    ROCm/aiter#9015 and ROCm/aiter#9016 for gfx1201 tuning).
+  - However, ``aiter`` ``unified_attention`` currently supports only per-tensor
+    scalar KV descale factors and rejects per-token FP8 KV scales
+    (``[num_blocks, num_kv_heads, block_size]``), which ATOM's KV cache uses.
+  - This kernel provides direct ``run_pa_decode()`` support on validated
+    ``gfx1201`` silicon including per-token FP8 KV scales, MTP, sinks, and
+    sliding window, and can be retired once ``aiter`` ``unified_attention``
+    supports per-token FP8 KV scales natively.
+
+Reads ATOM's 5D SHUFFLE KV cache directly without layout conversion or host sync:
   - k_cache: [num_blocks, num_kv_heads, head_dim // X, block_size, X]
   - v_cache: [num_blocks, num_kv_heads, block_size // X, head_dim, X]
 """
@@ -281,6 +292,7 @@ def pa_decode_triton_shuffle(
     block_tables: torch.Tensor,
     softmax_scale: float,
     max_seqlen_q: int = 1,
+    q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
@@ -288,6 +300,10 @@ def pa_decode_triton_shuffle(
     sliding_window: int = -1,
 ) -> torch.Tensor:
     """Wave32 Triton Split-KV paged-attention decode over ATOM's 5D SHUFFLE KV cache."""
+    if q_scale is not None:
+        raise NotImplementedError(
+            "pa_decode_triton_shuffle does not support quantized q_scale"
+        )
     if alibi_slopes is not None:
         raise NotImplementedError(
             "pa_decode_triton_shuffle does not support alibi_slopes"
@@ -385,6 +401,14 @@ def pa_decode_triton_shuffle(
         HAS_KV_SCALE=has_kv_scale,
         PER_TOKEN_SCALE=per_token_scale,
         HAS_SINKS=has_sinks,
+        # Swept on AMD Radeon AI PRO R9700 (gfx1201, wave32, 64 KiB LDS/WGP, D=256,
+        # BS=16) over num_warps in {2,4,8} x num_stages in {1,2,3}:
+        # - num_warps=4 (128 threads/WG) consistently beats nw=2 (202-450 us) and
+        #   nw=8 (209-342 us at s>=2) on B=16 ctx=1024/2048.
+        # - Keep num_stages=2 (not 1): although s=1 is faster on BF16 (102.3 vs
+        #   123.8 us at B=16 ctx=1024), Triton 3.8.0 on gfx1201 miscompiles the
+        #   FP8 per-token KV dequant loop at num_stages=1 (emitting NaNs in
+        #   partial_out), whereas num_stages=2 passes both BF16 and FP8 cleanly.
         num_warps=4,
         num_stages=2,
     )
@@ -409,6 +433,8 @@ def pa_decode_triton_shuffle(
             output.stride(2),
             NUM_SPLITS=num_splits,
             HEAD_DIM=head_dim,
+            # Reduce pass is a lightweight [NUM_SPLITS, HEAD_DIM] reduction;
+            # 4 wave32 warps (128 threads) with single-stage load suffices.
             num_warps=4,
             num_stages=1,
         )
