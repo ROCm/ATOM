@@ -776,7 +776,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MINIMAX_M3_MOE_TAIL_IN_AR": lambda: _flag_env(
         "ATOM_MINIMAX_M3_MOE_TAIL_IN_AR"
     ),
-    # MiniMax-M3 dual-stream MoE with the glue epilogue: launch the fused router
+    # MiniMax-M3 dual-stream MoE with the glue epilogue: launch the router (the
+    # fused router, or the gate GEMM when that is not used, e.g. EP MegaMoE)
     # before the shared MLP's kernels (the shared MLP still depends only on the
     # MoE input), so a captured graph keeps the routed chain on the parent's
     # stream and puts the shared MLP on the side stream. Same kernels and bytes.
