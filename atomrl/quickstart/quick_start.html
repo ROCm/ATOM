@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Architecture" href="../architecture.html"><link rel="prev" title="Installation" href="install.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Installation and Prerequisites" href="install.html"><link rel="prev" title="Training and Generation Backends" href="../about/backends.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Quick start - AtomRL Documentation</title>
+        <title>Quick Start - AtomRL Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="current">
-<li class="toctree-l1"><a class="reference internal" href="install.html">Installation</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -281,7 +297,7 @@
         </div>
         <article role="main" id="furo-main-content">
           <section id="quick-start">
-<h1>Quick start<a class="headerlink" href="#quick-start" title="Link to this heading">¶</a></h1>
+<h1>Quick Start<a class="headerlink" href="#quick-start" title="Link to this heading">¶</a></h1>
 <p>This guide starts with the one-command examples in the release image, then runs GRPO in BF16 and FP8 regimes from the repository configs, and shows SDDD draft distillation and multi-node SLURM launch.</p>
 <section id="run-a-validated-example">
 <h2>Run a validated example<a class="headerlink" href="#run-a-validated-example" title="Link to this heading">¶</a></h2>
@@ -295,7 +311,7 @@ bash<span class="w"> </span>examples/run.sh<span class="w"> </span>quickstart-gr
 bash<span class="w"> </span>examples/run.sh<span class="w"> </span><span class="m">1</span><span class="w">                             </span><span class="c1"># DAPO on Qwen3-8B, 8 GPUs</span>
 </pre></div>
 </div>
-<p>See <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example catalog and release image</span></a> for the full list and the regression suite.</p>
+<p>See <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> for the full list and the regression suite.</p>
 </section>
 <section id="run-grpo-bf16-baseline">
 <h2>Run GRPO (BF16 baseline)<a class="headerlink" href="#run-grpo-bf16-baseline" title="Link to this heading">¶</a></h2>
@@ -312,7 +328,7 @@ python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--conf
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/run_grpo.py<span class="w"> </span>--config<span class="w"> </span>configs/grpo_dense_fp8.yaml
 </pre></div>
 </div>
-<p>See <a class="reference internal" href="../examples/fp8_training.html"><span class="doc">FP8 training example</span></a> and <a class="reference internal" href="../advance/fp8_quantization.html"><span class="doc">Quantization</span></a> for how the YAML maps to quantizers and correction math.</p>
+<p>See <a class="reference internal" href="../examples/fp8_training.html"><span class="doc">FP8 Training</span></a> and <a class="reference internal" href="../advance/fp8_quantization.html"><span class="doc">Quantization</span></a> for how the YAML maps to quantizers and correction math.</p>
 </section>
 <section id="yaml-configuration-sketch">
 <h2>YAML configuration sketch<a class="headerlink" href="#yaml-configuration-sketch" title="Link to this heading">¶</a></h2>
@@ -368,14 +384,14 @@ override <code class="docutils literal notranslate"><span class="pre">cluster.nu
 <span class="w">    </span>logger.wandb_enabled<span class="o">=</span><span class="nb">true</span>
 </pre></div>
 </div>
-<p>Adapt <code class="docutils literal notranslate"><span class="pre">scripts/ray.sub</span></code> to your site’s partition, account, and module loads. Ray head/worker startup should match <code class="docutils literal notranslate"><span class="pre">cluster.ray_address</span></code> when using an external cluster; see <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed training</span></a>.</p>
+<p>Adapt <code class="docutils literal notranslate"><span class="pre">scripts/ray.sub</span></code> to your site’s partition, account, and module loads. Ray head/worker startup should match <code class="docutils literal notranslate"><span class="pre">cluster.ray_address</span></code> when using an external cluster; see <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed Training</span></a>.</p>
 </section>
 <section id="where-to-go-next">
 <h2>Where to go next<a class="headerlink" href="#where-to-go-next" title="Link to this heading">¶</a></h2>
 <ul class="simple">
-<li><p>RL walkthroughs: <a class="reference internal" href="../examples/grpo_training.html"><span class="doc">GRPO training example</span></a>, <a class="reference internal" href="../examples/dapo_training.html"><span class="doc">DAPO Training</span></a>, <a class="reference internal" href="../examples/fp8_training.html"><span class="doc">FP8 training example</span></a>, <a class="reference internal" href="../examples/flowgrpo_training.html"><span class="doc">FlowGRPO: diffusion RL on Qwen-Image</span></a></p></li>
+<li><p>RL walkthroughs: <a class="reference internal" href="../examples/grpo_training.html"><span class="doc">GRPO Training</span></a>, <a class="reference internal" href="../examples/dapo_training.html"><span class="doc">DAPO Training</span></a>, <a class="reference internal" href="../examples/fp8_training.html"><span class="doc">FP8 Training</span></a>, <a class="reference internal" href="../examples/flowgrpo_training.html"><span class="doc">FlowGRPO on Qwen-Image</span></a></p></li>
 <li><p>SDDD walkthroughs: <a class="reference internal" href="../examples/sddd_training.html"><span class="doc">SDDD Training</span></a>, <a class="reference internal" href="../advance/sddd.html"><span class="doc">Speculative Decoding Draft Distillation (SDDD)</span></a></p></li>
-<li><p>Systems topics: <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed training</span></a>, <a class="reference internal" href="../advance/algorithms.html"><span class="doc">Algorithms</span></a>, <a class="reference internal" href="../architecture.html"><span class="doc">Architecture</span></a></p></li>
+<li><p>Systems topics: <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed Training</span></a>, <a class="reference internal" href="../advance/algorithms.html"><span class="doc">Algorithms</span></a>, <a class="reference internal" href="../architecture.html"><span class="doc">Architecture</span></a></p></li>
 <li><p>Python APIs: <a class="reference internal" href="../api/config.html"><span class="doc">Configuration API</span></a>, <a class="reference internal" href="../api/protocol.html"><span class="doc">DataProto API</span></a>, <a class="reference internal" href="../api/algorithms.html"><span class="doc">Algorithms API</span></a></p></li>
 </ul>
 </section>
@@ -386,23 +402,23 @@ override <code class="docutils literal notranslate"><span class="pre">cluster.nu
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="../architecture.html">
+          <a class="next-page" href="install.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Architecture</div>
+                <div class="title">Installation and Prerequisites</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="install.html">
+          <a class="prev-page" href="../about/backends.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Installation</div>
+                <div class="title">Training and Generation Backends</div>
                 
               </div>
             </a>
@@ -436,7 +452,7 @@ override <code class="docutils literal notranslate"><span class="pre">cluster.nu
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Quick start</a><ul>
+<li><a class="reference internal" href="#">Quick Start</a><ul>
 <li><a class="reference internal" href="#run-a-validated-example">Run a validated example</a></li>
 <li><a class="reference internal" href="#run-grpo-bf16-baseline">Run GRPO (BF16 baseline)</a></li>
 <li><a class="reference internal" href="#run-grpo-fp8-end-to-end">Run GRPO (FP8 end-to-end)</a></li>

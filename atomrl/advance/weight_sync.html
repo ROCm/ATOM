@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Asynchronous Training" href="async_training.html"><link rel="prev" title="Distributed training" href="distributed.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Quantization" href="fp8_quantization.html"><link rel="prev" title="Asynchronous Training" href="async_training.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Weight synchronization - AtomRL Documentation</title>
+        <title>Weight Sync - AtomRL Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="distributed.html">Distributed training</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="plugins.html">Framework integrations</a></li>
-<li class="toctree-l1"><a class="reference internal" href="algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -280,8 +296,8 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="weight-synchronization">
-<h1>Weight synchronization<a class="headerlink" href="#weight-synchronization" title="Link to this heading">¶</a></h1>
+          <section id="weight-sync">
+<h1>Weight Sync<a class="headerlink" href="#weight-sync" title="Link to this heading">¶</a></h1>
 <p>After every policy update the rollout engine has to serve the new weights. AtomRL picks the transport from the placement of the trainer and the rollout replicas, and ATOM checks that every sync leaves the weights whole.</p>
 <section id="transports">
 <h2>Transports<a class="headerlink" href="#transports" title="Link to this heading">¶</a></h2>
@@ -309,13 +325,13 @@
 </tbody>
 </table>
 </div>
-<p>Measured on the two-node GRPO examples (Qwen3-30B-A3B, 2×8 MI355X, RoCE): 3.9–4.4 s from the trainer to 4 vLLM replicas, 4.5–5.0 s to 4 ATOM replicas. See <a class="reference internal" href="../examples/grpo_training.html"><span class="doc">GRPO training example</span></a>.</p>
+<p>Measured on the two-node GRPO examples (Qwen3-30B-A3B, 2×8 MI355X, RoCE): 3.9–4.4 s from the trainer to 4 vLLM replicas, 4.5–5.0 s to 4 ATOM replicas. See <a class="reference internal" href="../examples/grpo_training.html"><span class="doc">GRPO Training</span></a>.</p>
 </section>
 <section id="moe-experts-and-fp8-rollout">
 <h2>MoE experts and FP8 rollout<a class="headerlink" href="#moe-experts-and-fp8-rollout" title="Link to this heading">¶</a></h2>
 <ul class="simple">
 <li><p><strong>Expert stacks.</strong> MoE experts are sent to the rollout as stacked tensors and loaded with one copy each, instead of one tensor per expert.</p></li>
-<li><p><strong>FP8 experts.</strong> The ATOM fixes for FP8 expert weight sync and CUDA graph release across sleep/wake are in <a class="reference external" href="https://github.com/ROCm/ATOM/pull/2028">ROCm/ATOM#2028</a>. Requantizing FP8 experts online during an RL weight sync (needed for Qwen3-30B-A3B FP8 rollout) is in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p></li>
+<li><p><strong>FP8 experts.</strong> The ATOM fixes for FP8 expert weight sync and CUDA graph release across sleep/wake are in <a class="reference external" href="https://github.com/ROCm/ATOM/pull/2028">ROCm/ATOM#2028</a>. Requantizing FP8 experts online during an RL weight sync (needed for Qwen3-30B-A3B FP8 rollout) is in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p></li>
 <li><p><strong>Routers.</strong> Under online FP8 rollout with an fp32 router, MoE routers stay unquantized.</p></li>
 </ul>
 </section>
@@ -330,8 +346,8 @@
 </section>
 <section id="memory-around-a-sync">
 <h2>Memory around a sync<a class="headerlink" href="#memory-around-a-sync" title="Link to this heading">¶</a></h2>
-<p>With a colocated rollout, the trainer’s caching allocator can hold most of the GPU when the rollout allocates its reload buffers. The RDMA path runs <code class="docutils literal notranslate"><span class="pre">gc.collect()</span></code> and <code class="docutils literal notranslate"><span class="pre">empty_cache()</span></code> before it sends. The same for the IPC path, an opt-in actor allocator cap, and releasing FSDP2 staging memory after sharding are in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap and work in review</span></a>.</p>
-<p>Related pages: <a class="reference internal" href="async_training.html"><span class="doc">Asynchronous Training</span></a>, <a class="reference internal" href="distributed.html"><span class="doc">Distributed training</span></a>.</p>
+<p>With a colocated rollout, the trainer’s caching allocator can hold most of the GPU when the rollout allocates its reload buffers. The RDMA path runs <code class="docutils literal notranslate"><span class="pre">gc.collect()</span></code> and <code class="docutils literal notranslate"><span class="pre">empty_cache()</span></code> before it sends. The same for the IPC path, an opt-in actor allocator cap, and releasing FSDP2 staging memory after sharding are in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p>
+<p>Related pages: <a class="reference internal" href="async_training.html"><span class="doc">Asynchronous Training</span></a>, <a class="reference internal" href="distributed.html"><span class="doc">Distributed Training</span></a>.</p>
 </section>
 </section>
 
@@ -340,23 +356,23 @@
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="async_training.html">
+          <a class="next-page" href="fp8_quantization.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Asynchronous Training</div>
+                <div class="title">Quantization</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="distributed.html">
+          <a class="prev-page" href="async_training.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Distributed training</div>
+                <div class="title">Asynchronous Training</div>
                 
               </div>
             </a>
@@ -390,7 +406,7 @@
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Weight synchronization</a><ul>
+<li><a class="reference internal" href="#">Weight Sync</a><ul>
 <li><a class="reference internal" href="#transports">Transports</a></li>
 <li><a class="reference internal" href="#moe-experts-and-fp8-rollout">MoE experts and FP8 rollout</a></li>
 <li><a class="reference internal" href="#atom-rollout-pause-resume-and-rccl-receive">ATOM rollout: pause, resume and RCCL receive</a></li>

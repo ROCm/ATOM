@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Quantization" href="../advance/fp8_quantization.html"><link rel="prev" title="FlowGRPO: diffusion RL on Qwen-Image" href="flowgrpo_training.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Asynchronous Training" href="../advance/async_training.html"><link rel="prev" title="FlowGRPO on Qwen-Image" href="flowgrpo_training.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>SDDD Training - AtomRL Documentation</title>
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul class="current">
-<li class="toctree-l1"><a class="reference internal" href="catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -360,12 +376,12 @@ tail<span class="w"> </span>-f<span class="w"> </span>/datasets/checkpoints/kimi
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="../advance/fp8_quantization.html">
+          <a class="next-page" href="../advance/async_training.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Quantization</div>
+                <div class="title">Asynchronous Training</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -376,7 +392,7 @@ tail<span class="w"> </span>-f<span class="w"> </span>/datasets/checkpoints/kimi
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">FlowGRPO: diffusion RL on Qwen-Image</div>
+                <div class="title">FlowGRPO on Qwen-Image</div>
                 
               </div>
             </a>

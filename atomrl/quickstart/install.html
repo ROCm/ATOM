@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Quick start" href="quick_start.html"><link rel="prev" title="Welcome to AtomRL" href="../index.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Algorithms" href="../advance/algorithms.html"><link rel="prev" title="Quick Start" href="quick_start.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Installation - AtomRL Documentation</title>
+        <title>Installation and Prerequisites - AtomRL Documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
 <ul class="current">
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Installation</a></li>
-<li class="toctree-l1"><a class="reference internal" href="quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quick_start.html">Quick Start</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/distributed.html">Distributed training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/weight_sync.html">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework integrations</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../advance/plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -280,8 +296,8 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="installation">
-<h1>Installation<a class="headerlink" href="#installation" title="Link to this heading">¶</a></h1>
+          <section id="installation-and-prerequisites">
+<h1>Installation and Prerequisites<a class="headerlink" href="#installation-and-prerequisites" title="Link to this heading">¶</a></h1>
 <p>This page covers hardware and software requirements, the published release image, container-based setup, editable installs for development, third-party stack components, and a short verification snippet.</p>
 <p>AtomRL and Lumen are a separate <code class="docutils literal notranslate"><span class="pre">atomrl</span></code> distribution inside the ATOM repository. They are not part of the root <code class="docutils literal notranslate"><span class="pre">atom</span></code> wheel, and their Ray/OmegaConf dependencies are intentionally not installed by <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">-e</span> <span class="pre">.</span></code> at the repository root.</p>
 <section id="requirements">
@@ -316,7 +332,7 @@
 </section>
 <section id="published-release-image-recommended-for-the-examples">
 <h2>Published release image (recommended for the examples)<a class="headerlink" href="#published-release-image-recommended-for-the-examples" title="Link to this heading">¶</a></h2>
-<p>The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example catalog and release image</span></a> is validated in it:</p>
+<p>The release image pins ROCm, PyTorch, AITER, ATOM, Megatron and vLLM, and ships precompiled kernels. Every example in <a class="reference internal" href="../examples/catalog.html"><span class="doc">Example Catalog</span></a> is validated in it:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
 <span class="nb">cd</span><span class="w"> </span>ATOM/atomrl
 docker<span class="w"> </span>pull<span class="w"> </span>rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119
@@ -360,7 +376,7 @@ remain available.</p>
 </section>
 <section id="developer-install">
 <h2>Developer install<a class="headerlink" href="#developer-install" title="Link to this heading">¶</a></h2>
-<p>Build the development image (pytest, Ruff and MyPy included) from the ATOM repository root:</p>
+<p>The image built above is the development image (pytest, Ruff and MyPy included); <code class="docutils literal notranslate"><span class="pre">--dev</span></code> builds the same image tagged <code class="docutils literal notranslate"><span class="pre">atomrl:dev</span></code>. All images are listed in <a class="reference internal" href="../containers/docker.html"><span class="doc">Build Docker Images</span></a>.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ROCm/ATOM.git
 <span class="nb">cd</span><span class="w"> </span>ATOM
 bash<span class="w"> </span>atomrl/docker/build.sh<span class="w"> </span>--dev
@@ -438,7 +454,7 @@ python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import
 </pre></div>
 </div>
 <p>If <code class="docutils literal notranslate"><span class="pre">torch.cuda.is_available()</span></code> is false on a GPU node, reinstall a ROCm-enabled PyTorch build before debugging AtomRL itself.</p>
-<p>Next: <a class="reference internal" href="quick_start.html"><span class="doc">Quick start</span></a> for a minimal GRPO launch and links into the deeper guides.</p>
+<p>Next: <a class="reference internal" href="quick_start.html"><span class="doc">Quick Start</span></a> for a minimal GRPO launch and links into the deeper guides.</p>
 </section>
 </section>
 
@@ -447,23 +463,23 @@ python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="quick_start.html">
+          <a class="next-page" href="../advance/algorithms.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Quick start</div>
+                <div class="title">Algorithms</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="../index.html">
+          <a class="prev-page" href="quick_start.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Home</div>
+                <div class="title">Quick Start</div>
                 
               </div>
             </a>
@@ -497,7 +513,7 @@ python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Installation</a><ul>
+<li><a class="reference internal" href="#">Installation and Prerequisites</a><ul>
 <li><a class="reference internal" href="#requirements">Requirements</a></li>
 <li><a class="reference internal" href="#published-release-image-recommended-for-the-examples">Published release image (recommended for the examples)</a></li>
 <li><a class="reference internal" href="#docker-install-build-from-source">Docker install (build from source)</a></li>

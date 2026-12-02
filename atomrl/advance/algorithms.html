@@ -3,7 +3,7 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Configuration API" href="../api/config.html"><link rel="prev" title="Framework integrations" href="plugins.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Roadmap" href="../roadmap.html"><link rel="prev" title="Installation and Prerequisites" href="../quickstart/install.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
         <title>Algorithms - AtomRL Documentation</title>
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick start</a></li>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/sddd_training.html">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
-<ul class="current">
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="weight_sync.html">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="distributed.html">Distributed training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="weight_sync.html">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="plugins.html">Framework integrations</a></li>
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="../roadmap.html">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -282,7 +298,8 @@
         <article role="main" id="furo-main-content">
           <section id="algorithms">
 <h1>Algorithms<a class="headerlink" href="#algorithms" title="Link to this heading">¶</a></h1>
-<p>AtomRL supports two categories of post-training algorithms: <strong>RL algorithms</strong> (GRPO, DAPO, PPO) for reinforcement learning from human feedback and reward models, and <strong>SDDD</strong> (Speculative Decoding Draft Distillation) for training speculative decoding draft models.</p>
+<p>AtomRL supports two categories of post-training algorithms: <strong>RL algorithms</strong> (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) that optimize a policy against rewards, and <strong>SDDD</strong> (Speculative Decoding Draft Distillation) for training speculative decoding draft models.</p>
+<p>FlowGRPO runs through verl-omni rather than AtomRL’s own trainers; see <a class="reference internal" href="../examples/flowgrpo_training.html"><span class="doc">FlowGRPO on Qwen-Image</span></a>.</p>
 <section id="rl-algorithms">
 <h2>RL Algorithms<a class="headerlink" href="#rl-algorithms" title="Link to this heading">¶</a></h2>
 <p>AtomRL ships three policy-gradient-style trainers—GRPO, DAPO, and PPO—that share the same <code class="docutils literal notranslate"><span class="pre">DataProto</span></code> batching and loss helpers. Pick the algorithm based on whether you need a critic, asymmetric clipping, or group-relative rewards.</p>
@@ -298,7 +315,7 @@
 </section>
 <section id="dapo">
 <h2>DAPO<a class="headerlink" href="#dapo" title="Link to this heading">¶</a></h2>
-<p>Decoupled Advantage Policy Optimization (DAPO-style) keeps group-relative advantages but adds training stabilizers:</p>
+<p>DAPO (Decoupled Clip and Dynamic sAmpling Policy Optimization) keeps group-relative advantages but adds training stabilizers:</p>
 <ul class="simple">
 <li><p><strong>Asymmetric clip</strong> — ratios clamp to <code class="docutils literal notranslate"><span class="pre">[clip_ratio_low,</span> <span class="pre">clip_ratio_high]</span></code> via <code class="docutils literal notranslate"><span class="pre">asymmetric_clip_loss</span></code>.</p></li>
 <li><p><strong>Dynamic sampling</strong> — when <code class="docutils literal notranslate"><span class="pre">dynamic_sampling=true</span></code>, entire groups with near-zero reward variance are masked out (<code class="docutils literal notranslate"><span class="pre">dapo_sample_mask</span></code>).</p></li>
@@ -391,23 +408,23 @@
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="../api/config.html">
+          <a class="next-page" href="../roadmap.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Configuration API</div>
+                <div class="title">Roadmap</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
-          <a class="prev-page" href="plugins.html">
+          <a class="prev-page" href="../quickstart/install.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">Framework integrations</div>
+                <div class="title">Installation and Prerequisites</div>
                 
               </div>
             </a>

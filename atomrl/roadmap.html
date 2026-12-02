@@ -3,10 +3,10 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="prev" title="MoE API" href="api/moe.html">
+<link rel="index" title="Index" href="genindex.html"><link rel="search" title="Search" href="search.html"><link rel="next" title="Run on a Single Node" href="environment/local_workstation.html"><link rel="prev" title="Algorithms" href="advance/algorithms.html">
 
     <!-- Generated with Sphinx 9.1.1 and Furo 2025.12.19 -->
-        <title>Roadmap and work in review - AtomRL Documentation</title>
+        <title>Roadmap - AtomRL Documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=d111a655" />
     <link rel="stylesheet" type="text/css" href="_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="_static/copybutton.css?v=76b2166b" />
@@ -197,35 +197,55 @@
   <input type="hidden" name="area" value="default">
 </form>
 <div id="searchbox"></div><div class="sidebar-scroll"><div class="sidebar-tree">
-  <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
-<ul>
-<li class="toctree-l1"><a class="reference internal" href="quickstart/install.html">Installation</a></li>
-<li class="toctree-l1"><a class="reference internal" href="quickstart/quick_start.html">Quick start</a></li>
+  <p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="index.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="about/performance.html">Performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="about/model_support.html">Model Support</a></li>
+<li class="toctree-l1"><a class="reference internal" href="about/features.html">Features and Roadmap</a></li>
+<li class="toctree-l1"><a class="reference internal" href="about/backends.html">Training and Generation Backends</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart/quick_start.html">Quick Start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart/install.html">Installation and Prerequisites</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Roadmap</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Architecture</span></p>
+<p class="caption" role="heading"><span class="caption-text">Environment Start</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="architecture.html">Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="environment/local_workstation.html">Run on a Single Node</a></li>
+<li class="toctree-l1"><a class="reference internal" href="environment/clusters.html">Set Up Clusters</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Examples</span></p>
+<p class="caption" role="heading"><span class="caption-text">E2E Examples</span></p>
 <ul>
-<li class="toctree-l1"><a class="reference internal" href="examples/catalog.html">Example catalog and release image</a></li>
-<li class="toctree-l1"><a class="reference internal" href="examples/grpo_training.html">GRPO training example</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/catalog.html">Example Catalog</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/grpo_training.html">GRPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/dapo_training.html">DAPO Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/ppo_training.html">PPO Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="examples/fp8_training.html">FP8 training example</a></li>
-<li class="toctree-l1"><a class="reference internal" href="examples/flowgrpo_training.html">FlowGRPO: diffusion RL on Qwen-Image</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/fp8_training.html">FP8 Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/flowgrpo_training.html">FlowGRPO on Qwen-Image</a></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/sddd_training.html">SDDD Training</a></li>
 </ul>
-<p class="caption" role="heading"><span class="caption-text">Advanced Features</span></p>
+<p class="caption" role="heading"><span class="caption-text">Guides</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="advance/async_training.html">Asynchronous Training</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/weight_sync.html">Weight Sync</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/fp8_quantization.html">Quantization</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/moe_r3.html">MoE Rollout Routing Replay (R3)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/distributed.html">Distributed Training</a></li>
 <li class="toctree-l1"><a class="reference internal" href="advance/sddd.html">Speculative Decoding Draft Distillation (SDDD)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="advance/distributed.html">Distributed training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="advance/weight_sync.html">Weight synchronization</a></li>
-<li class="toctree-l1"><a class="reference internal" href="advance/async_training.html">Asynchronous Training</a></li>
-<li class="toctree-l1"><a class="reference internal" href="advance/plugins.html">Framework integrations</a></li>
-<li class="toctree-l1"><a class="reference internal" href="advance/algorithms.html">Algorithms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="advance/plugins.html">Framework Integrations</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Containers</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="containers/docker.html">Build Docker Images</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Development</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="development/testing.html">Test AtomRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="development/documentation.html">Documentation Development</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Design Docs</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Architecture</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
 <ul>
@@ -234,10 +254,6 @@
 <li class="toctree-l1"><a class="reference internal" href="api/algorithms.html">Algorithms API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/quantization.html">Quantization API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="api/moe.html">MoE API</a></li>
-</ul>
-<p class="caption" role="heading"><span class="caption-text">Project</span></p>
-<ul class="current">
-<li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Roadmap and work in review</a></li>
 </ul>
 
 </div>
@@ -280,8 +296,8 @@
           </label>
         </div>
         <article role="main" id="furo-main-content">
-          <section id="roadmap-and-work-in-review">
-<h1>Roadmap and work in review<a class="headerlink" href="#roadmap-and-work-in-review" title="Link to this heading">¶</a></h1>
+          <section id="roadmap">
+<h1>Roadmap<a class="headerlink" href="#roadmap" title="Link to this heading">¶</a></h1>
 <p>This page lists AtomRL work that is <strong>open or in draft and not merged into <code class="docutils literal notranslate"><span class="pre">main</span></code></strong>. Nothing here is available in the release image yet; descriptions and numbers are as reported in each pull request and may change during review. Last updated: 2026-12-02.</p>
 <p>Status: <strong>Open</strong> = ready for review; <strong>Draft</strong> = still being validated or waiting on a dependency.</p>
 <p>Development moved from <a class="reference external" href="https://github.com/ZhangDanyang-AMD/Lumen-RL">ZhangDanyang-AMD/Lumen-RL</a> into ATOM with <a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>. Most Lumen-RL pull requests opened before the move are being ported as new ATOM pull requests; the “Port of” column links the original.</p>
@@ -425,7 +441,7 @@
 <tbody>
 <tr class="row-even"><td><p><a class="reference external" href="https://github.com/ROCm/ATOM/pull/3847">ROCm/ATOM#3847</a></p></td>
 <td><p>Open</p></td>
-<td><p>Sync the maintained plugin adapters for verl, VIME, MILES and slime with the current ATOM APIs; shared lifecycle, Megatron hook and SGLang-host rollout helpers; pinned framework revisions in dedicated plugin images. See <a class="reference internal" href="advance/plugins.html"><span class="doc">Framework integrations</span></a>.</p></td>
+<td><p>Sync the maintained plugin adapters for verl, VIME, MILES and slime with the current ATOM APIs; shared lifecycle, Megatron hook and SGLang-host rollout helpers; pinned framework revisions in dedicated plugin images. See <a class="reference internal" href="advance/plugins.html"><span class="doc">Framework Integrations</span></a>.</p></td>
 </tr>
 </tbody>
 </table>
@@ -442,15 +458,23 @@
       <footer>
         
         <div class="related-pages">
-          
-          <a class="prev-page" href="api/moe.html">
+          <a class="next-page" href="environment/local_workstation.html">
+              <div class="page-info">
+                <div class="context">
+                  <span>Next</span>
+                </div>
+                <div class="title">Run on a Single Node</div>
+              </div>
+              <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
+            </a>
+          <a class="prev-page" href="advance/algorithms.html">
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
               <div class="page-info">
                 <div class="context">
                   <span>Previous</span>
                 </div>
                 
-                <div class="title">MoE API</div>
+                <div class="title">Algorithms</div>
                 
               </div>
             </a>
@@ -484,7 +508,7 @@
         <div class="toc-tree-container">
           <div class="toc-tree">
             <ul>
-<li><a class="reference internal" href="#">Roadmap and work in review</a><ul>
+<li><a class="reference internal" href="#">Roadmap</a><ul>
 <li><a class="reference internal" href="#algorithms-and-train-inference-alignment">Algorithms and train/inference alignment</a></li>
 <li><a class="reference internal" href="#training-backends-and-memory">Training backends and memory</a></li>
 <li><a class="reference internal" href="#observability">Observability</a></li>
