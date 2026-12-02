@@ -198,6 +198,14 @@ class TestShareCacheRouting:
         assert isinstance(router, ShareCacheRouter)
         assert router.tier.loads and router.tier.min_load_tokens == 0
 
+    def test_a_shared_pool_keeps_the_backlog_rule(self):
+        """The lockstep constants were fitted on a Mooncake Store, not here."""
+        from atom.model_engine.dp_routing.share_cache import SharedWorkPlacement
+
+        placement = self.build(transfer()).placement
+        assert isinstance(placement, SharedWorkPlacement)
+        assert placement.req_equiv == 512
+
     def test_without_fetching_there_is_nothing_to_route_on(self):
         with pytest.raises(ValueError, match="shares and loads from"):
             self.build(transfer(fetch=False))
