@@ -1478,6 +1478,14 @@ def _flash_kda_serves(
 
 
 class KimiKDAAttention(nn.Module):
+    # K1-DP (``mono.k2_dp.install_k1_dp_gate``): f_b_proj's weight as plain
+    # bf16 ``[heads * head_dim, head_dim]`` where a TP 1 decode rank runs the
+    # gate inside the fused conv + ReplaySSM verify kernel, set per instance;
+    # None keeps the f_a quant and the f_b_proj GEMM. Read only inside the KDA
+    # custom op.
+    k1_dp_f_b = None
+    k1_dp_gate_stub = None
+
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1725,7 +1733,16 @@ class KimiKDAAttention(nn.Module):
         self._in_proj_fused = True
 
     def _spec_conv_replayssm_hip(
-        self, kda_metadata, mixed_qkv, conv_state, gate, beta, ssm_state, cache, out
+        self,
+        kda_metadata,
+        mixed_qkv,
+        conv_state,
+        gate,
+        beta,
+        ssm_state,
+        cache,
+        out,
+        f_a=None,
     ) -> bool:
         """Speculative verify under ReplaySSM with ATOM_REPLAYSSM_KDA_HIP=1: the
         short convolution and the recurrence as one aiter kernel, so q, k and v
@@ -1736,6 +1753,13 @@ class KimiKDAAttention(nn.Module):
             return False
         nsd = kda_metadata.num_spec_decodes
         state_indices_in = kda_metadata.spec_state_indices_in_tensor
+        # ``f_a`` (K1-DP): the kernel makes the gate of f_a and the bf16 f_b_proj
+        # weight; ``gate`` is then a stub of the gate's head shape, which only
+        # the kernel's support check reads.
+        fused_gate = {}
+        if f_a is not None:
+            gate = self.k1_dp_gate_stub
+            fused_gate = {"f_a": f_a, "f_b_weight": self.k1_dp_f_b}
         return replayssm_kda_conv_hip(
             mixed_qkv,
             conv_state,
@@ -1759,6 +1783,7 @@ class KimiKDAAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             lower_bound=self._kda_gate_lower_bound,
             fork_slots=kda_metadata.replayssm_fork_slots,
+            **fused_gate,
         )
 
     def _run_kda(
@@ -1959,7 +1984,19 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = tail[..., nlh : nlh + hd]
-        if self.fuse_f_a_quant:
+        # K1-DP: a ReplaySSM verify computes the gate inside its fused conv
+        # kernel (f_b_proj of f_a, in bf16), skipping f_a's quant and the GEMM;
+        # where that kernel does not take the call the gate is made below.
+        gate_f_a = None
+        if (
+            self.k1_dp_f_b is not None
+            and kda_metadata.num_prefills <= 0
+            and kda_metadata.num_decodes <= 0
+            and kda_metadata.num_spec_decodes > 0
+            and getattr(kda_metadata, "replayssm", False)
+        ):
+            gate_f_a, gate = f_a_view, None
+        elif self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
             f_a, f_a_scale = strided_per_token_quant(f_a_view, dtypes.fp8)
@@ -1984,7 +2021,8 @@ class KimiKDAAttention(nn.Module):
                 f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
             )
             gate = self.f_b_proj(f_a.copy_(f_a_view))
-        gate = rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
+        if gate is not None:
+            gate = rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
         # Prefill returns its own contiguous output. Allocate this buffer only
         # for decode/spec-decode, where the recurrence writes into it directly.
         if kda_metadata.num_prefills <= 0:
@@ -2168,12 +2206,25 @@ class KimiKDAAttention(nn.Module):
                     lower_bound=self._kda_gate_lower_bound,
                 )
         elif kda_metadata.num_spec_decodes > 0 and self._spec_conv_replayssm_hip(
-            kda_metadata, mixed_qkv, conv_state, gate, beta, ssm_state, cache, out
+            kda_metadata,
+            mixed_qkv,
+            conv_state,
+            gate,
+            beta,
+            ssm_state,
+            cache,
+            out,
+            gate_f_a,
         ):
             # Speculative verify done: conv + ReplaySSM ran as one aiter kernel
             # (ATOM_REPLAYSSM_KDA_HIP=1) and wrote `out` in place.
             pass
         elif kda_metadata.num_spec_decodes > 0:
+            if gate is None:
+                # the fused gate's kernel did not take the call: make it here
+                gate = rearrange(
+                    self._gate_from_f_a(gate_f_a), "t (h d) -> 1 t h d", d=self.head_dim
+                )
             # Speculative-decode pass
             spec_state_indices = kda_metadata.spec_state_indices_tensor
             spec_query_start_loc = kda_metadata.spec_query_start_loc
@@ -2343,6 +2394,11 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = tail[..., nlh : nlh + hd]
+        return mixed_qkv, out_gate, beta, self._gate_from_f_a(f_a_view)
+
+    def _gate_from_f_a(self, f_a_view: torch.Tensor) -> torch.Tensor:
+        """f_b_proj of f_a (a column view of the fused projection): the gate
+        ``[T, heads * head_dim]``."""
         if self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
@@ -2366,7 +2422,7 @@ class KimiKDAAttention(nn.Module):
                 f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
             )
             gate = self.f_b_proj(f_a.copy_(f_a_view))
-        return mixed_qkv, out_gate, beta, gate
+        return gate
 
     def _prefill_recurrence(
         self, mixed_qkv, gate, beta, kda_metadata, conv_state, ssm_state, out=None
