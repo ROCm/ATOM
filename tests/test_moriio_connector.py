@@ -952,6 +952,78 @@ class WritePathTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "slot.0.state: unit -1"):
             conn._page_batch([2], [3], remote, offsets, into_remote=True)
 
+    def fabric_slot_conn(self, *, producer: bool):
+        """`page_batch_conn` on the fabric with a SLOT region (100 B units at
+        pool offset 2000; the peer's at 9000), its page session stubbed."""
+        import sys
+
+        region = sys.modules[self.connector.__module__]._Region
+        conn, _remote, offsets = self.page_batch_conn()
+        conn.is_producer = producer
+        conn.use_fabric = True
+        conn._page_regions.append(
+            region("slot.0.state", "slot", 0, 400, 100, False, 400)
+        )
+        conn._page_offsets.append(2000)
+        conn._page_reads = {}
+        conn._verify_page_dst = {}
+        conn._get_or_build_page_session = lambda engine_id: (
+            "pool",
+            list(conn._page_regions),
+            offsets + [9000],
+        )
+        return conn
+
+    def test_a_fabric_push_moves_the_slots_the_consumer_named(self):
+        """Consumer slot 1, producer slot 3, through `_request_write` and the
+        producer's `_write_blocks`: the push reads slot 3 and writes slot 1."""
+        consumer = self.fabric_slot_conn(producer=False)
+        meta = self.recv_meta([3], [2], local_slot_index=1, remote_slot_index=3)
+        meta.remote_engine_id = "10.0.0.1:7301"
+        consumer._request_write("d1", meta)
+        ((frames, _host, _port),) = consumer.sent
+        request = self.msgpack.loads(frames[1])
+        self.assertEqual((request["src_slot_index"], request["dst_slot_index"]), (3, 1))
+
+        producer = self.fabric_slot_conn(producer=True)
+        producer._write_blocks(request, "engine")
+        ((session, l_offs, r_offs, sizes),) = producer.writes
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2300])
+        self.assertEqual(r_offs, [112, 5012, 9100])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def test_a_fabric_read_moves_the_slots_it_names(self):
+        conn = self.fabric_slot_conn(producer=False)
+        conn.transfer_mode = "read"
+        conn._recving_transfers = __import__("collections").defaultdict(list)
+        reads = []
+        conn.moriio_wrapper.read_remote_data = lambda *args: reads.append(args) or "s"
+        meta = self.recv_meta([2], [3], local_slot_index=1, remote_slot_index=3)
+        meta.remote_engine_id = "10.0.0.1:7301"
+        conn._issue_read_for_req("r", meta)
+        ((sizes, l_offs, r_offs, session),) = reads
+        self.assertEqual(session, "pool")
+        self.assertEqual(l_offs, [32, 1008, 2100])
+        self.assertEqual(r_offs, [112, 5012, 9300])
+        self.assertEqual(sizes, [16, 4, 100])
+
+    def test_a_fabric_transfer_without_a_slot_is_refused_on_both_paths(self):
+        for mode in ("write", "read"):
+            conn = self.fabric_slot_conn(producer=False)
+            conn.transfer_mode = mode
+            conn.moriio_wrapper.read_remote_data = None  # never reached
+            meta = self.recv_meta([3], [2], local_slot_index=1)
+            meta.remote_engine_id = "10.0.0.1:7301"
+            conn.request_id_to_transfer_id = {"r": 77}
+            issue = conn._request_write if mode == "write" else conn._issue_read_for_req
+            with self.assertLogs("atom", "ERROR") as logs:
+                issue("r", meta)
+            self.assertIn("refusing to move the KV without it", logs.output[0])
+            self.assertEqual(conn.sent, [])
+            self.assertEqual(conn._failed_before_read, {"r"})
+            self.assertEqual(conn.notified, [(77, "10.0.0.1", 7302)])
+
     def test_the_producer_refuses_a_short_source(self):
         conn = self.make(producer=True)
         conn._get_or_build_sessions = lambda engine_id: ([], None)

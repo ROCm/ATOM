@@ -929,6 +929,23 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
+        local_slot = int(getattr(meta, "local_slot_index", -1))
+        remote_slot = int(getattr(meta, "remote_slot_index", -1))
+        if (
+            self.use_fabric
+            and any(r.kind == "slot" for r in self._page_regions)
+            and (local_slot < 0 or remote_slot < 0)
+        ):
+            # As on the write path: the PAGE units alone would land.
+            logger.error(
+                "req %s: the fabric layout carries a STATE slot, but the read "
+                "names slot %d <- %d; refusing to move the KV without it",
+                req_id,
+                local_slot,
+                remote_slot,
+            )
+            self._fail_before_transfer(req_id, meta)
+            return
         try:
             self._read_blocks(
                 request_id=req_id,
@@ -939,8 +956,8 @@ class MoRIIOConnector(KVConnectorBase):
                 remote_handshake_port=meta.remote_handshake_port,
                 remote_dp_rank=meta.remote_dp_rank,
                 remote_tp_size=int(meta.tp_size or 0),
-                local_slot_index=int(getattr(meta, "local_slot_index", -1)),
-                remote_slot_index=int(getattr(meta, "remote_slot_index", -1)),
+                local_slot_index=local_slot,
+                remote_slot_index=remote_slot,
             )
         except Exception:
             # This runs on the worker's busy_loop, so letting this escape

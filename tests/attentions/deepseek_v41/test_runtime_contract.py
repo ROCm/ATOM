@@ -254,7 +254,7 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     for connector in ("lmcache_offload", "moriio"):
         with pytest.raises(
             ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+            match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
             "umbp_pool",
         ):
             validate_runtime_config(
