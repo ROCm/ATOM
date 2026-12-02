@@ -399,10 +399,9 @@ def test_an_abort_of_a_waiting_request_during_the_pause_finishes_it_through_the_
 
     handler._handle_abort_request({"req_id": aborted.id})
 
-    assert aborted.status.name == "ABORTED" and kept in sched.waiting
-    assert not engine.is_drained(), "the abort is reclaimed by the next pass"
-    sched.schedule()
-    assert aborted not in sched.waiting and sched.take_rejected() == [aborted]
+    assert aborted not in sched.waiting and kept in sched.waiting
+    assert not engine.is_drained(), "the finished request is still to be reported"
+    assert sched.take_rejected() == [aborted]  # answered as a rejected waiting request is
     assert list(sched.waiting) == [kept] and engine.is_drained()
 
 
@@ -531,9 +530,13 @@ def test_the_manager_pause_returns_the_id_its_resume_must_carry():
     pause_id = mgr.pause_generation("wait", timeout=20.0)
     mgr.resume_generation(pause_id)
 
-    assert [c for c, _ in sent] == [PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD]
+    assert [c for c, _ in sent] == [
+        PAUSE_GENERATION_CMD,
+        PAUSE_DRAINED_CMD,
+        RESUME_GENERATION_CMD,
+    ]
     assert sent[0][1] == {"mode": "wait", "pause_id": pause_id}
-    assert sent[1][1] == {"pause_id": pause_id}
+    assert sent[2][1] == {"pause_id": pause_id}
 
 
 def test_the_manager_polls_every_engine_until_all_are_drained():
@@ -602,6 +605,7 @@ def test_paused_resumes_after_the_body_even_when_it_raises():
         raise KeyError("body")
     assert [c for c, _ in sent] == [
         PAUSE_GENERATION_CMD,
+        PAUSE_DRAINED_CMD,
         RESUME_GENERATION_CMD,
         PAUSE_GENERATION_CMD,
         RESUME_GENERATION_CMD,
