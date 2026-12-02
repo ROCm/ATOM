@@ -670,21 +670,21 @@ def state_tier_chunk_tokens(config) -> int:
 
 
 def state_tier_verified_for_s(config) -> float:
-    """`tier_verified_for_s` for one worker's CPU tier (LMCache's CPU pool,
-    UMBP's state budget), the floor when it cannot be read. Like
+    """How long a confirmed image is trusted without a touch on the hosting
+    backend: `tier_verified_for_s` of LMCache's CPU pool, UMBP's own
+    ``umbp_store.state_verified_for_s``; the floor when it cannot be read. Like
     `state_tier_chunk_tokens`, call it only when a tier is hosted."""
     profile, kvcfg = _state_tier_profile(config)
     try:
-        pool_gib = float(profile.pool_gib(kvcfg))
+        return float(profile.verified_for_s(kvcfg))
     except Exception:  # noqa: BLE001 - `state_tier_chunk_tokens` logged why
         logger.warning(
             "state offload: %s is unknown; a confirmed "
             "state image is trusted for %.0f s",
-            profile.pool_name,
+            profile.trust_source,
             _TIER_VERIFIED_MIN_S,
         )
-        pool_gib = 0.0
-    return tier_verified_for_s(pool_gib)
+        return tier_verified_for_s(0.0)
 
 
 @dataclass(frozen=True)
@@ -693,17 +693,18 @@ class _StateTierProfile:
 
     Each reader takes the backend's own transfer config (a `multi` composite's
     sub-connector, unwrapped): `chunk_tokens` the joint KV leg's grid,
-    `pool_gib` what the touch-verification window scales with, `cpu_bytes`
-    the per-worker image budget the index mirrors, `nominate_at_ready`
-    whether a READY checkpoint is offered to the tier at once.
+    `verified_for_s` the touch-verification window (`trust_source` names what
+    it is read from), `cpu_bytes` the per-worker image budget the index
+    mirrors, `nominate_at_ready` whether a READY checkpoint is offered to the
+    tier at once.
     """
 
     label: str
-    pool_name: str
+    trust_source: str
     layouts: frozenset[str]
     pp_layouts: frozenset[str]
     chunk_tokens: Callable[[dict], int]
-    pool_gib: Callable[[dict], float]
+    verified_for_s: Callable[[dict], float]
     cpu_bytes: Callable[[dict], int]
     nominate_at_ready: Callable[[dict], bool]
 
@@ -732,6 +733,13 @@ def _umbp_state_budget_gib(kvcfg: dict) -> float:
     return state_budget_gib(kvcfg)
 
 
+def _umbp_state_verified_for_s(kvcfg: dict) -> float:
+    # Its own setting, not the budget's: the budget only sizes the index.
+    from atom.kv_transfer.offload.umbp_store.config import state_verified_for_s
+
+    return state_verified_for_s(kvcfg)
+
+
 def _umbp_nominates_at_ready(kvcfg: dict) -> bool:
     # An eager KV tier stores each image as its checkpoint turns READY. A lazy
     # one stores an image beside the KV it belongs to, when HBM demotes that
@@ -744,11 +752,11 @@ def _umbp_nominates_at_ready(kvcfg: dict) -> bool:
 
 _LMCACHE_PROFILE = _StateTierProfile(
     label="LMCache",
-    pool_name="LMCache's CPU pool size",
+    trust_source="LMCache's CPU pool size",
     layouts=_STATE_TIER_LAYOUTS,
     pp_layouts=_PP_STATE_TIER_LAYOUTS,
     chunk_tokens=_lmcache_chunk_tokens,
-    pool_gib=_lmcache_pool_gib,
+    verified_for_s=lambda kvcfg: tier_verified_for_s(_lmcache_pool_gib(kvcfg)),
     cpu_bytes=lambda _kvcfg: state_tier_cpu_bytes(),
     nominate_at_ready=lambda _kvcfg: True,
 )
@@ -760,11 +768,11 @@ _STATE_TIER_PROFILES: dict[str, _StateTierProfile] = {
     "lmcache_offload": _LMCACHE_PROFILE,
     "umbp_store": _StateTierProfile(
         label="UMBP",
-        pool_name="the UMBP state budget (umbp_store.state_budget_gib)",
+        trust_source="umbp_store.state_verified_for_s",
         layouts=frozenset({"kimi_k3"}),
         pp_layouts=frozenset({"kimi_k3"}),
         chunk_tokens=_umbp_chunk_tokens,
-        pool_gib=_umbp_state_budget_gib,
+        verified_for_s=_umbp_state_verified_for_s,
         cpu_bytes=lambda kvcfg: int(_umbp_state_budget_gib(kvcfg) * (1 << 30)),
         nominate_at_ready=_umbp_nominates_at_ready,
     ),

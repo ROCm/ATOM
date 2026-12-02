@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import MockConfig
 
+from atom.kv_transfer.offload.umbp_store.config import parse_umbp_store_config
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.state_offload import (
@@ -77,9 +78,19 @@ def test_umbp_hosts_kimi_k3s_state_tier(composite, policy):
 
 def test_the_joint_grid_and_the_trust_window_are_umbps():
     assert state_tier_chunk_tokens(_config(_multi(_umbp()))) == 128
-    for budget, window in ((8, 5.0), (128, 32.0), (1000, 60.0)):
+    # The trust window is its own setting: sizing the index leaves it alone.
+    for budget in (8, 128, 375, 1000):
         config = _config(_multi(_umbp(state_budget_gib=budget)))
-        assert state_tier_verified_for_s(config) == window
+        assert state_tier_verified_for_s(config) == 32.0
+    config = _config(_multi(_umbp(state_budget_gib=375, state_verified_for_s=12.5)))
+    assert state_tier_verified_for_s(config) == 12.5
+
+
+def test_a_bad_umbp_trust_window_is_refused():
+    with pytest.raises(ValueError, match="state_verified_for_s"):
+        parse_umbp_store_config(_umbp(state_verified_for_s=0)["kv_connector_extra_config"])
+    parsed = parse_umbp_store_config(_umbp()["kv_connector_extra_config"])
+    assert parsed.state_verified_for_s == 32.0 and parsed.state_budget_gib == 128.0
 
 
 def test_the_index_counts_the_umbp_state_budget_across_the_stages():

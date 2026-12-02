@@ -95,10 +95,15 @@ class UMBPStoreOffloadConfig:
     # Kimi-K3 only: GiB of KDA state images one worker's stage is expected to
     # keep on the server, averaged over the PP stages. Advisory -- UMBP has no
     # per-class quota and ATOM cannot remove an image -- so it only bounds the
-    # scheduler's index of stored images (`state_tier_cpu_entries`) and how
-    # long a confirmed image is trusted without a touch
-    # (`state_tier_verified_for_s`).
+    # scheduler's index of stored images (`state_tier_cpu_entries`).
     state_budget_gib: float = 128.0
+    # Kimi-K3 only: seconds an image the server confirmed (a store or a touch
+    # verdict) is trusted without another touch (`state_tier_verified_for_s`).
+    # What it guards against is the server's LRU evicting the image, so it
+    # follows how fast the server's DRAM turns over, not how many images the
+    # index may name; it used to be derived from `state_budget_gib`, and 32 s
+    # is what the default budget gave (128 GiB x 0.25 s/GiB).
+    state_verified_for_s: float = 32.0
     # Kimi-K3 only: MiB of the transfer pool's registered memory carved into
     # image-sized staging lanes (`StateStagingPool`), which every state image
     # passes through on its way to and from the server. At least two lanes
@@ -147,6 +152,15 @@ def state_budget_gib(kv_transfer_config: Mapping[str, Any] | None) -> float:
     return _positive_number(
         f"{KEY_PREFIX}state_budget_gib",
         extra.get(f"{KEY_PREFIX}state_budget_gib", 128.0),
+    )
+
+
+def state_verified_for_s(kv_transfer_config: Mapping[str, Any] | None) -> float:
+    """``umbp_store.state_verified_for_s``, read alone, like the budget."""
+    extra = offcfg.connector_extras(kv_transfer_config)
+    return _positive_number(
+        f"{KEY_PREFIX}state_verified_for_s",
+        extra.get(f"{KEY_PREFIX}state_verified_for_s", 32.0),
     )
 
 
@@ -229,6 +243,7 @@ def parse_umbp_store_config(
             minimum=0,
         ),
         state_budget_gib=state_budget_gib(kv_transfer_config),
+        state_verified_for_s=state_verified_for_s(kv_transfer_config),
         state_staging_mib=offcfg._strict_integer(
             f"{KEY_PREFIX}state_staging_mib",
             values.get("state_staging_mib", 80),
