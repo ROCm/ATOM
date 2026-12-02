@@ -86,7 +86,8 @@ pub struct RouterConfig {
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
     /// With `dp_aware`, address DP ranks on the prefill pool only: a decode worker stays
-    /// one worker, and its engine places each request on a rank.
+    /// one worker, and its engine places each request on a rank. The KV events of its
+    /// ranks are not followed, and idx2idx rank mapping is rejected.
     #[serde(default)]
     pub dp_aware_prefill_only: bool,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.

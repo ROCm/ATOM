@@ -32,7 +32,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for FindWorkerToUpdateStep {
 
         if workers_to_update.is_empty() {
             let error_msg = if dp_aware {
-                format!("No workers found with prefix {}@", worker_url)
+                format!("No worker found at {0} or with prefix {0}@", worker_url)
             } else {
                 format!("Worker {} not found", worker_url)
             };

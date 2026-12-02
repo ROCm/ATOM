@@ -40,7 +40,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for FindWorkersToRemoveStep {
 
         if workers_to_remove.is_empty() {
             let error_msg = if request.dp_aware {
-                format!("No workers found with prefix {}@", request.url)
+                format!("No worker found at {0} or with prefix {0}@", request.url)
             } else {
                 format!("Worker {} not found", request.url)
             };

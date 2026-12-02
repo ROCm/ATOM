@@ -4,13 +4,13 @@
 //! reports offloading to.
 
 use async_trait::async_trait;
-use tracing::warn;
+use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
-        ConnectionMode,
+        ConnectionMode, WorkerType,
     },
     kv_events::source,
 };
@@ -76,6 +76,17 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             let source = match worker.dp_rank().filter(|_| worker.is_dp_aware()) {
                 Some(rank) => sources.get_key_value(&(rank as u32)),
                 None if sources.len() == 1 => sources.first_key_value(),
+                None if app_context.router_config.dp_aware_prefill_only
+                    && matches!(worker.worker_type(), WorkerType::Decode) =>
+                {
+                    info!(
+                        worker = worker.url(),
+                        ranks = sources.len(),
+                        "A decode worker kept as one worker (--dp-aware-prefill-only): \
+                         the KV events of its ranks are not followed"
+                    );
+                    continue;
+                }
                 None => {
                     warn!(
                         worker = worker.url(),

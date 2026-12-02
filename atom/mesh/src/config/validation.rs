@@ -391,6 +391,15 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if config.dp_aware_prefill_only
+            && config.atom_pd_rank_mapping_policy == AtomPdRankMappingPolicy::Idx2Idx
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-aware-prefill-only leaves the decode rank to the engine, so \
+                         --atom-pd-rank-mapping-policy idx2idx has no decode rank to map to"
+                    .to_string(),
+            });
+        }
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();

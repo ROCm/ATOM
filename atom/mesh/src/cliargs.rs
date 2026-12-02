@@ -273,7 +273,9 @@ pub struct CliArgs {
     pub dp_aware: bool,
 
     /// With --dp-aware, address DP ranks on the prefill pool only: each decode engine
-    /// keeps placing requests on its own ranks (its --dp-load-balance)
+    /// keeps placing requests on its own ranks (its --dp-load-balance). The KV events of
+    /// a decode engine's ranks are then not followed (--kv-events), and idx2idx rank
+    /// mapping has no decode rank to map to: the two are rejected together
     #[arg(
         long,
         default_value_t = false,
@@ -834,6 +836,17 @@ mod tests {
             CliArgs::try_parse_from(args).map(|args| args.to_router_config(Vec::new()).unwrap())
         };
         assert!(parse(&["atomesh", "--dp-aware-prefill-only"]).is_err());
+        // idx2idx maps a prefill rank to a decode rank the router no longer addresses.
+        let idx2idx = CliArgs::try_parse_from([
+            "atomesh",
+            "--dp-aware",
+            "--dp-aware-prefill-only",
+            "--atom-pd-rank-mapping-policy",
+            "idx2idx",
+        ])
+        .unwrap()
+        .to_router_config(Vec::new());
+        assert!(idx2idx.is_err());
         let config = parse(&["atomesh", "--dp-aware", "--dp-aware-prefill-only"]).unwrap();
         assert!(config.dp_aware && config.dp_aware_prefill_only);
         assert!(

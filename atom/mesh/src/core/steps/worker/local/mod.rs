@@ -50,10 +50,12 @@ use crate::{
     protocols::worker_spec::{WorkerConfigRequest, WorkerUpdateRequest},
 };
 
-/// Find workers by URL, supporting both DP-aware (prefix match) and regular (exact match) modes.
+/// Find workers by URL: the ranks of a DP-aware worker, or the one worker at the URL.
 ///
-/// For DP-aware workers, finds all workers with URL prefix `{url}@`.
-/// For regular workers, finds the single worker with exact URL match.
+/// With `dp_aware`, finds all workers with URL prefix `{url}@`; when there is none, and
+/// without `dp_aware`, the single worker with exact URL match. So under `--dp-aware` a
+/// worker registered as one worker (a decode worker under `--dp-aware-prefill-only`) and
+/// a single rank addressed as `url@rank` are found as well.
 pub(crate) fn find_workers_by_url(
     registry: &WorkerRegistry,
     url: &str,
@@ -424,6 +426,8 @@ mod tests {
         // A decode worker kept as one worker (`--dp-aware-prefill-only`).
         assert_eq!(urls("http://d:8000", true), ["http://d:8000"]);
         assert_eq!(urls("http://d:8000", false), ["http://d:8000"]);
+        // One rank addressed by its own URL.
+        assert_eq!(urls("http://p:8000@0", true), ["http://p:8000@0"]);
         assert!(urls("http://p:8000", false).is_empty());
         assert!(urls("http://x:8000", true).is_empty());
     }

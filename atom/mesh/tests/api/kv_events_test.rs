@@ -313,6 +313,85 @@ async fn each_rank_of_a_dp_aware_worker_is_followed_until_the_worker_is_removed(
     worker.stop().await;
 }
 
+/// Under `--dp-aware-prefill-only` a prefill engine is registered as its ranks and a decode
+/// engine as one worker, whose ranks' KV events are not followed, and which is removed
+/// under its own URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefill_only_registers_a_decode_engine_as_one_worker() {
+    let mut engines = Vec::new();
+    for worker_type in [WorkerType::Prefill, WorkerType::Decode] {
+        let mut worker = MockWorker::new(MockWorkerConfig {
+            port: 0,
+            worker_type,
+            health_status: HealthStatus::Healthy,
+            response_delay_ms: 0,
+            fail_rate: 0.0,
+        });
+        let url = worker.start().await.unwrap();
+        worker.set_dp_size(2).await;
+        engines.push((worker, url));
+    }
+    let (prefill, decode) = (engines[0].1.clone(), engines[1].1.clone());
+    let source = json!({"endpoint": "tcp://127.0.0.1:1", "topic": "", "block_size": 4});
+    engines[1]
+        .0
+        .set_kv_event_sources(json!({"0": source, "1": source}))
+        .await;
+    let mut config = TestRouterConfig::random(3989);
+    config.kv_events = true;
+    config.dp_aware = true;
+    config.dp_aware_prefill_only = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let mut decode_id = String::new();
+    for (url, worker_type) in [(&prefill, "prefill"), (&decode, "decode")] {
+        let body = json!({"url": url, "worker_type": worker_type});
+        let (status, created) = call(&app, "POST", "/workers", Some(body)).await;
+        assert!(status.is_success(), "{status}");
+        registered(&app, &created).await;
+        decode_id = created["worker_id"].as_str().unwrap().to_string();
+    }
+    let listed = |workers: &Value| {
+        let mut urls: Vec<String> = workers["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|worker| worker["url"].as_str().unwrap().to_string())
+            .collect();
+        urls.sort();
+        urls
+    };
+    let (_, workers) = call(&app, "GET", "/workers", None).await;
+    let mut want = vec![
+        decode.clone(),
+        format!("{prefill}@0"),
+        format!("{prefill}@1"),
+    ];
+    want.sort();
+    assert_eq!(listed(&workers), want, "{workers}");
+    // The decode engine reports two ranks; neither is followed.
+    let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
+    assert_eq!((status, sources), (StatusCode::OK, json!([])));
+
+    let (status, _) = call(&app, "DELETE", &format!("/workers/{decode_id}"), None).await;
+    assert!(status.is_success(), "{status}");
+    let mut left = Vec::new();
+    for _ in 0..1500 {
+        let (_, workers) = call(&app, "GET", "/workers", None).await;
+        left = listed(&workers);
+        if left.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(left, [format!("{prefill}@0"), format!("{prefill}@1")]);
+    ctx.shutdown().await;
+    for (mut worker, _) in engines {
+        worker.stop().await;
+    }
+}
+
 /// Registered again at its address, as a DP-aware service that restarted is, a worker
 /// reads only the store its ranks report now: none when they leave it out, or report no
 /// sources at all. An answer it cannot read changes nothing.
