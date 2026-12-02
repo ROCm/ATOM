@@ -257,6 +257,33 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
         assert layer._quant_activation is m.qkv_chain.quant_activation
 
 
+def test_a_weight_discarding_sleep_drops_the_chain_scale_and_the_chain(m):
+    """`MemoryManagerMixin._release_weights` calls `release_weight_memory` on every
+    module that has `resume_weight_memory`: the layer frees the chain's weight scale
+    (GPU memory outside the parameters) and goes back to its qkv linear; the wake
+    does not bring the chain back (only `post_load` does)."""
+    layer = _layer(m, chain=True)
+    layer.project_qkv = layer.qkv_front
+    assert hasattr(layer, "resume_weight_memory")  # how the memory manager finds it
+    layer.release_weight_memory()
+    assert layer.qkv_chain_scale is None
+    assert layer.qkv_chain is False
+    assert layer.project_qkv == layer.qkv_proj.__call__
+    layer.resume_weight_memory()
+    assert layer.qkv_chain_scale is None
+    assert layer.project_qkv == layer.qkv_proj.__call__
+
+
+def test_a_weight_discarding_sleep_unbinds_the_models_chain_rows(m):
+    """With every layer's chain dropped, no capture may run the eager forward for it."""
+    model = _m3_model(m, rows=m.qkv_chain.chain_supported)
+    assert hasattr(model, "resume_weight_memory")
+    model.release_weight_memory()
+    assert model._qkv_chain_rows is None
+    model.resume_weight_memory()
+    assert model._qkv_chain_rows is None
+
+
 def _m3_model(m, rows=None):
     model = object.__new__(m.model.MiniMaxM3Model)
     torch.nn.Module.__init__(model)

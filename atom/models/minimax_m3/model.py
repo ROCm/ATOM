@@ -668,6 +668,18 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.qkv_chain = True
         self.project_qkv = self.qkv_front
 
+    def release_weight_memory(self) -> None:
+        """Rollout sleep that discards the weights (`MemoryManagerMixin`): drop the
+        chain's weight scale (GPU memory outside the parameters) and go back to the
+        qkv linear. The chain stays off after the wake: the scale is derived from
+        the weights, so only a load (`post_load`) builds it again."""
+        self.qkv_chain = False
+        self.qkv_chain_scale = None
+        self.project_qkv = self.qkv_proj.__call__
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: the parameters are placeholders until a load."""
+
     def qkv_front(
         self, hidden_states: torch.Tensor, x_scale: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -916,6 +928,15 @@ class MiniMaxM3Model(nn.Module):
             from atom.model_ops.minimax_m3 import qkv_chain
 
             self._qkv_chain_rows = qkv_chain.chain_supported
+
+    def release_weight_memory(self) -> None:
+        """Weight-discarding sleep: every layer drops its chain (see
+        `MiniMaxM3SparseAttention.release_weight_memory`), so no capture runs the
+        eager forward for it."""
+        self._qkv_chain_rows = None
+
+    def resume_weight_memory(self) -> None:
+        """Nothing to restore: only a load (`post_load`) enables the chain again."""
 
     def runs_eager(self, input_ids, positions, *args, **kwargs) -> bool:
         """`support_torch_compile` (asked outside compilation only): a CUDA-graph
