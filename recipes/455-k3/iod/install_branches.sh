@@ -10,7 +10,7 @@
 #   bash install_branches.sh                       # both repos at $REF from GitHub
 #   AITER_SRC=/root/.cache/aiter.bundle ATOM_SRC=/root/.cache/atom.bundle bash install_branches.sh
 #
-# Env: REF (default zejun/k3-455-dev-1201), AITER_REF / ATOM_REF (default $REF), AITER_SRC / ATOM_SRC (a remote URL or
+# Env: REF (default zejun/k3-455-dev-1201), AITER_REF (default zejun/k3-455-dev-1201-iod), ATOM_REF (default $REF), AITER_SRC / ATOM_SRC (a remote URL or
 # a git bundle; default the GitHub repos), AITER_DIR / ATOM_DIR (default /app/aiter, /app/ATOM), FORCE=1 to check out
 # over uncommitted changes to tracked files (they are lost).
 # Without GitHub access in the container, bundle the branches on a host that has the clones, based on the commit the
@@ -19,7 +19,7 @@
 set -euo pipefail
 
 REF=${REF:-zejun/k3-455-dev-1201}
-AITER_REF=${AITER_REF:-$REF}
+AITER_REF=${AITER_REF:-zejun/k3-455-dev-1201-iod}   # the IOD code; the megakernel is on $REF
 ATOM_REF=${ATOM_REF:-$REF}
 AITER_SRC=${AITER_SRC:-https://github.com/ROCm/aiter.git}
 ATOM_SRC=${ATOM_SRC:-https://github.com/ROCm/ATOM.git}

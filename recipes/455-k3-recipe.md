@@ -205,6 +205,9 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #              with a receive bound up to 2048 tokens (256 per rank at EP8) run dispatch, both GEMMs and combine in
 #              one launch. Default 0. Needs an aiter with #7345, and no kernel running beside it: A/B it with
 #              ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0, which moves the shared expert off its side stream
+#   D_MOE_LOC  AITER_MOE_LOC on D: 1 places the MoE weights IOD-locally at load (LLM-Booster #875; default 0). Needs
+#              aiter zejun/k3-455-dev-1201-iod (ROCm/aiter#8728 + #8997). On K3 only W13 (gate_up) is placed; W2 stays
+#              unplaced (N 3584). See recipes/455-k3/iod/
 #   D_SPEC_LOG  a path prefix on D: ATOM_SPEC_REQUEST_LOG, one JSON line per finished request with its context
 #              length and speculative acceptance (LLM-Booster #878). Default off
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
@@ -317,6 +320,7 @@ D)
   # draft from q and accepts by min(1, p/q) (output law unchanged). c192, 12-01: +20% tokens per forward, -13% ITL.
   [ "${D_LOSSLESS:-1}" = 1 ] && export ATOM_SPEC_LOSSLESS_SAMPLING=1
   [ "${D_MEGAKERNEL:-0}" = 1 ] && export AITER_MEGAKERNEL=1
+  [ "${D_MOE_LOC:-0}" != 0 ] && export AITER_MOE_LOC=$D_MOE_LOC
   [ -n "${D_SPEC_LOG:-}" ] && export ATOM_SPEC_REQUEST_LOG=$D_SPEC_LOG
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
@@ -510,6 +514,7 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
 | D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | on (to validate) | on (to validate) | on |
 | D decode megakernel (`AITER_MEGAKERNEL`, `D_MEGAKERNEL`; needs aiter#7345) | off | off | off (A/B) |
+| D IOD-local MoE weights (`AITER_MOE_LOC`, `D_MOE_LOC`; needs aiter#8728) | off (A/B) | off (A/B) | off (A/B) |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
 | P checkpoint store | 1600 images per stage | same | same |
 | P kernel switches (`AITER_SITUV2_A4W4`, `AITER_FLYDSL_STAGE2_FP8`) | on | on | on |

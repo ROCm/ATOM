@@ -14,8 +14,13 @@ TPOT −4.0% at c128 and −6.9% at c512 (ROCm/aiter#8728).
   is the method D's `ATOM_MORI_V2=1` MegaMoE path reads from (`MoriV2ModularKernel` hands `layer.w13_weight` etc. to
   `MegaMoEGfx1250`). It skips placement under `ATOM_USE_TRITON_MOE_DECODE` and EPLB, which read the weights another
   way. `--moe-backend mega` (`MegaMxfp4MoEMethod`) builds its own `_mega_*` copies and is not placed.
-- **Install:** `install_branches.sh` in the K3 container. It fetches `zejun/k3-455-dev-1201` of both repos (or `REF`,
-  `AITER_SRC` / `ATOM_SRC` from a git bundle) and clears `/root/.cache/atom`.
+- **Branches:** aiter `zejun/k3-455-dev-1201-iod` (the above) and ATOM `zejun/k3-455-dev-1201`.
+  - aiter `zejun/k3-455-dev-1201` carries the decode megakernel (ROCm/aiter#7345, LLM-Booster #865) instead.
+  - The two do not combine yet: #7345 and #8728 conflict in 21 hunks of the S1F / GEMM builder (each adds its own
+    builder arguments and placed-weight plumbing). A/B them on separate builds, and combine them once both pay.
+- **Install:** `install_branches.sh` in the K3 container. It fetches aiter `zejun/k3-455-dev-1201-iod` and ATOM
+  `zejun/k3-455-dev-1201` (or `AITER_REF` / `ATOM_REF`, or `AITER_SRC` / `ATOM_SRC` from a git bundle), and clears
+  `/root/.cache/atom`.
 
 ## What it covers on K3, and what it does not
 
