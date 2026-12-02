@@ -63,15 +63,18 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
+from contextlib import nullcontext
 from functools import partial
 from typing import Any
 
+import numpy as np
 import torch
 
 from atom.distributed.pp_transport import (
@@ -127,6 +130,46 @@ _MAX_SOURCE_READ_MARGIN_S = 60.0
 # Windows of the load region one load thread holds at once: the one its get
 # fills while the unpack of the one before it runs on the device.
 _LOAD_WINDOWS_PER_THREAD = 2
+# KV verify: chunk digests kept per worker, oldest dropped.
+_KV_VERIFY_DIGESTS_MAX = 1 << 20
+# KV verify outcomes, in the order [OFFLOAD-STORE-STATS] prints them.
+_KV_VERIFY_OUTCOMES = (
+    "kv_verify_ok",
+    "kv_verify_server_mismatch",
+    "kv_verify_dest_mismatch",
+    "kv_verify_unknown",
+)
+
+
+def _digest_bytes(data: np.ndarray) -> int:
+    """A 64-bit digest of a host byte array."""
+    try:
+        import xxhash
+    except ImportError:  # pragma: no cover - the image ships xxhash
+        return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
+    return xxhash.xxh64(data).intdigest()
+
+
+def _host_bytes(tensors: list[torch.Tensor], stream: Any) -> np.ndarray:
+    """The bytes of ``tensors`` (flat uint8), in order, on the host.
+
+    A device's are copied on ``stream`` into one pinned buffer and waited for
+    by that stream's own event, never by the forward's.
+    """
+    flat = [t.reshape(-1) for t in tensors]
+    if flat[0].device.type != "cuda":
+        return torch.cat(flat).numpy()
+    host = torch.empty(
+        sum(int(t.numel()) for t in flat), dtype=torch.uint8, pin_memory=True
+    )
+    with torch.cuda.device(flat[0].device), torch.cuda.stream(stream):
+        at = 0
+        for t in flat:
+            host[at : at + t.numel()].copy_(t, non_blocking=True)
+            at += t.numel()
+        done = atom_lmcache_staging.mark_submitted_work(stream)
+    atom_lmcache_staging.wait_marked_work(done)
+    return host.numpy()
 
 
 def _staging_buffer_bound() -> int:
@@ -308,6 +351,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Load threads of this worker (``OFFLOAD_LOAD_WORKERS``)."""
         return envs.OFFLOAD_LOAD_WORKERS
 
+    @classmethod
+    def _kv_verify_enabled(cls) -> bool:
+        """Whether this worker checks every chunk it loads against the bytes
+        it packed under that key (`_remember_chunk_digests`,
+        `_verify_window`); a backend's debug switch."""
+        return False
+
     def _init_worker_common(self, config, *, load_workers=None, **kwargs) -> None:
         if load_workers is None:
             load_workers = self._load_worker_count(config)
@@ -346,6 +396,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._load_complete_ms = 0.0
         # Where load unpacks run; set at registration.
         self._copy_streams: TierCopyStream | None = None
+        # The backend's KV verify (`_kv_verify_enabled`): the digest of the
+        # first bytes this worker packed under each chunk key, oldest dropped.
+        self._kv_verify = self._kv_verify_enabled()
+        self._kv_verify_digests: OrderedDict[str, int] = OrderedDict()
         # Why this worker loads nothing from the store any more, once it does
         # not: its own put (`_distrust_store`) or the backend's mark of it.
         self._store_distrusted: str | None = None
@@ -1014,6 +1068,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 pack_ms += (time.perf_counter() - t_pack0) * 1000
                 # Both paths return after their final stream sync: no GPU work of
                 # this segment still reads the source or writes the slots.
+                if self._kv_verify:
+                    self._remember_chunk_digests(keys, slots)
                 read_from = segment.start
                 if run is not None:
                     in_place_segments += 1
@@ -1272,9 +1328,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 job.loaded_chunks += len(window)
                 with job.lock:
                     job.in_flight += 1
+                verify = (
+                    (keys, window, req.block_ids, used) if self._kv_verify else None
+                )
                 try:
                     copies.complete_after(
-                        stream, partial(self._window_done, job, current, keep_alive)
+                        stream,
+                        partial(self._window_done, job, current, keep_alive, verify),
                     )
                 except BaseException:
                     with job.lock:  # not handed over: the window is still ours
@@ -1380,12 +1440,24 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         return stream, (run, owner)
 
     def _window_done(
-        self, job: _LoadJob, slots: list[Slot], keep_alive: Any, ok: bool
+        self,
+        job: _LoadJob,
+        slots: list[Slot],
+        keep_alive: Any,
+        verify: Any,
+        ok: bool,
     ) -> None:
         """The reaper: a window's unpack is done (or its wait failed). Its
         slots go back -- only once the device is idle if the wait failed --
-        and the load reports once its last window is in."""
+        and the load reports once its last window is in. With KV verify on,
+        the window is checked first, while its slots still hold what the
+        store returned."""
         del keep_alive  # held until here: the unpack read it
+        if ok and verify is not None:
+            try:
+                self._verify_window(*verify)
+            except Exception:  # a check that fails says nothing of the load
+                logger.exception("%s: a KV verify check raised", self.LABEL)
         if ok:
             self._pool.release(slots)
         else:
@@ -1477,6 +1549,100 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._report_load_terminal(req, ok=failure is None)
         finally:
             job.future.set_result(None)
+
+    # -- KV verify -----------------------------------------------------------
+    def _remember_chunk_digests(self, keys: list[str], slots: list[Slot]) -> None:
+        """Keep the digest of each chunk just packed into ``slots`` under its
+        key: the first one only, as the store keeps the first put of a key.
+        Read on the stream the pack ran on, after it."""
+        data = _host_bytes([slot.tensor for slot in slots], self._in_place_stream())
+        size = self._chunk_bytes
+        with self._stats_lock:
+            digests = self._kv_verify_digests
+            for index, key in enumerate(keys):
+                if key not in digests:
+                    digests[key] = _digest_bytes(
+                        data[index * size : (index + 1) * size]
+                    )
+            while len(digests) > _KV_VERIFY_DIGESTS_MAX:
+                digests.popitem(last=False)
+
+    def _verify_window(
+        self, keys: list[str], window: range, block_ids: list[int], used: list[Slot]
+    ) -> None:
+        """Check a window whose unpack is done, chunk by chunk, against the
+        digest of what this worker packed under its key: the bytes the store
+        returned (still in ``used``), and its destination blocks packed back
+        into the chunk layout. On the reaper's own stream, waited for there.
+
+        A slot released or refilled before its unpack read it, or an unpack
+        into the wrong blocks, is a destination mismatch.
+        """
+        stream = self._copy_streams.stream()
+        returned = _host_bytes([slot.tensor for slot in used], stream)
+        landed = self._repack_destination(window, block_ids, stream)
+        size = self._chunk_bytes
+        outcomes: Counter = Counter()
+        for index, key in enumerate(keys):
+            part = slice(index * size, (index + 1) * size)
+            with self._stats_lock:
+                expected = self._kv_verify_digests.get(key)
+            got = _digest_bytes(returned[part])
+            dest = None if landed is None else _digest_bytes(landed[part])
+            if expected is None:
+                outcome = "kv_verify_unknown"
+            elif got != expected:
+                outcome = "kv_verify_server_mismatch"
+            elif dest is not None and dest != expected:
+                outcome = "kv_verify_dest_mismatch"
+            else:
+                outcome = "kv_verify_ok"
+            outcomes[outcome] += 1
+            if outcome in ("kv_verify_server_mismatch", "kv_verify_dest_mismatch"):
+                logger.error(
+                    "[UMBP-KV-VERIFY] %s rank=%s key=%s chunk=%d stored=%016x "
+                    "returned=%016x dest=%s %s",
+                    self.LABEL,
+                    self._rank,
+                    key,
+                    window.start + index,
+                    expected,
+                    got,
+                    "-" if dest is None else f"{dest:016x}",
+                    outcome,
+                )
+        with self._stats_lock:
+            self._load_counts.update(outcomes)
+
+    def _repack_destination(
+        self, window: range, block_ids: list[int], stream: Any
+    ) -> np.ndarray | None:
+        """``window``'s destination blocks packed back into the chunk layout,
+        on the host; None where the codec cannot pack in place."""
+        if not self._in_place:
+            return None
+        codec = self._codec
+        chunk = self.chunk_size
+        per_chunk = chunk // self.virtual_block_size
+        offsets = range(len(window))
+        groups = self._gpu_connector._ranges_to_block_ids(
+            [offset * chunk for offset in offsets],
+            [(offset + 1) * chunk for offset in offsets],
+            block_ids=block_ids[window.start * per_chunk : window.stop * per_chunk],
+        )
+        device = torch.device(codec.device)
+        scratch = torch.empty(
+            len(window) * self._chunk_bytes, dtype=torch.uint8, device=device
+        )
+        on_device = device.type == "cuda"
+        with torch.cuda.stream(stream) if on_device else nullcontext():
+            owner = codec.prepare_block_id_groups(
+                [groups], device=codec.device, stream=stream
+            )
+            codec.gpu_to_chunk_major_device_buffer_prepared(
+                scratch, owner, 0, stream=stream
+            )
+        return _host_bytes([scratch], stream)
 
     # -- in-place copies ---------------------------------------------------
     def _in_place_stream(self) -> torch.cuda.Stream:
@@ -1674,6 +1840,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             0 if copies is None else copies.reaper.pending(),
             "forward" if copies is None else copies.mode,
         )
+        if self._kv_verify:
+            logger.info(
+                "[OFFLOAD-STORE-STATS] rank=%s %s kv_verify_digests=%d",
+                self._rank,
+                " ".join(f"{name}={load_counts[name]}" for name in _KV_VERIFY_OUTCOMES),
+                len(self._kv_verify_digests),
+            )
 
 
 def _synchronize(device: torch.device) -> None:

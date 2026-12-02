@@ -2390,6 +2390,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verify_slot_mismatch / verify_unknown / verify_put_differs). Off by
     # default: every store and load copies its image to the host.
     "ATOM_UMBP_STATE_VERIFY": lambda: _flag_env("ATOM_UMBP_STATE_VERIFY"),
+    # umbp_store (debugging), ATOM_UMBP_STATE_VERIFY's twin for the KV leg:
+    # each worker keeps a digest of every chunk it packs for a put, and checks
+    # each chunk it loads, once its unpack is done, twice -- the bytes the
+    # server returned, and the destination blocks packed back -- counted in
+    # [OFFLOAD-STORE-STATS] (kv_verify_ok / kv_verify_server_mismatch /
+    # kv_verify_dest_mismatch / kv_verify_unknown), an ERROR line per
+    # mismatch. Off by default: every save and load copies its chunks to the
+    # host, and the check holds the copy reaper.
+    "ATOM_UMBP_KV_VERIFY": lambda: _flag_env("ATOM_UMBP_KV_VERIFY"),
     # umbp_store: a load's unpacks and the KDA images' copies run on a copy
     # stream of each copying thread's own, ordered by events (the forward
     # stream waits for none of them; `tier_copy_stream`). 0 puts them back on

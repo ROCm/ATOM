@@ -126,6 +126,10 @@ class UMBPStoreOffloadConnector(K3StateTierWorkerMixin, KVStoreOffloadConnector)
         return envs.ATOM_UMBP_COPY_STREAM
 
     @classmethod
+    def _kv_verify_enabled(cls) -> bool:
+        return envs.ATOM_UMBP_KV_VERIFY
+
+    @classmethod
     def _load_worker_count(cls, config: Any) -> int:
         """``OFFLOAD_LOAD_WORKERS`` when set; else as many KV load threads as
         image load threads (`_state_load_workers`): a Kimi-K3 tier hit is

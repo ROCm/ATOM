@@ -218,7 +218,7 @@ class FakeInPlaceCodec:
         assert stream is owner.stream
         blocks = [block for chunk in owner.groups[index] for block in chunk]
         self._note("pack", stream, blocks)
-        data = b"".join(_page_pattern(b) for b in blocks)
+        data = b"".join(self.kv.get(b, _page_pattern(b)) for b in blocks)
         buf[: len(data)].copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
 
 
