@@ -2635,7 +2635,7 @@ models:
           concurrency: [384]
 
         # recipes/DeepSeek-V4.1-Flash-PD.md's c768: a 1 TiB Store, the fine
-        # decode capture table and four API servers on the decode side.
+        # decode capture table and four API servers on both engines.
         - &dsv41f_4p8d_dep8_c768
           <<: *dsv41f_4p8d_dep8
           name: dsv41f-4p8d-dep4-dep8-mcstore-c768
@@ -2657,6 +2657,16 @@ models:
               # rdma6 and rdma7 are on NUMA1 and no prefill rank uses them.
               MOONCAKE_STORE_OWNERS: "0:768:rdma6;1:256:rdma7"
             decode: *dsv41f_d_8gpu_dep_env
+          # Four API servers on the prefill side too. The recipe puts an
+          # ingress of four processes before the router; a cell has none, and
+          # one front-end process on the prefill engine did not keep up with
+          # 768 sessions: the router's requests to it failed in bursts and its
+          # /health timed out, three times in a row in runs 46549572654 and
+          # 46797804035, which then lost every prefill worker ten minutes into
+          # the window ("no available workers").
+          prefill:
+            <<: *dsv41f_p
+            extra_args: "--enable-dp-attention --enable-expert-parallel --moe-backend mega --all2all-backend high-throughput --dp-load-balance share_cache --long-prefill-token-threshold 8192 --api-server-count 4"
           decode:
             <<: *dsv41f_d_dep4
             tp: 8
