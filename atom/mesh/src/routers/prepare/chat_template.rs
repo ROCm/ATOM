@@ -89,90 +89,21 @@ pub fn process_chat_messages(
     )
 }
 
-/// The label with an ATOM worker's reasoning toggle, `[name, off value, on value]`:
-/// GetModelInfo's `reasoning_toggle_json`.
-const REASONING_TOGGLE_LABEL: &str = "reasoning_toggle_json";
-
-/// What an ATOM model's chat renders its reasoning controls with: its toggle, if any.
-pub(crate) struct AtomChat {
-    pub toggle: Option<(String, Value, Value)>,
-}
-
-impl AtomChat {
-    /// The model's, from the first of its `workers` with the toggle label.
-    pub(crate) fn of(workers: &[Arc<dyn Worker>]) -> Result<Self, String> {
-        let toggle = workers
-            .iter()
-            .find_map(|worker| worker.metadata().labels.get(REASONING_TOGGLE_LABEL))
-            .map(|json| {
-                serde_json::from_str(json)
-                    .map_err(|e| format!("Invalid {REASONING_TOGGLE_LABEL} label {json}: {e}"))
-            })
-            .transpose()?;
-        Ok(Self { toggle })
-    }
-}
-
 /// What an ATOM worker's chats render with besides the template, from its `labels`: its
 /// default template kwargs and its reasoning toggle, compared as JSON.
 pub(crate) fn render_settings(labels: &HashMap<String, String>) -> [Option<Value>; 2] {
-    [DEFAULT_TEMPLATE_KWARGS_LABEL, REASONING_TOGGLE_LABEL].map(|label| {
+    [DEFAULT_TEMPLATE_KWARGS_LABEL, super::REASONING_TOGGLE_LABEL].map(|label| {
         let json = labels.get(label)?;
         Some(serde_json::from_str(json).unwrap_or_else(|_| Value::from(json.as_str())))
     })
 }
 
-/// The efforts ATOM's chat templates read (`VALID_TEMPLATE_EFFORTS` in
-/// atom/entrypoints/openai/reasoning.py); ATOM's HTTP chat drops any other.
-const ATOM_TEMPLATE_EFFORTS: [&str; 3] = ["low", "high", "max"];
-
-/// As `process_chat_messages`, with the request's template kwargs over `default_kwargs`;
-/// for an ATOM model (`atom`), its reasoning effort then over both as ATOM's HTTP chat
-/// applies it (`apply_reasoning_controls`): "none" switches the toggle off, an effort
-/// its templates read becomes `thinking_effort`.
-pub fn process_chat_messages_with_defaults(
+/// The kwargs a chat renders with: `default_kwargs`, then its reasoning effort and its own.
+pub(crate) fn merged_template_kwargs(
     request: &ChatCompletionRequest,
-    tokenizer: &dyn Tokenizer,
     default_kwargs: Option<&HashMap<String, Value>>,
-    atom: Option<&AtomChat>,
-) -> Result<ProcessedMessages, String> {
+) -> HashMap<String, Value> {
     let mut combined_template_kwargs = default_kwargs.cloned().unwrap_or_default();
-
-    if let (None, Some(reasoning_effort)) = (atom, &request.reasoning_effort) {
-        combined_template_kwargs.insert(
-            "reasoning_effort".to_string(),
-            Value::String(reasoning_effort.clone()),
-        );
-    }
-
-    if let Some(template_kwargs) = &request.chat_template_kwargs {
-        for (key, value) in template_kwargs {
-            combined_template_kwargs.insert(key.clone(), value.clone());
-        }
-    }
-    let effort = request.reasoning_effort.as_deref();
-    if let (Some(atom), Some(effort)) = (atom, effort) {
-        if let (Some((name, off, _)), "none") = (&atom.toggle, effort) {
-            combined_template_kwargs.insert(name.clone(), off.clone());
-        }
-        if ATOM_TEMPLATE_EFFORTS.contains(&effort) {
-            let effort = Value::String(effort.to_string());
-            combined_template_kwargs.insert("thinking_effort".to_string(), effort);
-        }
-    }
-
-    render_chat_messages(
-        request,
-        &request.messages,
-        tokenizer,
-        &combined_template_kwargs,
-    )
-}
-
-/// The template kwargs `process_chat_messages` renders `request` with.
-pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
-    let kwargs_capacity = 1 + request.chat_template_kwargs.as_ref().map_or(0, |k| k.len());
-    let mut combined_template_kwargs = HashMap::with_capacity(kwargs_capacity);
 
     if let Some(reasoning_effort) = &request.reasoning_effort {
         combined_template_kwargs.insert(
@@ -186,8 +117,21 @@ pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String
             combined_template_kwargs.insert(key.clone(), value.clone());
         }
     }
-
     combined_template_kwargs
+}
+
+/// As `process_chat_messages`, rendered with `template_kwargs`, the merged kwargs.
+pub fn process_chat_messages_with_kwargs(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    template_kwargs: &HashMap<String, Value>,
+) -> Result<ProcessedMessages, String> {
+    render_chat_messages(request, &request.messages, tokenizer, template_kwargs)
+}
+
+/// The template kwargs `process_chat_messages` renders `request` with.
+pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
+    merged_template_kwargs(request, None)
 }
 
 /// `process_chat_messages` with `messages` in place of the request's own and
