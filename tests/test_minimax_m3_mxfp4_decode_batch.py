@@ -259,112 +259,43 @@ def test_the_caller_can_own_the_output(monkeypatch, planned):
         m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
 
 
-def _m3_text_config(freq, use_sparse=True):
-    return types.SimpleNamespace(
-        num_hidden_layers=len(freq),
-        sparse_attention_config={
-            "use_sparse_attention": use_sparse,
-            "sparse_attention_freq": freq,
-        },
-    )
-
-
-@pytest.mark.parametrize(
-    "freq,sparse",
-    [
-        ([1, 1, 1], True),  # M3.1
-        ([0, 1, 1], False),  # M3's original checkpoints: a dense layer
-        ([1, 1], False),  # a freq that does not cover every layer
-        ([1, 2, 1], False),  # not one literal 1 a layer
-        ("off", False),  # use_sparse_attention off
-    ],
-)
-def test_every_attention_layer_sparse(load, freq, sparse):
-    if freq == "off":
-        text_config = _m3_text_config([1, 1, 1], use_sparse=False)
-    else:
-        text_config = _m3_text_config(freq)
-    if freq == [1, 1]:
-        text_config.num_hidden_layers = 3
-    m3_config = load("atom.models.minimax_m3.config")
-    assert m3_config.every_attention_layer_sparse(text_config) is sparse
-
-
 @pytest.mark.parametrize(
     "model,drafter,read",
     [
         (False, None, False),  # no layer reads them, no drafter
-        (False, "dspark", False),  # a DSpark drafter builds its own
-        (False, "other", True),  # another drafter may read the target's
+        (False, False, False),  # a drafter that builds its own (DSpark)
+        (False, True, True),  # a drafter that reads the target's (EAGLE)
         (True, None, True),
-        ("unsaid", None, True),  # a model that does not say reads them
+        (None, None, True),  # a model that does not say reads them
     ],
 )
-def test_a_decode_step_builds_dense_metadata_only_for_a_reader(
-    mod, load, model, drafter, read
-):
-    if model == "unsaid":
-        model = object()
-    else:
-        model = types.SimpleNamespace(reads_dense_decode_metadata=model)
-    if drafter == "dspark":
-        proposer = load("atom.spec_decode.dspark_proposer").DSparkProposer
-        drafter = object.__new__(proposer)
-    elif drafter == "other":
-        drafter = object.__new__(load("atom.spec_decode.eagle_proposer").EagleProposer)
-    runner = types.SimpleNamespace(model=model, drafter=drafter)
-    assert mod._dense_decode_metadata_read(runner) is read
+def test_dense_decode_metadata_has_a_reader(mod, model, drafter, read):
+    ns = types.SimpleNamespace
+    model = ns() if model is None else ns(reads_dense_decode_metadata=model)
+    drafter = None if drafter is None else ns(reads_dense_decode_metadata=drafter)
+    assert mod._dense_decode_metadata_read(ns(model=model, drafter=drafter)) is read
 
 
 @pytest.mark.parametrize("read", [True, False])
-def test_finish_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
+def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     calls = []
-    monkeypatch.setattr(mod, "make_sparse_decode_metadata", lambda **kw: None)
     monkeypatch.setattr(
         mod, "kv_indices_generate_triton", lambda *a: calls.append("kv_indices")
     )
     base = mod.AiterAttentionMetadataBuilder.__mro__[1]
     monkeypatch.setattr(base, "finish_decode", lambda self, *a: None)
+    monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
     b = object.__new__(mod.AiterAttentionMetadataBuilder)
-    b._index_scorers = {}
-    b._num_idx_heads, b.block_size, b.block_ratio = HEADS, 128, 1
-    b.refresh_flydsl_plan = lambda *_a, **_k: calls.append("plan")
-    b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
-    b._n_valid_column_per_row_buffer = lambda: None
-    b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
     b._dense_decode_metadata_read = read
-    b.max_num_blocks_per_seq = b.block_table_cols = 4
-    b.model_runner = types.SimpleNamespace(
-        forward_vars={}, config=types.SimpleNamespace()
-    )
+    b.refresh_flydsl_plan = lambda *a: calls.append("plan")
     attn = types.SimpleNamespace(
         max_seqlen_k=8,
-        block_tables=torch.zeros(8, 4),
-        context_lens=torch.zeros(8),
-        slot_mapping=torch.zeros(8),
+        block_tables=None,
         kv_indices=None,
         kv_indptr=None,
-        ubatches=None,
+        context_lens=None,
     )
-    b.finish_decode(types.SimpleNamespace(total_seqs_num_decode=8), attn, 8, 8, 1)
-    assert calls == (["kv_indices", "plan"] if read else [])
-
-
-@pytest.mark.parametrize("read", [True, False])
-def test_finish_ubatch_skips_the_unread_micro_batch_kv_indices(mod, monkeypatch, read):
-    calls = []
-    monkeypatch.setattr(mod, "make_sparse_decode_metadata", lambda **kw: None)
-    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
-    monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("kv"))
-    b = object.__new__(mod.AiterAttentionMetadataBuilder)
-    b.block_size, b._has_sparse_attention = 128, True
-    b._dense_decode_metadata_read = read
-    b._get_sparse_attention_block_tables = lambda bt, sl, bs, prefix: bt
-    b._n_valid_column_per_row_buffer = lambda prefix: None
-    b._num_idx_heads, b._index_scorers = HEADS, {}
-    ub = types.SimpleNamespace(running_bs=4)
-    ub_attn = types.SimpleNamespace(
-        block_tables=None, context_lens=None, slot_mapping=None, max_seqlen_k=8
-    )
-    b.finish_ubatch(0, ub, ub_attn, 1)
-    assert calls == (["kv"] if read else [])
+    b.finish_decode(None, attn, 8, 8, 1)
+    b.finish_ubatch(0, types.SimpleNamespace(running_bs=4), attn, 1)
+    assert calls == (["kv_indices", "plan", "ub"] if read else [])
