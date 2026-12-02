@@ -2405,7 +2405,9 @@ class CoreManager:
                 )
             ):
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"{self.label}: the running requests did not finish")
+                    raise TimeoutError(
+                        f"{self.label}: the running requests did not finish"
+                    )
                 action = None
                 time.sleep(0.05)
             yield
