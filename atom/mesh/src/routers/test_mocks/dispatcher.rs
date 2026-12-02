@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -56,6 +56,7 @@ impl Dispatcher for MockDispatcher {
         &self,
         placement: &PlacementPlan,
         _payload: &mut GenerationPayload,
+        _tokenizer: &Arc<dyn crate::tokenizer::traits::Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
         let (placement_kind, worker_url) = match placement {
             PlacementPlan::Single { worker, .. } => ("single", worker.url().to_string()),

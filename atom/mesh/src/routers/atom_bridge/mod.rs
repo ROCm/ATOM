@@ -148,7 +148,7 @@ const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-co
 const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 /// A request's DP session and parent session ids from its headers.
-fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     let header = |name: &str| {
         headers
             .get(name)

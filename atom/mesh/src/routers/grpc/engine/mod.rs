@@ -1,5 +1,6 @@
 //! gRPC engine: the only subtree that imports `mesh_grpc::*`.
 
+pub(crate) mod atom;
 pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
@@ -24,15 +25,18 @@ use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata}
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::TokenChunk;
 use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
+use crate::tokenizer::traits::Tokenizer;
 
 pub use pd_stream_merge::merge_pd_streams;
 
 #[async_trait]
 pub(crate) trait Dispatcher: Send + Sync {
+    /// `tokenizer` is the request's; an ATOM worker's stop strings are encoded with it.
     async fn dispatch(
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError>;
 }
 
@@ -42,8 +46,9 @@ impl Dispatcher for GrpcEngine {
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
-        GrpcEngine::dispatch(self, placement, payload).await
+        GrpcEngine::dispatch(self, placement, payload, tokenizer).await
     }
 }
 
@@ -59,10 +64,11 @@ impl GrpcEngine {
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
         match placement {
             PlacementPlan::Single { worker, .. } => {
-                self.dispatch_one(worker, payload, ProtoErrorRole::Worker)
+                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, tokenizer)
                     .await
             }
             PlacementPlan::Pair {
@@ -74,12 +80,11 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
-                let (prefill_result, decode_result) = tokio::join!(
-                    self.dispatch_one(prefill, payload_ref, ProtoErrorRole::Prefill),
-                    self.dispatch_one(decode, payload_ref, ProtoErrorRole::Decode),
-                );
-                let prefill_stream = prefill_result?;
-                let decode_stream = decode_result?;
+                // The first leg to fail drops the other, which cancels its call.
+                let (prefill_stream, decode_stream) = tokio::try_join!(
+                    self.dispatch_one(prefill, payload_ref, ProtoErrorRole::Prefill, tokenizer),
+                    self.dispatch_one(decode, payload_ref, ProtoErrorRole::Decode, tokenizer),
+                )?;
                 Ok(merge_pd_streams(
                     prefill_stream,
                     decode_stream,
@@ -94,6 +99,7 @@ impl GrpcEngine {
         worker: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         role: ProtoErrorRole,
+        tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
         let mut client = get_grpc_client_from_worker(worker)
             .await
@@ -105,6 +111,12 @@ impl GrpcEngine {
             }
             GrpcClient::Vllm(_) => {
                 ProtoGenerateRequest::Vllm(Box::new(payload_to_proto::to_vllm_proto(payload)))
+            }
+            GrpcClient::Atom(atom_client) => {
+                let request =
+                    atom::request::generate_request(payload, worker.as_ref(), tokenizer.as_ref())?;
+                let stream = atom::stream::AtomStream::open(atom_client, request).await?;
+                return Ok(TokenHandle::new(stream));
             }
         };
 
