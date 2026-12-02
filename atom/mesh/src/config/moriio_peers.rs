@@ -101,7 +101,12 @@ fn validate_entry(peer: &VllmMoriioPeer) -> Result<(), String> {
         ));
     }
     let start = peer.dp_start_rank.unwrap_or(0);
-    if local > peer.dp_size || !start.is_multiple_of(local) || start + local > peer.dp_size {
+    if local > peer.dp_size
+        || !start.is_multiple_of(local)
+        || start
+            .checked_add(local)
+            .is_none_or(|end| end > peer.dp_size)
+    {
         return Err(format!(
             "MoRI-IO peer {url}: dp_start_rank {start} with dp_size_local {local} must be a \
              multiple of dp_size_local inside dp_size {}",
@@ -288,6 +293,11 @@ mod tests {
                 vec![node(url, "a", 4, Some(8), None)],
             ),
             ("nonzero", vec![node(url, "a", 4, Some(0), None)]),
+            // dp_start_rank + dp_size_local would overflow: rejected, no panic.
+            (
+                "multiple of dp_size_local",
+                vec![node(url, "a", 8, Some(4), Some(usize::MAX - 3))],
+            ),
         ];
         for (expected, peers) in cases {
             let error = group_moriio_peers(&peers).unwrap_err();

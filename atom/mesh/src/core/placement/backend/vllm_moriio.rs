@@ -97,6 +97,8 @@ impl VllmMoriioAdapter {
             );
         }
         match as_count(kv, "remote_dp_size_local") {
+            // vLLM's default: unset (0) means `remote_dp_size`, one node holds
+            // the whole pool. The consumer reads it the same way.
             Some(0) => {}
             Some(local) if local == dp_size || (dp_size == 1 && local == 1) => {}
             Some(local) => {
