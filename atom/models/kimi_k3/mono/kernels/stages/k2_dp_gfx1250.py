@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""K2-DP: the MoE layer's BF16 latent projections on one rank of K3's decode
+instance (DP attention, EP MoE through MegaMoE: TP 1), as TDM GEMV launches.
+
+The production path runs them as three BF16 GEMMs that gfx1250 has no tuned
+kernel for (LLM-Booster #738, c512: the router at 0.8 TB/s, the latent down at
+1.2 and the latent up at 2.7, ~80 us of each MoE layer's step):
+
+* the front (``build_dp_front``): ``router_logits = x @ gate^T`` (896 rows) and
+  ``latent = x @ routed_expert_down_proj^T`` (3584 rows), both bf16, from one
+  read of ``x``, the MLP-side AttnRes output;
+* the up (``build_dp_up``): ``routed = normed @ routed_expert_up_proj^T`` (7168
+  rows), behind the routed norm.
+
+Each output is the f32 WMMA sum of its row rounded to bf16 once, as the
+production GEMMs leave it (their summation order differs). Rows past the
+step's are neither read nor written.
+
+A CTA owns two 16-row tasks of one weight (``gemv_tdm_gfx1250.project``) and
+walks the step's rows in groups of ``GROUP_ROWS``: each group one TDM pipeline
+over its rows, the weights re-read past the first (kept in L2 for that), its
+outputs stored before the next group starts. The step's row count is a kernel
+argument, so one build serves every width up to ``MAX_ROWS``.
+"""
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr import gpu, range_constexpr
+from flydsl.expr.rocdl import cluster
+from flydsl.expr.typing import Int32, Int64
+
+from atom.models.kimi_k3.mono.kernels.stages import gemv_gfx1250
+from atom.models.kimi_k3.mono.kernels.stages import gemv_tdm_gfx1250 as gemv_tdm
+from atom.models.kimi_k3.mono.kernels.stages.gemv_layout import tdm_lds_words
+from atom.models.kimi_k3.mono.sources import SOURCES
+from atom.mono.device.ops import rsrc, traced
+from atom.mono.plan.architecture import GFX1250
+from atom.mono.runtime.abi import KernelAbi
+
+HIDDEN = 7168
+LATENT = 3584
+EXPERTS = 896
+THREADS = 256
+WAVES = 8
+ROWS = 16
+# Token rows one TDM pipeline holds: four M16 tiles, the widest
+# ``gemv_tdm.project`` is built and measured for.
+GROUP_ROWS = 64
+TILES = GROUP_ROWS // ROWS
+# The widest step the buffers are sized for (a DP rank's rows: running requests
+# times the verify width). Wider steps take the production GEMMs.
+MAX_ROWS = 512
+ACCUMULATOR_WORDS = WAVES * GFX1250.wave_size * gemv_gfx1250.ACCUMULATOR_ELEMENTS
+# A CTA's two tasks; the epilogue gives a tile's two tasks a round of threads:
+# thread t finishes task t // 128, token t % 128 // 8, rows 2 (t % 8) and + 1.
+TASKS = 2
+assert THREADS == TASKS * ROWS * 8
+# Copies of the weights stay in L2: a CTA reads its 2 x 16 rows once a group.
+_KEEP_WEIGHTS = 0
+
+ROUTER_PAIRS = EXPERTS // (TASKS * ROWS)
+LATENT_PAIRS = LATENT // (TASKS * ROWS)
+FRONT_CTAS = ROUTER_PAIRS + LATENT_PAIRS
+UP_CTAS = HIDDEN // (TASKS * ROWS)
+# The TDM GEMV launches in clusters; every CTA of a cluster walks the same
+# groups and slabs, so they meet at every cluster barrier.
+assert FRONT_CTAS % 4 == 0 and UP_CTAS % 4 == 0
+
+DP_FRONT_ABI = KernelAbi(
+    ("x", "router_weight", "latent_weight", "router_logits", "latent", "rows")
+)
+DP_UP_ABI = KernelAbi(("x", "up_weight", "routed", "rows"))
+
+
+@dataclass(frozen=True)
+class DpProjectionKernel:
+    name: str
+    launcher: object
+    grid: tuple[int]
+    block: tuple[int]
+    abi: KernelAbi
+    launch_count: int = 1
+
+
+@fx.struct
+class _GemvLds:
+    gemv: fx.Array[fx.Int32, sum(tdm_lds_words(GROUP_ROWS, TASKS)), 16]
+
+
+@fx.struct
+class _RedLds:
+    # Both tasks' accumulators of every tile of a group.
+    red: fx.Array[fx.Float32, TASKS * TILES * ACCUMULATOR_WORDS, 16]
+
+
+@fx.union
+class _OverlayLds:
+    """The accumulators overlay the GEMV's LDS (the two do not fit side by
+    side): they are written once every wave is past its last read of it."""
+
+    gemv: _GemvLds
+    red: _RedLds
+
+
+@traced
+def _project_groups(lds, x, k, rows, w, w_rows, row0, out, out_rows, lane, wave, tid):
+    """``out[r, row0 : row0 + 32] = bf16(x[r] @ w[row0 : row0 + 32]^T)`` for
+    every step row ``r < rows``, ``GROUP_ROWS`` rows a pipeline. ``out`` is
+    row-major with ``out_rows`` bf16 a row."""
+
+    task = tid // (ROWS * 8)
+    local_token = tid % (ROWS * 8) // 8
+    row_pair = tid % 8
+    groups = (rows + (GROUP_ROWS - 1)) // GROUP_ROWS
+    for group in range(fx.Int32(0), groups):
+        first = group * GROUP_ROWS
+        valid = fx.min(rows - first, fx.Int32(GROUP_ROWS))
+        accumulators = gemv_tdm.project(
+            lds.gemv.ptr,
+            x + fx.Int64(first) * fx.Int64(k * 2),
+            k,
+            GROUP_ROWS,
+            w,
+            w_rows,
+            k,
+            [row0, row0 + ROWS],
+            lane,
+            wave,
+            valid=valid,
+            weight_cache_policy=_KEEP_WEIGHTS,
+        )
+        # Every wave past its last read of the GEMV's LDS, which ``red`` overlays.
+        gpu.barrier()
+        for tile in range_constexpr(TILES):
+            for index in range_constexpr(TASKS):
+                gemv_gfx1250.store_accumulator(
+                    accumulators[index][tile],
+                    lds.red.ptr + (TASKS * tile + index) * ACCUMULATOR_WORDS,
+                    wave,
+                    lane,
+                )
+        gpu.barrier()
+        for tile in range_constexpr(TILES):
+            token = tile * ROWS + local_token
+            if token < valid:
+                slot = lds.red.ptr + (TASKS * tile + task) * ACCUMULATOR_WORDS
+                low = gemv_gfx1250.row_sum(slot, 2 * row_pair, local_token, WAVES)
+                high = gemv_gfx1250.row_sum(slot, 2 * row_pair + 1, local_token, WAVES)
+                bo.buffer_store(
+                    fx.Vector.from_elements([low, high], fx.Float32)
+                    .to(fx.BFloat16)
+                    .bitcast(fx.Int32)[0],
+                    rsrc(out),
+                    ((first + token) * out_rows + row0 + task * ROWS) // 2 + row_pair,
+                )
+        # The cluster's next group multicasts its first token slab into every
+        # CTA's LDS, ``red`` included: no CTA may still be reading it.
+        cluster.cluster_barrier()
+
+
+def _wave_lane():
+    tid = fx.thread_idx.x
+    return tid, tid % GFX1250.wave_size, tid // GFX1250.wave_size
+
+
+def build_dp_front() -> DpProjectionKernel:
+    """The router logits and the latent of a step's rows in one launch: CTA
+    ``p < ROUTER_PAIRS`` owns router rows ``[32 p, 32 p + 32)``, the others
+    latent rows ``[32 (p - ROUTER_PAIRS), + 32)``."""
+
+    name = f"k3_k2_dp_gfx1250_front_g{GROUP_ROWS}"
+    sources = SOURCES
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        rows: Int32,
+    ):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        pair = fx.Int32(fx.block_idx.x)
+        is_router = pair < ROUTER_PAIRS
+        w = is_router.select(router_weight, latent_weight)
+        out = is_router.select(router_logits, latent)
+        w_rows = is_router.select(fx.Int32(EXPERTS), fx.Int32(LATENT))
+        row0 = is_router.select(pair, pair - ROUTER_PAIRS) * (TASKS * ROWS)
+        union = fx.SharedAllocator().allocate(_OverlayLds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+        _project_groups(
+            lds, x, HIDDEN, rows, w, w_rows, row0, out, w_rows, lane, wave, tid
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        router_weight: Int64,
+        latent_weight: Int64,
+        router_logits: Int64,
+        latent: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            router_weight,
+            latent_weight,
+            router_logits,
+            latent,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(FRONT_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_FRONT_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (FRONT_CTAS,), (THREADS,), DP_FRONT_ABI)
+
+
+def build_dp_up() -> DpProjectionKernel:
+    """The latent up-projection of a step's normed rows: CTA ``p`` owns rows
+    ``[32 p, 32 p + 32)`` of the ``[HIDDEN, LATENT]`` weight."""
+
+    name = f"k3_k2_dp_gfx1250_up_g{GROUP_ROWS}"
+    sources = SOURCES
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def kernel(x: Int64, up_weight: Int64, routed: Int64, rows: Int32):
+        _ = sources
+        tid, lane, wave = _wave_lane()
+        row0 = fx.Int32(fx.block_idx.x) * (TASKS * ROWS)
+        union = fx.SharedAllocator().allocate(_OverlayLds)
+        lds = SimpleNamespace(gemv=union.gemv.peek().gemv, red=union.red.peek().red)
+        _project_groups(
+            lds,
+            x,
+            LATENT,
+            rows,
+            up_weight,
+            fx.Int32(HIDDEN),
+            row0,
+            routed,
+            fx.Int32(HIDDEN),
+            lane,
+            wave,
+            tid,
+        )
+
+    @flyc.jit
+    def launch(
+        x: Int64,
+        up_weight: Int64,
+        routed: Int64,
+        rows: Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        _ = sources
+        kernel(
+            x,
+            up_weight,
+            routed,
+            rows,
+            value_attrs=gemv_tdm.CLUSTER_LAUNCH["value_attrs"],
+        ).launch(
+            grid=(UP_CTAS,),
+            block=(THREADS,),
+            stream=stream,
+            cluster=gemv_tdm.CLUSTER_LAUNCH["cluster"],
+        )
+
+    DP_UP_ABI.check(kernel, launch)
+    return DpProjectionKernel(name, launch, (UP_CTAS,), (THREADS,), DP_UP_ABI)
