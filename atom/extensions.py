@@ -73,14 +73,18 @@ def load_extensions() -> tuple[str, ...]:
         points: dict[str, list] = {}
         for point in _entry_points():
             points.setdefault(point.name, []).append(point)
-        if any(n in ("*", "all") for n in names):
-            names = sorted(points)
-        missing = [n for n in names if n not in points]
+        # An extension that is named is refused when it is not installed, whether or
+        # not `*` / `all` is there too: check the names before expanding them.
+        missing = [n for n in names if n not in ("*", "all") and n not in points]
         if missing:
             raise ExtensionLoadError(
                 f"ATOM_EXTENSIONS names {missing}, not installed in group "
                 f"{ENTRY_POINT_GROUP!r} (installed: {sorted(points)})"
             )
+        if any(n in ("*", "all") for n in names):
+            # The named ones keep their place; every other installed one follows.
+            explicit = [n for n in names if n not in ("*", "all")]
+            names = explicit + [n for n in sorted(points) if n not in explicit]
         for name in names:
             if name in _loaded:
                 continue

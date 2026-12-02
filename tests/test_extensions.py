@@ -113,6 +113,30 @@ def test_a_named_extension_that_is_not_installed_refuses_the_start(monkeypatch):
     assert extensions.loaded_extensions() == {}
 
 
+@pytest.mark.parametrize("value", ["*,zzz", "zzz,all", "a,*,zzz"])
+def test_a_named_extension_that_is_not_installed_refuses_the_start_with_a_star_too(
+    monkeypatch, value
+):
+    seen = []
+    _installed(monkeypatch, _point("a", lambda: seen.append("a")))
+    monkeypatch.setenv("ATOM_EXTENSIONS", value)
+    with pytest.raises(extensions.ExtensionLoadError, match=r"\['zzz'\].*installed"):
+        extensions.load_extensions()
+    assert seen == [] and extensions.loaded_extensions() == {}
+
+
+def test_a_named_extension_keeps_its_place_before_what_the_star_adds(monkeypatch):
+    seen = []
+    _installed(
+        monkeypatch,
+        _point("a", lambda: seen.append("a")),
+        _point("b", lambda: seen.append("b")),
+        _point("c", lambda: seen.append("c")),
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "c,*")
+    assert extensions.load_extensions() == ("c", "a", "b") and seen == ["c", "a", "b"]
+
+
 def test_an_extension_provided_by_two_packages_refuses_the_start(monkeypatch):
     _installed(
         monkeypatch,
