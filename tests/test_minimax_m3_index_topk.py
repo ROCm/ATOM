@@ -571,15 +571,16 @@ def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
 
 @gpu
 @pytest.mark.parametrize(
-    "width,emit",
+    "width,emit,past_work_gate",
     [
-        (m._AITER_MIN_PREFILL_WIDTH, False),
-        (m._AITER_MIN_PREFILL_WIDTH + 252, False),
-        (m._AITER_MIN_WIDTH_WITH_EMIT, True),
+        (m._AITER_MIN_PREFILL_WIDTH, False, False),
+        (m._AITER_MIN_PREFILL_WIDTH + 252, False, False),
+        (m._AITER_MIN_WIDTH_WITH_EMIT, True, False),
+        (640, True, True),
     ],
 )
 def test_the_prefill_selectors_agree_where_the_dispatch_switches(
-    monkeypatch, width, emit
+    monkeypatch, width, emit, past_work_gate
 ):
     """Prefill counterpart of the decode agreement test (valarLip review, #3788).
 
@@ -587,9 +588,11 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
     the Triton fallback -- the dispatch's only claim is that the cheaper one
     computes the same answer. Each gate is tested with the emission it governs:
     ``_AITER_MIN_PREFILL_WIDTH`` (512, and a ragged width past it) without
-    emission, and ``_AITER_MIN_WIDTH_WITH_EMIT`` (2048) with emission -- an
-    emitting prefill below 2048 stays on Triton, so comparing it there would be
-    vacuous. Ragged prefixes, and the page-16 SHUFFLE emitted table
+    emission, and with emission both ``_AITER_MIN_WIDTH_WITH_EMIT`` (2048) on a
+    few rows and W640 on a chunk whose rows * width passes
+    ``_AITER_MIN_CELLS_PER_CU`` per CU (~6.6K rows on 256 CUs) -- an emitting
+    prefill below both stays on Triton, so comparing it there would be vacuous.
+    Ragged prefixes, and the page-16 SHUFFLE emitted table
     (``pages_per_block=8``, ``block_page_stride=8`` -- the
     ``minimax_m3_index_topk`` defaults).
 
@@ -610,6 +613,10 @@ def test_the_prefill_selectors_agree_where_the_dispatch_switches(
     # Ragged q-lens and prefixes, every row exactly `width` valid blocks so the
     # prefill dispatch routes to aiter at this width.
     qlens = [8, 5, 11, 3]
+    if past_work_gate:
+        # Four ragged requests whose selector rows just pass the work gate.
+        need = m._compute_units(0) * m._AITER_MIN_CELLS_PER_CU // width + 64
+        qlens = [need // 4 + d for d in (40, -24, 8, -24)]
     prefixes = [width * bs - q for q in qlens]
     kw = _inputs(qlens, prefixes, 1, "cuda")
     md = make_sparse_prefill_metadata(

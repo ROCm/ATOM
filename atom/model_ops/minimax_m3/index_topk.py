@@ -368,7 +368,8 @@ def _emit_sparse_block_table_kernel(
     launch that a captured replay does not pay at all. In decode only the
     first half is why `_AITER_MIN_WIDTH_WITH_EMIT` asks for a wider row than
     the bare selection does; an eager prefill pays the second half too, which
-    is why prefill keeps that gate when it emits.
+    is why an emitting gfx950 prefill also needs rows * width past
+    `_AITER_MIN_CELLS_PER_CU` per CU.
     """
     pid_q = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -857,23 +858,38 @@ def _alloc_emit(
 # rows); prefill without emission and decode without emission, none (aiter is
 # faster at every width measured, from W128); decode with emission between W1024
 # and W1536. Every gate below sits at or above its device crossover.
-# Host time is not in the table: one back-to-back call takes ~30us of wall with
-# aiter + emit (two launches and their Python) against ~21us for the one fused
-# Triton launch, at every row count measured (16..16K), and ~11us for aiter
-# without emission. A captured decode replay does not pay it; an eager prefill
-# step does wherever the host is the bound, as on a short prefill (R=128 W768:
-# 29.7 vs 21.6us wall for a 6.2 vs 11.0us device win), ~9us per sparse layer.
 #
-# So prefill without emission takes aiter from `_AITER_MIN_PREFILL_WIDTH` (512,
-# the earlier selector-only crossover, which aiter wins at in both device and
-# wall time at every row count), while prefill with emission keeps the decode
-# `_AITER_MIN_WIDTH_WITH_EMIT`. The 512 gate is a gfx950 measurement and
-# `_aiter_selector_wins` applies it on gfx950 only; any other arch but gfx1250
-# serves prefill with the decode gates until it is benched.
+# Host time decides prefill with emission. aiter + emit is two launches and
+# their Python, ~30-44us of back-to-back wall per call at every size measured;
+# the one fused Triton launch is ~21-24us until its device time passes that.
+# Over the 56 emitting prefill cells measured (R 16..16K, W 128..2048), one rule
+# picks the wall winner in every cell: rows * width against
+# compute_units * _AITER_MIN_CELLS_PER_CU (256 CUs * 16K = ~4.19M cells here).
+#   above it, 16 cells, aiter wins wall and device, e.g. aiter/Triton wall us
+#     R=8K W640 30.9/40.2, R=8K W1024 30.4/41.2, R=16K W512 30.5/43.4,
+#     R=16K W1024 32.3/74.5, R=16K W2048 44.3/150.8;
+#   at or below it, 40 cells, Triton wins wall (aiter still wins device), e.g.
+#     R=128 W768 29.7/21.6, R=4K W1024 31.5/24.2 (exactly 4.19M cells),
+#     R=8K W512 30.7/22.9 (exactly 4.19M cells).
+# So a gfx950 prefill that emits takes aiter above that work, which is the
+# 8K-16K-token chunks native prefill emits in. It also keeps the decode
+# `_AITER_MIN_WIDTH_WITH_EMIT` (2048) from main: Triton's cost grows with width
+# at any row count and nothing wider than W2048 is measured, so the five
+# small-row W2048 cells (R 16..2048, Triton wall 21-28us against aiter's 30-32us,
+# aiter still faster on device) keep main's route rather than sending every
+# wider row to Triton unmeasured.
+#
+# A prefill that does not emit takes aiter from `_AITER_MIN_PREFILL_WIDTH` (512,
+# the earlier selector-only crossover): aiter wins there on device and on wall
+# (~11us of wall with one launch, against Triton's ~21us) at every row count
+# measured. A captured decode replay pays no host time and keeps the width gates.
+# Both prefill rules are gfx950 measurements and `_aiter_selector_wins` applies
+# them on gfx950 only; any other arch but gfx1250 serves prefill with the decode
+# gates until it is benched.
 #
 # gfx1250's wave32 build has a different crossover: the row count reaches tens
 # of thousands in DPEP prefill, and its one-pass narrowing repays the separate
-# emit launch once rows * width supplies 16K cells per CU. The work gate keeps
+# emit launch once rows * width supplies `_AITER_MIN_CELLS_PER_CU` per CU. The work gate keeps
 # short eager calls on the fused Triton selector instead of turning a device win
 # into two host submissions. Complete-path A/B at width 1895/3942 was
 # 128.2 -> 113.9us and 189.4 -> 167.8us; DPEP q16K was 655.2 -> 579.2us
@@ -883,7 +899,9 @@ _AITER_MIN_WIDTH_WITH_EMIT = 2048
 # Prefill (decode_max_q == 0) without emission, gfx950 only; see the table above.
 _AITER_MIN_PREFILL_WIDTH = 512
 _GFX1250_AITER_MIN_WIDTH = 512
-_GFX1250_AITER_MIN_CELLS_PER_CU = 1 << 14
+# Work (selector rows * width) per CU from which aiter repays its extra launch
+# in an eager prefill: gfx1250 prefill, and gfx950 prefill with emission.
+_AITER_MIN_CELLS_PER_CU = 1 << 14
 
 
 def _aiter_selector_wins(
@@ -902,12 +920,17 @@ def _aiter_selector_wins(
             return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
         return (
             width >= _GFX1250_AITER_MIN_WIDTH
-            and selector_rows * width >= compute_units * _GFX1250_AITER_MIN_CELLS_PER_CU
+            and selector_rows * width >= compute_units * _AITER_MIN_CELLS_PER_CU
         )
-    if decode_max_q == 0 and arch == "gfx950" and not emit:
-        # Prefill without emission: the gfx950 gate from the table above. With
-        # emission, and on other (non-gfx1250) archs, the decode gate below.
-        return width >= _AITER_MIN_PREFILL_WIDTH
+    if decode_max_q == 0 and arch == "gfx950":
+        # Prefill, from the table above: without emission a width gate; with it
+        # the work gate, or main's width gate for the rows wider than measured.
+        if not emit:
+            return width >= _AITER_MIN_PREFILL_WIDTH
+        return (
+            selector_rows * width > compute_units * _AITER_MIN_CELLS_PER_CU
+            or width >= _AITER_MIN_WIDTH_WITH_EMIT
+        )
     return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
 
 
