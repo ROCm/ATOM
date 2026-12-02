@@ -8,6 +8,7 @@ agreement without importing the GPU engine or replacing the loop with a model.
 
 import ast
 import heapq
+import queue
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,7 +97,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             _dp_group_hidden_work=False,
             _dp_round_heap=[],
             _dp_round_expired=set(),
-            replies=[],
+            output_queue=queue.Queue(),
             skew=skew.get(rank, 0.0),
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
@@ -184,9 +185,6 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             return True
 
         engine.pull_and_process_input_queue = pull
-        engine.output_queue = SimpleNamespace(
-            put_nowait=lambda item, e=engine: e.replies.append(item)
-        )
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue,
             push_metrics=lambda: None,
@@ -426,7 +424,7 @@ def test_a_command_the_group_finds_expired_runs_nowhere_and_fails_everywhere():
     assert not failures
     for e in engines:
         assert _dp_runs(e) == [], f"rank {e.rank} ran it"
-        ((_, reply),) = e.replies
+        ((_, reply),) = list(e.output_queue.queue)
         assert reply["request_id"] == "r1" and "none of them ran it" in reply["error"]
 
 
@@ -435,5 +433,5 @@ def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
     engines, failures = _run([1] * 4, lambda r, t: t < 20, commands, shutdown_at=20)
 
     assert not failures
-    assert all(_dp_runs(e) == [] and e.replies == [] for e in engines)
+    assert all(_dp_runs(e) == [] and e.output_queue.empty() for e in engines)
     assert all(len(e._dp_round_heap) == (1 if e.rank < 3 else 0) for e in engines)
