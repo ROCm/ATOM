@@ -38,8 +38,13 @@ class RailEnginePool:
         primary_device,
         devices,
         local_ip_for_device: Callable[[str], str],
+        thread_initializer: Callable[[], None] | None = None,
     ):
         self._factory = factory
+        # Run first in each initialize_rails() thread, as the send workers'
+        # executor initializer runs first in theirs (the connector passes
+        # torch.cuda.set_device for its device).
+        self._thread_initializer = thread_initializer
         self._primary_device = primary_device
         self._devices = frozenset(devices)
         if not primary_device or primary_device not in self._devices:
@@ -74,6 +79,15 @@ class RailEnginePool:
 
         def init_one(device):
             try:
+                if self._thread_initializer is not None:
+                    try:
+                        self._thread_initializer()
+                    except Exception as exc:
+                        # Cache it like a registration failure: no retry on
+                        # the request path.
+                        with self._device_locks[device]:
+                            self._errors.setdefault(device, str(exc))
+                        raise
                 self._initialize(device)
             except Exception:
                 logger.exception("PD_RAIL_INIT_FAILED device=%s", device)

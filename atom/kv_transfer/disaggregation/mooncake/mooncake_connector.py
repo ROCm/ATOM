@@ -1308,6 +1308,9 @@ class MooncakeConnector(KVConnectorBase):
                 # Every engine uses the reachable control address. Each
                 # engine's device filter independently selects its RDMA rail.
                 local_ip_for_device=lambda _device: self.local_ip,
+                # Same thread setup as the send workers that used to run
+                # this registration (_make_send_executor).
+                thread_initializer=lambda: torch.cuda.set_device(self._cuda_device),
             )
             logger.info(
                 "Mooncake matched rails enabled: primary=%s rails=%s",

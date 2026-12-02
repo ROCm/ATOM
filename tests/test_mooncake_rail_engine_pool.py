@@ -2,7 +2,7 @@
 """CPU tests for per-rail registration ownership and concurrent first use."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event
+from threading import Barrier, Event, current_thread
 from unittest.mock import Mock, call
 
 import pytest
@@ -371,6 +371,62 @@ def test_initialize_rails_keeps_a_failed_rail_failed_and_serves_the_rest():
         assert pool.get(device).device == device
     assert pool.get("ionic_2") is primary
     assert len(created) == 3  # the failed rail is not retried
+
+
+def test_initialize_rails_runs_thread_initializer_first_in_each_rail_thread():
+    events = []
+
+    class RecordingEngine(FakeEngine):
+        def initialize(self, ip, metadata, protocol, device):
+            events.append(("engine", current_thread().name))
+            return super().initialize(ip, metadata, protocol, device)
+
+    def thread_initializer():
+        events.append(("init", current_thread().name))
+
+    pool = RailEnginePool(
+        RecordingEngine,
+        FakeEngine(),
+        "ionic_2",
+        ["ionic_2", "ionic_4", "ionic_6"],
+        lambda device: "127.0.0.1",
+        thread_initializer=thread_initializer,
+    )
+    pool.set_regions([1024], [64])
+    assert pool.initialize_rails() == []
+
+    for device in ("ionic_4", "ionic_6"):
+        name = f"rail-init-{device}"
+        in_thread = [kind for kind, thread in events if thread == name]
+        assert in_thread == ["init", "engine"]
+
+
+def test_failed_thread_initializer_fails_only_that_rail_and_is_cached():
+    created = []
+
+    def factory():
+        engine = FakeEngine()
+        created.append(engine)
+        return engine
+
+    def thread_initializer():
+        if current_thread().name == "rail-init-ionic_6":
+            raise RuntimeError("set_device failed")
+
+    pool = RailEnginePool(
+        factory,
+        FakeEngine(),
+        "ionic_2",
+        ["ionic_2", "ionic_4", "ionic_6"],
+        lambda device: "127.0.0.1",
+        thread_initializer=thread_initializer,
+    )
+    pool.set_regions([1024], [64])
+    assert pool.initialize_rails() == ["ionic_6"]
+    with pytest.raises(RuntimeError, match="previously failed: set_device failed"):
+        pool.get("ionic_6")
+    assert pool.get("ionic_4").device == "ionic_4"
+    assert len(created) == 1  # the failed rail is never created
 
 
 def test_initialize_rails_requires_regions():

@@ -73,7 +73,9 @@ registers every discovered rail, including rails a given consumer may never
 use. Engines are cached for the connector's lifetime, with at most one engine
 per allowlisted HCA, and no transfer waits on a registration. Only a pool used
 without `initialize_rails()` initializes a rail on first request; the connector
-always runs it before serving. Ready rails are read without a lock. Every extra engine registers the same memory ranges,
+always runs it before serving. Each rail-init thread first sets the
+connector's CUDA device, as the send workers do. Ready rails are read without
+a lock. Every extra engine registers the same memory ranges,
 including slot and index staging buffers, using its own memory keys. This
 adds registration and connection resources; it does not allocate another KV
 cache. KV buffers must outlive the pool, and replacing live registrations is
