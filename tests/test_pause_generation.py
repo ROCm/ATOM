@@ -478,7 +478,9 @@ def test_a_wait_is_refused_while_asleep_a_keep_is_not():
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
     engine._is_rl_weights_offloaded = True  # asleep
 
-    assert "held already" in _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait"})["error"]
+    assert (
+        "held already" in _run(engine, PAUSE_GENERATION_CMD, {"mode": "wait"})["error"]
+    )
     assert "error" not in _run(engine, PAUSE_GENERATION_CMD, {"mode": "keep"})
     assert engine._generation_paused and engine._is_rl_weights_offloaded
 
