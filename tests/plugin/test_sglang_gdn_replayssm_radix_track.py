@@ -47,6 +47,11 @@ def _backend(layer_cache, cache_indices):
     )
     pool = SimpleNamespace(
         mamba2_layer_cache=lambda _layer_id: layer_cache,
+        mamba2_layer_index=lambda _layer_id: 0,
+        mamba_map={3: 0},
+        mamba_pool=SimpleNamespace(
+            mamba_cache=SimpleNamespace(temporal=layer_cache.temporal.unsqueeze(0))
+        ),
         get_speculative_mamba2_params_all_layers=lambda: all_layers,
     )
     return SimpleNamespace(

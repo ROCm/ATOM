@@ -115,7 +115,12 @@ def _run(impl, layer_cache, cache_indices, mixed_qkv, a, b, replay: bool):
     linear_backend = SimpleNamespace(
         forward_metadata=SimpleNamespace(mamba_cache_indices=cache_indices),
         req_to_token_pool=SimpleNamespace(
-            mamba2_layer_cache=lambda _layer_id: layer_cache
+            mamba2_layer_cache=lambda _layer_id: layer_cache,
+            mamba2_layer_index=lambda _layer_id: 0,
+            mamba_map={LAYER_NUM: 0},
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(temporal=layer_cache.temporal.unsqueeze(0))
+            ),
         ),
     )
     forward_batch = SimpleNamespace(
