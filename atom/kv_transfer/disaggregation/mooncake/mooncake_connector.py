@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
@@ -59,6 +60,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
 )
@@ -416,7 +418,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # request, only for a D that declared it can receive chunked transfer.
         early_handoff = bool(self.is_producer and envs.ATOM_PD_EARLY_HANDOFF)
         self.enable_chunked_transfer = (
-            kv_transfer_config.get("enable_chunked_transfer", False) or early_handoff
+            producer_chunked_transfer(kv_transfer_config)
+            if self.is_producer
+            else kv_transfer_config.get("enable_chunked_transfer", False)
         )
         # Whether an early request may allocate before D's write request
         # (`_may_allocate_before_d`). Every use of the state below is behind it.
@@ -1257,7 +1261,6 @@ class MooncakeConnector(KVConnectorBase):
         # By default, register only with the GPU's PCIe-local NIC. Alternate-HCA
         # mode registers a single engine on multiple NICs. On rail-isolated fabrics,
         # matched-rail mode instead selects a single-HCA engine per request.
-        mooncake_hca.configure_transport(self.protocol)
         configured_ib_device = (
             kv_transfer_config.get("ib_device", "") or envs.ATOM_MOONCAKE_IB_DEVICE
         )
@@ -1500,13 +1503,14 @@ class MooncakeConnector(KVConnectorBase):
     def _init_transfer_engine(self, ib_device: str) -> None:
         # The device filter independently selects the RDMA data path; the
         # server name below is also advertised in consumer/notification metadata.
-        self.transfer_engine = TransferEngine()
-        ret = self.transfer_engine.initialize(
-            self.local_ip,
-            "P2PHANDSHAKE",
-            self.protocol,
-            ib_device,
-        )
+        with mooncake_hca.transfer_engine_env(self.protocol):
+            self.transfer_engine = TransferEngine()
+            ret = self.transfer_engine.initialize(
+                self.local_ip,
+                "P2PHANDSHAKE",
+                self.protocol,
+                ib_device,
+            )
         if ret != 0:
             raise RuntimeError(
                 f"Mooncake TransferEngine.initialize() failed (ret={ret}) "
@@ -1715,6 +1719,11 @@ class MooncakeConnector(KVConnectorBase):
         else:
             self._start_layer = 0
 
+        self._register_and_serve(tt)
+
+    def _register_and_serve(self, tt) -> None:
+        """Build this rank's KV staging and landing, register them and its KV with
+        the NIC, then start its side channel."""
         # Chunk all regions for RDMA memory registration
         reg_ptrs: list[int] = []
         reg_sizes: list[int] = []
@@ -2028,6 +2037,12 @@ class MooncakeConnector(KVConnectorBase):
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
 
+    def cache_saved_prefills(self, entries: dict) -> None:
+        """Keep saved prefills' blocks for the write listener to look up."""
+        with self._completed_prefills_cv:
+            self._completed_prefills.update(entries)
+            self._completed_prefills_cv.notify_all()
+
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
 
@@ -2118,13 +2133,15 @@ class MooncakeConnector(KVConnectorBase):
                             )
                         self._completed_prefills_cv.notify_all()
                     continue
-                with self._completed_prefills_cv:
-                    self._completed_prefills[req_id] = {
-                        "block_ids": meta.local_block_ids,
-                        "swa_block_ids": meta.local_swa_block_ids,
-                        "slot_index": meta.local_slot_index,
+                self.cache_saved_prefills(
+                    {
+                        req_id: {
+                            "block_ids": meta.local_block_ids,
+                            "swa_block_ids": meta.local_swa_block_ids,
+                            "slot_index": meta.local_slot_index,
+                        }
                     }
-                    self._completed_prefills_cv.notify_all()
+                )
                 logger.debug(
                     "[PRODUCER] Cached %d prefill blocks (slot=%d) for req %s",
                     len(meta.local_block_ids),

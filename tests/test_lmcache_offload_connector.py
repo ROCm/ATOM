@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -24,8 +25,8 @@ except ModuleNotFoundError:
     # only keeps collection from aborting. Keep a handle so it can be removed the
     # moment those imports have bound their references (see below): left in
     # place, this empty module becomes *the* `torch` for every module collected
-    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in one
-    # process with unpinned order, a later module's `import torch` then finds a
+    # afterwards, and since `run_unit_tests.sh` collects all of `tests/` in each
+    # of its processes with unpinned order, a later module's `import torch` then finds a
     # namespace with no `uint8`/`Tensor`/`cuda` and fails at collection -- which
     # aborts the whole ~4100-test run rather than one file. This is the manual
     # equivalent of the `monkeypatch.setitem` restore every other stub in this
@@ -33,6 +34,7 @@ except ModuleNotFoundError:
     _torch_stub = types.ModuleType("torch")
     sys.modules["torch"] = _torch_stub
 
+from aiter_stub import stubbed_aiter
 from conftest import MockConfig, with_min_load
 
 from atom.config import KVCacheTensor
@@ -112,6 +114,11 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import OffloadJointRecord, SequenceStatus
 from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    # `engine_core` imports `async_proc`, which binds AITER names at import.
+    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 if _torch_stub is not None and sys.modules.get("torch") is _torch_stub:
     # The torch-dependent atom imports above have bound their `torch` references,
@@ -2594,16 +2601,7 @@ def test_lookup_unpin_ids_are_consumed_by_metadata_build():
     assert sched._lookup_in_step == []
 
 
-def test_engine_core_dispatches_idle_lookup_unpin_metadata(monkeypatch):
-    fake_async_proc = types.ModuleType("atom.model_engine.async_proc")
-    fake_async_proc.AsyncIOProcManager = object
-    monkeypatch.setitem(
-        sys.modules,
-        "atom.model_engine.async_proc",
-        fake_async_proc,
-    )
-    from atom.model_engine.engine_core import EngineCore
-
+def test_engine_core_dispatches_idle_lookup_unpin_metadata():
     meta = LMCacheOffloadMetadata()
     meta.lookup_requests_in_step = ["lookup-3"]
     dispatched = []
@@ -6049,8 +6047,6 @@ def test_idle_offload_dispatch_delivers_unpin_only_metadata():
     # metadata carrying nothing but unpins is the only chance those ids get
     # released. Dropping it pins their CPU chunks until LMCache's watchdog
     # times them out 300s later.
-    from atom.model_engine.engine_core import EngineCore
-
     engine = _idle_engine(_idle_meta_with_only_unpins())
     EngineCore._dispatch_idle_offload_work(engine)
 
@@ -6061,8 +6057,6 @@ def test_idle_offload_dispatch_delivers_unpin_only_metadata():
 
 
 def test_pp_connector_only_dispatch_delivers_unpin_only_metadata():
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     engine = _idle_engine(LMCacheOffloadMetadata())
     batch = SimpleNamespace(connector_meta_output=_idle_meta_with_only_unpins())
     PPEngineCoreProc._dispatch_connector_only_batch(engine, batch)
@@ -6075,9 +6069,6 @@ def test_pp_connector_only_dispatch_delivers_unpin_only_metadata():
 
 
 def test_dispatch_skips_metadata_with_no_work_at_all():
-    from atom.model_engine.engine_core import EngineCore
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     engine = _idle_engine(LMCacheOffloadMetadata())
     EngineCore._dispatch_idle_offload_work(engine)
     PPEngineCoreProc._dispatch_connector_only_batch(
@@ -6089,8 +6080,6 @@ def test_dispatch_skips_metadata_with_no_work_at_all():
 
 
 def test_pp_head_shutdown_drain_publishes_no_state_work():
-    from atom.model_engine.pp_engine_core import PPEngineCoreProc
-
     published = []
     engine = _idle_engine(LMCacheOffloadMetadata())
     engine.scheduler._publish_state_loads = lambda: published.append("loads")

@@ -360,7 +360,7 @@ jobs:
           if-no-files-found: ignore
 
   atom-sglang-test-gate:
-    name: ${{ ((github.event_name != 'pull_request_review' && !(github.event.action == 'labeled' && !(github.event.label.name == 'ci:sglang' || (github.event.label.name == 'ci:full' && !contains(github.event.pull_request.labels.*.name, 'ci:sglang'))))) || needs.ci-gate.outputs.should_run == 'true') && 'ATOM SGLang Test Gate' || 'ATOM SGLang Test Gate not requested' }}
+    name: ATOM SGLang Test Gate
     if: always()
     runs-on: ubuntu-latest
     permissions:
