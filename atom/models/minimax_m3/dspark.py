@@ -491,7 +491,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._mk_packed = None
         # `prepare_paged_block_fused` writes a row per block position, one KV
         # head per rank; a rank holding several keeps `prepare_paged_block`.
-        self.fuses_block_metadata = self.layers[0].self_attn.num_kv_heads == 1
+        self.fuses_block_metadata = self.kv_heads_per_rank == 1
 
     # ---- drafting entry points (called by the proposer) --------------------
 
