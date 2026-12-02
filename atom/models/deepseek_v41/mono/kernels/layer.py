@@ -183,11 +183,7 @@ class LayerBuild:
             rows=pre.tokens, ratio=self.compress_ratio, eps=self.compress_eps,
             k_eps=self.compress_k_eps, kv_fp8=pre.kv_fp8, timeline=pre.timeline,
         )  # fmt: skip
-        if not self.q_apart:
-            return comp
-        # the projection on ``k1.APART_PROJ_CTAS`` CTAs whatever the ratio
-        groups = comp.proj_ctas // cp.QUARTERS
-        return replace(comp, quarters=k1.APART_PROJ_CTAS // groups)
+        return layer_quarters(comp, pre.tokens)
 
     def __post_init__(self):
         pre, post = self.pre, self.post
@@ -249,6 +245,17 @@ def scratch_layouts(key: LayerBuild) -> tuple[dict, dict]:
             pairs[name] = n
     pre.update(pair_layout(pairs.items(), start=end))
     return pre, post
+
+
+def layer_quarters(comp: cp.CompressBuild, tokens: int) -> cp.CompressBuild:
+    """``comp`` as a layer kernel of ``tokens`` rows runs it: past one token
+    tile K1's q path takes CTAs of its own (``LayerBuild.q_apart``), the
+    projection ``k1.APART_PROJ_CTAS`` whatever the ratio -- its K slices, so
+    the order its sums round in, the launch's."""
+    if len(k1.token_tiles(tokens)) <= 1:
+        return comp
+    groups = comp.proj_ctas // cp.QUARTERS
+    return replace(comp, quarters=k1.APART_PROJ_CTAS // groups)
 
 
 def compress_smem(comp: cp.CompressBuild):

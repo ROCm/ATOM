@@ -788,6 +788,20 @@ class V41MonoDecodeRunner:
             and (not indexes or s < INDEX_LAYER_BELOW.get(self.tp, 0))
         )
 
+    def _compress_key(self, s: int, key: cp.CompressBuild) -> cp.CompressBuild:
+        """The s-row step's own compressor launch. With the indexer apart an
+        indexing layer never runs as one launch; at a step where it otherwise
+        would (``_fuses``), its compressor projects as that launch's does
+        (``kl.layer_quarters``): the step's new entries round as there."""
+        fused_index = (
+            self._layer_serves(s)
+            and not self._tok_par(s)
+            and s < INDEX_LAYER_BELOW.get(self.tp, 0)
+        )
+        if self.indexer_apart and fused_index:
+            return kl.layer_quarters(key, s)
+        return key
+
     def _post_key(self, s: int, numa: bool = True) -> k2.LayerPostBuild:
         return k2.LayerPostBuild(
             tokens=s,
@@ -865,7 +879,7 @@ class V41MonoDecodeRunner:
             {}
             if self.compressor is None
             else {
-                ratio: cp.build_compress(key)
+                ratio: cp.build_compress(self._compress_key(s, key))
                 for ratio, key in self.compressor.builds(s).items()
             }
         )
