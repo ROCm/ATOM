@@ -89,9 +89,10 @@ def test_charge_and_release_once():
 
 def test_move_needs_the_margin_and_respects_the_cooldown():
     b = DpRankBalance(2)
-    reqs = [5, 2]  # gap 3 > margin 2
+    m = int(db.MOVE_MARGIN)
+    reqs = [2 + m + 1, 2]  # gap margin + 1: past it
     assert b.should_move(reqs, 0, 1, "s", now=10.0)
-    assert not b.should_move([4, 2], 0, 1, "s", now=10.0)  # gap 2: not past it
+    assert not b.should_move([2 + m, 2], 0, 1, "s", now=10.0)  # gap = margin: stays
     assert not b.should_move(reqs, 0, 0, "s", now=10.0)  # already the lightest
     b.note_move("s", 10.0)
     assert not b.should_move(reqs, 0, 1, "s", now=10.0 + db.MOVE_COOLDOWN_S - 1)
@@ -121,12 +122,12 @@ def test_only_a_pd_consumer_balances(kv, n, expect):
 
 def test_new_session_goes_to_the_least_attention_load(clock):
     mgr = _mgr(2)
-    _route(mgr, _Seq(1, 300_000, "a"))  # rank 0 or 1: empty group
+    _route(mgr, _Seq(1, 2 * CTX, "a"))  # rank 0 or 1: empty group
     first = mgr._dp_session_owners["a"]
     other = 1 - first
     _route(mgr, _Seq(2, 1_000, "b"))
     _route(mgr, _Seq(3, 1_000, "c"))
-    # one long request (1 + 300K / 64K = 5.6) outweighs two short ones (2.03)
+    # one long request (1 + 2 CTX / CTX = 3) outweighs two short ones (~2)
     assert mgr._dp_session_owners["b"] == other
     assert mgr._dp_session_owners["c"] == other
 
@@ -153,7 +154,7 @@ def test_a_session_moves_past_the_margin_and_is_charged_whole(clock):
             seq = _Seq(10 + i, 1_000, s)
             rank = mgr._select_dp_rank_for_seq_locked(seq, owner).rank
             mgr._charge_seq_load_locked(seq, rank)
-    # owner 3.05 vs 0 -> past the margin of 2
+    # owner ~3 request units vs 0 -> past the margin
     rank = _route(mgr, _Seq(2, 60_000, "a"))
     assert rank == 1 - owner
     assert mgr._dp_session_owners["a"] == rank
