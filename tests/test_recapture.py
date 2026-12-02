@@ -712,7 +712,9 @@ def test_an_engine_whose_runner_cannot_capture_again_refuses_every_later_recaptu
 
 
 def test_the_engine_class_reports_the_restart_the_blocked_runner_needs_and_refuses_the_next_call():
-    blocked = _ok(0, status="degraded", graphs="failed", error="unequal", restart_required=True)
+    blocked = _ok(
+        0, status="degraded", graphs="failed", error="unequal", restart_required=True
+    )
     mgr = _Mgr(replies=[blocked, blocked])
     engine = _llm(mgr)
 

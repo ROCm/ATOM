@@ -4566,7 +4566,10 @@ class ModelRunner:
                 degrade_cudagraphs(self, repr(exc))
         finally:
             self.__dict__.pop("_next_capture_vote", None)
-        if self.graphs_failed is not None and _CA_GRAPH_BUFFER_MISMATCH in self.graphs_failed:
+        if (
+            self.graphs_failed is not None
+            and _CA_GRAPH_BUFFER_MISMATCH in self.graphs_failed
+        ):
             self._recapture_blocked = self.graphs_failed
         return self._recapture_report(time.perf_counter() - started)
 
