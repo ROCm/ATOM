@@ -199,9 +199,11 @@ def flash_kda(**kw):
 
 
 @pytest.fixture
-def chunk32(monkeypatch, k3):
-    """FlashKDA's chunk is the split's, so a planned split runs."""
+def aiter_main(monkeypatch, k3):
+    """An aiter the split runs on: FlashKDA's chunk is the split's and the
+    wrapper takes ``cu_seqlens_cpu``."""
     monkeypatch.setattr(k3.split, "_flash_kda", flash_kda)
+    monkeypatch.setattr(k3.split, "_takes_host_bounds", lambda wrapper: True)
 
 
 def bound(k3, targets, batch):
@@ -219,16 +221,32 @@ def bound(k3, targets, batch):
     ],
     ids=["1k", "64-chunks", "off-grid"],
 )
-def test_a_split_runs_on_flash_kdas_chunk(targets, scheduled, monkeypatch, k3):
-    monkeypatch.setattr(k3.split, "_flash_kda", lambda: flash_kda())
+def test_a_split_runs_on_flash_kdas_chunk(targets, scheduled, k3, aiter_main):
     assert bound(k3, targets, step(scheduled)).runs()
 
 
 @pytest.mark.parametrize("fk", [flash_kda(FLASH_KDA_CHUNK=64), SimpleNamespace()])
-def test_no_split_runs_on_another_or_a_renamed_chunk(fk, monkeypatch, k3):
+def test_no_split_runs_on_another_or_a_renamed_chunk(fk, monkeypatch, k3, aiter_main):
     monkeypatch.setattr(k3.split, "_flash_kda", lambda: fk)
     split = bound(k3, [(0, 7, 1024, 0, 10)], step([1025]))
     assert not split.runs()
+
+
+def test_no_split_runs_on_an_aiter_without_host_bounds(monkeypatch, k3, aiter_main):
+    """aiter before #8043: the wrapper has no ``cu_seqlens_cpu``."""
+    monkeypatch.setattr(k3.split, "_takes_host_bounds", lambda wrapper: False)
+    assert not bound(k3, [(0, 7, 1024, 0, 10)], step([1025])).runs()
+
+
+def test_host_bounds_support_is_read_off_the_wrappers_signature(k3):
+    def before(q, cu_seqlens=None, state_cache=None):
+        pass
+
+    def after(q, cu_seqlens=None, state_cache=None, cu_seqlens_cpu=None):
+        pass
+
+    assert not k3.split._takes_host_bounds(before)
+    assert k3.split._takes_host_bounds(after)
 
 
 def call_builder(k3, targets, batch, monkeypatch):
@@ -389,7 +407,7 @@ CASES = {
 
 @pytest.mark.parametrize("case", CASES)
 def test_the_split_leaves_what_the_heads_leave(
-    case, monkeypatch, k3, cpu_writer, chunk32
+    case, monkeypatch, k3, cpu_writer, aiter_main
 ):
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":

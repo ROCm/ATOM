@@ -30,6 +30,8 @@ token recurrence KDA decode uses instead of FlashKDA.
 
 from __future__ import annotations
 
+import functools
+import inspect
 from itertools import pairwise
 from typing import NamedTuple
 
@@ -60,6 +62,13 @@ def _flash_kda():
     from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
 
     return flash_kda
+
+
+@functools.cache
+def _takes_host_bounds(wrapper) -> bool:
+    """Whether aiter's ``chunk_kimi_delta_attn`` takes ``cu_seqlens_cpu``
+    (aiter #8043)."""
+    return "cu_seqlens_cpu" in inspect.signature(wrapper).parameters
 
 
 class SplitBlock:
@@ -97,8 +106,12 @@ class CheckpointSplit:
     def runs(self) -> bool:
         """Whether the forward takes the blocks rather than the heads: the
         builder's cuts assume FlashKDA's chunk (a private aiter name: if it is
-        renamed, the heads run)."""
-        return getattr(_flash_kda(), "FLASH_KDA_CHUNK", None) == CHUNK
+        renamed, the heads run), and the blocks pass ``cu_seqlens_cpu``."""
+        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+        return getattr(
+            _flash_kda(), "FLASH_KDA_CHUNK", None
+        ) == CHUNK and _takes_host_bounds(chunk_kimi_delta_attn)
 
 
 class _HostBlock(NamedTuple):

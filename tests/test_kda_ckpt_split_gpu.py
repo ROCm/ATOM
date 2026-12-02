@@ -18,6 +18,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def rel(got, want):
+    """aiter's FlashKDA tests' error measure; they bound a split and threaded
+    state against one call at 2e-2."""
     return ((got.float() - want.float()).norm() / want.float().norm()).item()
 
 
@@ -35,14 +37,19 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     t = sum(scheduled)
     layer = object.__new__(model.KimiKDAAttention)
     torch.nn.Module.__init__(layer)
-    layer.A_log = torch.randn(H, device=dev)
-    layer.dt_bias = torch.randn(H * K, device=dev)
+    # aiter's FlashKDA test inputs, with channel memories from ~1 to ~10^4
+    # tokens so the resumed and checkpointed states carry through the blocks.
+    layer.A_log = torch.randn(H, device=dev).abs() * 0.5
+    layer.dt_bias = torch.randn(H * K, device=dev) * 0.1 - 8 * torch.rand(
+        H * K, device=dev
+    )
     layer._kda_gate_lower_bound = -5.0
 
     def bf16(*shape):
         return torch.randn(1, t, *shape, device=dev, dtype=torch.bfloat16)
 
-    q, k, v, gate = (bf16(H, K) for _ in range(4))
+    q, k, v = (bf16(H, K) for _ in range(3))
+    gate = bf16(H, K) * 0.1
     beta = bf16(H)
     x = torch.randn(t, D, device=dev, dtype=torch.bfloat16)
     pool0 = torch.randn(8, H, K, K, device=dev) * 0.1
@@ -86,9 +93,11 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
 
     (out_h, pool_h, conv_h), (out_s, pool_s, conv_s) = left[False], left[True]
     # Rounding moves with the cut and the fp32 tail; a wrong block, slot or
-    # write would be off by the size of the state itself.
+    # write is off by the size of the state itself.
     assert rel(out_s, out_h) < 2e-2
     assert rel(out_s[:, -1], out_h[:, -1]) < 2e-2
+    # Row 1's first chunk is where its resumed state shows most.
+    assert rel(out_s[:, 300:332], out_h[:, 300:332]) < 2e-2
     for slot in (2, 3, 7):  # final states and the checkpoint
         assert rel(pool_s[slot], pool_h[slot]) < 2e-2, slot
     torch.testing.assert_close(conv_s, conv_h, rtol=0, atol=0)
