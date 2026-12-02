@@ -606,8 +606,24 @@ class V41MonoDecodeRunner:
             return 1, 0
         return self.tp, self.rank
 
+    def _lean_rows(self, built: RowsBuild, spilled: list) -> RowsBuild | None:
+        """``_lean_rows_staged``; where it has no leaner build, a width built
+        with the NUMA table rebuilt without it (``_numa_off``): a K2 whose
+        SGPR spill landed in scratch through the table's region bases (TP8,
+        24 rows, indexer apart and sharded seams)."""
+        lean = self._lean_rows_staged(built, spilled)
+        if lean is not None:
+            return lean
+        key = built.post_key
+        if key is None or not self._numa(key.tokens):
+            return None
+        if not hasattr(self, "_numa_off"):
+            self._numa_off = set()
+        self._numa_off.add(key.tokens)
+        return self._rows_build(key.tokens)
+
     @staticmethod
-    def _lean_rows(built: RowsBuild, spilled: list) -> RowsBuild | None:
+    def _lean_rows_staged(built: RowsBuild, spilled: list) -> RowsBuild | None:
         """``WidthBuilds``' leaner build of a width whose spilled kernels are
         layer kernels or K2: without the layer kernels, those layers run K1
         and K2 apart (their builds are the width's anyway, ``_layer``); K2
@@ -668,6 +684,8 @@ class V41MonoDecodeRunner:
         (its routes in peer regions) or K2 split (K2b's scratch its own
         launch's)."""
         if self.numa_start < 0 or self._tok_par(s) or self.dp > 1 or self.split_k2:
+            return ""
+        if s in getattr(self, "_numa_off", ()):
             return ""
         return numa_table(self._numa_layouts(s), self.numa_start)[0]
 
