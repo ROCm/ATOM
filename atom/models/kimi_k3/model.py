@@ -661,6 +661,11 @@ class KimiSparseMoeBlock(nn.Module):
         self._defer_shared_add = self.shared_experts is not None and (
             self.use_latent_moe or self.tp_size == 1
         )
+        # The fused router + latent projections of a TP 1 decode rank
+        # (``mono.k2_dp.K2DpLayer``), bound after load where they serve; None
+        # keeps the production GEMMs. Read only in ``_dual_stream_split``, which
+        # runs inside an opaque op.
+        self.k2_dp = None
 
     def _apply_routed_norm_and_up_proj(
         self, routed_output: torch.Tensor
@@ -904,9 +909,14 @@ class KimiSparseMoeBlock(nn.Module):
         alt = self.alt_stream
         alt.wait_stream(current)
 
+        k2_dp = self.k2_dp
+        k2_dp_serves = k2_dp is not None and k2_dp.serves(hidden_states)
         if self.use_latent_moe:
-            router_logits = self.gate(hidden_states)
-            routed_input = self.routed_expert_down_proj(hidden_states)
+            if k2_dp_serves:
+                router_logits, routed_input = k2_dp.front(hidden_states)
+            else:
+                router_logits = self.gate(hidden_states)
+                routed_input = self.routed_expert_down_proj(hidden_states)
             routed_output = self.experts(routed_input, router_logits)
         else:
             routed_output = self.routed_expert_forward(hidden_states)
@@ -921,7 +931,10 @@ class KimiSparseMoeBlock(nn.Module):
                 current.wait_stream(alt)
                 routed_output = tensor_model_parallel_all_reduce(routed_output)
 
-            routed_output = self._apply_routed_norm_and_up_proj(routed_output)
+            if k2_dp_serves:
+                routed_output = k2_dp.norm_and_up(routed_output)
+            else:
+                routed_output = self._apply_routed_norm_and_up_proj(routed_output)
 
             if self.tp_size == 1:
                 current.wait_stream(alt)
