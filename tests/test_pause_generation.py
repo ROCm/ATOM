@@ -309,6 +309,24 @@ def test_a_second_pause_generation_of_the_same_engine_does_nothing():
     assert [c for c, _ in sent].count(PAUSE_GENERATION_CMD) == 2
 
 
+def test_pause_returns_the_id_and_resume_ends_only_that_pause():
+    sent = []
+    engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    engine._pause_id = None
+    engine.core_mgr = _manager(sent)
+
+    first = engine.pause_generation("wait")
+    assert isinstance(first, str) and engine.pause_generation() == first, "idempotent"
+    with pytest.raises(RuntimeError, match="another caller"):
+        engine.resume_generation("someone-elses")
+    assert engine._pause_id == first, "a refused resume ends nothing"
+
+    assert engine.resume_generation(first) is True
+    assert sent[-1][1]["pause_id"] == first
+    assert engine.resume_generation() is False, "nothing is paused"
+    assert engine.resume_generation("stale") is False
+
+
 # ── mode="wait": the running requests finish, new ones are held ─────────────
 
 

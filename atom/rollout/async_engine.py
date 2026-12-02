@@ -164,9 +164,9 @@ class AsyncLLMEngine(LLMEngine):
         self.core_mgr.broadcast_utility_command_sync("resume_memory", tags=tags)
         logger.info("AsyncLLMEngine wake_up: completed")
 
-    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> None:
-        """Hold every engine until ``resume_generation``; a second call while paused
-        does nothing.
+    def pause_generation(self, mode: str = "keep", timeout: float = 300.0) -> str:
+        """Hold every engine until ``resume_generation`` and return the pause id; a
+        second call while paused does nothing and returns the id of the pause in force.
 
         ``"keep"``: schedule nothing now. What is running waits; a weight update in
         between preempts it, and once resumed it recomputes its context on the new
@@ -176,14 +176,27 @@ class AsyncLLMEngine(LLMEngine):
         ``RetryableRequestError``) and queue once the engines are held. An engine
         that cannot (a P/D instance, pipeline parallelism, held already) refuses.
         """
-        if self._pause_id is not None:
-            return
-        self._pause_id = self.core_mgr.pause_generation(mode, timeout)
+        if self._pause_id is None:
+            self._pause_id = self.core_mgr.pause_generation(mode, timeout)
+        return self._pause_id
 
-    def resume_generation(self, timeout: float = 300.0) -> None:
-        """Let every engine schedule again after ``pause_generation``."""
-        pause_id, self._pause_id = self._pause_id, None
-        self.core_mgr.resume_generation(pause_id, timeout)
+    def resume_generation(
+        self, pause_id: str | None = None, timeout: float = 300.0
+    ) -> bool:
+        """Let every engine schedule again after ``pause_generation``. ``pause_id``
+        names the pause to end (None: the one in force); another's is refused. Returns
+        whether a pause was ended (False: none was in force)."""
+        if (
+            pause_id is not None
+            and self._pause_id is not None
+            and pause_id != self._pause_id
+        ):
+            raise RuntimeError("generation is paused by another caller")
+        held, self._pause_id = self._pause_id, None
+        if held is None:
+            return False
+        self.core_mgr.resume_generation(held, timeout)
+        return True
 
     def receive_weights_rdma(
         self,
