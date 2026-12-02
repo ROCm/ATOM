@@ -169,8 +169,13 @@ mesh's gRPC routing already runs.
   OpenAI server serves it: `kv_transfer_params` reach `preprocess_fanout`
   (refused as `_validate_kv_transfer_params` refuses them, from
   `openai/pd_handoff.py`, which both frontends call); a decode submits the
-  prompt its prefill ran (`kv_transfer_params.prompt_token_ids`) in place of
-  its own render, which still names the prompt's opener; a prefill's response
+  prompt its prefill ran in place of its own render, which still names the
+  prompt's opener: the ids sent top-level (`prompt_token_ids`, a chat's
+  `prompt_token_ids_b64` under `ATOM_PROMPT_IDS_B64`, as the router's
+  concurrent and chunked relays send them) or in
+  `kv_transfer_params.prompt_token_ids`, resolved as
+  `resolve_prompt_token_ids` resolves them (two forms that disagree are a
+  400; any request may send them, P/D or not); a prefill's response
   carries its `kv_transfer_params_output` as `kv_transfer_params`, and with
   `return_token_ids` its `prompt_token_ids`; `/kv_transfer_info` and
   `/server_info` answer the router's registration and dp-aware discovery.

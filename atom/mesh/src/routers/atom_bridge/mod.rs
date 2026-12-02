@@ -169,10 +169,12 @@ pub(crate) async fn server_info(runtime: &AtomBridgeRuntime) -> Response {
 
 /// The keys `RequestExtras::read` looks for, as they appear in a JSON body:
 /// a body naming none of them is not parsed again.
-const RAW_KEYS: [&[u8]; 3] = [
+const RAW_KEYS: [&[u8]; 4] = [
     b"\"data_parallel_rank\"",
     b"\"kv_transfer_params\"",
     b"\"return_token_ids\"",
+    // `prompt_token_ids` and `prompt_token_ids_b64` alike.
+    b"\"prompt_token_ids",
 ];
 
 tokio::task_local! {
@@ -206,8 +208,10 @@ pub(crate) struct RequestExtras {
     /// A P/D leg's `kv_transfer_params` as JSON, for `TokenBridge.submit`,
     /// without the prompt ids a prefill handed its decode (`prompt_token_ids`).
     pub kv_transfer_params: Option<String>,
-    /// The prompt a decode's prefill ran, which the decode submits in place
-    /// of its own render, as the OpenAI server does.
+    /// The prompt ids the request was sent (`prompt_token_ids`,
+    /// `prompt_token_ids_b64`, or a decode leg's prefill's in
+    /// `kv_transfer_params`), submitted in place of its own render, as the
+    /// OpenAI server does (`resolve_prompt_token_ids`).
     pub prompt_token_ids: Option<Arc<Vec<u32>>>,
     /// What the response carries back besides its render.
     pub returned: Option<Arc<Returned>>,
@@ -294,6 +298,7 @@ impl RequestExtras {
         let raw = serde_json::from_slice::<Map<String, Value>>(&request.body)
             .map_err(|e| error::bad_request("invalid_request", e.to_string()))?;
         let field = |name: &str| raw.get(name).filter(|v| !v.is_null());
+        let mut from_kv = None;
         if let Some(sent) = field("kv_transfer_params") {
             if matches!(request.parsed, ParsedInference::Generate(_)) {
                 return Err(pd_refused());
@@ -302,7 +307,7 @@ impl RequestExtras {
                 error::bad_request("invalid_request", "kv_transfer_params must be an object")
             })?;
             if let Some(ids) = params.remove("prompt_token_ids").filter(|v| !v.is_null()) {
-                extras.prompt_token_ids = Some(Arc::new(prompt_token_ids(&ids)?));
+                from_kv = Some(prompt_token_ids(&ids, KV_PROMPT_TOKEN_IDS)?);
             }
             // Its handoff goes in the response body, which a stream has not.
             if params.get("do_remote_decode") == Some(&Value::Bool(true))
@@ -314,6 +319,18 @@ impl RequestExtras {
                 ));
             }
             extras.kv_transfer_params = Some(Value::Object(params).to_string());
+        }
+        if matches!(
+            request.parsed,
+            ParsedInference::Chat(_) | ParsedInference::Completion(_)
+        ) {
+            let chat = matches!(request.parsed, ParsedInference::Chat(_));
+            extras.prompt_token_ids = resolve_prompt_token_ids(
+                field("prompt_token_ids"),
+                field("prompt_token_ids_b64").filter(|_| chat && prompt_ids_b64_read()),
+                from_kv,
+            )?
+            .map(Arc::new);
         }
         let return_token_ids = field("return_token_ids") == Some(&Value::Bool(true));
         if extras.kv_transfer_params.is_some() || return_token_ids {
@@ -351,10 +368,51 @@ fn pd_refused() -> Response {
     )
 }
 
-/// `kv_transfer_params.prompt_token_ids`, as `resolve_prompt_token_ids` takes it:
-/// each id at most `i32::MAX`, as `decode_prompt_token_ids_b64` bounds them
-/// (the bridge hands Python the ids as 32-bit ints, `array("i")`).
-fn prompt_token_ids(ids: &Value) -> Result<Vec<u32>, Response> {
+const KV_PROMPT_TOKEN_IDS: &str = "kv_transfer_params['prompt_token_ids']";
+
+/// A request's pre-tokenized prompt, resolved as `resolve_prompt_token_ids`
+/// and the chat request's `_decode_prompt_token_ids_b64` resolve it: the
+/// top-level ids (`prompt_token_ids_b64` where sent, else
+/// `prompt_token_ids`; the two must agree) or a decode leg's
+/// `kv_transfer_params.prompt_token_ids`, which must agree with them where
+/// both are sent. None: the prompt is rendered and tokenized here.
+///
+/// A decode leg's prefill may hand its prompt either way (the router's
+/// concurrent and chunked relays send it top-level), and the decode must run
+/// the prompt whose KV it receives, not its own render.
+fn resolve_prompt_token_ids(
+    top: Option<&Value>,
+    top_b64: Option<&Value>,
+    from_kv: Option<Vec<u32>>,
+) -> Result<Option<Vec<u32>>, Response> {
+    let refuse = |message: String| Err(error::bad_request("invalid_request", message));
+    let listed = top
+        .map(|ids| prompt_token_ids(ids, "prompt_token_ids"))
+        .transpose()?;
+    let encoded = top_b64.map(prompt_token_ids_b64).transpose()?;
+    let top = match (listed, encoded) {
+        (Some(listed), Some(encoded)) if listed != encoded => {
+            return refuse(
+                "prompt_token_ids and prompt_token_ids_b64 disagree; a request cannot carry \
+                 two different prompts"
+                    .into(),
+            )
+        }
+        (listed, encoded) => encoded.or(listed),
+    };
+    match (top, from_kv) {
+        (Some(top), Some(from_kv)) if top != from_kv => refuse(format!(
+            "prompt_token_ids and {KV_PROMPT_TOKEN_IDS} disagree; a request cannot carry two \
+             different prompts"
+        )),
+        (top, from_kv) => Ok(top.or(from_kv)),
+    }
+}
+
+/// A list of token ids named `what`, each at most `i32::MAX`, as
+/// `decode_prompt_token_ids_b64` bounds them (the bridge hands Python the
+/// ids as 32-bit ints, `array("i")`).
+fn prompt_token_ids(ids: &Value, what: &str) -> Result<Vec<u32>, Response> {
     ids.as_array()
         .filter(|ids| !ids.is_empty())
         .and_then(|ids| {
@@ -369,9 +427,41 @@ fn prompt_token_ids(ids: &Value) -> Result<Vec<u32>, Response> {
         .ok_or_else(|| {
             error::bad_request(
                 "invalid_request",
-                "kv_transfer_params['prompt_token_ids'] must be a non-empty list of token ids",
+                format!("{what} must be a non-empty list of token ids"),
             )
         })
+}
+
+/// `prompt_token_ids_b64` (base64 of little-endian uint32 ids), refused as
+/// `decode_prompt_token_ids_b64` refuses it.
+fn prompt_token_ids_b64(text: &Value) -> Result<Vec<u32>, Response> {
+    use base64::Engine as _;
+    let refuse = |message: &str| error::bad_request("invalid_request", message.to_string());
+    let text = text
+        .as_str()
+        .ok_or_else(|| refuse("prompt_token_ids_b64 must be a base64 string"))?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|e| refuse(&format!("prompt_token_ids_b64 is not valid base64: {e}")))?;
+    if raw.is_empty() || raw.len() % 4 != 0 {
+        return Err(refuse(
+            "prompt_token_ids_b64 must encode a non-empty whole number of uint32 ids",
+        ));
+    }
+    let ids: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|id| u32::from_le_bytes(id.try_into().expect("four bytes")))
+        .collect();
+    if ids.iter().any(|&id| id > i32::MAX as u32) {
+        return Err(refuse("prompt_token_ids_b64 holds an id above int32"));
+    }
+    Ok(ids)
+}
+
+/// `ATOM_PROMPT_IDS_B64` as the OpenAI server reads it: on when `"1"`, its
+/// default; otherwise `prompt_token_ids_b64` is ignored.
+fn prompt_ids_b64_read() -> bool {
+    std::env::var("ATOM_PROMPT_IDS_B64").map_or(true, |v| v == "1")
 }
 
 /// `response` with what `returned` holds, at the top of its JSON body, as the
@@ -836,6 +926,65 @@ mod tests {
         ] {
             assert_eq!(extras(&app, path, body).await.unwrap_err(), 400);
         }
+    }
+
+    /// A decode leg's prefill may hand its prompt top-level (the router's
+    /// concurrent and chunked relays), as a list or base64: the decode runs
+    /// it, as `resolve_prompt_token_ids` resolves it, and two prompts that
+    /// disagree are refused.
+    #[tokio::test]
+    async fn top_level_prompt_ids_are_resolved_as_the_openai_server_resolves_them() {
+        use base64::Engine as _;
+        let (_pool, app) = app().await;
+        let b64 = |ids: &[u32]| {
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        };
+        let decode = json!({"do_remote_prefill": true});
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                  "kv_transfer_params": decode});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let path = "/v1/chat/completions";
+        let ids = |body: Value| async {
+            extras(&app, path, body)
+                .await
+                .map(|e| e.prompt_token_ids.map(|ids| ids.to_vec()))
+        };
+        assert_eq!(
+            ids(chat(json!({"prompt_token_ids": [5, 6]}))).await,
+            Ok(Some(vec![5, 6]))
+        );
+        assert_eq!(
+            ids(chat(json!({"prompt_token_ids_b64": b64(&[7, 8])}))).await,
+            Ok(Some(vec![7, 8]))
+        );
+        // Agreeing forms are taken; a request without any is rendered.
+        let agreeing = json!({"prompt_token_ids": [7, 8], "prompt_token_ids_b64": b64(&[7, 8]),
+                              "kv_transfer_params": {"do_remote_prefill": true,
+                                                     "prompt_token_ids": [7, 8]}});
+        assert_eq!(ids(chat(agreeing)).await, Ok(Some(vec![7, 8])));
+        assert_eq!(ids(chat(json!({}))).await, Ok(None));
+        for refused in [
+            json!({"prompt_token_ids": [5], "prompt_token_ids_b64": b64(&[6])}),
+            json!({"prompt_token_ids": [5],
+                   "kv_transfer_params": {"do_remote_prefill": true, "prompt_token_ids": [6]}}),
+            json!({"prompt_token_ids": []}),
+            json!({"prompt_token_ids_b64": "not base64!"}),
+            json!({"prompt_token_ids_b64": b64(&[1 << 31])}),
+            json!({"prompt_token_ids_b64": "AAA="}),
+        ] {
+            assert_eq!(ids(chat(refused.clone())).await, Err(400), "{refused}");
+        }
+        // A completion takes `prompt_token_ids`; it has no `prompt_token_ids_b64`.
+        let completion = json!({"model": "m", "prompt": "hi", "prompt_token_ids": [3, 4],
+                                "prompt_token_ids_b64": b64(&[9])});
+        let read = extras(&app, "/v1/completions", completion).await.unwrap();
+        assert_eq!(read.prompt_token_ids.as_deref(), Some(&vec![3, 4]));
     }
 
     /// A prefill's response, as the Atomesh router reads it into its decode's

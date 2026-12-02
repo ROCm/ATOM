@@ -136,15 +136,16 @@ impl BridgeRequest {
             Some(StringOrArray::String(s)) => vec![s.clone()],
             Some(StringOrArray::Array(v)) => v.clone(),
         };
-        // A decode runs the prompt its prefill ran, not its own render of it.
+        // A pre-tokenized prompt runs as sent, not the render of the request:
+        // a decode runs the prompt its prefill ran.
         let token_ids = match &extras.prompt_token_ids {
             Some(ids) => {
                 if **ids != payload.token_ids {
                     debug!(
                         request_id = %payload.request_id,
-                        prefill = ids.len(),
+                        sent = ids.len(),
                         rendered = payload.token_ids.len(),
-                        "decode submits its prefill's prompt, which differs from its own render"
+                        "submits the prompt ids it was sent, which differ from its own render"
                     );
                 }
                 ids.to_vec()
