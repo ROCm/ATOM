@@ -47,6 +47,46 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `POST` | `/start_profile` | Start torch profiler on the engine |
 | `POST` | `/stop_profile` | Stop torch profiler and flush traces |
 | `POST` | `/offload/lookups` | Turn an `lmcache_mp` tier's lookups for new requests on or off (`{"enabled": bool}`) |
+| `POST` | `/recapture` | Drain the engines and record their CUDA graphs again over the KV pool they hold (`{"drain": bool, "timeout": s}`; see Recapture) |
+
+### Recapture: drain and record the CUDA graphs again
+
+`POST /recapture` (`LLMEngine.recapture`) is for when what a graph replays has to be read
+again with nothing else changed: the runner changed what it calls, the weights were rewritten
+in place, an operator wants the graphs refreshed, or a capture failed and has to be retried.
+The engine does the steps itself, in one command, and the KV pool is neither released nor
+moved:
+
+1. drain: the running requests finish and new ones are held (`pause_generation("wait")`);
+2. every runner drops its graphs (`drop_cudagraphs`), returns the graph pool, and records
+   them again (`recapture_cudagraphs`); under DP every engine does it in the same round of
+   its loop (`dp_sync`, the capture runs the model's collectives);
+3. the engines vote (every rank of every engine recorded its graphs); when any did not, every
+   engine drops its graphs and serves eagerly together;
+4. the hold is lifted and the held requests run. The prefix index is dropped (the capture
+   may zero the pool).
+
+Body (both optional): `{"drain": true, "timeout": 300}`; `timeout` in `(0, 3600]` seconds
+bounds the drain. Without `drain`, what is running is preempted and recomputes.
+
+200, every engine has its graphs again:
+
+```json
+{"recaptured": true, "drained": true,
+ "phases": {"drain_s": 11.0, "capture_s": 2.8, "total_s": 14.1},
+ "engines": [{"engine": 0, "status": "ok", "graphs": "captured", "capture_s": 2.8, "error": null}]}
+```
+
+`graphs` is `"captured"`, `"eager"` (the runner was started with `enforce_eager`: nothing to
+record) or `"failed"`. Errors, as `{"detail": reason}`: 400 malformed body; 409 an engine
+cannot (pipeline parallelism, a P/D instance, held by another caller), nothing changed; 503 no
+engine; 504 the drain or the command missed its deadline. **500 with the report above** when
+a capture failed: `recaptured` is false, each engine's `status` is `"degraded"` (the graphs are
+not back, this engine's or a peer's; `error` says whose) or `"failed"` (a runner raised), and
+every engine of the DP group serves eagerly together; `enforce_eager` is not touched, the
+state is `graphs_failed`. The service continues. Call `POST /recapture` again (or wake a slept
+engine) to record them again; success clears the state. `atom:cudagraph_degraded_engines`
+counts the engines that serve eagerly because of it.
 
 ### Request models
 
