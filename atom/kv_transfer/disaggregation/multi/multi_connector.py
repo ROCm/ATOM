@@ -75,9 +75,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
-# Offload tiers that run only without a P/D transport beside them.
-_OFFLOAD_WITHOUT_PD = frozenset({"umbp_store"})
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -141,9 +138,12 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
             + "): a received prefill would be prefilled again on the decode "
             "instance. Run the decode instance with the P/D connector alone."
         )
-    # An offload tier not built to run beside a P/D transport: with the
-    # consumer refused above, that is a P/D producer (prefill instance).
-    solo = [name for name in offload_subs if name in _OFFLOAD_WITHOUT_PD]
+    # An offload tier registered with `allows_pd_beside=False`: with the
+    # consumer refused above, a P/D transport beside it is a producer
+    # (prefill instance).
+    solo = [
+        name for name in offload_subs if not KVConnectorFactory.allows_pd_beside(name)
+    ]
     transports = [
         sub["kv_connector"]
         for sub in subs
