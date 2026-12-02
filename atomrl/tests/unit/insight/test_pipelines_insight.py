@@ -10,6 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
 import torch
 from atomrl.insight.api.identity import GROUP_ID_COLUMN, RESPONSE_ID_COLUMN
 from atomrl.insight.api.observer import NULL_OBSERVER
@@ -146,6 +147,35 @@ class NeverFinishes(Backend):
     def wait(self, handles, timeout):
         time.sleep(min(timeout, 0.005))
         return []
+
+
+class DropAll(Backend):
+    def finish(self, handle):
+        return None
+
+
+def test_the_group_that_trips_the_drop_limit_is_still_published(recorder) -> None:
+    rollout = StreamingRollout(
+        DropAll(),
+        list,
+        groups_per_step=2,
+        sync_every=1,
+        staleness_threshold=0.0,
+        max_inflight=4,
+        partial_rollout=False,
+        poll_s=0.005,
+        observer=recorder,
+        max_consecutive_drops=2,
+    )
+    rollout.start()
+    with pytest.raises(RuntimeError, match="streaming rollout failed"):
+        rollout.take(0, 0)
+    rollout.close()
+    groups = recorder.of("group")
+    assert [(g["group_id"], g["kept"], g["response_tokens"]) for g in groups] == [
+        (0, False, 10),
+        (1, False, 11),
+    ]
 
 
 def _closed(recorder) -> dict:

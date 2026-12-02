@@ -81,18 +81,20 @@ def test_vllm_snapshot_is_all_none_until_p3() -> None:
 
 
 class Ref:
-    def __init__(self, replica: int, n: int, fail: bool = False) -> None:
-        self.replica, self.n, self.fail = replica, n, fail
+    def __init__(self, replica: int, n: int, fail: bool, answers: bool) -> None:
+        self.replica, self.n, self.fail, self.answers = replica, n, fail, answers
 
 
 class Server:
-    def __init__(self, replica: int, fail: bool = False) -> None:
-        self.replica, self.fail, self.calls = replica, fail, 0
+    """A replica; with ``answers`` set, its requests complete straight away."""
+
+    def __init__(self, replica: int, fail: bool = False, answers: bool = False) -> None:
+        self.replica, self.fail, self.answers, self.calls = replica, fail, answers, 0
         self.engine_stats = SimpleNamespace(remote=self._remote)
 
     def _remote(self) -> Ref:
         self.calls += 1
-        return Ref(self.replica, self.calls, self.fail)
+        return Ref(self.replica, self.calls, self.fail, self.answers)
 
 
 class Manager(EngineStatsPollMixin):
@@ -106,8 +108,9 @@ def fake_ray(monkeypatch):
 
     ready: set[Ref] = set()
 
-    def wait(refs, timeout=0):
-        return [r for r in refs if r in ready], [r for r in refs if r not in ready]
+    def wait(refs, num_returns=1, timeout=0):
+        done = [r for r in refs if r in ready or r.answers]
+        return done, [r for r in refs if r not in done]
 
     def get(ref):
         if ref.fail:
@@ -122,12 +125,12 @@ def fake_ray(monkeypatch):
 def test_poll_keeps_one_request_per_replica_even_when_it_hangs(fake_ray) -> None:
     servers = [Server(0), Server(1)]
     manager = Manager(servers)
-    assert manager.poll(5.0) == []
+    assert manager.poll() == []
     assert [s.calls for s in servers] == [1, 1]
-    assert manager.poll(5.0) == []
+    assert manager.poll() == []
     assert [s.calls for s in servers] == [1, 1], "nothing is resent while outstanding"
     fake_ray.add(manager._engine_stats_pending[0][0])
-    assert manager.poll(5.0) == [{"replica": 0, "n": 1}]
+    assert manager.poll() == [{"replica": 0, "n": 1}]
     assert [s.calls for s in servers] == [2, 1], "replica 1 hangs and gets nothing new"
     assert set(manager.outstanding()) == {0, 1}
 
@@ -135,30 +138,47 @@ def test_poll_keeps_one_request_per_replica_even_when_it_hangs(fake_ray) -> None
 def test_a_replaced_actor_gets_a_fresh_request(fake_ray) -> None:
     servers = [Server(0)]
     manager = Manager(servers)
-    manager.poll(5.0)
+    manager.poll()
     servers[0] = Server(0)
-    manager.poll(5.0)
+    manager.poll()
     assert servers[0].calls == 1
 
 
 def test_a_failed_request_is_reported(fake_ray) -> None:
     servers = [Server(0, fail=True)]
     manager = Manager(servers)
-    manager.poll(5.0)
+    manager.poll()
     fake_ray.add(manager._engine_stats_pending[0][0])
-    assert manager.poll(5.0)[0]["error"].startswith("RuntimeError")
+    assert manager.poll()[0]["error"].startswith("RuntimeError")
+
+
+def test_drain_collects_what_is_left_and_one_fresh_snapshot(fake_ray) -> None:
+    servers = [Server(0, answers=True), Server(1)]
+    manager = Manager(servers)
+    manager.poll()
+    drained = manager.drain(1.0)
+    # Replica 0's last request, then the fresh one sent at the drain; replica 1
+    # hangs, stays outstanding, and gets nothing more.
+    assert drained == [{"replica": 0, "n": 1}, {"replica": 0, "n": 2}]
+    assert [s.calls for s in servers] == [2, 1]
+    assert set(manager.outstanding()) == {1}
 
 
 class FakeSource:
     def __init__(self) -> None:
         self.batches: list[list[dict]] = []
         self.ages: dict[int, float] = {}
+        self.drained: list[dict] = []
 
-    def poll(self, timeout_s):
+    def poll(self):
         return self.batches.pop(0) if self.batches else []
 
     def outstanding(self):
         return dict(self.ages)
+
+    def drain(self, timeout_s):
+        drained, self.drained = self.drained, []
+        return drained
 
 
 def _snap(replica=0, instance="a", boundary=None, **values):
@@ -271,6 +291,35 @@ def test_a_replacement_request_that_runs_late_counts_again(collector) -> None:
 def test_a_collector_that_would_spin_or_never_poll_is_refused(options) -> None:
     with pytest.raises(OptionError):
         EngineCollector(options)
+
+
+def test_stopping_drains_what_the_last_poll_missed(collector, recorder) -> None:
+    collector, source = collector
+    source.batches = [[_snap(preemptions=1)]]
+    collector.poll_once()
+    loaded = _snap(boundary="weights_loaded", preemptions=3)
+    source.drained = [{**_snap(preemptions=3), "boundaries": [loaded]}]
+    source.ages = {1: 0.4}  # replica 1 didn't answer the drain
+    collector.stop()
+    names = [e["name"] for e in recorder.of("engine")]
+    assert names == ["poll", "weights_loaded", "poll"]
+    assert collector.health()["final_drain"] == {
+        "snapshots": 1,
+        "replicas_unanswered": 1,
+    }
+
+
+def test_a_source_without_drain_still_stops(recorder) -> None:
+    class Source(FakeSource):
+        drain = None
+
+    collector = EngineCollector({"interval_s": 3600.0})
+    collector.start(
+        None,
+        RuntimeServices(observer=recorder, named={ENGINE_STATS_SOURCE: Source()}),
+    )
+    collector.stop()
+    assert collector.health()["final_drain"] is None
 
 
 def test_errors_are_counted(collector) -> None:

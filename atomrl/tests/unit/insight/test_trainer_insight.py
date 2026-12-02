@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from atomrl.core.protocol import DataProto
 from atomrl.insight.api.identity import (
@@ -104,6 +105,22 @@ def test_batch_event_without_ids_reports_totals(recorder) -> None:
     trainer._insight_batch_event(0, batch, [1, 1, 1, 1], None)
     event = recorder.of("batch")[0]
     assert "group_ids" not in event and event["admitted_tokens"] == 6
+
+
+@pytest.mark.parametrize("lengths", [None, [4, 2]])
+def test_unknown_response_lengths_are_none_not_zero(recorder, lengths) -> None:
+    trainer = object.__new__(RLTrainer)
+    trainer.observer = recorder
+    batch = _batch([0, 1, 2, 3])
+    if lengths is None:
+        del batch.meta["response_lengths"]
+    else:
+        batch.meta["response_lengths"] = lengths  # doesn't match the 4 rows
+    trainer._insight_batch_event(0, batch, [1, 1, 1, 1], None)
+    event = recorder.of("batch")[0]
+    assert event["response_tokens"] is None and event["lengths"] is None
+    assert event["group_response_tokens"] is None
+    assert dict(zip(event["group_ids"], event["group_admitted_tokens"])) == {7: 5, 9: 1}
 
 
 def test_id_columns_survive_dataproto_operations() -> None:

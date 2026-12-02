@@ -24,7 +24,8 @@ from atomrl.insight.core.schema import read_events_file
 from atomrl.insight.integration.bootstrap import bootstrap, distributed_rank
 from atomrl.insight.integration.callback import scalar_metrics
 from atomrl.insight.plugins.sinks.jsonl import events_file_name
-from atomrl.trainer.main import _teardown
+from atomrl.trainer.callbacks import LoggingCallback
+from atomrl.trainer.main import _install_insight, _teardown
 from atomrl.utils.process_info import process_info
 from atomrl.workers.base_worker import BaseWorker
 
@@ -146,7 +147,7 @@ class RolloutManager:
         infos = infos or ({"pid": 9, "host": "b", "attempt_dir_visible": False},)
         self.servers = [Server(info) for info in infos]
 
-    def poll(self, timeout_s):
+    def poll(self):
         return [
             {"replica": 0, "instance": "x", "preemptions": 4, "kv_cache_usage": 0.6}
         ]
@@ -336,6 +337,20 @@ def test_only_rank_zero_opens_the_attempt(config_file, tmp_path, monkeypatch) ->
     session = bootstrap(config)
     assert session.enabled
     session.close("complete")
+
+
+def test_insight_callback_goes_first(config_file, tmp_path) -> None:
+    on = bootstrap(_config(config_file, tmp_path, "insight.enabled=true"))
+    logging_callback, other = LoggingCallback(), object()
+    trainer = SimpleNamespace(callbacks=[logging_callback, other])
+    _install_insight(trainer, on)
+    on.close("complete")
+    assert trainer.callbacks == [on.callback, logging_callback, other]
+    assert trainer.observer is on.observer and trainer.launch_hook is on.launch_hook
+    off = bootstrap(_config(config_file, tmp_path))
+    trainer = SimpleNamespace(callbacks=[logging_callback])
+    _install_insight(trainer, off)
+    assert trainer.callbacks == [logging_callback]
 
 
 class Teardown:

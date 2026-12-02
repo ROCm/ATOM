@@ -14,6 +14,7 @@ from atomrl.insight.core.event_bus import (
     DROP_IN_FLIGHT,
     DROP_QUEUE_FULL,
     DROP_UNDELIVERED,
+    MAX_CONSECUTIVE_FAILURES,
     EventBus,
     SinkChannel,
 )
@@ -200,6 +201,40 @@ def test_a_full_queue_drops_the_new_event_and_keeps_the_old() -> None:
     channel.begin_close()
     assert channel.join(5.0)
     assert [e.sequence_id for e in sink.events] == list(range(11))
+
+
+class FlakyFlushSink(RecordingSink):
+    """Its first ``failures`` flushes raise."""
+
+    def __init__(self, failures: int) -> None:
+        super().__init__()
+        self.failures = failures
+        self.flushes = 0
+
+    def flush(self) -> None:
+        self.flushes += 1
+        if self.flushes <= self.failures:
+            raise OSError("transient")
+
+
+def test_a_transient_flush_failure_doesnt_disable_the_sink() -> None:
+    sink = FlakyFlushSink(failures=MAX_CONSECUTIVE_FAILURES - 1)
+    channel = _channel(sink)
+    channel.offer(_event(0), 10)
+    _wait(lambda: sink.flushes > MAX_CONSECUTIVE_FAILURES)
+    channel.offer(_event(1), 10)
+    channel.begin_close()
+    assert channel.join(5.0)
+    assert channel.state == STATE_STOPPED
+    assert [e.sequence_id for e in sink.events] == [0, 1]
+
+
+def test_flushes_that_keep_failing_disable_the_sink() -> None:
+    sink = FlakyFlushSink(failures=10**6)
+    channel = _channel(sink)
+    channel.offer(_event(0), 10)
+    _wait(lambda: channel.state == STATE_FAILED)
+    assert sink.flushes == MAX_CONSECUTIVE_FAILURES
 
 
 class SlowSink(RecordingSink):

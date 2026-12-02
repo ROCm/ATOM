@@ -78,6 +78,7 @@ class SinkChannel:
         self._state = STATE_RUNNING
         self._reason = ""
         self._failures = 0
+        self._flush_failures = 0
         self._written = 0
         self._dropped: Counter[str] = Counter()
         self._dropped_kinds: Counter[str] = Counter()
@@ -174,12 +175,21 @@ class SinkChannel:
                         break
             now = time.monotonic()
             if finished or now - last_flush >= self._flush_interval_s:
+                last_flush = now
                 try:
                     self._sink.flush()
-                except Exception as exc:  # noqa: BLE001
-                    self._fail(exc)
-                    break
-                last_flush = now
+                    self._flush_failures = 0
+                except Exception as exc:  # noqa: BLE001 -- isolate the sink
+                    # Flushes get their own budget of consecutive failures, so
+                    # one transient error doesn't disable the sink. The closing
+                    # flush can't be retried.
+                    self._flush_failures += 1
+                    logger.warning(
+                        "Insight sink %s failed to flush: %s", self.name, exc
+                    )
+                    if finished or self._flush_failures >= MAX_CONSECUTIVE_FAILURES:
+                        self._fail(exc)
+                        break
             if finished:
                 break
         try:

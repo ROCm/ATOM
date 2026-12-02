@@ -77,7 +77,9 @@ RUN_INTERRUPTED = "interrupted"
 RUN_STATES = (RUN_COMPLETE, RUN_FAILED, RUN_INTERRUPTED)
 
 DEFAULT_FLUSH_INTERVAL_S = 2.0
-COLLECTOR_STOP_TIMEOUT_S = 2.0
+# Long enough for a collector's own bounded final drain (the engine
+# collector's is 2 s); a collector still stopping after it is abandoned.
+COLLECTOR_STOP_TIMEOUT_S = 5.0
 
 
 class EmittingObserver:

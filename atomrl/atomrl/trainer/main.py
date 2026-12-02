@@ -167,13 +167,9 @@ def main() -> None:
 
     trainer.callbacks = cbs
 
-    # Insight starts before setup(), where the worker groups are launched, and
-    # its callback runs first so W&B sees the step metrics it adds.
+    # Insight starts before setup(), where the worker groups are launched.
     insight = bootstrap(config)
-    trainer.observer = insight.observer
-    trainer.launch_hook = insight.launch_hook
-    if insight.callback is not None:
-        trainer.callbacks.insert(0, insight.callback)
+    _install_insight(trainer, insight)
 
     run_state = "failed"
     try:
@@ -195,6 +191,19 @@ def main() -> None:
         _teardown(trainer, insight, run_state)
 
     logger.info("AtomRL finished.")
+
+
+def _install_insight(trainer: Any, insight: Any) -> None:
+    """Give the trainer Insight's observer and launch hook, and its callback first.
+
+    The callback adds the engine's step metrics to the dict every later
+    callback receives, W&B's logger among them, so it has to run first. The
+    trainers only append callbacks after this, so it stays first.
+    """
+    trainer.observer = insight.observer
+    trainer.launch_hook = insight.launch_hook
+    if insight.callback is not None:
+        trainer.callbacks.insert(0, insight.callback)
 
 
 def _teardown(trainer: Any, insight: Any, run_state: str) -> None:

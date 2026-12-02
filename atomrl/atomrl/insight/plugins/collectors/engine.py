@@ -7,7 +7,8 @@
 It polls an ``EngineStatsSource`` on its own thread, so no request is ever
 made or awaited on the trainer thread. Counter deltas are computed only
 within one engine instance; a new instance or a counter that went down is a
-reset that starts a new baseline.
+reset that starts a new baseline. Stopping drains the source once, within
+``DRAIN_TIMEOUT_S``, so the last boundaries and counters aren't lost.
 """
 
 from __future__ import annotations
@@ -37,7 +38,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULTS: dict[str, Any] = {"backend": "auto", "interval_s": 2.0, "timeout_s": 5.0}
 NAME_POLL = "poll"
-STOP_TIMEOUT_S = 5.0
+# The polling thread never blocks for long, so stopping it is quick; the
+# final drain then waits for the engines, inside the manager's stop deadline.
+STOP_TIMEOUT_S = 1.0
+DRAIN_TIMEOUT_S = 2.0
 
 STEP_PREEMPTIONS = "rollout/engine/preemptions"
 STEP_KV_USAGE_MAX = "rollout/engine/kv_usage_max"
@@ -73,6 +77,7 @@ class EngineCollector:
         self._errors = 0
         self._step_preemptions: float | None = None
         self._step_kv_max: float | None = None
+        self._final_drain: dict[str, Any] | None = None
 
     def start(self, context: RunContext, services: RuntimeServices) -> None:
         """Start polling on a daemon thread.
@@ -103,7 +108,7 @@ class EngineCollector:
 
     def poll_once(self) -> None:
         """Collect what completed since the last poll and count timeouts."""
-        snapshots = self._source.poll(self._options["timeout_s"])
+        snapshots = self._source.poll()
         with self._lock:
             self._polls += 1
         for snapshot in snapshots:
@@ -195,7 +200,7 @@ class EngineCollector:
             return metrics
 
     def health(self) -> dict[str, Any]:
-        """Polls, snapshots, timeouts and resets, for the health record."""
+        """Polls, snapshots, timeouts, resets and the final drain, for the health record."""
         with self._lock:
             return {
                 "backend": self._options["backend"],
@@ -206,10 +211,36 @@ class EngineCollector:
                 "timed_out_now": len(self._timed_out),
                 "resets": self._resets,
                 "errors": self._errors,
+                "final_drain": self._final_drain,
             }
 
     def stop(self) -> None:
-        """Stop polling."""
+        """Stop polling, then drain the source once, within ``DRAIN_TIMEOUT_S``.
+
+        The drain picks up what the last poll missed, such as the boundary a
+        final weight load left. Replicas that don't answer in time are
+        counted in ``final_drain`` rather than waited for.
+        """
         self._stop.set()
         if self._thread is not None:
             self._thread.join(STOP_TIMEOUT_S)
+            if self._thread.is_alive():
+                return  # still inside a poll; draining now would race it
+        drain = getattr(self._source, "drain", None)
+        if not callable(drain):
+            return
+        try:
+            snapshots = drain(DRAIN_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 -- the run is ending anyway
+            with self._lock:
+                self._errors += 1
+            logger.warning("Insight engine collector's final drain failed: %s", exc)
+            return
+        for snapshot in snapshots:
+            self._ingest(snapshot)
+        unanswered = len(self._source.outstanding())
+        with self._lock:
+            self._final_drain = {
+                "snapshots": len(snapshots),
+                "replicas_unanswered": unanswered,
+            }

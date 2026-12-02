@@ -236,6 +236,7 @@ class StreamingRollout:
             else None
         )
         tokens = int((stats or {}).get("response_tokens") or 0)
+        failure: RuntimeError | None = None
         with self._cv:
             version, submitted_at, index = self._inflight.pop(handle)
             # A group that finishes after the closed state was published is one
@@ -247,7 +248,7 @@ class StreamingRollout:
             if rows is None:
                 self._consecutive_drops += 1
                 if self._max_drops and self._consecutive_drops >= self._max_drops:
-                    raise RuntimeError(
+                    failure = RuntimeError(
                         f"dynamic sampling dropped {self._consecutive_drops} prompt "
                         "groups in a row; check data difficulty / max_num_gen_batches."
                     )
@@ -281,6 +282,10 @@ class StreamingRollout:
                 response_tokens=(stats or {}).get("response_tokens"),
                 replica=(stats or {}).get("replica"),
             )
+        # Raised once the group is published, so its tokens stay in the
+        # accounting of the run that fails here.
+        if failure is not None:
+            raise failure
 
     # -- trainer side --------------------------------------------------------
 

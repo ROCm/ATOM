@@ -279,39 +279,70 @@ def test_roctx_backend_calls_the_library() -> None:
 
 
 class Actor:
-    def __init__(self, log, name, fail=False) -> None:
-        self.log, self.name, self.fail = log, name, fail
+    """Exits ``exits_after`` seconds after it's asked to; ``None`` never does."""
+
+    def __init__(self, clock, name, exits_after=None, fail=False) -> None:
+        self.clock, self.name, self.exits_after, self.fail = (
+            clock,
+            name,
+            exits_after,
+            fail,
+        )
         self.__ray_terminate__ = SimpleNamespace(remote=self._terminate)
 
     def _terminate(self):
         if self.fail:
             raise RuntimeError("gone")
-        self.log.append(("terminate", self.name))
-        return self.name
+        self.clock.log.append(("terminate", self.name, self.clock.now))
+        return self
 
 
-def test_stop_actors_lets_patched_actors_exit_first(monkeypatch) -> None:
-    log: list = []
-    monkeypatch.setattr(
-        graceful_exit.ray,
-        "wait",
-        lambda refs, num_returns, timeout: log.append(("wait", tuple(refs), timeout)),
-    )
-    monkeypatch.setattr(
-        graceful_exit.ray, "kill", lambda actor: log.append(("kill", actor.name))
-    )
-    actors = [Actor(log, "a"), Actor(log, "b"), Actor(log, "c", fail=True)]
-    graceful_exit.stop_actors(actors, [30.0, 0.0, 5.0])
-    assert log == [
-        ("terminate", "a"),
-        ("wait", ("a",), 30.0),
-        ("kill", "a"),
-        ("kill", "b"),
-        ("kill", "c"),
+class Clock:
+    """Fake time for stop_actors: ray.wait advances it to the next exit."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.log: list = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def wait(self, refs, num_returns, timeout):
+        assert num_returns == 1
+        exits = [r for r in refs if r.exits_after is not None]
+        first = min(exits, key=lambda r: r.exits_after, default=None)
+        if first is not None and first.exits_after <= self.now + timeout:
+            self.now = first.exits_after
+            return [first], [r for r in refs if r is not first]
+        self.now += timeout
+        return [], list(refs)
+
+    def kill(self, actor) -> None:
+        self.log.append(("kill", actor.name, self.now))
+
+
+def test_stop_actors_honors_each_actors_own_budget(monkeypatch) -> None:
+    clock = Clock()
+    monkeypatch.setattr(graceful_exit.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(graceful_exit.ray, "wait", clock.wait)
+    monkeypatch.setattr(graceful_exit.ray, "kill", clock.kill)
+    short = Actor(clock, "short")  # never exits; its own 1 s budget applies
+    long = Actor(clock, "long", exits_after=5.0)  # exits within its 60 s
+    plain = Actor(clock, "plain")
+    broken = Actor(clock, "broken", fail=True)
+    graceful_exit.stop_actors([short, long, plain, broken], [1.0, 60.0, 0.0, 5.0])
+    assert clock.log == [
+        ("terminate", "short", 0.0),
+        ("terminate", "long", 0.0),
+        ("kill", "short", 1.0),
+        ("kill", "short", 5.0),
+        ("kill", "long", 5.0),
+        ("kill", "plain", 5.0),
+        ("kill", "broken", 5.0),
     ]
-    log.clear()
-    graceful_exit.stop_actors(actors[:2])
-    assert log == [("kill", "a"), ("kill", "b")]
+    clock.log.clear()
+    graceful_exit.stop_actors([short, plain])
+    assert clock.log == [("kill", "short", 5.0), ("kill", "plain", 5.0)]
 
 
 class Hook:
@@ -324,11 +355,13 @@ class Hook:
 def test_worker_groups_apply_the_hook_and_exit_gracefully(monkeypatch) -> None:
     pool = SimpleNamespace(world_size=2, detached=False, name="actor_pool")
     group = rwg.RayWorkerGroup(object, pool, 2, role="actor", launch_hook=Hook())
-    assert group._launch_options(1) == {
+    assert group._launch_options(1, {}) == {
         "runtime_env": {"env_vars": {"RTL_MODE": "actor-1"}}
     }
     plain = rwg.RayWorkerGroup(object, pool, 2)
-    assert plain.role == "object" and plain._launch_options(0) == {}
+    assert plain.role == "object" and plain._launch_options(0, {"num_cpus": 1}) == {
+        "num_cpus": 1
+    }
     seen = {}
     monkeypatch.setattr(
         rwg,
@@ -339,6 +372,35 @@ def test_worker_groups_apply_the_hook_and_exit_gracefully(monkeypatch) -> None:
     group.stop()
     assert seen == {"actors": ["w1"], "budgets": [30.0]}
     assert group._actors == [] and group._graceful_exit_s == []
+
+
+class RecordingHook(Hook):
+    def __init__(self) -> None:
+        self.specs: list = []
+
+    def prepare_worker(self, spec):
+        self.specs.append(spec)
+        return super().prepare_worker(spec)
+
+
+def test_the_patch_merges_into_runtime_env_the_options_already_have() -> None:
+    pool = SimpleNamespace(world_size=1, detached=False, name="actor_pool")
+    hook = RecordingHook()
+    group = rwg.RayWorkerGroup(object, pool, 1, role="actor", launch_hook=hook)
+    options = {
+        "num_cpus": 1,
+        "runtime_env": {"env_vars": {"KEEP": "1"}, "working_dir": "/w"},
+    }
+    merged = group._launch_options(0, options)
+    assert merged == {
+        "num_cpus": 1,
+        "runtime_env": {
+            "env_vars": {"KEEP": "1", "RTL_MODE": "actor-0"},
+            "working_dir": "/w",
+        },
+    }
+    assert hook.specs[0].env == {"KEEP": "1"}
+    assert options["runtime_env"]["env_vars"] == {"KEEP": "1"}  # not modified
 
 
 def test_spawned_views_keep_the_role_hook_and_exit_budgets(monkeypatch) -> None:

@@ -5211,32 +5211,38 @@ class RLTrainer:
         if mask is None:
             return
         admitted_rows = [int(v) for v in mask.sum(dim=1).round().long().tolist()]
-        consumed_rows = [int(v) for v in batch.meta.get("response_lengths") or []]
+        # Without response_lengths the consumed counts are unknown: recorded as
+        # None, never as zero tokens.
+        lengths = batch.meta.get("response_lengths")
+        consumed_rows = None if lengths is None else [int(v) for v in lengths]
+        if consumed_rows is not None and len(consumed_rows) != len(admitted_rows):
+            consumed_rows = None
         attrs: dict[str, Any] = {
             "batch_id": step,
             "rows": len(admitted_rows),
             "prompt_tokens": int(sum(int(p) for p in prompt_lengths)),
-            "response_tokens": sum(consumed_rows),
+            "response_tokens": None if consumed_rows is None else sum(consumed_rows),
             "admitted_tokens": sum(admitted_rows),
-            "lengths": _length_histogram(consumed_rows),
+            "lengths": (
+                None if consumed_rows is None else _length_histogram(consumed_rows)
+            ),
         }
         group_ids = batch.ragged.get(GROUP_ID_COLUMN)
-        if group_ids is not None and len(group_ids) == len(admitted_rows) == len(
-            consumed_rows
-        ):
+        if group_ids is not None and len(group_ids) == len(admitted_rows):
             slots: dict[int, int] = {}
             consumed: list[int] = []
             admitted: list[int] = []
-            for group_id, used, kept in zip(group_ids, consumed_rows, admitted_rows):
+            for row, (group_id, kept) in enumerate(zip(group_ids, admitted_rows)):
                 slot = slots.setdefault(int(group_id), len(slots))
-                if slot == len(consumed):
+                if slot == len(admitted):
                     consumed.append(0)
                     admitted.append(0)
-                consumed[slot] += used
                 admitted[slot] += kept
+                if consumed_rows is not None:
+                    consumed[slot] += consumed_rows[row]
             attrs.update(
                 group_ids=list(slots),
-                group_response_tokens=consumed,
+                group_response_tokens=None if consumed_rows is None else consumed,
                 group_admitted_tokens=admitted,
             )
         if async_metrics is not None and "async/staleness" in async_metrics:

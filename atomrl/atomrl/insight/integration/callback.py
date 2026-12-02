@@ -183,7 +183,12 @@ class InsightCallback(Callback):
         )
 
     def on_step_end(self, trainer: Any, step: int, metrics: dict[str, float]) -> None:
-        """Add the engine's step metrics, then publish the step's metrics."""
+        """Add the engine's step metrics, then publish the step's metrics.
+
+        The metrics are added to the dict in place: it's how the callbacks
+        after this one, W&B's logger among them, see them. ``main.py``
+        installs this callback first so that they do.
+        """
         if self._engine_collector is not None:
             metrics.update(self._engine_collector.take_step_metrics())
         kept, skipped = scalar_metrics(metrics)

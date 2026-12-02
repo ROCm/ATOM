@@ -229,8 +229,11 @@ def check_polling() -> dict[str, bool]:
         collector.poll_once()
         longest_poll_s = max(longest_poll_s, time.perf_counter() - started)
         time.sleep(0.2)
-    collector.stop()
+    snapshots_before_stop = collector.health()["snapshots"]
+    collector.stop()  # includes the final drain
     requests = ray.get([server.request_count.remote() for server in servers])
+    time.sleep(1.0)
+    requests_later = ray.get([server.request_count.remote() for server in servers])
     health = collector.health()
     logger.info(
         "polling: longest poll %.1f ms, requests per replica %s, health %s",
@@ -240,12 +243,23 @@ def check_polling() -> dict[str, bool]:
     )
     for server in servers:
         ray.kill(server)
+    drain = health["final_drain"] or {}
     return {
         "poll never waits on a replica": longest_poll_s < 0.25,
         "a healthy replica is polled repeatedly": requests[0] >= 10,
         "a hung replica gets no second request": requests[1] == 1,
         "the hung replica's timeout counts once": health["timeouts"] == 1
         and health["timed_out_now"] == 1,
+        "stopping drains the healthy replica's last snapshots": drain.get(
+            "snapshots", 0
+        )
+        >= 1
+        and health["snapshots"] > snapshots_before_stop,
+        "the drain reports the hung replica unanswered": drain.get(
+            "replicas_unanswered"
+        )
+        == 1,
+        "nothing is sent after the drain": requests_later == requests,
     }
 
 

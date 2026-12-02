@@ -44,12 +44,21 @@ class EngineStatsProvider(Protocol):
 class EngineStatsSource(Protocol):
     """Implemented by each replica manager; hides Ray from the collector."""
 
-    def poll(self, timeout_s: float) -> list[dict[str, Any]]:
+    def poll(self) -> list[dict[str, Any]]:
         """Return the snapshots that completed since the last call. Never waits.
 
         At most one request per replica is outstanding, including one that
-        timed out, until it completes or the replica's actor is replaced.
+        runs long, until it completes or the replica's actor is replaced.
+        Whether a request runs too long is the caller's call, from
+        ``outstanding()``.
         """
 
     def outstanding(self) -> dict[int, float]:
         """Seconds each replica's outstanding request has been waiting."""
+
+    def drain(self, timeout_s: float) -> list[dict[str, Any]]:
+        """At shutdown: what's outstanding, then one fresh snapshot per replica.
+
+        Waits at most ``timeout_s`` and sends nothing afterwards. A request
+        that hasn't completed by then stays in ``outstanding()``.
+        """

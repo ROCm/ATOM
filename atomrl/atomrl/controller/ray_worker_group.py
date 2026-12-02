@@ -113,13 +113,22 @@ class RayWorkerGroup:
             list(self._dp_rank_mapping) if self._dp_rank_mapping is not None else None
         )
 
-    def _launch_options(self, rank: int) -> dict[str, Any]:
-        """The launch hook's settings for one worker, as actor options."""
-        patch = self.launch_hook.prepare_worker(WorkerSpec(role=self.role, rank=rank))
+    def _launch_options(self, rank: int, options: dict[str, Any]) -> dict[str, Any]:
+        """``options`` with the launch hook's patch for one worker applied.
+
+        The patch is merged into whatever ``runtime_env`` the options already
+        carry, through ``apply_patch``, so neither side's settings are lost;
+        the variables already set are what the hook checks for conflicts.
+        """
+        runtime_env = options.get("runtime_env")
+        env = dict((runtime_env or {}).get("env_vars") or {})
+        patch = self.launch_hook.prepare_worker(
+            WorkerSpec(role=self.role, rank=rank, env=env)
+        )
         self._graceful_exit_s.append(patch.graceful_exit_s)
         if patch.empty:
-            return {}
-        return {"runtime_env": apply_patch(None, patch)}
+            return options
+        return {**options, "runtime_env": apply_patch(runtime_env, patch)}
 
     def start(self) -> None:
         """Create and start all workers in this group."""
@@ -174,7 +183,7 @@ class RayWorkerGroup:
 
         for rank in range(self.num_workers):
             actor_name = f"{self.pool.name}:{self.worker_cls.__name__}:{rank}"
-            options_kwargs: dict[str, Any] = self._launch_options(rank)
+            options_kwargs: dict[str, Any] = self._launch_options(rank, {})
             if self.detached:
                 options_kwargs["name"] = actor_name
                 options_kwargs["lifetime"] = "detached"
@@ -248,15 +257,17 @@ class RayWorkerGroup:
         for pg, count in pgs:
             for local_rank in range(count):
                 actor_name = f"{self.pool.name}:{self.worker_cls.__name__}:{rank}"
-                options_kwargs: dict[str, Any] = {
-                    "num_gpus": gpus_per_worker,
-                    "num_cpus": 1,
-                    "scheduling_strategy": PlacementGroupSchedulingStrategy(
-                        placement_group=pg,
-                        placement_group_bundle_index=local_rank,
-                    ),
-                    **self._launch_options(rank),
-                }
+                options_kwargs: dict[str, Any] = self._launch_options(
+                    rank,
+                    {
+                        "num_gpus": gpus_per_worker,
+                        "num_cpus": 1,
+                        "scheduling_strategy": PlacementGroupSchedulingStrategy(
+                            placement_group=pg,
+                            placement_group_bundle_index=local_rank,
+                        ),
+                    },
+                )
                 if self.detached:
                     options_kwargs["name"] = actor_name
                     options_kwargs["lifetime"] = "detached"
