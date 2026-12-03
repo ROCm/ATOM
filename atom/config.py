@@ -101,6 +101,8 @@ class KVCacheTensor:
     # touch them. The dense codec skips them; the state tier reaches the same
     # bytes through ``state_entry_views``.
     per_request_state: bool = False
+    # Fixed per-tensor K/V scales are local metadata, outside the pages.
+    scale_is_per_tensor: bool = False
 
 
 @dataclass

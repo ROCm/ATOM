@@ -1082,6 +1082,40 @@ def test_dense_codec_rejects_per_request_state_by_default():
     assert codec.num_blocks == 6
 
 
+def test_dense_codec_leaves_a_per_tensor_scale_out_of_the_pages():
+    """A draft pool with a declared KV scale binds one single-element scale
+    tensor to every layer (DraftKvBuilder). It is local metadata, not page
+    data: collected as a segment, its one element is not divisible by
+    num_blocks and registration fails. scale_is_per_tensor keeps it out, and
+    per-page scale planes still move."""
+    import torch
+
+    if not hasattr(torch, "arange"):
+        pytest.skip("real torch is unavailable")
+
+    def layer(k_scale, v_scale, **flags):
+        return KVCacheTensor(
+            layer_num=0,
+            k_cache=torch.arange(6 * 2, dtype=torch.uint8).reshape(6, 2),
+            v_cache=torch.arange(6 * 2, dtype=torch.uint8).reshape(6, 2),
+            k_scale=k_scale,
+            v_scale=v_scale,
+            **flags,
+        )
+
+    fixed = torch.ones(1, dtype=torch.float32)
+    with pytest.raises(ValueError, match="not divisible by num_blocks"):
+        DenseKVByteCodec({"draft": layer(fixed, fixed)})
+
+    codec = DenseKVByteCodec({"draft": layer(fixed, fixed, scale_is_per_tensor=True)})
+    assert len(codec._segments) == 2  # k_cache + v_cache
+    assert codec.num_blocks == 6
+
+    paged = torch.ones((6, 1), dtype=torch.float32)
+    codec = DenseKVByteCodec({"l0": layer(paged, paged.clone())})
+    assert len(codec._segments) == 4  # the per-page scale planes move too
+
+
 # --- FP4 sparse indexer: the index region is two planes -------------------
 #
 # `--index_cache_dtype fp4` stores the indexer keys as packed E2M1 plus a
