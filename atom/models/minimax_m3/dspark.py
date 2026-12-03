@@ -68,6 +68,7 @@ from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_tp,
+    markov_atomic_fits,
     markov_block_packed,
     markov_weights_unsupported,
 )
@@ -645,7 +646,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         return out_ids, None
 
     def head_and_sample(self, hidden, anchor_ids, num_draft):
-        if self._sharded_markov_sample():
+        # At TP 1 the block op gains only as the atomic fold: past its rows it
+        # runs `dspark_markov_argmax_tp` per position, the whole-vocab op plus
+        # a one-rank gather, so those blocks keep the whole-vocab op.
+        if self._sharded_markov_sample() and (
+            self.lm_head.tp_size > 1 or markov_atomic_fits(anchor_ids.shape[0])
+        ):
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
