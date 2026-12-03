@@ -1315,6 +1315,58 @@ class WritePathTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.check_receive_waits_for_queued_forwards(mode)
 
+    def check_tp_fan_out_is_refused(self, mode, decode_rank):
+        """A DEP prefill engine is TP1; a TP4 decode rank past 0 would name
+        another engine's port, so every rank fails before any handshake, and
+        only the rank whose port is its producer's releases the source."""
+        import types
+
+        conn = self.make(producer=False)
+        conn.transfer_mode = mode
+        conn.tp_size, conn.tp_rank = 4, decode_rank
+        started = []
+        conn._request_write = lambda req_id, meta: started.append(req_id)
+        conn._start_read = lambda req_id, meta: started.append(req_id)
+        meta = self.recv_meta([4], [10])
+        meta.tp_size = 1
+        with self.assertLogs("atom", "ERROR") as logs:
+            # `start_load_kv` starts the receives whose forwards are done.
+            conn.start_load_kv(
+                types.SimpleNamespace(
+                    reqs_to_recv={"r1": meta}, request_id_to_transfer_id={"r1": 1}
+                )
+            )
+            conn._start_gated_recvs()
+        self.assertIn("cannot fan a TP1 producer out", logs.output[0])
+        self.assertEqual(started, [])
+        self.assertEqual(conn._failed_before_read, {"r1"})
+        expected = [(1, "10.0.0.1", 7301)] if decode_rank == 0 else []
+        self.assertEqual(conn.notified, expected)
+
+    def test_a_decode_of_larger_tp_than_its_producer_is_refused(self):
+        for mode in ("write", "read"):
+            for rank in (0, 3):
+                with self.subTest(mode=mode, rank=rank):
+                    self.check_tp_fan_out_is_refused(mode, rank)
+
+    def test_equal_or_smaller_decode_tp_still_starts(self):
+        import types
+
+        for decode_tp in (8, 4):
+            with self.subTest(decode_tp=decode_tp):
+                conn = self.make(producer=False)
+                conn.tp_size, conn.tp_rank = decode_tp, 1
+                started = []
+                conn._request_write = lambda req_id, meta: started.append(req_id)
+                conn.start_load_kv(
+                    types.SimpleNamespace(
+                        reqs_to_recv={"r1": self.recv_meta([4], [10])},
+                        request_id_to_transfer_id={"r1": 1},
+                    )
+                )
+                self.assertEqual(started, ["r1"])
+                self.assertEqual(conn._failed_before_read, set())
+
     def test_a_push_waits_for_the_handshake_but_not_forever(self):
         import time
 

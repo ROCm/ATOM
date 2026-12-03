@@ -928,10 +928,40 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
         while self._gated_recvs and self._gated_recvs[0][0].query():
             _, reqs = self._gated_recvs.popleft()
             for req_id, meta in reqs:
+                if self._refuses_tp_fan_out(req_id, meta):
+                    continue
                 if self.transfer_mode == "write":
                     self._request_write(req_id, meta)
                 else:
                     self._start_read(req_id, meta)
+
+    def _refuses_tp_fan_out(self, req_id: ReqId, meta: ReqMeta) -> bool:
+        """Fail a receive from a producer of smaller TP, before any handshake.
+
+        Every peer port here is ``get_port_offset(dp, self.tp_rank,
+        remote_tp)``, which for a decode rank at or past the producer's TP size
+        names another prefill DP engine's rank (or no listener) -- with
+        ``moriio_backend`` fabric, a read or push against the wrong pool. The
+        producer also serves one push per transfer, so the other decode ranks
+        could not be fed even if routed. Only a rank that names its own
+        producer's port notifies it, so the source is released once and
+        nothing reaches an unrelated engine.
+        """
+        remote_tp_size = int(meta.tp_size or 0) or self.tp_size
+        if remote_tp_size >= self.tp_size:
+            return False
+        logger.error(
+            "req %s: MoRIIO cannot fan a TP%d producer out to this TP%d decode "
+            "(rank %d); use the mooncake connector for DEP prefill -> TP decode",
+            req_id,
+            remote_tp_size,
+            self.tp_size,
+            self.tp_rank,
+        )
+        self._failed_before_read.add(req_id)
+        if self.tp_rank < remote_tp_size:
+            self._notify_producer(req_id, meta)
+        return True
 
     def _start_read(self, req_id: ReqId, meta: ReqMeta) -> None:
         remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
