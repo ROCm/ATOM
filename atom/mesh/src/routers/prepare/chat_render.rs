@@ -8,6 +8,8 @@
 //! (`chat_encoder_adapters.py`). `test_requests_tokenize_as_on_atom` checks
 //! the tokens against ATOM's.
 
+use std::borrow::Cow;
+
 use serde_json::{json, Map, Value};
 
 use super::{
@@ -68,11 +70,10 @@ impl ChatControls {
         }
     }
 
-    /// The template kwargs ATOM renders the chat with: `_chat_completions`'
-    /// (the request's, a string `tool_choice`, the reasoning controls under
-    /// the toggle `resolve_reasoning_toggle` finds), then the encoder
-    /// adapter's defaults, `prepare_kwargs` and signature filter.
-    fn kwargs(
+    /// The template kwargs `_chat_completions` merges: the request's, its
+    /// `request_kwargs`, the reasoning controls under the toggle
+    /// `resolve_reasoning_toggle` finds.
+    fn merged_kwargs(
         self,
         chat: &ChatCompletionRequest,
         sent: &Map<String, Value>,
@@ -83,9 +84,7 @@ impl ChatControls {
             .flatten()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Some(choice @ Value::String(_)) = field(sent, "tool_choice") {
-            kwargs.insert("tool_choice".into(), choice.clone());
-        }
+        kwargs.extend(request_kwargs(sent));
         let v41 = self == Self::DeepseekV41;
         let toggle = match self {
             Self::KimiK3 => ("thinking", json!(false), json!(true)),
@@ -94,6 +93,18 @@ impl ChatControls {
         let effort = field(sent, "reasoning_effort").cloned();
         let controls = resolve_reasoning_controls(field(sent, "thinking"), effort, v41)?;
         apply_reasoning_controls(&mut kwargs, toggle, controls, v41);
+        Ok(kwargs)
+    }
+
+    /// The template kwargs ATOM renders the chat with: `merged_kwargs`, then
+    /// the encoder adapter's defaults, `prepare_kwargs` and signature filter.
+    fn kwargs(
+        self,
+        chat: &ChatCompletionRequest,
+        sent: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
+        let mut kwargs = self.merged_kwargs(chat, sent)?;
+        let v41 = self == Self::DeepseekV41;
         if self == Self::KimiK3 {
             // K3's encoder renders thinking unless `thinking` says otherwise;
             // llm-tokenizer's port would also read `enable_thinking`.
@@ -322,22 +333,11 @@ pub(crate) fn render_chat(
 ) -> Result<(String, Option<String>), String> {
     let Some(controls) = controls else {
         let text = process_chat_messages(chat, tokenizer)?.text;
-        let opener = prompt_opener(&text);
+        let opener = prompt_opener(&text, &[THINK_OPEN.to_string()]);
         return Ok((text, opener));
     };
-    let typed;
-    let sent = match sent {
-        Some(sent) => sent,
-        None => {
-            typed = serde_json::to_value(chat)
-                .map_err(|e| e.to_string())?
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            &typed
-        }
-    };
-    let text = controls.render(chat, sent, tokenizer)?;
+    let sent = body_as_sent(chat, sent)?;
+    let text = controls.render(chat, &sent, tokenizer)?;
     let openers: &[&str] = match controls {
         ChatControls::KimiK3 => &K3_OPENERS,
         _ => &[THINK_OPEN],
@@ -348,6 +348,43 @@ pub(crate) fn render_chat(
         .find(|o| tail.ends_with(*o))
         .map(|o| o.to_string());
     Ok((text, opener))
+}
+
+/// The kwargs `_chat_completions` merges for `chat`
+/// (`ChatControls::merged_kwargs`), from its body as `render_chat` reads it.
+pub(crate) fn merged_chat_kwargs(
+    chat: &ChatCompletionRequest,
+    sent: Option<&Map<String, Value>>,
+    controls: ChatControls,
+) -> Result<Map<String, Value>, String> {
+    let sent = body_as_sent(chat, sent)?;
+    controls.merged_kwargs(chat, &sent)
+}
+
+/// The fields of a chat's body `_chat_completions` renders with over its own
+/// kwargs: its `response_format`, then a string `tool_choice`.
+pub(crate) fn request_kwargs(
+    sent: &Map<String, Value>,
+) -> impl Iterator<Item = (String, Value)> + '_ {
+    let format = field(sent, "response_format").map(|f| ("response_format".into(), f.clone()));
+    let choice = field(sent, "tool_choice").filter(|choice| choice.is_string());
+    format
+        .into_iter()
+        .chain(choice.map(|c| ("tool_choice".into(), c.clone())))
+}
+
+/// The chat's body as `sent`, else the typed `chat` as JSON.
+pub(crate) fn body_as_sent<'a>(
+    chat: &ChatCompletionRequest,
+    sent: Option<&'a Map<String, Value>>,
+) -> Result<Cow<'a, Map<String, Value>>, String> {
+    if let Some(sent) = sent {
+        return Ok(Cow::Borrowed(sent));
+    }
+    match serde_json::to_value(chat).map_err(|e| e.to_string())? {
+        Value::Object(typed) => Ok(Cow::Owned(typed)),
+        _ => Ok(Cow::Owned(Map::new())),
+    }
 }
 
 fn field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
@@ -461,7 +498,8 @@ fn normalize_effort(effort: Option<Value>, v41: bool) -> Result<Option<Value>, S
         };
     }
     match &effort {
-        Value::Number(_) if budget.is_none() => {
+        // Python's bool is an int, which `_legacy_chat_effort` refuses.
+        Value::Bool(_) | Value::Number(_) if budget.is_none() => {
             Err("reasoning effort must be an integer in [1, 100]".into())
         }
         Value::Number(_) => Ok(Some(effort)),
@@ -568,6 +606,7 @@ mod tests {
             ["kimi_k3", {"reasoning_effort": "medium"}, {"thinking": true}],
             ["kimi_k3", {"thinking": {"type": "disabled"}, "tool_choice": "none"}, {"thinking": false, "tool_choice": "none"}],
             ["kimi_k3", {"thinking": {"type": "enabled", "effort": 0}}, null],
+            ["kimi_k3", {"thinking": {"type": "enabled", "effort": true}}, null],
             ["deepseek_v4", {"reasoning_effort": "max"}, {"thinking_mode": "thinking"}],
             ["deepseek_v4", {"chat_template_kwargs": {"reasoning_effort": "max"}}, {"thinking_mode": "thinking", "reasoning_effort": "max"}],
             ["deepseek_v4", {"chat_template_kwargs": {"thinking_mode": "auto"}}, null],
