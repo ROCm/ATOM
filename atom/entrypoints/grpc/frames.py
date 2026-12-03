@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Codec for the Session's engine_v1 messages, each an Envelope then the frames its
+BufferRefs name: what the server reads from its client and writes back."""
+
+from dataclasses import dataclass, field
+from itertools import chain
+from typing import NamedTuple
+
+import numpy as np
+from google.protobuf.message import DecodeError
+
+from atom.model_engine.request import RequestOutput
+from atom.model_engine.zmq_protocol import engine_v1_pb2 as pb
+from atom.sampling_params import RequiredChannel
+
+PROTOCOL_VERSION = 1  # engine_v1's: atom_engine::wire::PROTOCOL_VERSION in Rust
+INVALID = pb.RejectedRequest.INVALID
+# Generate's Sampling fields, which a Session request's sampling is read as.
+SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "max_tokens", "n")
+# The SamplingParams fields of a chat's structured output.
+STRUCTURED_FIELDS = (
+    "required_channel",
+    "json_schema",
+    "structured_tool_format",
+    "structured_reasoning_end",
+)
+_ROUTING = ("data_parallel_rank", "dp_session_id", "dp_parent_session_id")
+# What the Session reads of a RequestSpec and of its SamplingParams. Any other field
+# set is refused, so one engine_v1 adds later is not dropped unnoticed.
+_READ = frozenset(
+    (
+        "seq_id",
+        "prompt_token_ids",
+        "sampling",
+        "stop_token_sequences",
+        "external_request_id",
+        "kv_transfer_params",
+        *_ROUTING,
+    )
+)
+_SAMPLING_READ = frozenset((*SAMPLING_FIELDS, "ignore_eos", *STRUCTURED_FIELDS))
+_COMPLETION_SCALARS = (
+    "leave_reason",
+    "num_prompt_tokens",
+    "num_cached_tokens",
+    "arrive_time",
+    "first_token_time",
+    "leave_time",
+)
+
+
+def unstructured() -> dict:
+    """STRUCTURED_FIELDS as SamplingParams holds them for a request without any."""
+    return {**dict.fromkeys(STRUCTURED_FIELDS), "structured_reasoning_end": ""}
+
+
+class FrameError(ValueError):
+    """A message, or one request in it, that this codec cannot read."""
+
+
+@dataclass
+class SubmitRequest:
+    """One RequestSpec: its sampling as Generate's Sampling carries it, which the
+    server admits as Generate's, and the rest as `preprocess` takes it."""
+
+    seq_id: int
+    prompt_token_ids: list[int]
+    sampling: dict = field(default_factory=dict)  # the SAMPLING_FIELDS set
+    ignore_eos: bool = False
+    # STRUCTURED_FIELDS by name, as PrepareStructuredOutput answered them.
+    structured: dict = field(default_factory=unstructured)
+    stop_token_sequences: list[list[int]] = field(default_factory=list)
+    kv_transfer_params: dict | None = None
+    request_id: str | None = None
+    data_parallel_rank: int | None = None
+    dp_session_id: str | None = None
+    dp_parent_session_id: str | None = None
+
+
+@dataclass
+class Completion:
+    """A finished request's Completions item: ids, usage, times and leave reason."""
+
+    seq_id: int
+    completion_token_ids: list[int]
+    leave_reason: str
+    num_prompt_tokens: int = 0
+    num_cached_tokens: int = 0
+    arrive_time: float = 0.0
+    first_token_time: float = 0.0
+    leave_time: float = 0.0
+    kv_transfer_params_output: dict | None = None
+    external_request_id: str | None = None
+
+
+class Rejection(NamedTuple):
+    seq_id: int
+    reason: str
+    code: int  # a RejectedRequest.Code
+
+
+def decode_client(frames) -> tuple[str, list]:
+    """("submit", a SubmitRequest or an INVALID Rejection per request) or ("abort",
+    seq ids). Raises FrameError for any other message, or one of another version."""
+    envelope = _envelope(frames)
+    body = envelope.WhichOneof("body")
+    if body == "abort":
+        return body, list(envelope.abort.seq_ids)
+    if body != "submit":
+        raise FrameError(f"a Session client sends SubmitBatch or Abort, not {body}")
+    items = []
+    for spec in envelope.submit.requests:
+        try:
+            items.append(_request(spec, frames))
+        except ValueError as e:  # FrameError, or a value a field's type refuses
+            items.append(Rejection(spec.seq_id, str(e), INVALID))
+    return body, items
+
+
+def encode_ready(max_pool_tokens: int | None = None) -> list[bytes]:
+    return _finish(pb.Envelope(ready=pb.Ready(max_pool_tokens=max_pool_tokens)), [])
+
+
+def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:
+    """One StreamBatch: a step's (seq_id, RequestOutput) entries, column by column."""
+    envelope = pb.Envelope(stream=pb.StreamBatch())
+    msg = envelope.stream
+    outputs = [output for _, output in entries]
+    msg.seq_ids.extend([seq_id for seq_id, _ in entries])
+    msg.token_counts.extend([len(o.output_tokens) for o in outputs])
+    msg.tokens.extend(chain.from_iterable(o.output_tokens for o in outputs))
+    msg.finished.extend([o.finished for o in outputs])
+    msg.num_cached_tokens.extend([o.num_cached_tokens for o in outputs])
+    for i, o in enumerate(outputs):
+        if o.finish_reason is not None:
+            msg.finish_reasons[i] = o.finish_reason
+        if o.kv_transfer_params_output is not None:
+            _put_value(o.kv_transfer_params_output, msg.kv_transfer_params_outputs[i])
+    return _finish(envelope, [])
+
+
+def encode_completions(items: list[Completion]) -> list[bytes]:
+    envelope, data = pb.Envelope(completions=pb.Completions()), []
+    for c in items:
+        msg = envelope.completions.items.add(
+            seq_id=c.seq_id,
+            external_request_id=c.external_request_id,
+            **{name: getattr(c, name) for name in _COMPLETION_SCALARS},
+        )
+        _attach(data, c.completion_token_ids, "<i4", msg.completion_token_ids)
+        if c.kv_transfer_params_output is not None:
+            _put_value(c.kv_transfer_params_output, msg.kv_transfer_params_output)
+    return _finish(envelope, data)
+
+
+def encode_rejected(items: list[Rejection]) -> list[bytes]:
+    rejected = [pb.RejectedRequest(seq_id=s, reason=r, code=c) for s, r, c in items]
+    return _finish(pb.Envelope(rejected=pb.Rejected(items=rejected)), [])
+
+
+# ---------------------------------------------------------------- frames ---
+
+
+def _envelope(frames) -> pb.Envelope:
+    if not frames:
+        raise FrameError("a message needs its Envelope frame")
+    try:
+        envelope = pb.Envelope.FromString(frames[0])
+    except DecodeError as e:
+        raise FrameError(f"frame 0 is not an Envelope: {e}") from e
+    if envelope.protocol_version != PROTOCOL_VERSION:
+        raise FrameError(
+            f"protocol version {envelope.protocol_version}, "
+            f"expected {PROTOCOL_VERSION}"
+        )
+    return envelope
+
+
+def _finish(envelope: pb.Envelope, data: list[bytes]) -> list[bytes]:
+    envelope.protocol_version = PROTOCOL_VERSION
+    return [envelope.SerializeToString(), *data]
+
+
+def _attach(data: list[bytes], values, dtype: str, ref: pb.BufferRef) -> None:
+    """`values` as a little-endian data frame of their own, which `ref` names."""
+    data.append(np.asarray(values, dtype).tobytes())
+    ref.frame, ref.nbytes = len(data), len(data[-1])
+
+
+def _read(frames, parent, name: str, dtype: str) -> np.ndarray:
+    """The little-endian values BufferRef `parent.name` names; none when absent."""
+    if not parent.HasField(name):
+        return np.empty(0, dtype)
+    ref, size = getattr(parent, name), np.dtype(dtype).itemsize
+    if not 0 < ref.frame < len(frames):
+        raise FrameError(f"{name} names frame {ref.frame} of {len(frames)}")
+    if ref.offset + ref.nbytes > len(frames[ref.frame]) or ref.nbytes % size:
+        raise FrameError(f"{name} is not whole {dtype} values inside its frame")
+    return np.frombuffer(frames[ref.frame], dtype, ref.nbytes // size, ref.offset)
+
+
+def _unread(msg, read: frozenset) -> list[str]:
+    """The fields set in `msg` that are not in `read`."""
+    return sorted(f.name for f, _ in msg.ListFields() if f.name not in read)
+
+
+def _optional(msg, name: str):
+    return getattr(msg, name) if msg.HasField(name) else None
+
+
+# -------------------------------------------------------------- requests ---
+
+
+def _request(spec: pb.RequestSpec, frames) -> SubmitRequest:
+    unread = _unread(spec, _READ) + [
+        f"sampling.{name}" for name in _unread(spec.sampling, _SAMPLING_READ)
+    ]
+    if unread:
+        raise FrameError(f"the Session does not read {', '.join(unread)}")
+    prompt = _read(frames, spec, "prompt_token_ids", "<i4")
+    if (prompt < 0).any():
+        raise FrameError("prompt token ids must be non-negative")
+    kv = _value_field(spec, "kv_transfer_params")
+    if kv is not None and not isinstance(kv, dict):
+        raise FrameError("kv_transfer_params must be a map")
+    sampling = spec.sampling
+    return SubmitRequest(
+        seq_id=spec.seq_id,
+        prompt_token_ids=prompt.tolist(),
+        sampling={
+            n: getattr(sampling, n) for n in SAMPLING_FIELDS if sampling.HasField(n)
+        },
+        ignore_eos=sampling.ignore_eos,
+        structured=_structured(sampling),
+        # An empty one would match at once; the HTTP path drops it as well.
+        stop_token_sequences=[list(s.ids) for s in spec.stop_token_sequences if s.ids],
+        kv_transfer_params=kv,
+        request_id=_optional(spec, "external_request_id"),
+        **{name: _optional(spec, name) for name in _ROUTING},
+    )
+
+
+def _structured(msg: pb.SamplingParams) -> dict:
+    """The structured-output fields `msg` carries, as SamplingParams holds them."""
+    channel = None
+    if msg.HasField("required_channel"):
+        c = msg.required_channel
+        channel = RequiredChannel(
+            tuple(c.after), tuple(c.opening), c.opens_at, tuple(c.end_ids)
+        )
+    return {
+        "required_channel": channel,
+        "json_schema": _optional(msg, "json_schema"),
+        "structured_tool_format": _optional(msg, "structured_tool_format"),
+        "structured_reasoning_end": msg.structured_reasoning_end,
+    }
+
+
+# ---------------------------------------------------------------- values ---
+
+
+def _put_value(value, msg: pb.Value) -> None:
+    """A JSON-shaped value; tuples go as lists, as json.dumps writes them."""
+    if value is None:
+        msg.null_value = True
+    elif isinstance(value, bool):
+        msg.bool_value = value
+    elif isinstance(value, int):
+        msg.int_value = value
+    elif isinstance(value, float):
+        msg.float_value = value
+    elif isinstance(value, str):
+        msg.string_value = value
+    elif isinstance(value, (list, tuple)):
+        msg.list_value.SetInParent()
+        for item in value:
+            _put_value(item, msg.list_value.items.add())
+    elif isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        msg.map_value.SetInParent()
+        for key, item in value.items():
+            entry = msg.map_value.entries.add()
+            entry.key.string_value = key
+            _put_value(item, entry.value)
+    else:
+        raise TypeError(f"{value!r} is not JSON-shaped")
+
+
+def _get_value(msg: pb.Value):
+    """`msg`'s JSON-shaped value; bytes, tuples, tensors and pickles are refused."""
+    kind = msg.WhichOneof("kind")
+    if kind == "null_value":
+        return None
+    if kind in ("bool_value", "int_value", "float_value", "string_value"):
+        return getattr(msg, kind)
+    if kind == "list_value":
+        return [_get_value(item) for item in msg.list_value.items]
+    if kind == "map_value":
+        entries = msg.map_value.entries
+        if all(e.key.HasField("string_value") for e in entries):
+            return {e.key.string_value: _get_value(e.value) for e in entries}
+    raise FrameError(f"a Value of kind {kind} is not JSON-shaped")
+
+
+def _value_field(parent, name: str):
+    return _get_value(getattr(parent, name)) if parent.HasField(name) else None
