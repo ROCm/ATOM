@@ -133,6 +133,41 @@ class TestPreprocessFanout:
         assert all(s.stream_callback is cb for s in seqs)
 
 
+class TestCallerAssignedIds:
+    """The Session assigns its seqs' ids; 0 is one of them."""
+
+    def test_preprocess_takes_the_caller_s_id(self):
+        proc = _make_processor()
+        for seq_id in (0, 7):
+            seq = proc.preprocess("hello", SamplingParams(n=1), seq_id=seq_id)
+            assert seq.id == seq_id and proc.requests[seq_id] is seq
+        assert next(Sequence.counter) == 0  # no id was drawn
+
+    def test_fanout_takes_one_caller_id_per_sibling(self):
+        proc = _make_processor()
+        sp = SamplingParams(n=2, temperature=0.8)
+        seqs = proc.preprocess_fanout("hello", sp, seq_ids=[0, 5])
+        assert [s.id for s in seqs] == [0, 5]
+        with pytest.raises(ValueError, match="seq_ids length 1 does not match n=2"):
+            proc.preprocess_fanout("hello", sp, seq_ids=[9])
+
+
+class TestStopTokenSequences:
+    """Stops given as ids (gRPC's Generate) reach the seq through `preprocess`."""
+
+    def test_given_ids_are_the_stops_and_the_stop_strings_are_not_encoded(self):
+        proc = _make_processor()
+        sp = SamplingParams(stop_strings=["xy"])
+        seq = proc.preprocess([1, 2, 3], sp, stop_token_sequences=[[7, 8], []])
+        assert [list(s) for s in seq.stop_token_sequences] == [[7, 8]]
+        proc.tokenizer.encode.assert_not_called()
+
+    def test_without_ids_the_stop_strings_are_encoded(self):
+        proc = _make_processor()
+        seq = proc.preprocess([1, 2, 3], SamplingParams(stop_strings=["xy", "z"]))
+        assert [list(s) for s in seq.stop_token_sequences] == [[0, 1], [0]]
+
+
 @pytest.mark.parametrize("n", [1, 2])
 @pytest.mark.parametrize("rapidserve", [False, True])
 @pytest.mark.parametrize("logprobs", [False, True])
