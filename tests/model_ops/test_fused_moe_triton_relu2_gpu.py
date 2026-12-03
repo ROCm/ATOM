@@ -134,10 +134,12 @@ def test_mxfp8_matches_aiter_downcast():
     torch.testing.assert_close(got.flatten(-2), mxfp8_quant_dequant(x), atol=0, rtol=0)
 
 
+# 8192: Ergo's width. 7168: BLOCK 8192, so a masked tail. 1024: fewer warps.
+@pytest.mark.parametrize("H", [8192, 7168, 1024])
 @pytest.mark.parametrize("with_valid", [False, True])
-def test_route_rmsnorm_weighted_sum(with_valid):
+def test_route_rmsnorm_weighted_sum(with_valid, H):
     gen = torch.Generator().manual_seed(2)
-    T, k, H, E = 19, 8, 8192, 64
+    T, k, E = 19, 8, 64
     rows = torch.randn(T * k + 5, H, generator=gen).to(DEV, torch.bfloat16)
     perm = torch.randperm(T * k, generator=gen).to(DEV, torch.int32)
     ids = torch.randint(0, E, (T, k), generator=gen, dtype=torch.int32).to(DEV)
@@ -207,6 +209,29 @@ def test_relu2_experts_against_torch(T, E, H, I, k, first, num_local, route_norm
     rel = err.norm() / ref.norm().clamp_min(1e-6)
     assert rel < 5e-3, f"relative error {rel:.3e}"
     assert err.max() < 0.1 * ref.abs().max() + 1e-3
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    ["a13_scale", "a2_scale", "w13_swizzle_layout", "w2_swizzle_layout", "preshuffled"],
+)
+def test_relu2_refuses_what_it_would_drop(dropped):
+    """The gated paths' arguments that would change the result are refused."""
+    value = True if dropped == "preshuffled" else torch.ones(1, device=DEV)
+    with pytest.raises(AssertionError, match="Relu2"):
+        triton_kernel_fused_experts(
+            None,
+            torch.zeros(1, 64, dtype=torch.bfloat16, device=DEV),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            activation=ActivationType.Relu2,
+            act_quant=MoEActivationQuant.FP8,
+            **{dropped: value},
+        )
 
 
 def test_relu2_takes_mxfp8_activations_only():

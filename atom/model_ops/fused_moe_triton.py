@@ -645,7 +645,9 @@ def _route_rmsnorm_weighted_sum_kernel(
                 tl.float32
             )
             rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden_size + eps)
-            scale = tl.load(scales_ptr + expert * scales_stride + cols, mask=mask)
+            scale = tl.load(
+                scales_ptr + expert * scales_stride + cols, mask=mask, other=0.0
+            )
             normed = (x * rstd * scale).to(tl.bfloat16).to(tl.float32)
             weight = tl.load(weights_ptr + gate).to(tl.float32)
             acc += normed * weight
@@ -680,6 +682,11 @@ def route_rmsnorm_weighted_sum(
     assert rows.stride(-1) == 1 and scales.stride(-1) == 1 and out.stride(-1) == 1
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.float().contiguous()
+    block = triton.next_power_of_2(H)
+    # num_warps: about 8 elements a lane of a 64-lane wave. A sweep on MI355X
+    # (num_warps 1-16; H 512-16384; 1-16384 tokens; 1/8 to all routes live) put
+    # it within 17% of the best at every point, 1.4% on the geometric mean;
+    # vLLM's fixed 8 was up to 2.3x off at small H.
     _route_rmsnorm_weighted_sum_kernel[(T,)](
         rows,
         rows.stride(0),
@@ -697,8 +704,8 @@ def route_rmsnorm_weighted_sum(
         TOP_K=top_k,
         HAS_VALID=gate_valid is not None,
         HAS_EXPERT_MAP=expert_map is not None,
-        BLOCK=triton.next_power_of_2(H),
-        num_warps=8,
+        BLOCK=block,
+        num_warps=max(1, min(16, block // 512)),
     )
     return out
 
@@ -851,9 +858,20 @@ def triton_kernel_fused_experts(
 ) -> torch.Tensor:
     _check_activations(hidden_states, x_scale)
     if activation == ActivationType.Relu2:
-        # Non-gated experts: `w1` has no gate half, and `output_tensor` is not
-        # used. The arguments of the gated paths below do not apply.
+        # Non-gated experts: `w1` has no gate half, the activations are quantized
+        # here per MX block, and the weights and their scales are read as stored.
+        # `output_tensor` is not written, as on the GUGU path. The gated paths'
+        # arguments that would change the result are refused, not dropped.
         assert not use_triton_gfx1250_silu and x_scale is None
+        assert a13_scale is None and a2_scale is None, (
+            "the Relu2 experts quantize their activations to MXFP8 per block; "
+            "a static activation scale would be silently dropped"
+        )
+        assert w13_swizzle_layout is None and w2_swizzle_layout is None, (
+            "the Relu2 experts read the MXFP4 weight scales unswizzled; a "
+            "swizzle layout would be silently dropped"
+        )
+        assert not preshuffled, "the Relu2 experts read plain [E, K, N] weights"
         assert y_out is None and ep_scatter is None
         assert w1_bias is None and w2_bias is None
         assert not apply_router_weight_on_input
