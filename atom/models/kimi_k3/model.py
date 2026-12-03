@@ -1925,34 +1925,56 @@ class KimiKDAAttention(nn.Module):
         # (computed here so it rides the same GEMM instead of a separate one
         # after the recurrence). in_proj's weight was grown in
         # process_weights_after_loading to the fused [q | k | v | g | b | f_a],
-        # so this single unquantized call emits all six; f_b_proj stays a
-        # separate GEMM because it consumes f_a's output, not hidden_states.
+        # so in_proj emits all six (in two GEMMs on a long prefill, as
+        # `_project_in`); f_b_proj stays a separate GEMM because it consumes
+        # f_a's output, not hidden_states.
         lp = self.local_proj_size
         nlh = self.num_local_heads
         hd = self.head_dim
-        fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
+        if (
+            hidden_states.shape[0] >= _KDA_IN_PROJ_SPLIT_MIN_TOKENS
+            and self.in_proj.quant_type == QuantType.No
+        ):
+            w = self.in_proj.weight
+            qkvg = tgemm.mm(hidden_states, w[: 4 * lp])
+            tail = tgemm.mm(hidden_states, w[4 * lp :])
+        else:
+            fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
+            qkvg, tail = fused_in[..., : 4 * lp], fused_in[..., 4 * lp :]
         # No .contiguous() needed: mixed_qkv is a column slice (feature stride 1,
-        # row stride N_fused). Both causal-conv consumers read the token stride
+        # row stride N). Both causal-conv consumers read the token stride
         # from the tensor itself — causal_conv1d_fn uses x.stride(1) after
         # transpose (channel-last: stride(0)==1), and causal_conv1d_update only
         # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
-        mixed_qkv = fused_in[..., : 3 * lp]
-        out_gate = fused_in[..., 3 * lp : 4 * lp]
+        mixed_qkv = qkvg[..., : 3 * lp]
+        out_gate = qkvg[..., 3 * lp :]
         # beta is widened to fp32 inside _run_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
-        beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
+        beta = tail[..., :nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
-        # output, so it needs a unit row stride rather than the fused N_fused one.
+        # output, so it needs a unit row stride rather than the output's N.
         # Under a per-token FP8 f_b_proj that copy would be followed by a quant
         # of the same [T, head_dim]; strided_per_token_quant does the gather AND the
         # quant in one kernel, so only the quantized result is ever written.
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
-        f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
+        f_a_view = tail[..., nlh : nlh + hd]
         if self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
             f_a, f_a_scale = strided_per_token_quant(f_a_view, dtypes.fp8)
+            gate = self.f_b_proj(f_a, x_scale=f_a_scale)
+        elif self.quant_f_a_strided and self.f_b_proj.blockscale_e8m0_scale:
+            # As `_project_in`: the per_1x128 quant reads the slice's row
+            # stride itself, one kernel in place of a copy and a quant.
+            from atom.model_ops.linear import per_1x128_e8m0_quant
+
+            f_a, f_a_scale = per_1x128_e8m0_quant(
+                f_a_view,
+                quant_dtype=self.f_b_proj.params_dtype,
+                transpose_scale=envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE,
+                scale=getattr(self.f_b_proj, "input_scale", None),
+            )
             gate = self.f_b_proj(f_a, x_scale=f_a_scale)
         else:
             # Not .contiguous(): it returns a one-row view as is (size-1 dims
@@ -1966,7 +1988,7 @@ class KimiKDAAttention(nn.Module):
         # Prefill returns its own contiguous output. Allocate this buffer only
         # for decode/spec-decode, where the recurrence writes into it directly.
         if kda_metadata.num_prefills <= 0:
-            out = fused_in.new_empty(
+            out = qkvg.new_empty(
                 (num_actual_tokens, self.num_local_heads, self.head_dim)
             )
 
@@ -2066,9 +2088,9 @@ class KimiKDAAttention(nn.Module):
                 )
             # o_norm only reads this tensor, so keep the contiguous KDA output
             # instead of materializing an identical copy into `out`.
-            assert kda_out.dtype == fused_in.dtype, (
+            assert kda_out.dtype == qkvg.dtype, (
                 "KDA output dtype must match the former fused_in-backed output "
-                f"buffer: got {kda_out.dtype} vs {fused_in.dtype}"
+                f"buffer: got {kda_out.dtype} vs {qkvg.dtype}"
             )
             assert kda_out.is_contiguous(), "KDA output must be contiguous for o_norm"
             out = kda_out.squeeze(0)
