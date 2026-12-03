@@ -1566,6 +1566,100 @@ def test_sparse_prefill_builder_allocates_for_its_consumer(
             assert tensor.dtype == dtype
 
 
+@pytest.mark.parametrize("cache_dtype", ["bf16", "fp8"])
+def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
+    monkeypatch, cache_dtype
+):
+    """The real __init__ sizes one fallback set covering decode and verify.
+
+    CPU stand-ins replace host pinning, AITER sizing and the prefill warmups;
+    the stand-in sizes are fake, so this checks coverage, not AITER's sizes.
+    """
+    from aiter_stub import atom_under_stubs
+
+    with atom_under_stubs() as load:
+        m = load("atom.model_ops.attentions.aiter_mla")
+
+    class Buffer:
+        def __init__(self, *size, dtype=torch.int32, **_):
+            self.cpu = torch.zeros(*size, dtype=dtype)
+            self.gpu, self.np = self.cpu.clone(), self.cpu.numpy()
+
+        def copy_to_gpu(self, *_, **__):
+            return self.gpu
+
+    def base_init(self, runner):
+        self.model_runner, self.device = runner, runner.device
+        self.max_bs = runner.max_bs
+        self.max_num_batched_tokens = runner.max_num_batched_tokens
+        self.num_attention_heads = 12
+        self.max_num_blocks_per_seq = self.block_table_cols = 128
+        self.cp_kv_cache_interleave_size = 1
+
+    monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
+    monkeypatch.setenv("ATOM_MLA_KV_SHUFFLED", "0")
+    monkeypatch.setattr(m.CommonAttentionBuilder, "__init__", base_init)
+    dtype = torch.float8_e4m3fn if cache_dtype == "fp8" else torch.bfloat16
+    for name, value in {
+        "get_dcp_world_size": lambda: 8,
+        "get_dcp_rank": lambda: 0,
+        "mla_dense_min_query_heads": lambda *a: 12,
+        "mla_dcp_persistent_width": lambda *a, **k: 96,
+        "mla_dcp_kernel_num_heads": lambda *a, **k: 96,
+        "sparse_indexer_fp4_enabled": lambda *a, **k: False,
+        "Fp4LaunchStorages": lambda *a: None,
+        "CpuGpuBuffer": Buffer,
+        "kv_cache_torch_dtype": lambda _: dtype,
+        "mla_dcp_sparse_prefill_uses_nonps": lambda *a: False,
+        # Verify sets are per token: make them larger than the decode set.
+        "get_mla_metadata_info_v1": lambda bs, q, h, *a, **k: [
+            ((bs * q * h + 1,), torch.int32)
+        ]
+        * 6,
+    }.items():
+        monkeypatch.setattr(m, name, value, raising=False)
+    cls = m.AiterMLAMetadataBuilder
+    monkeypatch.setattr(cls, "_warm_dcp_sparse_prefill_kv", lambda self: None)
+    monkeypatch.setattr(cls, "_concat_prefill_scored", lambda self: False)
+    monkeypatch.setattr(cls, "_publishes_decode_index_rows", lambda self: False)
+    monkeypatch.setattr(cls, "_resolve_dcp_sparse_prefill_mode", lambda s, d: None)
+    cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            num_attention_heads=96,
+            index_topk=2048,
+            index_n_heads=32,
+            index_head_dim=128,
+        ),
+        max_model_len=16384,
+        max_num_batched_tokens=16,
+        kv_cache_dtype=cache_dtype,
+        index_cache_dtype="fp8",
+        attn_prefill_chunk_size=0,
+        speculative_config=None,
+        enable_tbo=False,
+        enable_tbo_decode=False,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    runner = SimpleNamespace(
+        config=cfg,
+        block_size=128,
+        device=torch.device("cpu"),
+        max_num_batched_tokens=16,
+        max_bs=4,
+        num_spec_tokens=3,
+        has_mla_indexer=True,
+        forward_vars={},
+    )
+    builder = cls(runner)
+    assert builder.sparse_dcp_metadata_rebuild
+    var = runner.forward_vars
+    for name in m.PERSISTENT_WORK_BUFFERS:
+        fallback = var[f"sparse_dcp_fallback_{name}"]
+        for prefix in ("", "sparse_mtp_"):
+            assert fallback.numel() >= var[prefix + name].numel(), (prefix, name)
+            assert fallback.dtype == var[prefix + name].dtype
+
+
 @needs_gpu
 @pytest.mark.parametrize(
     "world,kpool,cache_dtype,granularity,local_granularity",
@@ -1642,10 +1736,6 @@ def test_dcp_prefill_key_gather_ignores_padded_request_tables(monkeypatch, lengt
 def test_rebuild_sparse_dcp_persistent_metadata_call_sites_use_their_own_width():
     """Decode and folded prefill rebuild with their own query widths."""
     tree = ast.parse(_ATTENTION_MLA_PATH.read_text(encoding="utf-8"))
-
-    def _name(node):
-        return ast.unparse(node)
-
     by_enclosing_func = {}
     for func in ast.walk(tree):
         if not isinstance(func, ast.FunctionDef):
@@ -1658,10 +1748,9 @@ def test_rebuild_sparse_dcp_persistent_metadata_call_sites_use_their_own_width()
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "self"
             ):
-                by_enclosing_func[func.name] = _name(node.args[6])
-
+                by_enclosing_func[func.name] = ast.unparse(node.args[6])
     assert by_enclosing_func == {
-        "_forward_decode": "self.dcp_kernel_num_heads",
+        "_sparse_dcp_decode_work_buffers": "self.dcp_kernel_num_heads",
         "_forward_prefill_mla": "q.shape[1]",
     }, (
         "a _rebuild_sparse_dcp_persistent_metadata call site is passing the "
