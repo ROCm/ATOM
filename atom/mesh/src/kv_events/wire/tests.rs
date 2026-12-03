@@ -143,10 +143,64 @@ fn vllm_samples_decode() {
     );
 }
 
-/// Batches of DeepSeek-V4.1 on vLLM 8a13616, packed by vLLM's own event structs with the
-/// fields its block pool, cache manager and host-memory tier set: six KV cache groups,
-/// blocks of 32, 32, 32, 32, 128 and 8 tokens, the full-attention group the fifth. Once
-/// with that group's kind `mla_attention`, once `full_attention`.
+/// Batches a DeepSeek-V4.1-Flash prefill rank published: vLLM 8a13616, DP rank 1 of four
+/// rank servers, blocks of 128 tokens, seq 0 to 5 of its stream, two chat sessions of
+/// three turns each. A rank with vLLM's defaults publishes its full-attention group
+/// alone, the fifth of six.
+const VLLM_DSV41_CAPTURE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_dsv41_capture.jsonl"
+));
+
+/// A rank's stream as it came is followed whole: the first store names group 4, every
+/// block is kept and none dropped, and each turn's store is chained to the last block of
+/// the turn before.
+#[test]
+fn a_captured_dsv41_stream_is_followed_whole() {
+    let mut followed = Followed::new(128);
+    let batches: Vec<(String, DecodedBatch)> = VLLM_DSV41_CAPTURE
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .map(|sample| {
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            let batch = decode(&payload, &mut followed).unwrap();
+            (sample["name"].as_str().unwrap().to_string(), batch)
+        })
+        .collect();
+    let rendered: Vec<String> = batches
+        .iter()
+        .map(|(name, batch)| format!("{name} | {}", render(batch)))
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "session_a_turn_1 | rank 1: stored 7",
+            "session_a_turn_2 | rank 1: stored 4 child",
+            "session_a_turn_3 | rank 1: stored 4 child",
+            "session_b_turn_1 | rank 1: stored 7",
+            "session_b_turn_2 | rank 1: stored 4 child",
+            "session_b_turn_3 | rank 1: stored 4 child",
+        ]
+    );
+    assert_eq!(followed.group(), Some(4));
+    let keys: Vec<Keys> = batches.iter().map(|(_, b)| decoded_keys(b)).collect();
+    for turns in keys.chunks(3) {
+        for (before, turn) in turns.iter().zip(&turns[1..]) {
+            let (hashes, _, _) = &before[0];
+            let (_, parent, tokens) = &turn[0];
+            assert_eq!(*parent, hashes.last().copied());
+            assert_eq!(tokens.len(), 4 * 128);
+        }
+    }
+}
+
+/// Batches of DeepSeek-V4.1 on vLLM 8a13616 that no rank sent: packed by vLLM's own event
+/// structs with the fields its block pool, cache manager and host-memory tier set, for
+/// what the capture above has none of. Six KV cache groups, blocks of 32, 32, 32, 32, 128
+/// and 8 tokens, the full-attention group the fifth: stores and removals of the other
+/// groups, which a rank publishes only with `swa_bounded_replay` off, an eviction, and
+/// the host-memory tier. Once with the full-attention group's kind `mla_attention`, as
+/// captured, once `full_attention`.
 const VLLM_DSV41_SAMPLES: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/kv_events/vllm_dsv41_samples.jsonl"
