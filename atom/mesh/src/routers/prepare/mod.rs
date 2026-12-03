@@ -89,6 +89,7 @@ pub fn prepare_chat_with(
     sent: Option<&serde_json::Map<String, serde_json::Value>>,
     reads_prompt_opener: bool,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
+    let started = std::time::Instant::now();
     let model_id_str = model_id.as_deref().ok_or_else(|| {
         error!("model_id not set");
         error::internal_error("model_id_not_set", "model_id not set in request")
@@ -149,6 +150,7 @@ pub fn prepare_chat_with(
         stop_decoder,
         request_id,
         created,
+        started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: components.configured_tool_parser.clone(),
@@ -165,6 +167,7 @@ pub fn prepare_generate(
     model_id: Option<String>,
     components: &AppContext,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
+    let started = std::time::Instant::now();
     let model_id_str = model_id.as_deref().ok_or_else(|| {
         error!("model_id not set");
         error::internal_error("model_id_not_set", "model_id not set in request")
@@ -204,6 +207,7 @@ pub fn prepare_generate(
         stop_decoder,
         request_id,
         created,
+        started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: components.configured_tool_parser.clone(),
