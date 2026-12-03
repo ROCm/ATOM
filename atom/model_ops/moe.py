@@ -2699,11 +2699,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return shared_out
 
 
+def _mega_moe_quant() -> str:
+    """Activation x weight format of the MegaMoEV2 instances, from
+    ATOM_MEGA_MOE_QUANT: a8w4 (default) or a4w4."""
+    quant = envs.ATOM_MEGA_MOE_QUANT
+    if quant not in ("a8w4", "a4w4"):
+        raise ValueError(f"ATOM_MEGA_MOE_QUANT must be a8w4 or a4w4, got {quant!r}")
+    return quant
+
+
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
-    # Activation x weight format of the MegaMoEV2 instances.
-    mega_quant = "a8w4"
+    # Activation x weight format of the MegaMoEV2 instances
+    # (ATOM_MEGA_MOE_QUANT, read once at import; every rank inherits it).
+    mega_quant = _mega_moe_quant()
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)

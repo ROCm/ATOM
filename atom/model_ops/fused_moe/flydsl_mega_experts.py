@@ -223,7 +223,10 @@ def _max_tokens_hint(mega, fc, *, pcp_merge: bool) -> int | None:
         or torch.cuda.is_current_stream_capturing()
     )
     if in_capture and rows > mega.small_m_mtpr:
-        return None
+        # L3 option B (ATOM_MEGA_CAPTURE_LARGE=1): the large-input route is graph-safe in AITER (device-side
+        # epochs, per-layer protocol slots); capture it instead of the staged route.
+        if not (os.environ.get("ATOM_MEGA_CAPTURE_LARGE", "0") == "1" and mega.large_m_available):
+            return None
     return rows
 
 
