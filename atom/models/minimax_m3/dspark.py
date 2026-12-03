@@ -489,6 +489,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # The sharded Markov block's per-position packed bests, allocated with
         # the block rows (`markov_block_packed`)
         self._mk_packed = None
+        # `prepare_paged_block_fused` writes a row per block position, one KV
+        # head per rank; a rank holding several keeps `prepare_paged_block`.
+        self.fuses_block_metadata = self.kv_heads_per_rank == 1
 
     # ---- drafting entry points (called by the proposer) --------------------
 
@@ -580,8 +583,73 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._ctx_rows[:rows],
             self._kv_heads,
         )
-        attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
-        attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
+        self._publish_block_rows(
+            attn_metadata, self._bt16_rows[:rows], self._ctx_rows[:rows]
+        )
+
+    def _publish_block_rows(self, attn_metadata, bt_rows, ctx_rows) -> None:
+        """Hand the block's per-row tables to its attention. Both
+        `prepare_paged_block` and `prepare_paged_block_fused` end here, on the
+        host and outside any recording, so a per-step host check of the draft
+        belongs here rather than in either path."""
+        attn_metadata.dspark_bt16_rows = bt_rows
+        attn_metadata.dspark_ctx_rows = ctx_rows
+
+    def prepare_paged_block_fused(
+        self,
+        attn_metadata,
+        block_tables: torch.Tensor,  # [running_bs, W] page ids (page-128)
+        anchor_positions: torch.Tensor,  # [running_bs] int64
+        offsets: torch.Tensor,  # [T] int64, 1..T
+        block_positions: torch.Tensor,  # [running_bs, T] out
+        slots: torch.Tensor,  # [running_bs, T] out -- the block's KV write slots
+        ctx_lens: torch.Tensor,  # [running_bs] out, anchor + 1 + T
+        allocated_pages,  # [>= scheduled_bs] host, pages each request holds
+        scheduled_bs: int,
+        entry_tokens: int,  # tokens one page id spans, the slots' unit
+        pad_ctx_len: int,  # a pad row's KV length
+    ) -> None:
+        """The proposer's block positions, slots and context lengths (no DCP)
+        and `prepare_paged_block`, in ONE launch (`dspark_block_meta`): the
+        same numbers as those ~30 small launches."""
+        from atom.model_ops.dspark_block_meta import PACKED_MAX_ROWS, block_meta
+
+        running_bs, T = block_positions.shape
+        W = block_tables.shape[1]
+        P = PAGES_PER_SPARSE_BLOCK * W
+        if self._bt16 is None or self._bt16.shape[1] != P:
+            self._alloc_block_rows(P, T, block_tables.device)
+        if running_bs <= PACKED_MAX_ROWS and W < 1 << 16:
+            # A few requests: their page counts (each at most W) go in as kernel
+            # scalars, with no staging copy.
+            alloc = AllocationCap.page_counts(
+                allocated_pages, scheduled_bs, running_bs
+            ).tolist()
+        else:
+            alloc = self._alloc_cap.stage(allocated_pages, scheduled_bs, running_bs)
+        rows = running_bs * T
+        block_meta(
+            anchor_positions,
+            offsets,
+            block_tables,
+            alloc,
+            block_positions,
+            slots.view(-1),
+            ctx_lens,
+            self._ctx_eff[:running_bs],
+            self._bt16_flat,
+            self._bt16_rows[:rows],
+            self._ctx_rows[:rows],
+            entry_tokens=entry_tokens,
+            sub_pages=PAGES_PER_SPARSE_BLOCK,
+            window_page=ASM_PAGE_SIZE,
+            window=self.sliding_window,
+            scheduled_bs=scheduled_bs,
+            pad_ctx_len=pad_ctx_len,
+        )
+        self._publish_block_rows(
+            attn_metadata, self._bt16_rows[:rows], self._ctx_rows[:rows]
+        )
 
     @staticmethod
     def emits_confidence(confidence_head, dspark_config) -> bool:

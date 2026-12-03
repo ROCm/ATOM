@@ -70,6 +70,37 @@ def test_allocation_cap_masks_writes_past_each_rows_allocation(host_staging, uni
     assert slots.tolist() == [[30, 31, -1]]
 
 
+@pytest.mark.parametrize(
+    "allocated, scheduled_bs, want",
+    [
+        # a row holding no page and the pad rows read one page
+        ([3, 0, 7, 9], 3, [3, 1, 7, 1, 1]),
+        # every 16-bit field; the top one of each scalar sets the int64 sign bit
+        (
+            [0xFFFF, 2, 0x8000, 0xFFFF, 1, 0x7FFF, 4, 0xFFFF],
+            8,
+            [0xFFFF, 2, 0x8000, 0xFFFF, 1, 0x7FFF, 4, 0xFFFF],
+        ),
+    ],
+)
+def test_page_counts_reach_the_one_launch_kernel_packed(allocated, scheduled_bs, want):
+    """`AllocationCap.page_counts`, and the two int64 scalars
+    `dspark_block_meta` packs them into for up to 8 rows: unpacked the way the
+    kernel does, they are the counts again."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    from atom.models.dspark_draft import AllocationCap
+
+    with atom_without_aiter() as load:
+        pack = load("atom.model_ops.dspark_block_meta").pack_page_counts
+    pages = AllocationCap.page_counts(allocated, scheduled_bs, len(want)).tolist()
+    words = torch.tensor(pack(pages), dtype=torch.int64)
+    r = torch.arange(len(want))
+    unpacked = (words[r // 4] >> (r % 4 * 16)) & 0xFFFF
+    assert pages == want and unpacked.tolist() == want
+
+
 @pytest.mark.parametrize("heads", [1, 2, 4])
 def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     """MiniMax-M3.1's block rows read at most the allocation; the proposer's
