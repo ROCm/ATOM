@@ -166,7 +166,7 @@ def test_one_held_dp_rank_holds_every_rank():
 
     def sync_dp_state(local_unfinished, shutdown, held, hidden=False):
         reported.append((local_unfinished, held))
-        return False, True, held, None  # everyone agrees to stop
+        return False, True, held  # everyone agrees to stop
 
     proc = SimpleNamespace(
         label="test",
@@ -177,6 +177,8 @@ def test_one_held_dp_rank_holds_every_rank():
         _report_backlog=False,
         _idle_when_blocked=False,
         _dp_group_hidden_work=False,
+        _dp_slot=None,
+        _dp_command_due=False,
         pull_and_process_input_queue=lambda: True,
         _sync_dp_state=sync_dp_state,
         _validate_dp_sync_interval=lambda interval: interval,

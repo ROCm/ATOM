@@ -307,9 +307,16 @@ class EngineUtilityHandler:
                 if (
                     isinstance(args, dict)
                     and args.get("dp_sync")
-                    and engine.defer_to_dp_round(cmd, args)
+                    and getattr(engine, "dp_group", None) is not None
                 ):
-                    continue  # run later, by every DP engine in the same round
+                    # Held until every rank of the DP group holds it, then run by all in
+                    # the same round (`DPEngineCoreProc._sync_dp_state`). One at a time
+                    # (`CoreManager`), so a slot suffices: a command it still holds has
+                    # been given up by its caller. The id is the same on every engine.
+                    dp_id = int(args["request_id"][:15], 16) or 1
+                    if dp_id != engine._dp_expired_id:  # else a late copy: dropped
+                        engine._dp_slot = (dp_id, cmd, args)
+                    continue
                 change = kv_change(cmd, args)
                 refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
                     engine, cmd, change, args
@@ -548,19 +555,6 @@ class EngineUtilityHandler:
         """
         if self.scheduler is not None and self.scheduler.block_manager is not None:
             self.scheduler.block_manager.clear_cache()
-
-    def run_deferred(self, engine, cmd: str, args: dict) -> None:
-        """Run a command `EngineCore.defer_to_dp_round` held back, in the round the
-        DP group agreed on: through the same path as any command (its refusals,
-        what it does to the engine's state), not deferred again."""
-        pending = engine._has_pending_utility
-        engine._has_pending_utility = True
-        once = queue.Queue()
-        once.put_nowait((cmd, {**args, "dp_sync": False}))
-        self.process_queue(once, engine)
-        # process_queue cleared the flag for its own queue: a command the input
-        # thread queued meanwhile set it again, one queued before still waits.
-        engine._has_pending_utility = pending or engine._has_pending_utility
 
     def _execute_utility_command(self, cmd: str, args: dict) -> dict | None:
         """Run *cmd*'s handler and return what it returned: the weight

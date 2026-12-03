@@ -3,7 +3,6 @@
 
 """The DP half: request-id routing for collective and ordinary utility calls."""
 
-import itertools
 import pickle
 import threading
 import time
@@ -42,6 +41,7 @@ def _mgr(engine_count=2, tp=1, cls=CoreManager):
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
+    mgr._dp_sync_lock = threading.Lock()
     mgr._rpc_ranks_per_engine = tp
     mgr._weight_syncs_unavailable = {}
     mgr.sent = []
@@ -243,81 +243,96 @@ def test_the_broadcast_carries_the_full_request():
     assert kw["request_id"]
 
 
-def test_dp_sync_commands_are_numbered_and_plain_ones_are_not():
-    mgr = _mgr(2)
-    mgr._dp_seq = itertools.count(1)
-    payloads = []
-    mgr._send_control = lambda dp_rank, payload, copy=False: payloads.append(
-        (dp_rank, pickle.loads(payload)[1])
-    )
-    del mgr.broadcast_utility_command  # drop _mgr's recording stub
-
-    mgr.broadcast_utility_command("resume_memory", dp_sync=True, tags=["kv_cache"])
-    mgr.broadcast_utility_command("clear_kv_cache")
-    mgr.broadcast_utility_command("resume_memory", dp_sync=True, tags=["kv_cache"])
-
-    by_rank = {r: [p for rank, p in payloads if rank == r] for r in (0, 1)}
-    assert [p.get("dp_seq") for p in by_rank[0]] == [1, None, 2]
-    assert by_rank[0] == by_rank[1], "every engine is sent the same numbers"
-
-
-def test_a_dp_sync_command_cannot_go_to_some_engines_only():
-    mgr = _mgr(2)
-    mgr._dp_seq = itertools.count(1)
-    del mgr.broadcast_utility_command
-
-    with pytest.raises(ValueError, match="every engine"):
-        mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=[0])
-    # naming every engine is the same as naming none (what the sync round trip does)
-    mgr.broadcast_utility_command("resume_memory", dp_sync=True, _ranks=range(2))
-
-
-def _syncing_mgr(engines, pp_size):
-    """A manager whose engines answer at once: the real `broadcast_utility_command_sync`
-    and `broadcast_utility_command`, with what each engine was sent recorded."""
+def _syncing_mgr(engines):
+    """The real `broadcast_utility_command_sync` and `broadcast_utility_command`; what
+    each engine was sent is recorded and ``answer`` replies for it."""
     mgr = _mgr(engines)
-    mgr.pp_size = pp_size
-    mgr._dp_seq = itertools.count(1)
     del mgr.broadcast_utility_command  # drop _mgr's recording stub
+    mgr.pp_size = 1
     sent = []
+    mgr.answers = threading.Event()  # set: the engines answer at once
+
+    def answer(dp_rank, body):
+        mgr._route_utility_response(
+            dp_rank, {"cmd": body["cmd"], "request_id": body["request_id"], "result": 1}
+        )
 
     def send(dp_rank, payload, copy=False):
         body = pickle.loads(payload)[1]
         sent.append((dp_rank, body))
-        mgr._route_utility_response(
-            dp_rank, {"cmd": body["cmd"], "request_id": body["request_id"], "result": 1}
-        )
+        threading.Thread(
+            target=lambda: (mgr.answers.wait(10), answer(dp_rank, body)), daemon=True
+        ).start()
 
     mgr._send_control = send
     return mgr, sent
 
 
-def test_a_dp_sync_command_goes_to_all_engines_in_one_phase_with_a_number():
-    mgr, sent = _syncing_mgr(3, pp_size=1)
+def test_a_dp_sync_command_goes_to_every_engine_with_its_request_id_and_deadline():
+    mgr, sent = _syncing_mgr(3)
+    mgr.answers.set()
 
-    replies = mgr.broadcast_utility_command_sync(
-        "resume_memory", tags=["kv_cache"], dp_sync=True, timeout=5
-    )
+    replies = mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=5)
 
-    assert len(replies) == 3
-    assert [rank for rank, _ in sent] == [0, 1, 2]
-    assert {body["dp_seq"] for _, body in sent} == {1}
-    assert all(body["dp_sync"] is True for _, body in sent)
+    assert len(replies) == 3 and [rank for rank, _ in sent] == [0, 1, 2]
+    assert len({body["request_id"] for _, body in sent}) == 1
+    assert all(body["dp_sync"] is True and body["deadline"] for _, body in sent)
 
 
-def test_a_dp_sync_command_under_pipeline_parallelism_is_sent_head_first_without_dp_sync():
-    # PP stages are the engines of one replica, not a DP group, and a command that moves
-    # the KV pool goes to the head before the later stages: dp_sync has nothing to run
-    # together and must not make the send raise.
-    mgr, sent = _syncing_mgr(2, pp_size=2)
+def test_a_dp_sync_command_cannot_be_sent_without_the_round_trip_that_serializes_it():
+    mgr = _mgr(2)
+    del mgr.broadcast_utility_command
 
-    replies = mgr.broadcast_utility_command_sync(
-        "resume_memory", tags=["kv_cache"], dp_sync=True, timeout=5
-    )
+    with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
+        mgr.broadcast_utility_command("recapture", dp_sync=True)
+
+
+def test_a_second_dp_sync_command_waits_for_the_first_to_end():
+    mgr, sent = _syncing_mgr(2)
+    results = {}
+
+    def send(name):
+        results[name] = mgr.broadcast_utility_command_sync(
+            "recapture", dp_sync=True, timeout=10
+        )
+
+    first = threading.Thread(target=send, args=("a",))
+    first.start()
+    deadline = time.monotonic() + 5
+    while len(sent) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    second = threading.Thread(target=send, args=("b",))
+    second.start()
+    time.sleep(0.3)
+
+    assert len(sent) == 2, "the second has not been sent: the first holds the lock"
+    mgr.answers.set()
+    first.join(10)
+    second.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert len(sent) == 4 and sent[0][1]["request_id"] != sent[2][1]["request_id"]
+    assert sent[1][1]["request_id"] == sent[0][1]["request_id"]
+
+
+def test_a_dp_sync_command_that_timed_out_frees_the_lock_for_the_next():
+    mgr, sent = _syncing_mgr(2)
+
+    with pytest.raises(TimeoutError):
+        mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=0.3)
+    mgr.answers.set()
+    replies = mgr.broadcast_utility_command_sync("recapture", dp_sync=True, timeout=5)
+
+    assert len(replies) == 2 and len(sent) == 4
+
+
+def test_a_plain_utility_command_does_not_take_the_dp_sync_lock():
+    mgr, _ = _syncing_mgr(2)
+    mgr.answers.set()
+
+    with mgr._dp_sync_lock:  # a dp_sync command is in flight
+        replies = mgr.broadcast_utility_command_sync("clear_kv_cache", timeout=5)
 
     assert len(replies) == 2
-    assert [rank for rank, _ in sent] == [0, 1], "the head first, then the stage"
-    assert all(not body.get("dp_sync") and "dp_seq" not in body for _, body in sent)
 
 
 def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():

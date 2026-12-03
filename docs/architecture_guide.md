@@ -265,17 +265,17 @@ RPC targets (`collective_rpc`) must not perform cross-DP collectives: each Engin
 control work independently, so another DP engine may already be waiting in the busy loop's state
 all-reduce. A command that has to (one that runs the model's collectives across the DP engines, such
 as a CUDA graph recapture) is a utility command sent with `dp_sync=True`
-(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`). `CoreManager` numbers it (`dp_seq`). Each DP engine holds it back
-(`EngineCore.defer_to_dp_round`), oldest number first, and the busy loop's DP
-vote carries it: the same all-reduce as the other flags carries each rank's
-oldest number and whether its deadline has passed
-(`_dp_round_head_vote`). When every rank has the same oldest number, all of
-them run the command in that round, before the step, held or not
-(`_run_dp_round`); the deadline is decided by the group, so a command that is
-past it before every engine had it fails on all of them and runs on none. A lone
-engine has no group and just runs it.
-Under pipeline parallelism the engines are the stages of one replica, not a DP group, and a KV-moving
-command goes head first: `CoreManager` sends it without `dp_sync` there.
+(`CoreManager.broadcast_utility_command_sync(cmd, ..., dp_sync=True)`; not for weight updates or KV
+changes). `CoreManager` sends one `dp_sync` command at a time (the next waits on a lock until the
+previous one is answered or has timed out), so two callers' commands cannot reach two engines in
+opposite orders and each engine needs one slot. A DP engine holds the command in its slot, and the
+busy loop's DP vote carries it: the same all-reduce as the other flags carries
+``(lacks, id, -id, expired)``, the id derived from the command's `request_id` (the same on every
+engine). When no rank lacks the command and the largest id is the smallest, every rank holds it:
+all of them run it in that round, before the step, held or not (`_dp_command_due`). The deadline
+is decided by the group (the maximum of `expired`, never a rank's clock alone), so a command that
+is past it before every engine had it fails on all of them and runs on none; a late copy of an
+expired command is dropped on arrival. An engine without a DP group just runs the command.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears
