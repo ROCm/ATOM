@@ -273,9 +273,6 @@ def test_the_mxfp8_producers_allocate_psc_rows(monkeypatch, m):
     )
     monkeypatch.setattr(T, "_K", k)
     monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
-    # the routed-row hand-off of the MoE stack on top, where it is
-    monkeypatch.setattr(T, "route_bucket", lambda m: False, raising=False)
-    monkeypatch.setattr(T, "_routed_input", lambda x, m, h: (False, x), raising=False)
     x = torch.zeros(m, h, dtype=torch.bfloat16)
     w = torch.zeros(h, dtype=torch.bfloat16)
     xq, _ = T.quant_mxfp8(x, 9856)
