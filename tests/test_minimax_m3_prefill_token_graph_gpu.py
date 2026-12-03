@@ -41,10 +41,12 @@ directory (e.g. MiniMax-M3.1-Flash-Quark-MXFP4); skips otherwise.
 """
 
 import json
+import math
 import os
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 import torch
@@ -113,6 +115,35 @@ def _cut_checkpoint(dst) -> str:
     return str(dst)
 
 
+def _first_tokens(llm, prompts, params) -> list[dict]:
+    """``prompts`` added together and run to completion, each one's first
+    token with its full logprob record. ``generate`` keeps only the sampled
+    token's logprob; the stream callback gets the whole record (the logprob,
+    its rank and the top-``TOP`` candidates), as the OpenAI server does."""
+    got = {}
+
+    def callback(i):
+        def on_output(out):
+            if out.logprobs and i not in got:
+                got[i] = {
+                    "token": out.output_tokens[0],
+                    "logprobs": list(out.logprobs[0]),
+                }
+
+        return on_output
+
+    llm.add_request(
+        prompts, params, stream_callback=[callback(i) for i in range(len(prompts))]
+    )
+    while not llm.is_finished():
+        llm.io_processor.postprocess(llm.step())
+    deadline = time.monotonic() + 60
+    while len(got) < len(prompts) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert len(got) == len(prompts), sorted(got)
+    return [got[i] for i in range(len(prompts))]
+
+
 def _child(model: str, out_path: str) -> None:
     """One engine, the workload twice; writes the first tokens' logprobs."""
     import argparse
@@ -143,10 +174,7 @@ def _child(model: str, out_path: str) -> None:
     warm = SamplingParams(temperature=0, max_tokens=1)
     first = SamplingParams(temperature=0, max_tokens=1, logprobs=True, top_logprobs=TOP)
     llm.generate(prefixes, warm)
-    outputs = [
-        {"token": o["token_ids"][0], "logprobs": o["logprobs"][0]}
-        for o in llm.generate(mix, first)
-    ]
+    outputs = _first_tokens(llm, mix, first)
     llm.close()
     with open(out_path, "w") as f:
         json.dump(outputs, f)
@@ -185,11 +213,14 @@ def _run(mode: str, tmp_path, model: str) -> tuple[list, int]:
 def _first(out):
     """(greedy token, its logprob, {token: logprob} of the top-20) of a request.
     A first-token logprob record is ``(logprob, rank, id0, value0, id1, ...)``
-    (``token_logprobs.unpack_token_logprobs``)."""
+    (``token_logprobs.unpack_token_logprobs``). The record must be complete
+    (all ``TOP`` candidates) and finite: a NaN would otherwise compare as no
+    gap at all."""
     rec = out["logprobs"]
-    if not isinstance(rec, (list, tuple)):
-        return out["token"], float(rec), {}
-    top = {int(rec[i]): float(rec[i + 1]) for i in range(2, len(rec) - 1, 2)}
+    assert isinstance(rec, (list, tuple)) and len(rec) == 2 + 2 * TOP, rec
+    top = {int(rec[i]): float(rec[i + 1]) for i in range(2, len(rec), 2)}
+    values = [float(rec[0]), *top.values()]
+    assert len(top) == TOP and all(math.isfinite(v) for v in values), rec
     return out["token"], float(rec[0]), top
 
 
@@ -201,8 +232,13 @@ def runs(tmp_path_factory):
 
 
 def _worst(a_runs, b_runs):
-    """Greedy-token mismatches and the largest top-20 logprob gap, over every
-    pairing of a run of ``a_runs`` with one of ``b_runs``."""
+    """Greedy-token mismatches and the largest logprob gap, over every pairing
+    of a run of ``a_runs`` with one of ``b_runs``.
+
+    Every top-20 candidate is compared. One in both records: the gap between
+    its two logprobs. One in only one record (the top-20 membership moved): it
+    may only be a near-tie at the cutoff, so the gap is how far it sits above
+    the other record's 20th logprob (0 if below it)."""
     mismatches, worst = [], 0.0
     for a in a_runs:
         for b in b_runs:
@@ -213,8 +249,14 @@ def _worst(a_runs, b_runs):
                 if tx != ty:
                     mismatches.append((r, tx, ty))
                 worst = max(worst, abs(lx - ly))
-                for token in topx.keys() & topy.keys():
-                    worst = max(worst, abs(topx[token] - topy[token]))
+                for token in topx.keys() | topy.keys():
+                    if token in topx and token in topy:
+                        gap = abs(topx[token] - topy[token])
+                    elif token in topx:
+                        gap = max(0.0, topx[token] - min(topy.values()))
+                    else:
+                        gap = max(0.0, topy[token] - min(topx.values()))
+                    worst = max(worst, gap)
     return mismatches, worst
 
 
