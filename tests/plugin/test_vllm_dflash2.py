@@ -391,6 +391,9 @@ def _exact_dflash_configs():
         sliding_window=2048,
         max_position_embeddings=262144,
         rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
         layer_types=["sliding_attention"] * 5,
         dflash_config=draft_values,
     )

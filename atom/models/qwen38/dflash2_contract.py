@@ -32,6 +32,9 @@ class DFlash2Profile:
     sliding_window: int
     max_position_embeddings: int
     rope_theta: float
+    attention_bias: bool
+    rms_norm_eps: float
+    hidden_act: str
     target_layer_ids: tuple[int, ...]
     mask_token_id: int
     selector_rank: int = 256
@@ -83,6 +86,9 @@ DFLASH2_PROFILES = (
         sliding_window=2048,
         max_position_embeddings=262144,
         rope_theta=10000000,
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
         target_layer_ids=(5, 19, 33, 47, 61),
         mask_token_id=248070,
         tap_adapter_id="qwen38_post_layer",
@@ -109,6 +115,9 @@ DFLASH2_PROFILES = (
         sliding_window=2048,
         max_position_embeddings=1048576,
         rope_theta=5000000,
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
         target_layer_ids=(5, 16, 26, 37, 47, 58),
         mask_token_id=200061,
         selector_top_k=32,
@@ -131,6 +140,9 @@ DFLASH2_PROFILES = (
         sliding_window=2048,
         max_position_embeddings=1048576,
         rope_theta=10000,
+        attention_bias=False,
+        rms_norm_eps=1e-5,
+        hidden_act="silu",
         target_layer_ids=(5, 14, 24, 33, 42),
         mask_token_id=154856,
         tap_adapter_id="glm53_flash_post_layer",
@@ -150,6 +162,9 @@ DFLASH2_PROFILES = (
         sliding_window=2048,
         max_position_embeddings=1048576,
         rope_theta=1000000,
+        attention_bias=False,
+        rms_norm_eps=1e-5,
+        hidden_act="silu",
         target_layer_ids=(5, 19, 33, 47, 61, 75),
         mask_token_id=154856,
         tap_adapter_id="glm53_post_layer",
@@ -250,6 +265,9 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
             if rope_theta is not None
             else getattr(draft_config, "rope_theta", -1)
         ),
+        "attention_bias": getattr(draft_config, "attention_bias", None),
+        "rms_norm_eps": float(getattr(draft_config, "rms_norm_eps", -1)),
+        "hidden_act": str(getattr(draft_config, "hidden_act", "")),
         "layer_types": tuple(getattr(draft_config, "layer_types", ()) or ()),
         "block_size": int(values.get("block_size", -1)),
         "conv_kernel_size": int(values.get("conv_kernel_size", -1)),
@@ -280,6 +298,9 @@ def _profile_expected(profile: DFlash2Profile) -> dict[str, object]:
         "sliding_window": profile.sliding_window,
         "max_position_embeddings": profile.max_position_embeddings,
         "rope_theta": float(profile.rope_theta),
+        "attention_bias": profile.attention_bias,
+        "rms_norm_eps": profile.rms_norm_eps,
+        "hidden_act": profile.hidden_act,
         "layer_types": ("sliding_attention",) * profile.num_hidden_layers,
         "block_size": profile.block_size,
         "conv_kernel_size": profile.conv_kernel_size,
