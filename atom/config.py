@@ -2370,6 +2370,14 @@ class Config:
     # or "adaptive", ATOM_PREFILL_INITIAL_RAMP=1 releases full chunks ahead of
     # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
+    # What a decode preempted for KV room does (`--preemption-mode`):
+    # "recompute" frees its blocks and prefills it again later; "swap" parks
+    # its blocks and state slots in up to `swap_space_gib` of pinned host
+    # memory per rank and resumes it exactly (`model_engine/kv_swap.py`),
+    # falling back to recompute when that is full; "repull" is the P/D
+    # decode's re-transfer from the producer.
+    preemption_mode: str = "recompute"
+    swap_space_gib: float = 0.0
     max_num_seqs: int = 512
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
