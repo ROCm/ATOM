@@ -71,3 +71,15 @@ def test_recipe_pins_limits_and_width_smokes_without_claiming_results():
     assert "Mono" in text
     assert "KV transfer/offload" in text
     assert "multimodal" in text
+
+
+def test_recipe_runs_opt_in_tp4_lifecycle_through_gpu_launcher():
+    text = _text()
+    assert "test_vllm_glm53_dflash2_tp4_integration.py" in text
+    assert "ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION=1" in text
+    assert 'ATOM_GLM53_TARGET_MODEL="${TARGET_MODEL}"' in text
+    assert 'ATOM_GLM53_DFLASH2_MODEL="${DFLASH_MODEL}"' in text
+    assert "ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS" in text
+    assert "for accepted in 0 1 2 3 4 5 6 7 real" in text
+    assert "srun --gres=gpu:gfx950-mi355x:4" in text
+    assert "does not publish an acceptance result" in text

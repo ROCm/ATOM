@@ -182,6 +182,41 @@ pytest -q tests/plugin/test_vllm_dflash2.py
 On gfx950, also run the AIter block-local convolution and unified-attention
 tests from `recipes/Qwen3.8-DFlash2.md`.
 
+## Opt-in real TP4 lifecycle validation
+
+The real integration test starts the pinned vLLM server with ATOM's plugin;
+vLLM's internal launcher owns the four TP workers. It runs two long-context
+requests so one process crosses strict five-tap target capture, draft context
+KV, proposal, target verify, rejection/commit, prefix restore, and the next
+decode step. The eight forced runs validate accepted-draft counts 0 through 7;
+the final `real` run checks the natural proposal path without setting a floor.
+This validation does not publish an acceptance result.
+
+Set `TARGET_MODEL` and `DFLASH_MODEL` to mounted local paths when deployment
+nodes cannot access Hugging Face directly:
+
+```bash
+srun --gres=gpu:gfx950-mi355x:4 --cpus-per-task=32 --mem=0 --time=12:00:00 \
+  bash -lc '
+    set -euo pipefail
+    for accepted in 0 1 2 3 4 5 6 7 real; do
+      ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION=1 \
+      ATOM_GLM53_TARGET_MODEL="${TARGET_MODEL}" \
+      ATOM_GLM53_DFLASH2_MODEL="${DFLASH_MODEL}" \
+      ATOM_GLM53_DFLASH2_ACCEPTED_DRAFTS="${accepted}" \
+      ATOM_GLM53_DFLASH2_TIMEOUT=1800 \
+      python -m pytest -q -s \
+        tests/plugin/test_vllm_glm53_dflash2_tp4_integration.py
+    done
+  '
+```
+
+Each forced run uses a fresh server because synthetic acceptance is a startup
+contract. Keep every generated server log. A successful run asserts five taps
+`[5,14,24,33,42]`, concatenated width 20480, long-context pooled selection,
+nonzero proposal/verify steps, exact forced per-position settlement, and a
+second request after rejection or full acceptance.
+
 ## Refused combinations
 
 - multimodal/image/video requests: the ATOM GLM path and this draft are

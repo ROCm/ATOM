@@ -91,21 +91,35 @@ def test_glm53_tap_is_exact_unweighted_mhc_mean():
         dflash = load("atom.models.qwen38.dflash2")
 
     adapter = dflash.dflash2_tap_adapter(_profile(dflash.dflash2_contract))
-    residual = torch.arange(2 * 4 * 4096, dtype=torch.float32).view(2, 4, 4096)
-    actual = adapter(residual, SimpleNamespace(hc_mult=4))
+    residual = (
+        torch.arange(2 * 4 * 4096, dtype=torch.float32).view(2, 4, 4096).bfloat16()
+    )
+
+    class Block(nn.Module):
+        def __init__(self, *, hc_mult=4, device="cpu"):
+            super().__init__()
+            self.hc_mult = hc_mult
+            self.probe = nn.Parameter(torch.empty(1, device=device))
+
+    block = Block()
+    actual = adapter(residual, block)
     expected = residual.mean(dim=-2)
     assert actual.shape == (2, 4096)
+    assert actual.dtype is residual.dtype
+    assert actual.device == residual.device
     torch.testing.assert_close(actual, expected)
     assert not torch.equal(actual, residual.sum(dim=-2))
 
-    for invalid in (
-        residual.flatten(1),
-        residual[:, :3],
-        residual[..., :4095],
-        (residual, residual),
+    for invalid, invalid_block, message in (
+        (residual.transpose(-1, -2), block, "mHC residual"),
+        (residual[:, :3], Block(hc_mult=3), "mHC residual"),
+        (residual[..., :4095], block, "mHC residual"),
+        (residual.float(), block, "bfloat16"),
+        ((residual, residual), block, "mHC residual"),
+        (residual, Block(device="meta"), "device"),
     ):
-        with pytest.raises(TypeError, match="mHC residual"):
-            adapter(invalid, SimpleNamespace(hc_mult=4))
+        with pytest.raises(TypeError, match=message):
+            adapter(invalid, invalid_block)
 
 
 def test_glm53_native_capture_uses_five_zero_based_post_layer_taps():
@@ -117,10 +131,16 @@ def test_glm53_native_capture_uses_five_zero_based_post_layer_taps():
     nn.Module.__init__(model)
     model.profile = profile
     model._tap_adapter = dflash.dflash2_tap_adapter(profile)
-    layers = [
-        SimpleNamespace(layer_num=index, hc_mult=4, is_linear_attn=index % 4 != 3)
-        for index in range(45)
-    ]
+
+    class NativeLayer(nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.layer_num = index
+            self.hc_mult = 4
+            self.is_linear_attn = index % 4 != 3
+            self.probe = nn.Parameter(torch.empty(1))
+
+    layers = [NativeLayer(index) for index in range(45)]
     spec = model.target_aux_capture_spec(profile.target_layer_ids, 4096, layers)
     assert spec.layer_ids == (5, 14, 24, 33, 42)
     assert [layers[index].is_linear_attn for index in spec.layer_ids] == [
@@ -130,7 +150,7 @@ def test_glm53_native_capture_uses_five_zero_based_post_layer_taps():
         True,
         True,
     ]
-    residual = torch.randn(3, 4, 4096)
+    residual = torch.randn(3, 4, 4096, dtype=torch.bfloat16)
     torch.testing.assert_close(spec.extract(residual, layers[5]), residual.mean(-2))
     # The adapter consumes the common completed decoder boundary, not an
     # attention-specific intermediate.
@@ -144,13 +164,23 @@ def test_glm53_plugin_one_based_capture_is_exact_and_disabled_is_plain(monkeypat
         glm = load("atom.models.glm5_next")
 
     class Layer(nn.Module):
-        def __init__(self, index):
+        def __init__(self, index, output_shape=(4, 4096)):
             super().__init__()
             self.layer_num = index
             self.is_linear_attn = index % 4 != 3
+            self.hc_mult = output_shape[-2]
+            self.output_shape = output_shape
+            self.probe = nn.Parameter(torch.empty(1, dtype=torch.float32))
 
         def forward(self, residual, positions):
             del positions
+            if tuple(residual.shape[1:]) != self.output_shape:
+                return torch.zeros(
+                    residual.shape[0],
+                    *self.output_shape,
+                    dtype=residual.dtype,
+                    device=residual.device,
+                )
             return residual + float(self.layer_num + 1)
 
     class FinalNorm(nn.Module):
@@ -164,14 +194,22 @@ def test_glm53_plugin_one_based_capture_is_exact_and_disabled_is_plain(monkeypat
     )
     model = glm.Glm5NextModel.__new__(glm.Glm5NextModel)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(hidden_size=4)
+    model.config = SimpleNamespace(hidden_size=4096)
     model.hc_mult = 4
     model.start_layer = 0
     model.end_layer = 45
     model.layers = nn.ModuleList(Layer(index) for index in range(45))
     model.norm = FinalNorm()
-    model.embed_input_ids = lambda _ids: torch.zeros(2, 4)
+    model.embed_input_ids = lambda _ids: torch.zeros(2, 4096, dtype=torch.bfloat16)
     model.aux_hidden_state_layers = ()
+    shared = glm.glm53_flash_target_post_layer_hidden
+    calls = []
+
+    def record(output, block):
+        calls.append((output, block))
+        return shared(output, block)
+
+    monkeypatch.setattr(glm, "glm53_flash_target_post_layer_hidden", record)
 
     ordinary = glm.Glm5NextModel.forward(
         model,
@@ -179,6 +217,7 @@ def test_glm53_plugin_one_based_capture_is_exact_and_disabled_is_plain(monkeypat
         positions=torch.arange(2),
     )
     assert isinstance(ordinary, torch.Tensor)
+    assert calls == []
 
     one_based = (6, 15, 25, 34, 43)
     model.set_aux_hidden_state_layers(one_based)
@@ -187,13 +226,90 @@ def test_glm53_plugin_one_based_capture_is_exact_and_disabled_is_plain(monkeypat
         input_ids=torch.zeros(2, dtype=torch.long),
         positions=torch.arange(2),
     )
-    assert final.shape == (2, 4)
+    assert final.shape == (2, 4096)
     assert len(taps) == 5
-    cumulative = 0
     for tap, output_layer in zip(taps, (5, 14, 24, 33, 42), strict=True):
-        cumulative = sum(range(1, output_layer + 2))
-        assert tap.shape == (2, 4)
-        assert torch.all(tap == cumulative)
+        assert tap.shape == (2, 4096)
+        rounded = torch.zeros((), dtype=torch.bfloat16)
+        for value in range(1, output_layer + 2):
+            rounded += value
+        assert torch.all(tap == rounded)
+    assert len(calls) == 5
+    assert [block.layer_num for _, block in calls] == [5, 14, 24, 33, 42]
+
+
+@pytest.mark.parametrize(
+    ("bad_shape", "message"),
+    [
+        ((4096, 4), "mHC residual"),
+        ((3, 4096), "mHC residual"),
+        ((4, 4095), "mHC residual"),
+    ],
+)
+def test_glm53_plugin_capture_rejects_wrong_mhc_boundaries(
+    monkeypatch, bad_shape, message
+):
+    with atom_under_stubs() as load:
+        glm = load("atom.models.glm5_next")
+
+    class Layer(nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.layer_num = index
+            self.hc_mult = bad_shape[-2]
+            self.probe = nn.Parameter(torch.empty(1))
+
+        def forward(self, residual, positions):
+            del positions
+            if self.layer_num == 5:
+                return torch.zeros(
+                    residual.shape[0],
+                    *bad_shape,
+                    dtype=residual.dtype,
+                    device=residual.device,
+                )
+            return residual
+
+    monkeypatch.setattr(
+        glm,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    model = glm.Glm5NextModel.__new__(glm.Glm5NextModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=4096)
+    model.hc_mult = 4
+    model.start_layer = 0
+    model.end_layer = 45
+    model.layers = nn.ModuleList(Layer(index) for index in range(45))
+    model.norm = nn.Identity()
+    model.embed_input_ids = lambda _ids: torch.zeros(1, 4096, dtype=torch.bfloat16)
+    model.aux_hidden_state_layers = (6,)
+
+    with pytest.raises(TypeError, match=message):
+        glm.Glm5NextModel.forward(
+            model,
+            input_ids=torch.zeros(1, dtype=torch.long),
+            positions=torch.zeros(1, dtype=torch.long),
+        )
+
+
+def test_glm53_native_and_plugin_materializers_are_identical(monkeypatch):
+    with atom_under_stubs() as load:
+        dflash = load("atom.models.qwen38.dflash2")
+        glm = load("atom.models.glm5_next")
+
+    block = nn.Module()
+    block.layer_num = 5
+    block.hc_mult = 4
+    block.register_parameter("probe", nn.Parameter(torch.empty(1)))
+    residual = torch.randn(3, 4, 4096, dtype=torch.bfloat16)
+    native = dflash.dflash2_tap_adapter(_profile(dflash.dflash2_contract))(
+        residual, block
+    )
+    plugin = glm.glm53_flash_target_post_layer_hidden(residual, block)
+    assert plugin.data_ptr() != residual.data_ptr()
+    torch.testing.assert_close(plugin, native, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("proposals", [1, 3, 7])
