@@ -95,10 +95,13 @@ class _Scheduler(SimpleNamespace):
 
 
 def _drain_handler(scope):
-    """The repository's own reply of ``EngineUtilityHandler`` to ``DRAIN_CMD``."""
-    scope["DRAIN_CMD"] = "drain"
+    """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""
+    scope.update(PAUSE_GENERATION_CMD="pause_generation", RESUME_GENERATION_CMD="resume_generation")
     return _class_methods(
-        scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE
+        scope,
+        "EngineUtilityHandler",
+        {"_handle_pause_generation", "_handle_resume_generation"},
+        UTILITY_SOURCE,
     )
 
 
@@ -178,8 +181,13 @@ def _run_loops(intervals, work, commands=None, shutdown_at=32, startup_error=Non
         }
         for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
             setattr(engine, name, method.__get__(engine))
-        # what the manager's command does on this rank: the handler's reply to ``{"action": action}``
-        engine.drain = lambda action=None, e=engine: e._handle_drain({"action": action})
+        # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
+        engine.resume_generation = lambda e=engine: setattr(e, "_generation_paused", False)
+        engine.drain = lambda action, e=engine: (
+            e._handle_pause_generation({"mode": "drain"})
+            if action == "close"
+            else e._handle_resume_generation({})
+        )
         engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
         engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
