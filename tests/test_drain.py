@@ -9,6 +9,7 @@ manager whose engines answer from a script.
 """
 
 import queue
+import sys
 import threading
 
 import pytest
@@ -17,11 +18,15 @@ from conftest import MockConfig
 from test_mixed_kv_owners import decode, partial, receive, scheduler
 
 with stubbed_aiter():
-    from atom.model_engine import engine_core
+    from atom.model_engine import engine_core, pp_engine_core
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.model_engine.engine_core_mgr import CoreManager
-from atom.model_engine.engine_utility import DRAIN_CMD, EngineUtilityHandler
+from atom.model_engine.engine_utility import (
+    PAUSE_GENERATION_CMD,
+    RESUME_GENERATION_CMD,
+    EngineUtilityHandler,
+)
 from atom.model_engine.scheduler import (
     PrefillLimits,
     PrefillScheduler,
@@ -30,6 +35,14 @@ from atom.model_engine.scheduler import (
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
+
+
+@pytest.fixture(autouse=True)
+def _engine_classes(monkeypatch):
+    """The drain handler imports the engine classes it refuses when it runs: the ones this module imported under the aiter
+    stub, so ``isinstance`` sees the same classes."""
+    monkeypatch.setitem(sys.modules, "atom.model_engine.engine_core", engine_core)
+    monkeypatch.setitem(sys.modules, "atom.model_engine.pp_engine_core", pp_engine_core)
 
 
 def _running(n):
@@ -62,24 +75,38 @@ def _engine(scheduler, cls=EngineCore):
     return engine
 
 
-def _command(engine, **args):
-    """What the manager sends: ``DRAIN_CMD`` through the engine's utility handler; the reply (or its error)."""
+def _handler(engine):
     out = queue.Queue()
     handler = EngineUtilityHandler(None, out, label="test", scheduler=engine.scheduler)
     handler.engine = engine
-    reply = handler._handle_drain(args)
+    return handler, out
+
+
+def _pause(engine, **args):
+    """What the manager sends: ``pause_generation`` through the engine's utility handler; the reply (or its error)."""
+    handler, out = _handler(engine)
+    reply = handler._handle_pause_generation(args)
+    assert out.get_nowait() == ("UTILITY_RESPONSE", reply)
+    return reply
+
+
+def _resume(engine):
+    handler, out = _handler(engine)
+    reply = handler._handle_resume_generation({})
     assert out.get_nowait() == ("UTILITY_RESPONSE", reply)
     return reply
 
 
 def _close(engine):
-    reply = _command(engine, action="close")
+    reply = _pause(engine, mode="drain")
     assert "error" not in reply, reply
     return reply
 
 
 def _drained(engine):
-    return _command(engine)["drained"]
+    return _pause(engine, mode="drain")[
+        "drained"
+    ]  # idempotent: asking is sending it again
 
 
 def _new_seq():
@@ -95,7 +122,7 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
 
     assert _close(engine)["drained"] is False, "two requests are running"
     assert (
-        sched._admission_closed and not engine._generation_paused
+        sched.admission_closed and not engine._generation_paused
     )  # no hold of the engine
     new = _new_seq()
     sched.add(new)  # an ordinary arrival: the waiting queue, nothing beside it
@@ -106,8 +133,8 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
     assert not sched.schedule()[1] and not sched.has_forward_work()
     assert new in sched.waiting
 
-    assert "error" not in _command(engine, action="open")
-    assert not sched._admission_closed
+    assert "error" not in _resume(engine)
+    assert not sched.admission_closed
     _, active = sched.schedule()
     assert new.id in active
 
@@ -174,11 +201,11 @@ def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
         engine, flag, True
     )  # keep-paused, weights offloaded, a weight sync in progress
 
-    reply = _command(engine, action="close")
+    reply = _pause(engine, mode="drain")
 
     assert (
         "cannot drain: the engine is held" in reply["error"]
-        and not engine.scheduler._admission_closed
+        and not engine.scheduler.admission_closed
     )
 
 
@@ -197,12 +224,12 @@ def test_the_engines_that_cannot_drain_refuse(cls):
         sched.waiting, sched.running = [], []
     engine = _engine(sched, klass)
 
-    reply = _command(engine, action="close")
+    reply = _pause(engine, mode="drain")
 
     assert "cannot drain" in reply["error"]
-    assert not getattr(sched, "_admission_closed", False)
+    assert not getattr(sched, "admission_closed", False)
     # the manager reopens every engine it asked, the refusing ones included: that must be harmless
-    assert "error" not in _command(engine, action="open")
+    assert "error" not in _resume(engine)
 
 
 # ── a remote-KV receive (P/D connector) ───────────────────────────────────────────
@@ -230,7 +257,7 @@ def test_a_drain_lets_a_receive_in_flight_land_then_holds_it_until_it_ends(mixed
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert not sched.has_forward_work() and _drained(engine)
 
-    _command(engine, action="open")
+    _resume(engine)
 
     _, active = sched.schedule()
     assert seq.id in active and list(sched.running) == [seq]
@@ -279,20 +306,70 @@ def test_page_pressure_does_not_start_a_held_receive_it_takes_the_running_candid
     assert sched.total_preemptions == 1
 
 
+def test_the_drain_is_idempotent_and_a_resume_reopens_admission():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+
+    assert _pause(engine, mode="drain") == {
+        "cmd": PAUSE_GENERATION_CMD,
+        "drained": False,
+    }
+    assert _pause(engine, mode="drain") == {
+        "cmd": PAUSE_GENERATION_CMD,
+        "drained": False,
+    }
+    sched.running.clear()
+    assert _pause(engine, mode="drain")["drained"] is True and sched.admission_closed
+
+    assert (
+        _resume(engine) == {"cmd": RESUME_GENERATION_CMD} and not sched.admission_closed
+    )
+
+
+def test_keep_is_what_it_was_it_holds_the_engine_and_leaves_admission_alone():
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    engine.pause_generation = lambda deadline: setattr(
+        engine, "_generation_paused", True
+    )
+
+    assert _pause(engine) == {
+        "cmd": PAUSE_GENERATION_CMD
+    }  # the default mode, and no ``drained`` in the reply
+    assert engine._generation_paused and not sched.admission_closed
+    assert _pause(engine, mode="keep") == {"cmd": PAUSE_GENERATION_CMD}
+    assert "unsupported pause mode" in _pause(engine, mode="abort")["error"]
+
+    engine.resume_generation = lambda: setattr(engine, "_generation_paused", False)
+    assert (
+        _resume(engine) == {"cmd": RESUME_GENERATION_CMD}
+        and not engine._generation_paused
+    )
+
+
 # ── the manager: close, poll, reopen ──────────────────────────────────────────────
+
+
+DRAIN = (
+    PAUSE_GENERATION_CMD,
+    "drain",
+)  # what the manager sends, and sends again to ask
+RESUME = (RESUME_GENERATION_CMD, None)
 
 
 def _manager(sent, *, polls=(), refuse=None):
     """A manager whose engines answer from a script: ``polls`` is the ``drained`` of each engine per poll (the first
-    entry answers the close), ``refuse`` an error the close raises."""
+    entry answers the first send), ``refuse`` an error the drain raises."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._draining = False
     script = iter(polls)
 
     def sync(cmd, timeout=300.0, **kwargs):
-        sent.append((cmd, kwargs.get("action")))
-        if kwargs.get("action") == "close" and refuse:
+        sent.append((cmd, kwargs.get("mode")))
+        if cmd == RESUME_GENERATION_CMD:
+            return [{"cmd": cmd}]
+        if refuse:
             raise RuntimeError(refuse)
         return [{"cmd": cmd, "drained": d} for d in next(script, [True])]
 
@@ -305,11 +382,11 @@ def test_the_body_runs_once_every_engine_is_drained_and_admission_reopens_after_
     mgr = _manager(sent, polls=[[False, True], [True, False], [True, True]])
 
     with mgr.drained(10.0):
-        assert sent == [(DRAIN_CMD, "close"), (DRAIN_CMD, None), (DRAIN_CMD, None)]
+        assert sent == [DRAIN, DRAIN, DRAIN]
         assert mgr._draining
         sent.append("body")
 
-    assert sent[-2:] == ["body", (DRAIN_CMD, "open")] and not mgr._draining
+    assert sent[-2:] == ["body", RESUME] and not mgr._draining
 
 
 def test_a_timeout_reopens_admission_and_raises():
@@ -319,7 +396,7 @@ def test_a_timeout_reopens_admission_and_raises():
     with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
         pytest.fail("the body must not run")
 
-    assert sent[0] == (DRAIN_CMD, "close") and sent[-1] == (DRAIN_CMD, "open")
+    assert sent[0] == DRAIN and sent[-1] == RESUME
     assert not mgr._draining
 
 
@@ -330,7 +407,7 @@ def test_an_exception_in_the_scope_reopens_admission_and_propagates():
     with pytest.raises(KeyError), mgr.drained():
         raise KeyError("the body failed")
 
-    assert sent[-1] == (DRAIN_CMD, "open") and not mgr._draining
+    assert sent[-1] == RESUME and not mgr._draining
     with mgr.drained():  # the next drain is not blocked
         pass
 
@@ -342,7 +419,7 @@ def test_an_engine_that_refuses_reopens_the_others_and_raises():
     with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
         pytest.fail("the body must not run")
 
-    assert sent == [(DRAIN_CMD, "close"), (DRAIN_CMD, "open")] and not mgr._draining
+    assert sent == [DRAIN, RESUME] and not mgr._draining
 
 
 def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
@@ -352,11 +429,9 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert (
-            mgr._draining and (DRAIN_CMD, "open") not in sent
-        ), "the outer drain is untouched"
+        assert mgr._draining and RESUME not in sent, "the outer drain is untouched"
 
-    assert sent[-1] == (DRAIN_CMD, "open")
+    assert sent[-1] == RESUME
 
 
 def test_a_concurrent_drain_from_another_thread_is_refused():

@@ -46,8 +46,6 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
-# `CoreManager.drained`: ``action`` "close" admission, "open" it, or just ask; the reply says whether the engine is drained.
-DRAIN_CMD = "drain"
 # Record the CUDA graphs again, in place, in one command.
 RECAPTURE_CMD = "recapture"
 # How long a rank may take to capture before the engine calls it stuck (a collective
@@ -226,7 +224,6 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
-        DRAIN_CMD: "_handle_drain",
     }
 
     def __init__(
@@ -1228,12 +1225,39 @@ class EngineUtilityHandler:
         What is running waits. A weight update in between preempts it (see
         ``EngineCore.prepare_kv_change``), and once resumed it recomputes its
         context on the new weights, keeping the tokens and logprobs it has.
+
+        ``mode="drain"`` (``CoreManager.drained``): the scheduler stops starting
+        requests (they wait, held, until ``resume_generation``), the running ones
+        finish, and the reply says whether this engine has drained. Idempotent: the
+        manager asks again by sending it again.
         """
         args = args if isinstance(args, dict) else {}
         try:
             mode = args.get("mode", "keep")
+            if mode == "drain":
+                from atom.model_engine.engine_core import (
+                    DecodeEngineCore,
+                    PrefillEngineCore,
+                )
+                from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+                engine = self.engine
+                if engine._is_engine_held() or isinstance(
+                    engine, (PrefillEngineCore, DecodeEngineCore, PPEngineCoreProc)
+                ):
+                    raise RuntimeError(
+                        "cannot drain: the engine is held (paused, weights offloaded, "
+                        "a weight sync) or is a P/D instance or pipeline parallel"
+                    )
+                engine.scheduler.admission_closed = True
+                drained = (
+                    engine.scheduler.is_finished() and not engine.has_pending_kv_work()
+                )
+                reply = {"cmd": PAUSE_GENERATION_CMD, "drained": drained}
+                self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+                return reply
             if mode != "keep":
-                raise ValueError(f"unsupported pause mode {mode!r}; only 'keep'")
+                raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1249,24 +1273,9 @@ class EngineUtilityHandler:
     def _handle_resume_generation(self, args: dict) -> dict:
         """Let scheduling go on after ``pause_generation``."""
         self.engine.resume_generation()
+        self.engine.scheduler.admission_closed = False  # a drain ends
         reply = {"cmd": RESUME_GENERATION_CMD}
         logger.info(f"{self.label}: generation resumed")
-        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        return reply
-
-    def _handle_drain(self, args: dict) -> dict:
-        engine, action = self.engine, args.get("action")
-        try:
-            if action == "close":
-                engine.begin_drain()
-            elif action == "open":
-                engine.scheduler.open_admission()
-            drained = (
-                engine.scheduler.is_finished() and not engine.has_pending_kv_work()
-            )
-            reply = {"cmd": DRAIN_CMD, "drained": drained}
-        except RuntimeError as exc:
-            reply = self._error_reply(DRAIN_CMD, exc)
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

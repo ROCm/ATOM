@@ -60,10 +60,10 @@ from atom.model_engine.dp_routing.topology import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
-    DRAIN_CMD,
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
+    RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
@@ -2412,24 +2412,26 @@ class CoreManager:
         if self._draining:
             raise RuntimeError(f"{self.label}: a drain is already active")
         self._draining = True
-        deadline, action = time.monotonic() + timeout, "close"  # then just ask
+        deadline = time.monotonic() + timeout
         try:
+            # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
             while not all(
                 r["drained"]
                 for r in self.broadcast_utility_command_sync(
-                    DRAIN_CMD, max(deadline - time.monotonic(), 0.01), action=action
+                    PAUSE_GENERATION_CMD,
+                    max(deadline - time.monotonic(), 0.01),
+                    mode="drain",
                 )
             ):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"{self.label}: the running requests did not finish"
                     )
-                action = None
                 time.sleep(0.05)
             yield
         finally:
             self._draining = False
-            self.broadcast_utility_command_sync(DRAIN_CMD, action="open")
+            self.broadcast_utility_command_sync(RESUME_GENERATION_CMD)
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any

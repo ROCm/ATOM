@@ -8,9 +8,11 @@ agreement without importing the GPU engine or replacing the loop with a model.
 
 import ast
 import queue
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -81,17 +83,49 @@ def _loop_methods(scope):
     )
 
 
-def _drain_methods(scope):
-    """The repository's own drain: ``EngineCore.begin_drain`` and the reply of ``EngineUtilityHandler`` to ``DRAIN_CMD``."""
-    scope["DRAIN_CMD"] = "drain"
-    methods = _class_methods(scope, "EngineCore", {"begin_drain"})
-    handler = _class_methods(
-        scope, "EngineUtilityHandler", {"_handle_drain"}, UTILITY_SOURCE
+class _Scheduler(SimpleNamespace):
+    """Records what the drain handler does to ``admission_closed`` (``admission_log``)."""
+
+    @property
+    def admission_closed(self):
+        return self.__dict__.get("_closed", False)
+
+    @admission_closed.setter
+    def admission_closed(self, closed):
+        self.__dict__["_closed"] = closed
+        self.admission_log.append("close" if closed else "open")
+
+
+def _drain_handler(scope):
+    """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""
+    scope.update(
+        PAUSE_GENERATION_CMD="pause_generation",
+        RESUME_GENERATION_CMD="resume_generation",
     )
-    return {**methods, "_handle_drain": handler["_handle_drain"]}
+    return _class_methods(
+        scope,
+        "EngineUtilityHandler",
+        {"_handle_pause_generation", "_handle_resume_generation"},
+        UTILITY_SOURCE,
+    )
 
 
 def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None):
+    """``_run_loops`` with the engine classes the drain handler refuses (P/D instances, PP) stubbed: none here."""
+    none = type("NoEngine", (), {})
+    modules = {
+        "atom.model_engine.engine_core": SimpleNamespace(
+            PrefillEngineCore=none, DecodeEngineCore=none
+        ),
+        "atom.model_engine.pp_engine_core": SimpleNamespace(PPEngineCoreProc=none),
+    }
+    with patch.dict(sys.modules, modules):
+        return _run_loops(intervals, work, commands, shutdown_at, startup_error, skew)
+
+
+def _run_loops(
+    intervals, work, commands=None, shutdown_at=32, startup_error=None, skew=None
+):
     """A command enters on its specified round and is consumed on a sync round: ``(attr, value)`` sets an
     attribute of the engine, a callable is run with the engine (a command that reaches the real handlers).
     """
@@ -162,14 +196,18 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
-            # the P/D instance classes ``EngineCore.begin_drain`` refuses: none here
-            "PrefillEngineCore": type("PrefillEngineCore", (), {}),
-            "DecodeEngineCore": type("DecodeEngineCore", (), {}),
         }
-        for name, method in {**_loop_methods(scope), **_drain_methods(scope)}.items():
+        for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
             setattr(engine, name, method.__get__(engine))
-        # what the manager's command does on this rank: the handler's reply to ``{"action": action}``
-        engine.drain = lambda action=None, e=engine: e._handle_drain({"action": action})
+        # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
+        engine.resume_generation = lambda e=engine: setattr(
+            e, "_generation_paused", False
+        )
+        engine.drain = lambda action, e=engine: (
+            e._handle_pause_generation({"mode": "drain"})
+            if action == "close"
+            else e._handle_resume_generation({})
+        )
         engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
             e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
@@ -224,11 +262,10 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
                 ("dp_call", e.tick, args["request_id"])
             ),
         )
-        engine.scheduler = SimpleNamespace(
+        engine.scheduler = _Scheduler(
+            admission_log=engine.admission,
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
-            close_admission=lambda e=engine: e.admission.append("close"),
-            open_admission=lambda e=engine: e.admission.append("open"),
             has_running_decode=lambda: False,
             engine_stats=SimpleNamespace(
                 note_busy=lambda now: None,
@@ -368,7 +405,7 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
 def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
     interval,
 ):
-    """A drain that reaches every rank through the loop's command gate (the repository's own ``begin_drain`` and
+    """A drain that reaches every rank through the loop's command gate (the repository's own drain handler and
     drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
     always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
     while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope

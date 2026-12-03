@@ -557,19 +557,6 @@ class EngineCore:
         (None: it can)."""
         return None
 
-    def begin_drain(self) -> None:
-        """Close the scheduler's admission (``CoreManager.drained``): requests that have not
-        started stay queued, in order, until ``scheduler.open_admission``; the rest finish.
-        """
-        if self._is_engine_held() or isinstance(
-            self, (PrefillEngineCore, DecodeEngineCore)
-        ):
-            raise RuntimeError(
-                "cannot drain: the engine is held (paused, weights offloaded, a weight sync) "
-                "or is a prefill or decode instance of a P/D pair"
-            )
-        self.scheduler.close_admission()
-
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
