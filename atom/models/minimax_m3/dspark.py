@@ -1007,10 +1007,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         exchange each position's ``(max, id)`` instead of all-gathering the
         ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
         (see ``DeepseekV41DSpark._sharded_markov_sample``). At TP 1 the shard
-        is the whole vocab and the exchange hands back the rank's own word;
-        the block is still one launch per position, where the whole-vocab op
-        takes two. Not with the confidence head on, which reads each position's
-        ``W1[prev]`` row: that block keeps the all-gathered path."""
+        is the whole vocab and the exchange hands back the rank's own word,
+        which the op copies (one int64 a row); each position's tiles still fold
+        into it by ``atomic_max`` inside the GEMV launch, where the whole-vocab
+        op runs a second, reducing launch. Not with the confidence head on,
+        which reads each position's ``W1[prev]`` row: that block keeps the
+        all-gathered path."""
         head, markov = self.lm_head, self.markov_head
         return (
             head is not None
