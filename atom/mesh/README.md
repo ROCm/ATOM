@@ -323,6 +323,12 @@ vllm serve <model> --enable-prefix-caching --kv-events-config \
 atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
 ```
 
+Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
+the router follows the full-attention group: the first group a store names with a
+full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
+blocks of the size the server reports. `/kv_events/sources` shows it as
+`kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
+
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
 `501 token_routing_unsupported`. Use a policy that does not need tokens, such

@@ -37,7 +37,7 @@ use super::{
     model::{DropReason, KvEvent},
     rank_state::{Admit, RankState, Trust},
     source::KvEventSource,
-    wire::{self, DecodedBatch},
+    wire::{self, DecodedBatch, Followed},
 };
 use crate::{
     core::Worker,
@@ -145,6 +145,10 @@ pub struct SourceStatus {
     pub dp_rank: u32,
     #[serde(flatten)]
     pub source: KvEventSource,
+    /// The KV cache group followed, once a store has named its kind: a hybrid model's
+    /// full-attention group. Null of a source whose events name no kind, as ATOM's, and
+    /// group 0 is followed.
+    pub kv_cache_group: Option<u32>,
     pub connected: bool,
     /// Why the subscription stopped, if it did: its socket could not connect or subscribe.
     pub error: Option<String>,
@@ -480,7 +484,7 @@ async fn follow(
     let replay = source.replay_endpoint.as_deref();
     let mut rank = Rank {
         dp_rank,
-        block_size: source.block_size,
+        followed: Followed::new(source.block_size),
         status,
         admission: RankState::default(),
         holder,
@@ -526,7 +530,7 @@ async fn follow(
 /// A followed rank: what its stream carried, and where its batches go.
 struct Rank {
     dp_rank: u32,
-    block_size: u32,
+    followed: Followed,
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
@@ -555,8 +559,8 @@ impl Rank {
     }
 
     /// The batch in `[topic, seq, payload]`, or None, counted, if there is none.
-    fn decode(&self, frames: &[Bytes]) -> Option<Batch> {
-        match batch(frames, self.block_size, self.dp_rank) {
+    fn decode(&mut self, frames: &[Bytes]) -> Option<Batch> {
+        match batch(frames, &mut self.followed, self.dp_rank) {
             Ok(batch) => Some(batch),
             Err(e) => {
                 let mut status = self.status.lock();
@@ -580,13 +584,11 @@ impl Rank {
             Admit::Missing { from } if replay => return Some((from, (seq, batch))),
             Admit::Missing { .. } => self.admission.lose(seq, batch.ts) == Admit::ClearAndApply,
         };
-        record(
-            &mut self.status.lock(),
-            self.admission.trust(),
-            seq,
-            &batch,
-            reset,
-        );
+        {
+            let mut status = self.status.lock();
+            status.kv_cache_group = self.followed.group();
+            record(&mut status, self.admission.trust(), seq, &batch, reset);
+        }
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events, batch.shared).await;
         }
@@ -709,7 +711,7 @@ impl Rank {
 }
 
 /// A message's seq and batch: `[topic, seq as 8 big-endian bytes, payload]`.
-fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, String> {
+fn batch(frames: &[Bytes], followed: &mut Followed, dp_rank: u32) -> Result<Batch, String> {
     let [_topic, seq, payload] = frames else {
         return Err(format!(
             "{} frames, not [topic, seq, payload]",
@@ -717,7 +719,7 @@ fn batch(frames: &[Bytes], block_size: u32, dp_rank: u32) -> Result<Batch, Strin
         ));
     };
     let seq = seq.as_ref().try_into().map_err(|_| "seq is not 8 bytes")?;
-    let batch = wire::decode(payload, block_size).map_err(|e| e.to_string())?;
+    let batch = wire::decode(payload, followed).map_err(|e| e.to_string())?;
     match batch.dp_rank {
         Some(rank) if rank != dp_rank => Err(format!("a batch of DP rank {rank}")),
         _ => Ok((u64::from_be_bytes(seq), batch)),
@@ -921,7 +923,7 @@ mod tests {
         };
         Rank {
             dp_rank: 1,
-            block_size: 4,
+            followed: Followed::new(4),
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
@@ -929,7 +931,8 @@ mod tests {
     }
 
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
-        batch(&[Bytes::new(), seq_frame(seq), payload.clone()], 4, 1).unwrap()
+        let frames = [Bytes::new(), seq_frame(seq), payload.clone()];
+        batch(&frames, &mut Followed::new(4), 1).unwrap()
     }
 
     #[tokio::test]
@@ -1356,11 +1359,17 @@ mod tests {
         let seq = Bytes::copy_from_slice(&7u64.to_be_bytes());
         let frames = |frames: &[&Bytes]| frames.iter().map(|&f| f.clone()).collect::<Vec<_>>();
         let topic = Bytes::new();
-        let (seq_no, decoded) = batch(&frames(&[&topic, &seq, &payload]), 4, 1).unwrap();
+        let (seq_no, decoded) =
+            batch(&frames(&[&topic, &seq, &payload]), &mut Followed::new(4), 1).unwrap();
         assert_eq!((seq_no, decoded.events), (7, vec![KvEvent::Cleared]));
-        assert!(batch(&frames(&[&topic, &seq, &payload]), 4, 2).is_err());
-        assert!(batch(&frames(&[&seq, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &payload, &payload]), 4, 1).is_err());
-        assert!(batch(&frames(&[&topic, &seq, &seq]), 4, 1).is_err());
+        assert!(batch(&frames(&[&topic, &seq, &payload]), &mut Followed::new(4), 2).is_err());
+        assert!(batch(&frames(&[&seq, &payload]), &mut Followed::new(4), 1).is_err());
+        assert!(batch(
+            &frames(&[&topic, &payload, &payload]),
+            &mut Followed::new(4),
+            1
+        )
+        .is_err());
+        assert!(batch(&frames(&[&topic, &seq, &seq]), &mut Followed::new(4), 1).is_err());
     }
 }

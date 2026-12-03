@@ -22,6 +22,11 @@ multimodal_extra_keys | rank 0: drop namespace
 dp_rank_2             | rank 2: stored 2
 "#;
 
+/// The payload decoded as the first of a source whose blocks hold `block_size` tokens.
+fn decode_first(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
+    decode(payload, &mut Followed::new(block_size))
+}
+
 fn render(batch: &DecodedBatch) -> String {
     let events = batch.events.iter().map(|event| match event {
         KvEvent::Stored { parent, blocks } => {
@@ -100,7 +105,7 @@ fn atom_samples_decode_as_specified() {
     assert_eq!(expected.len(), samples.len(), "unchecked samples");
     for (name, want) in expected {
         let sample = &samples[name.trim()];
-        let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 4).unwrap();
+        let batch = decode_first(&unhex(sample["payload"].as_str().unwrap()), 4).unwrap();
         assert_eq!(render(&batch), want.trim(), "{name}");
         if batch.dropped.is_empty() {
             assert_eq!(
@@ -124,7 +129,8 @@ fn vllm_samples_decode() {
         .lines()
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .map(|sample| {
-            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), 128).unwrap();
+            let payload = unhex(sample["payload"].as_str().unwrap());
+            let batch = decode_first(&payload, 128).unwrap();
             format!("{} | {}", sample["name"].as_str().unwrap(), render(&batch))
         })
         .collect();
@@ -137,6 +143,104 @@ fn vllm_samples_decode() {
     );
 }
 
+/// Batches of DeepSeek-V4.1 on vLLM 8a13616, packed by vLLM's own event structs with the
+/// fields its block pool, cache manager and host-memory tier set: six KV cache groups,
+/// blocks of 32, 32, 32, 32, 128 and 8 tokens, the full-attention group the fifth. Once
+/// with that group's kind `mla_attention`, once `full_attention`.
+const VLLM_DSV41_SAMPLES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/kv_events/vllm_dsv41_samples.jsonl"
+));
+
+/// A source's samples of one full-attention kind, decoded in order.
+fn dsv41(kind: &str, followed: &mut Followed) -> Vec<String> {
+    VLLM_DSV41_SAMPLES
+        .lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .filter(|sample| sample["full_attention_kind"] == kind)
+        .map(|sample| {
+            let batch = decode(&unhex(sample["payload"].as_str().unwrap()), followed).unwrap();
+            let name = sample["name"].as_str().unwrap().replace(kind, "");
+            format!("{name} | {}", render(&batch))
+        })
+        .collect()
+}
+
+/// Of a hybrid model only the full-attention group is followed, whichever its index: the
+/// first group a store names with a full-attention kind. Its removals name no kind, and
+/// are told from the other groups' by their group.
+#[test]
+fn a_hybrid_models_full_attention_group_is_followed() {
+    for kind in ["mla_attention", "full_attention"] {
+        let mut followed = Followed::new(128);
+        assert_eq!(followed.group(), None);
+        assert_eq!(
+            dsv41(kind, &mut followed),
+            [
+                "prefill_step_ | rank 0: stored 2; drop group; drop group",
+                "next_turn_ | rank 0: stored 1 child; drop group; drop group",
+                "eviction_ | rank 0: removed 1",
+                "host_store_ | rank 0: removed 1; drop tier",
+                "host_removal_ | rank 0: drop tier",
+            ],
+            "{kind}"
+        );
+        assert_eq!(followed.group(), Some(4), "{kind}");
+    }
+}
+
+/// The group followed is group 0 until a store names another: of a full-attention kind
+/// and of blocks of the source's size. Then it stays, whatever kinds later stores name.
+#[test]
+fn the_group_followed_is_named_by_the_first_full_attention_store_of_the_sources_blocks() {
+    let stored = |group: u32, kind: &str, size: usize| {
+        let tokens = vec!["7"; size].join(", ");
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": [{group}], "token_ids": [{tokens}], "block_size": {size}, "group_idx": {group}, "kv_cache_spec_kind": "{kind}"}}"#
+        )
+    };
+    let removed = |group: u32| {
+        format!(r#"{{"type": "BlockRemoved", "block_hashes": [9], "group_idx": {group}}}"#)
+    };
+    let mut followed = Followed::new(4);
+    let mut step = |events: &[String]| {
+        let batch = format!("[1.0, [{}], 0]", events.join(", "));
+        let batch = decode(&encode(&batch), &mut followed).unwrap();
+        (render(&batch), followed.group())
+    };
+    // No store has named a kind: group 0 is followed, as ATOM's.
+    assert_eq!(
+        step(&[removed(0), removed(3)]),
+        ("rank 0: removed 1; drop group".into(), None)
+    );
+    // A sliding-window group, and a full-attention one whose blocks are another size,
+    // name nothing; the next full-attention group of the source's blocks does.
+    assert_eq!(
+        step(&[
+            stored(0, "sliding_window", 4),
+            stored(5, "full_attention", 2),
+            stored(3, "full_attention", 4),
+            stored(2, "mla_attention", 4),
+        ]),
+        (
+            "rank 0: stored 1; drop group; drop group; drop group".into(),
+            Some(3)
+        )
+    );
+    // Its removals are followed now, group 0's no longer.
+    assert_eq!(
+        step(&[removed(3), removed(0), stored(0, "full_attention", 4)]),
+        ("rank 0: removed 1; drop group; drop group".into(), Some(3))
+    );
+    // A full-attention group 0 whose blocks are another size is of the group followed
+    // until another is named, and dropped for its size.
+    let other_size = decode_json(
+        &format!("[1.0, [{}], 0]", stored(0, "full_attention", 2)),
+        4,
+    );
+    assert_eq!(render(&other_size.unwrap()), "rank 0: drop blocksize");
+}
+
 /// A batch written as JSON, encoded as msgpack.
 pub(crate) fn encode(batch: &str) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -146,7 +250,7 @@ pub(crate) fn encode(batch: &str) -> Vec<u8> {
 }
 
 fn decode_json(batch: &str, block_size: u32) -> Result<DecodedBatch, DecodeError> {
-    decode(&encode(batch), block_size)
+    decode_first(&encode(batch), block_size)
 }
 
 #[test]
@@ -226,7 +330,7 @@ fn the_shared_tier_is_removed_and_cleared_apart_from_the_device_tier() {
 
 #[test]
 fn malformed_input_fails_the_batch_or_drops_the_event() {
-    assert!(decode(&[0xc1], 4).is_err());
+    assert!(decode_first(&[0xc1], 4).is_err());
     for batch in ["1", "[1.0]", r#"{"ts": 1.0}"#, "[1.0, [], -1]"] {
         assert!(decode_json(batch, 4).is_err(), "{batch}");
     }
@@ -276,7 +380,7 @@ fn bench_decode() {
         let mut samples: Vec<_> = (0..2000)
             .map(|_| {
                 let started = std::time::Instant::now();
-                assert_eq!(decode(&payload, 16).unwrap().events.len(), events);
+                assert_eq!(decode_first(&payload, 16).unwrap().events.len(), events);
                 started.elapsed()
             })
             .collect();

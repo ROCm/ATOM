@@ -1,8 +1,9 @@
 //! KV event payloads as vLLM encodes them, and ATOM after it (ROCm/ATOM#3275): a batch
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
 //! `type`, and fields not read here are ignored. Only the device tier of the
-//! full-attention group 0 is followed, and the part of it a rank shares. Any other event
-//! shape, such as the arrays ATOM sent before #3275, is dropped as `Decode`.
+//! full-attention group is followed, and the part of it a rank shares: group 0, or the
+//! group a hybrid model's stores name (DeepSeek-V4.1's on vLLM is its fifth). Any other
+//! event shape, such as the arrays ATOM sent before #3275, is dropped as `Decode`.
 
 use std::sync::Arc;
 
@@ -13,6 +14,10 @@ use super::model::{DropReason, EngineHash, KvEvent, StoredBlock};
 /// The tier of the blocks of a rank's device pool its share group copies from, where the
 /// rank keeps the rest private.
 const SHARED_TIER: &str = "GPU_SHARED";
+
+/// The kinds vLLM gives the specs of a full-attention group, its `FullAttentionSpec`
+/// subclasses: the blocks of such a group hold a prompt's prefix.
+const FULL_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedBatch {
@@ -37,8 +42,32 @@ enum Tier {
 #[error("malformed KV event batch: {0}")]
 pub struct DecodeError(String);
 
-/// Decodes a payload from a source whose blocks hold `block_size` tokens, at least 1.
-pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeError> {
+/// What is followed of one source's events: blocks of `block_size` tokens, of one KV
+/// cache group, which the source's stores name as they are decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    block_size: u32,
+    group: Option<u32>,
+}
+
+impl Followed {
+    /// Of a source whose blocks hold `block_size` tokens, at least 1.
+    pub fn new(block_size: u32) -> Self {
+        Self {
+            block_size,
+            group: None,
+        }
+    }
+
+    /// The KV cache group followed, once a store has named its kind. None until then, and
+    /// of a source that names none, as ATOM: group 0 is followed.
+    pub fn group(&self) -> Option<u32> {
+        self.group
+    }
+}
+
+/// Decodes a payload of the source `followed` is of, the next it sent.
+pub fn decode(payload: &[u8], followed: &mut Followed) -> Result<DecodedBatch, DecodeError> {
     let malformed = |what: &str| DecodeError(what.into());
     let batch = rmpv::decode::read_value(&mut &*payload).map_err(|e| DecodeError(e.to_string()))?;
     let Value::Array(items) = batch else {
@@ -65,7 +94,7 @@ pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeErr
         dropped: Vec::new(),
     };
     for event in events {
-        match decode_event(event, block_size) {
+        match decode_event(event, followed) {
             Ok((event, Tier::Device)) => batch.events.push(event),
             Ok((event, Tier::Shared)) => batch.shared.push(event),
             Err(reason) => batch.dropped.push(reason),
@@ -74,7 +103,7 @@ pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeErr
     Ok(batch)
 }
 
-fn decode_event(event: &Value, block_size: u32) -> Result<(KvEvent, Tier), DropReason> {
+fn decode_event(event: &Value, followed: &mut Followed) -> Result<(KvEvent, Tier), DropReason> {
     let Value::Map(fields) = event else {
         return Err(DropReason::Decode);
     };
@@ -86,9 +115,9 @@ fn decode_event(event: &Value, block_size: u32) -> Result<(KvEvent, Tier), DropR
     };
     let event = match kind {
         Some("AllBlocksCleared") => KvEvent::Cleared,
-        Some("BlockStored") if tier == Tier::Device => stored(&fields, block_size)?,
+        Some("BlockStored") if tier == Tier::Device => stored(&fields, followed)?,
         _ => {
-            full_attention(&fields)?;
+            in_group(&fields, None, followed)?;
             let hashes = hashes(&fields)?;
             if kind == Some("BlockRemoved") {
                 KvEvent::Removed { hashes }
@@ -107,8 +136,10 @@ fn decode_event(event: &Value, block_size: u32) -> Result<(KvEvent, Tier), DropR
     Ok((event, tier))
 }
 
-fn stored(fields: &Fields, block_size: u32) -> Result<KvEvent, DropReason> {
-    full_attention(fields)?;
+fn stored(fields: &Fields, followed: &mut Followed) -> Result<KvEvent, DropReason> {
+    let size = fields.get("block_size").and_then(as_u32);
+    in_group(fields, size, followed)?;
+    let block_size = followed.block_size;
     // ATOM marks every block of a multimodal prompt with the request's media seed.
     let marked = match fields.get("extra_keys") {
         None => false,
@@ -118,7 +149,6 @@ fn stored(fields: &Fields, block_size: u32) -> Result<KvEvent, DropReason> {
     if marked || fields.get("lora_id").is_some() || fields.get("lora_name").is_some() {
         return Err(DropReason::Namespace);
     }
-    let size = fields.get("block_size").and_then(as_u32);
     if size.ok_or(DropReason::Decode)? != block_size {
         return Err(DropReason::BlockSize);
     }
@@ -158,9 +188,18 @@ fn tier(fields: &Fields) -> Result<Tier, DropReason> {
     }
 }
 
-/// ATOM leaves both fields out for the full-attention group 0; vLLM names the kind of
-/// its spec, and these are its `FullAttentionSpec` subclasses.
-fn full_attention(fields: &Fields) -> Result<(), DropReason> {
+/// Whether an event is of the KV cache group followed, a store one of blocks of `stored`
+/// tokens. ATOM leaves `group_idx` and `kv_cache_spec_kind` out for its full-attention
+/// group 0. vLLM gives every event its group, and a store the kind of its group's specs:
+/// the group followed is the first a store names with a full-attention kind and blocks of
+/// the source's size. The sliding-window groups of a hybrid model are so left out, and a
+/// full-attention group whose blocks are another size. An event that names no kind, as a
+/// removal, is of the group followed: group 0 until a store has named one.
+fn in_group(
+    fields: &Fields,
+    stored: Option<u32>,
+    followed: &mut Followed,
+) -> Result<(), DropReason> {
     let group = match fields.get("group_idx") {
         None => 0,
         Some(group) => as_u32(group).ok_or(DropReason::Decode)?,
@@ -169,9 +208,17 @@ fn full_attention(fields: &Fields) -> Result<(), DropReason> {
         None => None,
         Some(kind) => Some(kind.as_str().ok_or(DropReason::Decode)?),
     };
-    match (group, kind) {
-        (0, None | Some("full_attention" | "mla_attention" | "sink_full_attention")) => Ok(()),
-        _ => Err(DropReason::Group),
+    match kind {
+        Some(kind) if !FULL_ATTENTION_KINDS.contains(&kind) => return Err(DropReason::Group),
+        Some(_) if followed.group.is_none() && stored == Some(followed.block_size) => {
+            followed.group = Some(group);
+        }
+        _ => {}
+    }
+    if group == followed.group.unwrap_or(0) {
+        Ok(())
+    } else {
+        Err(DropReason::Group)
     }
 }
 

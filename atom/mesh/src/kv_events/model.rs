@@ -36,7 +36,8 @@ pub enum DropReason {
     Decode,
     /// Another tier than the device's (`GPU`), the only one followed.
     Tier,
-    /// Another KV cache group than the full-attention group 0.
+    /// Another KV cache group than the full-attention one followed: group 0, or the one a
+    /// hybrid model's stores name.
     Group,
     /// LoRA or media-seeded blocks, which a prompt's tokens alone cannot hash to.
     Namespace,
