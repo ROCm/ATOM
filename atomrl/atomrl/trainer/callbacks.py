@@ -90,7 +90,16 @@ class CheckpointCallback(Callback):
             return
         if global_step % self.save_interval != 0:
             return
+        self.save_now(trainer, global_step, metrics)
 
+    def save_now(
+        self, trainer: RLTrainer, step: int, metrics: dict[str, float]
+    ) -> None:
+        """Write ``checkpoint_{step}.pt`` regardless of the interval.
+
+        ``step`` is the number of completed steps. Every rank must call this.
+        """
+        global_step = int(step)
         if (
             getattr(trainer, "_use_ray_controller", False)
             and getattr(trainer, "_actor_wg", None) is not None
@@ -155,6 +164,11 @@ class CheckpointCallback(Callback):
             if hasattr(opt, "scheduler"):
                 state["scheduler_last_epoch"] = opt.scheduler.last_epoch
                 state["scheduler_state_dict"] = opt.scheduler.state_dict()
+
+        # Runs on every rank: a trainer's extra state may come from a collective.
+        extra_state = getattr(trainer, "checkpoint_extra_state", None)
+        if extra_state is not None:
+            state.update(extra_state())
 
         if rank == 0:
             n_model = len(state.get("model_state_dict", {}))

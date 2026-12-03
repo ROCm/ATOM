@@ -1057,6 +1057,7 @@ def test_sp_forward_feeds_torchspecs_layer_hooks(sp, load, monkeypatch):
         for name in (
             "_model_forward_accepts_capture_arg",
             "_find_decoder_layers_for_capture",
+            "_capture_layer_hidden_state",
         ):
             setattr(runner, name, types.MethodType(getattr(runner_class, name), runner))
         assert runner_class._register_hidden_state_hooks(runner)
