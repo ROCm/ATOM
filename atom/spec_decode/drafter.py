@@ -411,7 +411,9 @@ class Drafter(abc.ABC):
         runner = self.runner
         capture_sizes = sorted(runner.capture_sizes)  # capture leaves it descending
         start = time.time()
-        group = runner.capture_group  # a recapture: every rank agrees before each warmup
+        group = (
+            runner.capture_group
+        )  # a recapture: every rank agrees before each warmup
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
                 try:  # the host side of the warmup: no collective yet

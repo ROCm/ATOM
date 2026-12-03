@@ -4550,9 +4550,11 @@ class ModelRunner:
             except Exception as exc:  # noqa: BLE001 - told at the capture's first vote
                 self.note_capture_failure(exc)
             self.capture_cudagraph()
-        except Exception as exc:  # noqa: BLE001 - reported
+        except Exception as exc:
             if dropped:
-                logger.exception(f"[{self.rank_name}] recapture of the CUDA graphs failed")
+                logger.exception(
+                    f"[{self.rank_name}] recapture of the CUDA graphs failed"
+                )
             error = exc
         finally:
             self.capture_group = None  # what runs next is the boot capture's path again
@@ -5041,7 +5043,10 @@ class ModelRunner:
         except Exception as exc:  # noqa: BLE001 - told at the next vote
             self.note_capture_failure(exc)
 
-        if self.config.dcp_config.comm_backend == "mailbox" and self.capture_failure is None:
+        if (
+            self.config.dcp_config.comm_backend == "mailbox"
+            and self.capture_failure is None
+        ):
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
 
             try:

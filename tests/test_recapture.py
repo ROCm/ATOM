@@ -297,7 +297,13 @@ class _World:
 
 
 def _runner(
-    model_runner, monkeypatch, *, enforce_eager=False, fail=None, not_ready=None, world=None
+    model_runner,
+    monkeypatch,
+    *,
+    enforce_eager=False,
+    fail=None,
+    not_ready=None,
+    world=None,
 ):
     """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. Without
     ``world`` it is the only rank: nobody to vote with."""
@@ -397,7 +403,9 @@ def test_a_peer_that_cannot_capture_refuses_this_rank_too(model_runner, monkeypa
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "refused" and "a peer rank" in report["error"]
-    assert runner.captures == 0 and runner.released == 0 and runner.graphs_failed is None
+    assert (
+        runner.captures == 0 and runner.released == 0 and runner.graphs_failed is None
+    )
 
 
 def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_again(
@@ -559,7 +567,9 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     recapture, warmed = _drafter(model_runner, world.group)
     drafter.Drafter.warmup_draft_graphs(recapture, _no_context, None)  # not raised
     assert warmed == [] and isinstance(recapture.runner.capture_failure, KeyError)
-    assert world.agree == [False], "told to the others before the warmup runs collectives"
+    assert world.agree == [
+        False
+    ], "told to the others before the warmup runs collectives"
 
 
 # -- the engine class ------------------------------------------------------------------
