@@ -1198,7 +1198,11 @@ class MooncakeConnector(KVConnectorBase):
             )
             if visible_env:
                 visible_list = [d for d in visible_env.split(",") if d != ""]
-                phys_idx = int(visible_list[visible_idx])
+                _ve = visible_list[visible_idx]
+                if _ve.startswith('GPU-'):
+                    phys_idx = [x for x in os.environ.get('ATOM_GPU_UUID_ORDER', '').split(',') if x].index(_ve)
+                else:
+                    phys_idx = int(_ve)
             else:
                 phys_idx = visible_idx
         ib_devices = _select_ib_devices(

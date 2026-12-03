@@ -63,7 +63,8 @@ def _physical_index(gpu_id: int) -> int:
     )
     if not visible:
         return gpu_id
-    vis = [int(x) for x in visible.split(",") if x.strip() != ""]
+    _ord = [x for x in os.environ.get('ATOM_GPU_UUID_ORDER', '').split(',') if x]
+    vis = [(_ord.index(x.strip()) if x.strip().startswith('GPU-') else int(x)) for x in visible.split(",") if x.strip() != ""]
     return vis[gpu_id] if gpu_id < len(vis) else gpu_id
 
 
