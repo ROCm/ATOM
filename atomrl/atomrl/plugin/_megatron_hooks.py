@@ -16,6 +16,18 @@ logger = logging.getLogger(__name__)
 _fp8_manager: Any | None = None
 
 
+def clear_fp8_manager() -> Any | None:
+    """Detach and return the process-local FP8 manager.
+
+    Call this only after the previous trainer/model lifecycle has ended.
+    """
+    global _fp8_manager
+
+    manager = _fp8_manager
+    _fp8_manager = None
+    return manager
+
+
 def megatron_init(args: Namespace) -> None:
     """Create the Lumen FP8 manager after Megatron distributed init."""
     global _fp8_manager
@@ -84,7 +96,6 @@ def model_provider(
         transformer_layer_spec = get_gpt_decoder_block_spec(config, **spec_kwargs)
     else:
         layer_kwargs = {
-            "num_experts": num_experts,
             "moe_grouped_gemm": getattr(args, "moe_grouped_gemm", False),
             "qk_layernorm": getattr(args, "qk_layernorm", False),
             "multi_latent_attention": getattr(args, "multi_latent_attention", False),

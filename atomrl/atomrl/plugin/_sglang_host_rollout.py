@@ -63,7 +63,11 @@ async def _score_samples(
 
     if getattr(args, "group_rm", False):
         for group in sample_groups:
-            await score(group)
+            pending = [
+                sample for sample in group if getattr(sample, "reward", None) is None
+            ]
+            if pending:
+                await score(pending)
         return
 
     pending = [
@@ -194,15 +198,24 @@ def _generate_eval(
                 "top_k": dataset_cfg.top_k,
                 "logprobs": 0,
             }
-            refs = [
-                manager.servers[index % len(manager.servers)].generate_group.remote(
-                    prompt=ids,
-                    num_generations=1,
-                    sampling_params=sampling_params.copy(),
-                )
-                for index, ids in enumerate(prompt_ids)
-            ]
-            outputs = ray.get(refs)
+            outputs = []
+            max_in_flight = max(
+                1,
+                len(manager.servers) * int(getattr(manager, "max_concurrency", 1)),
+            )
+            for offset in range(0, len(prompt_ids), max_in_flight):
+                batch_ids = prompt_ids[offset : offset + max_in_flight]
+                refs = [
+                    manager.servers[
+                        (offset + index) % len(manager.servers)
+                    ].generate_group.remote(
+                        prompt=ids,
+                        num_generations=1,
+                        sampling_params=sampling_params.copy(),
+                    )
+                    for index, ids in enumerate(batch_ids)
+                ]
+                outputs.extend(ray.get(refs))
             for sample, ids, grouped_output in zip(
                 samples, prompt_ids, outputs, strict=True
             ):

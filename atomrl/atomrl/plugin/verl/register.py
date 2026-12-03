@@ -28,6 +28,7 @@ _replica_registered = False
 _fsdp_engines_registered = False
 _megatron_engine_registered = False
 _WEIGHT_SHARD_MAX_BYTES = 1 << 30
+_packed_forward_warning_emitted = False
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +319,13 @@ def _make_engine_classes():
                 else:
                     plain[k] = v
 
+            global _packed_forward_warning_emitted
+            if plain.get("use_packed_forward") and not _packed_forward_warning_emitted:
+                logger.warning(
+                    "atomrl plugin disables verl packed forward because the "
+                    "adapter converts nested inputs to padded dense tensors"
+                )
+                _packed_forward_warning_emitted = True
             plain["use_packed_forward"] = False
 
             # Build meta dict for AtomRL engine
@@ -397,8 +405,6 @@ def _make_engine_classes():
                 return original_data[name]
 
             # Compute per-sequence actual lengths from original data
-            import sys
-
             require_original_field("prompts")
             require_original_field("responses")
             # Get total_nnz from original NestedTensor input_ids
@@ -425,29 +431,18 @@ def _make_engine_classes():
                     parts.append(padded[i, :slen])
                 result = torch.cat(parts, dim=0)
 
-                print(
-                    f"[FLATTEN] {key}: padded={val.shape} → flat={result.shape}, seq_lens={seq_lens.tolist()}, total_nnz={total_nnz}",
-                    file=sys.stderr,
-                    flush=True,
+                logger.debug(
+                    "flattened %s from padded=%s to flat=%s "
+                    "(seq_lens=%s, total_nnz=%d)",
+                    key,
+                    tuple(val.shape),
+                    tuple(result.shape),
+                    seq_lens.tolist(),
+                    total_nnz,
                 )
                 mo[key] = result
 
             return output
-
-        def _get_seq_lens(self, original_data):
-            """Get per-sequence actual token lengths from original TensorDict."""
-
-            input_ids = original_data.get("input_ids")
-            if (
-                input_ids is not None
-                and hasattr(input_ids, "is_nested")
-                and input_ids.is_nested
-            ):
-                return input_ids.offsets().diff()
-            am = original_data.get("attention_mask")
-            if am is not None:
-                return am.sum(dim=1)
-            return None
 
         @staticmethod
         def _pad_to_flat(tensor, seq_lens):
@@ -468,7 +463,7 @@ def _make_engine_classes():
                 parts.append(tensor[i, :slen])
             return torch.cat(parts, dim=0)
 
-        def _wrap_loss_function(self, loss_function, full_seq_lens):
+        def _wrap_loss_function(self, loss_function):
             """Wrap loss_function so ppo_loss sees flat [total_nnz] tensors."""
             import torch
 
@@ -568,17 +563,16 @@ def _make_engine_classes():
             return output
 
         def train_batch(self, data, *args, **kwargs):
-            seq_lens = self._get_seq_lens(data)
             plain = self._sanitize_verl_data(data)
             self._restore_standard_attention()
 
             # Wrap loss_function to flatten padded → flat for ppo_loss
             if args:
                 args = list(args)
-                args[0] = self._wrap_loss_function(args[0], seq_lens)
+                args[0] = self._wrap_loss_function(args[0])
             elif "loss_function" in kwargs:
                 kwargs["loss_function"] = self._wrap_loss_function(
-                    kwargs["loss_function"], seq_lens
+                    kwargs["loss_function"]
                 )
 
             output = self._inner.train_batch(plain, *args, **kwargs)

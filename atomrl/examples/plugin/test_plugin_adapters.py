@@ -194,13 +194,15 @@ def test_megatron_fp8_toggle_builds_the_config_consumed_by_the_hook(monkeypatch)
     hooks.megatron_init(args)
     with pytest.raises(RuntimeError, match="already initialized"):
         hooks.megatron_init(args)
+    assert hooks.clear_fp8_manager() is managers[0]
+    hooks.megatron_init(args)
 
-    assert len(created) == 1
+    assert len(created) == 2
     assert created[0].training.fp8 == "fp8"
     assert created[0].training.fp8_recipe == "blockwise"
 
     reset_models = []
-    managers[0].reset_fp8_state = reset_models.append
+    managers[-1].reset_fp8_state = reset_models.append
     model = object()
     hooks.reset_fp8_state(args, model)
     assert reset_models == [model]
@@ -274,7 +276,6 @@ def test_model_provider_preserves_megatron_architecture_options(monkeypatch):
     hooks.model_provider(pre_process=True, post_process=True)
 
     assert captured["spec"] == {
-        "num_experts": None,
         "moe_grouped_gemm": True,
         "qk_layernorm": True,
         "multi_latent_attention": False,
@@ -394,13 +395,14 @@ def test_lifecycle_only_overrides_context_when_both_bounds_are_known():
     assert bounded["max_model_len"] == 3072
 
 
-def test_slime_unlimited_concurrency_uses_atom_capacity():
+def test_slime_unlimited_concurrency_uses_atom_capacity(caplog):
     lifecycle = importlib.import_module("atomrl.plugin._lifecycle")
     kwargs = lifecycle.default_engine_kwargs(
         SimpleNamespace(sglang_server_concurrency=0, max_num_seqs=64),
         "slime",
     )
     assert kwargs["max_num_seqs"] == 64
+    assert "requires a finite capacity" in caplog.text
 
 
 def test_lifecycle_cleans_up_when_create_or_injection_fails(monkeypatch):
@@ -576,7 +578,9 @@ def test_eval_rollout_generates_and_scores_framework_samples(monkeypatch, framew
     processing = types.ModuleType(f"{framework}.utils.processing_utils")
     processing.load_tokenizer = lambda *args, **kwargs: SimpleNamespace()
     data_module = types.ModuleType(f"{framework}.utils.data")
-    data_module.Dataset = lambda **kwargs: SimpleNamespace(samples=[Sample()])
+    data_module.Dataset = lambda **kwargs: SimpleNamespace(
+        samples=[Sample(), Sample(), Sample()]
+    )
     reward_module = types.ModuleType(f"{framework}.rollout.rm_hub")
 
     async def batched_async_rm(_args, samples):
@@ -594,7 +598,13 @@ def test_eval_rollout_generates_and_scores_framework_samples(monkeypatch, framew
     monkeypatch.setitem(sys.modules, f"{framework}.utils.processing_utils", processing)
     monkeypatch.setitem(sys.modules, f"{framework}.rollout.rm_hub", reward_module)
     ray = types.ModuleType("ray")
-    ray.get = lambda refs: refs
+    ray_batch_sizes = []
+
+    def ray_get(refs):
+        ray_batch_sizes.append(len(refs))
+        return refs
+
+    ray.get = ray_get
     monkeypatch.setitem(sys.modules, "ray", ray)
 
     dataset_cfg = SimpleNamespace(
@@ -630,13 +640,14 @@ def test_eval_rollout_generates_and_scores_framework_samples(monkeypatch, framew
         evaluation=True,
     )
     assert isinstance(output, result_type)
-    assert output.data["math"]["rewards"] == [0.75]
-    assert output.data["math"]["truncated"] == [False]
+    assert output.data["math"]["rewards"] == [0.75, 0.75, 0.75]
+    assert output.data["math"]["truncated"] == [False, False, False]
     sample = output.data["math"]["samples"][0]
     assert sample.response == "answer"
     assert sample.metadata == {"split": "eval"}
     assert manager.wake_tags == ["weights", "kv_cache"]
     assert manager.slept
+    assert ray_batch_sizes == [1, 1, 1]
 
 
 @pytest.mark.parametrize("framework", ("vime", "miles", "slime"))
@@ -937,7 +948,7 @@ def test_group_reward_pipeline_scores_each_prompt_group(monkeypatch):
     reward_module.batched_async_rm = batched_async_rm
     monkeypatch.setitem(sys.modules, "miles.rollout.rm_hub", reward_module)
     groups = [
-        [SimpleNamespace(index=1, reward=None), SimpleNamespace(index=2, reward=None)],
+        [SimpleNamespace(index=1, reward=None), SimpleNamespace(index=2, reward=20.0)],
         [SimpleNamespace(index=3, reward=None)],
     ]
 
@@ -949,9 +960,9 @@ def test_group_reward_pipeline_scores_each_prompt_group(monkeypatch):
         )
     )
 
-    assert [len(call) for call in calls] == [2, 1]
+    assert [len(call) for call in calls] == [1, 1]
     assert [[sample.reward for sample in group] for group in groups] == [
-        [1.0, 2.0],
+        [1.0, 20.0],
         [3.0],
     ]
 

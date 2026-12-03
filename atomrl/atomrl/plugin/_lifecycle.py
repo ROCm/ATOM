@@ -29,6 +29,11 @@ def default_engine_kwargs(args: Any, framework: str) -> dict[str, Any]:
             tp = getattr(args, "tensor_model_parallel_size", 1)
         max_seqs = getattr(args, "sglang_server_concurrency", None)
         if max_seqs in (None, 0):
+            if max_seqs == 0:
+                logger.warning(
+                    "slime sglang_server_concurrency=0 means unlimited, but ATOM "
+                    "requires a finite capacity; using max_num_seqs or 256"
+                )
             # SGLang uses zero for unlimited concurrency. ATOM requires a
             # finite positive capacity, so preserve its configured capacity.
             max_seqs = getattr(args, "max_num_seqs", 256)
