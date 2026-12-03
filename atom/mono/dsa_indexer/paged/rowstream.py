@@ -500,6 +500,10 @@ def stage_row_stream(c, t, raw, max_chunks, kind="sel"):
                 _final(c, "sel", t, pos, ident, _selected_rows(c, t, ident))
             else:
                 _final(c, "blk", t, pos, ident)
+                # the final slots ``stage_sel_in_blocks`` reads the kept blocks
+                # from: a row of at most k blocks keeps them all, which the
+                # selection above never wrote there
+                fx.ptr_store(ident, idx + pos)
     gpu.barrier()
     if const_expr(kind == "sel"):
         _publish_all(c, "irdy", t)
