@@ -1160,9 +1160,10 @@ def layer_part(E, Ly, part):
                                   cnt3=lc + i64(AMIX_L1), done=lc + i64(ASINK), TR=TR))
 
     # (tapd) the previous layer's draft context tap (its output aRout, read before this layer's attention post rewrites it)
-    # on CTAs RCTA0 .. RCTA0 + 3 (router CTAs: idle from here to their router's gate rows), past its 160 owners' apflags
+    # on CTAs RCTA0 .. RCTA0 + ceil(TR * 160 / 256) - 1 (router CTAs: idle from here to their router's gate rows), past its 160 owners' apflags;
+    # one thread a (row, group of 32 hidden columns): TR = 6 -> 4 CTAs, TR = 12 -> 8 (the tap of rows past 5 was never written with 4)
     if fx.const_expr(not DRS):
-        if hx.unlikely(newA & ((ltab(fp, Lp, "lflags")() & fx.Int64(16)) != fx.Int64(0)) & (b >= FS.RCTA0) & (b < FS.RCTA0 + 4)):
+        if hx.unlikely(newA & ((ltab(fp, Lp, "lflags")() & fx.Int64(16)) != fx.Int64(0)) & (b >= FS.RCTA0) & (b < FS.RCTA0 + (TR * (D.HID // 32) + 255) // 256)):   # (c2f) tap CTAs: 256 threads a (row, group): TR=6 -> 4 CTAs, TR=12 -> 8
             tqp = hx.opaque_v(fx.thread_idx.x)
             tfl, ttg = flag(F_AP, Ly)   # (re-made here: apfl / aptg kept live past A cost SGPR spills)
             hx.wait_flags(tfl, FS.NOWN, ttg, tqp // 32, tqp % 32, 9)
