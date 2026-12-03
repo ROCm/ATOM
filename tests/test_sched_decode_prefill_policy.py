@@ -77,6 +77,33 @@ def test_duty_hold_schedules_decode_only(seq_factory):
     assert batch.total_seqs_num_prefill == 1
 
 
+def test_no_duty_hold_when_waiting_holds_no_local_prefill(seq_factory):
+    # A decode rank whose waiting queue holds only a request parked for its
+    # remote KV (nothing to prefill locally) is not held: the hold would only
+    # delay that request's admission once its KV lands.
+    sched = _sched(ATOM_SCHED_PREFILL_DUTY=0.5)
+    sched.running = deque([_decoding(seq_factory, [1, 2, 3, 4])])
+    parked = seq_factory(list(range(64)))
+    sched.add(parked)
+    parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    decoding = []
+    hold = sched._prefill_duty.hold
+
+    def record(now, is_decoding, oldest_wait_s=None):
+        decoding.append(is_decoding)
+        return hold(now, is_decoding, oldest_wait_s)
+
+    with mock.patch.object(sched._prefill_duty, "hold", side_effect=record):
+        sched.schedule()
+    assert decoding == [False]
+    # With a local prefill waiting, the same rank is asked as decoding.
+    sched.add(seq_factory(list(range(64))))
+    decoding.clear()
+    with mock.patch.object(sched._prefill_duty, "hold", side_effect=record):
+        sched.schedule()
+    assert decoding == [True]
+
+
 def test_idle_cap_applies_only_without_decodes(seq_factory):
     # ATOM_SCHED_IDLE_PREFILL_CAP is the idle twin.
     sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=256)

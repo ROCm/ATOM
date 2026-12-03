@@ -3007,13 +3007,17 @@ class Scheduler:
         # decode into an idle step, so they stay off for such a tick.
         group_prefill_tick = self._group_prefill_tick(decision)
         holds_on = not group_prefill_tick
-        # The finish / ITL-risk holds veto local prefill only: a waiting queue
-        # that holds no prefill tokens (a completed remote KV receive on a
+        # The duty / finish / ITL-risk holds veto local prefill only: a waiting
+        # queue that holds no prefill tokens (a completed remote KV receive on a
         # decode rank) gives them nothing to delay.
         local_prefill_waiting = (
             holds_on
             and delayer_allows
-            and (self._finish_hold is not None or self._itl_risk is not None)
+            and (
+                self._prefill_duty is not None
+                or self._finish_hold is not None
+                or self._itl_risk is not None
+            )
             and (self._partial_prefill_count > 0 or self._waiting_new_token_count() > 0)
         )
         if (
@@ -3022,7 +3026,8 @@ class Scheduler:
             and self._prefill_duty is not None
             and self._prefill_duty.hold(
                 time.perf_counter(),
-                len(self.running) > self._partial_prefill_count,
+                local_prefill_waiting
+                and len(self.running) > self._partial_prefill_count,
                 self._oldest_pending_prefill_s,
             )
         ):
