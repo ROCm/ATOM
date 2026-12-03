@@ -21,7 +21,10 @@ from atom.config import Config, QuantizationConfig
 from atom.distributed.indexer_cp import indexer_cp_enabled
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
-from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
+from atom.model_ops.attention_mha import (
+    MiniMaxM3DenseAttentionImpl,
+    SparseMHAPagedAttentionImpl,
+)
 from atom.model_ops.base_attention import (
     Attention,
     _flydsl_arch_supported,
@@ -442,6 +445,7 @@ class MiniMaxM3Attention(nn.Module):
             prefix=f"{prefix}.attn",
             per_token_fp8_out=effective_layer_quant(quant_config, f"{prefix}.o_proj")
             == (QuantType.per_Token, dtypes.fp8),
+            impl_cls=MiniMaxM3DenseAttentionImpl,
         )
 
     def forward(
@@ -747,7 +751,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         return hidden_states + residual
 
 
-@token_graph
+@token_graph(per_phase=True)
 @support_torch_compile
 class MiniMaxM3Model(nn.Module):
     def __init__(
