@@ -176,7 +176,8 @@ class ChunkedPrefill:
             # reader is not missing: queued behind the send pool or still
             # writing, it ends in `wait_handoff`, which a cancellation fails
             # after its pages were written. So the timeout runs only while no
-            # reader holds a claim; a reader's own write window bounds it.
+            # reader holds a claim. Once a send worker starts a reader, its
+            # write window bounds it; a claim still queued waits for the pool.
             if (
                 self.handoff is not None
                 and self.readers == 0
