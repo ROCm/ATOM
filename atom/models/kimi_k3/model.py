@@ -89,7 +89,7 @@ from atom.utils.region_graph import (
 
 
 @lru_cache(maxsize=32)
-def _log_kda_wave_bound(tp_size, max_seqs, num_heads, capacity):
+def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
     if capacity:
@@ -1333,8 +1333,15 @@ class KimiKDAAttention(nn.Module):
             and self.conv_kernel_size == 4
             and self.activation == "silu"
         )
+        # Static for the deployment, and final here: this runs on the first
+        # forward, after f_b_proj's online quantization.
+        plain_fb = (
+            self.f_b_proj.quant_type == QuantType.No and self.f_b_proj.bias is None
+        )
+        if supported and not plain_fb and self.tp_rank == 0:
+            _log_fused_kda_route(self.tp_size, 0, self.num_local_heads, 0)
         # One program per sequence/head; admit only batches that fit one wave.
-        num_cus = get_cu_num() if supported else 0
+        num_cus = get_cu_num() if supported and plain_fb else 0
         self._fused_kda_max_seqs = num_cus // self.num_local_heads
         self._fused_kda_pool = None
 
@@ -1354,9 +1361,7 @@ class KimiKDAAttention(nn.Module):
         hd = self.head_dim
         capacity = 0
         if (
-            self.f_b_proj.quant_type == QuantType.No
-            and self.f_b_proj.bias is None
-            and weight.dtype == torch.bfloat16
+            weight.dtype == torch.bfloat16
             and weight.shape == (self.local_proj_size, hd)
             and weight.is_contiguous()
             and conv.dtype == torch.bfloat16
@@ -1370,7 +1375,7 @@ class KimiKDAAttention(nn.Module):
             )
             capacity = min(8, window - 2, records.shape[2] // 2)
         if self.tp_rank == 0:
-            _log_kda_wave_bound(
+            _log_fused_kda_route(
                 self.tp_size,
                 self._fused_kda_max_seqs,
                 self.num_local_heads,
@@ -1519,9 +1524,10 @@ class KimiKDAAttention(nn.Module):
         if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
             if self._fused_kda_max_seqs is None:
                 self._init_fused_kda_decode()
-            num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
-            if num_seqs > self._fused_kda_max_seqs:
-                num_seqs = 0
+            if self._fused_kda_max_seqs > 0:
+                num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
+                if num_seqs > self._fused_kda_max_seqs:
+                    num_seqs = 0
         fused = (
             num_seqs > 0
             and fused_in.dtype == torch.bfloat16

@@ -187,6 +187,27 @@ def test_wave_fallback_skips_capacity_and_passes_flush_resources(
         assert call["flush_wait"] == c.cache.replay_flush_wait
 
 
+@pytest.mark.parametrize("static", ["quant", "bias"])
+def test_a_static_f_b_miss_never_reaches_the_pool_memo(modules, monkeypatch, static):
+    c = layer_case(modules, monkeypatch, verify=True)
+    if static == "quant":
+        c.attn.f_b_proj.quant_type = modules.kimi.QuantType.per_Token
+    else:
+        c.attn.f_b_proj.bias = torch.nn.Parameter(torch.zeros(256))
+    monkeypatch.setattr(
+        c.attn.f_b_proj, "forward", lambda x: F.linear(x, c.attn.f_b_proj.weight)
+    )
+
+    def no_capacity_check(cache):
+        pytest.fail("a static f_b_proj miss must skip pool qualification")
+
+    monkeypatch.setattr(c.attn, "_fused_kda_query_capacity", no_capacity_check)
+    for _ in range(2):
+        c.attn._forward_impl(c.hidden)
+    assert c.attn._fused_kda_max_seqs == 0
+    assert len(c.calls.split) == 2 and not c.calls.fused
+
+
 @pytest.mark.parametrize("verify", [False, True], ids=["decode", "verify"])
 @pytest.mark.parametrize("glm", [False, True], ids=["kimi", "glm"])
 def test_constructed_layer_routes_views_and_slots_to_real_api(
@@ -339,7 +360,7 @@ def test_route_is_logged_once_after_pool_qualification(
         monkeypatch.setattr(
             c.attn.f_b_proj, "forward", lambda x: F.linear(x, c.attn.f_b_proj.weight)
         )
-    report = modules.kimi._log_kda_wave_bound
+    report = modules.kimi._log_fused_kda_route
     report.cache_clear()
     try:
         with caplog.at_level("INFO", logger="atom"):
@@ -401,7 +422,7 @@ def test_static_checks_are_not_repeated_after_pool_qualification(modules, monkey
     monkeypatch.setattr(torch.Tensor, "stride", count_stride)
     monkeypatch.setattr(modules.kimi, "get_gfx_runtime", no_device_query)
     monkeypatch.setattr(modules.kimi, "get_cu_num", no_device_query)
-    monkeypatch.setattr(modules.kimi, "_log_kda_wave_bound", no_route_log)
+    monkeypatch.setattr(modules.kimi, "_log_fused_kda_route", no_route_log)
     c.attn._forward_impl(c.hidden)
     assert len(c.calls.fused) == 2
     # One validation remains at the public fused-kernel API boundary.
