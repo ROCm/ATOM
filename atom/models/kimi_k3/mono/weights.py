@@ -406,6 +406,14 @@ def _experts(moe, layer_id: int, dims: Dims):
         getattr(experts, "_mega_w1", None) is None,
         f"{name}: MegaMoE owns the experts and has released the raw planes",
     )
+    try:
+        from aiter.ops.flydsl.iod_locality import is_placed
+    except ImportError:
+        is_placed = None
+    _need(
+        is_placed is None or not (is_placed(w13) or is_placed(w2)),
+        f"{name}: aiter IOD-placed the expert planes, a layout K2 cannot read",
+    )
     inter = dims.inter
     want = {
         "w13": (EXPERTS * 2 * inter * LATENT // 2, w13),

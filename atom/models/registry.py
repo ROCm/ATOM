@@ -65,6 +65,15 @@ mono_decode_installers = {
         "atom.models.minimax_m3.mono.dispatch.install_mono_decode"
     ),
 }
+# Each architecture above whose mono decode reads the MoE expert planes as
+# the production prep shuffles them: its deployment check
+# (``config_refusal(atom_config)``, None where mono arms), so those weights stay
+# out of aiter's IOD placement exactly where mono may read them. An
+# architecture with an installer but no entry keeps them shuffled whenever
+# ``ATOM_MONO_ENABLE`` is on.
+mono_decode_refusals = {
+    "KimiK3ForConditionalGeneration": "atom.models.kimi_k3.mono.config.config_refusal",
+}
 # Speculative methods each architecture serves under pipeline_parallel_size > 1
 # (its drafts verified per stage, its drafter's aux taps relayed across stages).
 # Each one's drafter shares the target's embedding: the first stage builds it,
