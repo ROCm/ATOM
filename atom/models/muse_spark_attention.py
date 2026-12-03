@@ -13,7 +13,15 @@ from atom.model_ops.base_attention import cp_mha_gather_cache
 
 
 class MuseSparkPagedAttention(PagedAttentionImpl):
-    def __init__(self, *args, muse_q_scale: float, muse_norm_eps: float, **kwargs):
+    def __init__(
+        self,
+        *args,
+        muse_q_scale: float,
+        muse_norm_eps: float,
+        muse_reuse_v: bool = False,
+        muse_max_model_len: int = 1,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.muse_q_scale = muse_q_scale
         self.muse_norm_eps = muse_norm_eps
@@ -21,8 +29,21 @@ class MuseSparkPagedAttention(PagedAttentionImpl):
         # its already-rounded BF16 coefficients once: the separate HIP RoPE
         # accumulates the rotation in FP32, then writes BF16.
         rope = self.rotary_emb
-        if not hasattr(rope, "muse_cos_fp32"):
-            half = self.head_dim // 2
+        self.muse_reuse_v = muse_reuse_v
+        self.muse_max_model_len = muse_max_model_len
+        half = self.head_dim // 2
+        if rope is None:
+            self.register_buffer(
+                "identity_cos",
+                torch.ones(1, half, dtype=torch.float32, device="cuda"),
+                persistent=False,
+            )
+            self.register_buffer(
+                "identity_sin",
+                torch.zeros(1, half, dtype=torch.float32, device="cuda"),
+                persistent=False,
+            )
+        elif not hasattr(rope, "muse_cos_fp32"):
             rope.register_buffer(
                 "muse_cos_fp32", rope.cos_cache.view(-1, half).float(), persistent=False
             )
@@ -33,7 +54,9 @@ class MuseSparkPagedAttention(PagedAttentionImpl):
         self.register_buffer(
             "zero_gain",
             torch.zeros(
-                self.head_dim, dtype=torch.bfloat16, device=rope.cos_cache.device
+                self.head_dim,
+                dtype=torch.bfloat16,
+                device="cuda" if rope is None else rope.cos_cache.device,
             ),
             persistent=False,
         )
@@ -70,12 +93,22 @@ class MuseSparkPagedAttention(PagedAttentionImpl):
         # addresses its packed K/V lanes internally and honors the page stride.
         blocks, heads, _, page, _ = key.shape
         shape = (blocks, page, heads, self.head_dim)
-        q, k, v = fused_qkv_split_qk_norm_rope_cache(
+        if self.rotary_emb is None:
+            cos = self.identity_cos.expand(self.muse_max_model_len, -1)
+            sin = self.identity_sin.expand(self.muse_max_model_len, -1)
+        else:
+            cos, sin = self.rotary_emb.muse_cos_fp32, self.rotary_emb.muse_sin_fp32
+        qkv_options = {}
+        if self.muse_reuse_v:
+            rows = qkv.shape[0]
+            block_t = 4 if rows <= 64 else 32 if rows >= 16384 else None
+            qkv_options = {"block_t": block_t, "return_v": False}
+        q, k, cache_v = fused_qkv_split_qk_norm_rope_cache(
             qkv,
             self.zero_gain,
             self.zero_gain,
-            self.rotary_emb.muse_cos_fp32,
-            self.rotary_emb.muse_sin_fp32,
+            cos,
+            sin,
             position,
             key.view(shape),
             value.view(shape),
@@ -86,6 +119,15 @@ class MuseSparkPagedAttention(PagedAttentionImpl):
             eps=self.muse_norm_eps,
             q_scale=self.muse_q_scale,
             kv_cache_layout="SHUFFLE",
+            **qkv_options,
         )
         self._cache_format = "SHUFFLE"
-        return q, k, v, key, value, cache.k_scale, cache.v_scale
+        return (
+            q,
+            k,
+            v if self.muse_reuse_v else cache_v,
+            key,
+            value,
+            cache.k_scale,
+            cache.v_scale,
+        )
