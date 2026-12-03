@@ -213,7 +213,7 @@ def test_engine_teardown_always_flushes_traces(monkeypatch, engine_kind, failure
     core.kv_transfer_enabled = False
     core._is_rl_weights_offloaded = core._weight_sync_fenced = False
     core._generation_paused = False
-    core._sync_dp_state = lambda *a: (False, True, False, None)
+    core._sync_dp_state = lambda *a: (False, True, False)
     # Teardown is tested without a DP group; interval agreement has its own tests.
     core._validate_dp_sync_interval = lambda interval: interval
     monkeypatch.setattr(tracing, "shutdown", lambda: calls.append("trace"))

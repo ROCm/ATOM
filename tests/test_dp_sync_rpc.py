@@ -3,13 +3,14 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """``dp_sync`` utility commands: every DP engine runs one in the same round.
 
-A command that runs a collective across the DP engines (the wake: a barrier over the
-world, a graph recording over the model's collectives) deadlocks when each engine runs
-it whenever its own busy loop gets to it: peers are in the loop's DP state all-reduce.
-With ``dp_sync`` the engine holds the command back (`defer_to_dp_round`), the loop's
-own vote carries each rank's oldest sequence number (`_dp_round_head_vote`), and when
-every rank has the same one all of them run it in that round (`_settle_dp_round`,
-`_run_dp_round`). The loop wiring is tested in ``test_dp_sync_interval.py``.
+A command that runs a collective across the DP engines (a graph recording over the
+model's collectives) deadlocks when each engine runs it whenever its own busy loop gets to
+it: peers are in the loop's DP state all-reduce. With ``dp_sync`` the engine holds the
+command in its one slot (`EngineUtilityHandler.process_queue`), the loop's own vote
+carries ``(lacks, id, -id, expired)`` (`DPEngineCoreProc._sync_dp_state`), and when every
+rank holds the same command all of them run it in that round. `CoreManager` sends one
+such command at a time (``test_collective_rpc_dp.py``). The loop wiring is tested in
+``test_dp_sync_interval.py``.
 """
 
 import queue
@@ -20,42 +21,61 @@ import torch
 from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
-    from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
+    from atom.model_engine.engine_core import DPEngineCoreProc
 from atom.model_engine.engine_utility import EngineUtilityHandler
 
-NEUTRAL = (1, 0, -(1 << 62), 0)  # the vote of a rank that has no command
+NONE = (1, 0, 0, 0)  # the vote of a rank that holds no command
 
 
-def _args(seq, deadline=1e18):
+def _args(n, deadline=1e18):
     return {
         "dp_sync": True,
-        "dp_seq": seq,
-        "request_id": f"r{seq}",
+        "request_id": f"{n:x}".ljust(32, "0"),  # a uuid4 hex
         "deadline": deadline,
     }
 
 
+def _id(n):
+    """What the engines derive from the request id (`process_queue`)."""
+    return int(_args(n)["request_id"][:15], 16)
+
+
+def _has(n, expired=False):
+    return (0, _id(n), -_id(n), _id(n) if expired else 0)
+
+
 class _Rank:
-    """One DP engine around the real DP-round methods."""
+    """One DP engine: the real `process_queue` and `_sync_dp_state`."""
 
     def __init__(self):
         engine = DPEngineCoreProc.__new__(DPEngineCoreProc)
         engine.label = "dp0"
         engine._shutting_down = False
         engine.dp_group = object()
-        engine._dp_round_heap = []
-        engine._dp_round_expired = set()
+        engine._dp_slot = None
+        engine._dp_command_due = False
+        engine._dp_expired_id = 0
         engine._has_pending_utility = True
         engine.output_queue = queue.Queue()
         engine.scheduler = SimpleNamespace(has_running_decode=lambda: False)
         self.engine = engine
         self.ran = []
-        engine.utility_handler = SimpleNamespace(
-            run_deferred=lambda eng, cmd, args: self.ran.append((cmd, args["dp_seq"]))
+        self.handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
+        self.handler._execute_utility_command = lambda cmd, args: self.ran.append(
+            (cmd, args["request_id"])
         )
+        engine.utility_handler = self.handler
 
-    def numbers(self):
-        return sorted(seq for seq, _, _ in self.engine._dp_round_heap)
+    def receive(self, *commands):
+        pending = queue.Queue()
+        for command in commands:
+            pending.put_nowait(command)
+        self.engine._has_pending_utility = True
+        self.handler.process_queue(pending, self.engine)
+
+    def slot(self):
+        slot = self.engine._dp_slot
+        return slot and slot[0]
 
     def replies(self):
         out = []
@@ -64,158 +84,137 @@ class _Rank:
         return out
 
 
-def _vote(rank, monkeypatch, peers=(NEUTRAL,)):
+def _vote(rank, monkeypatch, peers=(NONE,)):
     """`_sync_dp_state` against peers that vote ``peers`` (a MAX over everyone)."""
+    sent = []
 
     def all_reduce(tensor, op=None, group=None):
-        for none, head, neg_head, expired in peers:
-            tensor[5] = max(int(tensor[5]), none)
+        sent.append(tensor.tolist())
+        for lacks, head, neg_head, expired in peers:
+            tensor[5] = max(int(tensor[5]), lacks)
             tensor[6] = max(int(tensor[6]), head)
             tensor[7] = max(int(tensor[7]), neg_head)
             tensor[8] = max(int(tensor[8]), expired)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    return rank.engine._sync_dp_state(False, False, False)
-
-
-def _has(seq):
-    return (0, seq, -seq, 0)
+    rank.engine._sync_dp_state(False, False, False)
+    return sent[0][5:], rank.engine._dp_command_due
 
 
 # ── what a rank does with the command ───────────────────────────────────────
 
 
-def test_a_lone_engine_has_no_group_to_wait_for():
-    engine = EngineCore.__new__(EngineCore)
-    assert engine.defer_to_dp_round("resume_memory", _args(1)) is False
-
-
-def test_a_dp_sync_command_of_any_kind_waits_and_a_plain_one_runs_at_once():
+def test_a_dp_sync_command_is_held_and_a_plain_one_runs_at_once():
     rank = _Rank()
-    handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
-    ran = []
-    handler._execute_utility_command = lambda cmd, args: ran.append(cmd)
-    pending = queue.Queue()
-    pending.put_nowait(("get_weight_sync_status", {}))
-    pending.put_nowait(("get_weight_sync_status", _args(1)))
 
-    handler.process_queue(pending, rank.engine)
+    rank.receive(("clear_kv_cache", {"request_id": "p"}), ("recapture", _args(1)))
 
-    assert ran == ["get_weight_sync_status"]
-    assert rank.numbers() == [1]
+    assert rank.ran == [("clear_kv_cache", "p")]
+    assert rank.slot() == _id(1)
 
 
-def test_a_deferred_command_runs_through_the_whole_command_path_not_deferred_again():
+def test_an_engine_without_a_dp_group_runs_a_dp_sync_command_at_once():
     rank = _Rank()
-    handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
-    seen = []
-    handler._execute_utility_command = lambda cmd, args: seen.append(
-        (cmd, args["dp_sync"])
-    )
-    rank.engine._has_pending_utility = False
-    rank.engine.defer_to_dp_round = lambda cmd, args: seen.append("deferred again")
+    rank.engine.dp_group = None
 
-    handler.run_deferred(rank.engine, "get_weight_sync_status", _args(1))
+    rank.receive(("recapture", _args(1)))
 
-    assert seen == [("get_weight_sync_status", False)]
-    assert (
-        rank.engine._has_pending_utility is False
-    ), "the flag of the real queue is kept"
+    assert rank.ran == [("recapture", _args(1)["request_id"])]
+    assert rank.slot() is None
 
 
-def test_the_oldest_number_is_first_whatever_order_they_arrive_in():
+def test_a_late_copy_of_a_command_the_group_expired_is_dropped():
     rank = _Rank()
-    for seq in (3, 1, 2):
-        rank.engine.defer_to_dp_round("resume_memory", _args(seq))
+    rank.engine._dp_expired_id = _id(1)
 
-    assert rank.engine._dp_round_head_vote() == (0, 1, -1, 0)
+    rank.receive(("recapture", _args(1)))
+
+    assert rank.slot() is None and rank.ran == [] and rank.replies() == []
+
+
+def test_a_new_command_takes_the_slot_of_one_its_caller_gave_up():
+    rank = _Rank()
+
+    rank.receive(("recapture", _args(1)), ("recapture", _args(2)))
+
+    assert rank.slot() == _id(2)
 
 
 # ── the vote ──────────────────────────────────────────────────────────────
 
 
-def test_a_rank_with_no_command_votes_neutral_and_never_runs_one(monkeypatch):
+def test_a_rank_with_no_command_votes_that_it_lacks_one_and_the_group_waits(monkeypatch):
     rank = _Rank()
 
-    assert rank.engine._dp_round_head_vote() == NEUTRAL
-    assert _vote(rank, monkeypatch, peers=(_has(1),))[3] is None
+    vote, due = _vote(rank, monkeypatch, peers=(_has(1),))
+
+    assert vote == [1, _id(1), 0, 0] and not due
 
 
-def test_the_command_runs_only_where_every_rank_has_the_same_one_first(monkeypatch):
+def test_the_command_runs_only_where_every_rank_holds_the_same_one(monkeypatch):
     rank = _Rank()
-    rank.engine.defer_to_dp_round("resume_memory", _args(2))
+    rank.receive(("recapture", _args(2)))
 
-    # a peer has none: wait
-    assert _vote(rank, monkeypatch, peers=(NEUTRAL, _has(2)))[3] is None
-    # a peer's oldest is 1, this rank's is 2: not the same command, wait
-    assert _vote(rank, monkeypatch, peers=(_has(1), _has(2)))[3] is None
-    assert rank.numbers() == [2], "nothing is lost while waiting"
-    # all name 2
-    assert _vote(rank, monkeypatch, peers=(_has(2), _has(2)))[3] == 2
-    rank.engine._run_dp_round(2)
-    assert rank.ran == [("resume_memory", 2)] and rank.numbers() == []
+    # a peer holds none: wait
+    assert _vote(rank, monkeypatch, peers=(NONE, _has(2)))[1] is False
+    # a peer holds another command: not the same, wait
+    assert _vote(rank, monkeypatch, peers=(_has(1), _has(2)))[1] is False
+    assert rank.slot() == _id(2), "nothing is lost while waiting"
+    # all hold it
+    vote, due = _vote(rank, monkeypatch, peers=(_has(2), _has(2)))
+    assert vote == [0, _id(2), -_id(2), 0] and due
 
 
 def test_a_command_expired_on_one_rank_is_failed_on_every_rank(monkeypatch):
     rank = _Rank()  # this rank's clock has not reached the deadline
     monkeypatch.setattr("time.time", lambda: 10.0)
-    rank.engine.defer_to_dp_round("resume_memory", _args(1, deadline=100.0))
+    rank.receive(("recapture", _args(1, deadline=100.0)))
 
     # a peer found it expired (its clock is ahead): nobody runs it
-    result = _vote(rank, monkeypatch, peers=((0, 1, -1, 1),))
+    _, due = _vote(rank, monkeypatch, peers=(_has(1, expired=True),))
 
-    assert result[3] is None
+    assert not due and rank.slot() is None and rank.ran == []
     ((reply),) = rank.replies()
-    assert reply["request_id"] == "r1" and "none of them ran it" in reply["error"]
-    assert rank.numbers() == [] and rank.ran == []
-    # its copy that arrives later is failed on arrival
-    late = _Rank()
-    late.engine._dp_round_expired.add(1)
-    late.engine.defer_to_dp_round("resume_memory", _args(1))
-    assert late.numbers() == [] and late.replies()[0]["request_id"] == "r1"
+    assert reply["request_id"] == _args(1)["request_id"] and "none of them ran it" in reply["error"]
+    assert rank.engine._dp_expired_id == _id(1), "its late copy is dropped"
 
 
 def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
     rank = _Rank()
-    rank.engine.defer_to_dp_round("resume_memory", _args(1, deadline=5.0))
+    rank.receive(("recapture", _args(1, deadline=5.0)))
     monkeypatch.setattr("time.time", lambda: 6.0)
 
-    assert rank.engine._dp_round_head_vote() == (0, 1, -1, 1)
     # alone in the vote it proposes, and the reduced value decides, here the same
-    assert _vote(rank, monkeypatch)[3] is None
+    vote, due = _vote(rank, monkeypatch)
+
+    assert vote[3] == _id(1) and not due
     assert rank.replies()
 
 
-def test_a_command_a_peer_expires_before_this_rank_has_the_older_one_waits_then_runs(
-    monkeypatch,
-):
-    # This rank has 1 and 2. A peer has not got 1 yet, so its oldest is 2, and 2 is past
-    # its deadline on that peer's clock: nothing runs this round (the heads differ), 2 is
-    # failed on this rank too, and once the peer has 1 the group runs it.
+def test_an_expiry_of_another_command_leaves_this_ranks_command_alone(monkeypatch):
+    # A peer still holds the previous command, past its deadline; this rank already
+    # holds the next one.
     rank = _Rank()
-    rank.engine.defer_to_dp_round("resume_memory", _args(1))
-    rank.engine.defer_to_dp_round("resume_memory", _args(2, deadline=5.0))
-    monkeypatch.setattr("time.time", lambda: 1.0)  # not expired on this rank
+    rank.receive(("recapture", _args(2)))
+    monkeypatch.setattr("time.time", lambda: 1.0)
 
-    peer_expired_2 = (0, 2, -2, 2)  # what a rank whose oldest is 2 sends
-    assert _vote(rank, monkeypatch, peers=(peer_expired_2,))[3] is None
-    assert [r["request_id"] for r in rank.replies()] == ["r2"]
-    assert rank.numbers() == [1], "1 is still waiting, 2 is gone"
+    _, due = _vote(rank, monkeypatch, peers=(_has(1, expired=True),))
 
-    assert _vote(rank, monkeypatch, peers=(_has(1),))[3] == 1
-    rank.engine._run_dp_round(1)
-    assert rank.ran == [("resume_memory", 1)] and rank.numbers() == []
+    assert not due and rank.slot() == _id(2) and rank.replies() == []
+    assert rank.engine._dp_expired_id == _id(1)
 
 
 def test_a_group_that_is_shutting_down_runs_nothing():
     rank = _Rank()
-    rank.engine.defer_to_dp_round("resume_memory", _args(1))
+    rank.receive(("recapture", _args(1)))
     rank.engine._shutting_down = True
+    rank.engine._dp_command_due = True
 
-    assert rank.engine._sync_dp_state(False, False, False) == (False, True, False, None)
+    assert rank.engine._sync_dp_state(False, False, False) == (False, True, False)
+    assert not rank.engine._dp_command_due
 
 
-# ── the group: same command, same round, same order ────────────────────────
+# ── the group: same command, same round ────────────────────────────────────
 
 
 class _Group:
@@ -239,32 +238,32 @@ class _Group:
         tensor.copy_(merged)
 
 
-def test_every_rank_runs_the_same_commands_in_the_same_rounds(monkeypatch):
+def test_every_rank_runs_each_command_in_the_same_round(monkeypatch):
     dp = _Group(2)
     monkeypatch.setattr(
         torch.distributed, "all_reduce", lambda t, op=None, group=None: dp.reduce(t)
     )
-    rounds = 10
-    # Arrival differs per rank, in number order on one and not on the other.
-    arrival = [{1: (1,), 4: (2,)}, {2: (2,), 6: (1,)}]
+    # One command after the other (the manager sends one at a time); a rank gets each
+    # at its own time.
+    arrival = [{1: 1, 7: 2}, {5: 1, 6: 2}]
     ranks = [_Rank(), _Rank()]
     log = [[], []]
     current = [0, 0]
 
     def drive(i):
         rank = ranks[i]
-        rank.engine.utility_handler = SimpleNamespace(
-            run_deferred=lambda eng, cmd, args: log[i].append(
-                (current[i], args["dp_seq"])
-            )
+        rank.handler._execute_utility_command = lambda cmd, args: log[i].append(
+            (current[i], args["request_id"])
         )
-        for tick in range(rounds):
+        for tick in range(12):
             current[i] = tick
-            for seq in arrival[i].get(tick, ()):
-                rank.engine.defer_to_dp_round("resume_memory", _args(seq))
-            *_, dp_round = rank.engine._sync_dp_state(False, False, False)
-            if dp_round is not None:
-                rank.engine._run_dp_round(dp_round)
+            if tick in arrival[i]:
+                rank.receive(("recapture", _args(arrival[i][tick])))
+            rank.engine._sync_dp_state(False, False, False)
+            if rank.engine._dp_command_due:
+                _, cmd, args = rank.engine._dp_slot
+                rank.engine._dp_slot = None
+                rank.handler._execute_utility_command(cmd, args)
 
     threads = [threading.Thread(target=drive, args=(i,)) for i in range(2)]
     for thread in threads:
@@ -274,5 +273,5 @@ def test_every_rank_runs_the_same_commands_in_the_same_rounds(monkeypatch):
     assert not any(thread.is_alive() for thread in threads)
 
     assert log[0] == log[1]
-    assert [seq for _, seq in log[0]] == [1, 2]
-    assert log[0][0][0] >= 6, "1 waits for rank 1's copy"
+    assert [rid for _, rid in log[0]] == [_args(1)["request_id"], _args(2)["request_id"]]
+    assert log[0][0][0] >= 5, "1 waits for rank 1's copy"
