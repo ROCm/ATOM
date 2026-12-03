@@ -3764,6 +3764,10 @@ class FusedMoE(torch.nn.Module):
     fused_route: (
         Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor] | None] | None
     ) = None
+    # A shared expert the routed call also computes, its output then routed +
+    # shared (MegaMoE's shared_in, `attach_mega_shared_expert`); the model's
+    # forward then neither runs it nor adds a shared output.
+    _shared_in_expert: torch.nn.Module | None = None
 
     def __init__(
         self,
@@ -5703,6 +5707,16 @@ class FusedMoE(torch.nn.Module):
             self.layer_name,
         )
 
+    def combine_output_is_reduced(self) -> bool:
+        """Whether the routed combine's output is reduced further (an
+        all-reduce of the results, the PCP merge, or the DP-logical split),
+        which would count a shared-expert output added into it more than
+        once."""
+        parallel = self.moe_parallel_config
+        return bool(
+            self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1
+        )
+
     def combine_accepts_shared(self, rows: int) -> bool:
         """Whether this layer's routed combine adds a shared-expert output
         (`forward_maybe_comm_fused`'s ``shared_ready``) on a `rows`-row step:
@@ -5715,8 +5729,7 @@ class FusedMoE(torch.nn.Module):
             return False
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(rows):
             return False
-        parallel = self.moe_parallel_config
-        if self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1:
+        if self.combine_output_is_reduced():
             return False
         if not isinstance(self.quant_method, Mxfp4MoEMethod):
             return False
