@@ -397,3 +397,31 @@ def test_dense_head_stays_on_the_host() -> None:
     )
     assert tensors["rollout_topk_ids"].device.type == "cpu"
     assert tensors["rollout_topk_logprobs"].device.type == "cpu"
+
+
+@pytest.mark.parametrize("sc", [False, True])
+def test_controller_batch_carries_the_head_only_with_score_centering(sc) -> None:
+    """The Ray controller builds its training batch here; with score centering on,
+    the head must leave the ragged payload and ride in the batch as tensors."""
+    t = _trainer(sc, k=3)
+    seq_mask = torch.ones(1, 6, dtype=torch.long)
+    response_mask = torch.zeros(1, 5)
+    response_mask[0, 1:4] = 1
+    ragged = {"rollout_topk": [_good_head(3, 3, 0)]}
+
+    tensors = t._rollout_batch_tensors(
+        sequences=torch.ones(1, 6, dtype=torch.long),
+        seq_mask=seq_mask,
+        prompt_lengths=[2],
+        response_mask=response_mask,
+        old_log_probs=torch.zeros(1, 5),
+        ref_log_probs=None,
+        rewards=torch.zeros(1),
+        rollout_lp=torch.zeros(1, 5),
+        rollout_ragged=ragged,
+    )
+
+    assert "rollout_log_probs" in tensors
+    assert ("rollout_topk_ids" in tensors) == sc
+    assert ("rollout_topk_logprobs" in tensors) == sc
+    assert "rollout_topk" not in ragged  # never shipped twice

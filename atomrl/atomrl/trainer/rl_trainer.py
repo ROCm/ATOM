@@ -1086,6 +1086,36 @@ class RLTrainer:
                 sp["topk_logprobs"] = int(sc.top_k)
         return sp
 
+    def _rollout_batch_tensors(
+        self,
+        *,
+        sequences: torch.Tensor,
+        seq_mask: torch.Tensor,
+        prompt_lengths: list[int],
+        response_mask: torch.Tensor,
+        old_log_probs: torch.Tensor,
+        ref_log_probs: torch.Tensor | None,
+        rewards: torch.Tensor,
+        rollout_lp: torch.Tensor | None,
+        rollout_ragged: dict[str, list[Any]],
+    ) -> dict[str, torch.Tensor]:
+        """The Ray controller's training-batch tensors, including the sampler head
+        that score centering needs (taken out of ``rollout_ragged``)."""
+        tensors = {
+            "input_ids": sequences,
+            "attention_mask": seq_mask,
+            "old_log_probs": old_log_probs,
+            "ref_log_probs": ref_log_probs,
+            "rewards": rewards,
+            "response_mask": response_mask,
+        }
+        if rollout_lp is not None:
+            tensors["rollout_log_probs"] = rollout_lp
+        self._attach_score_centering_head(
+            tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
+        )
+        return tensors
+
     def _attach_score_centering_head(
         self,
         tensors: dict[str, torch.Tensor],
@@ -5313,18 +5343,16 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
-            tensors = {
-                "input_ids": sequences,
-                "attention_mask": seq_mask,
-                "old_log_probs": old_log_probs,
-                "ref_log_probs": ref_log_probs,
-                "rewards": rewards,
-                "response_mask": response_mask,
-            }
-            if rollout_lp is not None:
-                tensors["rollout_log_probs"] = rollout_lp
-            self._attach_score_centering_head(
-                tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
+            tensors = self._rollout_batch_tensors(
+                sequences=sequences,
+                seq_mask=seq_mask,
+                prompt_lengths=prompt_lengths,
+                response_mask=response_mask,
+                old_log_probs=old_log_probs,
+                ref_log_probs=ref_log_probs,
+                rewards=rewards,
+                rollout_lp=rollout_lp,
+                rollout_ragged=rollout_ragged,
             )
             batch = DataProto(
                 tensors=tensors,
