@@ -18,7 +18,10 @@ GLM5 = gpu_stack_import("atom.models.glm5_next")
 from atom.model_ops.attentions.aiter_mla import decode_row_ends
 from atom.model_ops.glm5_next import indexer as KPOOL_INDEXER
 from atom.model_ops.glm5_next import speculative as SPEC
-from atom.model_ops.glm5_next.geometry import pool_plane_width
+from atom.model_ops.glm5_next.geometry import (
+    pool_plane_width,
+    speculative_kpool_history_size,
+)
 from atom.model_ops.indexer import fp8_rows
 from atom.model_ops.indexer import score as shared
 
@@ -502,3 +505,66 @@ def test_decode_tail_stash_addresses_history_ring_rows():
 
     assert tail[9, 0, :, 0].cpu().tolist() == [0, 0, 0, 0, 4, 5, 6, 7]
     assert tail[9, 1, :, 0].cpu().tolist() == [0, 0, 0, 0, 14, 15, 16, 17]
+
+
+@pytest.mark.parametrize(
+    ("proposals", "rows"),
+    [(1, 8), (3, 16), (7, 32)],
+)
+def test_dflash_widths_size_the_kpool_rejection_history(proposals, rows):
+    assert speculative_kpool_history_size(4, proposals) == rows
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="exercises Triton history")
+@pytest.mark.parametrize("accepted_drafts", range(8))
+def test_dflash_rejection_relocation_and_next_step_overwrite_future_history(
+    accepted_drafts,
+):
+    """Rejected rows may remain, but the next verify overwrites before reading.
+
+    Moving from slot 0 to 1 and then 1 to 2 also pins relocation: committed
+    history follows the request rather than whichever request owned the output
+    slot before it.
+    """
+    device = torch.device("cuda")
+    history = torch.full(
+        (3, 2, 32, 128),
+        -1,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    cu = torch.tensor([0, 8], dtype=torch.int32, device=device)
+    first_positions = torch.arange(100, 108, dtype=torch.int64, device=device)
+    first_keys = first_positions[:, None].expand(-1, 128).to(torch.bfloat16)
+    first_gates = (first_keys + 1000).contiguous()
+    SPEC.update_speculative_kpool_history(
+        history,
+        first_keys,
+        first_gates,
+        first_positions,
+        cu,
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+    )
+
+    next_start = 101 + accepted_drafts
+    next_positions = torch.arange(
+        next_start, next_start + 8, dtype=torch.int64, device=device
+    )
+    next_keys = (next_positions[:, None] + 2000).expand(-1, 128).to(torch.bfloat16)
+    next_gates = (next_keys + 1000).contiguous()
+    SPEC.update_speculative_kpool_history(
+        history,
+        next_keys,
+        next_gates,
+        next_positions,
+        cu,
+        torch.tensor([1], dtype=torch.int32, device=device),
+        torch.tensor([2], dtype=torch.int32, device=device),
+    )
+
+    for row, position in enumerate(next_positions.tolist()):
+        assert history[2, 0, position % 32, 0].item() == next_keys[row, 0].item()
+        assert history[2, 1, position % 32, 0].item() == next_gates[row, 0].item()
+    if next_start > 100:
+        assert history[2, 0, 100 % 32, 0].item() == 100

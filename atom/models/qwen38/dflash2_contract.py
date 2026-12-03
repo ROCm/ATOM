@@ -152,6 +152,9 @@ DFLASH2_PROFILES = (
         target_layer_ids=(5, 14, 24, 33, 42),
         mask_token_id=154856,
         tap_adapter_id="glm53_flash_post_layer",
+        validated_tensor_parallel_sizes=(4,),
+        allow_expert_parallel=False,
+        allow_decode_context_parallel=False,
     ),
     DFlash2Profile(
         profile_id="glm53",
@@ -389,6 +392,8 @@ def validate_dflash2_admission(
     tensor_parallel_size: int | None = None,
     enable_expert_parallel: bool | None = None,
     decode_context_parallel_size: int | None = None,
+    enable_tbo: bool = False,
+    kv_transfer_config: object | None = None,
     draft_uses_mrope: bool = False,
     draft_is_multimodal: bool = False,
     mono_enabled: bool = False,
@@ -423,6 +428,16 @@ def validate_dflash2_admission(
     if enable_mixed_prefill_decode:
         raise ValueError(
             "DFlash2 does not support mixed prefill/decode with lossless q staging."
+        )
+    if enable_tbo:
+        raise ValueError(
+            "DFlash2 does not support TBO until target and draft state "
+            "settlement is covered across micro-batches."
+        )
+    if kv_transfer_config:
+        raise ValueError(
+            "DFlash2 does not support KV transfer/offload until target KDA, "
+            "MLA, index-cache, tail, and draft-pool restoration are covered."
         )
     if (
         tensor_parallel_size is not None

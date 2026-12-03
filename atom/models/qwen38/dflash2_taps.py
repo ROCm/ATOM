@@ -51,3 +51,31 @@ def minimax_m31_target_post_layer_hidden(output, block: nn.Module) -> torch.Tens
             f"{getattr(hidden, 'shape', None)}"
         )
     return hidden
+
+
+def glm53_flash_target_post_layer_hidden(output, block: nn.Module) -> torch.Tensor:
+    """Contract GLM-5.3-Flash's completed mHC residual to one H4096 stream.
+
+    Decoder boundaries carry ``[tokens, hc_mult, hidden]``. The public DFlash2
+    checkpoint was trained on the HyperHead representation: the unweighted
+    stream mean, before the target's final RMSNorm. Attention kind is
+    irrelevant because both KDA and MLA layers return this same completed
+    post-FFN boundary.
+    """
+    hc_mult = int(getattr(block, "hc_mult", 0) or 0)
+    if hc_mult == 0:
+        hc = getattr(block, "hc", None)
+        hc_mult = int(getattr(hc, "hc_mult", 0) or 0)
+    if (
+        not isinstance(output, torch.Tensor)
+        or output.ndim != 3
+        or hc_mult != 4
+        or output.shape[-2] != hc_mult
+        or output.shape[-1] != 4096
+    ):
+        raise TypeError(
+            "GLM-5.3-Flash DFlash2 target layer must return the completed "
+            f"mHC residual [T,4,H], got {type(output).__name__} with shape "
+            f"{getattr(output, 'shape', None)} and hc_mult={hc_mult}"
+        )
+    return output.mean(dim=-2)

@@ -586,6 +586,13 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             decode_context_parallel_size=getattr(
                 parallel_config, "decode_context_parallel_size", 1
             ),
+            enable_mixed_prefill_decode=getattr(
+                getattr(vllm_config, "scheduler_config", None),
+                "enable_mixed_prefill_decode",
+                False,
+            ),
+            enable_tbo=getattr(parallel_config, "enable_dbo", False),
+            kv_transfer_config=getattr(vllm_config, "kv_transfer_config", None),
             draft_uses_mrope=draft_uses_mrope,
             draft_is_multimodal=(
                 getattr(draft_model_config, "multimodal_config", None) is not None
@@ -595,6 +602,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
         if geometry.profile.tap_adapter_id not in {
             "qwen38_post_layer",
             "minimax_m31_post_layer",
+            "glm53_flash_post_layer",
         }:
             raise NotImplementedError(
                 f"DFlash2 profile {geometry.profile.profile_id!r} passed exact "

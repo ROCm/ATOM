@@ -36,6 +36,7 @@ from atom.models.qwen38.dflash2_selector import (
     selector_edge_scores,
 )
 from atom.models.qwen38.dflash2_taps import (
+    glm53_flash_target_post_layer_hidden,
     minimax_m31_target_post_layer_hidden,
     qwen38_target_post_layer_hidden,
 )
@@ -49,6 +50,7 @@ _TARGET_LAYER_IDS = dflash2_contract.TARGET_LAYER_IDS
 _TAP_ADAPTERS = {
     "qwen38_post_layer": qwen38_target_post_layer_hidden,
     "minimax_m31_post_layer": minimax_m31_target_post_layer_hidden,
+    "glm53_flash_post_layer": glm53_flash_target_post_layer_hidden,
 }
 
 
@@ -618,6 +620,11 @@ class DFlash2Model(DSparkDraftModel):
                 "DFlash2 target_layer_ids must be "
                 f"{self.profile.target_layer_ids}, got {ids}"
             )
+        if int(hidden_size) != self.profile.hidden_size:
+            raise ValueError(
+                f"DFlash2 profile {self.profile.profile_id!r} requires target "
+                f"hidden size {self.profile.hidden_size}, got {hidden_size}"
+            )
         if len(target_layers) != self.profile.num_target_layers:
             raise ValueError(
                 f"DFlash2 profile {self.profile.profile_id!r} requires a "
@@ -633,10 +640,15 @@ class DFlash2Model(DSparkDraftModel):
                         "MiniMaxM3DecoderLayer.aux_hidden_state"
                     )
                 continue
-            observed = getattr(layer, "layer_idx", None)
+            layer_index_attr = (
+                "layer_num"
+                if self.profile.tap_adapter_id == "glm53_flash_post_layer"
+                else "layer_idx"
+            )
+            observed = getattr(layer, layer_index_attr, None)
             if observed != layer_id:
                 raise ValueError(
-                    f"DFlash2 target stack layer {layer_id} has layer_idx "
+                    f"DFlash2 target stack layer {layer_id} has {layer_index_attr} "
                     f"{observed!r}, expected {layer_id}"
                 )
         return AuxCaptureSpec(ids, hidden_size, self._tap_adapter)
