@@ -712,10 +712,13 @@ def test_unimplemented_target_tap_adapters_fail_explicitly(profile_id):
 
 
 def test_native_registry_uses_generic_model_with_qwen_alias():
-    mod = _dflash2()
-    from atom.spec_decode.drafter import support_draft_model_arch_dict
+    with atom_under_stubs() as load:
+        mod = load("atom.models.qwen38.dflash2")
+        drafter = load("atom.spec_decode.drafter")
 
-    assert support_draft_model_arch_dict["DFlash2DraftModel"].endswith(".DFlash2Model")
+    assert drafter.support_draft_model_arch_dict["DFlash2DraftModel"].endswith(
+        ".DFlash2Model"
+    )
     assert issubclass(mod.Qwen38DFlash2, mod.DFlash2Model)
 
 
