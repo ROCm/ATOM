@@ -175,21 +175,25 @@ def _wanted() -> bool:
     PCP group (PCP or Ulysses SP; the MoE chain would skip FusedMoE's PCP gather
     and reduce). Not under the plugins: vLLM sets no ATOM forward context for M3,
     so SP would never run and the o_proj copy would only take memory, and under
-    SGLang SP would run on an untested path."""
+    SGLang SP would run on an untested path. Not at ``--level 1``: the whole model
+    runs under ``torch.compile(fullgraph=True)`` there, and SP's collectives call
+    ``data_ptr()`` (as mono and Ulysses SP refuse it)."""
     from aiter.dist.parallel_state import (
         get_pp_group,
         get_prefill_context_model_parallel_world_size,
     )
 
-    from atom.config import get_current_atom_config, is_plugin_mode
+    from atom.config import CompilationLevel, get_current_atom_config, is_plugin_mode
 
+    config = get_current_atom_config()
     return (
         envs.ATOM_M3_SP_PREFILL
         and not is_plugin_mode()
         and _tp().world_size > 1
         and get_pp_group().world_size == 1
         and get_prefill_context_model_parallel_world_size() == 1
-        and get_current_atom_config().parallel_config.data_parallel_size == 1
+        and config.parallel_config.data_parallel_size == 1
+        and config.compilation_config.level != CompilationLevel.DYNAMO_AS_IS
     )
 
 
@@ -241,7 +245,8 @@ def attach_sp(model: nn.Module, quant_config) -> None:
     if envs.ATOM_M3_SP_PREFILL and not model.sp_state.supported:
         logger.info(
             "MiniMax-M3 sequence-parallel prefill off: it needs ATOM's own engine "
-            "(not a vLLM / SGLang plugin), pure TP (TP > 1, no PP / DP / PCP) and "
+            "(not a vLLM / SGLang plugin), pure TP (TP > 1, no PP / DP / PCP), a "
+            "compilation level other than 1 and "
             "native MXFP8 attention and dense-MLP linears"
         )
     if not model.sp_state.supported:
@@ -413,6 +418,9 @@ def _flydsl_moe_ok(moe) -> bool:
         why = "expert bias"
     elif experts.ep_size != 1:
         why = "expert parallel"
+    elif experts.balance_router_logits is not None:
+        # `_route` reads the gate; FusedMoE swaps in this balanced table
+        why = "fake EPLB's balanced routing"
     elif experts.swiglu_limit != SWIGLU_LIMIT:
         why = f"swiglu limit {experts.swiglu_limit}"
     elif shared is not None and not _native_mxfp8(shared.gate_up_proj):

@@ -89,23 +89,29 @@ def test_sp_support_is_known_from_the_linears_before_the_weights_load(sp):
 
 
 @pytest.mark.parametrize(
-    "env, framework, tp, pp, pcp, dp, wanted",
+    "env, framework, tp, pp, pcp, dp, level, wanted",
     [
-        (True, "atom", 4, 1, 1, 1, True),
-        (False, "atom", 4, 1, 1, 1, False),
-        (True, "vllm", 4, 1, 1, 1, False),
-        (True, "sglang", 4, 1, 1, 1, False),
-        (True, "atom", 1, 1, 1, 1, False),
-        (True, "atom", 4, 2, 1, 1, False),
-        (True, "atom", 4, 1, 2, 1, False),
-        (True, "atom", 4, 1, 1, 2, False),
+        (True, "atom", 4, 1, 1, 1, 3, True),
+        (False, "atom", 4, 1, 1, 1, 3, False),
+        (True, "vllm", 4, 1, 1, 1, 3, False),
+        (True, "sglang", 4, 1, 1, 1, 3, False),
+        (True, "atom", 1, 1, 1, 1, 3, False),
+        (True, "atom", 4, 2, 1, 1, 3, False),
+        (True, "atom", 4, 1, 2, 1, 3, False),
+        (True, "atom", 4, 1, 1, 2, 3, False),
+        (True, "atom", 4, 1, 1, 1, 0, True),
+        # --level 1: the model runs under torch.compile(fullgraph=True)
+        (True, "atom", 4, 1, 1, 1, 1, False),
     ],
 )
 def test_sp_only_under_pure_tp_in_atoms_engine(
-    load, sp, monkeypatch, env, framework, tp, pp, pcp, dp, wanted
+    load, sp, monkeypatch, env, framework, tp, pp, pcp, dp, level, wanted
 ):
     """PCP here is AITER's PCP group, which Ulysses SP runs over too."""
-    cfg = NS(parallel_config=NS(data_parallel_size=dp))
+    cfg = NS(
+        parallel_config=NS(data_parallel_size=dp),
+        compilation_config=NS(level=level),
+    )
     parallel_state = load("aiter.dist.parallel_state")
     monkeypatch.setattr(load("atom.plugin.prepare"), "_CURRENT_FRAMEWORK", framework)
     monkeypatch.setattr(sp.envs, "ATOM_M3_SP_PREFILL", env, raising=False)
@@ -273,6 +279,7 @@ def fake_moe(mxfp4_method):
             w2_bias=None,
             ep_size=1,
             swiglu_limit=7.0,
+            balance_router_logits=None,
             w13_weight=torch.empty((8, 1536, 1024), dtype=torch.uint8),
             w2_weight=torch.empty((8, 2048, 384), dtype=torch.uint8),
         )
@@ -325,6 +332,7 @@ def _set(path, value):
         _set("experts.quant_method", NS(quant_type=QuantType.per_1x32)),
         _set("experts.w13_bias", torch.zeros(1)),
         _set("experts.ep_size", 2),
+        _set("experts.balance_router_logits", torch.zeros(1)),
         _set("experts.swiglu_limit", None),
         _set("fuse_shared_experts", True),
         _set("experts.w13_weight", torch.empty((9, 1536, 1024), dtype=torch.uint8)),
@@ -338,6 +346,7 @@ def _set(path, value):
         "not-mxfp4-method",
         "bias",
         "expert-parallel",
+        "fake-eplb",
         "swiglu-limit",
         "fused-shared-expert",
         "expert-count",
