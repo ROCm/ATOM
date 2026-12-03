@@ -185,6 +185,17 @@ class RLHFModelRunner(
 
     _extract_mode: bool = False
 
+    def _capture_layer_hidden_state(self, layer, output) -> torch.Tensor:
+        """The post-layer residual stream a hook captures from ``output``."""
+        if isinstance(output, tuple) and len(output) >= 2:
+            hidden_states, residual = output[0], output[1]
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[0]
+            if residual is not None:
+                hidden_states = hidden_states + residual
+            return hidden_states
+        return output
+
     def _model_forward_accepts_capture_arg(self) -> bool:
         signature = inspect.signature(self.model.forward)
         for param in signature.parameters.values():
@@ -246,21 +257,13 @@ class RLHFModelRunner(
         self._hidden_state_hook_handles = []
 
         def make_hook(layer_idx: int):
-            def hook(_module, _inputs, output):
+            def hook(module, _inputs, output):
                 if not getattr(self, "_hook_capture_enabled", False):
                     return
                 if layer_idx not in self._aux_layer_ids:
                     return
 
-                if isinstance(output, tuple) and len(output) >= 2:
-                    hidden_states, residual = output[0], output[1]
-                    if isinstance(hidden_states, tuple):
-                        hidden_states = hidden_states[0]
-                    if residual is not None:
-                        hidden_states = hidden_states + residual
-                else:
-                    hidden_states = output
-
+                hidden_states = self._capture_layer_hidden_state(module, output)
                 self._hook_captured_hidden_states[layer_idx] = hidden_states.detach()
 
             return hook
@@ -276,6 +279,23 @@ class RLHFModelRunner(
             self._hidden_state_hook_handles.append(handle)
 
         return bool(self._hidden_state_hook_handles)
+
+    def _build_hidden_state_store(self, mooncake_config: dict):
+        """The store `_store_hidden_states` writes captured hidden states to.
+
+        The default is TorchSpec's Mooncake store. A runner subclass overrides
+        this to write through its own transfer implementation; the returned
+        object only needs the ``put(key=, hidden_states=, input_ids=,
+        last_hidden_states=)`` that `_store_hidden_states` calls.
+
+        Args:
+            mooncake_config: Dict with Mooncake connection parameters, as
+                passed to `configure_hidden_states`.
+        """
+        from torchspec.config.mooncake_config import MooncakeConfig
+        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
+
+        return EagleMooncakeStore(MooncakeConfig(**mooncake_config))
 
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Enable hidden states extraction for TorchSpec.
@@ -297,12 +317,8 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
-        from torchspec.config.mooncake_config import MooncakeConfig
-        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
-
         self._aux_layer_ids = set(aux_layer_ids)
-        mc_cfg = MooncakeConfig(**mooncake_config)
-        self._mooncake_store = EagleMooncakeStore(mc_cfg)
+        self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
         self._captured_hidden_states: dict[int, torch.Tensor] | None = None
         self._captured_last_hidden_states: torch.Tensor | None = None

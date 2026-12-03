@@ -3,8 +3,8 @@
 AtomRL and Lumen are distributed under the repository's MIT license. That
 license does not relicense incorporated or vendored sources: each source keeps
 the upstream license and attribution shown below. The Apache-2.0 text shipped
-with this repository is `atom/mesh/LICENSE`; the DeepSeek MIT terms are
-reproduced in the upstream `LICENSE` linked below.
+with this repository is `atom/mesh/LICENSE`; the DeepSeek and TorchSpec MIT
+terms are reproduced in the upstream `LICENSE` files linked below.
 
 ## verl-derived sources
 
@@ -45,3 +45,14 @@ interface; the file is not relicensed as MIT.
   <https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/inference/kernel.py>
   (MIT; copyright DeepSeek 2023):
   - `atomrl/atomrl/lumen/kernels/dsv4/quant/act_quant.py`
+
+## TorchSpec-derived sources
+
+- TorchSpec source: <https://github.com/lightseekorg/TorchSpec>
+  (MIT; copyright 2026 LightSeek Foundation; terms at
+  <https://github.com/lightseekorg/TorchSpec/blob/main/LICENSE>):
+  - `atomrl/atomrl/models/dspark.py`
+  - `atomrl/atomrl/data/kimi_k3_parser.py`
+
+These files keep the upstream copyright line in their header, next to a link
+to the upstream license.

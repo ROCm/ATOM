@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Kimi K3 DSpark draft distillation, bf16 -- five-step smoke test.
+#
+# Five optimizer steps exercise every teacher replica, the prefill-only actor
+# call, Mooncake TCP, the per-rank key sharding on the draft node and eval
+# through a remote teacher. Everything that decides the token cache key and
+# the teacher's memory is the same as in train_from_scratch.yaml, so this run
+# warms the cache the real run reads and meets the same memory limits. Only
+# the run length differs; the comments on the shared settings are in that
+# file.
+#
+# Usage:
+#   CONFIG_NAME=smoke_test.yaml bash scripts/launch_multinode.sh
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1
+
+policy:
+  model_name: ${oc.env:MODEL_PATH}
+  training_backend: fsdp2
+  generation_backend: hf
+  max_total_sequence_length: 32768
+  train_global_batch_size: 128
+  train_micro_batch_size: 1
+  learning_rate: 5.0e-5
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  min_lr: 2.0e-6
+  warmup_ratio: 0.04
+  lr_decay_style: cosine
+
+algorithm:
+  name: spec_distill
+  spec_distill:
+    draft_type: dspark
+    loss_type: dspark
+    sequential_mode: streaming_disaggregated
+    teacher_replicas: 4
+    teacher_actor_prefix: kimi-k3-sddd-teacher
+    stream_prefetch_batches: 5
+    teacher_weights_path: /dev/shm/atomrl_cache/kimi_k3_teacher_static_weights.pt
+    loss_decay_gamma: 4.0
+    num_target_layers: 5
+    aux_hidden_state_layer_ids: [2, 23, 47, 71, 89]
+    anchor_num: 512
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    confidence_loss_alpha: 1.0
+  teacher:
+    model_name: ${oc.env:MODEL_PATH}
+    inference_backend: atom
+    tensor_parallel_size: 8
+    gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
+    quantization: ""
+    generate_mode: prefill
+    transport: mooncake
+    atom:
+      max_model_len: 32768
+      max_num_seqs: 24
+      max_num_batched_tokens: 32768
+      enable_prefix_caching: false
+      enable_chunked_prefill: false
+      gpu_memory_utilization: 0.80
+      kv_cache_dtype: fp8
+      index_cache_dtype: fp8
+      enforce_eager: true
+  draft:
+    from_scratch: true
+    resume_from: null
+    num_layers: 5
+    num_heads: 64
+    num_kv_heads: 64
+    ffn_dim: 14336
+    rms_norm_eps: 1.0e-5
+    rope_theta: 50000.0
+    rope_scaling_type: yarn
+    rope_scaling_factor: 32.0
+    rope_original_max_pos: 32768
+    rope_beta_fast: 32.0
+    rope_beta_slow: 1.0
+    rope_mscale: 1.0
+    rope_mscale_all_dim: 1.0
+    dtype: bfloat16
+    q_lora_rank: 1536
+    kv_lora_rank: 512
+    qk_nope_head_dim: 128
+    qk_rope_head_dim: 64
+    v_head_dim: 128
+    markov_rank: 256
+    markov_head_type: vanilla
+    enable_confidence_head: true
+    confidence_head_with_markov: true
+    mask_token_id: 163837
+    block_size: 7
+
+mooncake:
+  protocol: tcp
+  device_name: ""
+  enable_gpu_direct: false
+  enable_hard_pin: true
+  global_segment_size: 256GB
+  local_buffer_size: 8GB
+  get_retry_max_wait_seconds: 300.0
+
+quantization:
+  training:
+    fp8: null
+    lumen_norm: true
+    lumen_linear: true
+    hf_attn_patch: true
+  rollout_correction:
+    enabled: false
+
+dataset:
+  chat_template: kimi-k3
+  last_turn_loss_only: "true"
+  min_loss_tokens: 14
+  num_preprocess_workers: 120
+  cache_dir: /dev/shm/atomrl_cache
+  drop_overlong: true
+  thinking: true
+
+reward:
+  type: function
+  function: math_reward
+  dataset: ${oc.env:DATASET_PATH}
+
+eval:
+  # On, and after every step: eval goes through a Ray actor on another node,
+  # and five steps is the cheapest place to find out whether that works.
+  enabled: true
+  interval: 1
+  # Must stay a multiple of world_size * micro_batch_size (8 * 2).
+  num_samples: 16
+  micro_batch_size: 2
+
+checkpointing:
+  checkpoint_dir: /dev/shm/checkpoints/kimi_k3_dspark_atom_smoke
+  # No checkpoint in five steps.
+  save_steps: 9999
+  save_total_limit: 1
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 5
+seed: 42

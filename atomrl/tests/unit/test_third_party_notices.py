@@ -21,12 +21,16 @@ def test_third_party_notice_lists_imported_sources():
         "atomrl/atomrl/rewards/math_reward.py",
         "atomrl/atomrl/engine/inference/bucketed_weight_transfer.py",
         "atomrl/atomrl/lumen/kernels/dsv4/quant/act_quant.py",
+        "atomrl/atomrl/models/dspark.py",
+        "atomrl/atomrl/data/kimi_k3_parser.py",
     ):
         assert path in text
 
     assert "https://github.com/volcengine/verl" in text
     assert "https://github.com/vllm-project/vllm" in text
     assert "https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro" in text
+    assert "https://github.com/lightseekorg/TorchSpec" in text
+    assert "LightSeek Foundation" in text
 
 
 def test_derived_sources_keep_file_level_license_provenance():
@@ -61,6 +65,18 @@ def test_derived_sources_keep_file_level_license_provenance():
     header = "\n".join(deepseek.read_text(encoding="utf-8").splitlines()[:6])
     assert "SPDX-License-Identifier: MIT" in header
     assert "DeepSeek" in header
+
+
+def test_torchspec_derived_sources_keep_upstream_copyright():
+    for path in (
+        REPO_ROOT / "atomrl" / "atomrl" / "models" / "dspark.py",
+        REPO_ROOT / "atomrl" / "atomrl" / "data" / "kimi_k3_parser.py",
+    ):
+        header = "\n".join(path.read_text(encoding="utf-8").splitlines()[:8])
+        assert "SPDX-License-Identifier: MIT" in header
+        assert "Copyright (c) 2026 LightSeek Foundation" in header
+        assert "Advanced Micro Devices" in header
+        assert "https://github.com/lightseekorg/TorchSpec/blob/main/LICENSE" in header
 
 
 def test_blocked_unapproved_sources_are_not_distributed():

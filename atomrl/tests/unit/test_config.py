@@ -11,6 +11,10 @@ from typing import get_type_hints
 import pytest
 from atomrl.core.config import (
     AtomRLConfig,
+    DatasetConfig,
+    DraftModelConfig,
+    EvalConfig,
+    SpecDistillConfig,
     WeightSyncConfig,
 )
 from atomrl.core.config import MegatronConfig as CoreMegatronConfig
@@ -31,6 +35,9 @@ DSV4_SMOKE_YAML = (
 )
 DSV4_LONGRUN_YAML = (
     REPO_ROOT / "examples" / "GRPO" / "configs" / "grpo_dsv4_flash_vllm_longrun.yaml"
+)
+KIMI_K25_CONFIG_DIR = (
+    REPO_ROOT / "examples" / "SDDD" / "Kimi_K25_SDDD_MI350_ATOM" / "configs"
 )
 ACTOR_NODE_IPS = "192.0.2.10,192.0.2.11"
 ROLLOUT_NODE_IPS = "192.0.2.12"
@@ -366,3 +373,82 @@ def test_dsv4_longrun_uses_miles_adam_and_grpo_semantics() -> None:
     assert cfg.controller.ray.rollout.process_on_nodes == [8]
     assert cfg.controller.ray.rollout.topology_tags["node_ips"] == ROLLOUT_NODE_IPS
     assert cfg.num_training_steps == 200
+
+
+def test_spec_distill_streaming_fields_have_recipe_defaults() -> None:
+    spec = SpecDistillConfig()
+    assert spec.sequential_mode is None
+    assert spec.teacher_replicas == 1
+    assert spec.teacher_actor_prefix == "kimi-k3-sddd-teacher"
+    assert spec.stream_prefetch_batches == 8
+    assert spec.teacher_weights_path == "/tmp/atomrl_teacher_static_weights.pt"
+    assert spec.ce_loss_alpha == 0.1
+    assert spec.l1_loss_alpha == 0.9
+    assert spec.confidence_loss_alpha == 1.0
+
+    assert CoreTeacherConfig().generate_mode == "prefill"
+
+    draft = DraftModelConfig()
+    assert draft.q_lora_rank == 1536
+    assert draft.kv_lora_rank == 512
+    assert draft.qk_nope_head_dim == 128
+    assert draft.qk_rope_head_dim == 64
+    assert draft.v_head_dim == 128
+    assert draft.markov_rank == 0
+    assert draft.markov_head_type == "vanilla"
+    assert draft.enable_confidence_head is False
+    assert draft.confidence_head_with_markov is False
+    assert draft.mask_token_id == 0
+    assert draft.block_size == 7
+
+    dataset = DatasetConfig()
+    assert dataset.drop_overlong is False
+    assert dataset.thinking is True
+
+    assert EvalConfig().extra_slices == []
+
+
+def test_streaming_disaggregated_sequential_mode_is_accepted() -> None:
+    spec = SpecDistillConfig(sequential_mode="streaming_disaggregated")
+    assert spec.sequential_mode == "streaming_disaggregated"
+
+
+def test_unsupported_sequential_mode_is_rejected() -> None:
+    with pytest.raises(ValueError) as excinfo:
+        SpecDistillConfig(sequential_mode="batch_alternating")
+    message = str(excinfo.value)
+    assert "batch_alternating" in message
+    assert "streaming_disaggregated" in message
+
+
+def test_unsupported_generate_mode_is_rejected() -> None:
+    with pytest.raises(ValueError) as excinfo:
+        CoreTeacherConfig(generate_mode="generate")
+    message = str(excinfo.value)
+    assert "'generate'" in message
+    assert "prefill" in message
+
+
+def test_unsupported_modes_are_rejected_when_loading_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "algorithm:\n  spec_distill:\n    sequential_mode: batch_alternating\n"
+    )
+    with pytest.raises(ValueError, match="batch_alternating"):
+        AtomRLConfig.from_yaml(path)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "phase1_foundation.yaml",
+        "phase2_atom.yaml",
+        "phase2_mixed.yaml",
+        "smoke_test_hf.yaml",
+    ],
+)
+def test_existing_kimi_k25_configs_still_load(name: str) -> None:
+    cfg = AtomRLConfig.from_yaml(KIMI_K25_CONFIG_DIR / name)
+    assert cfg.algorithm.spec_distill.sequential_mode is None
+    assert cfg.algorithm.teacher.generate_mode == "prefill"
+    assert cfg.algorithm.spec_distill.draft_type == "eagle3"

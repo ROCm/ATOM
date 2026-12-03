@@ -22,6 +22,11 @@ by ``RLHFModelRunner.configure_hidden_states()`` which registers hooks
 on the decoder layers without modifying any ``@support_torch_compile``
 model files.
 
+``extract_hidden_states()`` returns the tensors to the caller.
+``extract_hidden_state_manifest()`` leaves them in Mooncake and returns only
+their keys, for a consumer on another node; it trims each row to its real
+length, and which layers are captured then comes from ``aux_layer_ids``.
+
 Requires ATOM from the ``sijyang/torchspec_dev`` branch which adds:
 - ``atom.rollout.async_engine.AsyncLLMEngine``
 - ``atom.rollout.model_runner_ext.RLHFModelRunner``
@@ -50,14 +55,97 @@ import torch
 logger = logging.getLogger(__name__)
 
 
-def _detect_local_ip() -> str:
-    """Return the route-selected local IP, falling back to hostname lookup."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_socket:
-            route_socket.connect(("8.8.8.8", 80))
-            return route_socket.getsockname()[0]
-    except OSError:
-        return socket.gethostbyname(socket.gethostname())
+def _detect_local_ip(peer_host: str = "") -> str:
+    """Return the local IP that routes to ``peer_host``.
+
+    On a multi-homed node the address other nodes can reach is the one on the
+    route to the Mooncake master, which need not be the default route. Without
+    a peer, or with a loopback one, this falls back to the default route, and
+    then to a hostname lookup.
+    """
+    probes = [("8.8.8.8", 80)]
+    if (
+        peer_host
+        and peer_host not in {"localhost", "::1"}
+        and not peer_host.startswith("127.")
+    ):
+        probes.insert(0, (peer_host, 1))
+    for probe in probes:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_socket:
+                route_socket.connect(probe)
+                return route_socket.getsockname()[0]
+        except OSError:
+            continue
+    return socket.gethostbyname(socket.gethostname())
+
+
+def _reject_unknown_engine_settings(
+    engine_kwargs: dict[str, Any], known_fields: set[str]
+) -> None:
+    """Refuse engine settings that ATOM would drop.
+
+    ATOM filters its kwargs against the fields of its config and discards the
+    rest without a word, so a mistyped tuning knob would silently do nothing.
+    """
+    unknown = sorted(set(engine_kwargs) - set(known_fields))
+    if unknown:
+        raise ValueError(
+            f"ATOM would ignore these engine settings: {unknown}. "
+            "They are not fields of atom.config.Config -- check for typos."
+        )
+
+
+def _require_single_step_prefill(
+    engine_kwargs: dict[str, Any], max_seq_len: int
+) -> None:
+    """Refuse engine settings that would truncate captured hidden states.
+
+    ATOM writes a request's hidden states once per scheduler step, covering
+    only the tokens scheduled in that step, under a key that a later write
+    overwrites. So anything that stops a prefill from computing the whole
+    sequence in one step silently truncates the features, and the draft model
+    would train on them without complaint. ATOM enables chunked prefill and
+    prefix caching by default, so both have to be switched off explicitly.
+    """
+    batched_token_budget = engine_kwargs.get("max_num_batched_tokens", 0)
+    if batched_token_budget and batched_token_budget < max_seq_len:
+        raise ValueError(
+            f"max_num_batched_tokens={batched_token_budget} is below "
+            f"max_seq_len={max_seq_len}: prefill would be split across steps and "
+            "each step would overwrite the previous hidden states for the same "
+            "request"
+        )
+    if engine_kwargs.get("enable_chunked_prefill", True):
+        raise ValueError(
+            "enable_chunked_prefill must be false for hidden-state extraction: a "
+            "chunked prefill writes each chunk under the same Mooncake key, so only "
+            "the final chunk's hidden states survive"
+        )
+    if engine_kwargs.get("enable_prefix_caching", True):
+        raise ValueError(
+            "enable_prefix_caching must be false for hidden-state extraction: a "
+            "cached prefix is excluded from the scheduled tokens, so the prompt's "
+            "hidden states would be missing entirely from the stored features"
+        )
+
+
+def _validate_aux_layer_ids(aux_layer_ids: list[Any], num_layers: int) -> list[int]:
+    """Return the configured aux layers in order, refusing ones that do not exist.
+
+    A draft model's feature contract fixes both how many aux layers it consumes
+    and which ones, and ATOM skips the hook for a layer that is out of range, so
+    a bad id would yield too few aux features rather than an error.
+    """
+    layer_ids = sorted(int(i) for i in aux_layer_ids)
+    out_of_range = [i for i in layer_ids if i >= num_layers or i < 0]
+    if out_of_range:
+        raise ValueError(
+            f"aux_hidden_state_layer_ids {out_of_range} are outside the teacher's "
+            f"{num_layers} layers; ATOM silently skips hooks for such layers, which "
+            "would yield too few aux features"
+        )
+    return layer_ids
 
 
 _HIDDEN_XFER_DIR = os.environ.get(
@@ -128,6 +216,9 @@ max_batch = int(sys.argv[6])
 max_seq = int(sys.argv[7])
 atom_args_json = sys.argv[8] if len(sys.argv) > 8 else "{}"
 atom_extra = json.loads(atom_args_json)
+aux_ids_json = sys.argv[9] if len(sys.argv) > 9 else "[]"
+aux_layer_ids_arg = json.loads(aux_ids_json)
+strict_engine_config = (sys.argv[10] if len(sys.argv) > 10 else "0") == "1"
 
 os.makedirs(hidden_dir, exist_ok=True)
 
@@ -187,16 +278,47 @@ engine_kwargs = dict(
     max_num_batched_tokens=atom_extra.pop("max_num_batched_tokens", 32768),
     max_num_seqs=atom_extra.pop("max_num_seqs", 64),
 )
+# A "runner_qualname" among these selects the model runner; AsyncLLMEngine only
+# setdefaults its own, so the one passed here wins.
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
+
+if strict_engine_config:
+    from dataclasses import fields as _dc_fields
+    from atom.config import Config as _AtomConfig
+    from atomrl.engine.inference.atom_teacher_engine import (
+        _reject_unknown_engine_settings,
+        _require_single_step_prefill,
+    )
+    _reject_unknown_engine_settings(
+        engine_kwargs,
+        {f.name for f in _dc_fields(_AtomConfig)}
+        | {"data_parallel_size", "data_parallel_master_port"},
+    )
+    # Checked before the engine loads the model, which takes minutes.
+    _require_single_step_prefill(
+        engine_kwargs, engine_kwargs.get("max_model_len", max_seq)
+    )
 
 logger.info("Creating AsyncLLMEngine: %s", engine_kwargs)
 engine = AsyncLLMEngine(model_path, **engine_kwargs)
 logger.info("AsyncLLMEngine created successfully")
 
 # ---- Configure hidden states extraction ----
-aux_layer_ids = [1, num_layers // 2 - 1, num_layers - 4]
+# Configured layer ids are used as given; Eagle3's 3-layer heuristic applies
+# only when none are configured.
+if aux_layer_ids_arg:
+    from atomrl.engine.inference.atom_teacher_engine import _validate_aux_layer_ids
+    aux_layer_ids = _validate_aux_layer_ids(aux_layer_ids_arg, num_layers)
+else:
+    aux_layer_ids = [1, num_layers // 2 - 1, num_layers - 4]
+    logger.info(
+        "No aux layer ids configured; using the Eagle3 3-layer heuristic %s",
+        aux_layer_ids,
+    )
+
 max_seq = engine_kwargs.get("max_model_len", max_seq)
+
 mooncake_config = {
     "local_hostname": os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "localhost"),
     "metadata_server": os.environ.get("MOONCAKE_METADATA_SERVER", ""),
@@ -212,6 +334,21 @@ mooncake_config = {
     "max_seq_len": max_seq,
     "hidden_dim": hidden_dim,
 }
+if aux_layer_ids_arg:
+    from atomrl.transfer.eagle_mooncake_store import calculate_eagle3_buffer_size
+    # The store's own default assumes Eagle3's 3 layers, which would under-size
+    # the buffer for a draft that consumes more. Sized for one sequence, not the
+    # whole batch: hidden states are put per request, so a batch-sized buffer
+    # would idle tens of GB of pinned host memory. Without configured layers
+    # the store keeps its default.
+    mooncake_config["host_buffer_size"] = calculate_eagle3_buffer_size(
+        max_seq_len=max_seq, batch_size=1,
+        hidden_dim=hidden_dim,
+        num_aux_layers=len(aux_layer_ids),
+        safety_margin=2.0,
+    )
+# Forward hooks capture each tap's post-layer residual stream, through the
+# layer's own aux_hidden_state where it defines one; the semantics are fixed.
 engine.configure_hidden_states(aux_layer_ids, mooncake_config)
 logger.info("Hidden states configured: aux_layers=%s", aux_layer_ids)
 
@@ -239,24 +376,41 @@ for line in cmd_f:
     if cmd == "extract_hidden":
         input_path = msg["input_path"]
         data = torch.load(input_path, map_location="cpu", weights_only=True)
-        input_ids_batch = data["input_ids"]  # [B, T]
+        input_ids_batch = data["input_ids"]  # [B, T], right-padded
         B, T = input_ids_batch.shape
         req_counter += 1
 
-        input_ids_list = [input_ids_batch[i].tolist() for i in range(B)]
-        data_ids = [f"atom_{os.getpid()}_{req_counter}_{i}" for i in range(B)]
+        # Trim padding per row when the caller sent lengths. Prefilling pad
+        # tokens would both waste compute and store hidden states for positions
+        # the loss masks out anyway.
+        lengths = data.get("lengths")
+        rows = []
+        for i in range(B):
+            if lengths is not None:
+                n = int(lengths[i])
+            else:
+                n = T
+            n = max(1, min(n, T))
+            rows.append(input_ids_batch[i][:n].tolist())
+
+        key_prefix = os.environ.get("ATOMRL_ATOM_KEY_PREFIX", f"atom_{os.getpid()}")
+        data_ids = [f"{key_prefix}_{req_counter}_{i}" for i in range(B)]
 
         t0 = time.monotonic()
-        engine.generate_hidden_states(input_ids_list, data_ids)
+        engine.generate_hidden_states(rows, data_ids)
         elapsed = time.monotonic() - t0
-        logger.info("extract_hidden: B=%d, T=%d, %.2fs", B, T, elapsed)
+        logger.info(
+            "extract_hidden: B=%d, T=%d, tokens=%d, %.2fs",
+            B, T, sum(len(r) for r in rows), elapsed,
+        )
 
         resp_f.write(json.dumps({
             "status": "ok", "B": B, "T": T, "D": hidden_dim,
             "mooncake_keys": data_ids,
+            "seq_lens": {k: len(r) for k, r in zip(data_ids, rows)},
         }) + "\\n")
         resp_f.flush()
-        del data, input_ids_batch, input_ids_list
+        del data, input_ids_batch, rows
 
     elif cmd == "shutdown":
         try:
@@ -299,11 +453,48 @@ class AtomTeacherEngine:
         max_batch_size: int = 32,
         max_seq_len: int = 4096,
         local_device: torch.device | None = None,
+        aux_layer_ids: list[int] | None = None,
+        key_prefix: str | None = None,
+        consume_hidden_states: bool = True,
+        strict_engine_config: bool = False,
+        worker_mooncake_from_config: bool = False,
     ) -> None:
+        """
+        Args:
+            aux_layer_ids: Decoder layers whose hidden states are captured.
+                Empty selects Eagle3's three-layer heuristic.
+            key_prefix: Prefix of the Mooncake keys this engine writes, so
+                several engines can share one Mooncake master.
+            consume_hidden_states: Whether this process reads the hidden states
+                back. False skips the training-side Mooncake store, for an
+                engine whose consumer is another process.
+            strict_engine_config: Refuse to start with ATOM settings that
+                would silently truncate or drop captured hidden states
+                (chunked prefill, prefix caching, a token budget below the
+                sequence length), or that ATOM would ignore.
+            worker_mooncake_from_config: Give the worker the segment size,
+                local buffer size and hard-pin setting of
+                ``mooncake_config``, advertise a per-sequence host buffer and
+                the local address that reaches the Mooncake master, and
+                refuse RDMA without a device. Off, the worker is started as a
+                teacher on the trainer's node always has been: the
+                default-route address, no hard pin, a batch-sized host
+                buffer, and a 16 GiB segment and 4 GiB buffer
+                unless the config object has ``global_segment_size_bytes`` /
+                ``local_buffer_size_bytes`` (AtomRL's config section does not).
+        """
         self._model_name = model_name
         self._tp_size = tensor_parallel_size
         self._gpu_ids = gpu_ids or list(range(tensor_parallel_size))
         self._hidden_dir = _HIDDEN_XFER_DIR
+        self._start_seq = 0
+        # Distinguishes one trainer process's worker logs from the next one's. The
+        # pid cannot do it: inside a container the worker's pid is deterministic,
+        # so after a container restart the new process reuses both the pid and
+        # the sequence counter and overwrites the logs of the run that crashed
+        # -- which is exactly the evidence needed at that point.
+        self._run_stamp = time.strftime("%m%d-%H%M%S")
+        self._worker_log_path: str | None = None
         self._mooncake_config = mooncake_config
         self._transport = transport
         self._quantization = quantization
@@ -311,6 +502,11 @@ class AtomTeacherEngine:
         self._max_batch = max_batch_size
         self._max_seq = max_seq_len
         self._local_device = local_device or torch.device("cuda:0")
+        self._configured_aux_layer_ids = list(aux_layer_ids or [])
+        self._key_prefix = key_prefix
+        self._consume_hidden_states = consume_hidden_states
+        self._strict_engine_config = strict_engine_config
+        self._worker_mooncake_from_config = worker_mooncake_from_config
 
         self._proc: subprocess.Popen | None = None
         self._fifo_dir: str | None = None
@@ -333,6 +529,33 @@ class AtomTeacherEngine:
             self._initialized and self._proc is not None and self._proc.poll() is None
         )
 
+    @property
+    def _num_aux_layers(self) -> int:
+        """How many aux layers the transfer buffers must be sized for.
+
+        Buffer sizing helpers default to Eagle3's 3 layers, so every caller has
+        to be explicit or the host buffer comes out too small to hold a sequence
+        of a draft that consumes more.
+        """
+        if self._aux_layer_indices:
+            return len(self._aux_layer_indices)
+        if self._configured_aux_layer_ids:
+            return len(self._configured_aux_layer_ids)
+        return 3
+
+    def _advertised_local_ip(self) -> str:
+        """Return the address this engine's Mooncake clients tell others to use.
+
+        A teacher on the trainer's node advertises the default-route address, as
+        it always has. One whose consumers are on other nodes advertises the
+        address that reaches the Mooncake master, which on a multi-homed node
+        need not be the default route.
+        """
+        if not self._worker_mooncake_from_config:
+            return _detect_local_ip()
+        master_addr = getattr(self._mooncake_config, "master_server_address", "")
+        return _detect_local_ip((master_addr or "").rsplit(":", 1)[0])
+
     def _describe_worker_exit(self, exit_code: int) -> str:
         if exit_code < 0:
             sig = -exit_code
@@ -343,6 +566,23 @@ class AtomTeacherEngine:
             )
             return f"exited by signal {signal_name} ({sig})"
         return f"exited with code {exit_code}"
+
+    def worker_log_tail(self, num_lines: int = 50) -> str:
+        """Last lines the worker wrote, or "" if they are unavailable.
+
+        The worker's stdout and stderr go only to this file, never to the
+        trainer log, so a worker that stops responding leaves no trace in the
+        place anyone looks first. ``start`` writes a new file per attempt, so the
+        crashed worker's log stays on disk after a restart.
+        """
+        try:
+            path = self._worker_log_path
+            if not path or not os.path.exists(path):
+                return ""
+            with open(path) as f:
+                return "".join(f.readlines()[-num_lines:])
+        except OSError:
+            return ""
 
     def _terminate_worker(self, reason: str) -> None:
         if self._proc is None:
@@ -564,6 +804,12 @@ class AtomTeacherEngine:
 
         env["GLOG_minloglevel"] = "3"
         env["GLOG_v"] = "0"
+        if self._key_prefix:
+            env["ATOMRL_ATOM_KEY_PREFIX"] = self._key_prefix
+        else:
+            # The worker falls back to a pid-based prefix. One inherited from
+            # this process's environment would repeat keys across restarts.
+            env.pop("ATOMRL_ATOM_KEY_PREFIX", None)
         env["MOONCAKE_LOG_LEVEL"] = "FATAL"
         env["AITER_LOG_LEVEL"] = "WARNING"
         if "AITER_CONFIG_GEMM_BF16" not in env:
@@ -585,30 +831,48 @@ class AtomTeacherEngine:
         # Set Mooncake env vars for worker subprocess
         if self._transport == "mooncake" and self._mooncake_config is not None:
             mc = self._mooncake_config
-            local_ip = _detect_local_ip()
-
             master_addr = getattr(mc, "master_server_address", "") or ""
+            local_ip = self._advertised_local_ip()
+
             metadata_server = getattr(mc, "metadata_server", "") or ""
             protocol = getattr(mc, "protocol", "tcp") or "tcp"
             device_name = getattr(mc, "device_name", "") or ""
+            if (
+                self._worker_mooncake_from_config
+                and protocol == "rdma"
+                and not device_name
+            ):
+                raise ValueError("Mooncake RDMA requires a non-empty device_name")
 
             env["MOONCAKE_LOCAL_HOSTNAME"] = local_ip
             env["MOONCAKE_MASTER_SERVER"] = master_addr
             env["MOONCAKE_METADATA_SERVER"] = metadata_server
             env["MOONCAKE_PROTOCOL"] = protocol
             env["MOONCAKE_DEVICE_NAME"] = device_name
-            env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] = str(
-                mc.global_segment_size_bytes
-                if hasattr(mc, "global_segment_size_bytes")
-                else 17179869184
-            )
-            env["MOONCAKE_LOCAL_BUFFER_SIZE"] = str(
-                mc.local_buffer_size_bytes
-                if hasattr(mc, "local_buffer_size_bytes")
-                else 4294967296
-            )
+            # AtomRL's ``mooncake:`` config section has no ``*_bytes`` attributes,
+            # so these are the fixed sizes unless the caller asks for the config's.
+            global_segment_size = getattr(mc, "global_segment_size_bytes", 16 * 1024**3)
+            local_buffer_size = getattr(mc, "local_buffer_size_bytes", 4 * 1024**3)
+            hard_pin = False
+            if self._worker_mooncake_from_config:
+                from atomrl.transfer.mooncake_config import MooncakeConfig
+
+                def size_in_bytes(value: Any) -> int:
+                    if isinstance(value, str):
+                        return MooncakeConfig.parse_size(value)
+                    return int(value)
+
+                global_segment_size = size_in_bytes(
+                    getattr(mc, "global_segment_size", 16 * 1024**3)
+                )
+                local_buffer_size = size_in_bytes(
+                    getattr(mc, "local_buffer_size", 4 * 1024**3)
+                )
+                hard_pin = bool(getattr(mc, "enable_hard_pin", False))
+            env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] = str(global_segment_size)
+            env["MOONCAKE_LOCAL_BUFFER_SIZE"] = str(local_buffer_size)
             env["MOONCAKE_ENABLE_GPU_DIRECT"] = "0"
-            env["MOONCAKE_ENABLE_HARD_PIN"] = "0"
+            env["MOONCAKE_ENABLE_HARD_PIN"] = "1" if hard_pin else "0"
 
             try:
                 from transformers import AutoConfig as _AC
@@ -624,8 +888,9 @@ class AtomTeacherEngine:
 
             worker_host_buf = calculate_eagle3_buffer_size(
                 max_seq_len=self._max_seq,
-                batch_size=self._max_batch,
+                batch_size=1 if self._worker_mooncake_from_config else self._max_batch,
                 hidden_dim=_hdim,
+                num_aux_layers=self._num_aux_layers,
                 safety_margin=2.0,
             )
             env["MOONCAKE_HOST_BUFFER_SIZE"] = str(worker_host_buf)
@@ -651,7 +916,18 @@ class AtomTeacherEngine:
 
         atom_args_json = json.dumps(self._atom_config)
 
-        worker_log_path = os.path.join(self._hidden_dir, "atom_teacher_worker.log")
+        # One file per start, not one per run. A single reused path means a
+        # crashed worker's log is overwritten by the next attempt before anyone
+        # can read it. The counter alone is not enough: a restarted container
+        # starts counting at 1 again, and the pid is deterministic inside it,
+        # so _run_stamp is what separates one process's logs from the next.
+        self._start_seq += 1
+        worker_log_path = os.path.join(
+            self._hidden_dir,
+            f"atom_teacher_worker.{self._run_stamp}.{os.getpid()}"
+            f".{self._start_seq:03d}.log",
+        )
+        self._worker_log_path = worker_log_path
         # Subprocess log stays open until cleanup.
         self._worker_log_f = open(  # noqa: SIM115 -- lifetime handle
             worker_log_path, "w"
@@ -672,6 +948,8 @@ class AtomTeacherEngine:
                 str(self._max_batch),
                 str(self._max_seq),
                 atom_args_json,
+                json.dumps(self._configured_aux_layer_ids),
+                "1" if self._strict_engine_config else "0",
             ],
             stdin=subprocess.DEVNULL,
             stdout=self._worker_log_f,
@@ -690,17 +968,7 @@ class AtomTeacherEngine:
             self._resp_f = open(self._resp_fifo, "r")  # noqa: SIM115 -- lifetime handle
         # Worker startup must surface arbitrary subprocess and backend failures.
         except Exception as exc:
-            worker_log_tail = ""
-            try:
-                worker_log_path = os.path.join(
-                    self._hidden_dir, "atom_teacher_worker.log"
-                )
-                if os.path.exists(worker_log_path):
-                    with open(worker_log_path) as wlf:
-                        lines = wlf.readlines()
-                    worker_log_tail = "".join(lines[-50:])
-            except OSError:
-                pass
+            worker_log_tail = self.worker_log_tail()
             logger.error(
                 "AtomTeacherEngine: startup failed before READY or channel setup (%s). "
                 "Root-cause hint: worker crash, missing READY, or startup timeout.\n"
@@ -721,13 +989,32 @@ class AtomTeacherEngine:
         self._aux_layer_indices = resp.get("aux_layer_indices", [])
 
         # Set up training-side Mooncake store
-        if self._transport == "mooncake" and self._mooncake_config is not None:
+        if (
+            self._consume_hidden_states
+            and self._transport == "mooncake"
+            and self._mooncake_config is not None
+        ):
             try:
                 from atomrl.transfer.eagle_mooncake_store import EagleMooncakeStore
                 from atomrl.transfer.mooncake_config import MooncakeConfig
 
                 mc = self._mooncake_config
-                local_ip = _detect_local_ip()
+                local_ip = self._advertised_local_ip()
+
+                from atomrl.transfer.eagle_mooncake_store import (
+                    calculate_eagle3_buffer_size,
+                )
+
+                # Reads happen one key at a time, so the buffer needs to hold a
+                # single sequence's aux stack — and it must be sized for the real
+                # aux-layer count, not the helper's 3-layer default.
+                recv_host_buf = calculate_eagle3_buffer_size(
+                    max_seq_len=self._max_seq,
+                    batch_size=1,
+                    hidden_dim=self._hidden_dim,
+                    num_aux_layers=self._num_aux_layers,
+                    safety_margin=2.0,
+                )
 
                 mc_cfg = MooncakeConfig(
                     master_server_address=getattr(mc, "master_server_address", ""),
@@ -737,6 +1024,7 @@ class AtomTeacherEngine:
                     device_name=getattr(mc, "device_name", ""),
                     global_segment_size=getattr(mc, "global_segment_size", "16GB"),
                     local_buffer_size=getattr(mc, "local_buffer_size", "4GB"),
+                    host_buffer_size=recv_host_buf,
                     max_seq_len=self._max_seq,
                     hidden_dim=self._hidden_dim,
                     get_retry_wait_seconds=getattr(mc, "get_retry_wait_seconds", 1.0),
@@ -772,20 +1060,25 @@ class AtomTeacherEngine:
         timeout_s: float = _DEFAULT_COMMAND_TIMEOUT_SECONDS,
     ) -> dict:
         """Send a JSON command and read the response (caller holds _cmd_lock)."""
-        if not self.is_alive:
-            raise RuntimeError("Teacher worker is not running")
         try:
+            if not self.is_alive:
+                raise RuntimeError("Teacher worker is not running")
             self._cmd_f.write(json.dumps(cmd) + "\n")
             self._cmd_f.flush()
-        except BrokenPipeError as exc:
+            resp_line = self._read_response_line(
+                timeout_s=timeout_s,
+                context=f"response to cmd={cmd.get('cmd', 'unknown')}",
+            )
+            return json.loads(resp_line)
+        except Exception as exc:
+            worker_log_tail = self.worker_log_tail()
             raise RuntimeError(
-                "Teacher worker command FIFO is broken; worker likely crashed",
+                "ATOM teacher command "
+                f"{cmd.get('cmd', 'unknown')!r} failed: {exc}\n"
+                "--- worker log (last 50 lines) ---\n"
+                f"{worker_log_tail}"
+                "--- end worker log ---"
             ) from exc
-        resp_line = self._read_response_line(
-            timeout_s=timeout_s,
-            context=f"response to cmd={cmd.get('cmd', 'unknown')}",
-        )
-        return json.loads(resp_line)
 
     def _send_cmd(
         self,
@@ -901,6 +1194,60 @@ class AtomTeacherEngine:
             }
         else:
             raise AssertionError("MORI-IO transport not implemented for 3 aux layers")
+
+    def extract_hidden_state_manifest(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> dict[str, Any]:
+        """Run extraction but leave tensors in Mooncake for a remote consumer.
+
+        The returned object contains only keys and tensor-shape metadata.  This
+        is the disaggregated teacher API: Ray carries the small manifest while
+        hidden states stay in Mooncake and cross nodes through its data plane.
+        """
+        if not self.is_alive:
+            self.start()
+
+        if self._transport != "mooncake":
+            raise AssertionError(
+                "AtomTeacherEngine only implements the Mooncake transport",
+            )
+
+        lengths = attention_mask.sum(dim=1).to(torch.int64).cpu()
+        with self._cmd_lock:
+            self._req_counter += 1
+            tag = f"req_{self._req_counter}"
+            input_path = os.path.join(self._hidden_dir, f"{tag}_input.pt")
+            torch.save(
+                {"input_ids": input_ids.cpu(), "lengths": lengths},
+                input_path,
+            )
+            try:
+                resp = self._send_cmd_unlocked(
+                    {
+                        "cmd": "extract_hidden",
+                        "input_path": input_path,
+                    }
+                )
+            finally:
+                try:
+                    os.remove(input_path)
+                except FileNotFoundError:
+                    pass
+
+        if resp.get("status") != "ok":
+            raise RuntimeError(f"extract_hidden failed: {resp}")
+
+        keys = list(resp["mooncake_keys"])
+        by_key = resp.get("seq_lens", {})
+        return {
+            "mooncake_keys": keys,
+            "sequence_lengths": [int(by_key.get(key, resp["T"])) for key in keys],
+            "sequence_width": int(resp["T"]),
+            "hidden_dim": int(resp["D"]),
+            "num_aux_layers": len(self._aux_layer_indices),
+        }
 
     def get_lm_head_weight(self) -> torch.Tensor:
         """Load the teacher's lm_head.weight from shared memory."""
