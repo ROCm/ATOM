@@ -251,14 +251,18 @@ class MoRIIOConnector(KVReadyEvents, KVConnectorBase):
         # Read mode: (posted, bytes, blocks, segments) per request in flight.
         self._page_reads: dict[ReqId, tuple[float, int, int, int]] = {}
         # Reads posted, blocks kept and blocks read since the last delta
-        # summary (`_note_delta_read`); None until the first. Counted only on a
-        # FABRIC consumer with ATOM_PD_DELTA_STATEFUL_RECEIVE, so the log of a
-        # run without it is unchanged.
+        # summary (`_note_delta_read`); None until the first. Counted only where
+        # the scheduler takes delta reads (`delta_stateful_read`: a FABRIC
+        # consumer of a model in DELTA_STATEFUL_MODEL_TYPES with
+        # ATOM_PD_DELTA_STATEFUL_RECEIVE), so any other run logs as before.
         self._delta_tally: list[int] | None = None
         self._counts_delta_reads = (
             self.use_fabric
             and not self.is_producer
-            and bool(envs.ATOM_PD_DELTA_STATEFUL_RECEIVE)
+            and delta_stateful_receive_enabled(
+                envs.ATOM_PD_DELTA_STATEFUL_RECEIVE,
+                getattr(getattr(config, "hf_config", None), "model_type", None),
+            )
         )
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
         # blocks, and the producer's digests of its source blocks.
@@ -2893,6 +2897,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             and self.transfer_mode == "write"
             and not _moves_transfer_regions(config.hf_config)
         )
+        # Producer pagings already warned about (`update_state_after_alloc`).
+        self._geometry_warned: set[tuple[Any, Any]] = set()
         if envs.ATOM_PD_DELTA_STATEFUL_RECEIVE and not self.is_producer:
             logger.info(
                 "MoRIIO delta receive: %s (model_type=%s, mode=%s, backend=%s); "
@@ -3026,27 +3032,35 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                     and getattr(seq, "has_per_req_cache", False)
                     and not getattr(seq, "state_from_peer", False)
                 ):
-                    # Its hit was taken behind the state gate, with a checkpoint
-                    # restore queued into the slot the producer's state lands
-                    # in: skipping the prefix would let that restore run after
-                    # the state transfer. Only a `state_from_peer` admission
-                    # (no restore) keeps the prefix.
-                    logger.warning(
-                        "req %s: admitted without state_from_peer; receiving "
-                        "every block",
+                    # Not reached through the scheduler, which sets
+                    # `state_from_peer` from this same geometry test before
+                    # `can_allocate`. Were it reached, the hit was taken behind
+                    # the state gate with a checkpoint restore queued into the
+                    # slot the producer's state lands in, which no prefix skip
+                    # may hide: keep the full receive this request had before.
+                    logger.error(
+                        "req %s: a stateful receive admitted without "
+                        "state_from_peer; receiving every block",
                         seq.id,
                     )
                     keeps_prefix = False
                 elif not keeps_prefix:
-                    logger.warning(
-                        "req %s: producer block_size=%r dcp_size=%r, consumer "
-                        "%d/%d; receiving every block",
-                        seq.id,
-                        params.get("block_size"),
-                        params.get("dcp_size"),
-                        self.block_size,
-                        self.dcp_size,
-                    )
+                    geometry = (params.get("block_size"), params.get("dcp_size"))
+                    # Once per producer paging: a producer that predates the
+                    # advertisement would otherwise log on every receive.
+                    warned = self.__dict__.setdefault("_geometry_warned", set())
+                    if geometry not in warned:
+                        warned.add(geometry)
+                        logger.warning(
+                            "req %s: producer block_size=%r dcp_size=%r, "
+                            "consumer %d/%d; receiving every block from such "
+                            "producers",
+                            seq.id,
+                            geometry[0],
+                            geometry[1],
+                            self.block_size,
+                            self.dcp_size,
+                        )
                 params["num_computed_blocks"] = (
                     seq.num_cached_tokens // self.hash_block_size if keeps_prefix else 0
                 )

@@ -2105,6 +2105,21 @@ class SchedulerSlotTest(unittest.TestCase):
         self.assertFalse(producer.delta_stateful_read)
         self.assertFalse(producer.may_receive_suffix_and_state)
 
+    def test_a_producer_without_page_geometry_is_warned_about_once(self):
+        sched = self.built_delta()
+        first, second = (
+            self.v41_receive(
+                kv_transfer_params={"do_remote_prefill": True, "transfer_id": t}
+            )
+            for t in (7, 8)
+        )
+        with self.assertLogs("atom", "WARNING") as logs:
+            sched.update_state_after_alloc(first)
+            sched.update_state_after_alloc(second)
+        self.assertEqual(len(logs.output), 1)
+        for seq in (first, second):
+            self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 0)
+
     def test_the_flag_leaves_a_kimi_push_as_it_was(self):
         for flag in ("0", "1"):
             sched = self.built_delta(
