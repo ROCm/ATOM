@@ -1219,17 +1219,18 @@ class Scheduler:
         self.dp_reuse_reports: list[tuple] = []
 
     def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
-        """Whether some DP rank prefills this tick, from the delayer's reduce,
-        and a rank with no prefill of its own idles beside it (the engine runs
-        `dummy_execution`) instead of decoding.
+        """Whether this rank idles this tick (the engine runs `dummy_execution`)
+        instead of decoding beside a peer's prefill, from the delayer's reduce.
 
-        With token graphs recorded, the idle rank rides the group's bucket, so
-        its decode beside the peer's prefill would only break the replay. Without
-        them a decode beside a peer's prefill costs that peer nothing it was not
-        already paying, so the rank idles only under `ATOM_DP_PHASE_LOCKSTEP`.
-        `prefillable_ranks` counts every rank (this one too) whose probe says it
-        can admit a prefill, not those that do: a rank that still fails admission
-        leaves its peers idle for that tick.
+        The reduce says whether any DP rank, this one included, can prefill this
+        tick. With token graphs recorded, an idle rank rides the group's prefill
+        bucket, so its decode beside the peer's prefill would only break the
+        replay. Without them a decode beside a peer's prefill costs that peer
+        nothing it was not already paying, so the rank idles only under
+        `ATOM_DP_PHASE_LOCKSTEP`.
+        `prefillable_ranks` counts every rank whose probe says it can admit a
+        prefill, not those that do: a rank that still fails admission leaves its
+        peers idle for that tick.
         """
         # No delayer reports no prefillable rank.
         return bool(
