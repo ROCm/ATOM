@@ -2990,6 +2990,9 @@ class Scheduler:
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
                 + min(len(self.waiting), free_slots),
+                # the partials in waiting_requests: the backlog flag counts
+                # only the fresh requests beyond them
+                partial_requests=self._partial_prefill_count,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),
@@ -4064,8 +4067,9 @@ class Scheduler:
     ) -> None:
         """Tell the connector how many tokens this step's forward computes.
 
-        Lets lmcache_mp emit a prefill chunk's save in the step that computes
-        it (`note_scheduled_tokens`); other connectors do not define it.
+        lmcache_mp emits a chunk's save in the step that computes it. Mooncake
+        publishes an early handoff only at the first positive prefill commit;
+        MultiConnector forwards this callback to its participating connectors.
         """
         note = getattr(self.kv_connector, "note_scheduled_tokens", None)
         if callable(note):
