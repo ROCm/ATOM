@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Shared fixtures for ATOM unit tests.
 #
 # Nothing here fakes a module. Tests import the same classes the engine
@@ -14,12 +16,15 @@
 import dataclasses
 import os
 import sys
+import types
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import NonCallableMock
 
 import pytest
 import torch
+import unit_test_shard
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -33,6 +38,7 @@ os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
+from atom import quant_spec
 from atom.config import Config
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.scheduler import Scheduler
@@ -392,3 +398,137 @@ def mxfp4_default_backends(monkeypatch):
     monkeypatch.setattr(linear_mod, "use_fp4_non_shuffle_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "use_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "_mxfp4_n32k4_backend", lambda: False)
+
+
+# ── 5. Kernel stand-ins stay inside the test module that made them ─────────
+
+_KERNEL_PACKAGES = ("aiter", "triton", "flydsl")
+
+
+def _is_kernel_module(name: str) -> bool:
+    return name.partition(".")[0] in _KERNEL_PACKAGES
+
+
+def _is_stand_in(module) -> bool:
+    """No file and no package directory behind it: built by a test in place
+    of the real module (`aiter_stub`'s fakes, a hand-made `ModuleType`, a
+    `MagicMock` put in `sys.modules`)."""
+    if not isinstance(module, types.ModuleType):
+        return True
+    spec = vars(module).get("__spec__")
+    if spec is None:
+        return True
+    if spec.origin is not None and os.path.exists(spec.origin):
+        return False
+    return not any(os.path.isdir(p) for p in spec.submodule_search_locations or ())
+
+
+def _from_stand_in(value) -> bool:
+    """A kernel stand-in, or something one handed out (a mock, a class of
+    `aiter_stub`'s, a class of a stand-in module)."""
+    if isinstance(value, NonCallableMock):
+        return True
+    if isinstance(value, types.ModuleType):
+        return _is_kernel_module(value.__name__) and _is_stand_in(value)
+    origin = getattr(value, "__module__", None)
+    if not isinstance(origin, str):
+        return False
+    if origin == "aiter_stub" or origin.endswith(".aiter_stub"):
+        return True
+    return _is_kernel_module(origin) and _is_stand_in(sys.modules.get(origin))
+
+
+def _lazy_aiter_names() -> dict:
+    """`atom.quant_spec`'s AITER names, each with what it resolved to so far
+    (kept for the life of the process: `aiter_stub._lazy_aiter_names_kept`)."""
+    return {
+        lazy: lazy._value
+        for lazy in vars(quant_spec).values()
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
+    }
+
+
+def _stand_in_state() -> tuple[dict, dict]:
+    return dict(sys.modules), _lazy_aiter_names()
+
+
+def _stand_ins_left(before: tuple[dict, dict]) -> list[str]:
+    """What a test module added and left behind: a kernel stand-in in
+    `sys.modules`, an `atom` module there bound to one, or a lazy AITER name
+    of `atom.quant_spec` resolved to one."""
+    modules_before, lazy_before = before
+    left = []
+    for name, module in list(sys.modules.items()):
+        if modules_before.get(name) is module:
+            continue
+        if _is_kernel_module(name) and _is_stand_in(module):
+            left.append(f"stand-in {name}")
+        elif (name == "atom" or name.startswith("atom.")) and any(
+            _from_stand_in(value) for value in list(vars(module).values())
+        ):
+            left.append(f"{name}, bound to a stand-in")
+    for lazy, value in _lazy_aiter_names().items():
+        if value is not lazy_before.get(lazy) and _from_stand_in(value):
+            left.append(f"atom.quant_spec.{lazy._attr}, resolved to a stand-in")
+    return sorted(left)
+
+
+def _leftover_message(where: str, left: list[str]) -> str:
+    return (
+        f"{where} left these behind, so a later test can pass only because "
+        f"this file ran first in its process; import under "
+        f"`aiter_stub.stubbed_aiter()` / `atom_under_stubs()`, which take them "
+        f"back: {left}"
+    )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    """Fail the collection of a test file whose import leaves a kernel
+    stand-in, or an `atom` module bound to one, in `sys.modules`: every file
+    collected after it in the process would import against it."""
+    if not isinstance(collector, pytest.Module):
+        return (yield)
+    before = _stand_in_state()
+    report = yield
+    left = _stand_ins_left(before)
+    if left and report.passed:
+        report.outcome = "failed"
+        report.longrepr = _leftover_message(f"importing {collector.nodeid}", left)
+    return report
+
+
+@pytest.fixture(scope="module", autouse=True)
+def kernel_stand_ins_stay_in_their_module(request):
+    """Fail the test module whose tests end with a kernel stand-in, or an
+    `atom` module bound to one, still in `sys.modules`. Under xdist each
+    worker runs its own slice of the files, so a test that passes only on
+    what another file left behind fails on whichever worker that file is not.
+    """
+    before = _stand_in_state()
+    yield
+    left = _stand_ins_left(before)
+    assert not left, _leftover_message(f"the tests of {request.node.nodeid}", left)
+
+
+# ── 6. CI shards ───────────────────────────────────────────────────────────
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Under UNIT_TEST_SHARD=i/n, collect only the test files of shard i
+    (unit_test_shard.files_of_shard): the others are not even imported."""
+    shard = unit_test_shard.requested_shard()
+    patterns = tuple(config.getini("python_files"))
+    root = Path(str(config.rootpath))
+    if (
+        shard is None
+        or collection_path.is_dir()
+        or not unit_test_shard.is_test_file(collection_path.name, patterns)
+        or not collection_path.is_relative_to(root)
+    ):
+        return None  # pytest decides
+    relative = collection_path.relative_to(root).as_posix()
+    if relative in unit_test_shard.files_of_shard(root, patterns, *shard):
+        # None, not False: a first result would override --ignore.
+        return None
+    return True
