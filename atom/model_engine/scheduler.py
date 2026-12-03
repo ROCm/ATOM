@@ -3911,7 +3911,8 @@ class Scheduler:
         not turn into a potentially unbounded local prefill. This also applies
         to chunked admission timeouts. The connector reports failure only after
         all expected writers finish and the failed-write safety hold elapses
-        (``ATOM_PD_FAILED_WRITE_HOLD_S``), so the reservation can now be freed.
+        (``ATOM_PD_FAILED_WRITE_HOLD_S``), unless every failed producer rank
+        reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
         """
         seq = next(

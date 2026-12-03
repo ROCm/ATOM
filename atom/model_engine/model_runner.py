@@ -110,6 +110,7 @@ from atom.model_loader.weight_cache.client import (
     load_drafter_from_cache,
     load_from_cache,
 )
+from atom.model_loader.weight_cache.export import run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -1200,6 +1201,10 @@ class ModelRunner:
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
+        # Here, not in load_weights: the weight-cache daemon loads through that
+        # too, and what a hook does there (GPU state, module globals) would be
+        # exported to clients, which run the hooks themselves on a cache hit.
+        run_post_load_hooks(model)
         # The parameters the checkpoint wrote, by name; None if none was read.
         self._checkpoint_param_names = None if config.load_dummy else frozenset(loaded)
         load_elapsed = time.perf_counter() - load_start
@@ -1222,6 +1227,7 @@ class ModelRunner:
         logger.info("Loading drafter model...")
         load_start = time.perf_counter()
         drafter.load_model(self.model)
+        run_post_load_hooks(drafter.model)
         load_elapsed = time.perf_counter() - load_start
         logger.info(
             f"[{self.rank_name}] Drafter load done: "
