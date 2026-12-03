@@ -1018,15 +1018,19 @@ class EngineUtilityHandler:
                 if engine._is_engine_held() or isinstance(
                     engine, (PrefillEngineCore, DecodeEngineCore, PPEngineCoreProc)
                 ):
-                    raise RuntimeError(
-                        "cannot drain: the engine is held (paused, weights offloaded, "
-                        "a weight sync) or is a P/D instance or pipeline parallel"
-                    )
-                engine.scheduler.admission_closed = True
-                drained = (
-                    engine.scheduler.is_finished() and not engine.has_pending_kv_work()
-                )
-                reply = {"cmd": PAUSE_GENERATION_CMD, "drained": drained}
+                    # not an error reply: the manager must learn which engines took it
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "refused": "cannot drain: the engine is held (paused, weights "
+                        "offloaded, a weight sync) or is a P/D instance or pipeline parallel",
+                    }
+                else:
+                    engine.scheduler.admission_closed = True
+                    reply = {
+                        "cmd": PAUSE_GENERATION_CMD,
+                        "drained": engine.scheduler.is_finished()
+                        and not engine.has_pending_kv_work(),
+                    }
                 self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
                 return reply
             if mode != "keep":

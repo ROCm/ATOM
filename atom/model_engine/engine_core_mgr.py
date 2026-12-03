@@ -2397,16 +2397,22 @@ class CoreManager:
             raise RuntimeError(f"{self.label}: a drain is already active")
         self._draining = True
         deadline = time.monotonic() + timeout
+        accepted = None  # the engines that took the drain: only they are resumed (None: unknown, all)
         try:
-            # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
-            while not all(
-                r["drained"]
-                for r in self.broadcast_utility_command_sync(
+            while True:
+                # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
+                replies = self.broadcast_utility_command_sync(
                     PAUSE_GENERATION_CMD,
                     max(deadline - time.monotonic(), 0.01),
                     mode="drain",
                 )
-            ):
+                if accepted is None:
+                    accepted = [i for i, r in enumerate(replies) if "refused" not in r]
+                if len(accepted) < len(replies):
+                    refusals = [r["refused"] for r in replies if "refused" in r]
+                    raise RuntimeError(f"{self.label}: {refusals[0]}")
+                if all(r["drained"] for r in replies):
+                    break
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"{self.label}: the running requests did not finish"
@@ -2415,7 +2421,10 @@ class CoreManager:
             yield
         finally:
             self._draining = False
-            self.broadcast_utility_command_sync(RESUME_GENERATION_CMD)
+            if accepted is None or accepted:  # an engine that refused is not resumed
+                self.broadcast_utility_command_sync(
+                    RESUME_GENERATION_CMD, _ranks=accepted
+                )
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
@@ -2480,7 +2489,9 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
-    def _broadcast_and_wait(self, cmd: str, timeout: float, **kwargs):
+    def _broadcast_and_wait(
+        self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
+    ):
         """The round trip behind broadcast_utility_command_sync, unchecked.
 
         That method has already refused what its caller may not send, and for
@@ -2494,7 +2505,9 @@ class CoreManager:
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
         with self._rpc_router.register(request_id) as replies:
-            for ranks in self._utility_phases(cmd, kwargs):
+            for ranks in (
+                self._utility_phases(cmd, kwargs) if _ranks is None else [_ranks]
+            ):
                 try:
                     self.broadcast_utility_command(
                         cmd,

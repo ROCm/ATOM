@@ -11,6 +11,7 @@ manager whose engines answer from a script.
 import queue
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 from aiter_stub import stubbed_aiter
@@ -21,7 +22,7 @@ with stubbed_aiter():
     from atom.model_engine import engine_core, pp_engine_core
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
-from atom.model_engine.engine_core_mgr import CoreManager
+from atom.model_engine.engine_core_mgr import CoreManager, RpcResponseRouter
 from atom.model_engine.engine_utility import (
     PAUSE_GENERATION_CMD,
     RESUME_GENERATION_CMD,
@@ -99,7 +100,7 @@ def _resume(engine):
 
 def _close(engine):
     reply = _pause(engine, mode="drain")
-    assert "error" not in reply, reply
+    assert "error" not in reply and "refused" not in reply, reply
     return reply
 
 
@@ -203,10 +204,9 @@ def test_an_engine_that_is_held_refuses_and_keeps_admission_open(flag):
 
     reply = _pause(engine, mode="drain")
 
-    assert (
-        "cannot drain: the engine is held" in reply["error"]
-        and not engine.scheduler.admission_closed
-    )
+    # a refusal is a reply (not an error) so the manager learns which engines took the drain
+    assert "cannot drain: the engine is held" in reply["refused"] and "error" not in reply
+    assert not engine.scheduler.admission_closed and getattr(engine, flag), "the hold is untouched"
 
 
 @pytest.mark.parametrize("cls", ["prefill", "decode", "pp"])
@@ -226,7 +226,7 @@ def test_the_engines_that_cannot_drain_refuse(cls):
 
     reply = _pause(engine, mode="drain")
 
-    assert "cannot drain" in reply["error"]
+    assert "cannot drain" in reply["refused"]
     assert not getattr(sched, "admission_closed", False)
     # the manager reopens every engine it asked, the refusing ones included: that must be harmless
     assert "error" not in _resume(engine)
@@ -349,35 +349,48 @@ def test_keep_is_what_it_was_it_holds_the_engine_and_leaves_admission_alone():
 
 # ── the manager: close, poll, reopen ──────────────────────────────────────────────
 
-
-DRAIN = (
-    PAUSE_GENERATION_CMD,
-    "drain",
-)  # what the manager sends, and sends again to ask
-RESUME = (RESUME_GENERATION_CMD, None)
+DRAIN = (PAUSE_GENERATION_CMD, "drain")  # what the manager sends, and sends again to ask
 
 
-def _manager(sent, *, polls=(), refuse=None):
+def resume_of(*ranks):
+    """A resume the manager sent to these engines (``_ranks``)."""
+    return (RESUME_GENERATION_CMD, list(ranks))
+
+
+def _resumes(sent):
+    return [e for e in sent if isinstance(e, tuple) and e[0] == RESUME_GENERATION_CMD]
+
+
+def _manager(sent, *, polls=(), refused=(), engines=None, no_reply=False):
     """A manager whose engines answer from a script: ``polls`` is the ``drained`` of each engine per poll (the first
-    entry answers the first send), ``refuse`` an error the drain raises."""
+    entry answers the first send), ``refused`` the engines that refuse the drain (as a keep-paused one does), ``no_reply``
+    a transport that fails. A resume is recorded with its ``_ranks``."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._draining = False
+    engines = engines or (len(polls[0]) if polls else 2)
     script = iter(polls)
 
-    def sync(cmd, timeout=300.0, **kwargs):
-        sent.append((cmd, kwargs.get("mode")))
+    def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
         if cmd == RESUME_GENERATION_CMD:
+            sent.append((cmd, None if _ranks is None else list(_ranks)))
             return [{"cmd": cmd}]
-        if refuse:
-            raise RuntimeError(refuse)
-        return [{"cmd": cmd, "drained": d} for d in next(script, [True])]
+        sent.append((cmd, kwargs.get("mode")))
+        if no_reply:
+            raise TimeoutError("no reply to utility command 'pause_generation'")
+        drained = next(script, [True] * engines)
+        return [
+            {"cmd": cmd, "refused": "cannot drain: the engine is held"}
+            if i in refused
+            else {"cmd": cmd, "drained": drained[i]}
+            for i in range(engines)
+        ]
 
     mgr.broadcast_utility_command_sync = sync
     return mgr
 
 
-def test_the_body_runs_once_every_engine_is_drained_and_admission_reopens_after_it():
+def test_the_body_runs_once_every_engine_is_drained_and_the_resume_follows_it():
     sent = []
     mgr = _manager(sent, polls=[[False, True], [True, False], [True, True]])
 
@@ -386,40 +399,60 @@ def test_the_body_runs_once_every_engine_is_drained_and_admission_reopens_after_
         assert mgr._draining
         sent.append("body")
 
-    assert sent[-2:] == ["body", RESUME] and not mgr._draining
+    assert sent[-2:] == ["body", resume_of(0, 1)] and not mgr._draining
 
 
-def test_a_timeout_reopens_admission_and_raises():
+def test_a_timeout_resumes_the_accepted_engines_and_raises():
     sent = []
-    mgr = _manager(sent, polls=[[False]] * 1000)
+    mgr = _manager(sent, polls=[[False, False]] * 1000)
 
     with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
         pytest.fail("the body must not run")
 
-    assert sent[0] == DRAIN and sent[-1] == RESUME
-    assert not mgr._draining
+    assert sent[0] == DRAIN and sent[-1] == resume_of(0, 1) and not mgr._draining
 
 
-def test_an_exception_in_the_scope_reopens_admission_and_propagates():
+def test_an_exception_in_the_scope_resumes_and_propagates():
     sent = []
     mgr = _manager(sent)
 
     with pytest.raises(KeyError), mgr.drained():
         raise KeyError("the body failed")
 
-    assert sent[-1] == RESUME and not mgr._draining
+    assert sent[-1] == resume_of(0, 1) and not mgr._draining
     with mgr.drained():  # the next drain is not blocked
         pass
 
 
-def test_an_engine_that_refuses_reopens_the_others_and_raises():
+def test_a_keep_paused_group_refuses_the_drain_and_no_resume_is_sent():
     sent = []
-    mgr = _manager(sent, refuse="pipeline parallelism cannot drain")
+    mgr = _manager(sent, refused=(0, 1))
 
     with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
         pytest.fail("the body must not run")
 
-    assert sent == [DRAIN, RESUME] and not mgr._draining
+    assert sent == [DRAIN], "every engine refused: nothing to resume, someone else's pause stays"
+    assert not mgr._draining
+
+
+def test_a_partial_refusal_resumes_only_the_engines_that_accepted():
+    sent = []
+    mgr = _manager(sent, refused=(1,), engines=3)
+
+    with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
+        pytest.fail("the body must not run")
+
+    assert sent == [DRAIN, resume_of(0, 2)]  # engine 1 refused: not resumed
+
+
+def test_a_drain_whose_first_send_failed_resumes_every_engine():
+    sent = []
+    mgr = _manager(sent, no_reply=True)
+
+    with pytest.raises(TimeoutError, match="no reply"), mgr.drained():
+        pytest.fail("the body must not run")
+
+    assert sent == [DRAIN, (RESUME_GENERATION_CMD, None)], "which engines closed is unknown"
 
 
 def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
@@ -429,9 +462,9 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert mgr._draining and RESUME not in sent, "the outer drain is untouched"
+        assert mgr._draining and not _resumes(sent), "the outer drain is untouched"
 
-    assert sent[-1] == RESUME
+    assert _resumes(sent) == [resume_of(0, 1)]
 
 
 def test_a_concurrent_drain_from_another_thread_is_refused():
@@ -456,3 +489,74 @@ def test_a_concurrent_drain_from_another_thread_is_refused():
         thread.join(5)
 
     assert outcome == ["mgr: a drain is already active"]
+
+
+# ── a group of real engines behind the manager: a keep pause survives a refused drain ──────────────────────────
+
+
+def _group(engines):
+    """A manager whose commands reach real engines' handlers (``_ranks`` honoured), as ``_broadcast_and_wait`` does."""
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._draining = False
+    mgr.sent = []
+
+    def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
+        ranks = range(len(engines)) if _ranks is None else _ranks
+        mgr.sent.append((cmd, list(ranks)))
+        handler = "_handle_pause_generation" if cmd == PAUSE_GENERATION_CMD else "_handle_resume_generation"
+        return [getattr(_handler(engines[r])[0], handler)(kwargs) for r in ranks]
+
+    mgr.broadcast_utility_command_sync = sync
+    return mgr
+
+
+def test_a_refused_drain_leaves_a_keep_pause_in_force_and_resumes_nothing():
+    engines = [_engine(_running(1)[0]), _engine(_running(1)[0])]
+    for engine in engines:
+        engine.pause_generation = lambda deadline, e=engine: setattr(e, "_generation_paused", True)
+        _pause(engine)  # someone else's keep pause, on the whole group
+    mgr = _group(engines)
+
+    with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
+        pytest.fail("the body must not run")
+
+    assert all(e._generation_paused for e in engines), "the keep pause survives"
+    assert [c for c, _ in mgr.sent] == [PAUSE_GENERATION_CMD], "no resume was sent"
+    assert not any(e.scheduler.admission_closed for e in engines)
+
+
+def test_a_partly_refused_drain_reopens_only_the_engines_that_took_it():
+    kept, free = _engine(_running(1)[0]), _engine(_running(1)[0])
+    kept.pause_generation = lambda deadline: setattr(kept, "_generation_paused", True)
+    _pause(kept)
+    mgr = _group([kept, free])
+
+    with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained():
+        pytest.fail("the body must not run")
+
+    assert kept._generation_paused, "the keep pause of the refusing engine survives"
+    assert not free.scheduler.admission_closed, "the engine that took the drain is reopened"
+    assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [1])
+
+
+def test_the_manager_sends_a_utility_command_to_the_engines_it_names():
+    """``_broadcast_and_wait`` honours ``_ranks`` (the resume of a drain goes to the engines that took it only)."""
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr.control_sockets = [0, 1, 2]
+    mgr._rpc_router = RpcResponseRouter()
+    mgr._weight_sync_dispatch_token = None
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+    sent = []
+
+    def send(cmd, *, _ranks=None, request_id=None, **kwargs):
+        sent.append(list(_ranks))
+        for rank in _ranks:
+            mgr._rpc_router.route(request_id, (rank, {"cmd": cmd}))
+
+    mgr.broadcast_utility_command = send
+
+    assert len(mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, _ranks=[0, 2])) == 2
+    assert len(mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD)) == 3
+    assert sent == [[0, 2], [0, 1, 2]]
