@@ -43,6 +43,7 @@ from atom.model_ops.layernorm import (
     sp_allreduce_supported,
     sp_fused_allreduce_gemma_rms_norm,
     sp_fused_allreduce_gemma_rms_norm_mxfp8_quant,
+    tp1_gemma_rms_norm_mxfp8,
 )
 from atom.model_ops.linear import (
     MergedColumnParallelLinear,
@@ -828,6 +829,9 @@ class MiniMaxM3MoE(nn.Module):
             # EP decode: the glue epilogue's scale + add go into MegaMoE's combine launch
             _register_ep_combine_tail()
         self._owner_layer = None
+        # ATOM_MINIMAX_M3_EP_TAIL_NORM: set by the model when the next layer's input
+        # norm can take this layer's EP combine tail (`_defer_ep_tail_now`)
+        self._ep_tail_next = False
         # ATOM_MINIMAX_M3_MOE_ROUTED_FIRST: the router launches before the shared
         # MLP's kernels (dual stream + glue epilogue + fused router only).
         self._routed_first = bool(
@@ -936,6 +940,36 @@ class MiniMaxM3MoE(nn.Module):
         nxt = nxt() if nxt is not None else None
         return nxt is None or not nxt._forward_pre_hooks
 
+    def _defer_ep_tail_now(self, hidden_states: torch.Tensor) -> bool:
+        """Whether this call's EP combine tail may run in the next layer's input norm
+        (ATOM_MINIMAX_M3_EP_TAIL_NORM): that norm is the output's only reader -- a
+        decode-sized call of at least TAIL_NORM_MIN_ROWS rows (fewer run faster as the
+        plain tail + norm), a next layer that takes it, no hook on this layer (a DSpark
+        tap reads the layer's output) or on the next one, no global module hook."""
+        if not getattr(self, "_ep_tail_next", False):
+            return False
+        from torch.nn.modules import module as _nn_module
+
+        from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+            TAIL_MAX_TOKENS,
+            TAIL_NORM_MIN_ROWS,
+        )
+
+        if not TAIL_NORM_MIN_ROWS <= hidden_states.shape[0] <= TAIL_MAX_TOKENS:
+            return False
+        if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
+            return False
+        owner = self._owner_layer() if self._owner_layer is not None else None
+        if owner is None or owner._forward_hooks:
+            return False
+        nxt = getattr(owner, "_next_layer", None)
+        nxt = nxt() if nxt is not None else None
+        return (
+            nxt is not None
+            and getattr(nxt, "_ep_tail_norm", False)
+            and not nxt._forward_pre_hooks
+        )
+
     def _routed_plus_shared(
         self,
         hidden_states: torch.Tensor,
@@ -960,10 +994,21 @@ class MiniMaxM3MoE(nn.Module):
         defer = getattr(self, "_tail_in_ar", False) and self._defer_tail_now(
             hidden_states
         )
+        defer_ep = getattr(self, "_ep_tail_next", False) and self._defer_ep_tail_now(
+            hidden_states
+        )
+        # one deferral at a time: the EP tail's (next input norm) over the TP4 all-reduce's
+        defer = defer and not defer_ep
         with self._glue_epilogue(
             shared_output, self._routed_scale(), before=before_add
         ) as epilogue:
             with contextlib.ExitStack() as stack:
+                if defer_ep:
+                    from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+                        defer_to_next_norm,
+                    )
+
+                    stack.enter_context(defer_to_next_norm())
                 if launch_shared is not None:
 
                     def _after_router():
@@ -1822,6 +1867,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # DSpark tap buffer of this layer (MiniMaxM3Model.set_aux_hidden_state_rows), or None
         self._tap_buf = None
         self._tap_idx = -1
+        # ATOM_MINIMAX_M3_EP_TAIL_NORM: the input norm takes the previous MoE layer's
+        # deferred EP combine tail (`minimax_m3_ep_tail_input_norm`); set by the model
+        self._ep_tail_norm = False
         attn_cls = (
             MiniMaxM3SparseAttention
             if layer_num in _sparse_attention_layer_ids(config)
@@ -1959,6 +2007,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states, residual, self.input_layernorm
+                )
+            )
+        elif fuse_input_ar_rmsnorm_mxfp8 and self._ep_tail_norm:
+            # the previous MoE layer's combine tail, if deferred, runs in this launch
+            hidden_states, hidden_states_scale, residual = (
+                torch.ops.aiter.minimax_m3_ep_tail_input_norm(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
                 )
             )
         elif fuse_input_ar_rmsnorm_mxfp8:
@@ -2190,6 +2248,57 @@ class MiniMaxM3DecoderLayer(nn.Module):
 _TAP_LAYERS: dict = {}
 
 
+def minimax_m3_ep_tail_input_norm(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A TP 1 input norm (residual add + Gemma RMSNorm + group-32 MXFP8: E4M3, E8M0
+    scale, residual) after a MoE layer, decided per call (ATOM_MINIMAX_M3_EP_TAIL_NORM):
+    when that layer deferred its EP combine tail into this norm, one launch runs both
+    (``ep_tail_input_norm``); otherwise the norm alone (``tp1_gemma_rms_norm_mxfp8``).
+    A custom op, opaque to torch.compile: whether the tail was deferred is known only
+    when the call runs (a CUDA graph keeps the choice of its capture)."""
+    from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import ep_tail_input_norm
+
+    shape = hidden_states.shape
+    flat = hidden_states.view(-1, shape[-1])
+    fused = ep_tail_input_norm(flat, residual.view(-1, shape[-1]), weight, eps)
+    if fused is None:
+        return tp1_gemma_rms_norm_mxfp8(hidden_states, residual, weight, eps)
+    q, qs, res = fused
+    return q.view(shape), qs.view(*shape[:-1], shape[-1] // 32), res.view(shape)
+
+
+def _minimax_m3_ep_tail_input_norm_fake(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
+
+    shape = hidden_states.shape
+    return (
+        hidden_states.new_empty(shape, dtype=FP8_DTYPE),
+        hidden_states.new_empty(
+            (*shape[:-1], shape[-1] // 32), dtype=torch.float8_e8m0fnu
+        ),
+        torch.empty_like(hidden_states),
+    )
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_ep_tail_input_norm",
+    op_func=minimax_m3_ep_tail_input_norm,
+    mutates_args=(),
+    fake_impl=_minimax_m3_ep_tail_input_norm_fake,
+    # takes the MoE op's output tensor itself (a deferred tail is found by its storage)
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 def minimax_m3_dspark_tap_value(
     hidden_states: torch.Tensor, residual: torch.Tensor, layer_idx: int
 ) -> torch.Tensor:
@@ -2279,6 +2388,7 @@ class MiniMaxM3Model(nn.Module):
         for idx in range(self.start_layer, self.end_layer - 1):
             if isinstance(self.layers[idx], MiniMaxM3DecoderLayer):
                 self.layers[idx]._next_layer = weakref.ref(self.layers[idx + 1])
+        self._bind_ep_tail_norm()
         # The first layer's QKV runs the separate MXFP8 QKV GEMM (its input is the
         # embedding's norm, not a fused all-reduce norm): where AQ takes it, AQ must
         # sum K in that GEMM's order (`_fused_qkv_chain`).
@@ -2325,6 +2435,40 @@ class MiniMaxM3Model(nn.Module):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _bind_ep_tail_norm(self) -> None:
+        """ATOM_MINIMAX_M3_EP_TAIL_NORM: pair every EP MoE layer whose combine tail
+        is ATOM's one-launch tail (the glue epilogue on MegaMoE) with the next layer's
+        TP 1 MXFP8 input norm, which then takes that tail when the MoE defers it
+        (`MiniMaxM3MoE._defer_ep_tail_now`). TP 1 (DP attention) only: a TP > 1 norm
+        all-reduces first."""
+        if not (
+            envs.ATOM_MINIMAX_M3_EP_TAIL_NORM
+            and envs.ATOM_M3_TP1_NORM_MXFP8
+            and envs.ATOM_MINIMAX_M3_GLUON_AR_MXFP8
+            and get_tensor_model_parallel_world_size() == 1
+        ):
+            return
+        pairs = 0
+        for idx in range(self.start_layer, self.end_layer - 1):
+            layer, nxt = self.layers[idx], self.layers[idx + 1]
+            if not (
+                isinstance(layer, MiniMaxM3DecoderLayer)
+                and isinstance(nxt, MiniMaxM3DecoderLayer)
+                and layer.is_moe_layer
+            ):
+                continue
+            moe = layer.block_sparse_moe
+            if moe._glue_epilogue is None or not getattr(moe.experts, "use_ep", False):
+                continue
+            moe._ep_tail_next = True
+            nxt._ep_tail_norm = True
+            pairs += 1
+        _log_once(
+            "ep_tail_norm",
+            f"MiniMax-M3: {pairs} EP MoE layer(s) hand their combine tail to the next "
+            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM)",
+        )
 
     def set_aux_hidden_state_rows(self, layer_ids, buffers) -> None:
         """The drafter's tap buffers (spec decode ``arm_aux_capture``): a MoE layer's tap

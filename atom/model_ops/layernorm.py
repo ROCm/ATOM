@@ -1187,8 +1187,25 @@ def fused_allreduce_gemma_rms_norm_mxfp8_quant(
         out_fp8, scale_out = quantize_fp8(normed)
         return out_fp8, scale_out, residual_out
 
-    # TP 1: residual add + the norm `norm` runs + its group-32 MXFP8 quant
-    # (quantize_fp8) in one launch of the same aiter kernel, bit for bit the two.
+    return tp1_gemma_rms_norm_mxfp8(
+        hidden_states, residual, norm.weight.data, norm.variance_epsilon, emit_bf16
+    )
+
+
+def tp1_gemma_rms_norm_mxfp8(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    emit_bf16: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """TP 1 (ATOM_M3_TP1_NORM_MXFP8): residual add + the Gemma RMSNorm + its
+    group-32 MXFP8 quant (quantize_fp8) in one launch of the same aiter kernel,
+    bit for bit the two. Returns (E4M3, E8M0 scale, residual), or with
+    ``emit_bf16`` (E4M3, E8M0 scale, normalized bf16 row, residual)."""
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
 
     from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
@@ -1205,8 +1222,8 @@ def fused_allreduce_gemma_rms_norm_mxfp8_quant(
         out_fp8,
         scale_out,
         x,
-        norm.weight.data,
-        norm.variance_epsilon,
+        weight,
+        eps,
         q_out_unquantized=normed,
         q_res_out=residual_out,
         q_residual=residual.view(-1, shape[-1]),
