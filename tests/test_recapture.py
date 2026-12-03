@@ -9,7 +9,6 @@ the engine class that drives it."""
 import contextlib
 import queue
 import sys
-import types
 from types import SimpleNamespace
 
 import pytest
@@ -284,7 +283,9 @@ class _Buckets:
         return self._keys.keys()
 
 
-def _runner(model_runner, monkeypatch, *, enforce_eager=False, fail=None, not_ready=None):
+def _runner(
+    model_runner, monkeypatch, *, enforce_eager=False, fail=None, not_ready=None
+):
     """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. No
     group: the one rank votes for itself."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
@@ -503,7 +504,9 @@ def test_engines_that_do_not_answer_after_their_watchdogs_leave_the_hold_in_plac
 
 
 def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
-    wedged = _ok(1, status="wedged", graphs="failed", error="stuck", restart_required=True)
+    wedged = _ok(
+        1, status="wedged", graphs="failed", error="stuck", restart_required=True
+    )
     mgr = _Mgr(replies=[_ok(0), wedged])
 
     engine = _llm(mgr)  # keeps the scope it holds open

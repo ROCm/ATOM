@@ -1048,7 +1048,9 @@ class EngineUtilityHandler:
             replies = [RpcResult(payload.request_id, 0, error=repr(exc))]
         # A rank that did not answer is stuck, or gone: wedged, whatever it was doing.
         values = [r.value for r in replies if r.ok]
-        statuses = {v["status"] for v in values} | {"wedged" for r in replies if not r.ok}
+        statuses = {v["status"] for v in values} | {
+            "wedged" for r in replies if not r.ok
+        }
         status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
         error = (
             "; ".join(
@@ -1069,7 +1071,9 @@ class EngineUtilityHandler:
             self.graphs_fault = ("blocked", error)
         else:
             self.graphs_fault = (status, error)
-        logger.info(f"{self.label}: recapture {status}" + (f": {error}" if error else ""))
+        logger.info(
+            f"{self.label}: recapture {status}" + (f": {error}" if error else "")
+        )
         reply = {
             "cmd": RECAPTURE_CMD,
             "result": {

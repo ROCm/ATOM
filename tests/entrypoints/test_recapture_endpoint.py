@@ -109,7 +109,12 @@ def test_a_missed_deadline_is_a_504(server):
 def test_an_engine_that_is_not_ok_is_a_500_that_carries_the_report(server):
     client, fake = server
     engines = [
-        {**REPORT["engines"][0], "status": "failed", "graphs": "failed", "error": "oom"},
+        {
+            **REPORT["engines"][0],
+            "status": "failed",
+            "graphs": "failed",
+            "error": "oom",
+        },
         {**REPORT["engines"][0], "engine": 1, "status": "failed", "error": "peer"},
     ]
     fake.outcome = {**REPORT, "recaptured": False, "engines": engines}

@@ -268,7 +268,10 @@ class LLMEngine:
     def graph_faults(self) -> list[str]:
         """What each engine's last recapture left it with, as it pushed it
         (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or ""."""
-        return [s.get("graphs_fault", "") for s in self.core_mgr.latest_metrics.copy().values()]
+        return [
+            s.get("graphs_fault", "")
+            for s in self.core_mgr.latest_metrics.copy().values()
+        ]
 
     def recapture(
         self,
@@ -324,7 +327,9 @@ class LLMEngine:
                 )
             except TimeoutError as exc:
                 self._wedged_scope = scope.pop_all()  # as below
-                raise RuntimeError(f"restart required: no engine answered: {exc}") from exc
+                raise RuntimeError(
+                    f"restart required: no engine answered: {exc}"
+                ) from exc
             engines = [
                 {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
             ]
