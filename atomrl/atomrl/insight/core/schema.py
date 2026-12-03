@@ -190,11 +190,21 @@ def accepts_schema(version: int) -> bool:
     return isinstance(version, int) and 1 <= version <= SCHEMA_VERSION
 
 
+def _integer(value: Any, name: str, optional: bool = False) -> int | None:
+    """A JSON integer field. A float is invalid, even a whole or an infinite one."""
+    if value is None and optional:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, not {value!r}")
+    return value
+
+
 def decode_event(record: Mapping[str, Any], header: Mapping[str, Any]) -> InsightEvent:
     """Rebuild an event from a decoded JSONL record and its file's header.
 
     Raises:
-        TypeError: If the record or its attributes aren't a JSON object.
+        TypeError: If the record or its attributes aren't a JSON object, or a
+            field that holds an integer holds something else.
         ValueError: If the record is from a newer schema or lacks a field.
     """
     if not isinstance(record, Mapping):
@@ -213,14 +223,14 @@ def decode_event(record: Mapping[str, Any], header: Mapping[str, Any]) -> Insigh
         kind=str(record["kind"]),
         name=str(record.get("name", "")),
         run_id=str(header["run_id"]),
-        attempt_id=int(header["attempt_id"]),
+        attempt_id=_integer(header["attempt_id"], "attempt_id"),
         source_id=str(header["source_id"]),
-        sequence_id=int(record["sequence_id"]),
-        wall_time_ns=int(record["wall_time_ns"]),
-        monotonic_time_ns=int(record["monotonic_time_ns"]),
-        step=record.get("step"),
-        start_ns=record.get("start_ns"),
-        end_ns=record.get("end_ns"),
+        sequence_id=_integer(record["sequence_id"], "sequence_id"),
+        wall_time_ns=_integer(record["wall_time_ns"], "wall_time_ns"),
+        monotonic_time_ns=_integer(record["monotonic_time_ns"], "monotonic_time_ns"),
+        step=_integer(record.get("step"), "step", optional=True),
+        start_ns=_integer(record.get("start_ns"), "start_ns", optional=True),
+        end_ns=_integer(record.get("end_ns"), "end_ns", optional=True),
         clock=record.get("clock"),
         attrs=freeze_attrs(attrs),
     )

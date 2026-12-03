@@ -84,6 +84,42 @@ def test_invalid_and_unknown_records_are_counted(sink, tmp_path) -> None:
     assert stats.invalid_records == 1 and stats.unknown_kinds == {"future_kind": 1}
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        '"sequence_id": 1e999',
+        '"wall_time_ns": Infinity',
+        '"monotonic_time_ns": NaN',
+        '"sequence_id": 7.0',
+        '"step": 1e999',
+        '"start_ns": 1.5',
+        '"end_ns": true',
+    ],
+)
+def test_a_number_that_isnt_an_integer_is_counted_not_raised(
+    sink, tmp_path, field
+) -> None:
+    sink.write_batch([_event(0)])
+    sink.close()
+    path = tmp_path / events_file_name("controller")
+    record = {
+        "schema_version": 1,
+        "kind": "step",
+        "sequence_id": 9,
+        "wall_time_ns": 1,
+        "monotonic_time_ns": 1,
+    }
+    name = field.split(":")[0].strip('"')
+    record.pop(name, None)
+    line = json.dumps(record)[:-1] + f", {field}}}\n"
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.write(json.dumps({**record, name: 10, "sequence_id": 10}) + "\n")
+    events, stats = read_events_file(path)
+    assert [e.sequence_id for e in events] == [0, 10]
+    assert stats.invalid_records == 1
+
+
 def test_unknown_option_is_an_error() -> None:
     with pytest.raises(OptionError, match="unknown option"):
         JsonlSink({"path": "/tmp/x"})
