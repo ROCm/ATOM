@@ -1,5 +1,7 @@
 //! gRPC engine: the only subtree that imports `mesh_grpc::*`.
 
+#[cfg(feature = "grpc-client")]
+pub(crate) mod atom;
 pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
@@ -15,7 +17,7 @@ use async_trait::async_trait;
 use futures::Stream;
 
 use crate::core::placement::PlacementPlan;
-use crate::core::Worker;
+use crate::core::{LoadReservation, Worker};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -24,6 +26,7 @@ use crate::routers::prepare::generation_payload::{GenerationPayload, PdMetadata}
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::TokenChunk;
 use crate::routers::token_handle::token_handle::{TokenHandle, TokenSource};
+use crate::tokenizer::traits::Tokenizer;
 
 pub use pd_stream_merge::merge_pd_streams;
 
@@ -34,6 +37,38 @@ pub(crate) trait Dispatcher: Send + Sync {
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
     ) -> Result<TokenHandle, EngineError>;
+
+    /// `dispatch` with the request's tokenizer, with which an ATOM worker's
+    /// stop strings are encoded.
+    async fn dispatch_with_tokenizer(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        _tokenizer: &Arc<dyn Tokenizer>,
+    ) -> Result<TokenHandle, EngineError> {
+        self.dispatch(placement, payload).await
+    }
+
+    /// `dispatch_with_tokenizer` for a placement whose load dispatch holds
+    /// (`holds_load`), with the reservation the plan's selection took on its decode
+    /// worker: dispatch keeps it as that worker's load instead of charging again.
+    async fn dispatch_reserved(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        decode_load: Option<LoadReservation>,
+    ) -> Result<TokenHandle, EngineError> {
+        drop(decode_load);
+        self.dispatch_with_tokenizer(placement, payload, tokenizer)
+            .await
+    }
+
+    /// Whether dispatch takes `placement`'s load itself, releasing each worker's
+    /// as its part ends, so the pipeline takes none.
+    fn holds_load(&self, _placement: &PlacementPlan) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -45,24 +80,126 @@ impl Dispatcher for GrpcEngine {
     ) -> Result<TokenHandle, EngineError> {
         GrpcEngine::dispatch(self, placement, payload).await
     }
+
+    async fn dispatch_with_tokenizer(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+    ) -> Result<TokenHandle, EngineError> {
+        GrpcEngine::dispatch_with_tokenizer(self, placement, payload, tokenizer).await
+    }
+
+    async fn dispatch_reserved(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+        decode_load: Option<LoadReservation>,
+    ) -> Result<TokenHandle, EngineError> {
+        self.dispatch_inner(placement, payload, Some(tokenizer), decode_load)
+            .await
+    }
+
+    #[cfg(feature = "grpc-client")]
+    fn holds_load(&self, placement: &PlacementPlan) -> bool {
+        self.atom_pairs.is_some() && atom::pair::atom_pair(placement).is_some()
+    }
 }
 
 #[derive(Clone, Default)]
-pub struct GrpcEngine {}
+pub struct GrpcEngine {
+    /// Runs ATOM pairs; without it, an ATOM pair fails.
+    #[cfg(feature = "grpc-client")]
+    atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    /// How each ATOM request is sent, alone or as a pair's leg.
+    #[cfg(feature = "grpc-client")]
+    atom_calls: atom::AtomCalls,
+}
 
 impl GrpcEngine {
     pub fn new() -> Self {
-        Self {}
+        Self::default()
     }
 
+    /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
+    #[cfg(feature = "grpc-client")]
+    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+        Self {
+            atom_pairs: Some(Arc::new(pairs)),
+            ..Self::default()
+        }
+    }
+
+    /// With `workers`, every ATOM request goes over its instance's Session rather than
+    /// a Generate call of its own; a Session is released once none of its instance's
+    /// workers is in `workers`.
+    #[cfg(feature = "grpc-client")]
+    pub(crate) fn with_atom_session(
+        self,
+        workers: Option<Arc<crate::core::WorkerRegistry>>,
+    ) -> Self {
+        let atom_calls = match workers {
+            Some(workers) => {
+                let sessions = atom::session::AtomSessions::releasing_removed(workers);
+                atom::AtomCalls::Session(Arc::new(sessions))
+            }
+            None => atom::AtomCalls::Generate,
+        };
+        Self { atom_calls, ..self }
+    }
+
+    /// Without a tokenizer, a request with stop strings fails for an ATOM worker;
+    /// see `dispatch_with_tokenizer`.
     pub async fn dispatch(
         &self,
         placement: &PlacementPlan,
         payload: &mut GenerationPayload,
     ) -> Result<TokenHandle, EngineError> {
+        self.dispatch_inner(placement, payload, None, None).await
+    }
+
+    pub async fn dispatch_with_tokenizer(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: &Arc<dyn Tokenizer>,
+    ) -> Result<TokenHandle, EngineError> {
+        self.dispatch_inner(placement, payload, Some(tokenizer), None)
+            .await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        placement: &PlacementPlan,
+        payload: &mut GenerationPayload,
+        tokenizer: Option<&Arc<dyn Tokenizer>>,
+        decode_load: Option<LoadReservation>,
+    ) -> Result<TokenHandle, EngineError> {
+        #[cfg(not(feature = "grpc-client"))]
+        drop(decode_load);
+        #[cfg(feature = "grpc-client")]
+        if let Some([prefill, decode]) = atom::pair::atom_pair(placement) {
+            let pairs = self.atom_pairs.as_ref().ok_or_else(|| EngineError::Http {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                message: "an ATOM pair needs the gRPC P/D router".to_string(),
+            })?;
+            let tokenizer = tokenizer.map(|t| t.as_ref());
+            let load = atom::pair::PairLoad {
+                prefill_tokens: placement.prefill_tokens(),
+                decode: decode_load,
+            };
+            return pairs
+                .dispatch(&self.atom_calls, prefill, decode, payload, tokenizer, load)
+                .await;
+        }
+        #[cfg(feature = "grpc-client")]
+        if let Some(refusal) = atom::pair::mixed_pair_refusal(placement) {
+            return Err(refusal);
+        }
         match placement {
             PlacementPlan::Single { worker, .. } => {
-                self.dispatch_one(worker, payload, ProtoErrorRole::Worker)
+                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, tokenizer)
                     .await
             }
             PlacementPlan::Pair {
@@ -74,12 +211,11 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
-                let (prefill_result, decode_result) = tokio::join!(
-                    self.dispatch_one(prefill, payload_ref, ProtoErrorRole::Prefill),
-                    self.dispatch_one(decode, payload_ref, ProtoErrorRole::Decode),
-                );
-                let prefill_stream = prefill_result?;
-                let decode_stream = decode_result?;
+                // The first leg to fail drops the other, which cancels its call.
+                let (prefill_stream, decode_stream) = tokio::try_join!(
+                    self.dispatch_one(prefill, payload_ref, ProtoErrorRole::Prefill, tokenizer),
+                    self.dispatch_one(decode, payload_ref, ProtoErrorRole::Decode, tokenizer),
+                )?;
                 Ok(merge_pd_streams(
                     prefill_stream,
                     decode_stream,
@@ -89,11 +225,13 @@ impl GrpcEngine {
         }
     }
 
+    #[cfg_attr(not(feature = "grpc-client"), allow(unused_variables))]
     async fn dispatch_one(
         &self,
         worker: &Arc<dyn Worker>,
         payload: &GenerationPayload,
         role: ProtoErrorRole,
+        tokenizer: Option<&Arc<dyn Tokenizer>>,
     ) -> Result<TokenHandle, EngineError> {
         let mut client = get_grpc_client_from_worker(worker)
             .await
@@ -105,6 +243,15 @@ impl GrpcEngine {
             }
             GrpcClient::Vllm(_) => {
                 ProtoGenerateRequest::Vllm(Box::new(payload_to_proto::to_vllm_proto(payload)))
+            }
+            #[cfg(feature = "grpc-client")]
+            GrpcClient::Atom(atom_client) => {
+                let tokenizer = tokenizer.map(|t| t.as_ref());
+                let request = atom::request::generate_request(payload, worker.as_ref(), tokenizer)?;
+                let (streamed, started) = (request.stream, std::time::Instant::now());
+                let responses = self.atom_calls.start(worker, atom_client, request).await?;
+                let stream = atom::stream::AtomStream::start(responses, streamed, started).await?;
+                return Ok(TokenHandle::new(stream));
             }
         };
 

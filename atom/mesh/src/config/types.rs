@@ -53,6 +53,45 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
     }
 }
 
+/// What `least_load` compares first when it places a decode request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LeastLoadOrder {
+    /// Reserved KV tokens plus one request-equivalent per in-flight request: the
+    /// engine's `least_tokens`. With prompts far longer than the request-equivalent
+    /// this evens the tokens of the workers and leaves their request counts apart.
+    #[default]
+    #[serde(rename = "tokens")]
+    Tokens,
+    /// In-flight requests first, reserved KV tokens among equal counts: the engine's
+    /// `least_requests`. The DP ranks of one engine step together, so the rank with
+    /// the most rows sets every rank's decode step.
+    #[serde(rename = "requests")]
+    Requests,
+}
+
+impl std::fmt::Display for LeastLoadOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens => write!(f, "tokens"),
+            Self::Requests => write!(f, "requests"),
+        }
+    }
+}
+
+impl std::str::FromStr for LeastLoadOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tokens" | "least_tokens" => Ok(Self::Tokens),
+            "requests" | "least_requests" => Ok(Self::Requests),
+            other => Err(format!(
+                "unsupported least_load order: {other} (tokens or requests)"
+            )),
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -72,6 +111,13 @@ pub struct RouterConfig {
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
+    /// Send every request to an ATOM gRPC worker over its instance's Session.
+    #[serde(default)]
+    pub atom_grpc_session: bool,
+    /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
+    /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
+    #[serde(default)]
+    pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
     pub host: String,
@@ -81,12 +127,31 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
+    /// With `dp_aware`, address DP ranks on the prefill pool only: a decode worker stays
+    /// one worker, and its engine places each request on a rank.
+    #[serde(default)]
+    pub dp_aware_prefill_only: bool,
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
     /// The admin port of each master of the Mooncake Store a worker offloads to.
     #[serde(default = "default_mooncake_admin_port")]
     pub mooncake_admin_port: u16,
+    /// How long a request waits for the stores its workers load from to answer.
+    #[serde(default = "default_kv_storage_deadline_ms")]
+    pub kv_storage_deadline_ms: u64,
+    /// What a token a worker loads from a store counts for in routing, against one on its
+    /// device; 0 asks no store.
+    #[serde(default)]
+    pub kv_storage_weight: f64,
+    /// The least a load from a store costs a request in `agentic`, in tokens of prefill
+    /// queued ahead of it; 0 costs a load by its size alone.
+    #[serde(default)]
+    pub kv_storage_load_cost: u32,
+    /// What a token a worker copies in from its share group counts for in routing, against
+    /// one on its device; 0 ignores share groups.
+    #[serde(default = "default_kv_share_weight")]
+    pub kv_share_weight: f64,
     pub api_key: Option<String>,
     pub metrics: Option<MetricsConfig>,
     pub log_dir: Option<String>,
@@ -384,6 +449,65 @@ pub enum PolicyConfig {
         #[serde(default = "default_load_factor")]
         load_factor: f64,
     },
+
+    /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
+    /// worker's GPU cache does not hold, plus a token charge per in-flight request.
+    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
+    /// for requests the index cannot match. Prefill and regular pools only.
+    #[serde(rename = "agentic")]
+    Agentic {
+        /// Tokens charged per in-flight request; keep it equal to the engine's
+        /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Seconds between text tree evictions (default: 120)
+        #[serde(default = "default_agentic_eviction_interval_secs")]
+        eviction_interval_secs: u64,
+        /// Size the text tree is evicted down to (default: 67108864)
+        #[serde(default = "default_agentic_max_tree_size")]
+        max_tree_size: usize,
+        /// Tokens of prefill queued ahead that a request accepts on the worker whose
+        /// device cache holds its prefix before it is placed elsewhere (default: 0)
+        #[serde(default)]
+        stay_margin: u64,
+        /// Prefill tokens queued on every worker from which a store load counts in
+        /// full and costs one token, as the engine's share_cache counts it (default:
+        /// 0, never)
+        #[serde(default)]
+        busy_tokens: u64,
+        /// What a store load costs on a worker with no request in flight, in place
+        /// of the store's load cost (default: unset, the store's load cost always)
+        #[serde(default)]
+        idle_load_cost: Option<u32>,
+    },
+
+    /// Lowest outstanding decode load at `url@rank`. By `order`: reserved KV tokens
+    /// plus one request-equivalent per in-flight request, or in-flight requests
+    /// first and reserved KV tokens among equal counts.
+    #[serde(rename = "least_load")]
+    LeastLoad {
+        /// Cost of one in-flight request, in tokens, under the `tokens` order. Same
+        /// default as `agentic` and the engine's `ATOM_DP_LB_REQ_EQUIV`.
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// What is compared first (default: tokens)
+        #[serde(default)]
+        order: LeastLoadOrder,
+    },
+}
+
+fn default_request_token_equivalent() -> u64 {
+    crate::policies::AgenticConfig::default()
+        .cost
+        .request_token_equivalent
+}
+
+fn default_agentic_eviction_interval_secs() -> u64 {
+    crate::policies::AgenticConfig::default().eviction_interval_secs
+}
+
+fn default_agentic_max_tree_size() -> usize {
+    crate::policies::AgenticConfig::default().max_tree_size
 }
 
 fn default_prefix_token_count() -> usize {
@@ -403,6 +527,8 @@ impl PolicyConfig {
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
+            PolicyConfig::Agentic { .. } => "agentic",
+            PolicyConfig::LeastLoad { .. } => "least_load",
         }
     }
 }
@@ -500,6 +626,14 @@ fn default_mooncake_admin_port() -> u16 {
     9003
 }
 
+fn default_kv_storage_deadline_ms() -> u64 {
+    3
+}
+
+fn default_kv_share_weight() -> f64 {
+    0.9
+}
+
 impl Default for RouterConfig {
     fn default() -> Self {
         Self {
@@ -519,8 +653,13 @@ impl Default for RouterConfig {
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
+            dp_aware_prefill_only: false,
             kv_events: false,
             mooncake_admin_port: default_mooncake_admin_port(),
+            kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
+            kv_storage_weight: 0.0,
+            kv_storage_load_cost: 0,
+            kv_share_weight: default_kv_share_weight(),
             api_key: None,
             metrics: None,
             log_dir: None,
@@ -538,6 +677,8 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
+            atom_grpc_session: false,
+            atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
@@ -564,6 +705,39 @@ impl RouterConfig {
             };
         }
         config
+    }
+
+    /// Interval for `power_of_two`'s load sample. Uses the smallest configured
+    /// `load_check_interval_secs`. Without that policy, the startup check
+    /// interval remains, and the monitor does not fetch.
+    pub fn load_sample_interval_secs(&self) -> u64 {
+        let mut intervals = Vec::new();
+        let mut push = |policy: &PolicyConfig| {
+            if let PolicyConfig::PowerOfTwo {
+                load_check_interval_secs,
+            } = policy
+            {
+                intervals.push(*load_check_interval_secs);
+            }
+        };
+        push(&self.policy);
+        if let RoutingMode::PrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &self.mode
+        {
+            if let Some(policy) = prefill_policy {
+                push(policy);
+            }
+            if let Some(policy) = decode_policy {
+                push(policy);
+            }
+        }
+        intervals
+            .into_iter()
+            .min()
+            .unwrap_or(self.worker_startup_check_interval_secs)
     }
 
     pub fn resolved_prepare_pool(&self) -> ConfigResult<PoolConfig> {
@@ -610,13 +784,19 @@ impl RouterConfig {
 
     /// Whether the HTTP PD router's and ext-proc's planners select decode first and
     /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping. gRPC
-    /// PD does not map ranks.
+    /// PD maps an ATOM pair's ranks under idx2idx on any backend, and plans so.
     pub fn prefill_on_decode_rank(&self) -> bool {
         matches!(self.backend, BackendType::Atom)
             && matches!(
                 self.atom_pd_rank_mapping_policy,
                 AtomPdRankMappingPolicy::Idx2Idx
             )
+    }
+
+    /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
+    /// concurrently with prefill: `--atom-pd-concurrent` on the ATOM backend.
+    pub fn atom_pd_concurrent_dispatch(&self) -> bool {
+        matches!(self.backend, BackendType::Atom) && self.atom_pd_concurrent
     }
 
     /// Create a new configuration with mode and policy
@@ -927,6 +1107,20 @@ mod tests {
             load_check_interval_secs: 60,
         };
         assert_eq!(power_of_two.name(), "power_of_two");
+
+        let agentic: PolicyConfig = serde_json::from_str(r#"{"type":"agentic"}"#).unwrap();
+        assert_eq!(agentic.name(), "agentic");
+        assert!(matches!(
+            agentic,
+            PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 67108864,
+                stay_margin: 0,
+                busy_tokens: 0,
+                idle_load_cost: None,
+            }
+        ));
     }
 
     #[test]

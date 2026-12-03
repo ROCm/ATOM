@@ -92,7 +92,33 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::DpSticky => {}
+            PolicyConfig::Random
+            | PolicyConfig::RoundRobin
+            | PolicyConfig::DpSticky
+            | PolicyConfig::LeastLoad { .. } => {}
+            PolicyConfig::Agentic {
+                request_token_equivalent: _,
+                eviction_interval_secs,
+                max_tree_size,
+                stay_margin: _,
+                busy_tokens: _,
+                idle_load_cost: _,
+            } => {
+                if *eviction_interval_secs == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "eviction_interval_secs".to_string(),
+                        value: eviction_interval_secs.to_string(),
+                        reason: "Must be > 0".to_string(),
+                    });
+                }
+                if *max_tree_size == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "max_tree_size".to_string(),
+                        value: max_tree_size.to_string(),
+                        reason: "Must be > 0".to_string(),
+                    });
+                }
+            }
             PolicyConfig::CacheAware {
                 cache_threshold,
                 balance_abs_threshold: _,
@@ -218,6 +244,27 @@ impl ConfigValidator {
                 value: config.worker_startup_check_interval_secs.to_string(),
                 reason: "Must be > 0".to_string(),
             });
+        }
+
+        if config.kv_storage_deadline_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "kv_storage_deadline_ms".to_string(),
+                value: config.kv_storage_deadline_ms.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+
+        for (field, weight) in [
+            ("kv_storage_weight", config.kv_storage_weight),
+            ("kv_share_weight", config.kv_share_weight),
+        ] {
+            if !(0.0..=1.0).contains(&weight) {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: weight.to_string(),
+                    reason: "Must be between 0 and 1".to_string(),
+                });
+            }
         }
 
         Ok(())
@@ -362,6 +409,32 @@ impl ConfigValidator {
                         });
                     }
                 }
+
+                // Decode has no prefill charge, so agentic would pin long sessions to it.
+                if let PolicyConfig::Agentic { .. } = config.mode.get_decode_policy(&config.policy)
+                {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason:
+                            "agentic places prefill only; set --decode-policy to another policy"
+                                .to_string(),
+                    });
+                }
+
+                // least_load's reservation is decode KV. On prefill it would rank
+                // the wrong pool.
+                if let PolicyConfig::LeastLoad { .. } =
+                    config.mode.get_prefill_policy(&config.policy)
+                {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason: "least_load places PD decode only; set --prefill-policy to another policy"
+                            .to_string(),
+                    });
+                }
+            } else if let PolicyConfig::LeastLoad { .. } = &config.policy {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "least_load places PD decode only; set --pd-disaggregation and --decode-policy least_load"
+                        .to_string(),
+                });
             }
         }
 
@@ -434,6 +507,37 @@ mod tests {
             assert!(error.to_string().contains("prepare_pool."), "{error}");
         }
         RouterConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn kv_storage_deadline_must_be_positive() {
+        let config = RouterConfig {
+            kv_storage_deadline_ms: 0,
+            ..Default::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("kv_storage_deadline_ms"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn kv_storage_weight_must_be_a_fraction() {
+        for weight in [-0.1, 1.5, f64::NAN] {
+            let config = RouterConfig {
+                kv_storage_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_storage_weight"), "{error}");
+            let config = RouterConfig {
+                kv_share_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_share_weight"), "{error}");
+        }
     }
 
     #[test]
@@ -659,6 +763,83 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_agentic_places_prefill_only() {
+        let agentic = PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 60,
+            max_tree_size: 1000,
+            stay_margin: 0,
+            busy_tokens: 0,
+            idle_load_cost: None,
+        };
+        let pd = |main: PolicyConfig, prefill, decode| {
+            let mode = RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                decode_urls: vec!["http://decode1:8000".to_string()],
+                prefill_policy: prefill,
+                decode_policy: decode,
+            };
+            ConfigValidator::validate(&RouterConfig::new(mode, main))
+        };
+
+        assert!(pd(PolicyConfig::Random, Some(agentic.clone()), None).is_ok());
+        let dp_sticky = Some(PolicyConfig::DpSticky);
+        assert!(pd(agentic.clone(), None, dp_sticky).is_ok());
+        let error = pd(agentic.clone(), None, None).unwrap_err().to_string();
+        assert!(error.contains("agentic places prefill only"), "{error}");
+        assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
+    }
+
+    #[test]
+    fn test_validate_least_load_places_pd_decode_only() {
+        let least_load = PolicyConfig::LeastLoad {
+            request_token_equivalent: 512,
+            order: Default::default(),
+        };
+        let regular = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            least_load.clone(),
+        );
+        let error = ConfigValidator::validate(&regular).unwrap_err().to_string();
+        assert!(
+            error.contains("least_load places PD decode only"),
+            "{error}"
+        );
+
+        let pd = |main: PolicyConfig, prefill, decode| {
+            ConfigValidator::validate(&RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: prefill,
+                    decode_policy: decode,
+                },
+                main,
+            ))
+        };
+        assert!(pd(
+            PolicyConfig::Random,
+            Some(PolicyConfig::DpSticky),
+            Some(least_load.clone())
+        )
+        .is_ok());
+        let prefill_error = pd(PolicyConfig::Random, Some(least_load.clone()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            prefill_error.contains("set --prefill-policy"),
+            "{prefill_error}"
+        );
+        let fallback_error = pd(least_load, None, None).unwrap_err().to_string();
+        assert!(
+            fallback_error.contains("set --prefill-policy"),
+            "{fallback_error}"
+        );
     }
 
     #[test]

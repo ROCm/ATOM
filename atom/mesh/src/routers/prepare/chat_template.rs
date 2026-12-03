@@ -1,12 +1,19 @@
 //! Chat-template rendering helpers: turn `ChatMessage` lists into the JSON
 //! shape that HuggingFace chat templates consume.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{json, Value};
 
-use super::fast_tokenizer::FastTokenizer;
+use super::{
+    fast_tokenizer::FastTokenizer,
+    message_tools::{qualified_name, MessageTools},
+};
 use crate::{
+    core::{worker::RuntimeType, Worker},
     protocols::{
         chat::{ChatCompletionRequest, ChatMessage},
         common::StringOrArray,
@@ -26,7 +33,52 @@ pub struct ProcessedMessages {
     pub stop_sequences: Option<StringOrArray>,
 }
 
-/// Process chat messages and apply the HuggingFace chat template.
+/// The label with the template kwargs an ATOM worker renders chats with by default:
+/// GetModelInfo's `default_chat_template_kwargs_json`, a JSON object.
+const DEFAULT_TEMPLATE_KWARGS_LABEL: &str = "default_chat_template_kwargs_json";
+
+/// A model's default template kwargs, from the first of its `workers` with the label.
+pub(crate) fn default_template_kwargs(
+    workers: &[Arc<dyn Worker>],
+) -> Result<Option<HashMap<String, Value>>, String> {
+    workers
+        .iter()
+        .find_map(|worker| worker.metadata().labels.get(DEFAULT_TEMPLATE_KWARGS_LABEL))
+        .map(|json| {
+            serde_json::from_str(json)
+                .map_err(|e| format!("Invalid {DEFAULT_TEMPLATE_KWARGS_LABEL} label {json}: {e}"))
+        })
+        .transpose()
+}
+
+/// Why atomesh cannot render chats as `workers`' ATOM worker does, if it cannot: the
+/// worker reports no chat template and the router sets none (`configured`). A model
+/// with `ChatControls` renders with its encoder instead (`chat_render`).
+pub(crate) fn atom_chat_render_gap(
+    workers: &[Arc<dyn Worker>],
+    configured: bool,
+) -> Option<String> {
+    if configured {
+        return None;
+    }
+    workers
+        .iter()
+        .filter(|worker| worker.metadata().runtime_type == RuntimeType::Atom)
+        .find(|worker| {
+            worker.chat_template().is_none()
+                && !worker.metadata().labels.contains_key("chat_template")
+        })
+        .map(|worker| {
+            format!(
+                "its ATOM worker {} renders them without a chat template, which atomesh needs",
+                worker.url()
+            )
+        })
+}
+
+/// Process chat messages and apply the HuggingFace chat template, with the
+/// request's `reasoning_effort` and then its `chat_template_kwargs` as the
+/// template kwargs.
 ///
 /// Requires a HuggingFace tokenizer (directly or via `CachedTokenizer` or
 /// `FastTokenizer`); other tokenizer kinds return an error because the gRPC path
@@ -34,6 +86,83 @@ pub struct ProcessedMessages {
 pub fn process_chat_messages(
     request: &ChatCompletionRequest,
     tokenizer: &dyn Tokenizer,
+) -> Result<ProcessedMessages, String> {
+    render_chat_messages(
+        request,
+        &request.messages,
+        tokenizer,
+        &template_kwargs(request),
+        None,
+    )
+}
+
+/// What an ATOM worker's chats render with besides the template, from its `labels`: its
+/// default template kwargs and its reasoning toggle, compared as JSON.
+pub(crate) fn render_settings(labels: &HashMap<String, String>) -> [Option<Value>; 2] {
+    [DEFAULT_TEMPLATE_KWARGS_LABEL, super::REASONING_TOGGLE_LABEL].map(|label| {
+        let json = labels.get(label)?;
+        Some(serde_json::from_str(json).unwrap_or_else(|_| Value::from(json.as_str())))
+    })
+}
+
+/// The kwargs a chat renders with: `default_kwargs`, then its reasoning effort and its own.
+pub(crate) fn merged_template_kwargs(
+    request: &ChatCompletionRequest,
+    default_kwargs: Option<&HashMap<String, Value>>,
+) -> HashMap<String, Value> {
+    let mut combined_template_kwargs = default_kwargs.cloned().unwrap_or_default();
+
+    if let Some(reasoning_effort) = &request.reasoning_effort {
+        combined_template_kwargs.insert(
+            "reasoning_effort".to_string(),
+            Value::String(reasoning_effort.clone()),
+        );
+    }
+
+    if let Some(template_kwargs) = &request.chat_template_kwargs {
+        for (key, value) in template_kwargs {
+            combined_template_kwargs.insert(key.clone(), value.clone());
+        }
+    }
+    combined_template_kwargs
+}
+
+/// The function name a tool declares as sent.
+fn sent_name(tool: &Value) -> Option<&str> {
+    tool.get("function")?.get("name")?.as_str()
+}
+
+/// As `process_chat_messages`, rendered with `template_kwargs`, the merged kwargs, and
+/// each message given its own `message_tools`, as ATOM's HTTP chat renders them.
+pub fn process_chat_messages_with_kwargs(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    template_kwargs: &HashMap<String, Value>,
+    message_tools: Option<&MessageTools>,
+) -> Result<ProcessedMessages, String> {
+    render_chat_messages(
+        request,
+        &request.messages,
+        tokenizer,
+        template_kwargs,
+        message_tools,
+    )
+}
+
+/// The template kwargs `process_chat_messages` renders `request` with.
+pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
+    merged_template_kwargs(request, None)
+}
+
+/// `process_chat_messages` with `messages` in place of the request's own,
+/// `template_kwargs` as the template kwargs, and each message given its own
+/// `message_tools`.
+pub(crate) fn render_chat_messages(
+    request: &ChatCompletionRequest,
+    messages: &[ChatMessage],
+    tokenizer: &dyn Tokenizer,
+    template_kwargs: &HashMap<String, Value>,
+    message_tools: Option<&MessageTools>,
 ) -> Result<ProcessedMessages, String> {
     let any = tokenizer.as_any();
     let hf_tokenizer = any.downcast_ref::<HuggingFaceTokenizer>().or_else(|| {
@@ -51,9 +180,17 @@ pub fn process_chat_messages(
     };
 
     let content_format = hf_tokenizer.chat_template_content_format();
-    let mut transformed_messages = process_content_format(&request.messages, content_format)?;
+    let mut transformed_messages = process_content_format(messages, content_format)?;
 
     process_tool_call_arguments(&mut transformed_messages)?;
+    if let Some(declared) = message_tools {
+        for (message, tools) in transformed_messages.iter_mut().zip(declared.0.iter()) {
+            if let (Some(message), Some(tools)) = (message.as_object_mut(), tools) {
+                let tools = serde_json::to_value(tools).map_err(|e| e.to_string())?;
+                message.insert("tools".to_string(), tools);
+            }
+        }
+    }
 
     let tools_json: Option<Vec<Value>> = request
         .tools
@@ -66,33 +203,33 @@ pub fn process_chat_messages(
         })
         .transpose()
         .map_err(|e| format!("Failed to serialize tools: {}", e))?;
-
-    let kwargs_capacity = 1 + request.chat_template_kwargs.as_ref().map_or(0, |k| k.len());
-    let mut combined_template_kwargs = HashMap::with_capacity(kwargs_capacity);
-
-    if let Some(reasoning_effort) = &request.reasoning_effort {
-        combined_template_kwargs.insert(
-            "reasoning_effort".to_string(),
-            Value::String(reasoning_effort.clone()),
-        );
-    }
-
-    if let Some(template_kwargs) = &request.chat_template_kwargs {
-        for (key, value) in template_kwargs {
-            combined_template_kwargs.insert(key.clone(), value.clone());
+    // Namespaced top-level tools render as sent, those `request` keeps by name, or the
+    // one a namespaced named choice qualifies.
+    let sent = message_tools.and_then(|declared| declared.1.as_deref());
+    let choice = message_tools
+        .and_then(MessageTools::qualified_choice)
+        .and_then(Result::ok);
+    let tools_json = match (tools_json, sent) {
+        (Some(_), Some(sent)) => {
+            let kept: HashSet<&str> = request
+                .tools
+                .iter()
+                .flatten()
+                .map(|tool| tool.function.name.as_str())
+                .collect();
+            let kept = sent.iter().filter(|tool| match &choice {
+                Some(choice) => qualified_name(tool).as_ref() == Some(choice),
+                None => sent_name(tool).is_some_and(|n| kept.contains(n)),
+            });
+            Some(kept.cloned().collect())
         }
-    }
-
-    let final_template_kwargs = if combined_template_kwargs.is_empty() {
-        None
-    } else {
-        Some(&combined_template_kwargs)
+        (typed, _) => typed,
     };
 
     let params = ChatTemplateParams {
         add_generation_prompt: true,
         tools: tools_json.as_deref(),
-        template_kwargs: final_template_kwargs,
+        template_kwargs: (!template_kwargs.is_empty()).then_some(template_kwargs),
         ..Default::default()
     };
 

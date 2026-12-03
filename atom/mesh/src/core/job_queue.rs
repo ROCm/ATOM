@@ -422,7 +422,10 @@ impl JobQueue {
                         health_failure_threshold: router_config.health_check.failure_threshold,
                         disable_health_check: router_config.health_check.disable_health_check,
                         max_connection_attempts: router_config.health_check.success_threshold * 10,
-                        dp_aware: router_config.dp_aware,
+                        // A decode worker stays one worker under
+                        // `dp_aware_prefill_only`: its engine picks the rank.
+                        dp_aware: router_config.dp_aware
+                            && !(router_config.dp_aware_prefill_only && worker_type == "decode"),
                     };
 
                     let job = Job::AddWorker {
@@ -478,7 +481,7 @@ impl JobQueue {
                 // Tokenizer removal is synchronous and fast
                 if let Some(entry) = context.tokenizer_registry.remove_by_id(&request.id) {
                     crate::routers::prepare::thread_tokenizer::release_copies(&entry.id);
-                    context.chats_without_template.write().remove(&entry.id);
+                    context.forget_tokenizer(&entry.id);
                     info!(
                         "Successfully removed tokenizer '{}' (id: {})",
                         entry.name, entry.id

@@ -225,9 +225,13 @@ async fn flush_cache(State(state): State<Arc<AppState>>, _req: Request) -> Respo
 }
 
 async fn get_loads(State(state): State<Arc<AppState>>, _req: Request) -> Response {
-    WorkerManager::get_all_worker_loads(&state.context.worker_registry, &state.context.client)
-        .await
-        .into_response()
+    WorkerManager::get_all_worker_loads(
+        &state.context.worker_registry,
+        &state.context.client,
+        state.context.router_config.backend,
+    )
+    .await
+    .into_response()
 }
 
 async fn create_worker(
@@ -253,7 +257,7 @@ async fn kv_event_sources(State(state): State<Arc<AppState>>) -> Response {
 
 async fn kv_storage_sources(State(state): State<Arc<AppState>>) -> Response {
     match &state.context.kv_storage {
-        Some(storage) => Json(storage.status(&state.context.client).await).into_response(),
+        Some(storage) => Json(storage.status().await).into_response(),
         None => (StatusCode::NOT_FOUND, "KV events are off (--kv-events)").into_response(),
     }
 }
@@ -617,6 +621,8 @@ async fn serve_with_prepare_pool(
             name,
             source: tokenizer_source.clone(),
             chat_template_path: config.router_config.chat_template.clone(),
+            inline_chat_template: None,
+            worker_id: None,
             cache_config: config.router_config.tokenizer_cache.to_option(),
             fail_on_duplicate: false,
         };

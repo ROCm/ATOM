@@ -10,7 +10,7 @@ Atomesh can also run in an **ATOM standalone** mode. In this mode, Python owns t
 - **Regular mode**: Single-pool routing as a performance baseline
 - **Dual protocol**: HTTP and gRPC through a shared reliability layer
 - **gRPC pipeline**: Rust-side tokenization, reasoning parsing, and tool-call execution for high throughput
-- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, and prefix-hash strategies, with DP-aware scheduling where applicable
+- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, prefix-hash, and PD-decode least-load strategies, with DP-aware scheduling where applicable
 - **Reliability**: Retries with exponential backoff, per-worker circuit breakers, rate limiting, and request queuing
 - **Observability**: 40+ Prometheus metrics and structured logging
 - **Multi-backend**: SGLang worker backend
@@ -140,8 +140,9 @@ image must provide `protoc` either way, for `smg-grpc-client`.
 ATOM standalone mode starts the ATOM engine in Python, while Rust Mesh serves
 the OpenAI API (template, tokenizer, parsers, SSE) and hands each request's
 token ids to the engine through the token bridge. A model whose chat template
-is Python (DeepSeek-V4's encoder, Kimi-K3's tokenizer) has its prompt rendered
-by ATOM instead. Enable the Atomesh entrypoint through
+is Python (DeepSeek-V3.2's, V4's and V4.1's encoders, Kimi-K3's tokenizer) is
+rendered in Rust too, as ATOM renders it (see below). Enable the Atomesh
+entrypoint through
 `USE_ATOMESH_ENTRYPOINTS=1`:
 
 ```bash
@@ -165,12 +166,29 @@ without `mesh-only`, it defaults to ATOM standalone mode.
 ```bash
 ./target/release/atomesh launch \
   --worker-urls http://worker1:8000 http://worker2:8000 \
-  --policy cache_aware
+  --policy cache_aware \
+  --backend atom
 
 USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
   --worker-urls http://worker1:8000 http://worker2:8000 \
   --policy cache_aware
 ```
+
+ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
+the router keys an image chat as it would for SGLang: two chats that differ only
+in an image past `prefix_hash`'s token window, or after a long shared text, get
+the same `cache_aware` or `prefix_hash` key, though ATOM keys every KV block of
+a media prompt by all its media and shares no block between them. The binary
+defaults to `--backend sglang`; the Python entrypoint's `mesh-only` passes
+`--backend atom` unless the command line sets `--backend` (or its alias
+`--runtime`) itself, so put `--backend sglang` there to route to SGLang workers.
+
+`--backend atom` also changes how the router discovers an HTTP worker's model:
+it reads `/v1/models` instead of SGLang's `/server_info` and `/model_info`, and
+the model id it returns names the worker's model. For a worker serving under an
+alias (`--served-model-name`) that id is the alias, so the router loads the
+worker's tokenizer from `--tokenizer-path` or `--model-path` when either is
+set, and from the model id only otherwise.
 
 ### Envoy external processing
 
@@ -204,6 +222,14 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 
 Prefill entries may include an optional bootstrap port (e.g. for Mooncake KV cache transfer).
 
+With `--backend atom`, `--atom-pd-concurrent` (default off) sends a relay-mode
+`/v1/chat/completions` request to decode while prefill runs, as a two-line body
+on `/v1/pd/late_kv/chat/completions`: the request, then prefill's
+`kv_transfer_params` once prefill answers. Decode needs `ATOM_PD_LATE_KV=1`; a
+decode that answers 404 gets the serial relay's request instead (logged once).
+A prefill failure aborts decode's body before the second line, so decode
+enqueues nothing.
+
 Messages and Responses have no PD adapter: in PD mode `/v1/messages` and
 `/v1/responses` return `501 unsupported_api_topology`. Serve them from regular
 HTTP workers.
@@ -226,6 +252,26 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 
 Supported reasoning parsers: `deepseek-r1`, `qwen3`, `qwen3-thinking`, `kimi`, `glm45`, `glm47`, `step3`, `minimax`.  
 Supported tool parsers: `json`, `python`, `xml`.
+
+#### ATOM gRPC workers
+
+An ATOM instance started with `--grpc-port` serves its own gRPC service,
+`atom.grpc.v1.AtomEngine` (`atom/entrypoints/grpc/atom_grpc.proto`). atomesh detects it
+without a runtime flag (probing SGLang, then vLLM, then ATOM) and reads its model,
+tokenizer path, chat template, default template kwargs and reasoning markers from
+GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo.
+
+```bash
+python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001
+./target/release/atomesh launch --worker-urls grpc://worker1:31001
+```
+
+atomesh renders and tokenizes each chat and sends ATOM token ids, the stop strings as
+token ids and the chat's structured-output fields; ATOM P/D pairs keep ATOM's relay or
+chunked KV transfer. Image, video, audio and embedding input is refused for ATOM
+workers, as is `/v1/responses`. Each request is one Generate call; with
+`--atom-grpc-session`, every request to an instance shares one Session stream instead,
+one message per engine step.
 
 ## Architecture
 
@@ -252,7 +298,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
 | `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
-| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port`: tainted or not |
+| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port`: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
 
 ## Load balancing
 
@@ -260,19 +306,34 @@ Supported tool parsers: `json`, `python`, `xml`.
 |--------|-------------|
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
-| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
+| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` (0.9) per token, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers |
 | `prefix_hash` | Consistent prefix hashing |
+| `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
+| `least_load` | PD decode only. Lowest outstanding load at `url@rank`, by `--least-load-order`. `tokens` (default, the engine's `least_tokens`): prompt tokens reserved from selection until the decode response ends, plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request; with prompts far longer than that weight it evens the ranks' tokens and leaves their request counts apart. `requests` (the engine's `least_requests`): in-flight requests first, reserved prompt tokens among ranks with equal counts; use it for the DP ranks of one decode engine, which step together, so the rank with the most rows sets every rank's decode step. A request with no token count counts as one request and makes the choice compare in-flight counts |
 
 In PD mode, use `--prefill-policy` and `--decode-policy` for per-mode overrides.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
-`501 token_routing_unsupported`. So do chats for a model whose tokenizer
-llm-tokenizer renders with a built-in encoder chosen from `config.json`, not a
-chat template, such as DeepSeek V3.2 and V4
-([#3377](https://github.com/ROCm/ATOM/issues/3377)). Use a policy that does not
-need tokens, such as `cache_aware` or `round_robin`, for these models and APIs.
+`501 token_routing_unsupported`. Use a policy that does not need tokens, such
+as `cache_aware` or `round_robin`, for these APIs.
+
+The router renders a chat it tokenizes with the model's chat template and the
+request's `reasoning_effort` and `chat_template_kwargs`. A checkpoint whose
+`config.json` has `model_type` `deepseek_v32`, `deepseek_v4`, `deepseek_v41`
+(or its `deepseek_v41_text` / `deepseek_v41_dspark`), `kimi_k3` or `kimi_k31`
+renders with llm-tokenizer's port of the model's encoder instead,
+given the chat as ATOM's server gives it (`routers/prepare/chat_render.rs`):
+the body as sent, `thinking` and `reasoning_effort` resolved by ATOM's
+reasoning controls (for V4.1, `minimal` as `low`, `medium` and `xhigh` as
+`high`, `none` as chat mode), and the prompt's text encoded as ATOM encodes
+it, so its tokens are ATOM's (`test_requests_tokenize_as_on_atom`). The
+same render prepares the chats of the gRPC and ATOM standalone routers. A
+tokenizer llm-tokenizer renders with a built-in encoder chosen from
+`config.json`, whose `model_type` is none of these, is refused at registration
+([#3377](https://github.com/ROCm/ATOM/issues/3377)): its chats would render
+otherwise than ATOM renders them.
 
 ## Tokenization
 

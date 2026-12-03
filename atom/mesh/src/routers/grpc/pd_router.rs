@@ -6,16 +6,19 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
+#[cfg(feature = "grpc-client")]
+use super::engine::{atom::pair::AtomPairs, GrpcEngine};
 use super::{
     completion_adapter::{
-        completion_to_generate, wrap_generate_response_as_completion,
+        completion_to_generate, without_logprobs, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
+    router::{atom_chat_refusal, atom_serves, logprobs_refused, media_refused},
 };
 use crate::{
     app_context::AppContext,
-    config::types::RetryConfig,
+    config::types::{AtomPdRankMappingPolicy, RetryConfig},
     core::{
         is_retryable_status, ConnectionMode, RetryExecutor, WorkerRegistry, WorkerType,
         UNKNOWN_MODEL_ID,
@@ -24,7 +27,11 @@ use crate::{
     protocols::{
         chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     },
-    routers::{comm::error, RouterTrait},
+    routers::{
+        comm::error,
+        prepare::{self, inference::ParsedInference},
+        RouterTrait, SentChatBody,
+    },
 };
 
 #[derive(Clone)]
@@ -45,7 +52,20 @@ impl GrpcPDRouter {
         }
 
         let worker_registry = ctx.worker_registry.clone();
-        let pipeline = Pipeline::new_pd(worker_registry.clone(), ctx.policy_registry.clone());
+        let mapping = ctx.router_config.atom_pd_rank_mapping_policy;
+        // Under idx2idx an ATOM pair's prefill runs on the decode's rank: plan decode first.
+        let pipeline = Pipeline::new_pd(
+            worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            mapping == AtomPdRankMappingPolicy::Idx2Idx,
+        );
+        #[cfg(feature = "grpc-client")]
+        let pipeline = {
+            let pairs = AtomPairs::new(worker_registry.clone(), mapping).await?;
+            let engine = GrpcEngine::with_atom_pairs(pairs);
+            let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
+            pipeline.with_engine(engine.with_atom_session(sessions))
+        };
 
         Ok(GrpcPDRouter {
             worker_registry,
@@ -111,11 +131,14 @@ impl GrpcPDRouter {
         .await
     }
 
+    /// Route a chat, its prompt rendered from its body as `sent` where the
+    /// caller has it (`prepare::sent_chat_body`).
     async fn route_chat_impl(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
+        sent: Option<SentChatBody>,
     ) -> Response {
         debug!(
             "Processing chat completion request for model: {} (PD mode)",
@@ -135,9 +158,10 @@ impl GrpcPDRouter {
                 let headers = headers_cloned.clone();
                 let model_id = model_id_cloned.clone();
                 let components = Arc::clone(&components);
+                let sent = sent.clone();
                 async move {
                     pipeline
-                        .execute_chat(request, headers, model_id, components)
+                        .execute_chat_with(request, headers, model_id, components, sent)
                         .await
                 }
             },
@@ -205,7 +229,36 @@ impl RouterTrait for GrpcPDRouter {
         body: &GenerateRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if atom_serves(&self.worker_registry, model_id) {
+            if ParsedInference::generate_carries_media(body) {
+                return media_refused();
+            }
+            if body.return_logprob == Some(true) {
+                return logprobs_refused();
+            }
+        }
         self.route_generate_impl(headers, body, model_id).await
+    }
+
+    fn sent_chat_body(
+        &self,
+        sent: &[u8],
+        model_id: Option<&str>,
+    ) -> Result<Option<SentChatBody>, Response> {
+        prepare::sent_chat_body(sent, model_id, &self.app_context)
+    }
+
+    async fn route_chat_as_sent(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &ChatCompletionRequest,
+        sent: Option<SentChatBody>,
+        model_id: Option<&str>,
+    ) -> Response {
+        if let Some(refused) = atom_chat_refusal(&self.worker_registry, body, model_id) {
+            return refused;
+        }
+        self.route_chat_impl(headers, body, model_id, sent).await
     }
 
     async fn route_chat(
@@ -214,7 +267,10 @@ impl RouterTrait for GrpcPDRouter {
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_chat_impl(headers, body, model_id).await
+        if let Some(refused) = atom_chat_refusal(&self.worker_registry, body, model_id) {
+            return refused;
+        }
+        self.route_chat_impl(headers, body, model_id, None).await
     }
 
     async fn route_completion(
@@ -224,6 +280,7 @@ impl RouterTrait for GrpcPDRouter {
         model_id: Option<&str>,
     ) -> Response {
         let synthetic = match completion_to_generate(body) {
+            Ok(g) if atom_serves(&self.worker_registry, model_id) => without_logprobs(g),
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };

@@ -3,8 +3,8 @@ use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use crate::{
     config::{
         AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigError, ConfigResult,
-        HealthCheckConfig, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
-        TokenizerCacheConfig,
+        HealthCheckConfig, LeastLoadOrder, MetricsConfig, PolicyConfig, RetryConfig, RouterConfig,
+        RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
@@ -230,7 +230,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -263,9 +263,47 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
+    /// Tokens the agentic and least_load policies charge per in-flight request; keep
+    /// it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    pub agentic_request_token_equivalent: u64,
+
+    /// Tokens of prefill queued ahead that agentic lets a request accept on the worker
+    /// whose device cache holds its prefix (the longest any worker holds, and at least
+    /// half the prompt) before it places the request elsewhere; 0 lets the cost decide
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub agentic_stay_margin: u64,
+
+    /// Prefill tokens queued on every worker from which agentic counts a prefix a
+    /// worker would load from the store in full and the load at one token, as the
+    /// engine's share_cache placement does: with a queue everywhere the least queue
+    /// saves more than a load costs; 0 keeps the store's weight and load cost always
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub agentic_busy_tokens: u64,
+
+    /// Tokens agentic charges for a store load on a worker with no request in flight,
+    /// in place of --kv-storage-load-cost: data-parallel ranks step together, so a
+    /// rank with nothing to do takes a request for the price of the load, while one
+    /// queued behind another on the rank that holds its prefix lengthens the step for
+    /// every rank; unset keeps --kv-storage-load-cost always
+    #[arg(long, help_heading = "Routing Policy")]
+    pub agentic_idle_load_cost: Option<u32>,
+
+    /// What least_load compares first: `tokens` (reserved KV tokens plus the
+    /// request-equivalent per in-flight request, the engine's least_tokens) or
+    /// `requests` (in-flight requests, then reserved KV tokens, the engine's
+    /// least_requests: the DP ranks of one decode engine step together)
+    #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
+    pub least_load_order: LeastLoadOrder,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
+
+    /// With --dp-aware, address DP ranks on the prefill pool only: each decode engine
+    /// keeps placing requests on its own ranks (its --dp-load-balance)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_aware_prefill_only: bool,
 
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM),
     /// replaying missed batches from engines that keep them
@@ -277,6 +315,31 @@ pub struct CliArgs {
     /// Store a worker offloads to; /kv_storage/sources shows every store and its pools
     #[arg(long, default_value_t = 9003, help_heading = "Routing Policy")]
     pub mooncake_admin_port: u16,
+
+    /// With --kv-storage-weight, how long a request waits for the stores its workers load
+    /// from to say what they hold of the prompt, in milliseconds. Past it a store's lookup
+    /// has no answer at all, and counts toward the store's breaker
+    #[arg(long, default_value_t = 3, help_heading = "Routing Policy")]
+    pub kv_storage_deadline_ms: u64,
+
+    /// With --kv-events, what a token a worker's engine will load from the Mooncake Store
+    /// it reads counts for in cache_aware's match rate (0 to 1), against one its device
+    /// cache holds. Above 0, a request waits for the stores that could add to it; 0 asks none
+    #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    pub kv_storage_weight: f64,
+
+    /// With --kv-storage-weight, the least a load from the Mooncake Store costs a request
+    /// in agentic, in tokens of prefill queued ahead of it. An engine admits a loaded
+    /// prefix about as much later whatever its size, so a few tokens loaded are not nearly
+    /// free; 0 costs a load by its size alone
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub kv_storage_load_cost: u32,
+
+    /// With --kv-events, what a token a worker's engine will copy in from the device pool of
+    /// another rank of its share group (ATOM's umbp_pool) counts for in cache_aware's match
+    /// rate (0 to 1), against one its own device cache holds; 0 ignores share groups
+    #[arg(long, default_value_t = 0.9, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    pub kv_share_weight: f64,
 
     // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
@@ -290,7 +353,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -298,7 +361,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -307,6 +370,12 @@ pub struct CliArgs {
     /// selects decode first and prefill among the workers on its rank
     #[arg(long, default_value = "none", value_parser = ["none", "idx2idx"], help_heading = "PD Disaggregation")]
     pub atom_pd_rank_mapping_policy: String,
+
+    /// ATOM-only: in relay mode, send a /v1/chat/completions request to decode while
+    /// prefill runs and pass prefill's KV metadata as a late line (decode needs
+    /// ATOM_PD_LATE_KV=1; a decode that answers 404 gets the serial relay)
+    #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
+    pub atom_pd_concurrent: bool,
 
     /// Timeout in seconds for worker startup and registration
     #[arg(long, default_value_t = 1800, help_heading = "PD Disaggregation")]
@@ -492,9 +561,21 @@ pub struct CliArgs {
     pub tool_call_parser: Option<String>,
 
     // ==================== Backend ====================
-    /// Backend runtime to use
+    /// Backend runtime of the workers; ATOM workers need `atom`
+    ///
+    /// ATOM workers need `atom` in regular mode as in PD mode: it keys an
+    /// image chat by all its media, as ATOM's prefix cache does. It also
+    /// discovers an HTTP worker's model through `/v1/models`, whose model id
+    /// (an alias under `--served-model-name`) names the worker's model;
+    /// `--tokenizer-path` and `--model-path` take precedence over it for the
+    /// worker's tokenizer.
     #[arg(long, value_enum, default_value_t = Backend::Sglang, alias = "runtime", help_heading = "Backend")]
     pub backend: Backend,
+
+    /// Send every request to an ATOM gRPC worker over one Session per instance,
+    /// rather than a Generate call per request
+    #[arg(long, default_value_t = false, help_heading = "Backend")]
+    pub atom_grpc_session: bool,
 
     // ==================== Control Plane Authentication ====================
     /// API key for worker connections
@@ -560,6 +641,18 @@ impl CliArgs {
             "prefix_hash" => PolicyConfig::PrefixHash {
                 prefix_token_count: self.prefix_token_count,
                 load_factor: self.prefix_hash_load_factor,
+            },
+            "agentic" => PolicyConfig::Agentic {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                eviction_interval_secs: self.eviction_interval,
+                max_tree_size: self.max_tree_size,
+                stay_margin: self.agentic_stay_margin,
+                busy_tokens: self.agentic_busy_tokens,
+                idle_load_cost: self.agentic_idle_load_cost,
+            },
+            "least_load" => PolicyConfig::LeastLoad {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                order: self.least_load_order,
             },
             _ => PolicyConfig::RoundRobin,
         }
@@ -638,6 +731,7 @@ impl CliArgs {
             .mode(mode)
             .backend(self.backend.into())
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
+            .atom_pd_concurrent(self.atom_pd_concurrent)
             .policy(policy)
             .connection_mode(connection_mode)
             .host(&self.host)
@@ -692,10 +786,16 @@ impl CliArgs {
             .maybe_reasoning_parser(self.reasoning_parser.as_ref())
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
+            .dp_aware_prefill_only(self.dp_aware_prefill_only)
             .kv_events(self.kv_events)
             .mooncake_admin_port(self.mooncake_admin_port)
+            .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
+            .kv_storage_weight(self.kv_storage_weight)
+            .kv_storage_load_cost(self.kv_storage_load_cost)
+            .kv_share_weight(self.kv_share_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
+            .atom_grpc_session(self.atom_grpc_session)
             .build()
     }
 
@@ -757,6 +857,23 @@ mod tests {
     }
 
     #[test]
+    fn atom_pd_concurrent_flag_maps_to_router_config() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(Vec::new())
+                .unwrap()
+        };
+        assert!(!parse(&["atomesh"]).atom_pd_concurrent);
+        assert!(!CliArgs::default().atom_pd_concurrent);
+        let config = parse(&["atomesh", "--backend", "atom", "--atom-pd-concurrent"]);
+        assert!(config.atom_pd_concurrent && config.atom_pd_concurrent_dispatch());
+        // The flag has no effect off the ATOM backend.
+        let config = parse(&["atomesh", "--backend", "sglang", "--atom-pd-concurrent"]);
+        assert!(config.atom_pd_concurrent && !config.atom_pd_concurrent_dispatch());
+    }
+
+    #[test]
     fn cli_prepare_options_map_to_router_config() {
         let args = CliArgs::try_parse_from([
             "atomesh",
@@ -811,6 +928,51 @@ mod tests {
             assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 10);
             assert_eq!(config.resolved_max_tokenize_bytes(), 8192);
         }
+    }
+
+    #[tokio::test]
+    async fn cli_kv_share_weight_reaches_the_kv_event_monitor() {
+        use crate::{
+            app_context::AppContext, core::prepare_pool::PreparePoolRuntime,
+            kv_index::PrefixMatchProvider,
+        };
+
+        let args = CliArgs::try_parse_from(["atomesh", "--kv-events", "--kv-share-weight", "0.5"])
+            .unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let context = AppContext::from_config(config, 5, runtime.handle())
+            .await
+            .unwrap();
+        assert_eq!(context.kv_event_monitor.unwrap().share_weight(), 0.5);
+    }
+
+    #[test]
+    fn atom_grpc_session_reaches_the_router_config() {
+        let session = |args: &[&str]| {
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(Vec::new()).unwrap().atom_grpc_session
+        };
+        assert!(!session(&["atomesh"]));
+        assert!(session(&["atomesh", "--atom-grpc-session"]));
+    }
+
+    #[test]
+    fn cli_kv_storage_options_map_to_router_config() {
+        let args = CliArgs::try_parse_from([
+            "atomesh",
+            "--kv-storage-weight",
+            "0.5",
+            "--kv-storage-deadline-ms",
+            "7",
+            "--kv-storage-load-cost",
+            "65536",
+        ])
+        .unwrap();
+        let config = args.to_router_config(Vec::new()).unwrap();
+        assert_eq!(config.kv_storage_weight, 0.5);
+        assert_eq!(config.kv_storage_deadline_ms, 7);
+        assert_eq!(config.kv_storage_load_cost, 65536);
     }
 
     #[test]
@@ -922,6 +1084,58 @@ mod tests {
             PolicyConfig::DpSticky
         ));
     }
+
+    #[test]
+    fn cli_accepts_agentic_with_its_request_weight() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
+                     --agentic-request-token-equivalent 256 --agentic-stay-margin 4096 \
+                     --agentic-busy-tokens 65536 --agentic-idle-load-cost 2048";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("agentic is a prefill policy").router_args;
+        let expected = PolicyConfig::Agentic {
+            request_token_equivalent: 256,
+            eviction_interval_secs: 120,
+            max_tree_size: 67108864,
+            stay_margin: 4096,
+            busy_tokens: 65536,
+            idle_load_cost: Some(2048),
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn cli_gives_least_load_its_order() {
+        let flags = "atomesh --pd-disaggregation --decode-policy least_load";
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("least_load is a decode policy")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Tokens,
+                ..
+            }
+        ));
+
+        let flags = format!("{flags} --least-load-order requests");
+        let args = Cli::try_parse_from(flags.split_whitespace())
+            .expect("requests is an order")
+            .router_args;
+        let parsed = args.parse_policy(args.decode_policy.as_deref().unwrap());
+        assert!(matches!(
+            parsed,
+            PolicyConfig::LeastLoad {
+                order: LeastLoadOrder::Requests,
+                ..
+            }
+        ));
+
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy least_load --least-load-order rows";
+        assert!(Cli::try_parse_from(flags.split_whitespace()).is_err());
+    }
 }
 
 impl Default for CliArgs {
@@ -942,14 +1156,25 @@ impl Default for CliArgs {
             max_tree_size: 67_108_864,
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
+            agentic_request_token_equivalent: 512,
+            agentic_stay_margin: 0,
+            agentic_busy_tokens: 0,
+            agentic_idle_load_cost: None,
+            least_load_order: LeastLoadOrder::Tokens,
             dp_aware: false,
+            dp_aware_prefill_only: false,
             kv_events: false,
             mooncake_admin_port: 9003,
+            kv_storage_deadline_ms: 3,
+            kv_storage_weight: 0.0,
+            kv_storage_load_cost: 0,
+            kv_share_weight: 0.9,
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,
             decode_policy: None,
             atom_pd_rank_mapping_policy: "none".to_string(),
+            atom_pd_concurrent: false,
             worker_startup_timeout_secs: 1800,
             worker_startup_check_interval: 30,
             log_dir: None,
@@ -994,6 +1219,7 @@ impl Default for CliArgs {
             reasoning_parser: None,
             tool_call_parser: None,
             backend: Backend::Sglang,
+            atom_grpc_session: false,
             api_key: None,
             tls_cert_path: None,
             tls_key_path: None,

@@ -165,6 +165,17 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Sends every request to an ATOM gRPC worker over its instance's Session.
+    pub fn atom_grpc_session(mut self, enable: bool) -> Self {
+        self.config.atom_grpc_session = enable;
+        self
+    }
+
+    pub fn atom_pd_concurrent(mut self, enable: bool) -> Self {
+        self.config.atom_pd_concurrent = enable;
+        self
+    }
+
     pub fn host<S: Into<String>>(mut self, host: S) -> Self {
         self.config.host = host.into();
         self
@@ -369,6 +380,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn dp_aware_prefill_only(mut self, enable: bool) -> Self {
+        self.config.dp_aware_prefill_only = enable;
+        self
+    }
+
     pub fn kv_events(mut self, enable: bool) -> Self {
         self.config.kv_events = enable;
         self
@@ -376,6 +392,26 @@ impl RouterConfigBuilder {
 
     pub fn mooncake_admin_port(mut self, port: u16) -> Self {
         self.config.mooncake_admin_port = port;
+        self
+    }
+
+    pub fn kv_storage_deadline_ms(mut self, ms: u64) -> Self {
+        self.config.kv_storage_deadline_ms = ms;
+        self
+    }
+
+    pub fn kv_storage_weight(mut self, weight: f64) -> Self {
+        self.config.kv_storage_weight = weight;
+        self
+    }
+
+    pub fn kv_storage_load_cost(mut self, tokens: u32) -> Self {
+        self.config.kv_storage_load_cost = tokens;
+        self
+    }
+
+    pub fn kv_share_weight(mut self, weight: f64) -> Self {
+        self.config.kv_share_weight = weight;
         self
     }
 
@@ -491,6 +527,17 @@ impl RouterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An embedder sends ATOM requests over the Session with the builder alone.
+    #[test]
+    fn test_atom_grpc_session_is_set_by_the_builder() {
+        let built = |enable| {
+            let builder = RouterConfigBuilder::new().regular_mode(Vec::new());
+            builder.atom_grpc_session(enable).build().unwrap()
+        };
+        assert!(built(true).atom_grpc_session);
+        assert!(!built(false).atom_grpc_session);
+    }
 
     /// Test that .to_builder() round-trip conversion works correctly
     #[test]

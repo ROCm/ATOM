@@ -7,7 +7,7 @@
 //! Streaming/schema behavior is adapted from SMG `minimax_m2.rs` ideas only
 //! (coercion, tool-name checks, incremental args, reset/boundary handling).
 
-use std::{collections::HashMap, fmt::Write as FmtWrite};
+use std::{collections::HashMap, fmt::Write as FmtWrite, sync::LazyLock};
 
 use async_trait::async_trait;
 use openai_protocol::common::Tool;
@@ -23,12 +23,35 @@ use crate::tool_parser::{
 
 pub const MINIMAX_NS: &str = "]<]minimax[>[";
 
+/// The parser's patterns, compiled once: a parser is made for each reply it reads.
+static INVOKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>|<invoke\s+name="([^"]+)"\s*>(.*)$"#,
+    )
+    .expect("valid MiniMax invoke pattern")
+});
+static INVOKE_COMPLETE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>"#)
+        .expect("valid MiniMax complete invoke pattern")
+});
+static INVOKE_NAME_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"name="([^"]+)""#).expect("valid MiniMax invoke name attribute pattern")
+});
+// Rust's regex engine does not support backreferences. Capture
+// both tag names and verify their equality while parsing.
+static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<([\w-]+)>(.*?)</([\w-]+)>").expect("valid MiniMax parameter pattern")
+});
+static PARAMETER_OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([\w-]+)>").expect("valid MiniMax opening tag pattern"));
+static FIRST_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^<([\w-]+)>").expect("valid MiniMax first tag pattern"));
+
 pub struct MiniMaxParser {
     invoke: Regex,
     /// Complete invoke only (streaming); incomplete trailing invoke is ignored.
     invoke_complete: Regex,
     invoke_name_attr: Regex,
-    parameter: Regex,
     buffer: String,
     prev_tool_call_arr: Vec<Value>,
     current_tool_id: i32,
@@ -37,6 +60,12 @@ pub struct MiniMaxParser {
     current_parameters: HashMap<String, Value>,
     in_tool_call: bool,
     function_name_sent: bool,
+    /// Replies are read as ATOM's HTTP parser reads them (`read_as_atom`).
+    reads_as_atom: bool,
+    /// An ATOM reply as written, namespace tokens kept, from where `buffer` starts.
+    raw: String,
+    /// The `<tool_call>` the parser is in, as `take` returned it, until an invoke in it is read.
+    opener: String,
     tool_call_start_token: &'static str,
     tool_call_end_token: &'static str,
     invoke_end_token: &'static str,
@@ -45,18 +74,9 @@ pub struct MiniMaxParser {
 impl MiniMaxParser {
     pub fn new() -> Self {
         Self {
-            invoke: Regex::new(
-                r#"(?s)<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>|<invoke\s+name="([^"]+)"\s*>(.*)$"#,
-            )
-            .expect("valid MiniMax invoke pattern"),
-            invoke_complete: Regex::new(r#"(?s)<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>"#)
-                .expect("valid MiniMax complete invoke pattern"),
-            invoke_name_attr: Regex::new(r#"name="([^"]+)""#)
-                .expect("valid MiniMax invoke name attribute pattern"),
-            // Rust's regex engine does not support backreferences. Capture
-            // both tag names and verify their equality while parsing.
-            parameter: Regex::new(r"(?s)<([\w-]+)>(.*?)</([\w-]+)>")
-                .expect("valid MiniMax parameter pattern"),
+            invoke: INVOKE.clone(),
+            invoke_complete: INVOKE_COMPLETE.clone(),
+            invoke_name_attr: INVOKE_NAME_ATTR.clone(),
             buffer: String::new(),
             prev_tool_call_arr: Vec::new(),
             current_tool_id: -1,
@@ -65,6 +85,9 @@ impl MiniMaxParser {
             current_parameters: HashMap::new(),
             in_tool_call: false,
             function_name_sent: false,
+            reads_as_atom: false,
+            raw: String::new(),
+            opener: String::new(),
             tool_call_start_token: "<tool_call>",
             tool_call_end_token: "</tool_call>",
             invoke_end_token: "</invoke>",
@@ -111,23 +134,51 @@ impl MiniMaxParser {
         })
     }
 
+    /// Each `<name>value` of a call's `body` as ATOM's `_PARAM_RE` reads it: a value ends at
+    /// its `</name>`, before the next `<tag>` or `</invoke>`, or, `whole`, at the end.
+    fn parameters(body: &str, whole: bool) -> Vec<(&str, &str)> {
+        let (mut found, mut from) = (Vec::new(), 0);
+        while let Some(open) = PARAMETER_OPEN.captures_at(body, from) {
+            let (tag, name) = (open.get(0).unwrap(), open.get(1).unwrap().as_str());
+            let rest = &body[tag.end()..];
+            let next = PARAMETER_OPEN.find(rest).map(|next| next.start());
+            let before_next = &rest[..next.unwrap_or(rest.len())];
+            let close = format!("</{name}>");
+            let closed = before_next.find(&close);
+            let ends = [closed, before_next.find("</invoke>"), next];
+            let end = ends.into_iter().flatten().min();
+            let Some(end) = end.or(whole.then_some(rest.len())) else {
+                break;
+            };
+            found.push((name, &rest[..end]));
+            from = tag.end() + end + if closed == Some(end) { close.len() } else { 0 };
+        }
+        found
+    }
+
+    /// `body`'s parameters: in an ATOM reply as `parameters` reads them, else each between
+    /// an opening tag and a close tag of its name.
+    fn read_parameters<'a>(&self, body: &'a str, whole: bool) -> Vec<(&'a str, &'a str)> {
+        if self.reads_as_atom {
+            return Self::parameters(body, whole);
+        }
+        let mut found = Vec::new();
+        for tag in PARAMETER.captures_iter(body) {
+            let [name, value, close] = [1, 2, 3].map(|group| tag.get(group).unwrap().as_str());
+            if name == close {
+                found.push((name, value));
+            }
+        }
+        found
+    }
+
     fn parse_parameters(
         &self,
         params_text: &str,
         param_types: &HashMap<String, String>,
     ) -> Map<String, Value> {
         let mut parameters = Map::new();
-        for parameter in self.parameter.captures_iter(params_text) {
-            let key = parameter.get(1).expect("parameter name").as_str().trim();
-            let value = parameter.get(2).expect("parameter body").as_str();
-            let closing_tag = parameter
-                .get(3)
-                .expect("parameter closing tag")
-                .as_str()
-                .trim();
-            if key.is_empty() || key != closing_tag {
-                continue;
-            }
+        for (key, value) in self.read_parameters(params_text, true) {
             // Skip structural tags that can appear if the body is still partial.
             if key == "invoke" || key == "tool_call" {
                 continue;
@@ -138,6 +189,114 @@ impl MiniMaxParser {
             );
         }
         parameters
+    }
+
+    /// An open `<invoke name=NAME>` is a call, as `_is_truncated_call` in ATOM reads it, when
+    /// `tools` allow `name` and a (declared) tag starts `body`: at end, cut off or none yet.
+    fn opens_a_call(name: &str, body: &str, tools: &[Tool], at_end: bool) -> bool {
+        if !tools.is_empty() && !tools.iter().any(|tool| tool.function.name == name) {
+            return false;
+        }
+        let types = helpers::param_types_for_function(tools, name);
+        let rest = body.trim_start();
+        if let Some(tag) = FIRST_TAG.captures(rest) {
+            return types.is_empty() || types.contains_key(&tag[1]);
+        }
+        let followers: Vec<String> = match types.is_empty() {
+            true => vec!["<".to_string()],
+            false => types.keys().map(|tag| format!("<{tag}>")).collect(),
+        };
+        let continues = |token: &String| {
+            rest.starts_with(token.as_str()) || (at_end && token.starts_with(rest))
+        };
+        followers.iter().any(continues)
+    }
+
+    /// The name of the `<invoke name=...>` the buffer holds open, and what follows it,
+    /// once its opening tag has arrived.
+    fn open_invoke(&self) -> Option<(&str, &str)> {
+        let start = self.buffer.find("<invoke")?;
+        let open_end = start + self.buffer[start..].find('>')?;
+        let name = (self.invoke_name_attr.captures(&self.buffer[..=open_end]))
+            .and_then(|c| c.get(1))
+            .map_or("", |m| m.as_str().trim());
+        Some((name, &self.buffer[open_end + 1..]))
+    }
+
+    /// Takes `len` bytes off `buffer`; in an ATOM reply, returns them as written (`raw`),
+    /// with the namespace tokens before them.
+    fn take(&mut self, len: usize) -> String {
+        let taken: String = self.buffer.drain(..len).collect();
+        if !self.reads_as_atom {
+            return taken;
+        }
+        let end = Self::written_end(&self.raw, taken.len());
+        self.raw.drain(..end).collect()
+    }
+
+    /// Where `raw`'s first `len` bytes that are no namespace token end, a token after them
+    /// not included.
+    fn written_end(raw: &str, len: usize) -> usize {
+        let (mut end, mut left) = (0, len);
+        while left > 0 {
+            if raw[end..].starts_with(MINIMAX_NS) {
+                end += MINIMAX_NS.len();
+                continue;
+            }
+            let Some(c) = raw[end..].chars().next() else {
+                break;
+            };
+            (end, left) = (end + c.len_utf8(), left.saturating_sub(c.len_utf8()));
+        }
+        end
+    }
+
+    /// Where the run of `token`s ending at `at` begins, whitespace between them passed over,
+    /// as ATOM's `begin_of_markup` walks it.
+    fn markup_before(text: &str, at: usize, token: &str) -> usize {
+        let mut begin = at;
+        while let Some(rest) = text[..begin].trim_end().strip_suffix(token) {
+            begin = rest.len();
+        }
+        begin
+    }
+
+    /// Where the run of `token`s starting at `at` ends, as ATOM's `end_of_markup` walks it.
+    fn markup_after(text: &str, at: usize, token: &str) -> usize {
+        let mut end = at;
+        while let Some(rest) = text[end..].trim_start().strip_prefix(token) {
+            end = text.len() - rest.len();
+        }
+        end
+    }
+
+    /// `text` outside its `calls` (spans of `clean`, `text` without namespace tokens) and
+    /// their wrappers, as ATOM's HTTP parser keeps it; all of it when it holds no call.
+    fn outside_calls(text: &str, clean: &str, calls: &[(usize, usize)]) -> String {
+        let (open, close) = ("<tool_call>", "</tool_call>");
+        // Where `clean`'s first `to` bytes end in `text`, read on from the last: `to` only grows.
+        let mut read = (0, 0);
+        let mut in_text = |to: usize| {
+            read = (to, read.1 + Self::written_end(&text[read.1..], to - read.0));
+            read.1
+        };
+        let (mut answer, mut at) = (String::new(), 0);
+        for (i, &(start, end)) in calls.iter().enumerate() {
+            let begin = Self::markup_before(clean, start, open);
+            let gap = &text[in_text(at)..in_text(begin)];
+            // Whitespace between two calls is the template's.
+            if i == 0 || !gap.trim().is_empty() {
+                answer.push_str(gap);
+            }
+            at = Self::markup_after(clean, end, close);
+        }
+        let from = in_text(at);
+        // A wrapper the last call left open ends at the reply's last `</tool_call>`.
+        let tail = match calls.is_empty() || clean[..at].ends_with(close) {
+            true => text.len(),
+            false => in_text(Self::markup_before(clean, clean.len(), close).max(at)),
+        };
+        answer + &text[from..tail]
     }
 
     fn strip_complete_namespace_tokens(buffer: &mut String) {
@@ -156,7 +315,7 @@ impl MiniMaxParser {
             Some(index) => clean[..index].trim().to_string(),
             None => clean.trim().to_string(),
         };
-        let mut calls = Vec::new();
+        let (mut calls, mut spans) = (Vec::new(), Vec::new());
         for invoke in self.invoke.captures_iter(&clean) {
             let name = invoke
                 .get(1)
@@ -171,6 +330,13 @@ impl MiniMaxParser {
                 .or_else(|| invoke.get(4))
                 .map(|capture| capture.as_str())
                 .unwrap_or_default();
+            // In an ATOM reply, an open invoke is a call only as ATOM reads one at end of input.
+            let refused = self.reads_as_atom && !Self::opens_a_call(name, body, tools, true);
+            if invoke.get(1).is_none() && refused {
+                continue;
+            }
+            let whole = invoke.get(0).unwrap();
+            spans.push((whole.start(), whole.end()));
             let param_types = helpers::param_types_for_function(tools, name);
             let args = self.parse_parameters(body, &param_types);
             calls.push(ToolCall {
@@ -181,24 +347,20 @@ impl MiniMaxParser {
                 },
             });
         }
+        if self.reads_as_atom {
+            return Ok((Self::outside_calls(text, &clean, &spans), calls));
+        }
         Ok((content, calls))
     }
 
-    /// Stream newly completed `<tag>…</tag>` parameters as JSON fragments.
+    /// Stream newly ended parameters (`read_parameters`) as JSON fragments.
     fn parse_and_stream_parameters(&mut self, text: &str, tools: &[Tool]) -> Vec<ToolCallItem> {
         let mut calls = Vec::new();
         let param_types = helpers::param_types_for_function(tools, &self.current_function_name);
 
         let mut new_params = HashMap::new();
-        for parameter in self.parameter.captures_iter(text) {
-            let key = parameter.get(1).expect("parameter name").as_str().trim();
-            let value = parameter.get(2).expect("parameter body").as_str();
-            let closing_tag = parameter
-                .get(3)
-                .expect("parameter closing tag")
-                .as_str()
-                .trim();
-            if key.is_empty() || key != closing_tag || key == "invoke" || key == "tool_call" {
+        for (key, value) in self.read_parameters(text, false) {
+            if key == "invoke" || key == "tool_call" {
                 continue;
             }
             new_params.insert(
@@ -318,6 +480,9 @@ impl ToolParser for MiniMaxParser {
         tools: &[Tool],
     ) -> ParserResult<StreamingParseResult> {
         self.buffer.push_str(chunk);
+        if self.reads_as_atom {
+            self.raw.push_str(chunk);
+        }
         Self::strip_complete_namespace_tokens(&mut self.buffer);
 
         let mut normal_text = String::new();
@@ -332,22 +497,14 @@ impl ToolParser for MiniMaxParser {
                         helpers::ends_with_partial_token(&self.buffer, self.tool_call_start_token)
                     })
                     .unwrap_or(0);
-                if hold > 0 {
-                    let end = self.buffer.len() - hold;
-                    normal_text = self.buffer[..end].to_string();
-                    self.buffer = self.buffer[end..].to_string();
-                } else {
-                    normal_text.clone_from(&self.buffer);
-                    self.buffer.clear();
-                }
+                normal_text += &self.take(self.buffer.len() - hold);
                 break;
             }
 
             if !self.in_tool_call {
                 if let Some(start) = self.buffer.find(self.tool_call_start_token) {
-                    normal_text = self.buffer[..start].to_string();
-                    self.buffer =
-                        self.buffer[start + self.tool_call_start_token.len()..].to_string();
+                    normal_text += &self.take(start);
+                    self.opener = self.take(self.tool_call_start_token.len());
                     self.in_tool_call = true;
                     self.function_name_sent = false;
                     self.current_function_name.clear();
@@ -362,8 +519,12 @@ impl ToolParser for MiniMaxParser {
                 if let Some(end_pos) = self.buffer.find(self.tool_call_end_token) {
                     let next_invoke = self.buffer.find("<invoke");
                     if next_invoke.is_none_or(|i| end_pos < i) {
-                        self.buffer =
-                            self.buffer[end_pos + self.tool_call_end_token.len()..].to_string();
+                        let wrapper = self.take(end_pos + self.tool_call_end_token.len());
+                        // An ATOM reply's wrapper no invoke was read in is text, as written.
+                        if self.reads_as_atom && !self.opener.is_empty() {
+                            normal_text += &(std::mem::take(&mut self.opener) + &wrapper);
+                        }
+                        self.opener.clear();
                         self.in_tool_call = false;
                         self.current_function_name.clear();
                         self.current_parameters.clear();
@@ -381,16 +542,12 @@ impl ToolParser for MiniMaxParser {
                             .map_or("", |m| m.as_str())
                             .trim()
                             .to_string()
-                    } else if let Some(open_end) = self
-                        .buffer
-                        .find("<invoke")
-                        .and_then(|start| self.buffer[start..].find('>').map(|rel| start + rel))
-                    {
-                        let open = &self.buffer[..=open_end];
-                        self.invoke_name_attr
-                            .captures(open)
-                            .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-                            .unwrap_or_default()
+                    } else if let Some((name, body)) = self.open_invoke() {
+                        // An ATOM reply's is held until what follows the name makes it a call.
+                        match !self.reads_as_atom || Self::opens_a_call(name, body, tools, false) {
+                            true => name.to_string(),
+                            false => String::new(),
+                        }
                     } else {
                         String::new()
                     };
@@ -402,8 +559,8 @@ impl ToolParser for MiniMaxParser {
                 // Tool-name validation when a tool list is provided.
                 if !tools.is_empty() && !tool_indices.contains_key(&function_name) {
                     if let Some(invoke_end) = self.buffer.find(self.invoke_end_token) {
-                        self.buffer =
-                            self.buffer[invoke_end + self.invoke_end_token.len()..].to_string();
+                        self.take(invoke_end + self.invoke_end_token.len());
+                        self.opener.clear();
                         self.current_function_name.clear();
                         self.current_parameters.clear();
                         continue;
@@ -413,6 +570,7 @@ impl ToolParser for MiniMaxParser {
 
                 self.current_function_name.clone_from(&function_name);
                 self.function_name_sent = true;
+                self.opener.clear();
 
                 if self.current_tool_id == -1 {
                     self.current_tool_id = 0;
@@ -431,7 +589,7 @@ impl ToolParser for MiniMaxParser {
 
                 if let Some(pos) = self.buffer.find('>') {
                     // Advance past the opening `<invoke …>` only.
-                    self.buffer = self.buffer[pos + 1..].to_string();
+                    self.take(pos + 1);
                 }
                 continue;
             }
@@ -442,7 +600,7 @@ impl ToolParser for MiniMaxParser {
 
             if let Some(invoke_end) = self.buffer.find(self.invoke_end_token) {
                 self.close_streamed_json_if_needed(&mut calls);
-                self.buffer = self.buffer[invoke_end + self.invoke_end_token.len()..].to_string();
+                self.take(invoke_end + self.invoke_end_token.len());
                 self.function_name_sent = false;
                 self.current_function_name.clear();
                 self.current_parameters.clear();
@@ -459,12 +617,47 @@ impl ToolParser for MiniMaxParser {
         text.contains(MINIMAX_NS)
     }
 
+    /// An open `<invoke name=...>` at end of input, when it is a call as ATOM reads one
+    /// (`opens_a_call`), its name sent or not: its `</invoke>` ends a value cut off in it.
+    fn end_of_input_closers(&self, tools: &[Tool]) -> Option<String> {
+        if !self.in_tool_call {
+            return None;
+        }
+        let (name, rest) = match self.function_name_sent {
+            true => (self.current_function_name.as_str(), self.buffer.as_str()),
+            false => self.open_invoke()?,
+        };
+        let closers = [self.invoke_end_token, self.tool_call_end_token];
+        Self::opens_a_call(name, rest, tools, true).then(|| closers.concat())
+    }
+
+    /// Outside a call, the partial marker the parser holds is text; in an ATOM reply, so is
+    /// a `<tool_call>` or `<invoke>` no call came from, as written.
+    fn end_of_input_text(&mut self) -> String {
+        if self.in_tool_call && (self.function_name_sent || !self.reads_as_atom) {
+            return String::new();
+        }
+        let held = std::mem::take(&mut self.buffer);
+        match self.reads_as_atom {
+            true => std::mem::take(&mut self.opener) + &std::mem::take(&mut self.raw),
+            false => held,
+        }
+    }
+
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
     }
 
+    /// ATOM's HTTP parser reads an open invoke as a call only when a parameter tag follows
+    /// its name (`opens_a_call`), and ends a value before the next tag (`parameters`).
+    fn read_as_atom(&mut self) {
+        self.reads_as_atom = true;
+    }
+
     fn reset(&mut self) {
         self.buffer.clear();
+        self.raw.clear();
+        self.opener.clear();
         self.prev_tool_call_arr.clear();
         self.current_tool_id = -1;
         self.streamed_args_for_tool.clear();
@@ -695,6 +888,205 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls[0].function.arguments.contains("Paris"));
         assert!(calls[1].function.arguments.contains("London"));
+    }
+
+    /// Text held at end of input as a possible marker, outside a call, is text.
+    #[tokio::test]
+    async fn a_held_partial_marker_is_text_at_end_of_input() {
+        for reply in ["The prefix is <tool_c", "The prefix is ]<]minim"] {
+            for size in 1..=5 {
+                let (tools, mut parser) = (weather_tools(), MiniMaxParser::new());
+                let mut text = String::new();
+                for piece in reply.as_bytes().chunks(size) {
+                    let piece = std::str::from_utf8(piece).unwrap();
+                    let result = parser.parse_incremental(piece, &tools).await.unwrap();
+                    text.push_str(&result.normal_text);
+                }
+                assert!(parser.end_of_input_closers(&tools).is_none());
+                text.push_str(&parser.end_of_input_text());
+                assert_eq!(text, reply, "{size}-byte pieces");
+            }
+        }
+    }
+
+    /// An open invoke's name opens a call, streamed at once, as SGLang's and vLLM's replies
+    /// read it; in an ATOM reply it is no call while prose follows it.
+    #[tokio::test]
+    async fn only_an_atom_reply_s_open_invoke_waits_for_a_parameter_tag() {
+        let tools = weather_tools();
+        let reply = m3(&["", "<tool_call>", r#"<invoke name="weather">"#, " and then"]);
+        for atom in [false, true] {
+            let mut parser = MiniMaxParser::new();
+            if atom {
+                parser.read_as_atom();
+            }
+            let streamed = parser.parse_incremental(&reply, &tools).await.unwrap();
+            let named = streamed.calls.iter().any(|call| call.name.is_some());
+            let unary = parser.parse_complete_with_tools(&reply, &tools).await;
+            let calls = unary.unwrap().1.len();
+            let expected = (!atom, usize::from(!atom));
+            assert_eq!((named, calls), expected, "as ATOM: {atom}");
+        }
+    }
+
+    /// A value ends at its own close tag in SGLang's and vLLM's replies, so a tag inside it
+    /// drops it; in an ATOM reply it ends before the next tag, as ATOM's `_PARAM_RE` ends it.
+    #[tokio::test]
+    async fn only_an_atom_reply_ends_a_value_at_the_next_tag() {
+        let tools = weather_tools();
+        let reply = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="weather">"#,
+            "<city>Paris",
+            "</city>",
+            "<note><b>x</b>",
+            "</note>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        let atom = json!({"city": "Paris", "note": "", "b": "x"});
+        for (as_atom, expected) in [(false, json!({"city": "Paris"})), (true, atom)] {
+            let mut parser = MiniMaxParser::new();
+            if as_atom {
+                parser.read_as_atom();
+            }
+            let (_, calls) = parser
+                .parse_complete_with_tools(&reply, &tools)
+                .await
+                .unwrap();
+            let unary: serde_json::Value =
+                serde_json::from_str(&calls[0].function.arguments).unwrap();
+            let mut streamed = String::new();
+            for piece in reply.as_bytes().chunks(3) {
+                let piece = std::str::from_utf8(piece).unwrap();
+                let result = parser.parse_incremental(piece, &tools).await.unwrap();
+                streamed.extend(result.calls.into_iter().map(|call| call.parameters));
+            }
+            let streamed: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+            assert_eq!(
+                [unary, streamed],
+                [expected.clone(), expected],
+                "as ATOM: {as_atom}"
+            );
+        }
+    }
+
+    /// Text no call took is the reply's as written, namespace tokens kept, unary as streamed,
+    /// as ATOM's HTTP parser answers it (`read_whole`); a call's wrapper is markup.
+    #[tokio::test]
+    async fn an_atom_reply_s_text_no_call_took_is_kept_as_written() {
+        let tools = weather_tools();
+        let prose = m3(&[
+            "",
+            "<tool_call>",
+            r#"<invoke name="weather"> and then prose"#,
+        ]);
+        let refused = m3(&["", r#"<invoke name="weather"> and then prose"#]);
+        let invoke = m3(&[
+            "",
+            r#"<invoke name="weather">"#,
+            "<city>Paris",
+            "</city>",
+            "</invoke>",
+        ]);
+        let call = format!(
+            "{}{invoke}{}",
+            m3(&["", "<tool_call>"]),
+            m3(&["", "</tool_call>"])
+        );
+        let unclosed = format!("{}{invoke}", m3(&["", "<tool_call>"]));
+        let empty = m3(&["", "<tool_call>", "</tool_call>"]);
+        let markup = "Use <tool_call> as markup</tool_call> here.";
+        // Each reply, and the text beside its one call, or `None` when it is all text.
+        for (reply, call_text) in [
+            (prose.clone(), None),
+            ("Use <tool_call> to call a tool.".to_string(), None),
+            (m3(&["Use ", "<tool_call>"]), None),
+            (
+                format!("{call} Then {prose}"),
+                Some(format!(" Then {prose}")),
+            ),
+            (format!("{unclosed}{refused}"), Some(refused.clone())),
+            (format!("Intro \n{call}"), Some("Intro \n".to_string())),
+            (markup.to_string(), None),
+            (
+                m3(&["Use ", "<tool_call> as markup", "</tool_call> here."]),
+                None,
+            ),
+            (format!("{markup}{call}"), Some(markup.to_string())),
+            (format!("{empty}\n{call}"), Some(format!("{empty}\n"))),
+            (
+                format!("{empty}{call} after"),
+                Some(format!("{empty} after")),
+            ),
+            (
+                format!("A{empty}B{}C", m3(&["", "<tool_call>x", "</tool_call>"])),
+                None,
+            ),
+        ] {
+            let expected = match call_text {
+                Some(text) => (text, 1),
+                None => (reply.clone(), 0),
+            };
+            let mut parser = MiniMaxParser::new();
+            parser.read_as_atom();
+            let unary = parser.parse_complete_with_tools(&reply, &tools).await;
+            let (text, calls) = unary.unwrap();
+            assert_eq!((text, calls.len()), expected, "{reply}");
+            for size in 1..=5 {
+                let mut parser = MiniMaxParser::new();
+                parser.read_as_atom();
+                // The namespace token arrives whole, as the one token it is.
+                let mut pieces = Vec::new();
+                for (i, part) in reply.split(MINIMAX_NS).enumerate() {
+                    pieces.extend((i > 0).then_some(MINIMAX_NS));
+                    let part = part.as_bytes().chunks(size);
+                    pieces.extend(part.map(|piece| std::str::from_utf8(piece).unwrap()));
+                }
+                let (mut text, mut calls) = (String::new(), 0);
+                for piece in pieces {
+                    let read = parser.parse_incremental(piece, &tools).await.unwrap();
+                    text.push_str(&read.normal_text);
+                    calls += read.calls.iter().filter(|call| call.name.is_some()).count();
+                }
+                assert!(parser.end_of_input_closers(&tools).is_none());
+                text.push_str(&parser.end_of_input_text());
+                assert_eq!((text, calls), expected, "{reply} in {size}-byte pieces");
+            }
+        }
+    }
+
+    /// An ATOM reply's text beside its calls is read in time linear in the reply: four times
+    /// the calls take about four times as long, not sixteen.
+    #[tokio::test]
+    async fn an_atom_reply_s_calls_are_read_in_linear_time() {
+        let tools = weather_tools();
+        let call = m3(&[
+            " Next.",
+            "<tool_call>",
+            r#"<invoke name="weather">"#,
+            "<city>Paris",
+            "</city>",
+            "</invoke>",
+            "</tool_call>",
+        ]);
+        let mut parser = MiniMaxParser::new();
+        parser.read_as_atom();
+        let mut fastest = Vec::new();
+        for calls in [100, 400] {
+            let reply = call.repeat(calls);
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let started = std::time::Instant::now();
+                let read = parser.parse_complete_with_tools(&reply, &tools).await;
+                times.push(started.elapsed());
+                assert_eq!(read.unwrap().1.len(), calls);
+            }
+            fastest.push(times.into_iter().min().unwrap());
+        }
+        let ratio = fastest[1].as_secs_f64() / fastest[0].as_secs_f64();
+        assert!(ratio < 10.0, "{ratio:.1}x the time for 4x the calls");
     }
 
     #[test]

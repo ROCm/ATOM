@@ -22,7 +22,7 @@ pub use crate::protocols::worker_spec::{
 };
 use crate::{
     app_context::AppContext,
-    core::Worker,
+    core::{worker_registry::WorkerId, Worker},
     protocols::worker_spec::{
         WorkerConfigRequest as ProtocolWorkerConfigRequest,
         WorkerUpdateRequest as ProtocolWorkerUpdateRequest,
@@ -46,6 +46,9 @@ pub trait WorkerRegistrationData: WorkflowData {
 
     /// Get the labels for policy registration.
     fn get_labels(&self) -> Option<&HashMap<String, String>>;
+
+    /// Record the registry ids the actual workers registered under, in their order.
+    fn set_worker_ids(&mut self, ids: Vec<WorkerId>);
 }
 
 /// Wrapper for worker list that can be serialized
@@ -121,6 +124,9 @@ pub struct LocalWorkerWorkflowData {
     /// Actual worker objects (transient, not serialized)
     #[serde(skip, default)]
     pub actual_workers: Option<Vec<Arc<dyn Worker>>>,
+    /// The registry ids `actual_workers` registered under (transient, not serialized)
+    #[serde(skip, default)]
+    pub worker_ids: Option<Vec<WorkerId>>,
 }
 
 impl WorkflowData for LocalWorkerWorkflowData {
@@ -152,6 +158,10 @@ impl WorkerRegistrationData for LocalWorkerWorkflowData {
 
     fn get_labels(&self) -> Option<&HashMap<String, String>> {
         Some(&self.final_labels)
+    }
+
+    fn set_worker_ids(&mut self, ids: Vec<WorkerId>) {
+        self.worker_ids = Some(ids);
     }
 }
 
