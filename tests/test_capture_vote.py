@@ -6,12 +6,13 @@
 that runs collectives, a rank that fails brings it to the next vote instead of leaving, and
 every rank stops at the same vote with nothing after it run."""
 
+import datetime
 import threading
 
 import pytest
 import torch
 
-from atom.model_engine.capture_vote import CaptureFailed, CaptureVote
+from atom.model_engine.capture_vote import CaptureVote
 
 
 class _World:
@@ -22,11 +23,13 @@ class _World:
         self.n = n
         self.barrier = threading.Barrier(n, timeout=10)
         self.cells = [None] * n
+        self.calls = [0] * n  # the votes each rank has cast
         self.local = threading.local()
 
     def all_reduce(self, tensor, op, group, async_op=False):
         assert op == torch.distributed.ReduceOp.MIN and async_op
         rank = self.local.rank
+        self.calls[rank] += 1
         self.cells[rank] = int(tensor.item())
         self.barrier.wait()
         tensor.fill_(min(self.cells))
@@ -63,9 +66,9 @@ def _run(world, n, capture):
             vote.proceed()  # the verdict, as the capture ends with it
             vote.finish()
             outcomes[rank] = "ok"
-        except CaptureFailed as exc:
+        except RuntimeError as exc:
             outcomes[rank] = str(exc)
-        outcomes[rank] = (outcomes[rank], vote.votes)
+        outcomes[rank] = (outcomes[rank], world.calls[rank])
 
     threads = [threading.Thread(target=body, args=(r,)) for r in range(n)]
     for t in threads:
@@ -155,8 +158,8 @@ def test_a_lone_rank_votes_for_itself_and_runs_no_collective(monkeypatch):
                 raise RuntimeError("boom")
             ran.append(k)
 
-    assert ran == [0, 1] and vote.votes == 0 and vote.seconds == 0.0
-    with pytest.raises(CaptureFailed, match="boom"):
+    assert ran == [0, 1]
+    with pytest.raises(RuntimeError, match="boom"):
         vote.finish()
 
 
@@ -174,7 +177,7 @@ def test_once_stopped_no_further_vote_runs_a_collective(world):
         # Every later call on a stopped vote is a local no-op.
         for _ in range(3):
             assert vote.proceed() is False
-        counts[rank] = vote.votes
+        counts[rank] = w.calls[rank]
 
     _run(w, 2, capture)
 
@@ -190,14 +193,24 @@ def test_a_vote_that_cannot_complete_counts_as_a_failure_and_stops(monkeypatch):
     vote = CaptureVote(group=object())
 
     assert vote.proceed() is False and vote.stopped
-    with pytest.raises(CaptureFailed, match="the vote did not complete"):
+    assert vote.wedged, "a peer that does not vote has broken the group's collectives"
+    with pytest.raises(RuntimeError, match="the vote did not complete"):
         vote.finish()
 
 
-def test_the_cost_of_the_votes_is_counted(world):
-    _, outcomes = _run(world(2), 2, _buckets(buckets=4))
+def test_the_vote_waits_for_a_peer_as_long_as_the_capture_timeout_says(monkeypatch):
+    waited = []
 
-    assert outcomes[0][1] == 5  # and `seconds` is what ModelRunner logs, per vote
+    class _Work:
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            return True
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **k: _Work())
+
+    assert CaptureVote(group=object(), timeout=45).proceed() is True
+    assert waited == [datetime.timedelta(seconds=45)]
+    assert not CaptureVote(group=object()).wedged
 
 
 def test_a_rank_that_fails_before_its_first_step_announces_it_at_its_peers_first_vote(
@@ -230,7 +243,7 @@ def test_a_failure_after_the_last_vote_has_nobody_to_tell(monkeypatch):
 
     vote.announce("late")
 
-    assert vote.failure == "late" and vote.votes == 0
+    assert vote.failure == "late"
 
 
 def test_a_failure_in_the_host_part_of_a_bucket_is_voted_before_anyone_warms_up(world):

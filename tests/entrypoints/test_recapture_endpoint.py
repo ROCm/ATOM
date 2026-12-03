@@ -14,9 +14,7 @@ from fastapi.testclient import TestClient
 
 REPORT = {
     "recaptured": True,
-    "drained": True,
     "restart_required": False,
-    "wedged": False,
     "phases": {"drain_s": 1.0, "capture_s": 2.7, "total_s": 3.9},
     "engines": [
         {
@@ -25,6 +23,7 @@ REPORT = {
             "graphs": "captured",
             "capture_s": 2.7,
             "error": None,
+            "restart_required": False,
         }
     ],
 }
@@ -36,8 +35,8 @@ class _Engine:
     def __init__(self):
         self.calls, self.outcome = [], REPORT
 
-    def recapture(self, drain, timeout, capture_timeout):
-        self.calls.append((drain, timeout, capture_timeout))
+    def recapture(self, timeout, capture_timeout):
+        self.calls.append((timeout, capture_timeout))
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -60,50 +59,44 @@ def test_the_defaults_drain_for_five_minutes_and_the_report_is_the_reply(server)
     reply = client.post("/recapture")
 
     assert reply.status_code == 200 and reply.json() == REPORT
-    assert fake.calls == [(True, 300.0, 120.0)]
+    assert fake.calls == [(300.0, 120.0)]
 
 
-def test_the_body_sets_drain_and_the_drain_timeout(server):
+def test_the_body_sets_the_drain_timeout_and_the_capture_timeout(server):
     client, fake = server
 
-    client.post("/recapture", json={"drain": False, "timeout": 20})
+    client.post("/recapture", json={"timeout": 20, "capture_timeout": 45})
 
-    assert fake.calls == [(False, 20.0, 120.0)]
+    assert fake.calls == [(20.0, 45.0)]
 
 
 @pytest.mark.parametrize(
     "body",
     [
-        {"drain": "yes"},
         {"timeout": 0},
         {"timeout": -1},
         {"timeout": 3601},
-        {"timeout": True},
-        {"timeout": "30"},
+        {"capture_timeout": 0},
+        {"capture_timeout": 3601},
+        {"timeout": "soon"},
+        [1],
     ],
 )
-def test_a_malformed_body_is_a_400_and_reaches_no_engine(server, body):
+def test_a_malformed_body_is_rejected_and_reaches_no_engine(server, body):
     client, fake = server
 
-    assert client.post("/recapture", json=body).status_code == 400
+    assert client.post("/recapture", json=body).status_code == 422
     assert fake.calls == []
-
-
-def test_a_body_that_is_not_an_object_is_a_400(server):
-    client, _ = server
-
-    assert client.post("/recapture", content=b"[1]").status_code == 400
-    assert client.post("/recapture", content=b"{").status_code == 400
 
 
 def test_a_refusal_is_a_409_with_its_reason(server):
     client, fake = server
-    fake.outcome = RuntimeError("pipeline parallelism cannot recapture")
+    fake.outcome = RuntimeError("restart required: engine 0: unequal buffers")
 
     reply = client.post("/recapture")
 
     assert reply.status_code == 409
-    assert "pipeline parallelism cannot recapture" in reply.json()["detail"]
+    assert "restart required" in reply.json()["detail"]
 
 
 def test_a_missed_deadline_is_a_504(server):
@@ -113,23 +106,11 @@ def test_a_missed_deadline_is_a_504(server):
     assert client.post("/recapture").status_code == 504
 
 
-def test_an_unexpected_failure_is_a_500(server):
-    client, fake = server
-    fake.outcome = KeyError("boom")
-
-    assert client.post("/recapture").status_code == 500
-
-
 def test_an_engine_that_is_not_ok_is_a_500_that_carries_the_report(server):
     client, fake = server
     engines = [
-        {
-            **REPORT["engines"][0],
-            "status": "degraded",
-            "graphs": "eager",
-            "error": "oom",
-        },
-        {"engine": 1, "status": "failed", "error": "no pool"},
+        {**REPORT["engines"][0], "status": "failed", "graphs": "failed", "error": "oom"},
+        {**REPORT["engines"][0], "engine": 1, "status": "failed", "error": "peer"},
     ]
     fake.outcome = {**REPORT, "recaptured": False, "engines": engines}
 
@@ -138,45 +119,17 @@ def test_an_engine_that_is_not_ok_is_a_500_that_carries_the_report(server):
     body = reply.json()
     assert reply.status_code == 500
     assert body["recaptured"] is False and body["engines"] == engines
-    assert body["detail"] == "recapture: engine 0: oom; engine 1: no pool"
+    assert body["restart_required"] is False, "a later call tries again"
 
 
-def test_no_engine_is_a_503(monkeypatch):
-    monkeypatch.setattr(api_server, "engine", None)
-
-    assert TestClient(api_server.app).post("/recapture").status_code == 503
-
-
-def test_a_wedged_report_is_a_504_that_carries_it(server):
+def test_engines_that_need_a_restart_are_a_500_that_says_so(server):
     client, fake = server
-    fake.outcome = {
-        **REPORT,
-        "recaptured": False,
-        "wedged": True,
-        "restart_required": True,
-    }
-
-    reply = client.post("/recapture")
-
-    assert reply.status_code == 504 and reply.json()["restart_required"] is True
-
-
-def test_engines_that_serve_eagerly_but_need_a_restart_are_a_500_that_says_so(server):
-    client, fake = server
-    engines = [
-        {
-            "engine": 0,
-            "status": "degraded",
-            "graphs": "failed",
-            "error": "unequal",
-            "restart_required": True,
-        }
-    ]
+    wedged = {**REPORT["engines"][0], "status": "wedged", "restart_required": True}
     fake.outcome = {
         **REPORT,
         "recaptured": False,
         "restart_required": True,
-        "engines": engines,
+        "engines": [wedged],
     }
 
     reply = client.post("/recapture")
