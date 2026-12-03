@@ -856,6 +856,46 @@ mod pairs {
     }
 
     #[tokio::test]
+    async fn a_pair_charges_its_prefill_the_tokens_its_plan_charges() {
+        let (p, p_url) = instance(vec![vec![]], true, prefill_info(2, None)).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (_, d_url) = instance(d_script, false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(pw.clone());
+        registry.register(dw.clone());
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None);
+        let engine = GrpcEngine::with_atom_pairs(pairs);
+        // What a token-aware prefill selection (agentic) plans.
+        let plan = PlacementPlan::Pair {
+            prefill: pw.clone(),
+            decode: dw.clone(),
+            prefill_policy: "agentic",
+            decode_policy: "random",
+            prefill_tokens: 4096,
+        };
+        let dispatching = tokio::spawn(async move {
+            let handle = engine
+                .dispatch(&plan, &mut payload(false), &tokenizer())
+                .await
+                .unwrap();
+            handle.collect::<Vec<_>>().await
+        });
+
+        // While P computes, its prompt tokens weigh on it, as over HTTP.
+        let prefill_call = calls(&p, 1).await.unwrap();
+        assert_eq!((pw.load(), pw.prefill_tokens()), (1, 4096));
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+        timeout(HANG, dispatching).await.unwrap().unwrap();
+        assert_eq!((pw.load(), pw.prefill_tokens()), (0, 0));
+        assert_eq!(dw.load(), 0);
+    }
+
+    #[tokio::test]
     async fn chunked_sends_both_at_once_and_answers_once_prefill_completes() {
         let (p, p_url) = instance(vec![vec![]], true, prefill_info(4, Some(template()))).await;
         let d_script = vec![vec![complete(&[21, 22], "stop_22")]];

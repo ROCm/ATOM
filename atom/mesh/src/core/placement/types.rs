@@ -47,6 +47,17 @@ pub enum PlacementPlan {
     },
 }
 
+impl PlacementPlan {
+    /// The prompt tokens the plan charges to the worker that computes its prefill.
+    pub fn prefill_tokens(&self) -> usize {
+        match self {
+            Self::Single { prefill_tokens, .. } | Self::Pair { prefill_tokens, .. } => {
+                *prefill_tokens
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PlacementError {
     #[error("no workers in registry")]
