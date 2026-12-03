@@ -43,7 +43,13 @@ html_theme = "furo"
 html_static_path = ["_static"]
 html_css_files = ["custom.css"]
 
+html_context = {
+    "topbar_github_url": "https://github.com/ROCm/ATOM/tree/main/atomrl/lumen",
+    "topbar_version": "main",
+}
+
 html_theme_options = {
+    "announcement": "topbar",
     "source_repository": "https://github.com/ROCm/ATOM",
     "source_branch": "main",
     "source_directory": "atomrl/lumen/lumen-docs/docs/source/",
