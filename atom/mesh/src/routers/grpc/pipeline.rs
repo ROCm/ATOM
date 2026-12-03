@@ -6,6 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
+use super::engine::atom::pair::AtomPairs;
 use super::engine::{Dispatcher, GrpcEngine};
 use crate::{
     app_context::AppContext,
@@ -131,27 +132,46 @@ impl Pipeline {
             worker_registry,
             policy_registry,
             metrics_labels::BACKEND_REGULAR,
+            false,
         )
     }
 
+    /// With `prefill_on_decode_rank`, decode is planned first and its prefill on its DP
+    /// rank (`DefaultPlanner::with_prefill_on_decode_rank`), as `AtomPairs` maps it.
     pub fn new_pd(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        Self::with_label(worker_registry, policy_registry, metrics_labels::BACKEND_PD)
+        Self::with_label(
+            worker_registry,
+            policy_registry,
+            metrics_labels::BACKEND_PD,
+            prefill_on_decode_rank,
+        )
+    }
+
+    /// Runs ATOM pairs through `pairs` rather than the dual dispatch.
+    pub(crate) fn with_atom_pairs(self, pairs: AtomPairs) -> Self {
+        Self {
+            engine: Arc::new(GrpcEngine::with_atom_pairs(pairs)),
+            ..self
+        }
     }
 
     fn with_label(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         backend_label: &'static str,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        let planner: Arc<dyn PdPlanner> = Arc::new(DefaultPlanner::new(
+        let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
             Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-        ));
+        )
+        .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
-            planner,
+            planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
             atom_output: None,
@@ -207,7 +227,7 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let guards = self.load_guards(&placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -267,7 +287,7 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let guards = self.load_guards(&placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -312,7 +332,7 @@ impl Pipeline {
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
         let placement = self.plan_for(&payload, &resp_ctx).await?;
-        let _guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
+        let _guards = self.load_guards(&placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
             .dispatch(&placement, &mut payload, &resp_ctx.tokenizer)
@@ -320,6 +340,18 @@ impl Pipeline {
             .map_err(Response::from)?;
 
         render::chat_aggregator::process_typed(stream, resp_ctx).await
+    }
+
+    /// The loads held until the response ends; none when dispatch holds them.
+    fn load_guards(
+        &self,
+        plan: &PlacementPlan,
+        headers: Option<&HeaderMap>,
+    ) -> Vec<WorkerLoadGuard> {
+        if self.engine.holds_load(plan) {
+            return Vec::new();
+        }
+        make_load_guards(plan, headers)
     }
 
     async fn plan_for(

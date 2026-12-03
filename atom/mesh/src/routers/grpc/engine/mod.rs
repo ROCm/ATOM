@@ -38,6 +38,12 @@ pub(crate) trait Dispatcher: Send + Sync {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError>;
+
+    /// Whether dispatch takes `placement`'s load itself, releasing each worker's
+    /// as its part ends, so the pipeline takes none.
+    fn holds_load(&self, _placement: &PlacementPlan) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -50,14 +56,28 @@ impl Dispatcher for GrpcEngine {
     ) -> Result<TokenHandle, EngineError> {
         GrpcEngine::dispatch(self, placement, payload, tokenizer).await
     }
+
+    fn holds_load(&self, placement: &PlacementPlan) -> bool {
+        self.atom_pairs.is_some() && atom::pair::atom_pair(placement).is_some()
+    }
 }
 
 #[derive(Clone, Default)]
-pub struct GrpcEngine {}
+pub struct GrpcEngine {
+    /// Runs ATOM pairs; without it, an ATOM pair fails.
+    atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+}
 
 impl GrpcEngine {
     pub fn new() -> Self {
-        Self {}
+        Self::default()
+    }
+
+    /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
+    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+        Self {
+            atom_pairs: Some(Arc::new(pairs)),
+        }
     }
 
     pub async fn dispatch(
@@ -66,6 +86,12 @@ impl GrpcEngine {
         payload: &mut GenerationPayload,
         tokenizer: &Arc<dyn Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
+        let atom_pair = atom::pair::atom_pair(placement);
+        if let (Some(pairs), Some([prefill, decode])) = (&self.atom_pairs, atom_pair) {
+            return pairs
+                .dispatch(prefill, decode, payload, tokenizer.as_ref())
+                .await;
+        }
         match placement {
             PlacementPlan::Single { worker, .. } => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, tokenizer)

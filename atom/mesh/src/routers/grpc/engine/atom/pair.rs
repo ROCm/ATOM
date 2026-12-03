@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
+//! ATOM's own P/D flow over `atom.grpc.v1`: `AtomAdapter` fills a JSON view of the
+//! request fields it reads and writes, which each GenerateRequest then takes.
+
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use futures::{Stream, StreamExt};
+use http::StatusCode;
+use serde_json::{json, Value};
+use tracing::error;
+
+use super::request::generate_request;
+use super::stream::{http_error, AtomStream};
+use super::AtomClient;
+use crate::atom_engine::grpc::{
+    generate_response::Response, GenerateComplete, GenerateRequest, GenerateResponse,
+};
+use crate::config::types::AtomPdRankMappingPolicy;
+use crate::core::placement::backend::atom::{
+    apply_atom_pd_rank_mapping_policy, parse_atom_prefill_info, AtomAdapter, AtomPrefillInfo,
+};
+use crate::core::placement::backend::BackendAdapter;
+use crate::core::placement::PlacementPlan;
+use crate::core::worker::RuntimeType;
+use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
+use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
+use crate::routers::prepare::generation_payload::GenerationPayload;
+use crate::routers::token_handle::engine_error::EngineError;
+use crate::routers::token_handle::token_chunk::TokenChunk;
+use crate::routers::token_handle::token_handle::{SourceClock, TokenHandle, TokenSource};
+use crate::tokenizer::traits::Tokenizer;
+
+/// Runs ATOM pairs as ATOM's HTTP P/D router does: relay, or chunked when P's
+/// instance reports a chunked-transfer template.
+pub(crate) struct AtomPairs {
+    /// Each prefill's TP size and chunked template, by worker and instance URL, read
+    /// from its instance's GetServerInfo on its first pair.
+    info: RwLock<Arc<AtomPrefillInfo>>,
+    mapping: AtomPdRankMappingPolicy,
+    workers: Arc<WorkerRegistry>,
+}
+
+impl AtomPairs {
+    pub(crate) fn new(workers: Arc<WorkerRegistry>, mapping: AtomPdRankMappingPolicy) -> Self {
+        Self {
+            info: RwLock::default(),
+            mapping,
+            workers,
+        }
+    }
+
+    /// The prefills' info, with `prefill`'s, read once for all ranks of its instance.
+    async fn adapter_for(&self, prefill: &Arc<dyn Worker>) -> Result<AtomAdapter, EngineError> {
+        let (url, base) = (prefill.url().to_string(), base_url(prefill));
+        let known = {
+            let info = self.info.read().unwrap();
+            if info.tp_sizes.contains_key(&url) {
+                return Ok(AtomAdapter::new(info.clone()));
+            }
+            let chunked = info.chunked_transfer.get(&base).cloned();
+            info.tp_sizes.get(&base).map(|tp| (*tp, chunked))
+        };
+        let (tp, chunked) = match known {
+            Some(known) => known,
+            None => kv_transfer_info(prefill, &base).await?,
+        };
+        let mut info = self.info.write().unwrap();
+        let mut next = AtomPrefillInfo {
+            tp_sizes: info.tp_sizes.clone(),
+            chunked_transfer: info.chunked_transfer.clone(),
+            ..Default::default()
+        };
+        for key in [url, base] {
+            next.tp_sizes.insert(key.clone(), tp);
+            if let Some(template) = &chunked {
+                next.chunked_transfer.insert(key, template.clone());
+            }
+        }
+        *info = Arc::new(next);
+        Ok(AtomAdapter::new(info.clone()))
+    }
+
+    /// One attempt on the planned pair, P picked by the rank mapping. Both loads
+    /// are taken first, as `ReservedPair` takes them; P's ends when P completes.
+    pub(crate) async fn dispatch(
+        &self,
+        prefill: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+        payload: &GenerationPayload,
+        tokenizer: &dyn Tokenizer,
+    ) -> Result<TokenHandle, EngineError> {
+        let started = Instant::now();
+        let prefill =
+            apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, prefill.clone(), decode);
+        let prefill_load = WorkerLoadGuard::new(prefill.clone(), None);
+        let decode_load = WorkerLoadGuard::new(decode.clone(), None);
+        RequestPDSentEvent {
+            prefill_url: prefill.url(),
+            decode_url: decode.url(),
+        }
+        .emit();
+        let stream = self
+            .run(&prefill, decode, payload, tokenizer, prefill_load)
+            .await
+            .inspect_err(|e| {
+                error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
+            })?;
+        Ok(TokenHandle::new(DecodeStream {
+            stream,
+            _load: decode_load,
+            started,
+        }))
+    }
+
+    async fn run(
+        &self,
+        prefill: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+        payload: &GenerationPayload,
+        tokenizer: &dyn Tokenizer,
+        prefill_load: WorkerLoadGuard,
+    ) -> Result<AtomStream, EngineError> {
+        let adapter = &self.adapter_for(prefill).await?;
+        let ctx = adapter
+            .prepare_pair(prefill.as_ref(), decode.as_ref())
+            .map_err(internal)?;
+        let view = json!({
+            "stream": payload.stream,
+            "max_tokens": payload.sampling.max_new_tokens,
+            "n": payload.sampling.n,
+        });
+        let (mut prefill_view, mut decode_view) = (view.clone(), view);
+        adapter
+            .inject_prefill_fields(&mut prefill_view, &ctx)
+            .map_err(internal)?;
+        adapter
+            .inject_decode_fields(&mut decode_view, &ctx)
+            .map_err(internal)?;
+        let mut prefill_request = generate_request(payload, prefill.as_ref(), tokenizer)?;
+        let mut decode_request = generate_request(payload, decode.as_ref(), tokenizer)?;
+        take_view(&mut prefill_request, &prefill_view);
+        take_view(&mut decode_request, &decode_view);
+        let prefill_client = atom_client(prefill)
+            .await
+            .ok_or_else(|| no_client(prefill))?;
+        let decode_client = atom_client(decode).await.ok_or_else(|| no_client(decode))?;
+
+        if decode_view["kv_transfer_params"]["chunked_transfer"] == true {
+            // D's stream is returned only after P completes; either failing drops,
+            // and so cancels, the other's call.
+            let (_, stream) = tokio::try_join!(
+                async {
+                    run_prefill(&prefill_client, prefill_request).await?;
+                    drop(prefill_load);
+                    Ok::<_, EngineError>(())
+                },
+                open_decode(&decode_client, decode_request),
+            )?;
+            return Ok(stream);
+        }
+        let complete = run_prefill(&prefill_client, prefill_request).await?;
+        // P has completed; D's stream must not keep P loaded.
+        drop(prefill_load);
+        let kv = complete
+            .kv_transfer_params_json
+            .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
+        let mut kv: Value = serde_json::from_str(&kv)
+            .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
+        adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
+        decode_request.kv_transfer_params_json = Some(kv.to_string());
+        open_decode(&decode_client, decode_request).await
+    }
+}
+
+/// The pair `placement` plans when both of its workers are ATOM's.
+pub(crate) fn atom_pair(placement: &PlacementPlan) -> Option<[&Arc<dyn Worker>; 2]> {
+    match placement {
+        PlacementPlan::Pair {
+            prefill, decode, ..
+        } if is_atom(prefill) && is_atom(decode) => Some([prefill, decode]),
+        _ => None,
+    }
+}
+
+/// The URL of `worker`'s instance, which its ranks share.
+fn base_url(worker: &Arc<dyn Worker>) -> String {
+    worker.base_url().trim_end_matches('/').to_string()
+}
+
+fn is_atom(worker: &Arc<dyn Worker>) -> bool {
+    worker.metadata().runtime_type == RuntimeType::Atom
+}
+
+async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
+    match get_grpc_client_from_worker(worker).await {
+        Ok(GrpcClient::Atom(client)) => Some(client),
+        _ => None,
+    }
+}
+
+/// The TP size and chunked template in `worker`'s instance's `/kv_transfer_info`, as
+/// GetServerInfo carries it.
+async fn kv_transfer_info(
+    worker: &Arc<dyn Worker>,
+    base: &str,
+) -> Result<(usize, Option<Value>), EngineError> {
+    let url = worker.url();
+    let client = atom_client(worker)
+        .await
+        .ok_or_else(|| bad_gateway(format!("Failed to connect to ATOM prefill {url}")))?;
+    let info = client
+        .get_server_info()
+        .await
+        .map_err(|e| bad_gateway(format!("GetServerInfo on {url} failed: {e}")))?;
+    let data: Value = serde_json::from_str(&info.kv_transfer_info_json)
+        .map_err(|e| bad_gateway(format!("Parse {url} GetServerInfo kv_transfer_info: {e}")))?;
+    parse_atom_prefill_info(&data, &format!("{base} GetServerInfo"), base).map_err(bad_gateway)
+}
+
+/// The fields `AtomAdapter` wrote into `view`, onto `request`.
+fn take_view(request: &mut GenerateRequest, view: &Value) {
+    request.kv_transfer_params_json = view.get("kv_transfer_params").map(Value::to_string);
+    request.stream = view["stream"] == true;
+    if let Some(sampling) = request.sampling.as_mut() {
+        sampling.max_tokens = view["max_tokens"].as_i64();
+    }
+}
+
+/// P's call up to its Complete. Failures that are not ATOM's own GenerateError
+/// take the 502 ATOM's HTTP P/D router answers them with.
+async fn run_prefill(
+    client: &AtomClient,
+    request: GenerateRequest,
+) -> Result<GenerateComplete, EngineError> {
+    let mut stream = client
+        .generate(request)
+        .await
+        .map_err(|s| bad_gateway(format!("Prefill server error: {s}")))?;
+    loop {
+        match stream.message().await {
+            Ok(Some(GenerateResponse { response })) => match response {
+                Some(Response::Complete(complete)) => return Ok(complete),
+                Some(Response::Error(error)) => return Err(http_error(error)),
+                Some(Response::Chunk(_)) | None => {}
+            },
+            Ok(None) => return Err(bad_gateway("Prefill stream ended without Complete".into())),
+            Err(s) => return Err(bad_gateway(format!("Prefill read error: {s}"))),
+        }
+    }
+}
+
+async fn open_decode(
+    client: &AtomClient,
+    request: GenerateRequest,
+) -> Result<AtomStream, EngineError> {
+    AtomStream::open(client, request)
+        .await
+        .map_err(|e| match e {
+            EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
+            e => e,
+        })
+}
+
+fn no_client(worker: &Arc<dyn Worker>) -> EngineError {
+    bad_gateway(format!("Failed to connect to {}", worker.url()))
+}
+
+fn bad_gateway(message: String) -> EngineError {
+    EngineError::Http {
+        status: StatusCode::BAD_GATEWAY,
+        message,
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> EngineError {
+    EngineError::Http {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: error.to_string(),
+    }
+}
+
+/// D's stream, holding D's load until the handle drops.
+struct DecodeStream {
+    stream: AtomStream,
+    _load: WorkerLoadGuard,
+    /// When the pair began, so the TTFT a renderer measures includes P's part.
+    started: Instant,
+}
+
+impl Stream for DecodeStream {
+    type Item = Result<TokenChunk, EngineError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.stream.poll_next_unpin(cx)
+    }
+}
+
+impl TokenSource for DecodeStream {
+    fn mark_completed(&mut self) {
+        self.stream.mark_completed();
+    }
+
+    fn clock(&self) -> Option<SourceClock> {
+        let clock = self.stream.clock()?;
+        Some(SourceClock {
+            started: self.started,
+            ..clock
+        })
+    }
+}

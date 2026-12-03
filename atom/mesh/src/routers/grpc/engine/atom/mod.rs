@@ -2,8 +2,9 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! ATOM workers over `atom.grpc.v1`: the client, a payload as a GenerateRequest,
-//! and a Generate stream as `TokenChunk`s.
+//! a Generate stream as `TokenChunk`s, and ATOM's P/D flow for a pair.
 
+pub(crate) mod pair;
 pub(crate) mod request;
 pub(crate) mod stream;
 
@@ -16,6 +17,30 @@ use crate::atom_engine::grpc::{
     GetModelInfoResponse, GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest,
     HealthCheckResponse,
 };
+
+/// atomesh's tool-call parser for ATOM's tool-call format (its parser's NAME); None
+/// leaves the model-name mapping to choose, as for GLM's two dialects, one ATOM parser.
+pub(crate) fn tool_call_parser(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "dsml" => "dsml",
+        "dsml_v41" => "dsml_v41",
+        "kimi" => "kimik2",
+        "kimi_k3" => "kimi_k3",
+        "minimax" => "minimax",
+        "qwen" => "qwen_xml", // ATOM's qwen is the XML syntax
+        _ => return None,
+    })
+}
+
+/// atomesh's reasoning parser for the marker that ends ATOM's reasoning channel: qwen3
+/// for `</think>`, kimi_k3 for Kimi-K3's channel, else one read from the marker itself.
+pub(crate) fn reasoning_parser(end_marker: &str) -> Option<String> {
+    match end_marker {
+        "</think>" => Some("qwen3".to_string()),
+        "<|close|>think<|sep|>" => Some("kimi_k3".to_string()),
+        _ => crate::reasoning::marker_parser_name(end_marker),
+    }
+}
 
 /// One ATOM instance's `AtomEngine` service.
 #[derive(Clone)]
