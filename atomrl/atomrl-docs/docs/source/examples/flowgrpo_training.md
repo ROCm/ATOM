@@ -3,7 +3,7 @@
 This example reproduces verl-omni's official recipe [`run_qwen_image_ocr_veomni.sh`](https://github.com/verl-project/verl-omni/blob/9ab544d81f93cbf49754aabacfa67f6fcf01b505/examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) on one node with 8× AMD Instinct MI350X: full-parameter FlowGRPO on Qwen-Image (20B DiT), VeOmni training engine, vLLM-Omni rollout, Qwen3-VL-8B as the OCR reward, 300 steps. Source: [`examples/FlowGRPO`](https://github.com/ROCm/ATOM/tree/main/atomrl/examples/FlowGRPO).
 
 - **Baseline**: the official recipe, with only paths, GPU count and ROCm attention backends changed.
-- **Lumen**: the baseline plus two [Lumen](https://rocm.github.io/ATOM/lumen/) patches on the actor.
+- **Lumen**: the baseline plus two {doc}`Lumen </lumen/index>` patches on the actor.
 
 | | Official (4× H200) | Baseline (8× MI350X) | Lumen (8× MI350X) |
 |---|---:|---:|---:|
