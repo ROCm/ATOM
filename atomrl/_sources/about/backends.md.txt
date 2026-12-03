@@ -2,7 +2,7 @@
 
 ## Training backends
 
-AtomRL trains with [Lumen](https://rocm.github.io/ATOM/lumen/) on PyTorch FSDP2 or Megatron-Core, selected with `policy.training_backend` in the YAML config:
+AtomRL trains with {doc}`Lumen </lumen/index>` on PyTorch FSDP2 or Megatron-Core, selected with `policy.training_backend` in the YAML config:
 
 | `policy.training_backend` | Engine | Use |
 |---|---|---|
