@@ -812,12 +812,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         # Fixed at construction, so the arch probe stays out of the graph.
-        self.input_ar_mxfp8 = fused_allreduce_gemma_rms_norm_mxfp8_supported(
-            self.self_attn.qkv_proj
-        )
-        self.post_attention_ar_mxfp8 = (
+        self.input_ar_mxfp8, self.post_attention_ar_mxfp8 = self._fused_ar_mxfp8()
+
+    def _fused_ar_mxfp8(self) -> tuple[bool, bool]:
+        """Whether the input and the post-attention AR + RMSNorm emit MXFP8 for
+        the linear each feeds: the QKV projection, and the dense MLP's gate/up.
+        An MoE layer's post-attention norm stays bf16."""
+        return (
+            fused_allreduce_gemma_rms_norm_mxfp8_supported(self.self_attn.qkv_proj),
             not self.is_moe_layer
-            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_supported(self.mlp.gate_up_proj),
         )
 
     # `sp_prefill.forward` mirrors this layer's norms, attention and FFN on SP

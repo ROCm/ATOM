@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""MiniMax-M3 native MXFP8 fused all-reduce: the gate and the helper.
+"""MiniMax-M3 native MXFP8 fused all-reduce: the gate, the helper, and the
+decoder layer's wiring of its two fused norms.
 
 Loaded through ``atom_without_aiter``, so these run in the CPU job against the
 AITER stand-ins, and on a GPU host against the real modules.
 """
 
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -159,3 +162,149 @@ def test_other_quants_raise(mods, quant_type, quant_dtype):
         mods.layernorm.fused_allreduce_gemma_rms_norm_quant(
             x, torch.randn_like(x), _norm(), quant_type, quant_dtype
         )
+
+
+# ---------------------------------------------------------------------------
+# The decoder layer: which quant each fused norm asks for, and who gets it
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """`atom.models.minimax_m3.model`. Under the AITER stand-ins its mono decode
+    import (FlyDSL kernels) does not load, so a stand-in `MonoDecode` takes its
+    place there; the fused-norm wiring tested here never reaches it."""
+    if not torch.cuda.is_available():
+        dispatch = types.ModuleType("atom.models.minimax_m3.mono.dispatch")
+        dispatch.MonoDecode = type("MonoDecode", (), {})
+        monkeypatch.setitem(sys.modules, dispatch.__name__, dispatch)
+    with atom_without_aiter() as load:
+        yield load("atom.models.minimax_m3.model")
+
+
+@pytest.mark.parametrize(
+    "per_token_fp8, mxfp8, want",
+    [
+        (True, False, ("per_token", None)),
+        (True, True, ("per_token", None)),  # a per-token FP8 linear keeps its quant
+        (False, True, MXFP8),
+        (False, False, None),  # a bf16 input
+    ],
+)
+def test_each_fused_norm_asks_for_its_linears_quant(model, per_token_fp8, mxfp8, want):
+    if per_token_fp8:
+        linear = SimpleNamespace(
+            quant_type=model.QuantType.per_Token, params_dtype=model.dtypes.fp8
+        )
+    else:
+        linear = SimpleNamespace(quant_type=None, params_dtype=torch.float8_e4m3fn)
+    assert model._fused_ar_rms_quant(linear, mxfp8) == want
+
+
+class _Call:
+    """A layer part that records its calls and returns ``out``."""
+
+    def __init__(self, name, calls, out, **attrs):
+        self.name, self.calls, self.out = name, calls, out
+        vars(self).update(attrs)
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((self.name, args, kwargs))
+        return self.out
+
+
+def _layer(model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False):
+    """A `MiniMaxM3DecoderLayer` without its constructor: norms are names,
+    attention / MLP / MoE are recorders, linears plain (not per-token FP8)."""
+    layer = model.MiniMaxM3DecoderLayer.__new__(model.MiniMaxM3DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.is_moe_layer = is_moe
+    layer.input_layernorm, layer.post_attention_layernorm = "input", "post"
+    layer.self_attn = _Call("attn", calls, "attn_out", qkv_proj=SimpleNamespace())
+    if is_moe:
+        layer.block_sparse_moe = _Call("moe", calls, "ffn_out")
+    else:
+        layer.mlp = _Call("mlp", calls, "ffn_out", gate_up_proj=SimpleNamespace())
+    layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = input_mxfp8, post_mxfp8
+    return layer
+
+
+@pytest.mark.parametrize(
+    "is_moe, qkv_ok, gate_up_ok, want",
+    [
+        (False, True, True, (True, True)),
+        (False, True, False, (True, False)),
+        (False, False, True, (False, True)),
+        (True, True, True, (True, False)),  # MoE: the post-attention norm stays bf16
+    ],
+)
+def test_each_gate_reads_its_own_linear(
+    model, monkeypatch, is_moe, qkv_ok, gate_up_ok, want
+):
+    layer = _layer(model, [], is_moe=is_moe)
+    supported = {id(layer.self_attn.qkv_proj): qkv_ok}
+    if not is_moe:
+        supported[id(layer.mlp.gate_up_proj)] = gate_up_ok
+    monkeypatch.setattr(
+        model,
+        "fused_allreduce_gemma_rms_norm_mxfp8_supported",
+        lambda linear: supported[id(linear)],
+    )
+    assert layer._fused_ar_mxfp8() == want
+
+
+@pytest.mark.parametrize(
+    "is_moe, input_mxfp8, post_mxfp8",
+    [
+        (False, True, True),
+        (False, True, False),
+        (False, False, True),
+        (False, False, False),
+        (True, True, False),
+        (True, True, True),  # an MoE layer's post-attention norm stays bf16
+        (True, False, False),
+    ],
+)
+def test_each_fused_norm_hands_its_quant_to_its_consumer(
+    model, monkeypatch, is_moe, input_mxfp8, post_mxfp8
+):
+    """Each site passes its own (quant_type, quant_dtype) to the fused op, and
+    its values and scale to the linear it feeds: the attention takes the input
+    norm's, the dense MLP the post-attention norm's (as ``x_scale``)."""
+    calls = []
+
+    def fused_quant(hidden, residual, norm, quant_type, quant_dtype):
+        calls.append(("quant", (hidden, residual, norm, quant_type, quant_dtype), {}))
+        return f"{norm}_values", f"{norm}_scale", f"{norm}_residual"
+
+    def fused_bf16(hidden, residual, norm):
+        calls.append(("bf16", (hidden, residual, norm), {}))
+        return f"{norm}_bf16", f"{norm}_residual"
+
+    monkeypatch.setattr(model, "fused_allreduce_gemma_rms_norm_quant", fused_quant)
+    monkeypatch.setattr(model, "fused_allreduce_gemma_rms_norm", fused_bf16)
+    layer = _layer(
+        model, calls, is_moe=is_moe, input_mxfp8=input_mxfp8, post_mxfp8=post_mxfp8
+    )
+
+    out = layer.forward("positions", "hidden", "residual")
+
+    if input_mxfp8:
+        want = [("quant", ("hidden", "residual", "input", *MXFP8), {})]
+        attn_in = {
+            "hidden_states": "input_values",
+            "hidden_states_scale": "input_scale",
+        }
+    else:
+        want = [("bf16", ("hidden", "residual", "input"), {})]
+        attn_in = {"hidden_states": "input_bf16", "hidden_states_scale": None}
+    want.append(("attn", (), {"positions": "positions", **attn_in}))
+    ffn = "moe" if is_moe else "mlp"
+    if post_mxfp8 and not is_moe:
+        want.append(("quant", ("attn_out", "input_residual", "post", *MXFP8), {}))
+        want.append((ffn, ("post_values",), {"x_scale": "post_scale"}))
+    else:
+        want.append(("bf16", ("attn_out", "input_residual", "post"), {}))
+        want.append((ffn, ("post_bf16",), {}))
+    assert calls == want
+    assert out == ("ffn_out", "post_residual")
