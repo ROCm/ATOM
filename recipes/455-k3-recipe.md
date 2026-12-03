@@ -249,7 +249,7 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #              to 1M; LLM-Booster #888). Both are on MLPerf Endpoints' approved drafter list for Kimi-K3, mounted at
 #              /models/Kimi-K3-DSpark and /models/Kimi-K3-DSpark-RadixArk. The radixark pool is FLASH, which
 #              gfx1250 reads with Triton; ATOM_DSPARK_GQA_SHUFFLED_KV=1 stores it SHUFFLE for the Gluon read instead
-#              (ATOM_DSPARK_GQA_FP8_Q=1 also casts its q to fp8). Set both on P and D alike: the handshake refuses a mix
+#              (ATOM_DSPARK_GQA_FP8_Q=1 also casts its q to fp8). Set both on P and D alike: the first P/D transfer refuses a mix
 #   IFNAME  data-plane NIC that reaches the other trays (enp4s0np0 on the G13 / E15 trays)
 set -euo pipefail
 ROLE=${1:?usage: k3pd_server.sh <P|D> <0|4>} FIRST=${2:?usage: k3pd_server.sh <P|D> <0|4>}
