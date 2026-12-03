@@ -1,4 +1,4 @@
-"""ROCm workarounds for Flash on SGLang 0.5.20.
+"""ROCm workarounds for Flash on SGLang 0.5.20 through 0.5.23.
 
 Ling's #2385 owns the Qwen4Exp MTP adapter (draft rewrite, QSA bridge,
 NextN wrapper). These patches stay in the plugin and only cover shapes
@@ -119,16 +119,36 @@ def _patch_hip_topk1_tree_kernel() -> None:
         return
     if getattr(eagle_utils, "_atom_hip_topk1_tree_triton", False):
         return
-    eagle_utils.sgl_build_tree_kernel_efficient = _hip_topk1_tree_builder(
-        eagle_utils.sgl_build_tree_kernel_efficient,
-        eagle_utils.sgl_build_tree_kernel_triton,
-        int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
-    )
-    eagle_utils._atom_hip_topk1_tree_triton = True
-    if not getattr(eagle_utils, "_atom_hip_verify_tree_triton", False):
+    # eagle_utils calls these two as module globals; the Triton variants live
+    # next to them in SGLang's spec_tree kernels (0.5.23 layout).
+    from sglang.kernels.ops.speculative import spec_tree
+
+    original_tree = eagle_utils.build_tree_kernel_efficient_func
+    triton_tree = getattr(spec_tree, "sgl_build_tree_kernel_triton", None)
+    original_verify = eagle_utils.verify_tree_greedy_func
+    triton_verify = getattr(spec_tree, "verify_tree_greedy_triton", None)
+    if triton_tree is None:
+        # Leaving the HIP sgl_kernel tree build in place is the segfault this
+        # patch exists to avoid, so say so instead of silently skipping.
+        logger.warning(
+            "Qwen4Exp HIP topk=1 tree divert NOT installed (triton=False): "
+            "EAGLE topk=1 may hit the HIP tree-build segfault"
+        )
+    else:
+        eagle_utils.build_tree_kernel_efficient_func = _hip_topk1_tree_builder(
+            original_tree,
+            triton_tree,
+            int(eagle_utils.TreeMaskMode.QLEN_ONLY_BITPACKING),
+        )
+        eagle_utils._atom_hip_topk1_tree_triton = True
+    if triton_verify is None:
+        logger.warning(
+            "Qwen4Exp HIP greedy-verify divert NOT installed (triton=False): "
+            "EAGLE topk=1 may hit the HIP verify segfault"
+        )
+    else:
         eagle_utils.verify_tree_greedy_func = _hip_verify_tree_greedy(
-            eagle_utils.verify_tree_greedy_func,
-            eagle_utils.verify_tree_greedy_triton,
+            original_verify, triton_verify
         )
         eagle_utils._atom_hip_verify_tree_triton = True
 

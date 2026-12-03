@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.22")
+pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.23")
 
 import sglang.srt.mem_cache.base_swa_memory_pool  # noqa: F401
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -550,7 +550,7 @@ class TestLaunchRefusals:
 
     def test_overlap_schedule_is_served(self, dspark_launch):
         # A DSpark round (draft, verify, accept, commit) is one worker call
-        # under SGLang 0.5.22's overlap loop: nothing to refuse.
+        # under SGLang's overlap loop (0.5.22 and 0.5.23): nothing to refuse.
         dspark_launch.bags["schedule"].disable_overlap_schedule = False
         refuse_unsupported_sglang_features()
 
@@ -3198,8 +3198,41 @@ class TestFusedGreedyDraft:
         sampler = FakeSampler()
         for name, value in vars(_sampler(SimpleNamespace(), greedy=False)).items():
             setattr(sampler, name, value)
+        sampler._megakernel_steps = None
+        sampler.verify_ids = None
         sampler(torch.zeros(10, 3), torch.zeros(10, dtype=torch.int64))
         assert calls == ["original"]
+
+    def test_patched_call_fills_verify_ids_on_the_fused_path(self, monkeypatch):
+        from sglang.srt.speculative.dspark_components import dspark_draft_sampler
+
+        from atom.plugin.sglang.patches import dspark_fused_greedy_draft_patch as p
+
+        class FakeSampler:
+            def __call__(self, hidden_states, input_ids):
+                raise AssertionError("the fused path must not run SGLang's tail")
+
+        monkeypatch.setattr(dspark_draft_sampler, "DsparkDraftSampler", FakeSampler)
+        monkeypatch.setattr(p, "_upstream_shape_error", lambda cls: None)
+        assert p.install_dspark_fused_greedy_draft_patch()
+
+        def block(hidden, anchor, gamma):
+            return torch.arange(10, dtype=torch.int64).view(2, 5) + 100
+
+        sampler = FakeSampler()
+        for name, value in vars(
+            _sampler(SimpleNamespace(atom_v41_greedy_draft_block=block))
+        ).items():
+            setattr(sampler, name, value)
+        sampler._megakernel_steps = None
+        sampler.verify_ids = torch.full((4, 6), -1, dtype=torch.int64)
+        ids = torch.tensor([7, 9, 9, 9, 9, 8, 9, 9, 9, 9])
+        assert sampler(torch.zeros(10, 3), ids) is None
+        assert sampler.verify_ids[:2].tolist() == [
+            [7, 100, 101, 102, 103, 104],
+            [8, 105, 106, 107, 108, 109],
+        ]
+        assert sampler.verify_ids[2:].tolist() == [[-1] * 6] * 2
 
     def _gate_wrapper(self, monkeypatch, fused_sample=True, **head_overrides):
         # The draft model's own gate is native's, called as is.

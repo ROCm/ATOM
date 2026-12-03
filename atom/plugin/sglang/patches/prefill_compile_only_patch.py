@@ -1,11 +1,12 @@
 """Run SGLang prefill as Inductor compile-only.
 
-SGLang 0.5.22 rejects ``--cuda-graph-backend-prefill tc_piecewise``. The Qwen
+SGLang's CLI rejects ``--cuda-graph-backend-prefill tc_piecewise``: 0.5.23 accepts
+only ``full``, ``breakable`` and ``disabled``. The Qwen
 accuracy case launches with the supported ``breakable`` prefill backend, which
 still carries the prefill capture sizes. When
 ``ATOM_SGLANG_PREFILL_COMPILE_ONLY=1`` is set, this patch rewrites that
 published config to the internal piecewise backend, forces Inductor on the
-prefill config that 0.5.22 actually reads, and executes the compiled callable
+prefill config that SGLang actually reads, and executes the compiled callable
 against the live ForwardBatch instead of capturing per-bucket CUDA graphs.
 Capturing the 8192/16384 prefill graphs during server startup makes the ROCm
 worker exit before it is ready.

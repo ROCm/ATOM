@@ -175,8 +175,7 @@ def _register_custom_attention_to_sglang() -> None:
         )
         return ATOMDeepseekV4BackendForSgl(runner)
 
-    @register_attention_backend("dsa")
-    def create_atom_dsa_backend(runner):
+    def create_atom_sparse_attn_backend(runner):
         hf_config = runner.model_config.hf_config
         if is_glm52_dsa_config(hf_config):
             return create_glm52_backend(runner)
@@ -184,14 +183,9 @@ def _register_custom_attention_to_sglang() -> None:
 
         return sglang_dsa_backend.DeepseekSparseAttnBackend(runner)
 
-    @register_attention_backend("nsa")
-    def create_atom_nsa_backend(runner):
-        hf_config = runner.model_config.hf_config
-        if is_glm52_dsa_config(hf_config):
-            return create_glm52_backend(runner)
-        from sglang.srt.layers.attention.nsa_backend import NativeSparseAttnBackend
-
-        return NativeSparseAttnBackend(runner)
+    # "nsa" is SGLang's deprecated alias of "dsa" and gets the same creator.
+    register_attention_backend("dsa")(create_atom_sparse_attn_backend)
+    register_attention_backend("nsa")(create_atom_sparse_attn_backend)
 
     install_upstream_glm52_graph_metadata_adapter()
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: a greedy draft
+"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: a greedy draft
 (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) folded into the draft CUDA graph runs
 ATOM's sharded fused Markov argmax instead of SGLang's Markov chain.
 
@@ -28,7 +28,7 @@ requests than the captured buckets) keep SGLang's eager proposal.
 Shape guard: the sampler attributes this reads and the source shape of the
 tail it replaces (``DsparkDraftSampler.__call__`` and ``draft_markov_block``);
 where they differ, the original stays and one line logs why. The plugin runs
-on SGLang 0.5.22 only (`sglang_version_guard` refuses any other at launch,
+on SGLang 0.5.23 only (`sglang_version_guard` refuses any other at launch,
 before this installs).
 """
 
@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import logging
 from functools import wraps
+
+import torch
 
 from atom.plugin.sglang.patches.sglang_version_guard import (
     missing_source_needles,
@@ -61,12 +63,18 @@ _SAMPLER_ATTRS = (
 # ``draft_markov_block`` and lands in ``self.out``; a greedy chain syncs each
 # step's ids over the DSpark draft TP-sync site, keeps no step logits and
 # draws no noise (it returns before advancing the noise offset).
+# SGLang 0.5.23 keeps the chain in ``_markov_block``, which ``__call__`` runs
+# unless a megakernel sampler is attached.
 _CALL_NEEDLES = (
     "input_ids.view(bs, self.query_token_num)[:, 0]",
+    "self._markov_block(",
+    "self.confidence_out is not None",
+    "self.verify_ids is not None",
+)
+_MARKOV_NEEDLES = (
     "draft_markov_block(",
     "greedy_draft=self.greedy_draft",
     "self.out[: draft_tokens.numel()].copy_(",
-    "self.confidence_out is not None",
 )
 _BLOCK_NEEDLES = (
     "tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT",
@@ -90,6 +98,11 @@ def _upstream_shape_error(sampler_cls, block_fn=None) -> str | None:
         return "DsparkDraftSampler.__call__ has no source"
     if missing:
         return f"DsparkDraftSampler.__call__ no longer reads {missing}"
+    missing = missing_source_needles(sampler_cls._markov_block, _MARKOV_NEEDLES)
+    if missing is None:
+        return "DsparkDraftSampler._markov_block has no source"
+    if missing:
+        return f"DsparkDraftSampler._markov_block no longer reads {missing}"
     if block_fn is None:
         from sglang.srt.speculative.dspark_components import dspark_draft
 
@@ -142,7 +155,22 @@ def install_dspark_fused_greedy_draft_patch() -> bool:
 
     @wraps(original)
     def __call__(self, hidden_states, input_ids):
-        if fused_greedy_tail(self, hidden_states, input_ids):
+        # Only the plain chain: a megakernel sampler or a confidence head keeps
+        # SGLang's tail, which computes the features the hook does not return.
+        if (
+            self._megakernel_steps is None
+            and self.confidence_out is None
+            and fused_greedy_tail(self, hidden_states, input_ids)
+        ):
+            if self.verify_ids is not None:
+                # SGLang's tail also writes the [B, gamma + 1] verify ids.
+                bs = hidden_states.shape[0] // self.query_token_num
+                anchor = input_ids.view(bs, self.query_token_num)[:, 0]
+                torch.cat(
+                    [anchor.view(bs, 1), self.out[: bs * self.gamma].view(bs, -1)],
+                    dim=1,
+                    out=self.verify_ids[:bs],
+                )
             return None
         return original(self, hidden_states, input_ids)
 

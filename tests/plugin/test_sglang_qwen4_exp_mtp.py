@@ -426,6 +426,84 @@ def test_hip_topk1_tree_build_uses_triton_only_for_qwen4_exp():
     ]
 
 
+def _fake_eagle_utils(monkeypatch):
+    """An ``eagle_utils`` in the 0.5.23 layout: the tree kernels are module
+    globals, and the Triton variants come from ``spec_tree``."""
+    import sys
+    from enum import IntEnum
+    from types import ModuleType
+
+    class TreeMaskMode(IntEnum):
+        FULL_MASK = 0
+        QLEN_ONLY = 1
+        QLEN_ONLY_BITPACKING = 2
+
+    def kernel_build(*args, **kwargs):
+        return "kernel"
+
+    def triton_build(*args, **kwargs):
+        return "triton"
+
+    def kernel_verify(*args, **kwargs):
+        return args[0], args[1], args[2]
+
+    def triton_verify(**kwargs):
+        return None
+
+    eagle_utils = ModuleType("sglang.srt.speculative.eagle_utils")
+    eagle_utils._is_hip = True
+    eagle_utils.TreeMaskMode = TreeMaskMode
+    eagle_utils.verify_tree_greedy_func = kernel_verify
+    eagle_utils.build_tree_kernel_efficient_func = kernel_build
+    spec_tree = ModuleType("sglang.kernels.ops.speculative.spec_tree")
+    spec_tree.sgl_build_tree_kernel_triton = triton_build
+    spec_tree.verify_tree_greedy_triton = triton_verify
+    speculative = ModuleType("sglang.kernels.ops.speculative")
+    speculative.__path__ = []
+    speculative.spec_tree = spec_tree
+    modules = {
+        "sglang.srt.speculative.eagle_utils": eagle_utils,
+        "sglang.kernels.ops.speculative": speculative,
+        "sglang.kernels.ops.speculative.spec_tree": spec_tree,
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    # ``import a.b.c as m`` reads the attribute off the parent package before
+    # sys.modules, so a real module already imported elsewhere would shadow the
+    # fake: point the parent attributes at the fakes too.
+    import sglang.kernels.ops as ops_pkg
+    import sglang.srt.speculative as spec_pkg
+
+    monkeypatch.setattr(spec_pkg, "eagle_utils", eagle_utils, raising=False)
+    monkeypatch.setattr(ops_pkg, "speculative", speculative, raising=False)
+    return eagle_utils, kernel_build, kernel_verify
+
+
+def test_hip_tree_divert_installs_on_sglang_0523_layout(monkeypatch):
+    """0.5.23 calls ``eagle_utils.build_tree_kernel_efficient_func`` and takes the
+    Triton kernels from ``spec_tree``."""
+    eagle_utils, kernel_build, kernel_verify = _fake_eagle_utils(monkeypatch)
+    previous = rocm_patch._qwen4_exp_hip
+    try:
+        rocm_patch._patch_hip_topk1_tree_kernel()
+        assert eagle_utils.build_tree_kernel_efficient_func is not kernel_build
+        assert eagle_utils.verify_tree_greedy_func is not kernel_verify
+        args = (None,) * 8
+        rocm_patch._qwen4_exp_hip = False
+        assert eagle_utils.build_tree_kernel_efficient_func(*args, 1, 2, 3, 0) == (
+            "kernel"
+        )
+        rocm_patch._qwen4_exp_hip = True
+        assert eagle_utils.build_tree_kernel_efficient_func(*args, 1, 2, 3, 0) == (
+            "triton"
+        )
+        assert eagle_utils.build_tree_kernel_efficient_func(*args, 4, 3, 8, 0) == (
+            "kernel"
+        )
+    finally:
+        rocm_patch._qwen4_exp_hip = previous
+
+
 def test_hip_verify_tree_greedy_uses_triton_only_for_qwen4_exp():
     seen = {}
     original_calls = []

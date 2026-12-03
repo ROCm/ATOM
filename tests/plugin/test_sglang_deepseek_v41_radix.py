@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the radix seam runs against SGLang 0.5.22")
+pytest.importorskip("sglang", reason="the radix seam runs against SGLang 0.5.23")
 
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
