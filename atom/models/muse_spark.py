@@ -60,6 +60,7 @@ from atom.models.muse_spark_math import (
     residual_gate_coeffs,
 )
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
+from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
@@ -280,6 +281,29 @@ class MuseSparkAttention(nn.Module):
             else None
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
+        self.use_fused_rope_cache = (
+            self.rotary_emb is not None
+            and hasattr(self.rotary_emb, "cos_cache")
+            and hasattr(self.rotary_emb, "sin_cache")
+            and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+            and get_gfx() == "gfx1250"
+            and self.head_dim == 64
+            and atom_config.kv_cache_dtype == "bf16"
+            and atom_config.torch_dtype == torch.bfloat16
+            and atom_config.sequence_parallel_size == 1
+            and not envs.ATOM_USE_UNIFIED_ATTN
+            and not is_plugin_mode()
+        )
+        attention_kwargs = {}
+        if self.use_fused_rope_cache:
+            from atom.models.muse_spark_attention import MuseSparkPagedAttention
+
+            attention_kwargs = {
+                "impl_cls": MuseSparkPagedAttention,
+                "rotary_emb": self.rotary_emb,
+                "muse_q_scale": self.qk_scale,
+                "muse_norm_eps": self.norm_eps,
+            }
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -288,8 +312,8 @@ class MuseSparkAttention(nn.Module):
             kv_cache_dtype=atom_config.kv_cache_dtype,
             layer_num=layer_num,
             per_layer_sliding_window=config.sliding_window if sliding else None,
-            rotary_emb=None,
             prefix=f"{prefix}.attn",
+            **attention_kwargs,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -331,11 +355,14 @@ class MuseSparkAttention(nn.Module):
             gate = self.gate_proj(x)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
         dtype = x.dtype
-        q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
-        k = self._head_rms(k).to(dtype).contiguous()
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
-        o = self.attn(q, k, v.contiguous(), positions)
+        if self.use_fused_rope_cache:
+            o = self.attn(q, k, v, positions, qkv=qkv)
+        else:
+            q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
+            k = self._head_rms(k).to(dtype).contiguous()
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
+            o = self.attn(q, k, v.contiguous(), positions)
         o = self._head_rms(o).to(dtype) * torch.sigmoid(gate)
         return self.o_proj(o)
 
