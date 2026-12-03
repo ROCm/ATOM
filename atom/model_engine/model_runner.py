@@ -4859,9 +4859,9 @@ class ModelRunner:
         # Entering `graph_capture()` agrees the custom all-reduce's capture path across the
         # ranks (a collective), so a rank that failed before this point says so first.
         if group is not None and not group_agree(self.capture_failure is None, group):
-            raise RuntimeError(
-                repr(self.capture_failure) or "a peer rank failed during the capture"
-            ) from self.capture_failure
+            raise self.capture_failure or RuntimeError(
+                "a peer rank failed during the capture"
+            )
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
             for max_q_len in q_buckets:
                 capture_range = (
@@ -5057,9 +5057,9 @@ class ModelRunner:
         # The verdict, read alike by every rank (nothing after it runs a collective, but
         # all of them must raise, or none).
         if group is not None and not group_agree(self.capture_failure is None, group):
-            raise RuntimeError(
-                repr(self.capture_failure) or "a peer rank failed during the capture"
-            ) from self.capture_failure
+            raise self.capture_failure or RuntimeError(
+                "a peer rank failed during the capture"
+            )
 
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
         # delta; the allocated delta is what the graphs pin live).
