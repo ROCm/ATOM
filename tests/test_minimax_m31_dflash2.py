@@ -377,3 +377,88 @@ def test_minimax_dflash_reader_uses_resolved_own_pool_dtype(
         speculative_config=SimpleNamespace(draft_kv_dtype=draft_dtype),
     )
     assert draft_kv.draft_kv_dtype(config) is torch_dtype
+
+
+@pytest.mark.parametrize("width", [1, 3, 7])
+@pytest.mark.parametrize("draft_kv_dtype", ["bf16", "fp8"])
+def test_tp4_lifecycle_matrix_never_omits_width_or_draft_dtype(width, draft_kv_dtype):
+    from tests.plugin.test_vllm_minimax_m31_dflash2_tp4_integration import (
+        accepted_values,
+        speculative_config,
+    )
+
+    assert accepted_values(width) == (*map(str, range(width + 1)), "real")
+    for accepted in accepted_values(width):
+        config = speculative_config(width, draft_kv_dtype, accepted, "draft")
+        assert config["num_speculative_tokens"] == width
+        assert config["kv_cache_dtype"] == (
+            "bfloat16" if draft_kv_dtype == "bf16" else "fp8"
+        )
+        if accepted == "real":
+            assert "synthetic_acceptance_length" not in config
+        else:
+            assert config["synthetic_acceptance_length"] == int(accepted) + 1
+
+
+@pytest.mark.parametrize(
+    ("tp", "ep", "dcp", "mono", "message"),
+    [
+        (2, False, 1, False, "TP4"),
+        (4, True, 1, False, "expert parallel"),
+        (4, False, 2, False, "decode context parallel"),
+        (4, False, 1, True, "Mono"),
+    ],
+)
+def test_tp4_lifecycle_deployment_contract_refuses_unsafe_modes(
+    tp, ep, dcp, mono, message
+):
+    from tests.plugin.test_vllm_minimax_m31_dflash2_tp4_integration import (
+        validate_deployment,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        validate_deployment(tp=tp, ep=ep, dcp=dcp, mono=mono)
+    assert validate_deployment(tp=4, ep=False, dcp=1, mono=False) is None
+
+
+def test_forced_lifecycle_launcher_preserves_target_greedy_ids():
+    from tests.plugin.dflash2_target_preserving_launcher import (
+        target_preserving_rejection_sample,
+    )
+
+    seen = []
+
+    def original(draft_token_ids, *args, **kwargs):
+        seen.append(draft_token_ids.clone())
+        return draft_token_ids
+
+    draft = torch.tensor([9, 8, 7], dtype=torch.int32)
+    target_logits = torch.tensor([[0.0, 4.0, 1.0], [5.0, 0.0, 1.0], [0.0, 2.0, 6.0]])
+    actual = target_preserving_rejection_sample(
+        original,
+        draft,
+        object(),
+        object(),
+        object(),
+        object(),
+        target_logits,
+        object(),
+        object(),
+        synthetic_mode=True,
+    )
+    assert actual.tolist() == [1, 0, 2]
+    assert draft.tolist() == [9, 8, 7]
+
+    target_preserving_rejection_sample(
+        original,
+        draft,
+        object(),
+        object(),
+        object(),
+        object(),
+        target_logits,
+        object(),
+        object(),
+        synthetic_mode=False,
+    )
+    assert seen[-1].tolist() == [9, 8, 7]
