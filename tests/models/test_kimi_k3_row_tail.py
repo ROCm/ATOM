@@ -260,6 +260,7 @@ def test_post_attention_and_nested_split_use_direct_eager_callers(monkeypatch):
         )
     )
     monkeypatch.setattr(module_dispatch_ops, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(kimi, "get_current_atom_config", lambda: config)
     # The model's entrypoints must use the returned callers, not torch.ops.
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU]
@@ -281,7 +282,7 @@ def test_post_attention_caller_keeps_fake_tensor_dispatch(monkeypatch):
     def no_owner_lookup():
         pytest.fail("fake dispatch must not inspect a production module")
 
-    monkeypatch.setattr(module_dispatch_ops, "get_current_atom_config", no_owner_lookup)
+    monkeypatch.setattr(kimi, "get_current_atom_config", no_owner_lookup)
     layer = SimpleNamespace(post_attention_op=True, layer_name="unbound.fake.layer")
     with FakeTensorMode():
         x = torch.empty(5, HIDDEN)

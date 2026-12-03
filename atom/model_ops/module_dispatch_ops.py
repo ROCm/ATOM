@@ -20,8 +20,7 @@ the methods listed in each op's docstring.
 
 Currently registered:
   - torch.ops.aiter.maybe_dual_stream_forward  — V2/V3.2/V4 MoE (summed)
-  - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared)
-  - torch.ops.aiter.kimi_k3_post_attention_forward — K3 layer after its attention
+  - torch.ops.aiter.maybe_dual_stream_split_forward — K3 MoE (routed/shared unsummed)
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
 """
 
@@ -168,45 +167,6 @@ maybe_dual_stream_split_forward_op = direct_register_custom_op(
     op_func=maybe_dual_stream_split_forward,
     mutates_args=(),
     fake_impl=_maybe_dual_stream_split_forward_fake,
-    tags=(torch.Tag.needs_fixed_stride_order,),
-)
-
-
-# K3 post-attention: reduce the attention partial, then run residual and MoE.
-# The registered layer returns (prefix, routed, shared), all [T, H] tensors.
-# Row-shape decisions stay inside this op; sharded steps return sum/real zeros.
-
-
-def kimi_k3_post_attention_forward(
-    attn_partial: torch.Tensor,
-    prefix_sum: torch.Tensor | None,
-    block_residual: torch.Tensor | None,
-    layer_name: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    self = get_current_atom_config().compilation_config.static_forward_context[
-        layer_name
-    ]
-    return self.post_attention_forward(attn_partial, prefix_sum, block_residual)
-
-
-def _kimi_k3_post_attention_forward_fake(
-    attn_partial: torch.Tensor,
-    prefix_sum: torch.Tensor | None,
-    block_residual: torch.Tensor | None,
-    layer_name: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return (
-        torch.empty_like(attn_partial),
-        torch.empty_like(attn_partial),
-        torch.empty_like(attn_partial),
-    )
-
-
-kimi_k3_post_attention_forward_op = direct_register_custom_op(
-    op_name="kimi_k3_post_attention_forward",
-    op_func=kimi_k3_post_attention_forward,
-    mutates_args=(),
-    fake_impl=_kimi_k3_post_attention_forward_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
