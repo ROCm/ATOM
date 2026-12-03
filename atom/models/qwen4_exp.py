@@ -18,7 +18,7 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from torch import nn
 
 from atom.config import Config, get_current_atom_config
-from atom.distributed.tp_rows import TpRowShard
+from atom.distributed.tp_rows import TpRowShard, _pad_rows
 from atom.model_ops.base_attention import LinearAttention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.expert_layout import zero_pad_tail
@@ -772,6 +772,12 @@ class _SequenceParallel(TpRowShard):
     replace. Rows are padded to a multiple of the TP size; padded rows are
     zero streams and are dropped on gather.
 
+    Without SDMA, both collectives use the group's custom path when
+    `ATOM_USE_CUSTOM_ALL_GATHER` is enabled and its custom communicator is
+    available and aiter's per-tensor eligibility query accepts the input.
+    The queries see contiguous tensors, including the padded rows for
+    reduce-scatter. Ineligible tensors use the group's direct NCCL path.
+
     With `sdma` (`sp_sdma.SdmaCollectives`), the decoder's reduce-scatters
     and all-gathers run on the copy engines, overlapped with the
     hyper-connections between them (`mix_gather`).
@@ -779,16 +785,34 @@ class _SequenceParallel(TpRowShard):
 
     def __init__(self, num_tokens: int, tp_size: int, tp_rank: int, sdma=None) -> None:
         super().__init__(num_tokens, tp_size, tp_rank)
+        dc = self.group.device_communicator
+        self.ca = dc.ca_comm if dc is not None else None
+        self.use_custom = (
+            envs.ATOM_USE_CUSTOM_ALL_GATHER
+            and self.ca is not None
+            and not self.ca.disabled
+        )
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
+
+    def gather(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's rows -> all `[T, ...]` rows."""
+        x = x.contiguous()
+        out = self.group.all_gather(
+            x, use_custom=self.use_custom and self.ca.should_custom_ag(x), dim=0
+        )
+        return out[: self.num_tokens] if self.pad else out
 
     def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
         """Per-rank partial sums over all `[T, ...]` rows -> summed local rows;
         over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
         if self.sdma is not None:
             return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
-        return super().scatter(x)
+        x = _pad_rows(x.contiguous(), self.pad)
+        return self.group.reduce_scatter_tensor(
+            x, use_custom=self.use_custom and self.ca.should_custom_rs(x, 0), dim=0
+        )
 
     @staticmethod
     def resolve(pending):
