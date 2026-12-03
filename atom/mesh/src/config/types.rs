@@ -657,15 +657,19 @@ impl RouterConfig {
         if !self.dp_aware || self.dp_aware_pools.is_empty() {
             return None;
         }
+        // The pools the mode starts workers in: encode only with encode workers.
         let pools: &[WorkerType] = match &self.mode {
             RoutingMode::Regular { .. } => &[WorkerType::Regular],
-            RoutingMode::PrefillDecode { .. } => &[
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-                WorkerType::Decode,
-                WorkerType::Encode,
-            ],
+            RoutingMode::PrefillDecode { encode, .. } => {
+                let pd: &[WorkerType] = &[
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                    WorkerType::Decode,
+                    WorkerType::Encode,
+                ];
+                &pd[..if encode.urls.is_empty() { 2 } else { 3 }]
+            }
         };
         (!pools.iter().any(|pool| self.addresses_dp_ranks(pool))).then(|| {
             format!(
@@ -869,12 +873,18 @@ mod tests {
         let warning = |mode: &RoutingMode, dp_aware, pools: &[&str]| {
             let config = RouterConfig {
                 mode: mode.clone(),
+                // Encode workers need the ATOM backend.
+                backend: BackendType::Atom,
                 dp_aware,
                 dp_aware_pools: pools.iter().map(|pool| pool.to_string()).collect(),
                 ..Default::default()
             };
             // Never an error: workers of any pool can be added later.
-            assert!(config.validate().is_ok(), "{pools:?}");
+            assert_eq!(
+                config.validate().map_err(|e| e.to_string()),
+                Ok(()),
+                "{pools:?}"
+            );
             config.dp_aware_pools_warning()
         };
         let message = warning(&regular, true, &["prefill", "decode"]).unwrap();
@@ -884,7 +894,14 @@ mod tests {
         );
         assert!(warning(&pd, true, &["regular"]).is_some());
         assert_eq!(warning(&regular, true, &["regular", "prefill"]), None);
-        assert_eq!(warning(&pd, true, &["encode"]), None);
+        // Encode is a pool of the mode only where it starts encode workers.
+        assert!(warning(&pd, true, &["encode"]).is_some());
+        let mut pd_encode = pd.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut pd_encode {
+            encode.urls = vec!["http://e:8000".to_string()];
+        }
+        assert_eq!(warning(&pd_encode, true, &["encode"]), None);
+        assert_eq!(warning(&pd, true, &["decode", "encode"]), None);
         assert_eq!(warning(&regular, true, &[]), None);
         assert_eq!(warning(&regular, false, &[]), None);
     }
