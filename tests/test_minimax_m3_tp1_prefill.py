@@ -88,14 +88,16 @@ def test_model_runs_it_only_on_the_measured_deployment(
 
 
 @pytest.mark.parametrize(
-    "k, need",
+    "backend, k, need",
     [
-        (None, "aiter's m3_tp1_prefill ops"),  # an aiter without the ops
-        (SimpleNamespace(is_supported=lambda: False), "a gfx950 GPU"),
+        ("aiter", None, "aiter's m3_tp1_prefill ops"),  # an aiter without the ops
+        ("triton", None, "Triton"),  # no Triton
+        ("triton", SimpleNamespace(is_supported=lambda: False), "a gfx950 GPU"),
     ],
 )
-def test_model_logs_what_the_path_needs(monkeypatch, caplog, k, need):
+def test_model_logs_what_the_path_needs(monkeypatch, caplog, backend, k, need):
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    monkeypatch.setenv("ATOM_M3_TP1_NORM_BACKEND", backend)
     monkeypatch.setattr(T, "_K", k)
     with caplog.at_level(logging.INFO, logger="atom"):
         assert not T.model_enabled(_deployment(), 6144)
@@ -129,6 +131,24 @@ def test_mlp_supported_needs_the_intermediate_swiglu_tiles(inter, ok):
         gate_up_proj=SimpleNamespace(weight=torch.empty(2 * inter, 0))
     )
     assert T.mlp_supported(mlp) is ok
+
+
+@pytest.mark.parametrize("backend", ["aiter", "triton"])
+def test_norm_backend_picks_its_ops_or_none(monkeypatch, backend):
+    monkeypatch.setenv("ATOM_M3_TP1_NORM_BACKEND", backend)
+    ops = T._load_ops()
+    want = (
+        "aiter.ops.m3_tp1_prefill"
+        if backend == "aiter"
+        else T.__name__.rsplit(".", 1)[0] + ".tp1_triton"
+    )
+    assert ops is None or ops.__name__ == want
+
+
+def test_norm_backend_refuses_an_unknown_name(monkeypatch):
+    monkeypatch.setenv("ATOM_M3_TP1_NORM_BACKEND", "cuda")
+    with pytest.raises(ValueError, match="ATOM_M3_TP1_NORM_BACKEND"):
+        T._load_ops()
 
 
 def test_fake_impls_give_the_real_shapes():

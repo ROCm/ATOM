@@ -297,6 +297,17 @@ def _fp8(t):
     return None if t is None else t.view(torch.float8_e4m3fn)
 
 
+def is_supported() -> bool:
+    """True on a gfx950 device (the FP8 / FP4 conversions these kernels emit);
+    False without a GPU."""
+    try:
+        if not torch.cuda.is_available():
+            return False
+        return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx950"
+    except (RuntimeError, AttributeError):
+        return False
+
+
 def mx8_quant(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, w4: bool) -> None:
     """MXFP8 of a contiguous ``[rows, K]`` bf16 ``x`` into ``q`` (e4m3) and ``s``
     (e8m0 bytes, row-major ``[rows, K / 32]``, or ``shuffle_scale_w4`` over rows

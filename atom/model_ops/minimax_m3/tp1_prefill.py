@@ -33,10 +33,22 @@ from torch.library import Library
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 
-try:
-    from aiter.ops import m3_tp1_prefill as _K
-except ImportError:  # an aiter without the m3_tp1 ops
-    _K = None
+
+def _load_ops():
+    """The fused norm / MXFP8 quant ops: ATOM's Triton port (`tp1_triton`, the
+    default) or aiter's HIP build (`ATOM_M3_TP1_NORM_BACKEND=aiter`, needs
+    ROCm/aiter#9049). Both take the same arguments and the same NORM_* sets."""
+    try:
+        if envs.ATOM_M3_TP1_NORM_BACKEND == "aiter":
+            from aiter.ops import m3_tp1_prefill as ops
+        else:
+            from atom.model_ops.minimax_m3 import tp1_triton as ops
+    except ImportError:  # no Triton, or an aiter without the m3_tp1 ops
+        return None
+    return ops
+
+
+_K = _load_ops()
 
 logger = logging.getLogger("atom")
 
@@ -78,7 +90,9 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
     if not _deployment(atom_config):
         return False
     if not kernels_available():
-        need = "aiter's m3_tp1_prefill ops" if _K is None else "a gfx950 GPU"
+        backend = envs.ATOM_M3_TP1_NORM_BACKEND
+        ops = "aiter's m3_tp1_prefill ops" if backend == "aiter" else "Triton"
+        need = ops if _K is None else "a gfx950 GPU"
         logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
         return False
     return (
