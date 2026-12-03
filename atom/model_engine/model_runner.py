@@ -4476,7 +4476,7 @@ class ModelRunner:
         the next vote of a recapture; the boot capture has no vote (``capture_group`` is
         None), and the exception propagates as it always did."""
         if self.capture_group is None:
-            raise
+            raise exc
         self.capture_failure = exc
 
     @property

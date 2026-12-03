@@ -4436,13 +4436,14 @@ _recapture_lock = asyncio.Lock()
 
 
 @_engine_route("/recapture", methods=["POST"])
-async def recapture(request: RecaptureRequest = RecaptureRequest()):
+async def recapture(request: RecaptureRequest | None = None):
     """Drain the engines and record their CUDA graphs again over the KV pool they hold
     (``LLMEngine.recapture``). 200 with the report when every engine has its graphs
     again. 500 with the report otherwise: the engines serve eagerly and a later call tries
     again, unless ``restart_required``. 409: nothing changed (an engine cannot, a rank is
     not ready, a restart is required already). 504: the drain missed its deadline.
     """
+    request = request or RecaptureRequest()
     async with _recapture_lock:
         try:
             report = await asyncio.to_thread(
