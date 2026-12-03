@@ -733,6 +733,23 @@ def test_the_stage_hands_ready_saved_and_close_to_its_link(monkeypatch):
     link.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize("send_process", [False, True])
+def test_a_pp_stage_keeps_no_saved_prefill(send_process):
+    # A PP stage's writes take blocks and slot from the consumer and can finish
+    # before its own save comes; a kept save would then outlive its transfer.
+    stage = protocol.producer(pp_rank=1, pp_size=4)[0]
+    stage._completed_prefills = {}
+    if send_process:
+        stage.__class__ = sp.stage_class()
+        stage._send_process = MagicMock()
+    meta = protocol.ConnectorMetadata()
+    meta.add_new_req_to_save(9, [4, 5], {"transfer_id": "xfer-b"})
+    stage.start_load_kv(meta)
+    assert stage._completed_prefills == {}
+    if send_process:
+        stage._send_process.saved.assert_not_called()
+
+
 @pytest.mark.parametrize("extra", [None, "slot", "window", "index", "host"])
 def test_registration_sends_staged_pages_only(extra, monkeypatch):
     stage = send_stage()
