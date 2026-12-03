@@ -66,6 +66,7 @@ class StepTimer:
         )
         self._cur: _Step | None = None
         self._n = 0
+        self._n_written = 0
 
     @classmethod
     def from_env(cls, tag: str) -> StepTimer | None:
@@ -125,6 +126,9 @@ class StepTimer:
             self._write(rec)
 
     def _write(self, rec: dict) -> None:
+        if self._n_written == 0:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._n_written += 1
         # Opened per line: a few a second, and nothing is left open if the rank dies.
         with open(self.path, "a") as f:
             f.write(json.dumps(rec, separators=(",", ":")) + "\n")
