@@ -506,7 +506,9 @@ def test_a_wedged_engine_keeps_the_hold_and_the_report_says_restart():
     wedged = _ok(1, status="wedged", graphs="failed", error="stuck", restart_required=True)
     mgr = _Mgr(replies=[_ok(0), wedged])
 
-    report = _llm(mgr).recapture()
+    engine = _llm(mgr)  # keeps the scope it holds open
+
+    report = engine.recapture()
 
     assert report["recaptured"] is False and report["restart_required"] is True
     assert ("reopen",) not in mgr.log, "the engines are stuck: admission stays closed"
