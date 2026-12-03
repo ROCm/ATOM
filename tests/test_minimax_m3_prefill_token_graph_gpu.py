@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_M3_PREFILL_TOKEN_GRAPH on the GPU, end to end and deterministic: a padded
-multi-request prefill replayed from a recorded token graph against the eager
-prefill of the very same batches.
+"""MiniMax-M3 prefill token graphs (#2904) on the GPU, end to end and
+deterministic: a padded multi-request prefill replayed from a recorded token
+graph against the eager prefill of the very same batches.
 
-One engine per mode (eager: the flag off; replay: on), each in its own process
-(the flag is read at start-up), on the real MiniMax-M3.1 checkpoint cut to its
+One engine per mode, each in its own process (the variable is read at
+start-up): eager, with ``ATOM_TOKEN_GRAPH_SIZES`` empty so no prefill bucket is
+recorded; replay, with the default buckets (256..3072), which the MiniMax-M3
+sparse builder records by default; on the real MiniMax-M3.1 checkpoint cut to its
 first ``LAYERS`` layers (a symlinked copy whose config.json says so, real weights; every M3.1 layer is a
 sparse-attention layer), TP1, NVFP4 KV and index caches, prefix caching on and
 ``--max-num-batched-tokens 3072`` so every prefill chunk fits a recorded bucket.
@@ -28,13 +30,14 @@ workload twice, each time in a fresh engine.
 Checks:
 * each mode reproduces itself across two fresh engines (the comparison rests
   on that): the same greedy tokens, top-20 logprobs within ``LOGPROB_ATOL``;
-* the replay mode did replay prefill token graphs and the eager mode did not
-  (counted by wrapping ``TokenGraph.replay`` in every engine process);
+* the replay mode did replay prefill token graphs and the eager mode, with no
+  bucket recorded, did not (counted by wrapping ``TokenGraph.replay`` in every
+  engine process);
 * replay vs eager, every run against every run: the same greedy token for every
   request and the top-20 logprobs within ``LOGPROB_ATOL`` (1e-3). Measured on
-  MI355X: eager reproduces itself bit for bit; a replay run matched eager bit
-  for bit, and one other differed in a single request by 5e-5. A padded row or
-  stale metadata leaking into the real rows would move them far more.
+  MI355X (on this branch's earlier implementation behind a flag): every run
+  bit-identical over the full top-20. A padded row or stale metadata leaking
+  into the real rows would move them far more.
 
 Needs gfx950 and ``ATOM_M3_TEST_MODEL`` set to a MiniMax-M3.1 checkpoint
 directory (e.g. MiniMax-M3.1-Flash-Quark-MXFP4); skips otherwise.
@@ -189,7 +192,7 @@ def _run(mode: str, tmp_path, model: str) -> tuple[list, int]:
     (tmp_path / "site" / "sitecustomize.py").write_text(_SITECUSTOMIZE)
     env = dict(
         os.environ,
-        ATOM_M3_PREFILL_TOKEN_GRAPH="1" if mode == "replay" else "0",
+        ATOM_TOKEN_GRAPH_SIZES="256,512,1024,2048,3072" if mode == "replay" else "",
         COUNT_DIR=str(count_dir),
         PYTHONPATH=os.pathsep.join(
             [str(tmp_path / "site"), os.path.dirname(__file__)]
@@ -268,7 +271,7 @@ def test_each_mode_reproduces_itself(runs):
         assert worst <= LOGPROB_ATOL, mode
 
 
-def test_only_the_flag_replays_prefill_token_graphs(runs):
+def test_only_the_recorded_buckets_replay(runs):
     assert runs["eager"][1] == 0
     assert runs["replay"][1] > 0
 
