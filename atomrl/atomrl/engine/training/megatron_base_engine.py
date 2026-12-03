@@ -116,11 +116,16 @@ def force_gloo_dp_zero_gather(optimizer) -> None:
 
     ``sharded_param_state_dp_zero`` hard-codes ``use_gloo_comm=False``. On RCCL
     2.27.7 a world-size-7 ``torch.distributed.gather`` delivers only the first
-    half of each non-root rank's tensor once it is >= ~256 MiB, which saved
-    checkpoints with zeroed main params and Adam moments.
+    half of each non-root rank's tensor once it is >= ~256 MiB
+    (ROCm/rocm-systems#16018), which saved checkpoints with zeroed main params and
+    Adam moments.
 
     Every engine that saves ``dp_zero_gather_scatter`` optimizer state must call
     this, and :func:`check_main_params_match_model` after loading it.
+
+    A workaround: remove it once the RCCL in the image carries the #16018 fix, or
+    once ROCm/Megatron-LM exposes ``use_gloo_comm`` to the dist-checkpoint save so
+    it can be set there instead of patched onto the optimizer.
     """
     for o in getattr(optimizer, "chained_optimizers", [optimizer]):
         # use_distributed_optimizer=false builds no dp_zero state and has no such
@@ -164,8 +169,7 @@ def check_main_params_match_model(
                     # use_precision_aware_optimizer -- which optimizer_cpu_offload
                     # turns on -- keeps the master weights in the optimizer (in
                     # pinned host memory when offloaded), not in this list.
-                    get = getattr(o, "_get_main_param_and_optimizer_states", None)
-                    sp = get(mp).get("param") if get is not None else None
+                    sp = o._get_main_param_and_optimizer_states(mp).get("param")
                 if sp is None or sp.numel() != m.numel():
                     unchecked += 1
                     continue
@@ -176,10 +180,9 @@ def check_main_params_match_model(
                 worst = math.inf if math.isnan(rel) else max(worst, rel)
                 n += 1
 
-    # Every shard skipped means nothing was verified. Reporting a match then would
-    # defeat the check: this is the layout the offload path lands in when the
-    # master tensors come back a different shape than the model shards.
-    local_unreadable = bool(unchecked and not n)
+    # A shard that could not be compared is unverified, and one matching shard does
+    # not vouch for it: a wrong-shaped master is exactly what a broken layout leaves.
+    local_unreadable = unchecked > 0
     local_bad = worst > rtol
     any_unreadable, any_bad = local_unreadable, local_bad
     if dist.is_initialized():
@@ -191,31 +194,35 @@ def check_main_params_match_model(
         )
         dist.all_reduce(flags, op=dist.ReduceOp.MAX)
         any_unreadable, any_bad = bool(flags[0].item()), bool(flags[1].item())
+    remedy = (
+        "Checkpoints saved through the RCCL gather (before force_gloo_dp_zero_gather, "
+        "ROCm/rocm-systems#16018) can carry zeroed optimizer state: resume from one "
+        "saved since, or restart from the HF weights."
+    )
     if local_unreadable:
         raise RuntimeError(
-            f"rank {rank}: could not compare any of {unchecked} main param shards "
-            f"with the model {tag}, so the checkpoint's optimizer state is unverified"
+            f"rank {rank}: could not compare {unchecked} of {unchecked + n} main "
+            f"param shards with the model {tag} (missing or wrong-shaped masters), "
+            f"so the checkpoint's optimizer state is unverified. {remedy}"
         )
     if local_bad:
         raise RuntimeError(
             f"rank {rank}: optimizer main params do not match the model {tag} "
-            f"(max relative diff {worst:.3e} over {n} shards, {unchecked} not "
-            f"comparable); the checkpoint's optimizer state is corrupt"
+            f"(max relative diff {worst:.3e} over {n} shards); the checkpoint's "
+            f"optimizer state is corrupt. {remedy}"
         )
     if any_bad or any_unreadable:
         raise RuntimeError(
             f"rank {rank}: the checkpoint's optimizer state failed the {tag} check "
             f"on another rank; this rank's {n} shards match (max relative diff "
-            f"{worst:.3e})"
+            f"{worst:.3e}). {remedy}"
         )
     logger.info(
-        "rank %d: main params match the model %s "
-        "(max rel diff %.2e, %d shards, %d not comparable)",
+        "rank %d: main params match the model %s (max rel diff %.2e, %d shards)",
         rank,
         tag,
         worst,
         n,
-        unchecked,
     )
 
 
@@ -464,7 +471,7 @@ class MegatronBaseEngine(BaseEngine):
             targets.view(-1, 1),
             temperature=temperature,
             chunk_rows=chunk,
-            vocab_size=getattr(self, "_vocab_size", None),
+            vocab_size=self._vocab_size,
         )[:, 0]
 
     def _token_head_logprob_train(
@@ -487,7 +494,7 @@ class MegatronBaseEngine(BaseEngine):
             ids,
             temperature=temperature,
             chunk_rows=chunk_rows,
-            vocab_size=getattr(self, "_vocab_size", None),
+            vocab_size=self._vocab_size,
         )
         return out[:, 0], out[:, 1:]
 

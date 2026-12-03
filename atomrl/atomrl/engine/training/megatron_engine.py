@@ -3341,12 +3341,14 @@ class MegatronEngine(BaseEngine):
                 rank,
                 local_path,
             )
+        step = int(loaded.get("global_step", 0))
+        del loaded  # the loaded state is a full CPU copy of the checkpoint
         check_main_params_match_model(
             self.optimizer, rank, f"after loading {local_path}"
         )
         if dist.is_initialized():
             dist.barrier()
-        return int(loaded.get("global_step", 0))
+        return step
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")

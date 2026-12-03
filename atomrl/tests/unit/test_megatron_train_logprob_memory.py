@@ -20,6 +20,7 @@ from atomrl.engine.training.packing import selected_log_probs
 
 def _engine(chunk=3):
     e = object.__new__(MegatronBaseEngine)
+    e._vocab_size = None  # set by initialize()
     e._logprob_chunk_size = chunk
     return e
 
@@ -56,7 +57,7 @@ def test_head_logprobs_on_bf16_match_the_upcast_then_divide_path_bitwise(
     old_in = logits.clone().requires_grad_(True)
     z = old_in.float() / temperature
     ids = torch.cat([targets[:, None], head], dim=1)
-    old = selected_log_probs(z, ids, chunk_rows=2)
+    old = selected_log_probs(z, ids, vocab_size=None, chunk_rows=2)
     (old[:, 0] * g_tok + (old[:, 1:] * g_head).sum(-1)).sum().backward()
 
     new_in = logits.clone().requires_grad_(True)

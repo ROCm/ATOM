@@ -42,6 +42,10 @@ def test_no_cap_by_default(calls) -> None:
 
 
 @pytest.mark.parametrize("bad", [0.0, -0.1, 1.5])
-def test_out_of_range_cap_is_rejected(calls, bad) -> None:
+def test_out_of_range_cap_is_rejected_by_the_config(monkeypatch, bad) -> None:
+    """At config time, so a bad value fails on a CPU-only controller too."""
+    from atomrl.core.config import TrainingConfig
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(ValueError, match="max_memory_fraction"):
-        apply_memory_cap({"max_memory_fraction": bad})
+        TrainingConfig(max_memory_fraction=bad)

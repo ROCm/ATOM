@@ -459,6 +459,8 @@ class FSDP2Engine(BaseEngine):
                 packed.input_ids.squeeze(0),
                 packed.cu_seqlens,
                 flat_head_ids,
+                # A Hugging Face head is never vocab-sharded.
+                vocab_size=None,
                 temperature=temperature,
                 chunk_rows=int(micro_batch.get("sc_chunk_rows", 4096) or 4096),
             )

@@ -54,16 +54,12 @@ def apply_memory_cap(training_cfg: Mapping[str, Any]) -> None:
 
     At the cap PyTorch frees its cached blocks and retries before raising, so the
     trainer keeps working memory while leaving the rest of the device to the
-    colocated rollout engine and RCCL.
+    colocated rollout engine and RCCL. ``TrainingConfig`` validates the range.
     """
     frac = training_cfg.get("max_memory_fraction")
     if frac is None or not torch.cuda.is_available():
         return
     frac = float(frac)
-    if not 0.0 < frac <= 1.0:
-        raise ValueError(
-            f"policy.training.max_memory_fraction must be in (0, 1], got {frac}"
-        )
     torch.cuda.set_per_process_memory_fraction(frac, device=torch.cuda.current_device())
     logger.info("Actor allocator capped at %.2f of device memory.", frac)
 
@@ -1680,10 +1676,8 @@ class AtomActorWorker(BaseWorker):
             )
             alloc0 = float(torch.cuda.memory_allocated())
             torch.cuda.reset_peak_memory_stats()
-            # Return the training-peak cache before the colocated rollout engine
-            # allocates its reload buffers in its own process (as the RDMA path does).
-            gc.collect()
-            torch.cuda.empty_cache()
+            # The training-peak cache is already back: the trainer calls
+            # free_cached_memory on every actor before this send.
 
         is_atom = (
             str(

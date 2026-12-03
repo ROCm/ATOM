@@ -27,6 +27,7 @@ SC = {
 
 def _engine(chunk=0):
     e = object.__new__(MegatronBaseEngine)
+    e._vocab_size = None  # set by initialize()
     e._logprob_chunk_size = chunk
     return e
 

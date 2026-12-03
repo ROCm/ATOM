@@ -29,7 +29,7 @@ def test_forward_matches_log_softmax_gather(chunk_rows, temperature) -> None:
     logits = torch.randn(7, 50)
     ids = torch.randint(0, 50, (7, 5))
     out = selected_log_probs(
-        logits, ids, temperature=temperature, chunk_rows=chunk_rows
+        logits, ids, vocab_size=50, temperature=temperature, chunk_rows=chunk_rows
     )
     torch.testing.assert_close(out, _ref(logits, ids, temperature))
 
@@ -39,7 +39,10 @@ def test_gradcheck_fp64_with_duplicate_ids() -> None:
     logits = torch.randn(4, 9, dtype=torch.float64, requires_grad=True)
     ids = torch.tensor([[1, 1, 3], [0, 8, 8], [2, 5, 2], [7, 6, 4]])
     assert torch.autograd.gradcheck(
-        lambda z: selected_log_probs(z, ids, temperature=0.8, chunk_rows=3), (logits,)
+        lambda z: selected_log_probs(
+            z, ids, vocab_size=9, temperature=0.8, chunk_rows=3
+        ),
+        (logits,),
     )
 
 
@@ -53,7 +56,10 @@ def test_backward_matches_autograd_reference(chunk_rows) -> None:
 
     z1 = base.clone().requires_grad_(True)
     (
-        selected_log_probs(z1, ids, temperature=0.9, chunk_rows=chunk_rows) * g_out
+        selected_log_probs(
+            z1, ids, vocab_size=40, temperature=0.9, chunk_rows=chunk_rows
+        )
+        * g_out
     ).sum().backward()
     z2 = base.clone().requires_grad_(True)
     (_ref(z2, ids, 0.9) * g_out).sum().backward()
@@ -65,7 +71,7 @@ def test_bf16_logits_give_fp32_outputs_and_bf16_grads() -> None:
     torch.manual_seed(2)
     logits = torch.randn(5, 64).bfloat16().requires_grad_(True)
     ids = torch.randint(0, 64, (5, 3))
-    out = selected_log_probs(logits, ids)
+    out = selected_log_probs(logits, ids, vocab_size=64)
     assert out.dtype == torch.float32
     torch.testing.assert_close(out, _ref(logits.detach(), ids))
     out.sum().backward()
@@ -100,7 +106,7 @@ def test_packed_selected_log_probs_matches_token_and_head_reference() -> None:
     flat_head = pack_shifted(head, seq_lens)
 
     tok_lp, head_lp = packed_selected_log_probs(
-        logits, packed_ids, cu, flat_head, temperature=0.8, chunk_rows=3
+        logits, packed_ids, cu, flat_head, vocab_size=30, temperature=0.8, chunk_rows=3
     )
 
     ref_tok = packed_token_log_probs(logits.detach(), packed_ids, cu, temperature=0.8)
@@ -116,7 +122,7 @@ def test_packed_selected_log_probs_matches_token_and_head_reference() -> None:
 def test_packed_selected_log_probs_leaves_boundary_and_pad_rows_without_grad() -> None:
     logits, packed_ids, cu, seq_lens, _, head = _packed_case()
     tok_lp, head_lp = packed_selected_log_probs(
-        logits, packed_ids, cu, pack_shifted(head, seq_lens)
+        logits, packed_ids, cu, pack_shifted(head, seq_lens), vocab_size=30
     )
     (tok_lp.sum() + head_lp.sum()).backward()
     for row in (4, 7, 8, 9):  # last token of each sequence + TP pad rows
@@ -124,28 +130,9 @@ def test_packed_selected_log_probs_leaves_boundary_and_pad_rows_without_grad() -
     assert logits.grad[0].abs().sum() > 0
 
 
-def test_sharded_logits_are_rejected_not_silently_scored() -> None:
+def test_vocab_size_rejects_a_vocab_parallel_shard() -> None:
     """parallel_output=True would hand this op a TP shard, and global ids would then
-    index the wrong columns. Every Megatron engine builds parallel_output=False, so the
-    check runs once per process -- reset the flag to exercise it."""
-    import atomrl.engine.training.packing as pk
-
-    v, tp = 12, 2
-    full = torch.randn(4, v, dtype=torch.float64)
-    ids = torch.tensor([[v - 1], [0], [3], [7]])
-
-    pk._FULL_VOCAB_CHECKED = False
-    with pytest.raises(RuntimeError, match="not full-vocab"):
-        pk.selected_log_probs(full[:, : v // tp].contiguous(), ids)
-
-    pk._FULL_VOCAB_CHECKED = False
-    out = pk.selected_log_probs(full, ids)  # full vocab still fine
-    assert out.shape == (4, 1)
-
-
-def test_vocab_size_catches_a_shard_the_id_heuristic_misses() -> None:
-    """Every id below the shard width, so ids.max() sees nothing wrong -- the shard
-    scores against V/tp columns and the log-probs are silently off by ~1.3 nats."""
+    index the wrong columns: every id below the shard width scores silently off."""
     import atomrl.engine.training.packing as pk
 
     v, tp = 12, 2
@@ -153,10 +140,10 @@ def test_vocab_size_catches_a_shard_the_id_heuristic_misses() -> None:
     ids = torch.tensor([[0], [1], [2], [3]])
     shard = full[:, : v // tp].contiguous()
 
-    pk._FULL_VOCAB_CHECKED = False
     assert not torch.allclose(
-        pk.selected_log_probs(shard, ids), pk.selected_log_probs(full, ids)
-    )  # what it used to do
+        pk.selected_log_probs(shard, ids, vocab_size=None),
+        pk.selected_log_probs(full, ids, vocab_size=None),
+    )  # what an unchecked call does
 
     with pytest.raises(RuntimeError, match="not full-vocab"):
         pk.selected_log_probs(shard, ids, vocab_size=v)
@@ -165,16 +152,3 @@ def test_vocab_size_catches_a_shard_the_id_heuristic_misses() -> None:
     # Megatron pads the head up to a TP multiple, so wider than the vocab is fine.
     pad = torch.cat([full, torch.randn(4, 4, dtype=torch.float64)], dim=-1)
     assert pk.selected_log_probs(pad, ids, vocab_size=v).shape == (4, 1)
-
-
-def test_a_zero_token_call_does_not_disarm_the_id_heuristic() -> None:
-    """The flag used to latch before the check, so an empty first call spent it."""
-    import atomrl.engine.training.packing as pk
-
-    v = 12
-    full = torch.randn(4, v, dtype=torch.float64)
-    pk._FULL_VOCAB_CHECKED = False
-    pk.selected_log_probs(full[:0], torch.zeros(0, 1, dtype=torch.long))
-    assert pk._FULL_VOCAB_CHECKED is False
-    with pytest.raises(RuntimeError, match="not full-vocab"):
-        pk.selected_log_probs(full[:, : v // 2].contiguous(), torch.tensor([[v - 1]]))

@@ -368,16 +368,13 @@ class _SelectedLogProbs(torch.autograd.Function):
         return grad, None, None, None
 
 
-_FULL_VOCAB_CHECKED = False
-
-
 def selected_log_probs(
     logits: torch.Tensor,
     ids: torch.Tensor,
     *,
+    vocab_size: int | None,
     temperature: float = 1.0,
     chunk_rows: int = 4096,
-    vocab_size: int | None = None,
 ) -> torch.Tensor:
     """Log-probs ``[R, m]`` at ``ids [R, m]`` under ``softmax(logits [R, V] / T)``.
 
@@ -387,29 +384,17 @@ def selected_log_probs(
     ``ids`` are global vocab ids, so this op needs full-vocab logits -- which is why
     every Megatron engine builds ``GPTModel(parallel_output=False)``. Were one flipped
     to ``parallel_output=True``, ids would index a vocab-parallel shard and the
-    log-probs would be silently wrong. Pass ``vocab_size`` (the model's, unpadded) to
-    rule that out exactly: a full head is at least that wide, since Megatron pads up
-    to a TP multiple, while a shard is narrower.
+    log-probs would be silently wrong. ``vocab_size`` (the model's, unpadded) rules
+    that out exactly: a full head is at least that wide, since Megatron pads up to a
+    TP multiple, while a shard is narrower. Pass ``None`` only for a head that is
+    never vocab-sharded (a Hugging Face model's).
     """
-    global _FULL_VOCAB_CHECKED
-    if vocab_size is not None:
-        if logits.shape[-1] < int(vocab_size):
-            raise RuntimeError(
-                f"selected_log_probs got {logits.shape[-1]} logit columns for a "
-                f"{int(vocab_size)}-token vocab: these logits are not full-vocab "
-                "(parallel_output=True?). Use vocab_parallel_selected_log_probs."
-            )
-    elif not _FULL_VOCAB_CHECKED and ids.numel():
-        # No vocab size to compare against, so fall back to the one thing this call
-        # can see: an id past the last column. Only catches a batch that happens to
-        # hold a high id, and runs once per process, because ids.max() syncs.
-        _FULL_VOCAB_CHECKED = True
-        if int(ids.max()) >= logits.shape[-1]:
-            raise RuntimeError(
-                f"selected_log_probs got {logits.shape[-1]} logit columns but token id "
-                f"{int(ids.max())}: these logits are not full-vocab "
-                "(parallel_output=True?). Use vocab_parallel_selected_log_probs."
-            )
+    if vocab_size is not None and logits.shape[-1] < int(vocab_size):
+        raise RuntimeError(
+            f"selected_log_probs got {logits.shape[-1]} logit columns for a "
+            f"{int(vocab_size)}-token vocab: these logits are not full-vocab "
+            "(parallel_output=True?)."
+        )
     return _SelectedLogProbs.apply(
         logits, ids.long(), float(temperature), int(chunk_rows)
     )
@@ -433,9 +418,9 @@ def packed_selected_log_probs(
     cu_seqlens: torch.Tensor,
     head_ids: torch.Tensor,
     *,
+    vocab_size: int | None,
     temperature: float = 1.0,
     chunk_rows: int = 4096,
-    vocab_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sampled-token and head log-probs from packed logits, for score centering.
 

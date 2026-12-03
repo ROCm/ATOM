@@ -546,36 +546,59 @@ def test_correction_only_vanishes_on_policy() -> None:
     assert torch.equal(corr, torch.zeros_like(corr))
 
 
-def test_correction_pass_keeps_a_captured_zero_rollout_log_prob() -> None:
-    """Controller token IS runs alongside score centering and de-aliases exact-0.0
-    rollout log-probs as unreported, writing ``old_log_probs`` in their place. A
-    position whose sampler head was captured was reported, so its 0.0 is a real
-    log-prob that SC reads as ``q_y``; substituting it would move SC's IS weight
-    away from the head it was sampled with. A position with no head is still
-    unreported and still gets the substitute."""
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_correction_pass_takes_a_host_head_next_to_device_log_probs() -> None:
+    """The trainer keeps the [B, S-1, k] head on the host on purpose
+    (``_attach_score_centering_head``) while the log-probs live on the controller's
+    GPU; the token-IS correction pass must accept that layout."""
     from atomrl.algorithms.rollout_correction import (
         compute_rollout_correction_and_add_to_batch,
     )
     from atomrl.core.config import RolloutCorrectionConfig
     from atomrl.core.protocol import DataProto
 
-    old = torch.full((1, 3), -0.1)
-    rollout = torch.tensor([[-0.2, 0.0, 0.0]])
-    head = torch.full((1, 3, 2), float("-inf"))
-    head[0, 0] = torch.tensor([-0.2, -1.8])
-    head[0, 1] = torch.tensor([0.0, -30.0])  # reported, and certain
-    # position 2: no head -- the engine never reported it
+    head = torch.tensor([[[-0.2, -1.8], [0.0, -30.0]]])
     batch = DataProto(
         tensors={
-            "old_log_probs": old,
-            "rollout_log_probs": rollout,
-            "response_mask": torch.ones(1, 3),
+            "old_log_probs": torch.full((1, 2), -0.1, device="cuda"),
+            "rollout_log_probs": torch.tensor([[-0.2, 0.0]], device="cuda"),
+            "response_mask": torch.ones(1, 2, device="cuda"),
             "rollout_topk_logprobs": head,
         }
     )
     compute_rollout_correction_and_add_to_batch(
         batch, RolloutCorrectionConfig(rollout_is="token")
     )
-    assert batch.tensors["rollout_log_probs"][0].tolist() == pytest.approx(
-        [-0.2, 0.0, -0.1]
+    assert batch.tensors["rollout_log_probs"][0].tolist() == pytest.approx([-0.2, 0.0])
+
+
+def test_correction_pass_keeps_a_zero_rollout_log_prob_under_score_centering() -> None:
+    """Controller token IS runs alongside score centering and, without a head,
+    reads an exact-0.0 rollout log-prob as unreported and writes ``old_log_probs``
+    in its place. With a head every position was reported (the trainer refuses a
+    batch otherwise), so the 0.0 is a real log-prob that SC reads as ``q_y``;
+    substituting it would move SC's IS weight off the head it was sampled with."""
+    from atomrl.algorithms.rollout_correction import (
+        compute_rollout_correction_and_add_to_batch,
     )
+    from atomrl.core.config import RolloutCorrectionConfig
+    from atomrl.core.protocol import DataProto
+
+    def run(with_head: bool) -> list[float]:
+        tensors = {
+            "old_log_probs": torch.full((1, 2), -0.1),
+            "rollout_log_probs": torch.tensor([[-0.2, 0.0]]),
+            "response_mask": torch.ones(1, 2),
+        }
+        if with_head:
+            tensors["rollout_topk_logprobs"] = torch.tensor(
+                [[[-0.2, -1.8], [0.0, -30.0]]]  # position 1: reported, and certain
+            )
+        batch = DataProto(tensors=tensors)
+        compute_rollout_correction_and_add_to_batch(
+            batch, RolloutCorrectionConfig(rollout_is="token")
+        )
+        return batch.tensors["rollout_log_probs"][0].tolist()
+
+    assert run(with_head=True) == pytest.approx([-0.2, 0.0])
+    assert run(with_head=False) == pytest.approx([-0.2, -0.1])

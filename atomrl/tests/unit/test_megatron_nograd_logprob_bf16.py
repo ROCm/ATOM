@@ -19,6 +19,7 @@ from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
 
 def _engine(chunk):
     e = object.__new__(MegatronBaseEngine)
+    e._vocab_size = None  # set by initialize()
     e._logprob_chunk_size = chunk
     return e
 

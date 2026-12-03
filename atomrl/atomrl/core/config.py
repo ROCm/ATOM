@@ -398,6 +398,13 @@ class TrainingConfig:
     # allocations it cannot reclaim (the engine's, RCCL's) then OOM. None = no cap.
     max_memory_fraction: float | None = None
 
+    def __post_init__(self) -> None:
+        frac = self.max_memory_fraction
+        if frac is not None and not 0.0 < float(frac) <= 1.0:
+            raise ValueError(
+                f"policy.training.max_memory_fraction must be in (0, 1], got {frac}"
+            )
+
 
 @dataclass
 class GenerationConfig:
@@ -710,13 +717,13 @@ class AlgorithmConfig:
     # Unified clip ratios for policy loss registry
     clip_ratio: float = 0.2
     clip_ratio_low: float | None = None
-    # Score centering; lives under ``algorithm`` so workers get it through
-    # ``meta["algo_config"]`` with no extra plumbing.
-    score_centering: ScoreCenteringConfig = field(default_factory=ScoreCenteringConfig)
     clip_ratio_high: float | None = None
     clip_ratio_c: float = 3.0
     # Rollout correction (also available via quantization.rollout_correction)
     rollout_correction: RolloutCorrectionConfig | None = None
+    # Score centering; lives under ``algorithm`` so workers get it through
+    # ``meta["algo_config"]`` with no extra plumbing.
+    score_centering: ScoreCenteringConfig = field(default_factory=ScoreCenteringConfig)
 
 
 @dataclass

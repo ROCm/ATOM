@@ -5,9 +5,9 @@
 """The IPC weight sync returns the actors' cached memory before the receivers start.
 
 The colocated vLLM workers begin allocating their online-FP8 reload buffers as
-soon as update_weights_from_ipc starts. The actors' own empty_cache() inside
-update_weights_ipc_send runs only once each send call begins, so with a
-training-peak cache (~137 GB) the device still reached 204 of 206 GB at a sync.
+soon as update_weights_from_ipc starts, so an actor that empties its cache only
+once its send begins is too late: with a training-peak cache (~137 GB) the device
+reached 204 of 206 GB at a sync. The send itself no longer frees anything.
 """
 
 from __future__ import annotations

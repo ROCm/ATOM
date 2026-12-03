@@ -195,6 +195,7 @@ def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
 
 def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
         # Global shifted-token columns.  The real sequence starts at column 2;
@@ -229,6 +230,7 @@ def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding()
     None
 ):
     engine = object.__new__(MegatronBaseEngine)
+    engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
         "input_ids": torch.tensor([[0, 0, 11, 12, 21, 22]]),
@@ -315,6 +317,8 @@ def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
             return True, torch.tensor(1.0), None
 
     engine = object.__new__(MegatronNativeEngine)
+
+    engine._vocab_size = None  # set by initialize()
     engine._pp = 2
     engine._cp = 2
     engine._ep = 1
@@ -453,6 +457,8 @@ def test_token_log_prob_train_matches_reference_value_and_gradient() -> None:
     reference_logits = fused_logits.detach().clone().requires_grad_(True)
 
     engine = object.__new__(MegatronBaseEngine)
+
+    engine._vocab_size = None  # set by initialize()
     engine._logprob_chunk_size = 2
     fused = engine._token_logprob_train(fused_logits, target)
     reference = (

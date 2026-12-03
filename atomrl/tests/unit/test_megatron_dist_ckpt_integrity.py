@@ -68,18 +68,81 @@ def test_forcing_gloo_skips_optimizers_without_dp_zero_state() -> None:
     assert dist_opt.calls == [True]  # the real one is still patched
 
 
-def test_both_megatron_engines_force_gloo_and_check_on_load() -> None:
-    """Neither engine may keep the RCCL gather: #3980 fixed only the native one."""
-    import inspect
+class _DistOpt:
+    """A Megatron DistributedOptimizer stand-in for one save/load round.
 
+    ``sharded_state_dict`` gathers the dp_zero state with RCCL, as Megatron
+    hard-codes it; ``load_state_dict`` restores the masters the checkpoint held.
+    """
+
+    def __init__(self, w: torch.Tensor):
+        self.w = w
+        self.gathers: list[bool] = []
+        self.model_float16_groups = [[w.to(torch.bfloat16)]]
+        self.shard_fp32_from_float16_groups = [[w.clone()]]
+
+    def _get_model_param_range_map(self, p):
+        return {"param": SimpleNamespace(start=0, end=p.numel())}
+
+    def _get_main_param_and_optimizer_states(self, p):
+        return {}
+
+    def get_parameter_state_dp_zero(self, use_gloo_comm=True):
+        self.gathers.append(use_gloo_comm)
+        return {"main": self.shard_fp32_from_float16_groups[0][0]}
+
+    def sharded_state_dict(self, model_sd, is_loading=False, metadata=None):
+        return self.get_parameter_state_dp_zero(use_gloo_comm=False)
+
+    def load_state_dict(self, sd):
+        self.shard_fp32_from_float16_groups = [[sd["main"].clone()]]
+
+
+def _engines():
     from atomrl.engine.training.megatron_engine import MegatronEngine
     from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
 
-    for engine in (MegatronEngine, MegatronNativeEngine):
-        save = inspect.getsource(engine.save_dist_checkpoint)
-        load = inspect.getsource(engine.load_dist_checkpoint)
-        assert "force_gloo_dp_zero_gather(self.optimizer)" in save, engine.__name__
-        assert "check_main_params_match_model(" in load, engine.__name__
+    return [MegatronEngine, MegatronNativeEngine]
+
+
+def _engine(cls, w: torch.Tensor):
+    e = object.__new__(cls)
+    e.module = SimpleNamespace(sharded_state_dict=dict, load_state_dict=lambda sd: None)
+    e.optimizer = _DistOpt(w)
+    e.lr_scheduler = None
+    e._patch_hybrid_optimizer_checkpoint_load = lambda: None
+    return e
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """dist_checkpointing.save / load against a dict instead of disk."""
+    dc = pytest.importorskip("megatron.core.dist_checkpointing")
+    saved: dict = {}
+    monkeypatch.setattr(dc, "save", lambda sd, path: saved.update(sd))
+    monkeypatch.setattr(dc, "load", lambda sd, path: dict(saved))
+    return saved
+
+
+@pytest.mark.parametrize("engine_index", [0, 1], ids=["megatron", "megatron_native"])
+def test_save_gathers_on_gloo_and_load_verifies_the_masters(
+    engine_index, store, tmp_path
+) -> None:
+    """Both engines save dp_zero optimizer state (#3980 first fixed only the native
+    one): the save must not take RCCL's gather, and the load must refuse the zeroed
+    masters a half-gather leaves."""
+    cls = _engines()[engine_index]
+    w = torch.randn(64)
+    e = _engine(cls, w)
+
+    e.save_dist_checkpoint(str(tmp_path), global_step=5)
+    assert e.optimizer.gathers == [True]
+    assert _engine(cls, w).load_dist_checkpoint(str(tmp_path)) == 5
+
+    store["optimizer"]["main"] = store["optimizer"]["main"].clone()
+    store["optimizer"]["main"][32:] = 0  # what the RCCL half-gather saved
+    with pytest.raises(RuntimeError, match="main params do not match"):
+        _engine(cls, w).load_dist_checkpoint(str(tmp_path))
 
 
 def _opt_with(main: torch.Tensor | None, model: torch.Tensor, *, offloaded=None):
@@ -96,11 +159,11 @@ def _opt_with(main: torch.Tensor | None, model: torch.Tensor, *, offloaded=None)
         shard_fp32_from_float16_groups=[[main]],
         _get_model_param_range_map=lambda p: {"param": rng},
     )
-    if offloaded is not None:
-        o._get_main_param_and_optimizer_states = lambda p: {
-            "param": offloaded,
-            "exp_avg": torch.zeros_like(offloaded),
-        }
+    # Megatron's DistributedOptimizer always has this; it holds the masters only
+    # in the offload layout.
+    o._get_main_param_and_optimizer_states = lambda p: (
+        {} if offloaded is None else {"param": offloaded}
+    )
     return SimpleNamespace(chained_optimizers=[o])
 
 
@@ -154,10 +217,29 @@ def test_load_check_raises_when_no_shard_could_be_compared() -> None:
         model_float16_groups=[[torch.randn(8).to(torch.bfloat16)]],
         shard_fp32_from_float16_groups=[[None]],
         _get_model_param_range_map=lambda p: {"param": SimpleNamespace(start=0, end=8)},
+        _get_main_param_and_optimizer_states=lambda p: {},
     )
     with pytest.raises(RuntimeError, match="could not compare"):
         check_main_params_match_model(
             SimpleNamespace(chained_optimizers=[o]), 0, "no state"
+        )
+
+
+def test_load_check_raises_when_one_of_several_shards_is_unreadable() -> None:
+    """One matching shard must not vouch for another the check could not read: the
+    unread one is exactly where a half-gather or a wrong layout would show."""
+    w, v = torch.randn(64), torch.randn(16)
+    o = SimpleNamespace(
+        model_float16_groups=[[w.to(torch.bfloat16), v.to(torch.bfloat16)]],
+        shard_fp32_from_float16_groups=[[w.clone(), torch.zeros(8)]],  # wrong shape
+        _get_model_param_range_map=lambda p: {
+            "param": SimpleNamespace(start=0, end=p.numel())
+        },
+        _get_main_param_and_optimizer_states=lambda p: {},
+    )
+    with pytest.raises(RuntimeError, match="could not compare 1 of 2"):
+        check_main_params_match_model(
+            SimpleNamespace(chained_optimizers=[o]), 0, "after load"
         )
 
 
