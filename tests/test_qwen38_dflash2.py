@@ -1541,7 +1541,8 @@ def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
     assert caplog.messages.count("DFlash2 sparse-q ratio verification active") == 1
 
 
-def test_gpu_sampling_storage_refreshes_on_hip_graph_replay():
+@pytest.mark.parametrize("top_k", [4, 32])
+def test_gpu_sampling_storage_refreshes_on_hip_graph_replay(top_k):
     if not torch.cuda.is_available():
         pytest.skip("needs gfx950 GPU")
     mod = _dflash2()
@@ -1550,10 +1551,10 @@ def test_gpu_sampling_storage_refreshes_on_hip_graph_replay():
     binding = mod.DFlash2SamplingBinding.allocate(
         batch=2,
         length=7,
-        top_k=4,
+        top_k=top_k,
         device="cuda",
     )
-    store = SparseQStore.allocate(28, 4, "cuda")
+    store = SparseQStore.allocate(28, top_k, "cuda")
     binding.bind_sparse_q(store, torch.tensor([0, 7], dtype=torch.int32, device="cuda"))
     binding.temperatures.copy_(torch.tensor([0.5, 2.0], device="cuda"))
     binding.seeds.copy_(torch.tensor([7, 11], dtype=torch.int64, device="cuda"))
@@ -1561,8 +1562,8 @@ def test_gpu_sampling_storage_refreshes_on_hip_graph_replay():
         torch.arange(7, device="cuda").expand(2, -1)
         + torch.tensor([[10], [20]], device="cuda")
     )
-    candidates = torch.arange(56, device="cuda").view(2, 7, 4)
-    edges = torch.randn(2, 7, 4, 4, device="cuda")
+    candidates = torch.arange(14 * top_k, device="cuda").view(2, 7, top_k)
+    edges = torch.randn(2, 7, top_k, top_k, device="cuda")
     binding.sample_and_publish(candidates, edges)
     torch.cuda.synchronize()
 
@@ -1583,7 +1584,7 @@ def test_gpu_sampling_storage_refreshes_on_hip_graph_replay():
     assert torch.all(binding.token_ids >= 1000)
     assert not torch.equal(binding.token_ids, first_tokens)
     assert not torch.equal(store.ids[:14], first_q_ids)
-    assert torch.all(store.meta[:14, 0] == 4)
+    assert torch.all(store.meta[:14, 0] == top_k)
     for row in range(14):
         assert int(store.ids[row, store.meta[row, 1]]) == int(
             binding.token_ids.flatten()[row]

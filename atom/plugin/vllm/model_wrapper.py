@@ -1127,7 +1127,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 heads.append(lm_head)
         if not heads:
             raise RuntimeError(
-                "Qwen3.8 DFlash2 target does not expose a shared lm_head"
+                f"{self.model_arch} DFlash2 target does not expose a shared lm_head"
             )
         for lm_head in heads:
             if not hasattr(lm_head, "quant_method"):
@@ -1140,6 +1140,19 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         # are already resolved from the possibly nested eagle_config by ATOM's
         # SpeculativeConfig.__post_init__, and fall back to the target model's
         # architecture default
+        if self.is_dflash2_target:
+            vllm_spec = getattr(self.vllm_config, "speculative_config", None)
+            draft_model_config = getattr(vllm_spec, "draft_model_config", None)
+            draft_hf = getattr(draft_model_config, "hf_config", None)
+            dflash = getattr(draft_hf, "dflash_config", None) or {}
+            layer_ids = dflash.get("target_layer_ids")
+            if not layer_ids:
+                raise RuntimeError(
+                    "DFlash2 target interface requires draft target_layer_ids"
+                )
+            # vLLM's SupportsEagle3 convention indexes hidden-state boundaries:
+            # boundary i + 1 is the post-layer output of zero-based layer i.
+            return tuple(int(layer_id) + 1 for layer_id in layer_ids)
         spec_config = getattr(self.atom_config, "speculative_config", None)
         aux_ids = list(getattr(spec_config, "eagle3_aux_layer_ids", None) or [])
         if aux_ids:

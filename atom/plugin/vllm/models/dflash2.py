@@ -579,13 +579,23 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             prefill_context_parallel_size=(
                 parallel_config.prefill_context_parallel_size
             ),
+            tensor_parallel_size=getattr(parallel_config, "tensor_parallel_size", None),
+            enable_expert_parallel=getattr(
+                parallel_config, "enable_expert_parallel", None
+            ),
+            decode_context_parallel_size=getattr(
+                parallel_config, "decode_context_parallel_size", 1
+            ),
             draft_uses_mrope=draft_uses_mrope,
             draft_is_multimodal=(
                 getattr(draft_model_config, "multimodal_config", None) is not None
             ),
             mono_enabled=bool(getattr(vllm_config, "atom_qwen38_mono_enabled", False)),
         )
-        if geometry.profile.tap_adapter_id != "qwen38_post_layer":
+        if geometry.profile.tap_adapter_id not in {
+            "qwen38_post_layer",
+            "minimax_m31_post_layer",
+        }:
             raise NotImplementedError(
                 f"DFlash2 profile {geometry.profile.profile_id!r} passed exact "
                 "admission, but its target tap adapter "
