@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Native DFlash2 draft model for the Qwen3.8-27B checkpoint pair."""
+"""Profile-driven native DFlash2 draft model."""
 
 from __future__ import annotations
 
@@ -43,6 +43,20 @@ validate_qwen38_dflash2_config = dflash2_contract.validate_dflash2_admission
 validate_text_only_request = dflash2_contract.validate_text_only_request
 reject_qwen38_mono = dflash2_contract.reject_qwen38_mono
 _TARGET_LAYER_IDS = dflash2_contract.TARGET_LAYER_IDS
+_TAP_ADAPTERS = {
+    "qwen38_post_layer": qwen38_target_post_layer_hidden,
+}
+
+
+def dflash2_tap_adapter(profile: dflash2_contract.DFlash2Profile):
+    """Return a registered target tap adapter or fail before model allocation."""
+    adapter = _TAP_ADAPTERS.get(profile.tap_adapter_id)
+    if adapter is None:
+        raise NotImplementedError(
+            f"DFlash2 profile {profile.profile_id!r} requires tap adapter "
+            f"{profile.tap_adapter_id!r}, which is not registered in this build"
+        )
+    return adapter
 
 
 def validate_dflash2_rope_bound(
@@ -472,12 +486,13 @@ class _DFlash2SlidingBlockAttention:
         )
 
 
-class Qwen38DFlash2(DSparkDraftModel):
-    """Five-layer native draft compatible with ``DSparkProposer``'s block ABI."""
+class DFlash2Model(DSparkDraftModel):
+    """Profile-driven native draft compatible with the shared block ABI."""
 
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
     supports_lossless_draft = True
+    supports_dflash2_lossless = True
     lossless_block_verify = False
     dflash2_sampling: DFlash2SamplingBinding | None = None
 
@@ -500,16 +515,25 @@ class Qwen38DFlash2(DSparkDraftModel):
     def __init__(self, atom_config, layer_offset: int = 0) -> None:
         super().__init__()
         config = atom_config.hf_config
-        quant_config = draft_quant_config(config, draft="Qwen3.8 DFlash2")
+        target_config = getattr(atom_config, "dflash2_target_hf_config", None)
+        if target_config is None:
+            raise ValueError(
+                "DFlash2 model construction requires dflash2_target_hf_config"
+            )
+        self.profile = dflash2_contract.resolve_dflash2_profile(config, target_config)
+        self._tap_adapter = dflash2_tap_adapter(self.profile)
+        quant_config = draft_quant_config(
+            config, draft=f"{self.profile.profile_id} DFlash2"
+        )
         self.config = config
-        self.vocab_size = int(config.vocab_size)
-        self.hidden_size = int(config.hidden_size)
-        self.noise_token_id = int(config.dflash_config["mask_token_id"])
-        self.target_layer_ids = tuple(config.dflash_config["target_layer_ids"])
-        self.max_block_size = int(config.dflash_config["block_size"])
+        self.vocab_size = self.profile.vocab_size
+        self.hidden_size = self.profile.hidden_size
+        self.noise_token_id = self.profile.mask_token_id
+        self.target_layer_ids = self.profile.target_layer_ids
+        self.max_block_size = self.profile.block_size
         self.block_size = 1 + int(atom_config.speculative_config.num_speculative_tokens)
         self.fc = ReplicatedLinear(
-            self.hidden_size * len(self.target_layer_ids),
+            self.profile.tap_width,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
@@ -525,16 +549,15 @@ class Qwen38DFlash2(DSparkDraftModel):
                     prefix=f"layers.{index}",
                     block_size=self.block_size,
                 )
-                for index in range(5)
+                for index in range(self.profile.num_hidden_layers)
             ]
         )
         self.final_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
-        selector = config.dflash_config
         self.candidate_selector = CandidateSelector(
             self.hidden_size,
             self.vocab_size,
-            int(selector["selector_rank"]),
-            int(selector["selector_top_k"]),
+            self.profile.selector_rank,
+            self.profile.selector_top_k,
             prefix="candidate_selector",
         )
         self.embed_tokens = None
@@ -555,7 +578,7 @@ class Qwen38DFlash2(DSparkDraftModel):
             block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
             softmax_scale=attn.head_dim**-0.5,
-            sliding_window=int(config.sliding_window),
+            sliding_window=self.profile.sliding_window,
         )
         for layer in self.layers:
             layer.self_attn.use_block_read(block_attn)
@@ -585,16 +608,18 @@ class Qwen38DFlash2(DSparkDraftModel):
         )
         torch.minimum(ctx_lens, allocation, out=ctx_lens)
 
-    @classmethod
-    def target_aux_capture_spec(cls, layer_ids, hidden_size, target_layers):
+    def target_aux_capture_spec(self, layer_ids, hidden_size, target_layers):
         ids = tuple(int(value) for value in layer_ids)
-        if ids != _TARGET_LAYER_IDS:
+        if ids != self.profile.target_layer_ids:
             raise ValueError(
-                f"DFlash2 target_layer_ids must be {_TARGET_LAYER_IDS}, got {ids}"
+                "DFlash2 target_layer_ids must be "
+                f"{self.profile.target_layer_ids}, got {ids}"
             )
-        if len(target_layers) != 64:
+        if len(target_layers) != self.profile.num_target_layers:
             raise ValueError(
-                f"DFlash2 requires a 64-layer Qwen3.5 target, got {len(target_layers)}"
+                f"DFlash2 profile {self.profile.profile_id!r} requires a "
+                f"{self.profile.num_target_layers}-layer target, got "
+                f"{len(target_layers)}"
             )
         for layer_id in ids:
             observed = getattr(target_layers[layer_id], "layer_idx", None)
@@ -603,12 +628,11 @@ class Qwen38DFlash2(DSparkDraftModel):
                     f"DFlash2 target stack layer {layer_id} has layer_idx "
                     f"{observed!r}, expected {layer_id}"
                 )
-        return AuxCaptureSpec(ids, hidden_size, qwen38_target_post_layer_hidden)
+        return AuxCaptureSpec(ids, hidden_size, self._tap_adapter)
 
-    @staticmethod
-    def checkpoint_weight_names() -> tuple[str, ...]:
+    def checkpoint_weight_names(self) -> tuple[str, ...]:
         names = ["fc.weight", "hidden_norm.weight", "final_norm.weight"]
-        for index in range(5):
+        for index in range(self.profile.num_hidden_layers):
             prefix = f"layers.{index}"
             names.extend(
                 (
@@ -813,3 +837,49 @@ class Qwen38DFlash2(DSparkDraftModel):
         else:
             path = binding.sample_and_publish(candidate_ids, edges)
         return path.token_ids.to(torch.int32), None
+
+
+class Qwen38DFlash2(DFlash2Model):
+    """Backward-compatible Qwen3.8 import surface."""
+
+    @classmethod
+    def target_aux_capture_spec(cls, layer_ids, hidden_size, target_layers):
+        ids = tuple(int(value) for value in layer_ids)
+        if ids != _TARGET_LAYER_IDS:
+            raise ValueError(
+                f"DFlash2 target_layer_ids must be {_TARGET_LAYER_IDS}, got {ids}"
+            )
+        if len(target_layers) != 64:
+            raise ValueError(
+                f"DFlash2 requires a 64-layer Qwen3.5 target, got {len(target_layers)}"
+            )
+        for layer_id in ids:
+            observed = getattr(target_layers[layer_id], "layer_idx", None)
+            if observed != layer_id:
+                raise ValueError(
+                    f"DFlash2 target stack layer {layer_id} has layer_idx "
+                    f"{observed!r}, expected {layer_id}"
+                )
+        return AuxCaptureSpec(ids, hidden_size, qwen38_target_post_layer_hidden)
+
+    @classmethod
+    def checkpoint_weight_names(cls) -> tuple[str, ...]:
+        names = ["fc.weight", "hidden_norm.weight", "final_norm.weight"]
+        for index in range(5):
+            prefix = f"layers.{index}"
+            names.extend(
+                (
+                    f"{prefix}.attention_conv.base_kernel",
+                    f"{prefix}.attention_conv.kernel_projection.weight",
+                    f"{prefix}.mlp_conv.base_kernel",
+                    f"{prefix}.mlp_conv.kernel_projection.weight",
+                )
+            )
+        names.extend(
+            (
+                "candidate_selector.predecessor_codebook",
+                "candidate_selector.successor_codebook",
+                "candidate_selector.hidden_projection.weight",
+            )
+        )
+        return tuple(names)

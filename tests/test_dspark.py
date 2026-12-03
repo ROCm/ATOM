@@ -388,17 +388,21 @@ def test_dflash2_registry_factory_and_lossless_state_are_native(monkeypatch):
     assert calls == [("dspark", dspark), ("dflash", dflash)]
 
 
-def test_dflash2_lossless_owns_top16_q_and_stages_request_streams():
+@pytest.mark.parametrize("top_k", [16, 32])
+def test_dflash2_lossless_owns_profile_topk_q_and_stages_request_streams(top_k):
     from atom.spec_decode.dflash2_lossless import DFlash2Lossless
 
     proposer = types.SimpleNamespace(
         config=types.SimpleNamespace(max_num_seqs=2),
         draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(
+            candidate_selector=types.SimpleNamespace(top_k=top_k)
+        ),
         device=torch.device("cpu"),
         metadata_buffers={},
     )
     state = DFlash2Lossless(proposer)
-    assert state.q_store.ids.shape == (42, 16)
+    assert state.q_store.ids.shape == (42, top_k)
     assert state.q_store.probs.dtype == torch.float32
     assert state.block_verify is False
 
@@ -436,6 +440,7 @@ def test_dflash2_q_slots_follow_request_identity_across_batch_churn():
     proposer = types.SimpleNamespace(
         config=types.SimpleNamespace(max_num_seqs=3),
         draft_tokens_per_seq=7,
+        model=types.SimpleNamespace(candidate_selector=types.SimpleNamespace(top_k=16)),
         device=torch.device("cpu"),
         metadata_buffers={},
     )
@@ -487,6 +492,7 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
     SpeculativeConfig = _real_hf_config_override()
     draft = types.SimpleNamespace(
         architectures=["DFlash2DraftModel"],
+        model_type="qwen3",
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=5,
@@ -497,6 +503,8 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
         num_target_layers=64,
         layer_types=["sliding_attention"] * 5,
         sliding_window=2048,
+        max_position_embeddings=262144,
+        rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
         dflash_config={
             "block_size": 8,
             "target_layer_ids": [5, 19, 33, 47, 61],
@@ -509,6 +517,7 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
     )
     target = types.SimpleNamespace(
         architectures=["Qwen3_5ForConditionalGeneration"],
+        model_type="qwen3_5",
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=64,

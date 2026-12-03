@@ -5,6 +5,7 @@
 """Lossless sparse-q runtime state for native DFlash2."""
 
 import logging
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -18,9 +19,18 @@ from atom.spec_decode.draft_q_staging import DraftQStaging
 from atom.spec_decode.dspark_lossless import DSparkLossless, _sampling_buffer
 from atom.utils import CpuGpuBuffer, envs
 
-_TOP_K = 16
 _Q_SLOT_OVERSUBSCRIBE = 2
 logger = logging.getLogger("atom")
+
+
+@runtime_checkable
+class DFlash2LosslessModel(Protocol):
+    """Structural capability required by the DFlash2 sparse-q runtime."""
+
+    supports_dflash2_lossless: bool
+    candidate_selector: object
+
+    def bind_dflash2_sampling(self, binding: DFlash2SamplingBinding) -> None: ...
 
 
 class DFlash2Lossless(DSparkLossless):
@@ -30,9 +40,11 @@ class DFlash2Lossless(DSparkLossless):
     def arm(cls, drafter):
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
-        if type(drafter.model).__name__ != "Qwen38DFlash2":
+        if not isinstance(drafter.model, DFlash2LosslessModel) or not (
+            drafter.model.supports_dflash2_lossless
+        ):
             raise AssertionError(
-                "DFlash2Lossless can only bind the native Qwen38DFlash2 model"
+                "DFlash2Lossless requires the native DFlash2 lossless capability"
             )
         if drafter.draft_tokens_per_seq != drafter.mtp_k:
             raise ValueError("DFlash2 lossless sampling requires the full draft width")
@@ -63,11 +75,12 @@ class DFlash2Lossless(DSparkLossless):
     def __init__(self, drafter):
         max_bs = drafter.config.max_num_seqs
         width = drafter.draft_tokens_per_seq
+        top_k = int(drafter.model.candidate_selector.top_k)
         device = drafter.device
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # The tail is a fixed graph sink: rows with q_row_base=-1 still execute
         # the publication stores but can never overwrite request-owned q.
-        self.q_store = SparseQStore.allocate((q_slots + max_bs) * width, _TOP_K, device)
+        self.q_store = SparseQStore.allocate((q_slots + max_bs) * width, top_k, device)
         self.seed = _sampling_buffer(1, device)
         self.q_row_base = _sampling_buffer(max_bs, device, idle=-1)
         self.verify_q_row_base = _sampling_buffer(max_bs, device, idle=-1)
@@ -97,7 +110,7 @@ class DFlash2Lossless(DSparkLossless):
         self.binding = DFlash2SamplingBinding.allocate(
             batch=max_bs,
             length=width,
-            top_k=_TOP_K,
+            top_k=top_k,
             device=device,
         )
         self._logged_ratio_verify = False

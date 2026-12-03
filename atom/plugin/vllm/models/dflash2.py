@@ -543,8 +543,8 @@ def _require_text_positions(positions: torch.Tensor) -> None:
         raise ValueError(
             "ATOM vLLM DFlash2 is text-only and requires one-dimensional "
             f"positions; MRoPE/multimodal positions with shape "
-            f"{tuple(positions.shape)} are not supported. Run the Qwen3.8 "
-            "target without DFlash2 for multimodal requests."
+            f"{tuple(positions.shape)} are not supported. Run the target "
+            "without DFlash2 for multimodal requests."
         )
 
 
@@ -571,7 +571,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             or (isinstance(rope, dict) and rope.get("mrope_section"))
         )
         parallel_config = vllm_config.parallel_config
-        validate_dflash2_admission(
+        geometry = validate_dflash2_admission(
             draft_config,
             vllm_config.model_config.hf_config,
             speculative_config.num_speculative_tokens,
@@ -585,6 +585,13 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             ),
             mono_enabled=bool(getattr(vllm_config, "atom_qwen38_mono_enabled", False)),
         )
+        if geometry.profile.tap_adapter_id != "qwen38_post_layer":
+            raise NotImplementedError(
+                f"DFlash2 profile {geometry.profile.profile_id!r} passed exact "
+                "admission, but its target tap adapter "
+                f"{geometry.profile.tap_adapter_id!r} is not registered in the "
+                "vLLM plugin yet"
+            )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     def forward(
