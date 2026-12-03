@@ -185,7 +185,7 @@ def rowinv_mm(
     return out
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit
 def _qk_rmsnorm_kernel(
     q_ptr,
     k_ptr,
@@ -193,7 +193,6 @@ def _qk_rmsnorm_kernel(
     wk_ptr,
     qo_ptr,
     ko_ptr,
-    T,
     stride_q,
     stride_k,
     eps,
@@ -243,7 +242,6 @@ def qk_rmsnorm(q, k, weight_q, weight_k, eps: float, head_dim: int):
         weight_k,
         q_out,
         k_out,
-        t,
         q.stride(0),
         k.stride(0),
         float(eps),

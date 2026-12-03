@@ -92,8 +92,17 @@ def row_prefix_attention_planned(
 
 
 def grouped_padding(src, hq, rep):
-    """``cu_seqlens_q_padded`` of ``row_prefix_attention_inplace``: entry ``e`` is row ``src[e]``."""
+    """``cu_seqlens_q_padded`` of ``row_prefix_attention_inplace``: entry ``e`` is row ``src[e]``.
+
+    ``src`` lists at least one row; the last entry ends the final row's heads at
+    ``(rows - 1) * hq + rep``, which is negative for no rows. A step with no
+    decode rows never reaches attention, and ``row_prefix_attention_inplace``
+    has the same precondition, so an empty ``src`` raises here instead of
+    returning that sentinel.
+    """
     rows = len(src)
+    if rows == 0:
+        raise ValueError("grouped_padding needs at least one row, got none")
     return [int(r) * hq for r in src] + [(rows - 1) * hq + rep]
 
 

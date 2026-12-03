@@ -539,3 +539,44 @@ def test_qk_rmsnorm_matches_training_autograd():
     (q_tr.float().sum() + k_tr.float().pow(2).sum()).backward()
     assert q_in.grad.shape == q.shape and torch.isfinite(q_in.grad).all()
     assert wk_p.grad.shape == wk.shape and torch.isfinite(wk_p.grad).all()
+
+
+def test_grouped_padding_marks_each_row_and_refuses_no_rows():
+    from atomrl.engine.alignment import qlen1_kernels
+
+    hq, rep = 32, 4
+    assert qlen1_kernels.grouped_padding([5, 6], hq, rep) == [
+        5 * hq,
+        6 * hq,
+        (2 - 1) * hq + rep,
+    ]
+    assert qlen1_kernels.grouped_padding(range(1), hq, rep) == [0, rep]
+    # Without rows the closing entry would be negative.
+    with pytest.raises(ValueError, match="at least one row"):
+        qlen1_kernels.grouped_padding([], hq, rep)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_to_device_keeps_its_pinned_buffer_until_the_copy_has_run():
+    """The host buffer is dropped on return; its pinned block must not be reused early.
+
+    The stream is kept busy so the copy runs well after ``_to_device`` returned,
+    then pinned blocks of the same size are allocated with other contents. A
+    block handed out again before the copy ran would overwrite what it uploads.
+    """
+    dev = torch.device("cuda")
+    n = 4096
+    busy = torch.randn(2048, 2048, device=dev)
+    for trial in range(10):
+        values = list(range(trial * n, (trial + 1) * n))
+        for _ in range(20):
+            busy = busy @ busy.T
+            busy = busy / busy.abs().max()
+        (view,) = decode_align._to_device([values], torch.int32, dev)
+        del values
+        reused = [
+            torch.full((n,), -1 - j, dtype=torch.int32).pin_memory() for j in range(8)
+        ]
+        expected = torch.arange(trial * n, (trial + 1) * n, dtype=torch.int32)
+        assert torch.equal(view.cpu(), expected), f"trial {trial}"
+        del reused
