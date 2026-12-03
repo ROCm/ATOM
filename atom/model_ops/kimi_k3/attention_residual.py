@@ -17,11 +17,13 @@ Attention Residuals: https://arxiv.org/abs/2603.15031
 
 Four deliberate divergences from that reference:
 
-* ``residuals`` is a Sequence of separate ``[..., D]`` tensors there; here it is
-  one ``[T, B, H]`` block_residual (read by stride) plus ``prefix_sum`` read as
-  the final candidate. Not just cheaper -- their pointer-table gather cannot run
-  on ROCm at all (details at the ``Adapted from FLA`` note in the kernel body).
-* the caller's ``prefix_sum = prefix_sum + ...`` adds are folded into the last
+* FLA gathers separate ``[..., D]`` residual tensors through a pointer table.
+  FLA's pointer-table gather cannot run on ROCm (see the ``Adapted from FLA``
+  note in the kernel body). ATOM uses a strided ``[T, B, H]`` block bank plus
+  ``prefix_sum``. Its inline Triton kernel treats the prefix as the last
+  candidate. On gfx1250, non-closing calls use AITER. Its Gluon kernel seeds
+  the softmax with the prefix, and its Triton fallback uses the prefix last.
+* the caller's ``prefix_sum = prefix_sum + ...`` adds are folded into the prefix
   candidate's on-load (``DO_ADD``/``DO_ADD2``), which fla leaves to the caller.
   That fold is what lets the decoder layers defer their FFN and routed/shared
   expert adds across the layer boundary.
@@ -35,9 +37,13 @@ Four deliberate divergences from that reference:
 from __future__ import annotations
 
 import torch
+from aiter.ops.triton.fusions.attn_res import attn_res_gate
+from aiter.ops.triton.utils._triton import arch_info
 
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import mark_trace
+
+_USE_AITER_ATTN_RES = arch_info.get_arch() == "gfx1250"
 
 try:
     import triton
@@ -292,9 +298,34 @@ def _apply_attn_res_impl(
     quant = quant_dtype is not None
     if quant and not out_norm:
         raise ValueError("quant_dtype requires out_norm_weight")
-    fp8_max = float(torch.finfo(quant_dtype).max) if quant else 1.0
+
     if block_residual.stride(-1) != 1:
         raise ValueError("block_residual must have unit stride in the hidden dimension")
+
+    # AITER closes a block by returning a new bank. Keep ATOM's fused, in-place
+    # close on the inline kernel so the opaque op's mutation contract is intact.
+    if _USE_AITER_ATTN_RES and not close_block:
+        active_bank = (
+            block_residual if B == block_residual.shape[1] else block_residual[:, :B]
+        )
+        y, prefix_out = attn_res_gate(
+            prefix_sum,
+            active_bank,
+            score_weight,
+            eps,
+            add_hidden,
+            add_hidden2,
+            output_rms_weight=out_norm_weight,
+            output_rms_eps=out_eps,
+            out_quant_dtype=quant_dtype,
+            backend="arch",
+        )
+        if quant:
+            y, y_scale = y
+            return y, y_scale, prefix_out
+        return y, prefix_out
+
+    fp8_max = float(torch.finfo(quant_dtype).max) if quant else 1.0
     ps = prefix_sum.contiguous()
     sw = score_weight.contiguous()
     y = torch.empty(
@@ -633,12 +664,17 @@ def apply_attn_res(
     num_blocks: int | None = None,
     close_block: bool = False,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
-    """Dispatch an opaque custom op whose CUDA implementation selects by concrete T.
+    """Dispatch an opaque custom op whose CUDA implementation selects by architecture.
+
+    Non-closing gfx1250 calls use AITER's ``attn_res_gate(..., backend="arch")``
+    at every token count. AITER selects Gluon TDM for supported inputs and Triton
+    otherwise. Closing calls and other architectures, including gfx1250-strict,
+    keep the inline Triton path. This requires the API from ROCm/aiter#7789.
 
     ``out_norm_weight`` folds the caller's rmsnorm of the result into the kernel;
     the returned mixed output is then already normed and scaled by it.
     ``add_hidden2`` folds a second addend into the prefix (see the impl).
-    ``num_blocks`` bounds the active bank prefix without constructing a view.
+    ``num_blocks`` bounds the active bank prefix without copying bank storage.
     ``close_block`` also writes the prefix into the next bank slot and returns
     None for it. Only this variant mutates the bank.
 
