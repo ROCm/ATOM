@@ -24,6 +24,7 @@ out below:
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import logging
 from typing import ClassVar
 
 import torch
@@ -388,6 +389,23 @@ class MuseSparkMoE(nn.Module):
 
             self.experts.quant_method = MuseSparkBF16MoEMethod(
                 self.experts.quant_method.moe
+            )
+        if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
+            ex = self.experts
+            owned = torch.where(ex.expert_map >= 0)[0].tolist()
+            logging.getLogger("atom").info(
+                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d ids=%d..%d "
+                "w13=%s w2=%s method=%s",
+                prefix,
+                ex.ep_rank,
+                ex.ep_size,
+                ex.tp_size,
+                len(owned),
+                owned[0],
+                owned[-1],
+                tuple(ex.w13_weight.shape),
+                tuple(ex.w2_weight.shape),
+                type(ex.quant_method).__name__,
             )
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
