@@ -75,3 +75,14 @@ def test_recipe_states_initial_refusals_and_exact_tp4_test():
         assert limit in text
     assert "test_vllm_glm53_dsa_dflash2_tp4_integration.py" in text
     assert "srun --gres=gpu:gfx950-mi355x:4" in text
+
+
+def test_recipe_runs_full_bf16_fp8_forced_and_natural_state_matrix():
+    text = _text()
+    assert "for draft_kv in bf16 fp8" in text
+    assert "for accepted in 0 1 2 3 4 5 6 7 real" in text
+    assert 'ATOM_GLM53_DSA_DFLASH2_DRAFT_KV_DTYPE="${draft_kv}"' in text
+    assert "--spec-decode-kv-cache-dtype" in text
+    assert "target-only reference" in text
+    assert "committed token prefix" in text
+    assert "DFlash2 private KV bound" in text
