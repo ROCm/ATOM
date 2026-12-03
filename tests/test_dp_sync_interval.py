@@ -155,7 +155,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
                     held = queue.Queue()
                     held.put_nowait(("recapture", value))
                     e._has_pending_utility = True
-                    handler.process_queue(held, e)
+                    e.handler.process_queue(held, e)
                     e.events.append(("dp_call_queued", e.tick + 1))
                     continue
                 setattr(e, attr, value)
@@ -180,7 +180,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None, ske
             do_step()
             return True
 
-        handler = EngineUtilityHandler(None, queue.Queue(), label=engine.label)
+        engine.handler = EngineUtilityHandler(None, queue.Queue(), label=engine.label)
         engine.pull_and_process_input_queue = pull
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue,

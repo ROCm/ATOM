@@ -107,9 +107,9 @@ def _vote(rank, monkeypatch, peers=(NONE,)):
 def test_a_dp_sync_command_is_held_and_a_plain_one_runs_at_once():
     rank = _Rank()
 
-    rank.receive(("clear_kv_cache", {"request_id": "p"}), ("recapture", _args(1)))
+    rank.receive(("get_weight_sync_status", {"request_id": "p"}), ("recapture", _args(1)))
 
-    assert rank.ran == [("clear_kv_cache", "p")]
+    assert rank.ran == [("get_weight_sync_status", "p")]
     assert rank.slot() == _id(1)
 
 
@@ -148,7 +148,8 @@ def test_a_rank_with_no_command_votes_that_it_lacks_one_and_the_group_waits(monk
 
     vote, due = _vote(rank, monkeypatch, peers=(_has(1),))
 
-    assert vote == [1, _id(1), 0, 0] and not due
+    assert vote == [1, 0, 0, 0], "what this rank sent: it lacks a command"
+    assert not due
 
 
 def test_the_command_runs_only_where_every_rank_holds_the_same_one(monkeypatch):

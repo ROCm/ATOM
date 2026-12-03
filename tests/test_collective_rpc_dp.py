@@ -326,7 +326,7 @@ def test_a_dp_sync_command_that_timed_out_frees_the_lock_for_the_next():
 
 
 def test_a_plain_utility_command_does_not_take_the_dp_sync_lock():
-    mgr, sent = _syncing_mgr(2)
+    mgr, _ = _syncing_mgr(2)
     mgr.answers.set()
 
     with mgr._dp_sync_lock:  # a dp_sync command is in flight
