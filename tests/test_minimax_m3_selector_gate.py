@@ -41,6 +41,7 @@ class TestSelectorDispatch:
             arch="gfx950",
             selector_rows=1,
             compute_units=256,
+            num_idx_heads=1,
             decode_max_q=decode_max_q,
         )
 
@@ -130,6 +131,7 @@ class TestSelectorDispatch:
                 arch="gfx950",
                 selector_rows=rows,
                 compute_units=256,
+                num_idx_heads=1,
                 decode_max_q=0,
             )
             is want
@@ -137,14 +139,20 @@ class TestSelectorDispatch:
 
     def test_the_work_gate_scales_with_compute_units(self, m):
         # 8K rows x W640 is ~5.2M cells: past 256 CUs' bar, short of 512 CUs'.
-        kw = {"emit": True, "arch": "gfx950", "selector_rows": 8192, "decode_max_q": 0}
+        kw = {
+            "emit": True,
+            "arch": "gfx950",
+            "selector_rows": 8192,
+            "decode_max_q": 0,
+            "num_idx_heads": 1,
+        }
         assert m._aiter_selector_wins(640, compute_units=256, **kw)
         assert not m._aiter_selector_wins(640, compute_units=512, **kw)
 
     def test_the_work_gate_is_gfx950_prefill_only(self, m):
         # A large emitting chunk below W2048: aiter on gfx950 prefill only;
         # gfx942 prefill and gfx950 decode keep the width gate.
-        kw = {"selector_rows": 16384, "compute_units": 256}
+        kw = {"selector_rows": 16384, "compute_units": 256, "num_idx_heads": 1}
         assert m._aiter_selector_wins(1024, True, arch="gfx950", decode_max_q=0, **kw)
         assert not m._aiter_selector_wins(
             1024, True, arch="gfx942", decode_max_q=0, **kw
@@ -162,6 +170,7 @@ class TestSelectorDispatch:
             arch="gfx942",
             selector_rows=1,
             compute_units=256,
+            num_idx_heads=1,
             decode_max_q=0,
         )
         # It still crosses at gfx942's (wider) decode gate.
@@ -171,6 +180,7 @@ class TestSelectorDispatch:
             arch="gfx942",
             selector_rows=1,
             compute_units=256,
+            num_idx_heads=1,
             decode_max_q=0,
         )
 
@@ -191,6 +201,7 @@ class TestSelectorDispatch:
                 arch="gfx1250",
                 selector_rows=selector_rows,
                 compute_units=256,
+                num_idx_heads=1,
             )
             == want
         )
@@ -212,7 +223,56 @@ class TestSelectorDispatch:
                 arch="gfx1250",
                 selector_rows=65536,
                 compute_units=256,
+                num_idx_heads=1,
                 decode_max_q=4,
             )
             is want
         )
+
+
+class TestHeadCountRouting:
+    """gfx950 prefill with 4 index heads per rank (TP1) follows #4100's rule:
+    aiter from 160 blocks once the call has >= 4096 rows, else the width-only
+    gate. Other head counts (1 per rank at TP4, where this PR measured) follow
+    the gate above."""
+
+    @staticmethod
+    def _wins(m, width, rows, heads, emit=True, decode_max_q=0):
+        return m._aiter_selector_wins(
+            width,
+            emit,
+            arch="gfx950",
+            selector_rows=rows,
+            compute_units=256,
+            num_idx_heads=heads,
+            decode_max_q=decode_max_q,
+        )
+
+    @pytest.mark.parametrize(
+        "width,rows,heads,decode_max_q,want",
+        [
+            (159, 32768, 4, 0, False),
+            (160, 32768, 4, 0, True),
+            (160, 4095, 4, 0, False),
+            (160, 32768, 4, 4, False),  # decode keeps the width-only gate
+            (256, 4096, 4, 0, True),  # TP1: aiter, though the work gate says Triton
+        ],
+    )
+    def test_four_heads_take_the_4100_rule(
+        self, m, width, rows, heads, decode_max_q, want
+    ):
+        assert self._wins(m, width, rows, heads, decode_max_q=decode_max_q) is want
+
+    def test_the_same_call_with_one_head_uses_the_work_gate(self, m):
+        # 4096 rows x W256 is ~1M cells, below 256 CUs x 16K: Triton at 1 head
+        # per rank, aiter at 4.
+        assert not self._wins(m, 256, 4096, 1)
+        assert self._wins(m, 256, 4096, 4)
+
+    def test_four_heads_below_the_rule_keep_the_width_gate(self, m):
+        # Below 4096 rows the 4-head case keeps main's width-only gate, not this
+        # PR's 512 prefill gate or work gate.
+        assert not self._wins(m, 512, 4095, 4, emit=False)
+        assert self._wins(m, m._AITER_MIN_WIDTH, 4095, 4, emit=False)
+        assert not self._wins(m, 2047, 4095, 4, emit=True)
+        assert self._wins(m, 2048, 4095, 4, emit=True)

@@ -107,7 +107,7 @@ def _maybe_dual_stream_forward_fake(
     return torch.empty_like(hidden_states)
 
 
-direct_register_custom_op(
+maybe_dual_stream_forward_op = direct_register_custom_op(
     op_name="maybe_dual_stream_forward",
     op_func=maybe_dual_stream_forward,
     # Op returns a fresh tensor; never writes into `hidden_states`. Declaring
@@ -167,7 +167,7 @@ def _maybe_dual_stream_split_forward_fake(
     return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
 
 
-direct_register_custom_op(
+maybe_dual_stream_split_forward_op = direct_register_custom_op(
     op_name="maybe_dual_stream_split_forward",
     op_func=maybe_dual_stream_split_forward,
     mutates_args=(),

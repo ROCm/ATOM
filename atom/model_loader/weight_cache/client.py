@@ -25,6 +25,7 @@ from atom.model_loader.weight_cache.export import (
     _run_prepare_finalize,
     apply_export,
     apply_process,
+    run_post_load_hooks,
 )
 from atom.model_loader.weight_cache.key import (
     _diff_key,
@@ -495,6 +496,7 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
     torch.cuda.reset_peak_memory_stats()
     # Collective on EP setups; a failure here must not be swallowed.
     n_moe = _run_prepare_finalize(model)
+    run_post_load_hooks(model)
     _draft = [payload["draft"]]
     _load_extra = payload["load_extra"]
     # Holds the connection open for this process's lifetime: the daemon
@@ -535,6 +537,7 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
         _agree(error, me.group)
         try:
             _run_prepare_finalize(drafter.model)  # collective on EP setups
+            run_post_load_hooks(drafter.model)
         except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
             error = [f"the drafter's MoE setup failed: {e!r}"]
         _agree(error, me.group)

@@ -510,6 +510,38 @@ class TestPerForwardHoist:
         assert self._call(owner, "decode", 4, 4, 2, 1) is not got
 
 
+def test_aiter_support_is_asked_once_per_width_k_and_device(monkeypatch):
+    """Steps of any length share one cached answer per (width, k, device); bounds
+    shorter than the rows decline before the cache."""
+    asked, ran = [], []
+
+    def supported(score, bounds, idx, k):
+        asked.append(score.shape[1])
+        return score.shape[1] <= 512
+
+    monkeypatch.setattr(m, "_AITER_SERVES", {})
+    monkeypatch.setattr(
+        m, "_small_k_selector", lambda: (lambda *a: ran.append(a[0].shape), supported)
+    )
+
+    def select(heads, total_q, width, bounds=None):
+        meta = {"device": "meta"}
+        return m._select_with_aiter(
+            torch.empty(heads, total_q, width, **meta),
+            torch.empty(heads, total_q, TOPK, dtype=torch.int32, **meta),
+            torch.empty(bounds or heads * total_q, dtype=torch.int32, **meta),
+            TOPK,
+            0,
+            1,
+        )
+
+    assert [select(4, t, 300) for t in (1024, 2048, 3001)] == [True] * 3
+    assert [select(4, t, 600) for t in (1024, 2048)] == [False] * 2
+    assert asked == [300, 600] and len(m._AITER_SERVES) == 2
+    assert not select(1, 8, 300, bounds=4)  # decode bounds shorter than the rows
+    assert asked == [300, 600] and len(ran) == 3
+
+
 @gpu
 def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     """Above the width threshold both paths must return the same selection.
