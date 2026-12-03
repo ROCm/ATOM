@@ -7,7 +7,7 @@ when the kernel is traced (``atom.mono.plan``)."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -15,7 +15,15 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from atom.mono.device.ops import CM_DEV, CM_SYS, bf16_pair, memrealtime, rsrc, traced
+from atom.mono.device.ops import (
+    CM_DEV,
+    CM_SYS,
+    LaneAddr,
+    bf16_pair,
+    memrealtime,
+    rsrc,
+    traced,
+)
 from atom.mono.plan.layout import (
     DIAG_WORDS,
     EPOCH_MASK,
@@ -155,6 +163,15 @@ class Addr:
         """A buffer resource's bound (bytes from ``base``) that ends ``nbytes``
         into the region, as one of the region alone would."""
         return self.offset + nbytes
+
+    def read_base(self):
+        """This address with a lane-table base (``LaneAddr``) read here into
+        SGPRs, before a branch whose accesses would otherwise read a table
+        written over under the branch's partial exec mask (the mono LM
+        head's fans)."""
+        if const_expr(isinstance(self.base, LaneAddr)):
+            return replace(self, base=self.base.address())
+        return self
 
 
 def sreg(base, offset, region):

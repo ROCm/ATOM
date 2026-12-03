@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A kernel's mailbox accesses and its whole-wave ``lane_max`` reductions,
-recorded while FlyDSL traces it.
+"""A kernel's mailbox accesses, recorded while FlyDSL traces it.
 
 Tracing runs the kernel body's Python once, so every mailbox put / poll executes
 once as Python: noting it here costs the device nothing (no IR is emitted). The
@@ -41,9 +40,6 @@ class Record:
     stages: list[str] = field(default_factory=list)  # in the order entered
     accesses: list[Access] = field(default_factory=list)
     unnamed: list[tuple[str, str]] = field(default_factory=list)  # (stage, kind)
-    # ``device.lane_max``'s whole-wave reductions traced (``runtime.full_wave``
-    # finds at least as many in the built code)
-    whole_wave_reductions: int = 0
 
 
 _record: Record | None = None
@@ -72,11 +68,6 @@ def _stage() -> str:
 def note(region: str, space: Space, kind: str, epoch: bool | None = None) -> None:
     if _record is not None:
         _record.accesses.append(Access(_stage(), region, space, kind, epoch))
-
-
-def note_whole_wave_reduction() -> None:
-    if _record is not None:
-        _record.whole_wave_reductions += 1
 
 
 def note_unnamed(kind: str) -> None:

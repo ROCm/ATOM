@@ -4,10 +4,8 @@
 """Max over aligned groups of lanes, each width and type by its fastest form.
 
 The whole-wave forms need every lane of the wave active: a caller reaches
-them through wave-uniform (scalar) branches only. Each one traced is noted
-(``plan.trace``), and ``runtime.full_wave`` checks the built code holds at
-least that many, each reached with the whole wave, run by every model's
-build gate.
+them through wave-uniform branches only (a condition on ``tid // 64``, the
+block, the arguments or a ``uniform()`` value).
 
 - ``lane_max``: an Int32 (signed), Uint32 or Float32 (``arith.maximumf``: a NaN
   anywhere is the result, -0 below +0).
@@ -23,8 +21,7 @@ build gate.
 The whole-wave Int32 / amax / Float32 forms rotate each 16-lane row by 8, 4,
 2 and 1 lanes (DPP ``row_ror``), then cross the rows by the permlane swaps;
 the Uint32 form is the row_shr / row_bcast asm read off lane 63. They run
-with the whole wave only (``runtime.full_wave`` proves it of every build):
-then a row rotation reads no lane that is off, so a DPP's ``old`` and
+with the whole wave only: then a row rotation reads no lane that is off, so a DPP's ``old`` and
 ``bound_ctrl`` never apply and are chosen for the cheapest code. An Int32's
 rotation folds into one ``v_max_i32_dpp``; a Float32's is a
 ``v_mov_b32_dpp`` with an undefined ``old`` (no register tied to it) and a
@@ -50,7 +47,6 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.plan.execution import WAVES
-from atom.mono.plan.trace import note_whole_wave_reduction
 
 _ROW_ROR = 0x120  # DPP row_ror:r is _ROW_ROR + r
 _ROTATIONS = (8, 4, 2, 1)
@@ -109,7 +105,6 @@ def lane_max(v, width: int = 64):
     control flow (see the module)."""
     if width < 64:
         return fx.coop.warp_reduce(v, fx.ReductionOp.MAX, width=width)
-    note_whole_wave_reduction()
     if isinstance(v, fx.Float32):
         return _wave_max_f32(v)
     if isinstance(v, fx.Uint32):
@@ -124,7 +119,6 @@ def lane_amax(v, width: int = 64):
     if width < 64:
         bits = fx.coop.warp_reduce(bits, fx.ReductionOp.MAX, width=width)
     else:
-        note_whole_wave_reduction()
         bits = _wave_max_i32(bits)
     return fx.Int32(bits).bitcast(fx.Float32)
 

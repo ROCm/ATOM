@@ -153,6 +153,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task, round_u
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage, note
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 K_MIX = HC * HIDDEN
 MIX = HC * (HC + 2)  # 24 projections: pre 4 | post 4 | comb 16
@@ -3180,6 +3181,7 @@ def attn_pre_args(*values) -> dict:
     return dict(zip(names, values))
 
 
+@builds(AttnPreBuild, ABI)
 def build_attn_pre(key: AttnPreBuild):
     s = key.tokens
     assert 1 <= s <= MAX_TOKENS

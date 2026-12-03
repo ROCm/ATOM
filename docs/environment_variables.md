@@ -44,9 +44,7 @@ limitations](observability/README.md).
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_NUMA_BIND** | bool | 1 (true) | Pin each GPU worker to its GPU-local NUMA node's CPU cores and preferred memory (`atom/utils/numa_utils.py`), at the top of `AsyncIOProc.__init__`. Unbound, a worker lands on either socket and the ranks on the far one launch late every step. Set `0` to leave placement to the OS. |
-| **ATOM_AUTO_NUMA_BIND** | bool | 1 (true) | Detect each GPU's NUMA node (amdsmi, sysfs fallback). |
-| **ATOM_NUMA_NODE** | str | empty | Explicit node id per global rank, comma separated (one value applies to every rank); overrides the auto-detected node. |
-| **ATOM_CRASH_ON_NUMA_BIND_FAILURE** | bool | 0 (false) | Raise instead of warn when binding fails. |
+| **ATOM_NUMA_NODE** | str | empty | Explicit node id per local GPU index (the worker's device under its visible-device masks), comma separated (one value applies to every GPU); overrides the detected node: the one `/sys/bus/pci/devices/<BDF>/numa_node` gives the PCI address HIP reports for the GPU. A failed bind warns and leaves the worker unbound. |
 
 ## Tensor parallelism across nodes
 

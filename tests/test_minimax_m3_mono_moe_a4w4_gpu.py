@@ -41,6 +41,7 @@ from atom.models.minimax_m3.mono.config import (
 )
 from atom.models.minimax_m3.mono.kernels.post_attn import (
     K4_ABI,
+    K4Build,
     build_post_attn_kernel,
 )
 from atom.models.minimax_m3.mono.layout import (
@@ -311,10 +312,13 @@ def run_case(S, seed=0, fused=False):
     peers = torch.tensor([sym.data_ptr()], dtype=torch.int64, device=DEV)
     k1 = torch.zeros(12, dtype=torch.int64, device=DEV)
     ids_t = torch.arange(S, dtype=torch.int32, device=DEV)
-    launch = build_post_attn_kernel(
-        1, 0.088, 1e-6, ROUTE_SCALE, SHARED_WEIGHT, SWIGLU_LIMIT, 1, 1, S,
+    launch = build_post_attn_kernel(K4Build(
+        npes=1, tokens=S, init_blocks=1, local_blocks=1, index_heads=1,
+        index_own=0, timeline=False, index_topk=True, fuse_k1=False,
+        sm_scale=0.088, eps=1e-6, route_scale=ROUTE_SCALE,
+        shared_weight=SHARED_WEIGHT, swiglu_limit=SWIGLU_LIMIT, debug=False,
         attn_mxfp8=True, fused_shared=fused,
-    )  # fmt: skip
+    ))  # fmt: skip
     p = lambda t: t.data_ptr()
     ps = lambda t: 0 if fused else t.data_ptr()  # the MXFP8 shared expert's
     args = K4_ABI.pack(

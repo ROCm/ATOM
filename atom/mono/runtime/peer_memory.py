@@ -34,10 +34,11 @@ class PeerBuffer:
     fence's slots sit past it (``step_begin``), and past them ``plain``, never
     zeroed: words a step overwrites whole before any read.
 
-    The constructor is collective over ``group`` (the handle exchange, then an
-    agreement that every rank mapped every peer): every rank must reach it, so a
-    runner reaches it only after ``group_agree``. A failed mapping on any rank raises
-    ``MonoUnsupported`` on all of them.
+    The constructor is collective over ``group`` (an agreement that every rank
+    allocated and exported its buffer, the handle exchange, then an agreement
+    that every rank mapped every peer): every rank must reach it, so a runner
+    reaches it only after ``group_agree``. A failed allocation, export or
+    mapping on any rank raises ``MonoUnsupported`` on all of them.
     """
 
     def __init__(
@@ -53,19 +54,35 @@ class PeerBuffer:
         # the way in, and `SymmetricPeerBuffer` below needs neither.
         from atom.mono.runtime.step_begin import FENCE_BYTES
 
-        # kept until the process exits (``uncached``): close() only drops the views
-        self.local = alloc_uncached(nbytes + FENCE_BYTES + plain_bytes)
-        self.bytes = torch.as_tensor(DeviceBytes(self.local, nbytes), device=device)
-        self.plain = torch.as_tensor(
-            DeviceBytes(self.local + nbytes + FENCE_BYTES, plain_bytes), device=device
-        )
         self.rank = rank
         self._opened: list[int] = []
+        self.local, handle, failure = 0, None, None
+        try:
+            # kept until the process exits (``uncached``): close() only drops
+            # the views
+            self.local = alloc_uncached(nbytes + FENCE_BYTES + plain_bytes)
+            self.bytes = torch.as_tensor(DeviceBytes(self.local, nbytes), device=device)
+            self.plain = torch.as_tensor(
+                DeviceBytes(self.local + nbytes + FENCE_BYTES, plain_bytes),
+                device=device,
+            )
+            if npes > 1:
+                handle = ipc_heap().get_mem_handle_bytes(self.local)
+        except Exception as err:  # noqa: BLE001 - agreed by every rank below
+            failure = err
+        # a rank's failed allocation or export, agreed before any rank enters
+        # the handle exchange
+        allocated = failure is None
+        if npes > 1:
+            allocated = group_agree(allocated, group)
+        if not allocated:
+            raise MonoUnsupported(
+                f"peer memory allocation failed on {'this' if failure else 'another'}"
+                " TP rank"
+            ) from failure
         addresses = [self.local]
         if npes > 1:
-            handles = ipc_heap().gather_object_list_via_broadcast(
-                group, ipc_heap().get_mem_handle_bytes(self.local)
-            )
+            handles = ipc_heap().gather_object_list_via_broadcast(group, handle)
             addresses, failure = [], None
             try:
                 for peer, handle in enumerate(handles):
@@ -75,7 +92,7 @@ class PeerBuffer:
                         base = ipc_heap().open_mem_handle(handle)
                         self._opened.append(base)
                         addresses.append(base)
-            except RuntimeError as err:  # every rank must still reach the agreement
+            except Exception as err:  # noqa: BLE001 - agreed by every rank below
                 failure = err
             if not group_agree(failure is None, group):
                 self.close()

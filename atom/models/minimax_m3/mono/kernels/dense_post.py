@@ -54,6 +54,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 # The launch goes on the caller's current stream (graph capture included).
 _CURRENT_STREAM = fx.Stream(None)
@@ -86,29 +87,23 @@ class DensePostBuild:
     debug: bool
 
 
-def build_dense_post_kernel(
-    npes: int,
-    eps: float,
-    swiglu_alpha: float,
-    swiglu_beta: float,
-    swiglu_limit: float,
-    tokens: int = 1,
-    debug: bool = False,
-    index_heads: int = 1,
-    timeline: bool = False,
-):
-    """``@flyc.jit`` launcher of dense_post for one rank of an ``npes``-way TP
-    group and a decode step of ``tokens`` (<= MAX_TOKENS) rows. ``debug``: every
+@builds(DensePostBuild, DENSE_POST_ABI)
+def build_dense_post_kernel(key: DensePostBuild):
+    """``@flyc.jit`` launcher of dense_post build ``key``: one rank of an
+    ``npes``-way TP group and a decode step of ``tokens`` (<= MAX_TOKENS)
+    rows. ``debug``: every
     mailbox wait bounded, a wait that gives up recorded in scratch ``diag``,
     its region numbered as the step's sparse layer kernels (built for
     ``index_heads``) number theirs. ``timeline``: stage stamps into ``tl``
     (``DENSE_TL_POINTS``)."""
+    npes, tokens, eps, debug = key.npes, key.tokens, key.eps, key.debug
+    swiglu_alpha, swiglu_beta = key.swiglu_alpha, key.swiglu_beta
+    swiglu_limit, index_heads, timeline = (
+        key.swiglu_limit,
+        key.index_heads,
+        key.timeline,
+    )
     assert 1 <= tokens <= MAX_TOKENS
-    key = DensePostBuild(
-        npes=npes, tokens=tokens, index_heads=index_heads, timeline=timeline, eps=eps,
-        swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta, swiglu_limit=swiglu_limit,
-        debug=debug,
-    )  # fmt: skip
     build_key = key_tuple(key, SOURCES)  # the launcher references it: keyed
     # a debug build's wait records name a region by its ``region_id``
     REGION_IDS = region_ids(diag_region_names(tokens, index_heads))

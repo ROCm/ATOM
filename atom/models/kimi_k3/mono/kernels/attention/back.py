@@ -67,6 +67,7 @@ from atom.mono.plan.build_key import key_tuple, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PAIR_BYTES, PeerLayout, Writers, pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 TP = 8
 OROWS = HIDDEN  # o_proj rows (full hidden, a rank's K slice)
@@ -296,12 +297,8 @@ def stage_reduce(c, task):
     gpu.barrier()
 
 
-_BUILDS: dict = {}
-
-
+@builds(AttnPostBuild, ABI)
 def build(key: AttnPostBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # ``stage_reduce`` strides, so only ``stage_o``'s single pass binds here
     assert s * (ROWS // 2) <= THREADS
@@ -445,7 +442,6 @@ def build(key: AttnPostBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(attn_post, launch)
-    _BUILDS[key] = launch
     return launch
 
 

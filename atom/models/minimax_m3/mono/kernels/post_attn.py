@@ -70,7 +70,6 @@ from atom.models.minimax_m3.mono.config import (
     MAX_TOKENS,
     MOE_SLOTS,
     N_ROUTED,
-    ONE_INDEX_HEAD,
     TOP_K,
     TOPK_BLOCKS,
     IndexHeads,
@@ -141,6 +140,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 # The launch goes on the caller's current stream (graph capture included).
 _CURRENT_STREAM = fx.Stream(None)
@@ -186,32 +186,16 @@ class K4Build:
     fused_shared: bool = False
 
 
-def build_post_attn_kernel(
-    npes: int,
-    sm_scale: float,
-    eps: float,
-    route_scale: float,
-    shared_weight: float,
-    swiglu_limit: float,
-    init_blocks: int,
-    local_blocks: int,
-    tokens: int = 1,
-    timeline: bool = False,
-    fuse_k1: bool = False,
-    heads: IndexHeads = ONE_INDEX_HEAD,
-    debug: bool = False,
-    index_topk: bool = True,
-    kv_nvfp4: bool = False,
-    index_nvfp4: bool = False,
-    attn_mxfp8: bool = False,
-    fused_shared: bool = False,
-):
-    """``@flyc.jit`` launcher of K4 for one rank of an ``npes``-way TP group and a
+@builds(K4Build, K4_ABI)
+def build_post_attn_kernel(key: K4Build):
+    """``@flyc.jit`` launcher of K4 build ``key``, for one rank of an
+    ``npes``-way TP group and a
     decode step of ``tokens`` (<= MAX_TOKENS) rows, ``q_len`` consecutive rows a
     request (a speculative verify's), with contexts up to MAX_CONTEXT.
     ``fuse_k1``: the layer's K1 runs first in the same launch (``K1_ARGS``,
     ``positions``, ``slot_mapping``, ``res``; 0 otherwise), for a fused projection
-    of index q ``heads`` (``IndexHeads``). ``debug``: every mailbox wait bounded,
+    of ``index_heads`` index q heads, this rank's ``index_own``
+    (``IndexHeads``). ``debug``: every mailbox wait bounded,
     a wait that gives up recorded in scratch ``diag`` (``Mailbox``).
     ``index_topk``: the layer scores and selects its blocks; else (the original
     path's ``skip_index_topk`` layer) it attends over the sparse table the last
@@ -233,16 +217,16 @@ def build_post_attn_kernel(
     expert runs a8w4 (the MXFP8 xn and mid against the MXFP4 weights); ``w13s`` /
     ``s13s`` / ``w2s`` / ``s2s`` are not read.
     """
+    npes, tokens, sm_scale, eps = key.npes, key.tokens, key.sm_scale, key.eps
+    route_scale, shared_weight = key.route_scale, key.shared_weight
+    swiglu_limit = key.swiglu_limit
+    init_blocks, local_blocks = key.init_blocks, key.local_blocks
+    timeline, fuse_k1, debug = key.timeline, key.fuse_k1, key.debug
+    heads = IndexHeads(key.index_heads, key.index_own)
+    index_topk, kv_nvfp4, index_nvfp4 = key.index_topk, key.kv_nvfp4, key.index_nvfp4
+    attn_mxfp8, fused_shared = key.attn_mxfp8, key.fused_shared
     assert not index_nvfp4 or fuse_k1, "the index cache is read by K1's scores"
     assert 1 <= tokens <= MAX_TOKENS
-    key = K4Build(
-        npes=npes, tokens=tokens, init_blocks=init_blocks, local_blocks=local_blocks,
-        index_heads=heads.count, index_own=heads.own, timeline=timeline,
-        index_topk=index_topk, fuse_k1=fuse_k1, sm_scale=sm_scale, eps=eps,
-        route_scale=route_scale, shared_weight=shared_weight,
-        swiglu_limit=swiglu_limit, debug=debug, kv_nvfp4=kv_nvfp4,
-        index_nvfp4=index_nvfp4, attn_mxfp8=attn_mxfp8, fused_shared=fused_shared,
-    )  # fmt: skip
     build_key = key_tuple(key, SOURCES)  # the launcher references it: keyed
     # a debug build's wait records name a region by its ``region_id``
     REGION_IDS = region_ids(

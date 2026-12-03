@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute
+
 from .reference import load_reference
 
 
@@ -110,17 +112,33 @@ def unallocated_moe(monkeypatch):
     ):
         nn.Module.__init__(self)
         self.enable_eplb = enable_eplb
-        self.gate = nn.Module()
-        self.experts = nn.Module()
-        self.experts.custom_routing_function = None
         self.quant_config = args.quant_config
+        # V4's own fields, as its constructor sets them from ``args``
+        self.layer_id = layer_id
         self.prefix = prefix
-        self.alt_stream = alt_stream
+        self.dim = args.dim
         self.n_routed_experts = args.n_routed_experts
         self.n_activated_experts = args.n_activated_experts
+        self.is_hash_layer = layer_id < args.n_hash_layers
+        self.routed_scaling_factor = args.route_scale
+        self.swiglu_limit = args.swiglu_limit
+        self.alt_stream = alt_stream
+        # its gate, unallocated, with the routing bias of every layer it does
+        # not hash-route
+        self.gate = nn.Module()
+        if not self.is_hash_layer:
+            self.gate.e_score_correction_bias = nn.Parameter(
+                torch.empty(args.n_routed_experts, dtype=torch.float32),
+                requires_grad=False,
+            )
+        self.experts = nn.Module()
+        self.experts.custom_routing_function = None
         self._fuse_shared_into_routed = True
 
     monkeypatch.setattr(V4MoE, "__init__", capture_v4)
+    # the one-launch routing kernel reads the experts' FusedMoE layout, which
+    # the recorder's unallocated experts do not have: no layer routes by it
+    monkeypatch.setattr(FusedRoute, "for_layer", staticmethod(lambda *a, **k: None))
 
     hf = get_hf_config(str(FIXTURES))
     hf.engram_layer_ids = ()

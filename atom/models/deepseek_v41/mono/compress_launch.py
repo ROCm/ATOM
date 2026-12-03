@@ -112,10 +112,11 @@ def compress_weights(attn) -> CompressWeights | None:
 
 
 class MonoCompressor:
-    """The compressing layers' launches of an S-row step (``builds``,
-    ``launch``) and the buffers they share: the projection's partials, the
-    mailboxes (``scratch``, zeroed with the step's others) and the latent /
-    key rows a check reads."""
+    """The compressing layers' launches of an S-row step (``launch``, its
+    build ``StepPlan.compress_key``) and the buffers they share: the
+    projection's partials, the mailboxes (``scratch``, untagged by the
+    step's epoch: zeroed every step, ``StepPlan.every_step_clear``) and the
+    latent / key rows a check reads."""
 
     @classmethod
     def bind(cls, model, max_rows: int, kv_fp8: bool, dev) -> "MonoCompressor | None":
@@ -131,7 +132,7 @@ class MonoCompressor:
     def __init__(self, layers: dict, max_rows: int, kv_fp8: bool, dev):
         """``layers``: layer id -> its ``CompressWeights``."""
         self.kv_fp8 = kv_fp8
-        self.eps, served = served_norms(layers)
+        _, served = served_norms(layers)
         self.layers = {layer: w for layer, w in layers.items() if layer in served}
         self.scratch = uncached_bytes(cp.scratch_bytes(max_rows), dev)
         self.parts = uncached_bytes(cp.parts_bytes(max_rows), dev)
@@ -139,20 +140,12 @@ class MonoCompressor:
         self.keys = torch.zeros(max_rows, ip.DIM, dtype=torch.bfloat16, device=dev)
         self.tl = torch.zeros(1, dtype=torch.int64, device=dev)
 
-    def builds(self, rows: int) -> dict:
-        """An S-row step's build a ratio its layers compress at."""
-        return {
-            ratio: cp.CompressBuild(
-                rows=rows, ratio=ratio, eps=eps, k_eps=k_eps, kv_fp8=self.kv_fp8
-            )
-            for ratio, (eps, k_eps) in self.eps.items()
-        }
-
-    def launch(self, launchers, rows, spec, cache, step, rope, normed) -> bool:
-        """Layer ``spec``'s compressor for this step on ``launchers`` (ratio ->
-        launcher, the step's ``builds``), True if it ran; False leaves it to
-        the original path (a layer or a step the launch is not built for, or
-        a step with nothing to compress, which that path skips too)."""
+    def launch(self, launcher, rows, spec, cache, step, rope, normed) -> bool:
+        """Layer ``spec``'s compressor for this step on ``launcher`` (the
+        step's build at the layer's ratio, ``StepPlan.compress_key``), True if
+        it ran; False leaves it to the original path (a layer or a step the
+        launch is not built for, or a step with nothing to compress, which
+        that path skips too)."""
         w = self.layers.get(spec.layer_id)
         if w is None or not step.plans or not step.requests:
             return False
@@ -160,7 +153,7 @@ class MonoCompressor:
         if args is None:
             return False
         stream = torch.cuda.current_stream()
-        _run_compiled(launchers[w.ratio], *cp.ABI.pack(args), stream)
+        _run_compiled(launcher, *cp.ABI.pack(args), stream)
         return True
 
     def ratio_of(self, layer_id: int) -> int:

@@ -1572,19 +1572,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TBO_TP_AR_MODE": lambda: os.getenv("ATOM_TBO_TP_AR_MODE", "overlap"),
     # --- NUMA binding ---
     # Master switch: pin each GPU worker to its GPU-local NUMA node's CPU cores
-    # and preferred memory. Default on: an unbound worker lands on either
-    # socket, and the ranks on the far one launch late every step.
+    # and preferred memory (the node sysfs gives the GPU's PCI address). Default
+    # on: an unbound worker lands on either socket, and the ranks on the far
+    # one launch late every step.
     "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "1") == "1",
-    # Auto-detect the GPU->NUMA-node mapping (amdsmi first, sysfs fallback).
-    # Default on, so binding needs no configuration.
-    "ATOM_AUTO_NUMA_BIND": lambda: os.getenv("ATOM_AUTO_NUMA_BIND", "1") == "1",
-    # Explicit per-global-rank node ids (comma separated), overriding auto, e.g.
-    # ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A single value applies to all ranks.
+    # Explicit node ids by the worker's local GPU index (comma separated),
+    # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
+    # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
-    # Raise instead of warn when binding fails.
-    "ATOM_CRASH_ON_NUMA_BIND_FAILURE": lambda: (
-        os.getenv("ATOM_CRASH_ON_NUMA_BIND_FAILURE", "0") == "1"
-    ),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.

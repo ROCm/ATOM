@@ -245,11 +245,12 @@ def _put_h1(c, r):
     """The lead, threads 0 .. 255: the row's bin ``tid`` (``S_H1``) into
     every rank's H1 record (this rank, row r)."""
     p, tid = c["key"], c["tid"]
+    fan = [dst.read_base() for dst in c["h1_fan"]]
     if pin_v(tid) < BINS:
         lds64 = fx.recast_iter(fx.Int64, c["lds"])
         lo, hi = _words(fx.ptr_load(lds64 + (S_H1 // 2 + tid)))
         at = (c["rank"] * p.max_rows + r) * H1_ROW + tid * 2
-        for dst in c["h1_fan"]:
+        for dst in fan:
             c["mb"].put_words(dst, at, [lo, hi])
 
 
@@ -442,6 +443,7 @@ def _put_h2(c, r):
     B1's (mass, best); thread 256 the best above B1) into every rank's H2
     record (this rank, row r)."""
     p, tid = c["key"], c["tid"]
+    fan = [dst.read_base() for dst in c["h2_fan"]]
     if pin_v(tid) < BINS + 1:
         e = fx.min(tid, fx.Int32(BINS - 1))
         last = tid == BINS
@@ -449,7 +451,7 @@ def _put_h2(c, r):
             fx.Int32(H2_ABOVE), e * 4
         )
         mass, best = _record_words(c, e, last)
-        for dst in c["h2_fan"]:
+        for dst in fan:
             c["mb"].put_words(dst, at, mass)
             c["mb"].put_words(dst, at + 2, best)
 

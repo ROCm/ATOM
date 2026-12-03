@@ -81,7 +81,7 @@ from atom.mono.device.select import (
 )
 from atom.mono.device.sync import POLL_MAX, preg, publish
 from atom.mono.plan.arith import pick, sel
-from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
+from atom.mono.plan.execution import BLOCKS, THREADS, first_task
 from atom.mono.plan.shard import own_rows
 from atom.mono.plan.trace import enter_stage
 
@@ -92,9 +92,8 @@ TASK_CHUNKS = 1 << TASK_CHUNKS_LOG2
 TILE_BYTES = TILE * ip.DIM + TILE * 4  # 8 preshuffled rows, then 8 fp32 scales
 PER_THREAD = ip.SEG // THREADS
 # the selects' LDS (``select.radix_select``, 16-bit places: the rows' and the
-# candidate blocks') and the winners' bits by place
+# candidate blocks')
 SEL_RADIX_WORDS = select_words(max(ip.TOPK, ip.TOPK_BLOCKS))
-SEL_BITS_WORDS = ip.TOPK
 NEG = float("-inf")
 FLT_MAX = 3.4028234663852886e38
 # a negative NaN's bits (0xFFFFFFFF): the lowest order key (``order_key``)
@@ -417,7 +416,7 @@ def _select_sel(
     keys in registers, a pass whose digit is taken whole ends the search, the
     winners into slots in place order), then a place a thread: a final list's
     columns into the slots (``_final_rows``) -- a split row's (bits, column)
-    pairs to every rank's merge instead (``_put_answer``) --, another's into
+    pairs to every rank's merge instead (``_put_place``) --, another's into
     its region ``listed`` (region, put?). A merge's columns go by place
     through ``keys`` (its inputs' own); level 0's are its segment's past the
     share's first column ``col0``."""
@@ -447,10 +446,7 @@ def _select_sel(
             bits = won.select(key_bits(u), fx.Float32(NEG).bitcast(fx.Int32))
             if to_final:
                 fx.ptr_store(ident, slot + place)
-                if const_expr(split is not None and c["staged_answer"]):
-                    # a split row's answer carries its values (``_put_answer``)
-                    fx.ptr_store(bits, c["sel_lds"]["bits"] + place)
-                elif const_expr(split is not None):  # noqa: SIM102
+                if const_expr(split is not None):  # noqa: SIM102
                     if split != 0:
                         _put_place(c, t, place, bits, ident)
             if const_expr(listed is not None):
@@ -466,8 +462,9 @@ def _select_sel(
 def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
     """A block list: the top-k (the kind's: a candidate producer's 2048, a
     prefilter's 512) of its ``n`` block maxima (``select.radix_select``, as
-    ``_select_sel``), a place a thread out to ``icout`` (a final list: a
-    candidate table row's first k entries) or the level's region. A merge's
+    ``_select_sel``), a place a thread out to the level's region, or a
+    producer's final list to ``icout`` (its candidate table row; a
+    prefilter's final list is its own row's alone). A merge's
     blocks go by place through ``keys`` (its inputs' own); level 0's are its
     segment's. -> this thread's places' blocks (-1 past the list), in place
     order."""
@@ -497,7 +494,10 @@ def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
             )
         idents.append(ident)
         if to_final:
-            _st_out(c, ident, "icout", t * ip.TOPK_BLOCKS + place)
+            # a producer's final list is the REINDEX layers' candidate table;
+            # a prefiltering row's blocks are only its own (``idents``)
+            if const_expr(kind == "blk"):
+                _st_out(c, ident, "icout", t * ip.TOPK_BLOCKS + place)
         else:
             bits = won.select(key_bits(u), fx.Float32(NEG).bitcast(fx.Int32))
             c["put_words"](
@@ -578,17 +578,15 @@ def _final_rows(c, t, slot, split=None, lift=False):
     stores it whole -- the 512 winners' table reads alone, not every ranked
     key's before the passes, and contiguous stores. A padding place (-1) keeps
     row -1 and pool row 0. The barrier ends the slots' reads before the CTA's
-    next list reuses them. A split row's goes to every rank's merge instead:
-    as selected (``_put_place``), or a staged build's from the slots here
-    (``_put_answer``). ``lift``: a row's columns within its candidates,
-    lifted as a REINDEX layer's (a split row never ranks within them)."""
+    next list reuses them. A split row's goes to every rank's merge instead,
+    as selected (``_put_place``). ``lift``: a row's columns within its
+    candidates, lifted as a REINDEX layer's (a split row never ranks within
+    them)."""
     if const_expr(split is None):
         _final_rows_of(c, t, slot, lift)
     else:
         if split == 0:
             _final_rows_of(c, t, slot)
-        elif const_expr(c["staged_answer"]):
-            _put_answer(c, t, slot)
 
 
 @traced
@@ -703,36 +701,6 @@ def _put_place(c, t, place, bits, ident):
     w = ((t * c["d"].tp + c["rank"]) * ip.TOPK + place) * 2
     for base in c["bases"]:
         bo.buffer_store(pair, rsrc(base + off), w, cache_modifier=CM_SYS)
-
-
-@traced
-def _put_answer(c, t, slot):
-    """A split row's answer on this rank out of the winners' slots (columns)
-    and bits (values) by place, as (value bits, column) pairs into every
-    rank's IXSEL [token][source rank][TOPK] (the peer buffer's plain part, at
-    one offset from every rank's base; its flag after the CTA's drain,
-    ``_publish_final``): a wave a rank, ``WAVES / tp`` waves
-    splitting its places, a lane adjacent places as 16-byte stores (one buffer
-    resource a wave). Wave w's rank is this one's + w: each rank's waves start
-    on different peers. The barrier as ``_final_rows_of``'s."""
-    tp = c["d"].tp
-    groups = WAVES // tp
-    per = ip.TOPK // (groups * 64)
-    wave = uniform(c["wave"])
-    dst = c["bases"][(c["rank"] + wave) % tp]
-    place = (wave // tp * 64 + c["lane"]) * per
-    words = []
-    for e in range_constexpr(per):
-        words += [
-            fx.Int32(fx.ptr_load(c["sel_lds"]["bits"] + place + e)),
-            fx.Int32(fx.ptr_load(slot + place + e)),
-        ]
-    out = rsrc(dst + (c["args"]["ixsel"] - c["sym"]))
-    w = ((t * tp + c["rank"]) * ip.TOPK + place) * 2
-    for q in range_constexpr(per // 2):
-        quad = fx.Vector.from_elements(words[4 * q : 4 * q + 4], fx.Int32)
-        bo.buffer_store(quad, out, w + 4 * q, cache_modifier=CM_SYS)
-    gpu.barrier()
 
 
 @traced
@@ -966,7 +934,7 @@ def _run_merge(c, t0, n, bid):
 @traced
 def stage_imerge(c, t):
     """Split row t's selection: every rank's answer (TOPK (value bits, column)
-    pairs, ``_put_answer``; rank order is column order) ranked as one list --
+    pairs, ``_put_place``; rank order is column order) ranked as one list --
     the top-512 of them is the unsplit tree's (``index_plan.row_shares``) --
     into its slots, rows and IRDY as an unsplit row's last list."""
     tid = c["tid"]

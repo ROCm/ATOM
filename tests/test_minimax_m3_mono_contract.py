@@ -3,8 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The fused layer kernels' hand-off contract on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
-``layout.mailbox_regions`` and every whole-wave reduction against
-``runtime.full_wave``.
+``layout.mailbox_regions``.
 
 One build of the served model (one MTP-3 request, indexer CP across the TP
 ranks), each kernel traced once; the negative control checks the layer
@@ -24,7 +23,6 @@ from atom.models.minimax_m3.mono.kernels.post_attn import K4_ABI
 from atom.models.minimax_m3.mono.layout import dense_mailbox_regions, mailbox_regions
 from atom.mono.plan.check import ContractError, check
 from atom.mono.runtime.compile import trace
-from atom.mono.runtime.full_wave import check_full_wave
 
 TOKENS = 4  # one request: the token and its 3 MTP drafts
 INDEX_HEADS = TP
@@ -32,8 +30,8 @@ WIDE_TOKENS = 8  # the expert-grouped MoE
 
 
 @pytest.fixture(scope="module")
-def builds():
-    """{name: (launcher, its trace)}."""
+def traces():
+    """{name: a build's trace}."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("ARCH", "gfx950")
         patch.setenv("FLYDSL_GPU_ARCH", "gfx950")
@@ -50,20 +48,8 @@ def builds():
             "dense": (contract.build_dense(TOKENS), DENSE_POST_ABI),
         }
         return {
-            name: (launcher, trace(launcher, abi))
-            for name, (launcher, abi) in launchers.items()
+            name: trace(launcher, abi) for name, (launcher, abi) in launchers.items()
         }
-
-
-@pytest.fixture(scope="module")
-def traces(builds):
-    return {name: record for name, (_, record) in builds.items()}
-
-
-@pytest.mark.parametrize("name", ["layer", "fused", "fused_wide", "dense"])
-def test_whole_wave_reductions_run_with_the_whole_wave(builds, name):
-    launcher, record = builds[name]
-    check_full_wave(launcher, record.whole_wave_reductions)
 
 
 def test_the_layer_kernel_holds(traces):

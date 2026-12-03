@@ -254,6 +254,10 @@ def write_step_meta(
     on the FP8 plane. ``walk_rows``: (first row, rows) the plans cover."""
     n = ring_rel.shape[0]
     walk_lo, walk_n = walk_rows
+    # a step's decisions (a request's split, the prefilter word) are the
+    # rows' the plan covers: ranks that split a row's columns all decide on
+    # every row alike
+    assert tp == 1 or (walk_lo, walk_n) == (0, n), (tp, walk_rows, n)
     assert key_meta.shape == (n, KMETA) and key_meta.is_contiguous()
     # a piece a row at most, and each needs a task of its own: else the width
     # search never ends

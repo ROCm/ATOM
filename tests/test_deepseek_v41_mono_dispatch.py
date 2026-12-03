@@ -348,7 +348,8 @@ class _DraftRunner:
     def __init__(self):
         self.rows = []
 
-    def backbone(self, anchor_ids, anchor_positions):
+    def backbone(self, anchor_ids, anchor_positions, scheduled_tokens_gpu):
+        assert scheduled_tokens_gpu is not None
         return "mono"
 
 
@@ -372,6 +373,9 @@ def test_the_draft_is_routed_by_its_request_count(
 ):
     # the target step before the draft pass (a prefill or a decode) is not read
     _context(monkeypatch, prefill=prefill)
+    monkeypatch.setattr(
+        dispatch, "pass_scheduled_tokens_gpu", lambda rows: torch.tensor([rows])
+    )
     draft = _Draft()
     draft.draft_kv_dtype = draft_dtype
     routed = routed and draft_dtype != "fp8"
@@ -384,6 +388,20 @@ def test_the_draft_is_routed_by_its_request_count(
     out = model.block_backbone(ids, ids, None)
     assert out == ("mono" if routed else "original")
     assert runner.rows == ([requests * 5] if routed else [])
+
+
+def test_the_draft_keeps_its_own_backbone_without_the_pass_row_count(monkeypatch):
+    # rows that are not the pass's own (``pass_scheduled_tokens_gpu`` None):
+    # the draft's own backbone, the runner never asked
+    _context(monkeypatch)
+    monkeypatch.setattr(dispatch, "pass_scheduled_tokens_gpu", lambda rows: None)
+    model = dispatch.MonoDraftModel(_Draft(), _DRAFT_PLAN)
+    model._mono = SimpleNamespace(
+        runner=_DraftRunner(), ready=Mock(side_effect=AssertionError("asked"))
+    )
+    ids = torch.zeros(2, dtype=torch.int64)
+    assert model.block_backbone(ids, ids, None) == "original"
+    assert not model._served
 
 
 @pytest.mark.parametrize("draft_dtype", ["auto", "fp8"])
@@ -437,6 +455,7 @@ def test_refused_deployment_is_not_wrapped(native, monkeypatch):
         "outputs": None,
         "temperatures": SimpleNamespace(gpu=None),
         "top_ps": SimpleNamespace(gpu=None),
+        "input_ids": SimpleNamespace(gpu=None),
     }
     builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
     # the deployment's plan, made once at install (``runner.target_plan``)

@@ -11,7 +11,7 @@ times the CTAs per CU HIP admits cover the grid). ``gate`` raises on any of thos
 ``compile_traced`` sets FlyDSL's arch (``ARCH`` / ``FLYDSL_GPU_ARCH``) to the
 program's ``target.mcpu`` while it compiles, so it needs no GPU (no launch, no
 admission query without one). The code object reading is the shared one
-(``atom.mono.runtime.isa``, ``atom.mono.runtime.compile``).
+(``atom.mono.runtime.code_objects``, ``atom.mono.runtime.compile``).
 """
 
 from atom.models.qwen38.mono.kernels.program import Program
@@ -19,8 +19,8 @@ from atom.models.qwen38.mono.kernels.target import device_arch
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import recording
 from atom.mono.runtime import compile as _main
+from atom.mono.runtime.code_objects import code_objects, compiled_artifact
 from atom.mono.runtime.compile import _note_uint
-from atom.mono.runtime.isa import code_objects
 from atom.process_env import scoped_env
 
 _RESOURCE_KEYS = {**_main._RESOURCE_KEYS, "agpr": b".agpr_count"}
@@ -56,22 +56,20 @@ def compile_traced(launcher, program: Program):
 
 
 def resources(launcher, arch: str | None = None) -> list[dict]:
-    """Per compiled binary held by ``launcher``: name-less resource counts, the executable bytes
-    (``code_bytes``) and the CTAs per CU HIP admits (``max_blocks_per_cu``; None without a GPU of
-    ``arch``, the binary's)."""
+    """Per code object of ``launcher``'s last compile (``code_objects.compiled_artifact``): name-less
+    resource counts, the executable bytes (``code_bytes``) and the CTAs per CU HIP admits
+    (``max_blocks_per_cu``; None without a GPU of ``arch``, the binary's)."""
+    artifact = compiled_artifact(launcher)
+    admitted = _admission(artifact, arch)
     out = []
-    for artifact in launcher._mem_cache.values():
-        admitted = _admission(artifact, arch)
-        for elf in code_objects(artifact._ir_text):
-            r = {
-                k: _note_uint(elf, key, optional=k in _OPTIONAL)
-                for k, key in _RESOURCE_KEYS.items()
-            }
-            r["max_blocks_per_cu"] = admitted
-            r["code_bytes"] = code_bytes(elf)
-            out.append(r)
-    if not out:
-        raise RuntimeError("no compiled binary to read")
+    for elf in code_objects(artifact._ir_text):
+        r = {
+            k: _note_uint(elf, key, optional=k in _OPTIONAL)
+            for k, key in _RESOURCE_KEYS.items()
+        }
+        r["max_blocks_per_cu"] = admitted
+        r["code_bytes"] = code_bytes(elf)
+        out.append(r)
     return out
 
 

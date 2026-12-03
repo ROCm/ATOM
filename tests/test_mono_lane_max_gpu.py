@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """``device.lane_max``'s whole-wave Float32 form on one GPU, bit for bit, with
-the whole wave active (the only way it runs: ``runtime.full_wave``): it equals
+the whole wave active (the only way it runs): it equals
 the xor butterfly it replaced (``ops.butterfly(.., fx.max)``) and the host's
 maximumf (a NaN anywhere is the result, -0 below +0). Inputs: random values,
 +-0, +-inf, NaNs, denormals; a NaN result is compared as NaN only (its payload

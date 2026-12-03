@@ -59,6 +59,7 @@ from atom.mono.plan.layout import PeerLayout, Writers, byte_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 O0 = NA  # the CTAs past AttnRes's: o_proj's first round, then the early GEMVs
 OTASKS = k2a.OTASKS  # 448
@@ -247,12 +248,8 @@ def stage_routes(c, bid):
     stamp(c["tl_on"], c["tls"], c["tid"], 10)
 
 
-_BUILDS: dict = {}
-
-
+@builds(K2Build, ABI)
 def build(key: K2Build):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     # past one token group (``TG``) the per-token stages run a group at a
     # time, so their LDS holds one group; the latent ug multiplies is the
@@ -584,7 +581,6 @@ def build(key: K2Build):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)
-    _BUILDS[key] = launch
     return launch
 
 

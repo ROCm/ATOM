@@ -4,6 +4,7 @@
 """The peer buffer: every region one rank's kernels store into another's, laid
 out once for the kernels, the runner's allocation and the debug report."""
 
+import itertools
 from dataclasses import dataclass
 from enum import Enum
 
@@ -19,7 +20,7 @@ from atom.models.deepseek_v41.mono.kernels.dims import (
 )
 from atom.mono.device.ops import ld_i32, uniform
 from atom.mono.plan.execution import BLOCKS
-from atom.mono.plan.layout import PeerLayout
+from atom.mono.plan.layout import STATIC_TAG_BITS, PeerLayout
 from atom.mono.runtime.step_begin import ZERO_ALIGN
 
 SLICE_COLS = 32  # ``attn_pre.COLS``
@@ -245,14 +246,59 @@ def step_epoch(sym):
     return uniform(ld_i32(sym + EPOCH_AT, 0))
 
 
-# the launches' mailbox tags: a layer's K1 its layer id, its K2a and K2b past
-# every layer's K1 and K2a; the draft head's past every layer's K1 / K2a /
-# K2b, also its rows' columns a ``collapse_out`` K2 pushes into CG
+# the launches' mailbox tags (a ``Mailbox``'s tag argument, its static tag one
+# past it): a layer's K1 (and its Engram gate) its layer id, its K2a and K2b
+# past every layer's K1 and K2a; the draft head's past every layer's K1 / K2a
+# / K2b, also its rows' columns a ``collapse_out`` K2 pushes into CG; the
+# column gathers' (``col_gather``) its step's call past the head's; the draft
+# context write's (``draft_ctx``); TAPG's pairs, every tap layer's (each its
+# own plane). A tag tells apart the hand-offs of one region only
+# (``region_tags``)
 POST_TAG0 = 64
 MOE_TAG0 = 128
 HEAD_TAG = 192
-# TAPG's pairs, every tap layer's (each its own plane): past every other tag
+GATHER_TAG = 200
+CTX_TAG = 240
 TAP_TAG = 250
+
+
+def region_tags(layers: int, gather_calls: int) -> dict:
+    """Each region's tags (the launches handing off through it -> their tag
+    arguments) in a step of ``layers`` layer ids and ``gather_calls`` column
+    gather calls: the layers' launches' regions (scratch and step regions),
+    CG (the gathers and the draft head's columns), CX, TAPG."""
+    return {
+        "layers": {
+            "k1": range(layers),
+            "k2a": range(POST_TAG0, POST_TAG0 + layers),
+            "k2b": range(MOE_TAG0, MOE_TAG0 + layers),
+            "head": range(HEAD_TAG, HEAD_TAG + 1),
+        },
+        "cg": {
+            "head": range(HEAD_TAG, HEAD_TAG + 1),
+            "gather": range(GATHER_TAG, GATHER_TAG + gather_calls),
+        },
+        "cx": {"ctx": range(CTX_TAG - 1, CTX_TAG)},
+        "tapg": {"taps": range(TAP_TAG - 1, TAP_TAG)},
+    }
+
+
+def tag_space_refusal(layers: int, gather_calls: int) -> str | None:
+    """Why a step of ``layers`` layer ids and ``gather_calls`` column gathers
+    does not fit the static tags, None where it does: every region's tags
+    (``region_tags``) within ``STATIC_TAG_BITS`` (past them the step's
+    epoch), apart within the region. The epoch-tagged launches' tags are
+    traced, past the ``Mailbox``'s own check."""
+    top = (1 << STATIC_TAG_BITS) - 1
+    for region, launches in region_tags(layers, gather_calls).items():
+        spans = sorted(launches.items(), key=lambda kv: kv[1].start)
+        for name, tags in spans:
+            if tags.start < 0 or tags.stop > top:
+                return f"{region}: {name}'s tags {tags} past {STATIC_TAG_BITS} bits"
+        for (a, ta), (b, tb) in itertools.pairwise(spans):
+            if ta.stop > tb.start:
+                return f"{region}: {a}'s tags meet {b}'s"
+    return None
 
 
 def peer_bytes(pk: PeerKey) -> int:
@@ -269,7 +315,7 @@ def plain_layout(tokens: int, selecting: int, tp: int) -> dict[str, tuple[int, i
     [TOPK_BLOCKS]. Each row's are written whole by the K2a that selects it
     (``index_score._st_out``), before the step reads them. IXSEL: a split
     row's (value bits, column) answers, [token][source rank][TOPK][2]
-    (``index_score._put_answer``), read past their IXRDY flags."""
+    (``index_score._put_place``), read past their IXRDY flags."""
     out, off = {}, 0
     for name, words in (
         ("irow", selecting * tokens * ip.TOPK),

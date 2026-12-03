@@ -37,7 +37,11 @@ from atom.models.minimax_m3.mono.config import (
     N_ROUTED,
     O_K,
 )
-from atom.models.minimax_m3.mono.kernels.post_attn import K4_ABI, build_post_attn_kernel
+from atom.models.minimax_m3.mono.kernels.post_attn import (
+    K4_ABI,
+    K4Build,
+    build_post_attn_kernel,
+)
 from atom.models.minimax_m3.mono.layout import (
     AG_RS_FROM,
     SCRATCH_BYTES,
@@ -135,9 +139,12 @@ def _run(tokens, real=None):
     peers = torch.tensor([sym.data_ptr()], dtype=torch.int64, device=dev)
     k1 = torch.zeros(12, dtype=torch.int64, device=dev)
     ids = torch.arange(tokens, dtype=torch.int32, device=dev)
-    launch = build_post_attn_kernel(
-        1, 0.088, 1e-6, 1.0, 1.0, 7.0, 1, 1, tokens, attn_mxfp8=True,
-    )  # fmt: skip
+    launch = build_post_attn_kernel(K4Build(
+        npes=1, tokens=tokens, init_blocks=1, local_blocks=1, index_heads=1,
+        index_own=0, timeline=False, index_topk=True, fuse_k1=False,
+        sm_scale=0.088, eps=1e-6, route_scale=1.0, shared_weight=1.0,
+        swiglu_limit=7.0, debug=False, attn_mxfp8=True,
+    ))  # fmt: skip
     p = lambda t: t.data_ptr()
     args = K4_ABI.pack(
         {

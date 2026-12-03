@@ -169,6 +169,8 @@ from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.shard import own_count
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = k1.HIDDEN
 # a pick tile is a token tile's MFMA N: ``gather_x8r`` fills one from the other
@@ -554,7 +556,6 @@ def stage_route(c, t):
     route_scores(c, t)
     gpu.barrier()
     # a scalar branch: the rounds' whole-wave max needs wave 0 whole
-    # (``runtime.full_wave``)
     if uniform(wave) == 0:
         ept = experts // 64
         # a lane's keys sorted with their experts only: each winner's
@@ -3186,6 +3187,7 @@ def moe_args(*values) -> dict:
     return dict(zip(names, values))
 
 
+@builds(MoeBuild, ABI)
 def build_moe(key: MoeBuild):
     s = key.tokens
     timeline = key.timeline
@@ -3201,9 +3203,10 @@ def build_moe(key: MoeBuild):
     class Stamps:
         tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
 
-    assert (
-        lds_bytes(Stamps) + lds_bytes(Smem) <= LDS_BYTES
-    ), f"K2b's LDS outgrows a CU's at {rs}"
+    if lds_bytes(Stamps) + lds_bytes(Smem) > LDS_BYTES:
+        # the routing of these experts over these rows: its width takes the
+        # original path
+        raise MonoUnsupported(f"K2b's LDS outgrows a CU's at {rs}")
 
     name = kernel_symbol("v41_moe", s=s, e=rs.experts, k=rs.topk, tl=int(timeline))
 

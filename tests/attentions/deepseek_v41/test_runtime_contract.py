@@ -17,6 +17,8 @@ from atom.models.deepseek_v41.config import (
     validate_runtime_config,
     validate_tbo_parallelism,
 )
+from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
+from atom.mono.runtime import deployment
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
 
@@ -100,9 +102,6 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
 
 
 def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
-    from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
-    from atom.mono.runtime import deployment
-
     monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
     monkeypatch.setattr(deployment, "is_vllm", lambda: False)
     monkeypatch.setattr(deployment, "is_sglang", lambda: False)

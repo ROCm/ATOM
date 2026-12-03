@@ -48,6 +48,7 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 )
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, KV_DIM
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    CTX_TAG,
     TAP_PLANES,
     TAP_TAG,
     PeerKey,
@@ -79,7 +80,9 @@ from atom.mono.plan.arith import pick
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
+from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -93,8 +96,6 @@ SETS = WAVES  # row groups a GEMV task: a wave each
 ROPE = 64
 HALF = ROPE // 2
 WKV_SLICE_STEPS = 2  # wkv: 40 K steps in 20 slices, 12 x 20 tasks
-# the launch's mailbox tag: past every layer's and the column gathers'
-CTX_TAG = 240
 
 ABI = KernelAbi(
     (
@@ -196,7 +197,8 @@ class DraftCtxBuild:
 
 
 def scratch_layout(rows: int, tp: int) -> dict[str, tuple[int, int]]:
-    """The launch's flags (device scope, zeroed at the step's begin): PF a
+    """The launch's flags (device scope, tagged with the target step's
+    epoch, zeroed where it wraps): PF a
     projection task's, HF a row's normed MXFP8 row, WF a wkv task's."""
     p = DraftCtxBuild(rows, tp, 0.0, 0.0)
     return pair_layout([("pf", p.proj_tasks), ("hf", rows), ("wf", p.wkv_tasks)])
@@ -313,6 +315,7 @@ def quant_taps(c, b, n, q):
 @traced
 def proj(c, task):
     """Projection task ``task``: 8 row groups x K slice, every block."""
+    enter_stage("dc.proj")
     p, a, lane, wave = c["key"], c["args"], c["lane"], c["wave"]
     j, q = task // p.slices, task % p.slices
     k = p.slice_steps * KSTEP
@@ -338,6 +341,7 @@ def proj(c, task):
 def reduce(c, task):
     """Block b x 128 columns: the slices' partials summed in slice order,
     rounded to bf16, pushed to every group rank's CX."""
+    enter_stage("dc.reduce")
     p, tid, lane = c["key"], c["tid"], c["lane"]
     per = p.cols // 128
     b, j = task // per, task % per
@@ -361,6 +365,7 @@ def reduce(c, task):
 @traced
 def mnorm(c, t):
     """Row t: main_norm -> bf16 -> MXFP8 into H8 / H8S, then HF."""
+    enter_stage("dc.mnorm")
     p, a, tid, lane, wave = c["key"], c["args"], c["tid"], c["lane"], c["wave"]
     tt = fx.min(tid, fx.Int32(HIDDEN // 16 - 1))
     mine = tid < HIDDEN // 16
@@ -438,6 +443,7 @@ def load_h8(c, b, n, q):
 @traced
 def wkv(c, task):
     """wkv task ``task``: 8 row groups of the 1536 x K slice, every block."""
+    enter_stage("dc.wkv")
     p, a, lane, wave = c["key"], c["args"], c["lane"], c["wave"]
     j, q = task // p.wkv_slices, task % p.wkv_slices
     k = WKV_SLICE_STEPS * KSTEP
@@ -465,6 +471,7 @@ def wkv(c, task):
 @traced
 def kvrow(c, t):
     """Row t, a wave a stage: the stage's KV row into its fp8 window."""
+    enter_stage("dc.kvrow")
     p, a, lane, s = c["key"], c["args"], c["lane"], c["wave"]
     if s < STAGES:
         cols = 8 * lane
@@ -528,6 +535,7 @@ def kvrow(c, t):
                 )
 
 
+@builds(DraftCtxBuild, ABI)
 def build_draft_ctx(key: DraftCtxBuild):
     keyed = key_tuple(key, SOURCES)
     regions = {r: off for r, (off, _) in scratch_layout(key.rows, key.tp).items()}

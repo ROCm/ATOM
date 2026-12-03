@@ -353,6 +353,7 @@ def _rank_list(c, r, cr):
         entry = _poll_entry(c, c["cand"], slot, fx.Int32(0), n)
     else:
         entry = _merge_tree(c, n, c["cand"], slot)
+    fan = [dst.read_base() for dst in c["candx_fan"]]
     if c["wave"] == 0:
         lane = c["lane"]
         live = lane < n
@@ -376,7 +377,7 @@ def _rank_list(c, r, cr):
         bound = (count > K).select(fx.max(bound, kth), bound)
         head = [m, s.bitcast(fx.Int32), bound, fx.min(count, fx.Int32(K))]
         at = (c["rank"] * p.max_rows + r) * REC
-        for dst in c["candx_fan"]:
+        for dst in fan:
             _put_list(c, dst, at, entry, head)
 
 

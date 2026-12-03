@@ -36,7 +36,7 @@ from atom.models.deepseek_v41.mono.runner import V41MonoDecodeRunner, target_pla
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
-from atom.utils.forward_context import get_forward_context
+from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 logger = logging.getLogger("atom")
 
@@ -98,7 +98,7 @@ class MonoDecodeModel(nn.Module):
         drafter,
         plan,
         outputs,
-        sampling,
+        verify_inputs,
         draft_context: bool = True,
     ) -> None:
         super().__init__()
@@ -107,13 +107,13 @@ class MonoDecodeModel(nn.Module):
         # the deployment's plan (``target_plan``): the steps routed
         # (``step_supported``) and the runner's builds
         self._plan = plan
-        # created on its first eligible step (``LazyRunner``); ``sampling``
-        # None and ``draft_context`` False: an owner that neither verifies
-        # through the mono LM head nor writes the draft's context through
-        # ``write_context`` (``V41MonoDecodeRunner``)
+        # created on its first eligible step (``LazyRunner``);
+        # ``verify_inputs`` None and ``draft_context`` False: an owner that
+        # neither verifies through the mono LM head nor writes the draft's
+        # context through ``write_context`` (``V41MonoDecodeRunner``)
         self._mono = LazyRunner(
             lambda: V41MonoDecodeRunner(
-                model, drafter, plan, outputs, sampling, draft_context
+                model, drafter, plan, outputs, verify_inputs, draft_context
             ),
             "V4.1 mono decode",
         )
@@ -197,14 +197,18 @@ class MonoDraftModel(nn.Module):
     def block_backbone(self, input_ids, positions, num_draft):
         width = self.model.block_size if num_draft is None else num_draft
         requests = input_ids.numel()
-        self._served = (
+        rows = requests * width
+        fits = (
             self.model.draft_kv_dtype != "fp8"
             and 0 < requests <= self._max_requests
             and width == self.model.block_size
-            and self._mono.ready(requests * width)
         )
+        # the pass's count of its scheduled rows, which the draft's step meta
+        # reads; none where the rows are not the pass's whole own
+        scheduled = pass_scheduled_tokens_gpu(rows) if fits else None
+        self._served = scheduled is not None and self._mono.ready(rows)
         if self._served:
-            return self._mono.runner.backbone(input_ids, positions)
+            return self._mono.runner.backbone(input_ids, positions, scheduled)
         return self.model.block_backbone(input_ids, positions, num_draft)
 
     def head_and_sample(self, out, anchor_ids, num_draft, *, greedy=False):
@@ -287,15 +291,16 @@ def install_mono_decode(
         return model
     if draft is not None:
         draft = drafter.model = MonoDraftModel(draft, drafted)
-    # the forward's output buffer and the step's staged sampling (one slot:
-    # mono refuses pipeline parallel, whose forward_vars ring would swap them)
+    # the forward's output buffer and the step's staged sampling and input ids
+    # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
+    # swap them)
     staged = metadata_builder.model_runner.forward_vars
     decoder = MonoDecodeModel(
         model,
         drafter,
         plan,
         staged["outputs"],
-        (staged["temperatures"].gpu, staged["top_ps"].gpu),
+        (staged["temperatures"].gpu, staged["top_ps"].gpu, staged["input_ids"].gpu),
     )
     if draft is not None:
         draft.context_writer = decoder.write_context

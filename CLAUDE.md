@@ -106,17 +106,34 @@ Key entry points:
   (`mailboxes.StepMailboxes.begin_step` -> `step_begin`; with an epoch word,
   V4.1's: the step's epoch written into the peer buffer and carried in every
   mailbox tag, the buffers zeroed only where it wraps, the untagged counters
-  every step, `StepPlan.every_step_clear`), per-width builds (`widths`), the routing wrapper's
+  every step, `StepPlan.every_step_clear`), a build key's one builder and
+  argument list (`kernels`: each kernel module declares `@builds(XxxBuild, ABI)`
+  on its builder; `launcher(key)` built once a key, `abi(key)`; an unregistered
+  key type is an error), a runner's kernels a step (`step_kernels.StepKernels`:
+  the model plan's `kernels(step)` -> the build keys, each built, compiled and
+  gated on every rank on the step's first `prepare`, then a read-only
+  `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
+  anything but `MonoUnsupported` raises on every rank), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code
-  objects and instructions read whole or not at all (`isa`: the one
-  disassembly reader the scratch, whole-wave and qwen38 hazard checks
-  share), the build-time proof that every whole-wave `lane_max` the trace
-  called is in the code and runs on a full exec mask (`full_wave`, run by
-  the V4.1 / M3 contracts and every runner's build gate:
-  `full_wave.compile_checked` in `widths`, GLM-5.2's op, the mono LM
-  head, qwen38's `MonoKernel`), check-mode
+  objects (`code_objects`, the one runtime module that reads them through
+  FlyDSL: the ELF objects of a launcher's last compile, read for their
+  metadata -- names, resources, scratch -- and the gate's verdict on them;
+  `COMPILED_CODE`, the `CompiledCode` every runner hands its `StepKernels`;
+  `compile` and `build_gate` read ELF bytes alone and import without FlyDSL;
+  no disassembly in `atom/mono/`, the hi programs keep their own,
+  `deepseek_v41/mono/hi/runtime/kernel.py`), and the mono build gate every
+  step's build passes before it runs (`build_gate.elf_refusal`, on the
+  metadata of that one compile's code objects: no scratch, a private segment
+  counting only with VGPRs spilled, `compile.scratch_bytes`; the fixed
+  launches with a handful of VGPRs -- `step_begin`, the DSA indexer's
+  `local_step`, the NUMA probe -- are not gated, nothing in them can spill; a
+  build key's verdict `code_objects.gate_refusal(key)`, taken by
+  `StepKernels`, which also gates the mono LM head as a drafted model's
+  verify head and V4.1's launches beside the layers: a kernel refused on any
+  rank sends its whole step to the original path, nothing rebuilt or left
+  out; `code_objects.compile_gated` in GLM-5.2's op), check-mode
   comparison (`compare`), the dual-copy scratch's calibration (`numa`: which
   copy, one per I/O die, each XCD reads; hi's `dual` runs it on its own
   probe); `plan/`: the execution model and task placement, build
@@ -135,7 +152,8 @@ Key entry points:
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
   pointer loads and stores beside `ops`' buffer loads (`pointers`) and wave / math
   primitives), a model's
-  kernels in `atom/models/<model>/mono/kernels/` (MiniMax-M3; DeepSeek-V4.1 and
+  kernels in `atom/models/<model>/mono/kernels/` and every build key a
+  deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
   `models.registry.mono_decode_installers`; V4.1's per-step cell decisions live in
   `deepseek_v41/mono/{index,attention,moe}_plan.py`, each called by both the
@@ -143,7 +161,14 @@ Key entry points:
   build key a runner deploys in `build_plan.py` (`StepPlan`, made from the
   loaded model or from the HF config, so a harness builds the runner's keys;
   the runner's once at install, `runner.target_plan` / `draft_runner.draft_plan`,
-  the routing wrapper's row bound its `max_rows`); K1 and
+  the routing wrapper's row bound its `max_rows`; a step's every build
+  `StepPlan.kernels`, the launches beside the layers among them from the
+  config and the deployment (`lm_head_keys` at the verify widths of
+  `Deploy.num_speculative_tokens`, `engram_eps`, `draft_ctx_eps`,
+  `draft_head_keys`), a runner keeping each only where every rank binds it
+  to the loaded modules alike; the draft's last stage collapses out only
+  where its draft head build lands it, `StepPlan.collapse_out`; the forward
+  launches each by its key method); K1 and
   K2 of a layer in one launch (`kernels/layer.py`), a column-sharded residual's
   gather (`kernels/col_gather.py`, keyed by `StepPlan.col_gathers`; the
   DSpark draft's residual sharded too at the TP sizes of
@@ -182,9 +207,11 @@ Key entry points:
   a plain decode or a uniform speculative verify of at most 64 rows (16-row
   token groups past 16), with or without ReplaySSM. The MLA layers keep
   their original paged attention but also run K2; an MLA layer that cannot bind
-  K2 stays on the production path alone. Which steps it serves and how a served step is
-  keyed live in `kimi_k3/mono/plan.py`, apart from `runner.py` so the CPU test
-  gate can reach them without AITER or FlyDSL. Its DSA layers' indexer (plain
+  K2 stays on the production path alone. Which steps it serves lives in
+  `kimi_k3/mono/plan.py`, apart from `runner.py` so the CPU test gate can
+  reach it without AITER or FlyDSL; a served step's builds (a step its
+  (rows, query length)) in `kimi_k3/mono/build_plan.py` (`K3Plan`, from the
+  constants the runner binds). Its DSA layers' indexer (plain
   decode or verify) runs the shared `atom/mono/dsa_indexer/` launch: under DCP over
   each rank's own keys, without DCP over the replicated cache (a request's rows
   owned by one rank, a long request's keys split over the ranks) (`wq_b`

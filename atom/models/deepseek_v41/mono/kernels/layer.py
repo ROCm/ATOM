@@ -112,6 +112,7 @@ from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -276,6 +277,7 @@ def scratch_bytes(key: LayerBuild) -> int:
     return max(o + n for layout in scratch_layouts(key) for o, n in layout.values())
 
 
+@builds(LayerBuild, ABI)
 def build_layer(key: LayerBuild):
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline

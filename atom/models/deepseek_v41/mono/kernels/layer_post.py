@@ -107,6 +107,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.shard import own_count
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 HIDDEN = k2a.HIDDEN
@@ -155,8 +156,6 @@ class LayerPostBuild:
     attn_sel: bool = True
     # a request's rows one block each row sees whole (``AttnPostBuild.block_rows``)
     block_rows: int = 0
-    # ``AttnPostBuild.staged_answer``
-    staged_answer: bool = False
     # ``AttnPostBuild.attn_mla_rowgroup``: the attention core ``sparse_mla_rowgroup``'s unit,
     # a stage of this launch
     attn_mla_rowgroup: bool = False
@@ -223,7 +222,6 @@ class LayerPostBuild:
             numa=self.numa,
             attn_sel=self.attn_sel,
             block_rows=self.block_rows,
-            staged_answer=self.staged_answer,
             attn_mla_rowgroup=self.attn_mla_rowgroup,
         )
         moe_diag = self.diag_off - moe_base(key_a) if self.diag_off >= 0 else -1
@@ -492,6 +490,7 @@ def collapse_push(co, idx, t, col, word, got):
             co["mb"].put_words(dst, at + 2, [out[2], out[3]])
 
 
+@builds(LayerPostBuild, ABI)
 def build_layer_post(key: LayerPostBuild):
     s, sm = key.tokens, key.moe_tokens
     timeline = key.timeline
@@ -515,8 +514,6 @@ def build_layer_post(key: LayerPostBuild):
         marks["ep"] = key.ep
     if key.moe_tp > 1:
         marks["mtp"] = key.moe_tp
-    if key.staged_answer:
-        marks["sa"] = 1
     if key.experts_mega:
         marks["mg"] = 1
     if key.attn_mla_rowgroup:

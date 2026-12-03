@@ -72,6 +72,7 @@ from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -418,6 +419,7 @@ def gates(c):
         gate(c, c["t"])
 
 
+@builds(EngramBuild, ABI)
 def build_engram(key: EngramBuild):
     keyed = key_tuple(key, SOURCES)
     peer = peer_layout(key.peer)

@@ -43,7 +43,7 @@ BUILDS = {
         k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
         {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "tp": 2,
          "timeline": True, "diag_off": DIAG, "tok_par": True, "kv_fp8": True,
-         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5, "staged_answer": True,
+         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5,
          "attn_mla_rowgroup": True},
     ),
     "k2b": (
@@ -59,7 +59,7 @@ BUILDS = {
          "topk": 3, "tp": 2, "timeline": True, "diag_off": DIAG, "ug_groups": 1,
          "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
-         "block_rows": 5, "staged_answer": True,
+         "block_rows": 5,
          "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True},
     ),
     "cg": (
@@ -161,12 +161,6 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
         base = dataclasses.replace(
             base, from_state=True, hidden=HIDDEN, gather_cols=True
         )
-    if name == "staged_answer":
-        # code only where the FULL layers' long rows split over the ranks
-        base = dataclasses.replace(
-            base, index_fp4=True, index_mfma=True, index_bound_max=65536, tp=4
-        )
-        assert base.index_split
     if name == "experts_mega":
         # MegaMoE is expert parallel (``LayerPostBuild.experts_mega``)
         base = dataclasses.replace(base, ep=8)

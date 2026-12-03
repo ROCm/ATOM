@@ -81,6 +81,10 @@ from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.compile import compile_kernels
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.kernels import builds
 
 # Expose the shared CPU planner's row limits and grid admission to callers.
 MAX_TOKENS = build_plan.MAX_TOKENS
@@ -571,12 +575,8 @@ def stage_q_head(c, qr, qr_ld, w_qb):
         publish(c["put"], c["qq"], flag_task, fx.Int32(1), tid < count)
 
 
-_BUILDS: dict = {}
-
-
+@builds(IxBuild, ABI)
 def build(key: IxBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, sh = key.tokens, key.shape
     score_blocks = key.score_blocks
     split_q, radix = key.split_q, key.radix
@@ -585,8 +585,6 @@ def build(key: IxBuild):
     why = unsupported(sh) or unfit(key)
     assert not why, why
     if score_blocks > BLOCKS and not dual_score_device():
-        from atom.mono.runtime.consensus import MonoUnsupported
-
         raise MonoUnsupported(
             "512 indexer CTAs require an unmasked 256-CU gfx950 device"
         )
@@ -992,14 +990,10 @@ def build(key: IxBuild):
 
     ABI.check(indexer, launch)
     if score_blocks > BLOCKS:
-        from atom.mono.runtime.compile import compile_kernels, launcher_resources
-        from atom.mono.runtime.consensus import MonoUnsupported
-
         compile_kernels([(launch, ABI)])
         resources = launcher_resources(launch)
         if not dual_score_resources_fit(resources):
             raise MonoUnsupported(f"512 indexer CTAs cannot all reside: {resources}")
-    _BUILDS[key] = launch
     return launch
 
 

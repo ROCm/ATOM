@@ -77,6 +77,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = 7168
 NA = 56  # attn CTAs
@@ -275,8 +276,7 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``), or
-    # a build that spilled with two (``runner._lean_width``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
@@ -1623,12 +1623,8 @@ def kda_tasks(c, on, tls):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
+@builds(KdaPreBuild, ABI)
 def build(key: KdaPreBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s, L = key.tokens, key.qlen
     ns = key.nblocks + 1
     lay = scratch_layout(key)
@@ -1948,5 +1944,4 @@ def build(key: KdaPreBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(kda_pre, launch)
-    _BUILDS[key] = launch
     return launch

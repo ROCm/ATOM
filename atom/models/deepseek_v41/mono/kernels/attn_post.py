@@ -112,7 +112,6 @@ from atom.models.deepseek_v41.mono.kernels.index_score import (
     PER_THREAD as SEL_PER_THREAD,
 )
 from atom.models.deepseek_v41.mono.kernels.index_score import (
-    SEL_BITS_WORDS,
     SEL_RADIX_WORDS,
     run_indexer,
 )
@@ -174,6 +173,7 @@ from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.shard import Tiles, own_count
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 HEAD_DIM, ROPE = k1.HEAD_DIM, k1.ROPE
 HIDDEN = k1.HIDDEN
@@ -285,11 +285,6 @@ class AttnPostBuild:
             return 0
         return self.tokens // self.tp if self.tok_par else self.tokens
 
-    # a split row's answer staged in LDS and put after its select
-    # (``index_score._put_answer``): the leaner build ``runner._lean_rows``
-    # takes where putting it from the select spills; False: put as selected
-    staged_answer: bool = False
-
     @property
     def index_split(self) -> bool:
         """The FULL layers' long rows split over the TP ranks
@@ -310,10 +305,15 @@ class AttnPostBuild:
         on a step that prefilters (``index_plan.prefilter_step``, in the
         step's plan), else every row the whole-row tree's: the FP4 plane's
         scorer writes its block keys on such a step. DP attention's builds
-        (TP 1): a TP build's rows split over the ranks or selected by their
-        owner keep the whole-row tree."""
+        (TP 1), whose step plan covers every row a rank selects (the word is
+        one step's choice over them, ``step_meta.write_step_meta``): a TP
+        build's rows split over the ranks or selected by their owner keep the
+        whole-row tree."""
         return (
-            self.index_fp4 and self.tp == 1 and self.index_bound_max > ip.PREFILTER_COLS
+            self.index_fp4
+            and self.tp == 1
+            and not self.tok_par
+            and self.index_bound_max > ip.PREFILTER_COLS
         )
 
 
@@ -1203,10 +1203,8 @@ def attn_post_smem(s, bound_max, d, kv_fp8=False, attn_mla_rowgroup=False) -> di
             "sk": fx.Array[fx.Int32, SEL_KEYS if bound_max else 1, 16],
             "sh": fx.Array[fx.Int32, SEL_HIST, 16],
             "sb": fx.Array[fx.Int32, SEL_BUF, 16],
-            # the radix select (``index_score._select_sel``) and the
-            # winners' bits by place
+            # the radix select (``index_score._select_sel``)
             "sx": fx.Array[fx.Int32, SEL_RADIX_WORDS if bound_max else 1, 16],
-            "sbits": fx.Array[fx.Int32, SEL_BITS_WORDS if bound_max else 1, 16],
         },
         # the merge's values, p, statistics and output (``attention``)
         "attn": {
@@ -1266,7 +1264,7 @@ def attn_post_context(
         "sym": sym, "peer": peer, "fold": True, "index": False, "aux": False, "tap_plane": -1, "ffn": True,
         "normed_out": False, "normed_gather": False,
         "index_fp4": key.index_fp4, "index_mfma": key.index_mfma,
-        "index_split": key.index_split, "staged_answer": key.staged_answer,
+        "index_split": key.index_split,
         "index_prefilter": key.index_prefilter,
         "tok_par": key.tok_par, "kv_fp8": key.kv_fp8,
         "attn_mla_rowgroup": key.attn_mla_rowgroup, "key": key,
@@ -1288,7 +1286,7 @@ def attn_post_context(
         c["irdy"] = preg(sym, c["peer"], "irdy")
     c["sel_lds"] = {
         "keys": se.sk.ptr, "hist": se.sh.ptr, "buf": se.sb.ptr,
-        "hi": se.sx.ptr, "bits": se.sbits.ptr,
+        "hi": se.sx.ptr,
     }  # fmt: skip
     return c
 
@@ -1552,6 +1550,7 @@ def run_gates(c, key, bid, base=None):
             publish(co["put"], co["fgdone"], t, 1, co["tid"] == 0)
 
 
+@builds(AttnPostBuild, ABI)
 def build_attn_post(key: AttnPostBuild):
     s = key.tokens
     timeline = key.timeline

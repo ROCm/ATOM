@@ -6,9 +6,9 @@
 import torch
 
 from atom.distributed.group_agreement import group_agree
+from atom.mono.runtime.code_objects import launcher_code_objects
 from atom.mono.runtime.compile import _SYMBOL_KEY
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.mono.runtime.isa import launcher_code_objects
 from atom.mono.runtime.uncached import DeviceBytes, alloc_uncached, ipc_heap
 
 

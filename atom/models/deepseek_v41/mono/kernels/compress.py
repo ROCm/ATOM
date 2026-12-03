@@ -75,6 +75,7 @@ from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -677,6 +678,7 @@ def plan_rows(c):
         ring_row(c, i - n)
 
 
+@builds(CompressBuild, ABI)
 def build_compress(key: CompressBuild):
     keyed = key_tuple(key, SOURCES)
     regions = {r: off for r, (off, _) in scratch_layout(key.rows).items()}
@@ -722,7 +724,7 @@ def build_compress(key: CompressBuild):
             "r_x": rsrc(x, key.rows * HIDDEN * 2),
             "r_parts": rsrc(parts, parts_bytes(key.rows)),
             # no epoch: this launch's scratch is zeroed every step (it has no
-            # peer buffer to read the epoch from; ``StepPlan.every_step``)
+            # peer buffer to read the epoch from; ``StepPlan.every_step_clear``)
             "mb": Mailbox(layer),
             "cpf": sreg(scratch, regions["cpf"], "cpf"),
             "css": sreg(scratch, regions["css"], "css"),

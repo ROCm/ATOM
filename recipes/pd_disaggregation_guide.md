@@ -382,9 +382,9 @@ that otherwise dominate prefill.
 ### Mechanism
 
 `ATOM_NUMA_BIND` runs at the top of `AsyncIOProc.__init__` — before any large
-allocation or native (mooncake) thread spawn — calling `sched_setaffinity` +
-libnuma `numa_set_preferred`. Child threads inherit the mask and Linux
-first-touch lands memory on the local node. See `atom/utils/numa_utils.py` and
+allocation or native (mooncake) thread spawn — calling `sched_setaffinity` on
+every thread of the worker + libnuma `numa_set_preferred`. Later threads
+inherit the mask and Linux first-touch lands memory on the local node. See `atom/utils/numa_utils.py` and
 `atom/model_engine/async_proc.py`. This replaces hand-rolled `taskset` / the old
 NUMA-blind `ATOM_CPU_AFFINITY` linear slice.
 
@@ -393,22 +393,28 @@ NUMA-blind `ATOM_CPU_AFFINITY` linear slice.
 | Variable | Default | Meaning |
 |---|---|---|
 | `ATOM_NUMA_BIND` | `1` (on) | Master switch; `=0` disables binding |
-| `ATOM_NUMA_NODE` | empty (auto) | Explicit node id(s); empty = auto-detect (amdsmi → sysfs) |
-| `ATOM_AUTO_NUMA_BIND` | `1` | Auto-detect toggle (rarely changed) |
-| `ATOM_CRASH_ON_NUMA_BIND_FAILURE` | `0` | Raise instead of warn on bind failure |
+| `ATOM_NUMA_NODE` | empty (auto) | Explicit node id(s) by local GPU index; empty = the node of the GPU's PCI address (sysfs) |
+
+A failed bind warns and leaves the worker unbound.
 
 ### Check the topology first
 
 ```bash
-# GPU -> NUMA node (amdsmi if present, else sysfs)
-for d in /sys/class/drm/card*/device; do
-  [ -e "$d/numa_node" ] && echo "$(basename $(realpath $d)) node=$(cat $d/numa_node)"
-done | sort
+# HIP GPU index (under this shell's HIP_VISIBLE_DEVICES) -> PCI address -> NUMA node
+python -c "
+from atom.utils.numa_utils import pci_numa_node
+from atom.utils.pci_topology import gpu_pci_bdf
+import torch
+for i in range(torch.cuda.device_count()):
+    print(i, gpu_pci_bdf(i), 'node', pci_numa_node(gpu_pci_bdf(i)))"
 # cpus per node
 for n in /sys/devices/system/node/node*/cpulist; do echo "$n: $(cat $n)"; done
 ```
 
-Example (2-socket, 8-GPU box): physical GPU 0–3 → node 0, 4–7 → node 1.
+HIP numbers GPUs in KFD order, not in PCI order (`rocm-smi`, `/sys/class/drm`),
+so read the node by HIP index as above, not from a PCI-sorted card list.
+Example (an 8-GPU MI355X box): HIP 0–3 are buses 0x75, 0x05, 0x65, 0x15, all on
+node 0; HIP 4–7 are 0xF5, 0x85, 0xE5, 0x95, all on node 1.
 
 ### Per-process configuration
 
@@ -515,18 +521,16 @@ atomesh launch \
 
 ### Indexing rule (important under HIP_VISIBLE_DEVICES masking)
 
-- **auto** (no `ATOM_NUMA_NODE`): resolves through `_physical_index()`, mapping
-  the process-local rank back to the real physical GPU via `HIP_VISIBLE_DEVICES`
-  before querying its node. Masking is handled correctly — **prefer auto when
-  amdsmi is available; it is portable and zero-config.**
-- **explicit** `ATOM_NUMA_NODE`: does **not** go through `_physical_index`; it is
-  indexed by **process-local rank** (`0..tp-1`). Write the node(s) of the GPUs
-  visible to *this* process, in local-rank order. A single value applies to all
+- **auto** (no `ATOM_NUMA_NODE`): the node sysfs gives the PCI address HIP
+  itself reports for the worker's device (`atom.utils.pci_topology.gpu_pci_bdf`
+  -> `/sys/bus/pci/devices/<BDF>/numa_node`). No ordinal is translated, so any
+  `HIP_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` mask is handled. **Prefer
+  auto: it is portable and zero-config.** A GPU sysfs reports no node for
+  (`-1`) is left unbound.
+- **explicit** `ATOM_NUMA_NODE`: indexed by the **process-local GPU index**
+  (`0..tp-1`, HIP's numbering under the masks). Write the node(s) of the GPUs
+  visible to *this* process, in that order. A single value applies to all
   ranks — convenient when a process's GPUs are all on one node.
-
-> If amdsmi is not installed, auto falls back to a sysfs scan (works when ROCm
-> enumerates GPUs in PCI-BDF order). When the node layout is fixed and known,
-> explicit `ATOM_NUMA_NODE` is the most deterministic choice.
 
 ### Verify
 

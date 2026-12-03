@@ -92,16 +92,19 @@ from atom.mono.lm_head.dot import (
     KSTEP,
     LDS_BYTES,
     RG,
-    STAGE_WORDS,
     UNIT,
     VT,
+    dot_layout,
     dots,
     lds_quad,
     row_rstd,
+    stage_words,
 )
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -225,26 +228,33 @@ class DraftHeadBuild:
         return -(-self.rows // RG)
 
     @property
+    def _layout(self) -> tuple:
+        """The dot's (fused, w2_lds, kparts) in the LDS (``dot.dot_layout``):
+        the W2 rows in LDS where some K slicing fits them."""
+        return dot_layout(
+            self.steps, self.blocks, self.chunks, self._words, options=(True, False)
+        )
+
+    @property
+    def fused(self) -> int:
+        """Blocks a pass of the dot takes (``dot.dot_layout``)."""
+        return self._layout[0]
+
+    @property
     def steps(self) -> int:
         return self.hidden // KSTEP
 
     @property
     def w2_lds(self) -> bool:
         """The task's W2 rows held in LDS over x once the dot is done (where
-        some K slicing fits them); else read from L2 at every position."""
-        return self._kparts(True) is not None
+        some K slicing fits them, ``dot.dot_layout``); else read from L2 at
+        every position."""
+        return self._layout[1]
 
     @property
     def kparts(self) -> int:
-        """K slices x lands in: the fewest (dividing the K steps) that fit."""
-        return self._kparts(self.w2_lds)
-
-    def _kparts(self, w2_lds):
-        units = self.steps // UNIT
-        for kp in range(1, units + 1):
-            if units % kp == 0 and self._words(kp, w2_lds) * 4 <= LDS_BYTES:
-                return kp
-        return None if w2_lds else units
+        """K slices x lands in (``dot.dot_layout``)."""
+        return self._layout[2]
 
     @property
     def w2pitch(self) -> int:
@@ -266,15 +276,16 @@ class DraftHeadBuild:
         """32-bit words a Markov table row."""
         return self.rank_r // 2
 
-    # LDS words: x's slice (the W2 rows over it, ``w2_lds``); the base logits
-    # [row][id of the task]; each request's W1 row; the waves' (key, id) a
-    # request; each request's x_{j-1}; every row's id
-    def _words(self, kp, w2_lds) -> int:
+    # LDS words: x's slice (the W2 rows over it, ``w2_lds``); the base
+    # logits [row][id of the task]; each request's W1 row; the waves' (key,
+    # id) a request; each request's x_{j-1}; every row's id; the staging
+    # tiles, one a fused block
+    def _words(self, kp, fused, w2_lds) -> int:
         x = self.rows * (self.steps // kp * KSTEP // 2 + 4)
         if w2_lds:
             x = max(x, self.blocks * VT * (self.rw + 4))
         tail = -(-(x + self.rows * VT * self.blocks + self._tail) // 4) * 4
-        return tail + STAGE_WORDS
+        return tail + stage_words(fused)
 
     @property
     def _tail(self) -> int:
@@ -304,9 +315,9 @@ class DraftHeadBuild:
 
     @property
     def a_stage(self) -> int:
-        """Each wave's staging tile of a weight unit (``stage_unit``), 16 B
-        aligned, past everything else."""
-        return self.lds_words - STAGE_WORDS
+        """Each wave's staging tiles of a weight unit (``stage_unit``), one a
+        fused block, 16 B aligned, past everything else."""
+        return self.lds_words - stage_words(self.fused)
 
     @property
     def x_in_launch(self) -> bool:
@@ -316,7 +327,7 @@ class DraftHeadBuild:
 
     @property
     def lds_words(self) -> int:
-        return self._words(self.kparts, self.w2_lds)
+        return self._words(self.kparts, self.fused, self.w2_lds)
 
 
 # ---------------------------------------------------------------- the tail
@@ -328,6 +339,7 @@ def tail_row(c, t):
     flag. A thread 8 columns a round (``cols``); ``gather_cols``: each
     column collapsed by its owner rank (``push_own_quad``; ``layer_pushes``:
     by the last stage's K2) and gathered (``gathered_row``)."""
+    enter_stage("dh.tail")
     p, tid = c["key"], c["tid"]
     cols = [tid * 8 + 8 * THREADS * k for k in range(p.tail_rounds)]
     lives = [col < p.hidden for col in cols]
@@ -536,6 +548,7 @@ def wave_bests(c, kk, ii):
 def task_push(c, j):
     """Thread b < requests: request b's task best of position j into this
     rank's MTOP (row (b, j), task t)."""
+    enter_stage("dh.task_push")
     p, tid = c["key"], c["tid"]
     if tid < p.requests:
         kb, ib = va.red_waves(c, p.a_red + tid * WAVES * 2)
@@ -547,6 +560,7 @@ def rank_reduce(c, j):
     """CTA b < requests: request b's task bests of position j on this rank
     -> the rank's best, to every rank's MRANK (this rank, row (b, j)); its
     waves' bests in ``a_red``, once every request's was read (``task_push``)."""
+    enter_stage("dh.rank_reduce")
     p = c["key"]
     if c["t"] < p.requests:
         row = c["t"] * p.positions + j
@@ -558,6 +572,7 @@ def pick(c, j):
     """Every rank's best of each request (MRANK, lane b tp + src) -> each
     request's x_j into LDS (``a_prev``, and its row of ``a_ids``): the same
     on every CTA of every rank."""
+    enter_stage("dh.pick")
     p = c["key"]
     b, ii, lead = va.pick(c, p.requests, p.tp, p.rows, lambda b: b * p.positions + j)
     if lead:
@@ -691,6 +706,7 @@ def confidence(c):
         confidence_row(c, c["t"])
 
 
+@builds(DraftHeadBuild, ABI)
 def build_draft_head(key: DraftHeadBuild):
     assert key.refusal() is None, key.refusal()
     keyed = key_tuple(key, SOURCES)
@@ -750,6 +766,7 @@ def build_draft_head(key: DraftHeadBuild):
         if const_expr(key.from_state):
             tail(c)
         c["stamp"](1)
+        enter_stage("dh.dot")
         dots(c, base_put)
         c["stamp"](2)
         if const_expr(key.w2_lds):

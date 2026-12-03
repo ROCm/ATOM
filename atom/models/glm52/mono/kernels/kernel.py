@@ -106,7 +106,15 @@ from atom.models.glm52.mono.kernels.layout import (
     dcp_summary_index,
     dcp_uv_owner,
     dn_tile,
+    down_index_vector,
     down_prefetch_batch,
+    down_shared_hoisted,
+    down_units_per_wave,
+    down_waves_per_row_group,
+    o_stage_words,
+    q_b_stage_words,
+    qkv_prefetch_first,
+    qkv_sample_tile_rows,
     down_x_words,
     fp8_kv_upper_pair_lane,
     fp8_pe_upper_pair_lane,
@@ -167,6 +175,7 @@ from atom.mono.device.ops import rcp as _rcp
 from atom.mono.device.ops import rsq as _rsq
 from atom.mono.device.ops import rsrc as _rsrc
 from atom.mono.device.ops import uniform as _uniform
+from atom.mono.device.ops import uniform_below as _uniform_below
 from atom.mono.device.ops import uniform_f32 as _uniform_f32
 from atom.mono.device.ops import xred as _xred
 from atom.mono.device.ops import xshfl as _xshfl
@@ -386,8 +395,10 @@ def build_glm5_monokernel(
     # columns and each one's K chunks accumulate in the same order either way.
     # The row-major BF16 weight is 32 MB: S=8 reads it once, staging the tile
     # before the prefetch to stay in registers.
-    SAMPLE_TILE = S if attention_bf16_rows and S <= 8 else min(S, qkv_sample_tile)
-    QA_PREFETCH_FIRST = S <= qkv_sample_tile
+    SAMPLE_TILE = qkv_sample_tile_rows(S, attention_bf16_rows, qkv_sample_tile)
+    QA_NKC = HIDDEN // 64
+    QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
+    QA_PREFETCH_FIRST = qkv_prefetch_first(S, attention_bf16_rows, attention_k_chunks_per_unit, qkv_sample_tile)
     # Per-sample strides of the MoE FP8 activation tile and its block scales,
     # in LDS.  ``HIDDEN // 4`` (1536) and ``XQ_GROUPS`` (192) are both multiples
     # of the 32 LDS banks, so when the up/gate MFMA's B column is the SAMPLE --
@@ -451,6 +462,8 @@ def build_glm5_monokernel(
     X_WORDS = max(
         SAMPLE_TILE * HIDDEN // 2,
         S * XQ_X_STRIDE,
+        q_b_stage_words(S, attention_ptpc),
+        o_stage_words(S, L, attention_ptpc),
         SPLIT_X_WORDS,
         index_lds_words,
         (INDEX_BF16_OFF + SAMPLE_TILE * HIDDEN // 2) if with_indexer and attention_ptpc else 0,
@@ -1638,8 +1651,6 @@ def build_glm5_monokernel(
         # ================================================= 1. q_a / kv_a GEMV
         # 1 row group x 96 chunks: 8 waves split K, 12 chunks each (all prefetched)
         r_wqa, r_sqa = _rsrc(w_qkv_a), _rsrc(s_qkv_a)
-        QA_NKC = HIDDEN // 64
-        QA_UNITS = QA_NKC // (attention_k_chunks_per_unit * WAVES)
         if const_expr(with_indexer):
             r_wik, r_sik = _rsrc(index_arg(0)), _rsrc(index_arg(1))
             r_wiw = _rsrc(index_arg(2))
@@ -3294,10 +3305,11 @@ def build_glm5_monokernel(
                 owner = dcp_merge_latent(s, t)
                 if owner:
                     acc = run_units(u_uv, UV_UNITS, UV_UNITS, pre)
+                    # one sample's latent a task: column 0 alone is read
                     if const_expr(absorb_ptpc):
-                        reduce_rows(UV_R, acc, emit_ptpc_scalar(UV_TILE, ld_f32(r_suv, 0)))
+                        reduce_rows(UV_R, acc, emit_ptpc_scalar(UV_TILE, ld_f32(r_suv, 0)), count=1)
                     else:
-                        reduce_rows(UV_R, acc, emit_out(UV_TILE))
+                        reduce_rows(UV_R, acc, emit_out(UV_TILE), count=1)
                     stamp("uv", tt, 3)
                     gpu.barrier()
                     if tid < UV_TILE // 4:
@@ -3974,7 +3986,7 @@ def build_glm5_monokernel(
         # in-flight weight batches fit comfortably in LDS/VGPRs.
         DN_NKC = expert_inter // 64
         DN_R = (DN_TILE + 15) // 16  # 16-row groups touched by a tile (24-row tiles start at row 0 or 8 of one)
-        DN_WPR = WAVES // DN_R
+        DN_WPR = down_waves_per_row_group(S, expert_mxfp4)
         DN_W_BYTES = HIDDEN * expert_inter // (2 if expert_mxfp4 else 1)
         DN_S_BYTES = HIDDEN * (expert_inter // 32) if expert_mxfp4 else HIDDEN // SCALE_BM * (expert_inter // 128) * 4
         # ---- the hoisted shared expert (``dn_shared_hoist``)
@@ -4006,7 +4018,7 @@ def build_glm5_monokernel(
         # S=6 (1.5), which therefore keeps the old schedule. Widen this only
         # with a measurement that re-checks bit-exactness, not by relaxing the
         # test.
-        DN_SHARED = bool(dn_shared_hoist) and S > 1 and S % DN_WPR == 0
+        DN_SHARED = down_shared_hoisted(S, expert_mxfp4, dn_shared_hoist)
         DN_SPW = S // DN_WPR if DN_SHARED else 0  # samples a wave owns
         for t in range(start("down"), N_DN_TILES, G):
             t = fx.Int32(t)
@@ -4028,7 +4040,8 @@ def build_glm5_monokernel(
             # layout either way -- the hoist moves units, not activations.
             DN_SLOTS = TOP_K if DN_SHARED else MOE_SLOTS
             DN_SLOT0 = 1 if DN_SHARED else 0  # stream slot 0 -> `keys` slot
-            DN_NU = S * DN_SLOTS * DN_NKC // 2
+            DN_UPP = DN_NKC // 2  # units a (sample, slot) pair: one expert's 128-k chunks
+            DN_NU = S * DN_SLOTS * DN_UPP
             DN_UPW = (DN_NU + DN_WPR - 1) // DN_WPR
             DN_BLK = S * MOE_SLOTS * expert_inter // 128
 
@@ -4048,19 +4061,38 @@ def build_glm5_monokernel(
             # out, because there `num_records_bytes` is per-unit.
             DN_HOIST = math.gcd(DN_NKC // 2, DN_UPW) if (_DN_HOIST and DN_NU % DN_WPR == 0) else 1
             dn_experts: dict[int, tuple] = {}
+            # Vector unit indices (``layout.down_index_vector``) or, past what a
+            # wave holds in VGPRs across the tile loop, wave-uniform scalar ones.
+            DN_VECTOR_INDEX = down_index_vector(S, expert_inter, expert_mxfp4, dn_shared_hoist)
+            assert DN_UPW == down_units_per_wave(S, expert_inter, expert_mxfp4, dn_shared_hoist)
+
+            def dn_first_unit():
+                """The wave's first stream unit: a vector index, or (unsigned,
+                so a ``//`` / ``%`` by a constant is one udiv / urem) a scalar
+                one."""
+                if const_expr(DN_VECTOR_INDEX):
+                    return (wave % DN_WPR) * DN_UPW
+                return fx.Uint32(_uniform_below(wave, WAVES)) % DN_WPR * DN_UPW
 
             def dn_expert(cc):
-                """``(s_q, slot_q, wb, sb)`` for the (sample, slot) owning ``cc``."""
+                """``(s_q, key, wb, sb)`` for the (sample, slot) owning ``cc``:
+                its sample and its index ``s_q * MOE_SLOTS + slot`` in the full
+                (s, MOE_SLOTS) space of ``keys`` / ``dnw``."""
                 group = cc // DN_HOIST
                 got = dn_experts.get(group)
                 if got is not None:
                     return got
-                qu = (wave % DN_WPR) * DN_UPW + group * DN_HOIST
+                qu = dn_first_unit() + group * DN_HOIST
                 live = qu < DN_NU
-                q = fx.min(qu, DN_NU - 1) * 2  # 64-k chunk index over (s, slot, kc)
-                s_q = q // (DN_SLOTS * DN_NKC)
-                slot_q = (q // DN_NKC) % DN_SLOTS + DN_SLOT0
-                e = _uniform(lds_ld(keys, s_q * MOE_SLOTS + slot_q))
+                if const_expr(DN_VECTOR_INDEX):
+                    q = fx.min(qu, DN_NU - 1) * 2  # 64-k chunk index over (s, slot, kc)
+                    s_q = q // (DN_SLOTS * DN_NKC)
+                    slot_q = (q // DN_NKC) % DN_SLOTS + DN_SLOT0
+                    key = s_q * MOE_SLOTS + slot_q
+                else:  # the stream is every (s, slot): its pair is the key
+                    key = fx.min(qu, DN_NU - 1) // DN_UPP
+                    s_q, key = fx.Int32(key // DN_SLOTS), fx.Int32(key)
+                e = _uniform(lds_ld(keys, key))
                 wb = bo.create_buffer_resource_from_addr(
                     w_dn + fx.Int64(e) * fx.Int64(DN_W_BYTES),
                     num_records_bytes=(None if DN_NU % DN_WPR == 0 else live.select(fx.Int32(DN_W_BYTES), fx.Int32(0))),
@@ -4069,57 +4101,53 @@ def build_glm5_monokernel(
                     s_dn + fx.Int64(e) * fx.Int64(DN_S_BYTES),
                     num_records_bytes=(None if DN_NU % DN_WPR == 0 else live.select(fx.Int32(DN_S_BYTES), fx.Int32(0))),
                 )
-                got = (s_q, slot_q, wb, sb)
+                got = (s_q, key, wb, sb)
                 dn_experts[group] = got
                 return got
 
             def u_dn(cc):  # cc: 128-k chunk of this wave
-                qu = (wave % DN_WPR) * DN_UPW + cc
-                unit = fx.min(qu, DN_NU - 1)
-                q = unit * 2  # 64-k chunk index over (s, slot, kc) of the stream
-                kc = q % DN_NKC
-                s_q, slot_q, wb, sb = dn_expert(cc)
+                unit = fx.min(dn_first_unit() + cc, DN_NU - 1)
+                if const_expr(DN_VECTOR_INDEX):
+                    q = unit * 2  # 64-k chunk index over (s, slot, kc) of the stream
+                    kc = q % DN_NKC
+                else:  # the stream is every (s, slot): its units are the mid's
+                    kp = fx.Int32(unit % DN_UPP)
+                    unit = fx.Int32(unit)
+                s_q, key, wb, sb = dn_expert(cc)
                 # The mid activation and ``misc`` are addressed in the full
                 # (s, MOE_SLOTS, kc) space, which the stream only coincides
                 # with while it still carries slot 0.
                 if const_expr(DN_SHARED):
-                    unit = (s_q * MOE_SLOTS + slot_q) * (DN_NKC // 2) + kc // 2
+                    unit = key * DN_UPP + kc // 2
                     q = unit * 2
+                if const_expr(DN_VECTOR_INDEX):
+                    kp = unit % DN_UPP  # the 128-k chunk within its expert
 
                 def coef():  # mid block scale * route weight, only in this sample's column
-                    return (lane % 16 == s_q).select(_uniform_f32(lds_ld(misc, q // 2)), fx.Float32(0.0))
+                    mid = q // 2 if DN_VECTOR_INDEX else unit
+                    return (lane % 16 == s_q).select(_uniform_f32(lds_ld(misc, mid)), fx.Float32(0.0))
 
                 if const_expr(expert_mxfp4):
 
                     def bf16_coef():
-                        return (lane % 16 == s_q).select(
-                            _uniform_f32(lds_ld(dnw, s_q * MOE_SLOTS + slot_q)),
-                            fx.Float32(0.0),
-                        )
+                        return (lane % 16 == s_q).select(_uniform_f32(lds_ld(dnw, key)), fx.Float32(0.0))
 
                     if const_expr(native_fp4_mfma):
                         return unit_native_mxfp4(
                             wb,
                             sb,
                             dn_rg + gu,
-                            unit % (expert_inter // 128),
+                            kp,
                             expert_inter,
                             unit * 32,
                             unit * 4 + lane // 16,
                             bf16_coef,
                             dn_ln,
                         )
-                    return unit_mxfp4_bf16(
-                        wb,
-                        sb,
-                        dn_rg + gu,
-                        unit % (expert_inter // 128),
-                        expert_inter,
-                        unit * 64,
-                        bf16_coef,
-                        dn_ln,
-                    )
-                return unit_f8f8(wb, sb, dn_rg + gu, kc, DN_NKC, expert_inter, q * 16, coef, dn_ln)
+                    return unit_mxfp4_bf16(wb, sb, dn_rg + gu, kp, expert_inter, unit * 64, bf16_coef, dn_ln)
+                if const_expr(DN_VECTOR_INDEX):
+                    return unit_f8f8(wb, sb, dn_rg + gu, kc, DN_NKC, expert_inter, q * 16, coef, dn_ln)
+                return unit_f8f8(wb, sb, dn_rg + gu, kp * 2, DN_NKC, expert_inter, unit * 32, coef, dn_ln)
 
             def u_dn_shared(cc):
                 """One k-chunk pair of the shared expert, covering every sample

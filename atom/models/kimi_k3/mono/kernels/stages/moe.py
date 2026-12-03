@@ -114,6 +114,7 @@ from atom.mono.plan.layout import (
 )
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 REGIONS = (
     "sgu",
@@ -641,12 +642,12 @@ def early_compute(c, kind, i, q, ops):
 
 
 def early_units(c, q, klen, ops):
-    """``early_compute`` past one token group: ``gemv.staged_units`` over the
-    units -- a column group (``gemv.KGROUP``) of a token group -- with x one
-    unit ahead (``ops``: ``gemv.loads``' entries, one a column group, all in
-    flight already). Column groups in order per token group: ``gemv.mfmas``'
-    accumulation order. -> an accumulator a group."""
-    tid, lane, wave, G = c["tid"], c["lane"], c["wave"], groups(c["S"])
+    """``early_compute`` past one token group: ``gemv.staged_copies`` over the
+    units -- a column group (``gemv.KGROUP``) of a token group -- x copied by
+    LDS DMA one unit ahead (``ops``: ``gemv.loads``' entries, one a column
+    group, all in flight already). Column groups in order per token group:
+    ``gemv.mfmas``' accumulation order. -> an accumulator a group."""
+    lane, wave, G = c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
     src = c["xbuf"] if const_expr(c.get("xflags") is not None) else c["args"]["x"]
@@ -658,23 +659,16 @@ def early_units(c, q, klen, ops):
     def rows(g):
         return group_rows(c["S"], g)
 
-    def unit_loads(i, g):
-        return gemv.rows_loads(
-            tid,
-            src + fx.Int64(TG * g * HIDDEN * 2),
-            rows(g),
-            width(i),
-            HIDDEN,
-            k0=q * klen + i * gemv.KGROUP,
-            cm=cm,
-        )
-
     units = [(i, g) for i in range(len(ops)) for g in range(G)]
     acc = [fx.Vector.filled(4, 0.0, fx.Float32)] * G
 
-    def store(u, xs, buf):
+    def copy(u, buf):
         i, g = units[u]
-        gemv.rows_store(tid, xs, rows(g), width(i), buf, xrow)
+        col = q * klen + i * gemv.KGROUP
+        gemv.dma_rows(
+            rsrc(src), wave, lane, rows(g), HIDDEN * 2, width(i) * 2, buf, xrow // 2,
+            cm, src_at=(TG * g * HIDDEN + col) * 2,
+        )  # fmt: skip
 
     def multiply(u, buf):
         i, g = units[u]
@@ -682,9 +676,7 @@ def early_units(c, q, klen, ops):
             lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g]
         )
 
-    gemv.staged_units(
-        len(units), 1, bufs, lambda u: unit_loads(*units[u]), store, multiply
-    )
+    gemv.staged_copies(len(units), bufs, copy, multiply)
     return acc
 
 
@@ -1678,9 +1670,6 @@ def reduce_rows(c, j):
 
 
 # ---------------------------------------------------------------- kernel
-_BUILDS: dict = {}
-
-
 def route_lds(s: int):
     """LDS of the route table (``load_route``) for an s-row step; ug and down
     read it. The bitmaps it is built from: ``mask_lds``."""
@@ -1738,9 +1727,8 @@ def route_table(rl, ml):
     }
 
 
+@builds(MoeBuild, ABI)
 def build(key: MoeBuild):
-    if key in _BUILDS:
-        return _BUILDS[key]
     s = key.tokens
     # the standalone K2b launch; the shipped path is ``layer.build``'s fused K2
     assert 1 <= s <= 16
@@ -1979,5 +1967,4 @@ def build(key: MoeBuild):
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(moe, launch)
-    _BUILDS[key] = launch
     return launch

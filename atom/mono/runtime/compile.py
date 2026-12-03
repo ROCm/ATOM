@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Building a FlyDSL launcher without launching it, what its binary asks of the
-GPU, and its hand-offs traced while it builds (``plan.check`` holds them to the
-contract)."""
+"""Building a FlyDSL launcher without launching it, what a code object of its
+binary asks of the GPU (read from the ELF bytes; a launcher's own objects are
+``code_objects``'), and its hand-offs traced while it builds (``plan.check``
+holds them to the contract)."""
 
 import re
 
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, recording
-from atom.mono.runtime.isa import disassemble, launcher_code_objects, objdump_path
 from atom.process_env import scoped_env
 
 # the code object's kernel metadata (msgpack): a key, then its value. The
@@ -47,7 +47,7 @@ def compile_kernels(kernels) -> list:
 
 def compile_recorded(launcher, abi) -> Record:
     """``launcher`` compiled without a launch, and what its trace recorded
-    (``plan.trace``: its hand-offs and its whole-wave reductions). FlyDSL
+    (``plan.trace``: its hand-offs). FlyDSL
     traces a build before it looks it up, so a build in its disk cache is
     recorded too."""
     with recording() as rec:
@@ -75,43 +75,20 @@ def check_traced(
     return rec
 
 
-def used_scratch_bytes(launcher) -> int:
-    """A compiled ``launcher``'s scratch (private segment) bytes a lane, the most
-    of its code objects (``isa.launcher_code_objects``: raises if there is none,
-    an unread size must not pass for none). A binary whose code never addresses
-    its private segment counts 0: LLVM can leave one that no instruction
-    touches (an SGPR spill slot whose spill code all went away, kept as a stack
-    object, and the emergency scavenging slot it brings). Only a scratch access
-    makes a dispatch depend on the scratch the runtime holds. Without the
-    disassembler a private segment counts as used."""
-    sizes = []
-    for elf in launcher_code_objects(launcher):
-        n = _note_uint(elf, _RESOURCE_KEYS["scratch"])
-        sizes.append(n if n and _addresses_scratch(elf) else 0)
-    return max(sizes)
-
-
-def _addresses_scratch(elf: bytes) -> bool:
-    """Whether the code object's code has a scratch instruction (gfx9.4+
-    addresses its private segment through ``scratch_*`` alone: architected
-    flat scratch, and a mono kernel has no alloca a flat access could reach);
-    True without a disassembler."""
-    if objdump_path() is None:
-        return True
-    return any(insn.op.startswith("scratch_") for insn in disassemble(elf))
-
-
-def kernel_names(launcher) -> list[str]:
-    """The kernel name of each code object a compiled ``launcher`` holds: a
-    mono kernel's name spells its build's parameters."""
-    return [_symbol(elf) for elf in launcher_code_objects(launcher)]
-
-
-def launcher_resources(launcher) -> list[dict]:
-    """``kernel_resources`` of each code object a compiled ``launcher`` holds
-    (its ``_mem_cache``): what this process runs, unlike FlyDSL's disk cache,
-    whose entries do not say which source tree built them."""
-    return [kernel_resources(elf) for elf in launcher_code_objects(launcher)]
+def scratch_bytes(elf: bytes) -> int:
+    """A code object's scratch (private segment) bytes a lane, from its
+    metadata alone: a private segment counts only with VGPRs spilled
+    (``.vgpr_spill_count``). LLVM can leave a private segment no instruction
+    touches (an SGPR spill slot whose spill code all went away, kept as a
+    stack object, and the emergency scavenging slot it brings), its VGPR
+    spill count 0; on every mono build read, a private segment the code
+    addresses came with VGPR spills and one it never touches without. Only
+    a scratch access makes a dispatch depend on the scratch the runtime
+    holds. A code object without the spill count counts its private segment
+    as used."""
+    n = _note_uint(elf, _RESOURCE_KEYS["scratch"])
+    spilled = _note_uint(elf, _RESOURCE_KEYS["vgpr_spill"], optional=True)
+    return n if n and spilled != 0 else 0
 
 
 def kernel_resources(elf: bytes) -> dict:
@@ -119,7 +96,7 @@ def kernel_resources(elf: bytes) -> dict:
     (demangled when it is a plain nested name), ``vgpr``, ``sgpr``, ``scratch``
     (private segment bytes a lane), ``lds`` (bytes), and ``vgpr_spill`` /
     ``sgpr_spill`` (None when the code object predates them)."""
-    out = {"name": _symbol(elf)}
+    out = {"name": kernel_name(elf)}
     for field, key in _RESOURCE_KEYS.items():
         out[field] = _note_uint(elf, key, optional=field in _OPTIONAL)
     return out
@@ -141,8 +118,9 @@ def _note_uint(elf: bytes, key: bytes, optional: bool = False) -> int | None:
     return int.from_bytes(v[1 : 1 + width], "big")
 
 
-def _symbol(elf: bytes) -> str:
-    """The kernel's name from its ``.symbol`` (a msgpack str, ``<name>.kd``)."""
+def kernel_name(elf: bytes) -> str:
+    """A code object's kernel name, from its ``.symbol`` (a msgpack str,
+    ``<name>.kd``), demangled when it is a plain nested name."""
     at = elf.find(_SYMBOL_KEY)
     if at < 0:
         raise RuntimeError("no .symbol in the code object")

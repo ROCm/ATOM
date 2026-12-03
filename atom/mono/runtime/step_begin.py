@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """A step's beginning (``DESIGN_v3`` I1), one launch: every mailbox buffer
-zeroed, then the peer fence -- no rank pushes a step's first pair into a peer's
-buffer before that peer has zeroed it.
+zeroed (with an epoch word, only where it wraps, below), then the peer fence --
+no rank pushes a step's first pair into a peer's buffer before that peer has
+zeroed it.
 
 A TP collective between the zeroing and the first push is no fence: aiter's
 custom all-reduce skips the communication in a graph capture's warmup forward.
@@ -25,6 +26,7 @@ every step keeps its epoch for the next only once every CTA read it.
 """
 
 import functools
+import itertools
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -268,6 +270,30 @@ def _build(key: StepBeginBuild):
     return launch
 
 
+def check_clear(peer_at, peer_bytes, peer_n, ranges, epoch_off, every) -> None:
+    """A step begin's clear (``step_begin``) against the peer data at
+    ``peer_at`` (``peer_bytes`` of it): the peer bytes it zeroes within the
+    data, at most ``MAX_SCRATCH`` scratch ranges and ``EVERY_STEP`` every-step
+    ranges, each whole ``ZERO_ALIGN`` units; the epoch word (``epoch_off``,
+    -1: none) whole inside the data; the every-step ranges apart from each
+    other and outside the peer data (its epoch word and every peer region,
+    which only the epoch's wrap zeroes)."""
+    assert len(ranges) <= MAX_SCRATCH and len(every) <= EVERY_STEP
+    assert 0 <= peer_n <= peer_bytes, (peer_n, peer_bytes)
+    sizes = [peer_n] + [n for _, n in ranges + every]
+    assert all(n % ZERO_ALIGN == 0 for n in sizes), sizes
+    if epoch_off < 0:
+        return
+    assert epoch_off % 4 == 0 and epoch_off + 4 <= peer_bytes, (epoch_off, peer_bytes)
+    spans = sorted(every)
+    for (a, n), (b, _) in itertools.pairwise(spans):
+        assert a + n <= b, f"every-step ranges overlap at {b:#x}"
+    for a, n in spans:
+        assert (
+            a + n <= peer_at or a >= peer_at + peer_bytes
+        ), f"every-step range {a:#x}+{n} inside the peer data"
+
+
 def step_begin(
     scratch, peers, state: torch.Tensor, debug: bool, extents=None, epoch=None
 ) -> None:
@@ -288,10 +314,9 @@ def step_begin(
         extents = (peers.bytes.nbytes, [(b.data_ptr(), b.nbytes) for b in scratch])
     peer_n, ranges = extents
     epoch_off, every = (-1, []) if epoch is None else epoch
-    assert len(ranges) <= MAX_SCRATCH and peer_n <= peers.bytes.nbytes
-    assert len(every) <= EVERY_STEP and epoch_off < peers.bytes.nbytes
-    sizes = [peer_n] + [n for _, n in ranges + every]
-    assert all(n % ZERO_ALIGN == 0 for n in sizes), sizes
+    check_clear(
+        peers.bytes.data_ptr(), peers.bytes.nbytes, peer_n, ranges, epoch_off, every
+    )
     args = []
     for at, n in ranges:
         args += [at, n]

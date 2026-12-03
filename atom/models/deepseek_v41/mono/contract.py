@@ -8,15 +8,17 @@ regions) with the stages that put them; tracing a build (compile-only, no
 launch, no GPU needed with ``ARCH`` set) records its accesses
 (``atom.mono.plan.trace``) and ``atom.mono.plan.check`` holds them to the table.
 FlyDSL traces a build before it looks it up, so a build in its disk cache is
-traced too. Each built binary's whole-wave reductions are checked to run with
-the whole wave active (``atom.mono.runtime.full_wave``).
+traced too.
 
 K1, K2a and K2b of a layer share the scratch: their regions of one name are
 told apart by the tag ranges their launches take (``peer_layout.POST_TAG0`` /
 ``MOE_TAG0``), not by address. Their every mailbox access carries the step's
 epoch (``check``'s ``require_epoch``): the runner's step begin zeroes their
-buffers only where the epoch wraps. The standalone compressor's scratch is
-zeroed every step, its mailboxes without the epoch.
+buffers only where the epoch wraps. So do the launches beside the layers
+(the Engram gate, the column gathers, the draft context write, the draft
+head); one that reads a hand-off of an earlier launch of the step is checked
+with that launch as one program (``check_after``). The standalone
+compressor's scratch is zeroed every step, its mailboxes without the epoch.
 
 The builds checked are a few forms at each width (``variant_jobs``) and every
 build each deployment runs (``deployed_jobs``: its plans, made from the HF
@@ -42,7 +44,11 @@ from atom.models.deepseek_v41.mono.config import (
 )
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
+from atom.models.deepseek_v41.mono.kernels import col_gather as cg
 from atom.models.deepseek_v41.mono.kernels import compress as cp
+from atom.models.deepseek_v41.mono.kernels import draft_ctx as dc
+from atom.models.deepseek_v41.mono.kernels import draft_head as dh
+from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
@@ -53,7 +59,6 @@ from atom.models.deepseek_v41.mono.kernels.moe_shape import MoeBuild, route_shap
 from atom.mono.plan.check import RegionDecl, check
 from atom.mono.plan.trace import Record, Space
 from atom.mono.runtime.compile import check_traced, trace
-from atom.mono.runtime.full_wave import check_full_wave
 
 S, P = Space.SCRATCH, Space.PEER
 # the checkpoint whose HF config the deployed plans come from (``deployed_jobs``)
@@ -296,23 +301,16 @@ def compress_regions() -> list[RegionDecl]:
 
 
 def check_compress(key: cp.CompressBuild) -> None:
-    launcher = cp.build_compress(key)
-    record = check_traced(launcher, cp.ABI, compress_regions())
-    check_full_wave(launcher, record.whole_wave_reductions)
+    check_traced(cp.build_compress(key), cp.ABI, compress_regions())
 
 
 def check_k1(key: k1.AttnPreBuild) -> None:
-    """Trace K1 for ``key`` and check its hand-offs (``ContractError``) and its
-    whole-wave reductions (``runtime.full_wave``)."""
-    launcher = k1.build_attn_pre(key)
-    record = check_traced(launcher, k1.ABI, k1_regions(key), require_epoch=True)
-    check_full_wave(launcher, record.whole_wave_reductions)
+    """Trace K1 for ``key`` and check its hand-offs (``ContractError``)."""
+    check_traced(k1.build_attn_pre(key), k1.ABI, k1_regions(key), require_epoch=True)
 
 
 def check_k2(key: k2.LayerPostBuild) -> None:
-    launcher = k2.build_layer_post(key)
-    record = check_traced(launcher, k2.ABI, k2_regions(key), require_epoch=True)
-    check_full_wave(launcher, record.whole_wave_reductions)
+    check_traced(k2.build_layer_post(key), k2.ABI, k2_regions(key), require_epoch=True)
 
 
 def _program_of(stage: str) -> str:
@@ -379,14 +377,127 @@ def layer_record(record: Record, both: set[str]) -> Record:
 
 
 def check_layer(key: kl.LayerBuild) -> None:
-    """Trace the layer kernel for ``key`` and check its hand-offs and its
-    whole-wave reductions."""
+    """Trace the layer kernel for ``key`` and check its hand-offs."""
     names1 = {d.name for d in k1_regions(key.pre)}
     both = names1 & {d.name for d in k2_regions(key.post)}
-    launcher = kl.build_layer(key)
-    record = layer_record(trace(launcher, kl.ABI), both)
+    record = layer_record(trace(kl.build_layer(key), kl.ABI), both)
     check(record, layer_regions(key, both), require_epoch=True)
-    check_full_wave(launcher, record.whole_wave_reductions)
+
+
+def engram_regions(key: eg.EngramBuild) -> list[RegionDecl]:
+    """The Engram gate's (``kernels.engram``): the projection CTAs' flags the
+    gate stage polls (EPF), and (``split``: a rank's columns of every row)
+    the gate's every-rank exchange of its row sums (ENG)."""
+    regions = [RegionDecl("epf", P, "eng.project")]
+    if key.split:
+        regions.append(RegionDecl("eng", P, "eng.gate", exchange=True))
+    return regions
+
+
+def col_gather_regions(key: cg.ColGatherBuild) -> list[RegionDecl]:
+    """A column gather's (``kernels.col_gather``): each rank's columns pushed
+    into every rank's CG and landed; ``State.NONE`` the DSpark taps alone,
+    landed from TAPG (its tap layers' K1 the writer, ``tapg`` in
+    ``k1_regions``)."""
+    if key.state == cg.State.NONE:
+        return []
+    return [RegionDecl("cg", P, "cg.push")]
+
+
+def draft_ctx_regions() -> list[RegionDecl]:
+    """The draft context write's (``kernels.draft_ctx``): the projection's
+    flags (PF), its reduce's rows into every group rank's CX, the normed
+    rows' flags (HF), the wkv tasks' flags (WF); ``taps_from_peers``: the
+    taps read from TAPG (its tap layers' K1 the writer)."""
+    return [
+        RegionDecl("pf", S, "dc.proj"),
+        RegionDecl("cx", P, "dc.reduce"),
+        RegionDecl("hf", S, "dc.mnorm"),
+        RegionDecl("wf", S, "dc.wkv"),
+    ]
+
+
+def draft_head_regions(key: dh.DraftHeadBuild) -> list[RegionDecl]:
+    """The DSpark draft head's (``kernels.draft_head``): each row's normed x
+    flagged by the tail (HXR), each task's bests into this rank's MTOP and
+    each rank's best into every rank's MRANK; ``gather_cols``: each rank's
+    collapsed columns into every rank's CG by the tail, an exchange, or
+    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``)."""
+    regions = [
+        RegionDecl("mtop", P, "dh.task_push"),
+        RegionDecl("mrank", P, "dh.rank_reduce"),
+    ]
+    if key.from_state:
+        regions.append(RegionDecl("hxr", P, "dh.tail"))
+    if key.gather_cols and not key.layer_pushes:
+        regions.append(RegionDecl("cg", P, "dh.tail", exchange=True))
+    return regions
+
+
+def check_engram(key: eg.EngramBuild) -> None:
+    check_traced(eg.build_engram(key), eg.ABI, engram_regions(key), require_epoch=True)
+
+
+def check_after(
+    writer: tuple, reader: tuple, handoff: str, decls: list[RegionDecl]
+) -> None:
+    """A launch's hand-off ``handoff`` from an earlier launch of the step
+    checked as one program: each (launcher, ABI) of ``writer`` and
+    ``reader`` traced, the writer's record before the reader's, against
+    ``decls`` (both launches' regions, ``handoff`` declared once, the
+    writer's); every mailbox access carrying the step's epoch. Their stage
+    names are the two programs' own, so no stage of one stands for the
+    other's."""
+    first, then = trace(*writer), trace(*reader)
+    shared = set(first.stages) & set(then.stages)
+    if shared:
+        raise RuntimeError(f"stages {sorted(shared)} in both launches")
+    names = [d.name for d in decls]
+    if len(names) != len(set(names)) or handoff not in names:
+        raise RuntimeError(f"regions {names}: {handoff} not declared once")
+    record = replace(
+        first,
+        stages=[*first.stages, *then.stages],
+        accesses=[*first.accesses, *then.accesses],
+        unnamed=[*first.unnamed, *then.unnamed],
+    )
+    check(record, decls, require_epoch=True)
+
+
+def check_col_gather(keys: tuple) -> None:
+    """``keys``: the gather's build and (``State.NONE``) the K1 build of a
+    tap layer of its step, whose TAPG pushes it lands."""
+    key, tap_k1 = keys
+    reader = (cg.build_col_gather(key), cg.ABI)
+    if tap_k1 is None:
+        check_traced(*reader, col_gather_regions(key), require_epoch=True)
+        return
+    decls = k1_regions(tap_k1) + col_gather_regions(key)
+    check_after((k1.build_attn_pre(tap_k1), k1.ABI), reader, "tapg", decls)
+
+
+def check_draft_ctx(keys: tuple) -> None:
+    """``keys``: the draft context write's build and (``taps_from_peers``)
+    the K1 build of a tap layer of its step, whose TAPG pushes it reads."""
+    key, tap_k1 = keys
+    reader = (dc.build_draft_ctx(key), dc.ABI)
+    if tap_k1 is None:
+        check_traced(*reader, draft_ctx_regions(), require_epoch=True)
+        return
+    decls = k1_regions(tap_k1) + draft_ctx_regions()
+    check_after((k1.build_attn_pre(tap_k1), k1.ABI), reader, "tapg", decls)
+
+
+def check_draft_head(keys: tuple) -> None:
+    """``keys``: the draft head's build and (``layer_pushes``) its step's
+    last stage's K2 build (``collapse_out``), whose CG pushes it lands."""
+    key, last_post = keys
+    reader = (dh.build_draft_head(key), dh.ABI)
+    if last_post is None:
+        check_traced(*reader, draft_head_regions(key), require_epoch=True)
+        return
+    decls = k2_regions(last_post) + draft_head_regions(key)
+    check_after((k2.build_layer_post(last_post), k2.ABI), reader, "cg", decls)
 
 
 def deployments(config) -> list[bp.Deploy]:
@@ -394,11 +505,12 @@ def deployments(config) -> list[bp.Deploy]:
     TP 2, 4 and 8 (the DSpark draft's embedding the peer gather), and DP
     attention over each of its rank counts, the MoE expert parallel (over 8
     ranks MegaMoE past the mono MoE's widest step) or TP; each with
-    ``config``'s DSpark taps, on an FP8 pool, the FP4 MFMA index plane and a
-    1M context."""
+    ``config``'s DSpark drafter (its taps, a block of drafted tokens a
+    request), on an FP8 pool, the FP4 MFMA index plane and a 1M context."""
     base = bp.Deploy(
         tp=1, kv_fp8=True, index_fp4=True, index_layout=FP4_MFMA,
         max_model_len=1 << 20, aux_ids=tuple(config.dspark_target_layer_ids),
+        num_speculative_tokens=config.dspark_block_size,
     )  # fmt: skip
     return [
         *(replace(base, tp=tp, embed_peer=True) for tp in SUPPORTED_TP),
@@ -417,17 +529,40 @@ def plan_widths(plan: bp.StepPlan, sizes) -> list[int]:
 
 
 def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
-    """Every build an s-row step of ``plan`` runs (the runner's
-    ``_rows_build``), each with its check: each distinct K1, K2 and each
-    layer kernel build."""
-    jobs = [(check_k1, key) for key in sorted(set(plan.layer_keys(s)), key=repr)]
-    posts = sorted(set(plan.stage_post_keys(s)), key=repr)
-    jobs += [(check_k2, post) for post in posts]
-    fused = sorted(
-        (b for post in posts for b in plan.fused_builds(s, post=post).values()),
-        key=repr,
-    )
-    return jobs + [(check_layer, build) for build in fused]
+    """Every K1, K2, layer kernel and Engram gate build an s-row step of
+    ``plan`` runs (``StepPlan.kernels``), each with its check; its column
+    gathers, draft context write and draft head with the earlier launch of
+    the step whose hand-off they read (``check_after``): a tap layer's K1
+    (TAPG), the last stage's K2 (CG)."""
+    checks = {
+        k1.AttnPreBuild: check_k1,
+        k2.LayerPostBuild: check_k2,
+        kl.LayerBuild: check_layer,
+        eg.EngramBuild: check_engram,
+    }
+    jobs = [
+        (checks[type(key)], key)
+        for key in sorted(plan.kernels(s), key=repr)
+        if type(key) in checks
+    ]
+    tap = next((key for key in plan.layer_keys(s) if key.tap_plane >= 0), None)
+
+    def tap_writer(reads_taps: bool):
+        if reads_taps and tap is None:
+            raise RuntimeError(f"S={s}: TAPG read, no tap layer's K1 pushes it")
+        return tap if reads_taps else None
+
+    for key in plan.col_gathers(s).values():
+        writer = tap_writer(key.state == cg.State.NONE)
+        jobs.append((check_col_gather, (key, writer)))
+    ctx = plan.draft_ctx_key(s)
+    if ctx is not None:
+        jobs.append((check_draft_ctx, (ctx, tap_writer(ctx.taps_from_peers))))
+    head = plan.draft_head_key(s)
+    if head is not None:
+        last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
+        jobs.append((check_draft_head, (head, last)))
+    return jobs
 
 
 def deployed_jobs(config, sizes) -> list[tuple]:

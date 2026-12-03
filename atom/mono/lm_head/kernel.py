@@ -43,6 +43,7 @@ from atom.mono.device.ops import (
     kernel_symbol,
     launcher,
     ld_i32,
+    pin_v,
     rsrc,
     traced,
     words4,
@@ -58,16 +59,20 @@ from atom.mono.lm_head.dot import (
     KSTEP,
     LDS_BYTES,
     RG,
-    STAGE_WORDS,
+    STAGE_PITCH,
     UNIT,
     VT,
+    dot_layout,
     dots,
     row_rstd,
+    stage_words,
 )
 from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.kernels import builds
 from atom.mono.runtime.step_begin import ZERO_ALIGN
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -111,6 +116,50 @@ def task_count(vocab: int) -> int:
     return -(-vocab // (VT * task_blocks(vocab)))
 
 
+def shape_refusal(vocab: int, hidden: int, tp: int) -> str | None:
+    """Why the launch is not built for a bf16 head shard [``vocab``,
+    ``hidden``] of a TP group of ``tp``, None where it is."""
+    if vocab % RG or hidden % (KSTEP * UNIT):
+        return f"head shard [{vocab}, {hidden}]"
+    # the dot's weight loads take Int32 byte offsets (``buffer_load``: its
+    # word index times 4)
+    if vocab * hidden * 2 >= 1 << 31:
+        return f"head shard [{vocab}, {hidden}] past 2 GiB"
+    if vocab * tp > race.MAX_VOCAB:
+        return f"vocab {vocab * tp} past the draw's {race.MAX_VOCAB}"
+    return None
+
+
+def launch_rows(max_rows: int, tp: int, vocab: int) -> int:
+    """The rows a step of the launch takes at most, of a runner's steps of
+    up to ``max_rows``: a pick lane a (row, rank), a norm row a CTA."""
+    return min(max_rows, THREADS // tp, task_count(vocab))
+
+
+def verify_build(
+    rows: int, vocab: int, hidden: int, tp: int, max_rows: int, norm_eps,
+    rq: int, greedy_t: float, seed: int,
+) -> "LmHeadBuild | None":  # fmt: skip
+    """The build of an S-row step of whole verify requests of ``rq`` rows
+    (its draw: ``greedy_t``, ``seed``) over a [``vocab``, ``hidden``] shard,
+    its rows normed by the launch with epsilon ``norm_eps`` (None: they come
+    normed), ``max_rows`` its buffers' (``launch_rows``); None where the
+    launch does not take the step: not whole requests within ``max_rows``,
+    or no K slicing of the width fits the LDS (``LmHeadBuild``'s
+    ``MonoUnsupported``)."""
+    if rows > max_rows or rows % rq:
+        return None
+    try:
+        return LmHeadBuild(
+            rows=rows, vocab=vocab, hidden=hidden, tp=tp, max_rows=max_rows,
+            norm=norm_eps is not None,
+            eps=0.0 if norm_eps is None else float(norm_eps),
+            rq=rq, greedy_t=greedy_t, seed=seed,
+        )  # fmt: skip
+    except MonoUnsupported:
+        return None
+
+
 @dataclass(frozen=True)
 class LmHeadBuild:
     rows: int
@@ -141,7 +190,13 @@ class LmHeadBuild:
         assert self.prefetch % UNIT == 0 and self.hidden % 8 == 0
         assert self.rows <= self.max_rows
         assert self.rows <= self.tasks, "a norm row a CTA"
-        assert self.lds_words * 4 <= LDS_BYTES, "no K slicing fits the LDS"
+        if self.lds_words * 4 > LDS_BYTES:
+            # a head this wide over these rows: its width takes the original
+            raise MonoUnsupported(
+                f"LM head [{self.vocab}, {self.hidden}] at "
+                f"{self.rows} rows: no K slicing fits the LDS"
+            )
+        assert 2 * self.rows <= self.best_step, "a wave's bests in its tile"
         assert self.rows * self.tp <= THREADS, "a pick lane a (row, rank)"
 
     @property
@@ -167,6 +222,21 @@ class LmHeadBuild:
         return -(-self.rows // RG)
 
     @property
+    def _layout(self) -> tuple:
+        """The dot's (fused, -, kparts) in the LDS (``dot.dot_layout``)."""
+        return dot_layout(
+            self.steps,
+            self.blocks,
+            self.chunks,
+            lambda kp, fused, _: self._words(kp, fused),
+        )
+
+    @property
+    def fused(self) -> int:
+        """Blocks a pass of the dot takes (``dot.dot_layout``)."""
+        return self._layout[0]
+
+    @property
     def steps(self) -> int:
         return self.hidden // KSTEP
 
@@ -177,12 +247,8 @@ class LmHeadBuild:
 
     @property
     def kparts(self) -> int:
-        """K slices x lands in: the fewest (dividing the units) that fit."""
-        units = self.steps // UNIT
-        for kp in range(1, units + 1):
-            if units % kp == 0 and self._words(kp) * 4 <= LDS_BYTES:
-                return kp
-        return units
+        """K slices x lands in (``dot.dot_layout``)."""
+        return self._layout[2]
 
     @property
     def psteps(self) -> int:
@@ -193,31 +259,56 @@ class LmHeadBuild:
         """LDS words a row of x's slice (+4: bank spread)."""
         return self.psteps * KSTEP // 2 + 4
 
-    # LDS words: x's slice, the norm's waves' sums, each row's waves' (key,
-    # id) bests, the staging tiles
-    def _words(self, kp) -> int:
+    # LDS words: x's slice; the norm's waves' sums; a drawing build's rows'
+    # draws; the staging tiles, one a fused block (once the dot is done each
+    # wave's first its rows' bests, ``a_best``)
+    def _words(self, kp, fused) -> int:
         x = self.rows * (self.steps // kp * KSTEP // 2 + 4)
-        best = self.rows * WAVES * 2
-        return -(-(x + WAVES + best) // 4) * 4 + STAGE_WORDS
+        tiles = stage_words(fused)
+        return -(-(x + WAVES + self.draw_words) // 4) * 4 + tiles
+
+    @property
+    def draw_words(self) -> int:
+        """A drawing build's word a row (``draw_params``)."""
+        return self.rows if self.rq else 0
+
+    @property
+    def a_best(self) -> int:
+        """Wave 0's rows' bests (``task_bests``): a (key, id) pair a row in
+        the wave's first staging tile, the wave's own and past its dot's last
+        read of it; wave w's ``best_step`` w on."""
+        return self.a_stage
+
+    @property
+    def best_step(self) -> int:
+        """Words from a wave's bests to the next wave's (a staging tile)."""
+        return RG * STAGE_PITCH
+
+    @property
+    def a_rank(self) -> int:
+        """The rank reduce's pair a wave (``argmax.rank_reduce``), over x:
+        past every wave's dot."""
+        return 0
 
     @property
     def a_red(self) -> int:
         return self.rows * self.pitch
 
     @property
-    def a_best(self) -> int:
+    def a_draw(self) -> int:
+        """Each row's draw (``draw_params``), past the norm's sums."""
         return self.a_red + WAVES
 
     @property
     def a_stage(self) -> int:
-        return self.lds_words - STAGE_WORDS
+        return self.lds_words - stage_words(self.fused)
 
     @property
     def lds_words(self) -> int:
         """The dot's words, or a top-p row's draws' (``top_p_scan.WORDS``,
         ``top_p_candidates.WORDS``, from word 0 once the dot is done) where
         more."""
-        dot = self._words(self.kparts)
+        dot = self._words(self.kparts, self.fused)
         if not self.rq:
             return dot
         draw_words = max(top_p_scan.WORDS, top_p_candidates.WORDS)
@@ -314,12 +405,11 @@ def norms(c):
 
 
 @traced
-def logit_put(c, ch, v0, vals):
-    """A top-p row's 4 bf16 logits (``c["keep"][ch]``) to ``lg`` [rows]
+def logit_put(c, keep, row, v0, vals):
+    """A top-p row's (``row``, ``keep``) 4 bf16 logits to ``lg`` [rows]
     [vocab] at device scope (the row's draw reads them, ``top_p``)."""
     p = c["key"]
-    row = c["lane"] % 16 + RG * ch
-    if c["keep"][ch] & (v0 < p.vocab):
+    if keep & (v0 < p.vocab):
         words = fx.Vector.from_elements(
             [
                 bf16_pair(vals[0], vals[1]).bitcast(fx.Int32),
@@ -341,10 +431,13 @@ def best_put(c, blk, ch, vals):
     v0 = ((c["t"] * p.blocks + blk) * WAVES + c["wave"]) * RG + (lane // 16) * 4
     keys = [va.value_key(v) for v in vals]
     if const_expr(p.rq):
-        logit_put(c, ch, v0, vals)
-        rc = c["race"][ch]
+        # the lane's row and its draw read here: made at entry they would be
+        # held across the whole dot
+        row = pin_v(lane % 16) + RG * ch
+        rc, keep = row_draw(c, row)
+        logit_put(c, keep, row, v0, vals)
         scores = race.race_scores(
-            vals, c["first"] + v0, lane % 16 + RG * ch, rc, c["draw_tag"],
+            vals, c["first"] + v0, row, rc, c["draw_tag"],
             *race.seed_words(p.seed), race.counter_shift(p.vocab * p.tp),
         )  # fmt: skip
         keys = [
@@ -362,16 +455,17 @@ def best_put(c, blk, ch, vals):
 @traced
 def task_bests(c):
     """Each row's best of this task: a chunk's lanes (xor 16, 32) -> the
-    wave's, into LDS ``a_best`` [row][wave], then thread r < rows the waves'
-    -> MTOP (row r, this task)."""
+    wave's, into its tile at ``a_best`` (row r at 2 r), then thread r < rows
+    the waves' -> MTOP (row r, this task)."""
     p, lane = c["key"], c["lane"]
+    tile = p.a_best + c["wave"] * p.best_step
     for ch in range_constexpr(p.chunks):
         kk, ii = c["best"][ch]
         for off in (16, 32):
             kk, ii = va.take(kk, ii, xshfl(kk, off), xshfl(ii, off))
         row = lane + RG * ch
         if (lane < RG) & (row < p.rows):
-            at = p.a_best + (row * WAVES + c["wave"]) * 2
+            at = tile + row * 2
             fx.ptr_store(kk, c["lds"] + at)
             fx.ptr_store(ii, c["lds"] + (at + 1))
     if const_expr(p.rq):
@@ -379,8 +473,9 @@ def task_bests(c):
         # the draw reads them once every task's pair is in
         rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] < p.rows:
-        kb, ib = va.red_waves(c, p.a_best + c["tid"] * WAVES * 2)
+    # tested here: the entry's test (``draw_params``) held over the dot
+    if pin_v(c["tid"]) < p.rows:
+        kb, ib = va.red_waves(c, p.a_best + c["tid"] * 2, p.best_step)
         va.task_push(c, c["tid"], c["t"], p.tasks, kb, ib)
 
 
@@ -394,7 +489,7 @@ def picks(c):
     task_bests(c)
     c["stamp"]("task_best")
     if c["t"] < p.rows:
-        va.rank_reduce(c, c["t"], p.tasks, p.max_rows, p.a_best)
+        va.rank_reduce(c, c["t"], p.tasks, p.max_rows, p.a_rank)
     c["stamp"]("rank_best")
     if const_expr(p.rq):  # noqa: SIM102 (traced)
         if c["t"] < p.rows * p.helpers:
@@ -407,23 +502,33 @@ def picks(c):
             bo.buffer_store(ii, rsrc(c["args"]["ids"], p.rows * 4), b)
 
 
+@traced
 def draw_params(c):
-    """A drawing build's per-lane inputs, loaded before the norms: per chunk
-    the lane's row's race factor log2(e) / T (``c["race"]``, 0: greedy, T
-    <= ``greedy_t``, a top-p row or past the rows) and whether the row draws
-    within its top-p (``c["keep"]``: its logits kept, ``logit_put``)."""
-    p, lane = c["key"], c["lane"]
-    c["race"], c["keep"] = [], []
-    for ch in range_constexpr(p.chunks):
-        row = lane % 16 + RG * ch
-        t, top = tl.row_sampling(c, fx.min(row, fx.Int32(p.rows - 1)))
-        live = row < p.rows
-        keep = live & tl.draws_top_p(t, top, p.greedy_t)
-        races = live & (t > fx.Float32(p.greedy_t)) & ~keep
-        c["race"].append(races.select(fx.Float32(LOG2E) * hw_rcp(t), fx.Float32(0.0)))
-        c["keep"].append(keep)
+    """A drawing build's rows' draws, made before the norms: thread r < rows
+    row r's race factor log2(e) / T (0: greedy, T <= ``greedy_t``), or -1
+    where the row draws within its top-p (its logits kept, ``logit_put``),
+    into LDS ``a_draw`` [row] (``row_draw``)."""
+    p, tid = c["key"], c["tid"]
+    if tid < p.rows:
+        t, top = tl.row_sampling(c, tid)
+        races = (t > fx.Float32(p.greedy_t)).select(
+            fx.Float32(LOG2E) * hw_rcp(t), fx.Float32(0.0)
+        )
+        draw = tl.draws_top_p(t, top, p.greedy_t).select(fx.Float32(-1.0), races)
+        fx.ptr_store(draw, c["ldsf"] + (p.a_draw + tid))
 
 
+def row_draw(c, row):
+    """Row ``row``'s draw (``draw_params``): its race factor (0: greedy, a
+    top-p row or past the rows) and whether it draws within its top-p."""
+    p = c["key"]
+    draw = fx.ptr_load(c["ldsf"] + (p.a_draw + fx.min(row, fx.Int32(p.rows - 1))))
+    live = row < p.rows
+    races = live & (draw > fx.Float32(0.0))
+    return races.select(draw, fx.Float32(0.0)), live & (draw < fx.Float32(0.0))
+
+
+@builds(LmHeadBuild, ABI)
 def build_lm_head(key: LmHeadBuild):
     keyed = key_tuple(key, SOURCES)
     draws = key.rq > 0
@@ -467,7 +572,6 @@ def build_lm_head(key: LmHeadBuild):
             fan = [shift(preg(b, peer, region), at) for b in bases]
             return own, fan
 
-        mrank, mrank_fan = copies("mrank", mrank_copy)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
@@ -481,13 +585,9 @@ def build_lm_head(key: LmHeadBuild):
             "draw_tag": draw_tag, "rank": rank, "first": rank * key.vocab,
             "best": [None] * key.chunks,
             "mtop": preg(sym, peer, "mtop"),
-            "mrank": mrank, "mrank_fan": mrank_fan,
         }  # fmt: skip
         if const_expr(draws):
             c["r_lg"] = rsrc(lg, key.rows * key.vocab * 2)
-            c["h1"], c["h1_fan"] = copies("h1", h1_copy)
-            c["h2"], c["h2_fan"] = copies("h2", h2_copy)
-            c["candx"], c["candx_fan"] = copies("candx", candx_copy)
             for region in ("l1", "l2", "b1", "cand", "go"):
                 c[region] = preg(sym, peer, region)
             draw_params(c)
@@ -496,6 +596,11 @@ def build_lm_head(key: LmHeadBuild):
             norms(c)
         dots(c, best_put)
         c["stamp"]("dot")
+        c["mrank"], c["mrank_fan"] = copies("mrank", mrank_copy)
+        if const_expr(draws):
+            c["h1"], c["h1_fan"] = copies("h1", h1_copy)
+            c["h2"], c["h2_fan"] = copies("h2", h2_copy)
+            c["candx"], c["candx_fan"] = copies("candx", candx_copy)
         picks(c)
         c["stamp"]("end")
         stamp_flush(key.timeline, tls, tl, tid, fx.block_idx.x, points)

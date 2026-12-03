@@ -94,10 +94,16 @@ def rsrc(addr, nbytes=None):
     return bo.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
 
 
-def lds_dma(r, byte, lds, size, aux=0):
-    """An async buffer load of ``size`` bytes a lane at byte ``byte`` of the
-    resource ``r`` into LDS: the wave's active lane l lands at ``lds`` (wave
-    uniform) + l ``size``. The compiler's wait insertion does not track it:
+def lds_dma(r, byte, lds, size, aux=0, offset=0, base=0):
+    """An async buffer load of ``size`` bytes a lane at byte ``base`` +
+    ``byte`` of the resource ``r`` into LDS (``base`` wave uniform, the
+    instruction's SGPR offset: a lane's ``byte`` then stays one VGPR over
+    copies whose source moves alike): the wave's active lane l lands at
+    ``lds`` (wave uniform) + l ``size``; ``offset`` (bytes, a build-time
+    0 .. 4095, the instruction's own) moves both the source and the LDS
+    address, so copies at fixed distances share one ``byte`` and ``lds``
+    (one M0). The
+    compiler's wait insertion does not track it:
     the issuing wave waits for its copies before a barrier publishes them --
     ``rocdl.asyncmark`` groups and ``rocdl.wait_asyncmark`` (aiter's
     ``bmm_a8w8_mxscale_gfx950``) where every wave issues alike, an explicit
@@ -110,8 +116,8 @@ def lds_dma(r, byte, lds, size, aux=0):
         fx.to_llvm_ptr(lds),
         fx.Int32(size).ir_value(),
         fx.Int32(byte).ir_value(),
-        fx.Int32(0).ir_value(),
-        fx.Int32(0).ir_value(),
+        fx.Int32(base).ir_value(),
+        fx.Int32(offset).ir_value(),
         aux=ir.IntegerAttr.get(ir.IntegerType.get_signless(32), aux),
     )
 
@@ -245,7 +251,7 @@ def pin_v(v):
     """``v`` (a per-lane Int32) through an opaque move, here: the lane math built
     on it is computed at its use, where LLVM would otherwise hoist it out of a task
     loop or CSE it across stages into registers held for the whole kernel (spills,
-    and a kernel with scratch is refused: ``runtime.widths``)."""
+    and a kernel with scratch is refused: ``runtime.build_gate``)."""
     return fx.Int32(
         llvm.inline_asm(
             T.i32, [fx.Int32(v).ir_value()], "v_mov_b32 $0, $1", "=v,v",
@@ -322,6 +328,14 @@ def own_kernarg_s32(v):
 
 def uniform(v):
     return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))
+
+
+def uniform_below(v, bound):
+    """``uniform(v)`` of a wave-uniform ``v`` in ``[0, bound)`` (a power of two),
+    the range kept: a readfirstlane copy alone hides it, so every ``//``, ``%``
+    and offset derived from the copy expands as signed arithmetic, unit by unit."""
+    assert bound > 0 and bound & (bound - 1) == 0, bound
+    return uniform(v) & (bound - 1)
 
 
 def _hw_f32(name, x):
@@ -740,9 +754,15 @@ class LaneAddr:
     ``lane``'s low word in that lane, its high word in lane ``lane`` + 32, plus
     byte ``offset``. ``address()`` reads it where it is used (``rsrc`` takes
     one), so an address every stage uses holds no SGPRs between its uses, and
-    no load either. A VGPR keeps only its active lanes across a spill: a build
-    that spills the table shows as scratch, and the runtime refuses it
-    (``runtime.compile.used_scratch_bytes``)."""
+    no load either. ``v_readlane`` reads any lane whatever the exec mask, so
+    an access inside a branch reads the table as well as one outside it, as
+    long as the table is not written over under a partial mask there: a VGPR
+    moved under one (an AGPR spill reloaded, a copy in a divergent block)
+    keeps only its active lanes. The build gate refuses a build addressing
+    scratch (``runtime.build_gate``), whose spill reloads are such writes;
+    where a build wrote the table over under a branch, the access reads its
+    base before the branch (``sync.Addr.read_base``: the mono LM head's
+    fans)."""
 
     words: object
     lane: object

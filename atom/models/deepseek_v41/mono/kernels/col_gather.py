@@ -45,6 +45,7 @@ from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     CG_PLANES,
+    GATHER_TAG,
     TAP_PLANES,
     TAP_TAG,
     PeerKey,
@@ -66,14 +67,14 @@ from atom.mono.device.sync import Mailbox, preg
 from atom.mono.plan.arith import pick
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
+from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
 # CG's planes a row: the residual's HC streams at most
 PLANES = CG_PLANES
-# the gathers' tags: past every layer's (K1 / K2a / K2b, the draft head's)
-GATHER_TAG = 200
 
 ABI = KernelAbi(
     (
@@ -207,6 +208,7 @@ def plane_dst(c, t, pl, col):
 
 def push_own(c, g):
     """Push tasks g, g + threads, .. (``push_one``)."""
+    enter_stage("cg.push")
     p = c["key"]
     for k in range_constexpr(-(-p.pushes // p.threads)):
         push_one(c, g + k * p.threads)
@@ -231,6 +233,7 @@ def land_all(c, g):
     """Land tasks g, g + threads, .. (``land_task``): every rank's columns of
     a row's plane, one batched poll, into place -- from CG, or
     (``State.NONE``) a tap's from TAPG at the taps' tag."""
+    enter_stage("cg.land")
     p = c["key"]
     taps = p.state == State.NONE
     tasks = [g + k * p.threads for k in range(-(-p.lands // p.threads))]
@@ -256,6 +259,7 @@ def land_one(c, live, t, pl, col, words):
         bo.buffer_store(words, rsrc(dst), at)
 
 
+@builds(ColGatherBuild, ABI)
 def build_col_gather(key: ColGatherBuild):
     keyed = key_tuple(key, SOURCES)
     peer = peer_layout(key.peer)
