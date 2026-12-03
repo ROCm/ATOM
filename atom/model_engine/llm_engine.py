@@ -620,7 +620,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
-        faults = self.graph_faults()
+        faults = [stats.get("graphs_fault", "") for stats in rank_stats]
 
         mtp_rank_stats = [
             stats.get("mtp", {})
