@@ -123,11 +123,14 @@ class DenseKVByteCodec:
                         "permit_per_request_state=True."
                     )
                 continue
+            # A declared draft scale is shared by every page and is
+            # recreated at bind time. Only per-page scale planes move.
+            per_tensor_scale = getattr(kvt, "scale_is_per_tensor", False)
             for t in (
                 getattr(kvt, "k_cache", None),
                 getattr(kvt, "v_cache", None),
-                getattr(kvt, "k_scale", None),
-                getattr(kvt, "v_scale", None),
+                None if per_tensor_scale else getattr(kvt, "k_scale", None),
+                None if per_tensor_scale else getattr(kvt, "v_scale", None),
                 # DSA indexer cache (GLM-5.2 / DeepSeek-V3.2 sparse layers).
                 getattr(kvt, "index_cache", None),
                 # Its e8m0 exponents under `--index_cache_dtype fp4`, None
