@@ -62,18 +62,17 @@ moved:
 2. every runner drops its graphs (`release_cudagraphs`), returns the graph pool, and records
    them again; under DP every engine does it in the same round of its loop (`dp_sync`, the
    capture runs the model's collectives);
-3. one vote over all ranks of all engines runs through the capture (`CaptureVote`, an all-reduce
-   on the world's CPU group): the first is "can every rank capture?" (a rank that cannot refuses
-   before anything is dropped), the others come before each step that runs collectives, so a rank
-   that fails in host code does not strand its peers in a collective, and the last is the
-   verdict: when any rank failed, every rank drops its graphs and every engine serves eagerly
-   together;
+3. the ranks of all engines agree (`group_agree` on the world's CPU group): first "can every rank
+   capture?" (a rank that cannot refuses before anything is dropped), then before each step that
+   runs collectives, so a rank that fails in host code does not strand its peers in a collective,
+   and last the verdict: when any rank failed, every rank drops its graphs and every engine serves
+   eagerly together. Only a recapture votes: the capture at start-up is the one it always was;
 4. the scope ends (admission opens) and the held requests run. The prefix index is dropped (the
    capture may zero the pool).
 
 Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0, 3600]`:
 `timeout` bounds the drain, `capture_timeout` the capture itself: the watchdog of an engine
-waiting for its ranks, and the longest a vote waits for a peer.
+waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached).
 
 200, every engine has its graphs again:
 

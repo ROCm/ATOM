@@ -50,7 +50,8 @@ RESUME_GENERATION_CMD = "resume_generation"
 # Record the CUDA graphs again, in place, in one command.
 RECAPTURE_CMD = "recapture"
 # How long a rank may take to capture before the engine calls it stuck (a collective
-# whose peer failed never ends); the request's ``capture_timeout`` overrides it.
+# whose peer failed never ends, nor a vote a stuck rank never reaches); the request's
+# ``capture_timeout`` overrides it.
 DEFAULT_CAPTURE_TIMEOUT_S = 120.0
 # What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers
 # of graph buffers (a failed capture leaves its partial set; it is registered by position,
@@ -1017,12 +1018,12 @@ class EngineUtilityHandler:
         collectives run inside the capture. The pool is not released or moved; the capture
         may zero it, so the prefix index is dropped.
 
-        Every rank runs `ModelRunner.recapture_graphs`: one vote over all ranks of all
-        engines (`capture_vote`) decides whether the capture may start, keeps the ranks
-        paired through it and says whether every rank succeeded, so a rank that fails does
+        Every rank runs `ModelRunner.recapture_graphs`: the ranks of all engines agree
+        (`group_agree` on the world's CPU group) whether the capture may start, at each step
+        that runs collectives, and whether every rank succeeded, so a rank that fails does
         not strand its peers. This engine waits for its ranks under a watchdog
         (``capture_timeout``): a rank that does not answer is stuck, most likely in a
-        collective whose peer failed.
+        collective whose peer failed, or in a vote that peer never reached.
 
         ``status``: ``"ok"``; ``"failed"``, the graphs are gone on every rank of every
         engine, which serve eagerly (``graphs_fault``), and the next recapture tries again;
@@ -1037,9 +1038,7 @@ class EngineUtilityHandler:
         capture_timeout = checked_timeout(
             args.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
         )
-        payload = RpcPayload(
-            request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(capture_timeout,)
-        )
+        payload = RpcPayload(request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}")
         try:
             replies = self.runner_mgr.utility_rpc(
                 "recapture_graphs", payload, timeout=capture_timeout

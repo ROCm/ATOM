@@ -19,7 +19,6 @@ from conftest import MockConfig
 with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.llm_engine import LLMEngine
-from atom.model_engine.capture_vote import CaptureVote
 from atom.model_engine.collective_rpc import UTILITY_MANAGED_RUNNER_METHODS, RpcResult
 from atom.model_engine.engine_utility import (
     DEFAULT_CAPTURE_TIMEOUT_S,
@@ -283,28 +282,47 @@ class _Buckets:
         return self._keys.keys()
 
 
+class _World:
+    """The ranks of a recapture, from one of them: ``agree`` is every `group_agree` of
+    this rank (what it passed), ``peers_ok`` what the others pass."""
+
+    def __init__(self, peers_ok=True):
+        self.peers_ok, self.agree = peers_ok, []
+        self.group = object()
+
+    def group_agree(self, ok, group):
+        assert group is self.group, "the votes are on the world's CPU group"
+        self.agree.append(ok)
+        return ok and self.peers_ok
+
+
 def _runner(
-    model_runner, monkeypatch, *, enforce_eager=False, fail=None, not_ready=None
+    model_runner, monkeypatch, *, enforce_eager=False, fail=None, not_ready=None, world=None
 ):
-    """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. No
-    group: the one rank votes for itself."""
+    """What `ModelRunner.recapture_graphs` reads, and what a capture does to it. Without
+    ``world`` it is the only rank: nobody to vote with."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    group = None if world is None else world.group
     monkeypatch.setattr(
-        model_runner.CaptureVote,
-        "for_world",
-        classmethod(lambda cls, label="", timeout=120.0: cls(None, label, timeout)),
+        model_runner,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=1 if world is None else 2, cpu_group=group),
     )
+    if world is not None:
+        monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
     runner = SimpleNamespace(
         rank_name="r0",
         enforce_eager=enforce_eager,
         graphs_failed=None,
+        capture_failure=None,
+        capture_group=None,
         req_graph=_Buckets(1, 2),
         fail=fail,
         not_ready=not_ready,
         captures=0,
         released=0,
-        votes=[],
+        groups_seen=[],
     )
     release = SimpleNamespace(
         release_cudagraphs=lambda r: setattr(r, "released", r.released + 1)
@@ -315,8 +333,8 @@ def _runner(
         if runner.not_ready is not None:
             raise RuntimeError(runner.not_ready)
 
-    def capture(vote=None):
-        runner.votes.append(vote)
+    def capture():
+        runner.groups_seen.append(runner.capture_group)
         if runner.fail is not None:
             raise runner.fail
         runner.captures += 1
@@ -330,18 +348,30 @@ def _runner(
 def test_the_runner_drops_its_graphs_and_records_them_again(model_runner, monkeypatch):
     runner = _runner(model_runner, monkeypatch)
 
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "ok" and report["graphs"] == "captured"
     assert report["error"] is None and report["capture_s"] >= 0
     assert runner.captures == 1 and runner.released == 1
-    assert runner.votes[0].timeout == 30, "one timeout: the vote's"
+
+
+def test_the_ranks_vote_on_the_world_group_during_a_recapture_only(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert runner.groups_seen == [world.group], "the capture finds the group to vote on"
+    assert runner.capture_group is None, "and the boot capture's path is back after it"
+    assert world.agree == [True], "the first vote is the preflight"
 
 
 def test_a_runner_started_eager_has_no_graphs_to_record(model_runner, monkeypatch):
     runner = _runner(model_runner, monkeypatch, enforce_eager=True)
 
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "ok" and report["graphs"] == "eager"
     assert runner.captures == 0 and runner.released == 0
@@ -352,7 +382,7 @@ def test_a_rank_that_cannot_capture_is_refused_with_its_graphs_untouched(
 ):
     runner = _runner(model_runner, monkeypatch, not_ready="0.10 GiB free")
 
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "refused" and "0.10 GiB free" in report["error"]
     assert report["graphs"] == "unchanged"
@@ -360,12 +390,22 @@ def test_a_rank_that_cannot_capture_is_refused_with_its_graphs_untouched(
     assert runner.graphs_failed is None and runner.req_graph is not None
 
 
+def test_a_peer_that_cannot_capture_refuses_this_rank_too(model_runner, monkeypatch):
+    world = _World(peers_ok=False)
+    runner = _runner(model_runner, monkeypatch, world=world)
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "refused" and "a peer rank" in report["error"]
+    assert runner.captures == 0 and runner.released == 0 and runner.graphs_failed is None
+
+
 def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_again(
     model_runner, monkeypatch
 ):
     runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
 
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "failed" and report["graphs"] == "failed"
     assert "capture faulted" in report["error"]
@@ -376,36 +416,112 @@ def test_a_failed_capture_degrades_the_runner_and_a_later_call_records_them_agai
 
     # The next trigger records them again: the eager state is lifted.
     runner.fail = None
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "ok" and report["graphs"] == "captured"
     assert runner.graphs_failed is None
     assert not model_runner.ModelRunner.graphs_off.fget(runner)
 
 
-def test_a_vote_that_a_peer_never_answered_is_wedged_not_failed(
+def test_a_rank_keeps_its_exception_for_the_vote_only_while_a_recapture_votes(
+    model_runner,
+):
+    runner = SimpleNamespace(capture_group=object(), capture_failure=None)
+    note = model_runner.ModelRunner.note_capture_failure
+    boom = RuntimeError("boom")
+
+    try:
+        raise boom
+    except RuntimeError as exc:
+        note(runner, exc)
+    assert runner.capture_failure is boom, "kept, to be told at the next vote"
+
+    runner.capture_group = None  # the boot capture
+    with pytest.raises(RuntimeError, match="boom") as raised:
+        try:
+            raise boom
+        except RuntimeError as exc:
+            note(runner, exc)
+    assert raised.value is boom, "the exception propagates as it always did"
+
+
+def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=None):
+    """What `_record_prefill_req_graphs` reads: one request bucket, whose step is built
+    and run by the fakes below."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    if agree is not None:
+        monkeypatch.setattr(model_runner, "group_agree", agree)
+    runner = SimpleNamespace(
+        rank=1,
+        capture_group=group,
+        capture_failure=None,
+        attn_metadata_builder=SimpleNamespace(
+            prefill_req_graph_sizes=[2], build_for_req_graph_capture=object()
+        ),
+        config=SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1)),
+        running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
+        ran=[],
+    )
+
+    def build(builder, *args):
+        if fail_build is not None:
+            raise fail_build
+        return None, SimpleNamespace(scheduled_tokens=3)
+
+    runner._build_capture = build
+    runner._run_capture_prefill = lambda a, c, mode: runner.ran.append(mode)
+    runner.note_capture_failure = types.MethodType(
+        model_runner.ModelRunner.note_capture_failure, runner
+    )
+    return runner
+
+
+def test_the_boot_capture_votes_nowhere_and_raises_what_it_always_raised(
     model_runner, monkeypatch
 ):
-    def never_answered(vote):
-        vote.wedged = True
-        raise RuntimeError("the vote did not complete")
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
 
-    runner = _runner(model_runner, monkeypatch)
-    runner.capture_cudagraph = never_answered
+    monkeypatch.setattr(torch.distributed, "all_reduce", no_vote)
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=None, agree=no_vote, fail_build=KeyError("x")
+    )
 
-    report = model_runner.ModelRunner.recapture_graphs(runner, 30)
+    with pytest.raises(KeyError, match="x"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [] and runner.capture_failure is None
 
-    assert report["status"] == "wedged" and "did not complete" in report["error"]
+    runner = _prefill_runner(model_runner, monkeypatch, group=None, agree=no_vote)
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [None, "record_req"], "the same steps, in the same order"
 
 
-def test_a_failure_outside_a_vote_is_told_to_the_peers(model_runner, monkeypatch):
-    told = []
-    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("boom"))
-    monkeypatch.setattr(CaptureVote, "announce", lambda self, why: told.append(why))
+def test_a_recapture_stops_every_rank_at_the_vote_before_a_warmup(
+    model_runner, monkeypatch
+):
+    world = _World()
+    runner = _prefill_runner(
+        model_runner,
+        monkeypatch,
+        group=world.group,
+        agree=world.group_agree,
+        fail_build=KeyError("x"),
+    )
 
-    model_runner.ModelRunner.recapture_graphs(runner, 30)
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)  # not raised
 
-    assert told == ["RuntimeError('boom')"]
+    assert runner.ran == [] and isinstance(runner.capture_failure, KeyError)
+    assert world.agree == [False], "told to the others at the vote before the warmup"
+
+    world = _World(peers_ok=False)  # the failure is a peer's
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+
+    assert runner.ran == [], "this rank stops with its peers, nothing run"
+    assert world.agree == [True] and runner.capture_failure is None
 
 
 # -- the engine class ------------------------------------------------------------------

@@ -11,6 +11,7 @@ from aiter.dist.parallel_state import get_pp_group
 from torch import nn
 
 from atom.config import Config
+from atom.distributed.group_agreement import group_agree
 from atom.distributed.pcp_utils import (
     get_pcp_world_size,
     pcp_allgather_rerange_many,
@@ -410,12 +411,10 @@ class Drafter(abc.ABC):
         runner = self.runner
         capture_sizes = sorted(runner.capture_sizes)  # capture leaves it descending
         start = time.time()
-        vote = (
-            runner.capture_vote
-        )  # every rank agrees before each warmup (`capture_vote`)
+        group = runner.capture_group  # a recapture: every rank agrees before each warmup
         for pass_ in self.draft_graphs:
             for bs in capture_sizes:
-                with vote.guard():  # the host side of the warmup: no collective yet
+                try:  # the host side of the warmup: no collective yet
                     attn_metadata, context = build_context(bs=bs)
                     context.is_draft = True
                     # Every warmed pass is decode-shaped and DP-uniform: the graphs
@@ -440,16 +439,24 @@ class Drafter(abc.ABC):
                         running_tokens_are_unified=True,
                         scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
                     )
-                if not vote.proceed():  # the pass's warmup runs the model's collectives
+                except Exception as exc:  # noqa: BLE001 - told at the next vote
+                    runner.note_capture_failure(exc)
+                if group is not None and not group_agree(
+                    runner.capture_failure is None, group
+                ):  # the pass's warmup runs the model's collectives
                     return  # a rank failed: every rank stops here, paired
-                with vote.guard():
+                try:
                     pass_.warmup(bs)
                     if end_trace is not None:
                         step = pass_.name.rsplit(".", 1)[-1].lstrip("_")
                         end_trace(f"draft_{step}_bs_{bs}")
-        with vote.guard():
+                except Exception as exc:  # noqa: BLE001 - told at the next vote
+                    runner.note_capture_failure(exc)
+        try:
             torch.cuda.synchronize()
-        if runner.rank == 0 and vote.failure is None:
+        except Exception as exc:  # noqa: BLE001 - told at the next vote
+            runner.note_capture_failure(exc)
+        if runner.rank == 0 and runner.capture_failure is None:
             logger.info(
                 "Draft passes warmed at %s in %.2fs: %s",
                 capture_sizes,
