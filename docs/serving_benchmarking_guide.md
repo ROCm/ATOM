@@ -57,15 +57,15 @@ in place, an operator wants the graphs refreshed, or a capture failed and has to
 The engine does the steps itself, in one command, and the KV pool is neither released nor
 moved:
 
-1. drain: the running requests finish and new ones are held (`pause_generation("wait")`);
+1. drain, one scope (`with core_mgr.drained(timeout)`): the running requests finish and new ones are held until the scope ends;
 2. every runner drops its graphs (`drop_cudagraphs`), returns the graph pool, and records
    them again (`recapture_cudagraphs`); under DP every engine does it in the same round of
    its loop (`dp_sync`, the capture runs the model's collectives);
 3. the ranks vote inside the capture (one all-reduce on the world's CPU group before each warmup forward and before `graph_capture()` is entered: "is every rank fine so far?"), so a rank that fails in host code does not strand its peers in a collective: every rank stops at that vote, and the engines vote again on the result; when any failed, every engine drops its graphs and serves eagerly together;
-4. the hold is lifted and the held requests run. The prefix index is dropped (the capture
+4. the scope ends (admission opens) and the held requests run. The prefix index is dropped (the capture
    may zero the pool).
 
-Body (all optional): `{"drain": true, "timeout": 300, "capture_timeout": 120}`; `timeout` in `(0, 3600]` seconds bounds the drain, `capture_timeout` the capture itself (the watchdog). Without `drain`, what is running is preempted and recomputes.
+Body (all optional): `{"drain": true, "timeout": 300, "capture_timeout": 120}`; `timeout` in `(0, 3600]` seconds bounds the drain, `capture_timeout` the capture itself (the watchdog). Without `drain` the engines must already be idle: an engine with requests in flight refuses (the refusal is voted by the preflight, so no engine is left waiting in the capture).
 
 200, every engine has its graphs again:
 
@@ -92,7 +92,8 @@ Two failures cannot be recovered in process, and the report says `restart_requir
 - `wedged` (504 with the report; 503 `restart_required: true` for every later call; `/health`
   503; `atom:engine_wedged_engines`): a rank did not finish within `capture_timeout`, stuck in a
   collective its peer left (a failure inside a forward between its collectives, or inside a
-  collective kernel: only the watchdog sees it). The hold is not lifted; restart the process.
+  collective kernel: only the watchdog sees it). The drain scope is not left, so the hold stays
+  (the engine cannot exit it cleanly while a rank is stuck); restart the process.
 - the engines serve eagerly but `recapture` can no longer succeed (500 with the report, then 409
   for every later call): after a failure in the recording on one rank of a TP group, aiter's
   custom all-reduce keeps the graph buffers the ranks recorded and registers them by position,
