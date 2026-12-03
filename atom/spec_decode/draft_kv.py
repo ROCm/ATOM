@@ -17,7 +17,7 @@ DRAFT_KV_ROWS = "draft_kv"
 
 # The methods whose proposer calls `draft_kv_builder`; the others (MTP, ngram) run
 # the target's own layers or have no draft model.
-DRAFT_POOL_METHODS = ("eagle3", "dspark")
+DRAFT_POOL_METHODS = ("eagle3", "dspark", "dflash")
 
 
 def draft_owns_kv_pool(config) -> bool:

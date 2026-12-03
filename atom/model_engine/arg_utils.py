@@ -526,7 +526,7 @@ class EngineArgs:
             "--method",
             type=str,
             default=None,
-            choices=["mtp", "eagle3", "dspark"],
+            choices=["mtp", "eagle3", "dspark", "dflash"],
             help="Speculative method",
         )
         parser.add_argument(
@@ -540,7 +540,7 @@ class EngineArgs:
             type=str,
             default=None,
             help="Path to a standalone draft-model checkpoint. Required when "
-            "--method eagle3; optional for --method dspark (needed for the "
+            "--method eagle3 or dflash; optional for --method dspark (needed for the "
             "DFlash-backbone drafts such as Kimi-K3-DSpark, omitted for "
             "V4-Pro-DSpark which ships inside the target checkpoint).",
         )
@@ -1028,6 +1028,8 @@ class EngineArgs:
             synthetic_acceptance_length = kwargs.pop("spec_decode_acceptance_length")
             if method == "eagle3" and not draft_model:
                 raise ValueError("--draft-model is required when --method eagle3.")
+            if method == "dflash" and not draft_model:
+                raise ValueError("--draft-model is required when --method dflash.")
             if draft_model and method == "mtp":
                 raise ValueError(
                     "--draft-model is not supported with --method mtp: the MTP "

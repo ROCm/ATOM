@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config
+from atom.config import Config, spec_uses_block_drafter
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -995,10 +995,11 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
-        has_spec = config.speculative_config is not None
+        spec_config = getattr(config, "speculative_config", None)
+        has_spec = spec_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
-            config.speculative_config.num_speculative_tokens if self.use_spec else 0
+            spec_config.num_speculative_tokens if self.use_spec else 0
         )  # type: ignore
         # Successor-token metadata belongs to the drafter, not to whether this
         # engine verifies drafts. A P/D producer keeps the drafter loaded and
@@ -1007,9 +1008,8 @@ class Scheduler:
         # chunks without `next_token_ids`: compute_draft_kv returned without
         # writing draft KV, and the DP alignment pass kept its dummy anchor.
         # DSpark drafts from aux hidden states and does not read the successor.
-        self.drafter_needs_next_token = has_spec and not (
-            config.speculative_config.use_dspark()
-        )
+        is_block_drafter = spec_uses_block_drafter(spec_config)
+        self.drafter_needs_next_token = has_spec and not is_block_drafter
         pp_size = getattr(config, "pipeline_parallel_size", 1)
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
@@ -1017,7 +1017,7 @@ class Scheduler:
         # costs.
         self.draft_lookahead = draft_kv_lookahead(
             self.mtp_k,
-            block_drafter=(has_spec and config.speculative_config.use_dspark()),
+            block_drafter=is_block_drafter,
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)

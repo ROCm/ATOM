@@ -41,6 +41,38 @@ from atom.plugin.prepare import _set_framework_backbone
 
 logger = logging.getLogger("atom")
 
+
+class _ATOMLMHeadQuantMethod:
+    """vLLM logits-processor adapter for ATOM's shared ParallelLMHead."""
+
+    @staticmethod
+    def apply(layer, hidden_states: torch.Tensor, bias=None) -> torch.Tensor:
+        if bias is not None:
+            raise ValueError("ATOM ParallelLMHead owns its bias internally")
+        local_logits = getattr(layer, "local_logits", None)
+        if callable(local_logits):
+            return local_logits(hidden_states)
+        if int(getattr(layer, "tp_size", 1)) != 1:
+            raise RuntimeError(
+                "ATOM DFlash2 requires ParallelLMHead.local_logits for TP > 1"
+            )
+        return layer(hidden_states)
+
+    @staticmethod
+    def process_weights_after_loading(layer) -> None:
+        return None
+
+
+class _ATOMLMHeadShardIndices:
+    def __init__(self, lm_head) -> None:
+        self.org_vocab_start_index = int(lm_head.vocab_start_idx)
+        owned_vocab = int(lm_head.vocab_end_idx) - self.org_vocab_start_index
+        self.num_org_vocab_padding = max(
+            0,
+            int(lm_head.num_embeddings_per_partition) - owned_vocab,
+        )
+
+
 # vLLM 0.29 resolves the MTP draft of DSA-family targets (``deepseek_v32``,
 # ``glm_moe_dsa``, i.e. DeepSeek-V3.2 and GLM-5.x) to "DeepseekV32MTPModel";
 # 0.28 called the very same draft block "DeepSeekMTPModel". Both names map onto
@@ -443,6 +475,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.is_mtp = False
         self.is_eagle3 = False
         self.is_dspark = False
+        self.is_dflash2_target = False
         self._mtp_target_hidden_states = None
         speculative_config = getattr(vllm_config, "speculative_config", None)
         if speculative_config is not None:
@@ -458,6 +491,12 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         model_arch = _normalize_atom_model_arch(selected_model_arch)
         draft_model_config = getattr(speculative_config, "draft_model_config", None)
         draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        draft_arch = _safe_get_first_arch(draft_model_config)
+        self.is_dflash2_target = (
+            getattr(speculative_config, "method", None) == "dflash"
+            and draft_arch == "DFlash2DraftModel"
+            and selected_model_arch == main_model_arch
+        )
         self.is_mtp_draft_model = self.is_mtp and selected_model_arch != main_model_arch
         self.is_eagle3_draft_model = (
             self.is_eagle3
@@ -682,10 +721,14 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self._enable_mtp_input_masking_for_vllm()
         if self.is_eagle3_draft_model:
             self._enable_eagle3_draft_interface()
-        elif (self.is_eagle3 and self._eagle3_uses_aux_hidden_state()) or (
-            # DSpark targets are tapped through the same SupportsEagle3 surface.
-            self.is_dspark
-            and not self.is_dspark_draft_model
+        elif (
+            (self.is_eagle3 and self._eagle3_uses_aux_hidden_state())
+            or (
+                # DSpark targets are tapped through the same SupportsEagle3 surface.
+                self.is_dspark
+                and not self.is_dspark_draft_model
+            )
+            or self.is_dflash2_target
         ):
             self._enable_eagle3_target_interface()
         if self.is_mtp and model_arch in _DEEPSEEK_V4_ARCHES:
@@ -715,9 +758,11 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             # profile_run crash this comment opens with. Not done here because
             # no CI cell runs V4 under V2, so the change would ship unmeasured.
             self.get_mtp_target_hidden_states = self._get_mtp_target_hidden_states
-        if self.is_mtp or self.is_eagle3:
+        if self.is_mtp or self.is_eagle3 or self.is_dflash2_target:
             # Mirror nested attributes required by vLLM speculative decoding.
             self._expose_spec_decode_attrs()
+        if self.is_dflash2_target:
+            self._enable_dflash2_target_lm_head()
 
         # For sparse MLA, register the Indexer's DeepseekV32IndexerCache as
         # a virtual subclass of vLLM's AttentionLayerBase so vLLM can discover
@@ -970,17 +1015,17 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         the same prefix convention as other attention layers (the prefix
         parameter passed at construction, e.g. 'model.layers.0...k_cache').
         """
-        from atom.models.deepseek_v2 import DeepseekV32IndexerCache
-
         # Find indexer cache instances. module.prefix is the ATOM-internal
         # prefix set during __init__ (e.g. "model.layers.0.self_attn.indexer.k_cache").
-        indexer_caches = []
-        for _name, module in self.model.named_modules():
-            if isinstance(module, DeepseekV32IndexerCache):
-                indexer_caches.append(module)
-
+        indexer_caches = [
+            module
+            for _name, module in self.model.named_modules()
+            if type(module).__name__ == "DeepseekV32IndexerCache"
+        ]
         if not indexer_caches:
             return
+
+        from atom.models.deepseek_v2 import DeepseekV32IndexerCache
 
         try:
             from vllm.model_executor.layers.attention_layer_base import (
@@ -1129,6 +1174,24 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
             attach_v41_target_lm_head(self, model)
 
+    def _enable_dflash2_target_lm_head(self) -> None:
+        heads = []
+        for owner in (self, *self._inner_model_chain(self.model)):
+            lm_head = getattr(owner, "lm_head", None)
+            if isinstance(lm_head, nn.Module) and all(
+                lm_head is not existing for existing in heads
+            ):
+                heads.append(lm_head)
+        if not heads:
+            raise RuntimeError(
+                "Qwen3.8 DFlash2 target does not expose a shared lm_head"
+            )
+        for lm_head in heads:
+            if not hasattr(lm_head, "quant_method"):
+                lm_head.quant_method = _ATOMLMHeadQuantMethod()
+            if not hasattr(lm_head, "shard_indices"):
+                lm_head.shard_indices = _ATOMLMHeadShardIndices(lm_head)
+
     def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         # Following ATOM server mode, perfer the draft's configured IDs that
         # are already resolved from the possibly nested eagle_config by ATOM's
@@ -1185,7 +1248,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if not self.pp_group.is_first_rank:
             assert intermediate_tensors is not None
             input_ids = None
