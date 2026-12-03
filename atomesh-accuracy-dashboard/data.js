@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796240397264,
+  "lastUpdate": 1796315148281,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -5830,6 +5830,48 @@ window.BENCHMARK_DATA = {
             "value": 0.7809,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46924009247 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612021533 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1471 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "yajizhan@amd.com",
+            "name": "jasen",
+            "username": "Jasen2201"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f22cae23b836dc6984cc1dff0b17459d56166522",
+          "message": "[ATOM gRPC] atomesh: an ATOM gRPC client, ATOM's protos in every build, the shared P/D rank mapping (#3675)\n\natomesh's gRPC router spoke only SGLang's and vLLM's protocols, its shipped binary compiled neither ATOM proto, and ATOM's P/D rank mapping was private to the HTTP P/D router.\n\n- `apply_atom_pd_rank_mapping_policy` and `parse_atom_prefill_info` move from `PDRouter` to `core/placement/backend/atom.rs`, unchanged, so a gRPC P/D router picks the same ranks.\n- Every build compiles engine_v1 and atom.grpc.v1 from the repository root (`build.rs`); `tonic-prost` and `protox` are plain dependencies and `atom-engine` gates only the EngineCore driver. `Inbound` decodes ZMQ messages and gRPC `Frames` alike, and `build_mesh.sh` copies both protos beside the mesh. The mesh CI lane also runs, and its build counts as dirty, when either proto changes.\n- `AtomClient` (`RuntimeType::Atom`): a GenerateRequest carries ATOM's `Sampling`, stop strings as id sequences, the DP rank and the DP session ids. `Dispatcher::dispatch` takes a `DispatchContext`: the request's tokenizer, which encodes the stop strings, and its headers, which give the session ids (`atom_bridge::session_ids`). Any reply size is read.\n- What an ATOM worker cannot serve is refused alike over the bridge and gRPC (`atom_bridge::unserved`): logprobs, `stop_token_ids`, an output-constraining `tool_choice`, `return_hidden_states`.\n- Each Complete passes through as ATOM sends it, siblings in `index` order, with its timing; its reason maps through the bridge's `finish_reason`, and it names no `matched_stop`, as ATOM's HTTP routes name none. A refusal keeps ATOM's HTTP status; a drop cancels the call. An ATOM P/D pair is refused: the dual dispatch would send both legs one GenerateRequest.\n- One `From<EngineError> for Response` answers engine failures on every route.\n- `ResponseContext.started` is when the router took the request: TTFT and `e2e_latency` count from there for every backend, so SGLang's and vLLM's now include preparing and connecting.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T18:34:55+08:00",
+          "tree_id": "ea9198fac95ead53bb23010514e120474e5e798e",
+          "url": "https://github.com/ROCm/ATOM/commit/f22cae23b836dc6984cc1dff0b17459d56166522"
+        },
+        "date": 1796315147466,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9477,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47087493732 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612031117 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9469 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8999,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47087493732 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031117 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1183 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.7877,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47087493732 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612031117 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.135 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
