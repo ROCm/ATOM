@@ -308,6 +308,9 @@ def test_the_mxfp8_producers_allocate_psc_rows(monkeypatch, m):
     )
     monkeypatch.setattr(T, "_K", k)
     monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
+    # the routed-row hand-off reads aiter's padded M; keep it out of these buckets
+    monkeypatch.setattr(T, "route_bucket", lambda m: False)
+    monkeypatch.setattr(T, "_routed_input", lambda x, m, h: (False, x))
     x = torch.zeros(m, h, dtype=torch.bfloat16)
     w = torch.zeros(h, dtype=torch.bfloat16)
     xq, _ = T.quant_mxfp8(x, 9856)
