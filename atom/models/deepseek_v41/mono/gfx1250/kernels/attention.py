@@ -1530,8 +1530,19 @@ def tp3_push(c, region, tag):
     if (b < NOWN) & (t < TPG2):
         for o in range_constexpr(4):
             if o != rank:
-                hx.put2(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16, wv[0], wv[1], tag)
+                hx.gstore_b128_sys(c["recv"][o] + (i64((region * 4) * TP_TG) + i64(rank * TP_TG) + i64(b * TPG2 + t)) * 16,
+                                   fx.Vector.from_elements([wv[0], I32(tag), wv[1], I32(tag)], I32))   # (b128) {d0, tag, d1, tag}: one SCOPE_SYS 16 B store (was put2: two 8 B SYS stores)
     return wv
+
+
+def _tp3_peek(gps):
+    """(b128) each peer's 16 B {d0, tag, d1, tag} in one load (was: two 8 B SYS peeks) -> [(payload, tag)] x 2 a peer"""
+    out = []
+    for gp in gps:
+        g4 = hx.gload(gp, I32, 4, nt=True, align=16)
+        out.append((g4[0], g4[1]))
+        out.append((g4[2], g4[3]))
+    return out
 
 
 @ASTRewriter.transform
@@ -1548,7 +1559,7 @@ def tp3_sum(c, region, tag, own):
         sh = [(own[k] & I32(-65536)).bitcast(F32) for k in range(2)]
         gps = [c["recv"][rank] + (i64((region * 4) * TP_TG) + i64(o * TP_TG) + i64(b * TPG2 + t)) * 16 for o in range(4) if o != rank]
         t0 = hx.clock()
-        pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
+        pg = _tp3_peek(gps)
         bad_ = I32(0)
         for k in range_constexpr(6):
             bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
@@ -1556,7 +1567,7 @@ def tp3_sum(c, region, tag, own):
         while (bad_ != 0) & (hx.clock() - t0 < fx.Int64(hx.POLL_TICKS)) & (st_ == fx.Int32(0)):
             hx.s_sleep(0)
             st_ = hx._stop_due(st_, t0)
-            pg = [hx.peek(gp + i64(8 * h)) for gp in gps for h in range(2)]
+            pg = _tp3_peek(gps)
             bad_ = I32(0)
             for k in range_constexpr(6):
                 bad_ = bad_ | (pg[k][1] != tag).select(I32(1), I32(0))
