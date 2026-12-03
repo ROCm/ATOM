@@ -844,7 +844,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_CTX_KV_ONLY": lambda: _flag_env("ATOM_DSPARK_CTX_KV_ONLY"),
     # MiniMax-M3.1 DSpark draft: sample the block off each rank's vocab shard of
     # the LM head, exchanging (max, id) per position instead of all-gathering the
-    # [B * T, V] logits. Same ids. Default off for A/B.
+    # [B * T, V] logits. Same ids. Under DP attention (a whole LM head on every
+    # rank) the vocab is sharded over the DP group instead, on the draft passes
+    # the DP-sharded draft argmax takes (one height on every rank, at most
+    # ATOM_DP_DRAFT_ARGMAX_MAX_ROWS rows): the ids are the whole-vocab ones up to
+    # the shard GEMM's rounding of a base logit. Default off for A/B.
     "ATOM_DSPARK_SHARDED_MARKOV": lambda: _flag_env("ATOM_DSPARK_SHARDED_MARKOV"),
     "ATOM_SAMPLER_SPLIT_V_MAX_ROWS": lambda: int(
         os.getenv("ATOM_SAMPLER_SPLIT_V_MAX_ROWS", "256")

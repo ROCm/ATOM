@@ -53,12 +53,17 @@ The draft ships no embedding or LM head; both are the target's.
 
 import functools
 import inspect
+import logging
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from aiter import QuantType, dtypes
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
-from aiter.dist.parallel_state import get_tensor_model_parallel_world_size, get_tp_group
+from aiter.dist.parallel_state import (
+    get_dp_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
@@ -117,7 +122,10 @@ def _draft_fused_ar() -> bool:
 # with a persistent zero residual, and the drafted ids written by the Markov launch (anchor included) into
 # persistent storage the draft graph hands back without a clone -- 4 fewer graph nodes and no copy after the
 # replay, same values. False keeps the previous launches (A/B).
+logger = logging.getLogger("atom")
 _DRAFT_NODE_TRIMS = True
+# the DP-sharded Markov sampling's first block, logged once a process
+_DP_MARKOV_LOGGED: set = set()
 # Trimmed paths taken (counted per call, so a recording shows each once per pass it captured).
 NODE_TRIM_STATS = {"trim_embed": 0, "trim_zero_res": 0, "trim_anchor": 0, "trim_ids": 0}
 
@@ -1369,6 +1377,90 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             and markov.markov_w2.weight.dtype is markov.markov_w1.weight.dtype
         )
 
+    def _dp_sharded_markov_sample(self, rows: int) -> bool:
+        """``ATOM_DSPARK_SHARDED_MARKOV`` under DP attention, where the LM head is
+        whole on every rank (TP 1): shard its vocabulary over the DP group
+        instead (``_dp_sharded_markov``). Every rank must reach the same verdict,
+        so the per-step conditions are the DP-agreed ones the DP-sharded draft
+        argmax uses (``ParallelLMHead._can_use_dp_sharded_argmax``): a draft pass
+        of one height on every rank (``running_tokens_are_unified``, reduced over
+        DP: ``dp_metadata``), at most ATOM_DP_DRAFT_ARGMAX_MAX_ROWS rows (the
+        hidden gather grows with them), a vocabulary the DP group divides."""
+        head, markov = self.lm_head, self.markov_head
+        if not (
+            envs.ATOM_DSPARK_SHARDED_MARKOV
+            and head.tp_size == 1
+            and head.bias is None
+            and markov.fused_sample
+            and markov.markov_w1.weight.dtype in (torch.bfloat16, torch.float16)
+            and markov.markov_w2.weight.dtype is markov.markov_w1.weight.dtype
+        ):
+            return False
+        fc = get_forward_context()
+        context = fc.context
+        if (
+            context is None
+            or fc.dp_metadata is None
+            or not getattr(context, "running_tokens_are_unified", False)
+            or int(context.running_tokens) != rows
+            or rows > envs.ATOM_DP_DRAFT_ARGMAX_MAX_ROWS
+        ):
+            return False
+        dp = get_dp_group()
+        return dp.world_size > 1 and head.weight.shape[0] % dp.world_size == 0
+
+    def _dp_sharded_markov(self, hidden, anchor_ids, num_draft, out_ids):
+        """The block's ids off this rank's DP vocab shard of the (replicated) LM
+        head: every rank gathers the DP group's ``[bs, T]`` block rows (one
+        height on every rank), projects them onto its ``V / dp`` vocabulary
+        slice, and samples each position with ``dspark_markov_argmax_tp`` over
+        the DP group (only ``(max, id)`` cross ranks); each rank keeps its own
+        rows. Writes ``out_ids`` (``[bs, T + 1]``, column 0 the anchors) and
+        returns this rank's Markov embeddings ``[bs, T, r]``. The ids are the
+        whole-vocab sampler's but for the rare column whose base logit the shard
+        GEMM rounds differently from the replicated head's (other M and N): the
+        target's verification decides what is kept either way."""
+        from atom.model_ops.dspark_markov_sample import dspark_markov_argmax_tp
+
+        dp = get_dp_group()
+        world, rank = dp.world_size, dp.rank_in_group
+        head, markov = self.lm_head, self.markov_head
+        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        bs = anchor_ids.shape[0]
+        vshard = head.weight.shape[0] // world
+        # rank-major: rank i's block rows are rows i * bs .. of each gathered tensor
+        hidden_all = dp.all_gather(hidden.contiguous(), dim=0, use_custom=use_custom)
+        anchors_all = dp.all_gather(anchor_ids.contiguous(), dim=0, use_custom=False)
+        weight = head.weight[rank * vshard : (rank + 1) * vshard]
+        base_logits = tgemm.mm(hidden_all, weight).view(world * bs, num_draft, -1)
+        w1 = markov.markov_w1.weight
+        ids_all = anchors_all.new_empty(world * bs, num_draft + 1)
+        ids_all[:, 0] = anchors_all
+        stack_all = w1.new_empty(world * bs, num_draft, w1.shape[1])
+        for k in range(num_draft):
+            dspark_markov_argmax_tp(
+                base_logits[:, k],
+                ids_all[:, k],
+                w1,
+                markov.markov_w2.weight,
+                ids_all[:, k + 1],
+                rank * vshard,
+                dp,
+                use_custom=use_custom,
+                embed_out=stack_all[:, k],
+            )
+        if not _DP_MARKOV_LOGGED:
+            _DP_MARKOV_LOGGED.add(True)
+            logger.info(
+                "MiniMax-M3 DSpark: Markov sampling on the DP vocab shard "
+                "(ATOM_DSPARK_SHARDED_MARKOV, DP %d, first at %d rows a rank)",
+                world,
+                bs,
+            )
+        mine = slice(rank * bs, (rank + 1) * bs)
+        out_ids.copy_(ids_all[mine])
+        return stack_all[mine]
+
     def head_and_sample(self, hidden, anchor_ids, num_draft):
         bs = anchor_ids.shape[0]
         trims = _DRAFT_NODE_TRIMS
@@ -1400,6 +1492,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                     use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
                     embed_out=markov_stack[:, k],
                 )
+        elif self._dp_sharded_markov_sample(hidden.shape[0]):
+            markov_stack = self._dp_sharded_markov(
+                hidden, anchor_ids, num_draft, out_ids
+            )
         else:
             base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
             markov_stack = None
