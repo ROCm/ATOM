@@ -452,6 +452,12 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # PAGE regions a whole-model (PP=1) peer's target publishes, set on a PP
+    # stage beside `block_region_consumer_indices`: a draft with a pool of its
+    # own is never split over stages, so the peer lists its regions right after
+    # these, and `merge_pages` places this stage's copies there. Appended for
+    # positional compatibility.
+    peer_block_region_count: int | None = None
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is
@@ -487,9 +493,32 @@ class KVTransferTensors:
 
         Replication is a whole-PAGE declaration: one sharded contributor makes
         the combined object sharded even when this one alone is replicated.
+
+        On a PP stage this stage's regions carry their place in a whole-model
+        peer (`block_region_consumer_indices`). The contributor is whole on
+        every stage that has it, so the peer lists its regions, in the same
+        order, after its target's `peer_block_region_count`; left unplaced, the
+        two lists would differ in length and the connector would refuse them.
         """
         if not other.pages:
             return
+        if self.block_region_consumer_indices is not None:
+            if self.peer_block_region_count is None:
+                raise ValueError(
+                    "this PP stage places its PAGE regions in a whole-model peer "
+                    "but names no peer_block_region_count to place the "
+                    f"{len(other.pages)} appended draft regions after"
+                )
+            if other.block_region_consumer_indices is not None:
+                raise ValueError(
+                    "an appended PAGE contributor must be whole on this stage; "
+                    "it carries consumer indices of its own"
+                )
+            base = self.peer_block_region_count
+            self.block_region_consumer_indices = [
+                *self.block_region_consumer_indices,
+                *range(base, base + len(other.pages)),
+            ]
         self.pages.extend(other.pages)
         self.tp_replication_factor = math.gcd(
             self.tp_replication_factor, other.tp_replication_factor

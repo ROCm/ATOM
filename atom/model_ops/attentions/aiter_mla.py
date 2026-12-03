@@ -404,8 +404,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         spec_config = getattr(runner.config, "speculative_config", None)
         # A draft with a pool of its own is owned by `draft_kv_builder`. Only
         # draft layers that share the target MLA pool belong in this pool's
-        # global KV/index-cache layout.
-        if spec_config is None or hasattr(runner, "draft_kv_builder"):
+        # global KV/index-cache layout. Asked of the config, not of the runner:
+        # a PP stage without the draft has no `draft_kv_builder`, and must count
+        # the same as the stage that has one.
+        from atom.spec_decode.draft_kv import draft_owns_kv_pool
+
+        if (
+            spec_config is None
+            or hasattr(runner, "draft_kv_builder")
+            or draft_owns_kv_pool(runner.config)
+        ):
             return 0
         draft_hf_config = spec_config.draft_model_hf_config
         # Every PP stage sees the whole draft stack: a draft is not split, so

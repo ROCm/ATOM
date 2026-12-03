@@ -222,6 +222,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             )
             tensors.block_region_consumer_indices = mla
             tensors.slot_region_consumer_indices = slots
+            # A whole-model peer's MLA rows: every full-attention layer's, then a
+            # draft's that lives in this pool. A draft with a pool of its own
+            # (the DSpark GQA draft) is merged after them by `ModelRunner`, and
+            # `merge_pages` places it from here.
+            tensors.peer_block_region_count = (
+                len(set(self.model_runner.full_attention_layers))
+                + self._global_num_draft_layers()
+            )
         return tensors
 
     def _kda_slot_tp_segments(self, num_regions: int) -> list[tuple[int, ...] | None]:
