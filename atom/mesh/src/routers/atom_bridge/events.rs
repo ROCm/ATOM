@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::routers::token_handle::{
     engine_error::EngineError,
-    token_chunk::{FinishReason, SeqTiming, TokenChunk, Usage, WorkerMeta},
+    token_chunk::{FinishReason, MatchedStop, SeqTiming, TokenChunk, Usage, WorkerMeta},
     token_handle::TokenSource,
 };
 
@@ -272,10 +272,11 @@ impl SeqEventSource {
             cached_tokens: 0,
         });
         let completion_tokens = sibling.output.len() as u32;
+        let (reason, matched_stop) = finish_reason(finish.reason.as_deref());
         TokenChunk::Complete {
             token_ids: sibling.output,
-            finish_reason: finish_reason(finish.reason.as_deref()),
-            matched_stop: None,
+            finish_reason: reason,
+            matched_stop,
             usage: Usage {
                 prompt_tokens,
                 completion_tokens,
@@ -312,16 +313,19 @@ impl SeqEventSource {
 
 /// The engine's reason (`Sequence.leave_reason`) in OpenAI's terms, as the
 /// Python server's `openai_stop_reason` maps it: a length cap is `length`,
-/// and every other end -- `eos`, `stop_sequence`, `stop_<token_id>` (a model
-/// with more than one EOS), `aborted`, `rejected`, `unschedulable: ...`, or
-/// none -- is `stop`. Passing an unknown reason through would reach the
-/// client as a `finish_reason` it does not know, and the render upgrades
-/// only `stop` to `tool_calls` when the reply called a tool.
-pub(crate) fn finish_reason(reason: Option<&str>) -> FinishReason {
-    match reason {
+/// `tool_calls` stays, and every other end -- `eos`, `stop_sequence`,
+/// `stop_<token_id>` (a model with more than one EOS), `aborted`, `rejected`,
+/// `unschedulable: ...`, or none -- is `stop`. Passing an unknown reason through
+/// would reach the client as a `finish_reason` it does not know. A `stop_<token_id>`
+/// also names its token, the `matched_stop` ATOM's `/generate` reports.
+pub(crate) fn finish_reason(reason: Option<&str>) -> (FinishReason, Option<MatchedStop>) {
+    let finish = match reason {
         Some("max_tokens" | "max_new_tokens" | "length") => FinishReason::Length,
+        Some("tool_calls") => FinishReason::ToolCalls,
         _ => FinishReason::Stop,
-    }
+    };
+    let stop_id = reason.and_then(|r| r.strip_prefix("stop_")?.parse().ok());
+    (finish, stop_id.map(MatchedStop::TokenId))
 }
 
 impl Stream for SeqEventSource {
@@ -470,23 +474,33 @@ mod tests {
     #[test]
     fn engine_reasons_map_as_the_python_server_maps_them() {
         for reason in ["max_tokens", "max_new_tokens", "length"] {
-            assert!(matches!(finish_reason(Some(reason)), FinishReason::Length));
+            assert!(matches!(
+                finish_reason(Some(reason)),
+                (FinishReason::Length, None)
+            ));
         }
         for reason in [
             "eos",
             "stop_sequence",
-            "stop_151645",
             "aborted",
             "rejected",
             "unschedulable: prompt too long",
             "",
         ] {
             assert!(
-                matches!(finish_reason(Some(reason)), FinishReason::Stop),
+                matches!(finish_reason(Some(reason)), (FinishReason::Stop, None)),
                 "{reason}"
             );
         }
-        assert!(matches!(finish_reason(None), FinishReason::Stop));
+        assert!(matches!(finish_reason(None), (FinishReason::Stop, None)));
+        assert!(matches!(
+            finish_reason(Some("stop_151645")),
+            (FinishReason::Stop, Some(MatchedStop::TokenId(151645)))
+        ));
+        assert!(matches!(
+            finish_reason(Some("tool_calls")),
+            (FinishReason::ToolCalls, None)
+        ));
     }
 
     #[test]

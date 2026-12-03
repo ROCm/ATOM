@@ -220,6 +220,7 @@ impl Dispatcher for BridgeDispatcher {
         &self,
         _placement: &PlacementPlan,
         payload: &mut GenerationPayload,
+        _tokenizer: &Arc<dyn crate::tokenizer::traits::Tokenizer>,
     ) -> Result<TokenHandle, EngineError> {
         let started_at = std::time::Instant::now();
         let request = BridgeRequest::from_payload(payload, &RequestExtras::current())

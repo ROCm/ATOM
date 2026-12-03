@@ -989,6 +989,8 @@ mod e_generation_payload {
             stream: false,
             return_hidden_states: false,
             log_metrics: false,
+            dp_session_id: None,
+            dp_parent_session_id: None,
         }
     }
 

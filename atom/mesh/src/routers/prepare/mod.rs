@@ -7,6 +7,7 @@ use http::HeaderMap;
 use tracing::error;
 use uuid::Uuid;
 
+use crate::routers::atom_bridge::session_ids;
 use crate::{
     app_context::AppContext,
     protocols::{
@@ -126,7 +127,7 @@ pub fn prepare_chat_with(
     );
 
     let request_id = format!("chatcmpl-{}", Uuid::new_v4());
-    let payload = build_chat_payload(
+    let mut payload = build_chat_payload(
         request_id.clone(),
         &req,
         &body_ref,
@@ -134,6 +135,8 @@ pub fn prepare_chat_with(
         token_ids,
         tool_constraints,
     );
+    (payload.dp_session_id, payload.dp_parent_session_id) =
+        headers.as_ref().map(session_ids).unwrap_or_default();
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -187,8 +190,10 @@ pub fn prepare_generate(
         .rid
         .clone()
         .unwrap_or_else(|| format!("gen-{}", Uuid::new_v4()));
-    let payload =
+    let mut payload =
         build_generate_payload(request_id.clone(), &req, original_text.clone(), token_ids);
+    (payload.dp_session_id, payload.dp_parent_session_id) =
+        headers.as_ref().map(session_ids).unwrap_or_default();
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -270,6 +275,8 @@ pub(crate) fn build_chat_payload(
         stream: req.stream,
         return_hidden_states: req.return_hidden_states,
         log_metrics: false,
+        dp_session_id: None,
+        dp_parent_session_id: None,
     }
 }
 
@@ -321,6 +328,8 @@ pub(crate) fn build_generate_payload(
         stream: req.stream,
         return_hidden_states: req.return_hidden_states,
         log_metrics: req.log_metrics,
+        dp_session_id: None,
+        dp_parent_session_id: None,
     }
 }
 
