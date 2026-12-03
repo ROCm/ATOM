@@ -317,7 +317,7 @@
 <td><p>FP8 E4M3 (delayed scaling)</p></td>
 </tr>
 <tr class="row-odd"><td><p>Backends</p></td>
-<td><p>Megatron-LM, FSDP</p></td>
+<td><p>Megatron-LM, FSDP (DeepSpeed ZeRO for 7B pretraining)</p></td>
 </tr>
 <tr class="row-even"><td><p>Hardware</p></td>
 <td><p>AMD Instinct MI300X (1–8 GPUs)</p></td>
@@ -364,6 +364,61 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
 <section id="lora-support">
 <h2>LoRA Support<a class="headerlink" href="#lora-support" title="Link to this heading">¶</a></h2>
 <p>LoRA runs through <code class="docutils literal notranslate"><span class="pre">run_lora_finetune_llama2_70b.sh</span></code> (Megatron) and <code class="docutils literal notranslate"><span class="pre">run_fsdp_lora_7b.sh</span></code> (FSDP); <code class="docutils literal notranslate"><span class="pre">run_finetune.sh</span></code> lists every environment variable and default. See <a class="reference internal" href="../advance/lora.html"><span class="doc">LoRA</span></a> for details on LoRA configuration.</p>
+</section>
+<section id="deepspeed-zero-pretraining-llama2-7b">
+<h2>DeepSpeed ZeRO Pretraining (Llama2-7B)<a class="headerlink" href="#deepspeed-zero-pretraining-llama2-7b" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">run_deepspeed_pretrain_llama2_7b.sh</span></code> pretrains Llama2-7B on DeepSpeed with Lumen on 8 GPUs, using mock data generated on first run and the public <code class="docutils literal notranslate"><span class="pre">NousResearch/Llama-2-7b-hf</span></code> tokenizer. ZeRO-1/2 run in BF16 or Lumen FP8; ZeRO-3 runs in BF16 only.</p>
+<p>DeepSpeed must be installed with <code class="docutils literal notranslate"><span class="pre">--no-deps</span></code>: unconstrained pip resolution can replace the ROCm PyTorch and Triton in the image with CUDA wheels. From the ATOM repository root, either install the pinned versions or build the example image:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="nv">hjson</span><span class="o">==</span><span class="m">3</span>.1.0
+pip<span class="w"> </span>install<span class="w"> </span>--no-deps<span class="w"> </span><span class="nv">accelerate</span><span class="o">==</span><span class="m">1</span>.14.0<span class="w"> </span><span class="nv">deepspeed</span><span class="o">==</span><span class="m">0</span>.19.8
+pip<span class="w"> </span>install<span class="w"> </span>--no-deps<span class="w"> </span>-e<span class="w"> </span>./atomrl
+
+docker<span class="w"> </span>build<span class="w"> </span>-f<span class="w"> </span>atomrl/lumen/examples/llama2/Dockerfile.deepspeed<span class="w"> </span>-t<span class="w"> </span>atomrl-lumen-deepspeed<span class="w"> </span>.
+</pre></div>
+</div>
+<p>Then launch:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">ZERO_STAGE</span><span class="o">=</span><span class="m">2</span><span class="w"> </span><span class="nv">PRECISION</span><span class="o">=</span>bf16<span class="w"> </span>bash<span class="w"> </span>atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+<span class="nv">ZERO_STAGE</span><span class="o">=</span><span class="m">2</span><span class="w"> </span><span class="nv">PRECISION</span><span class="o">=</span>fp8<span class="w"> </span><span class="nv">FP8_SCALING</span><span class="o">=</span>dynamic<span class="w"> </span>bash<span class="w"> </span>atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+<span class="nv">ZERO_STAGE</span><span class="o">=</span><span class="m">3</span><span class="w"> </span><span class="nv">PRECISION</span><span class="o">=</span>bf16<span class="w"> </span>bash<span class="w"> </span>atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+</pre></div>
+</div>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Notes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ZERO_STAGE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">2</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">2</span></code> or <code class="docutils literal notranslate"><span class="pre">3</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">PRECISION</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bf16</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bf16</span></code> or <code class="docutils literal notranslate"><span class="pre">fp8</span></code>; <code class="docutils literal notranslate"><span class="pre">fp8</span></code> is rejected with ZeRO-3</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">FP8_SCALING</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">delayed</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">delayed</span></code> (hybrid format), <code class="docutils literal notranslate"><span class="pre">dynamic</span></code> or <code class="docutils literal notranslate"><span class="pre">blockwise2d</span></code> (E4M3)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MBS</span></code> / <code class="docutils literal notranslate"><span class="pre">GBS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> / <code class="docutils literal notranslate"><span class="pre">256</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">GBS</span></code> must be divisible by <code class="docutils literal notranslate"><span class="pre">MBS</span> <span class="pre">×</span> <span class="pre">NPROC_PER_NODE</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">SEQ_LEN</span></code> / <code class="docutils literal notranslate"><span class="pre">TRAIN_STEPS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">4096</span></code> / <code class="docutils literal notranslate"><span class="pre">50</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">NPROC_PER_NODE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
+<td><p>GPUs per node</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>CPU/NVMe offload, DeepSpeed-native FP8, LoRA and FP8 attention are rejected before the model is patched. Checkpoint resume needs the same world size as the original run. <a class="reference external" href="https://github.com/ROCm/ATOM/pull/4041">ROCm/ATOM#4041</a> validated ZeRO-1/2/3 BF16 and ZeRO-2 FP8 with one-GPU smokes on MI350X; there are no 8-GPU reference step times yet.</p>
 </section>
 <section id="configuration-reference">
 <h2>Configuration Reference<a class="headerlink" href="#configuration-reference" title="Link to this heading">¶</a></h2>
@@ -507,6 +562,7 @@ bash<span class="w"> </span>examples/llama2/run_lora_finetune_llama2_70b.sh
 <li><a class="reference internal" href="#quick-launch">Quick Launch</a></li>
 <li><a class="reference internal" href="#enabling-fp8">Enabling FP8</a></li>
 <li><a class="reference internal" href="#lora-support">LoRA Support</a></li>
+<li><a class="reference internal" href="#deepspeed-zero-pretraining-llama2-7b">DeepSpeed ZeRO Pretraining (Llama2-7B)</a></li>
 <li><a class="reference internal" href="#configuration-reference">Configuration Reference</a><ul>
 <li><a class="reference internal" href="#megatron-backend">Megatron Backend</a></li>
 <li><a class="reference internal" href="#fsdp-backend">FSDP Backend</a></li>

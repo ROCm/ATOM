@@ -303,7 +303,7 @@
 <li><p><strong>FP8 training</strong> — E4M3, E5M2, hybrid and MXFP8 formats with delayed, dynamic, per-token, blockwise and blockwise2d scaling; FP8 attention (DPA / MHA), FP8 weight gradients, FP8 activation store. See <a class="reference internal" href="../advance/fp8_training.html"><span class="doc">FP8 Training</span></a>.</p></li>
 <li><p><strong>MXFP4 training</strong> — 4-bit Linear forward, dgrad and wgrad on gfx950, with a BF16 tail and packed-FP4 parameter all-gather under FSDP2. See <a class="reference internal" href="../advance/mxfp4_training.html"><span class="doc">MXFP4 Training</span></a>.</p></li>
 <li><p><strong>AITER kernels</strong> — attention, GEMM (including pre-shuffled FP8 blockscale), normalization, RoPE, MoE, fused MLP, convolution, cross-entropy and quantization, with ASM → CK → Triton fallback.</p></li>
-<li><p><strong>Training backends</strong> — Megatron-LM, PyTorch FSDP / FSDP2, and VeOmni for diffusion models. See <a class="reference internal" href="backends.html"><span class="doc">Training Backends</span></a>.</p></li>
+<li><p><strong>Training backends</strong> — Megatron-LM, PyTorch FSDP / FSDP2, DeepSpeed ZeRO-1/2/3 (ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute), and VeOmni for diffusion models. See <a class="reference internal" href="backends.html"><span class="doc">Training Backends</span></a>.</p></li>
 <li><p><strong>Distributed FP8</strong> — FP8 parameter all-gather, FP8 parameter manager for FSDP2 and Megatron, compute–communication overlap, and <a class="reference external" href="https://github.com/ROCm/mori">MORI</a> collectives and MoE dispatch. See <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed Training</span></a>.</p></li>
 <li><p><strong>LoRA</strong> — frozen-weight FP8 cache, skipped frozen-weight WGrad and FP8 base-weight storage. See <a class="reference internal" href="../advance/lora.html"><span class="doc">LoRA</span></a>.</p></li>
 <li><p><strong>Model patches</strong> — Hugging Face SDPA on AITER, diffusers RMSNorm fusion, AITER convolutions, a local-shard AdamW for FSDP2, and a Megatron patch registry. See <a class="reference internal" href="../advance/feature_catalog.html"><span class="doc">Feature Catalog</span></a> and <a class="reference internal" href="../advance/patch_registry.html"><span class="doc">Megatron Patch Registry</span></a>.</p></li>
@@ -314,7 +314,6 @@
 <span id="planned--in-progress"></span><h2>Planned / in progress<a class="headerlink" href="#planned-in-progress" title="Link to this heading">¶</a></h2>
 <p>The following are open or draft pull requests and tracking issues; the <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a> page links each one with its status.</p>
 <ul class="simple">
-<li><p><strong>DeepSpeed ZeRO-1/2/3</strong> — ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute.</p></li>
 <li><p><strong>Train/inference-aligned kernels</strong> — bitwise-equal training and ATOM rollout log-probs on Qwen3-8B and Qwen3-30B-A3B.</p></li>
 <li><p><strong>MXFP4</strong> — upstream AITER MXFP4 APIs, a shared linear-quant CLI, and MXFP4 training for Kimi-K3 DSpark.</p></li>
 <li><p><strong>New model support</strong> — Kimi-K3 / K3.1 (KDA, gated MLA / DSA, AttnRes, latent MoE) and GLM-5.3 training kernels.</p></li>

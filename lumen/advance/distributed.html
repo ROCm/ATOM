@@ -296,7 +296,7 @@
         <article role="main" id="furo-main-content">
           <section id="distributed-training">
 <h1>Distributed Training<a class="headerlink" href="#distributed-training" title="Link to this heading">¶</a></h1>
-<p>Lumen integrates with two distributed training backends: <strong>FSDP</strong> (PyTorch native) and <strong>Megatron-LM</strong>. The same Lumen configuration works with both — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle. VeOmni (FSDP2) is covered in <a class="reference internal" href="../examples/veomni.html"><span class="doc">Diffusion Models on VeOmni</span></a>, and DeepSpeed ZeRO support is in review (<a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>).</p>
+<p>Lumen integrates with three distributed training backends: <strong>FSDP</strong> (PyTorch native), <strong>Megatron-LM</strong> and <strong>DeepSpeed ZeRO</strong>. The same Lumen configuration works with each — Lumen detects the active backend and applies the appropriate FP8 parameter lifecycle. VeOmni (FSDP2) is covered in <a class="reference internal" href="../examples/veomni.html"><span class="doc">Diffusion Models on VeOmni</span></a>.</p>
 <section id="backend-comparison">
 <h2>Backend Comparison<a class="headerlink" href="#backend-comparison" title="Link to this heading">¶</a></h2>
 <div class="table-wrapper colwidths-auto docutils container">
@@ -419,6 +419,68 @@
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">--linear-fp4</span></code> selects MXFP4 instead of <code class="docutils literal notranslate"><span class="pre">--linear-fp8</span></code>. The example launchers (for example <code class="docutils literal notranslate"><span class="pre">examples/scripts/train_pretrain.sh</span></code>) assemble the full command; see <a class="reference internal" href="feature_catalog.html"><span class="doc">Feature Catalog</span></a> for every flag.</p>
+</section>
+</section>
+<section id="deepspeed-zero-backend">
+<h2>DeepSpeed ZeRO Backend<a class="headerlink" href="#deepspeed-zero-backend" title="Link to this heading">¶</a></h2>
+<p>DeepSpeed is an optional dependency. Install it with <code class="docutils literal notranslate"><span class="pre">--no-deps</span></code> (see the <a class="reference internal" href="../examples/llama2_sft.html"><span class="doc">Llama 2 DeepSpeed example</span></a>) so pip does not replace the ROCm PyTorch build.</p>
+<section id="supported-combinations">
+<h3>Supported combinations<a class="headerlink" href="#supported-combinations" title="Link to this heading">¶</a></h3>
+<div class="table-wrapper colwidths-auto docutils container">
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>ZeRO stage</p></th>
+<th class="head"><p>BF16 compute</p></th>
+<th class="head"><p>Lumen FP8 compute</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>ZeRO-1</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-odd"><td><p>ZeRO-2</p></td>
+<td><p>Yes</p></td>
+<td><p>Yes</p></td>
+</tr>
+<tr class="row-even"><td><p>ZeRO-3</p></td>
+<td><p>Yes</p></td>
+<td><p>No</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>FP8 compute uses <code class="docutils literal notranslate"><span class="pre">format=&quot;hybrid&quot;</span></code> with delayed scaling, or <code class="docutils literal notranslate"><span class="pre">format=&quot;fp8_e4m3&quot;</span></code> with dynamic or blockwise2d scaling. The following are rejected before the model is patched: CPU/NVMe parameter or optimizer offload, DeepSpeed-native FP8, LoRA, FP8 attention, gradient quantization, HIP graphs, FP8 parameter gather, and <code class="docutils literal notranslate"><span class="pre">LUMEN_WEIGHT_QUANT_ONCE=1</span></code>. Checkpoint resume requires the original world size.</p>
+</section>
+<section id="id3">
+<span id="how-lumen-integrates-2"></span><h3>How Lumen Integrates<a class="headerlink" href="#id3" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">atomrl.lumen.models.deepspeed</span></code> patches the model <strong>in place</strong> before <code class="docutils literal notranslate"><span class="pre">deepspeed.initialize</span></code> and checks that every <code class="docutils literal notranslate"><span class="pre">Parameter</span></code> object is unchanged, so DeepSpeed partitions the patched modules. After initialization it binds amax reduction to DeepSpeed’s data-parallel group and, when the recipe needs it, registers an optimizer hook that invalidates cached FP8 weights after each step. Lumen’s scaling state is saved and restored with DeepSpeed checkpoints, and ZeRO-3 can load Hugging Face checkpoints.</p>
+</section>
+<section id="id4">
+<span id="usage-2"></span><h3>Usage<a class="headerlink" href="#id4" title="Link to this heading">¶</a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">deepspeed</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen</span><span class="w"> </span><span class="kn">import</span> <span class="n">LumenConfig</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">atomrl.lumen.models.deepspeed</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">prepare_deepspeed_model</span><span class="p">,</span>
+    <span class="n">register_deepspeed_quant_hooks</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="n">ds_config</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">"train_micro_batch_size_per_gpu"</span><span class="p">:</span> <span class="mi">1</span><span class="p">,</span>
+    <span class="s2">"gradient_accumulation_steps"</span><span class="p">:</span> <span class="mi">8</span><span class="p">,</span>
+    <span class="s2">"bf16"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"enabled"</span><span class="p">:</span> <span class="kc">True</span><span class="p">},</span>
+    <span class="s2">"zero_optimization"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"stage"</span><span class="p">:</span> <span class="mi">2</span><span class="p">},</span>
+<span class="p">}</span>
+<span class="n">lumencfg</span> <span class="o">=</span> <span class="n">LumenConfig</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="s2">"hybrid"</span><span class="p">,</span> <span class="n">scaling</span><span class="o">=</span><span class="s2">"delayed"</span><span class="p">)</span>
+
+<span class="n">manager</span><span class="p">,</span> <span class="n">model</span> <span class="o">=</span> <span class="n">prepare_deepspeed_model</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">lumencfg</span><span class="p">,</span> <span class="n">ds_config</span><span class="p">)</span>
+<span class="n">engine</span><span class="p">,</span> <span class="n">optimizer</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">deepspeed</span><span class="o">.</span><span class="n">initialize</span><span class="p">(</span>
+    <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span> <span class="n">model_parameters</span><span class="o">=</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">config</span><span class="o">=</span><span class="n">ds_config</span>
+<span class="p">)</span>
+<span class="n">register_deepspeed_quant_hooks</span><span class="p">(</span><span class="n">engine</span><span class="p">,</span> <span class="n">manager</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>The example entry points (<code class="docutils literal notranslate"><span class="pre">pretrain_llama2_deepspeed.py</span></code>, <code class="docutils literal notranslate"><span class="pre">pretrain_llama31_deepspeed.py</span></code>) wrap this in <code class="docutils literal notranslate"><span class="pre">DeepSpeedTrainer</span></code> with <code class="docutils literal notranslate"><span class="pre">--zero-stage</span></code>, <code class="docutils literal notranslate"><span class="pre">--linear-fp8</span></code> and <code class="docutils literal notranslate"><span class="pre">--linear-fp8-scaling</span></code> flags.</p>
 </section>
 </section>
 <section id="fp8-communication">
@@ -563,6 +625,12 @@
 <li><a class="reference internal" href="#id1">How Lumen Integrates</a></li>
 <li><a class="reference internal" href="#parallelism-strategies">Parallelism Strategies</a></li>
 <li><a class="reference internal" href="#id2">Usage</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#deepspeed-zero-backend">DeepSpeed ZeRO Backend</a><ul>
+<li><a class="reference internal" href="#supported-combinations">Supported combinations</a></li>
+<li><a class="reference internal" href="#id3">How Lumen Integrates</a></li>
+<li><a class="reference internal" href="#id4">Usage</a></li>
 </ul>
 </li>
 <li><a class="reference internal" href="#fp8-communication">FP8 Communication</a><ul>

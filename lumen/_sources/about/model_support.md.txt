@@ -6,8 +6,8 @@ Each model below has launch scripts under [`atomrl/lumen/examples`](https://gith
 
 | Model | Backends | Precision | Page |
 |---|---|---|---|
-| Llama 2 7B / 70B | Megatron, FSDP | BF16, FP8 (incl. FP8 attention), LoRA | {doc}`/examples/llama2_sft` |
-| Llama 3.1 8B | Megatron, FSDP | BF16, FP8 hybrid, FP8 blockwise, MXFP8 attention | {doc}`/examples/llama31_pretrain` |
+| Llama 2 7B / 70B | Megatron, FSDP, DeepSpeed ZeRO (7B pretrain) | BF16, FP8 (incl. FP8 attention), LoRA | {doc}`/examples/llama2_sft` |
+| Llama 3.1 8B | Megatron, FSDP, DeepSpeed ZeRO | BF16, FP8 hybrid, FP8 blockwise, MXFP8 attention | {doc}`/examples/llama31_pretrain` |
 | Qwen3-8B | Megatron, FSDP / FSDP2 | BF16, FP8 delayed / blockwise2d, MXFP4, LoRA | {doc}`/examples/qwen3` |
 | Qwen3-30B-A3B (MoE, 128 experts) | FSDP2 (DP×EP), Megatron | BF16, FP8 blockwise2d | {doc}`/examples/qwen3` |
 | DeepSeek-V4-Flash (4-layer and full 43-layer) | Megatron, TP4 / PP4 / EP4 | BF16 (opt-in FP8 linear via `LUMEN_DSV4_LINEAR_FP8=1`) | {doc}`/examples/dsv4` |

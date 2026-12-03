@@ -9,7 +9,7 @@ This example demonstrates supervised fine-tuning (SFT) of LLaMA-2 models (7B–7
 | Model | LLaMA-2 7B / 13B / 70B |
 | Task | Supervised fine-tuning (SFT) |
 | Precision | FP8 E4M3 (delayed scaling) |
-| Backends | Megatron-LM, FSDP |
+| Backends | Megatron-LM, FSDP (DeepSpeed ZeRO for 7B pretraining) |
 | Hardware | AMD Instinct MI300X (1–8 GPUs) |
 | Features | FP8 attention, packed sequences, LoRA, early stopping |
 
@@ -52,6 +52,39 @@ This patches all eligible linear and attention layers for FP8 execution. No mode
 ## LoRA Support
 
 LoRA runs through `run_lora_finetune_llama2_70b.sh` (Megatron) and `run_fsdp_lora_7b.sh` (FSDP); `run_finetune.sh` lists every environment variable and default. See {doc}`/advance/lora` for details on LoRA configuration.
+
+## DeepSpeed ZeRO Pretraining (Llama2-7B)
+
+`run_deepspeed_pretrain_llama2_7b.sh` pretrains Llama2-7B on DeepSpeed with Lumen on 8 GPUs, using mock data generated on first run and the public `NousResearch/Llama-2-7b-hf` tokenizer. ZeRO-1/2 run in BF16 or Lumen FP8; ZeRO-3 runs in BF16 only.
+
+DeepSpeed must be installed with `--no-deps`: unconstrained pip resolution can replace the ROCm PyTorch and Triton in the image with CUDA wheels. From the ATOM repository root, either install the pinned versions or build the example image:
+
+```bash
+pip install hjson==3.1.0
+pip install --no-deps accelerate==1.14.0 deepspeed==0.19.8
+pip install --no-deps -e ./atomrl
+
+docker build -f atomrl/lumen/examples/llama2/Dockerfile.deepspeed -t atomrl-lumen-deepspeed .
+```
+
+Then launch:
+
+```bash
+ZERO_STAGE=2 PRECISION=bf16 bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+ZERO_STAGE=2 PRECISION=fp8 FP8_SCALING=dynamic bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+ZERO_STAGE=3 PRECISION=bf16 bash atomrl/lumen/examples/llama2/run_deepspeed_pretrain_llama2_7b.sh
+```
+
+| Variable | Default | Notes |
+|---|---|---|
+| `ZERO_STAGE` | `2` | `1`, `2` or `3` |
+| `PRECISION` | `bf16` | `bf16` or `fp8`; `fp8` is rejected with ZeRO-3 |
+| `FP8_SCALING` | `delayed` | `delayed` (hybrid format), `dynamic` or `blockwise2d` (E4M3) |
+| `MBS` / `GBS` | `1` / `256` | `GBS` must be divisible by `MBS × NPROC_PER_NODE` |
+| `SEQ_LEN` / `TRAIN_STEPS` | `4096` / `50` | |
+| `NPROC_PER_NODE` | `8` | GPUs per node |
+
+CPU/NVMe offload, DeepSpeed-native FP8, LoRA and FP8 attention are rejected before the model is patched. Checkpoint resume needs the same world size as the original run. [ROCm/ATOM#4041](https://github.com/ROCm/ATOM/pull/4041) validated ZeRO-1/2/3 BF16 and ZeRO-2 FP8 with one-GPU smokes on MI350X; there are no 8-GPU reference step times yet.
 
 ## Configuration Reference
 

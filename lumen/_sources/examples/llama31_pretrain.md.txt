@@ -9,7 +9,7 @@ This example demonstrates pre-training LLaMA 3.1 8B with Lumen's FP8 hybrid trai
 | Model | LLaMA 3.1 8B |
 | Task | Pre-training (causal language modeling) |
 | Precision | FP8 hybrid (E4M3 forward, E5M2 backward) + MXFP8 attention |
-| Backend | Megatron-LM |
+| Backend | Megatron-LM (FSDP and DeepSpeed ZeRO entry points also available) |
 | Hardware | AMD Instinct MI300X (multi-node) |
 | Reference | MLPerf Training benchmark alignment |
 
@@ -27,7 +27,19 @@ TRAIN_STEPS=20 bash examples/llama31/run_pretrain_llama31_8b.sh                 
 MODEL=llama31 TRAIN_STEPS=20 bash examples/run_fp8_blockwise_pretrain.sh          # FP8 blockwise
 ```
 
-A DeepSpeed ZeRO entry point for Llama 3.1 is in review; see {doc}`/roadmap`.
+## DeepSpeed ZeRO
+
+`pretrain_llama31_deepspeed.py` runs Llama 3.1 on DeepSpeed under the same contract as the {doc}`Llama 2 DeepSpeed example </examples/llama2_sft>`: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 BF16 only; offload and DeepSpeed-native FP8 are rejected. Install DeepSpeed with `--no-deps` as shown there, then from the ATOM repository root:
+
+```bash
+torchrun --standalone --nproc_per_node=8 \
+    atomrl/lumen/examples/llama31/pretrain_llama31_deepspeed.py \
+    --tokenizer-name-or-path /models/NousResearch/Meta-Llama-3.1-8B \
+    --train-data-path /data/train.jsonl \
+    --zero-stage 2 \
+    --micro-batch-size 2 \
+    --gradient-accumulation-steps 8
+```
 
 ## FP8 Hybrid Training
 

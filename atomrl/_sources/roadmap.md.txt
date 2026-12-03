@@ -47,4 +47,4 @@ Development moved from [ZhangDanyang-AMD/Lumen-RL](https://github.com/ZhangDanya
 
 ## Lumen training engine
 
-Lumen-side work (DeepSpeed support, MXFP4 through upstream AITER APIs, Kimi-K3/K3.1 and GLM-5.3 training kernels, Wan2.2 VAE) is tracked on the [Lumen roadmap](https://rocm.github.io/ATOM/lumen/roadmap.html).
+Lumen-side work (MXFP4 through upstream AITER APIs, Kimi-K3/K3.1 and GLM-5.3 training kernels, Wan2.2 VAE) is tracked on the [Lumen roadmap](https://rocm.github.io/ATOM/lumen/roadmap.html).

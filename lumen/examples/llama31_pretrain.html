@@ -317,7 +317,7 @@
 <td><p>FP8 hybrid (E4M3 forward, E5M2 backward) + MXFP8 attention</p></td>
 </tr>
 <tr class="row-odd"><td><p>Backend</p></td>
-<td><p>Megatron-LM</p></td>
+<td><p>Megatron-LM (FSDP and DeepSpeed ZeRO entry points also available)</p></td>
 </tr>
 <tr class="row-even"><td><p>Hardware</p></td>
 <td><p>AMD Instinct MI300X (multi-node)</p></td>
@@ -341,7 +341,19 @@ bash<span class="w"> </span>examples/llama31/run_pretrain.sh
 <span class="nv">MODEL</span><span class="o">=</span>llama31<span class="w"> </span><span class="nv">TRAIN_STEPS</span><span class="o">=</span><span class="m">20</span><span class="w"> </span>bash<span class="w"> </span>examples/run_fp8_blockwise_pretrain.sh<span class="w">          </span><span class="c1"># FP8 blockwise</span>
 </pre></div>
 </div>
-<p>A DeepSpeed ZeRO entry point for Llama 3.1 is in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p>
+</section>
+<section id="deepspeed-zero">
+<h2>DeepSpeed ZeRO<a class="headerlink" href="#deepspeed-zero" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">pretrain_llama31_deepspeed.py</span></code> runs Llama 3.1 on DeepSpeed under the same contract as the <a class="reference internal" href="llama2_sft.html"><span class="doc">Llama 2 DeepSpeed example</span></a>: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 BF16 only; offload and DeepSpeed-native FP8 are rejected. Install DeepSpeed with <code class="docutils literal notranslate"><span class="pre">--no-deps</span></code> as shown there, then from the ATOM repository root:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>torchrun<span class="w"> </span>--standalone<span class="w"> </span>--nproc_per_node<span class="o">=</span><span class="m">8</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>atomrl/lumen/examples/llama31/pretrain_llama31_deepspeed.py<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--tokenizer-name-or-path<span class="w"> </span>/models/NousResearch/Meta-Llama-3.1-8B<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--train-data-path<span class="w"> </span>/data/train.jsonl<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--zero-stage<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--micro-batch-size<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--gradient-accumulation-steps<span class="w"> </span><span class="m">8</span>
+</pre></div>
+</div>
 </section>
 <section id="fp8-hybrid-training">
 <h2>FP8 Hybrid Training<a class="headerlink" href="#fp8-hybrid-training" title="Link to this heading">¶</a></h2>
@@ -504,6 +516,7 @@ bash<span class="w"> </span>examples/llama31/run_pretrain.sh
 <li><a class="reference internal" href="#">Llama 3.1 Pretraining</a><ul>
 <li><a class="reference internal" href="#overview">Overview</a></li>
 <li><a class="reference internal" href="#quick-launch">Quick Launch</a></li>
+<li><a class="reference internal" href="#deepspeed-zero">DeepSpeed ZeRO</a></li>
 <li><a class="reference internal" href="#fp8-hybrid-training">FP8 Hybrid Training</a></li>
 <li><a class="reference internal" href="#mxfp8-attention">MXFP8 Attention</a></li>
 <li><a class="reference internal" href="#distributed-configuration">Distributed Configuration</a></li>

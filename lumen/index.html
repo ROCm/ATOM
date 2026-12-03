@@ -303,7 +303,7 @@
 <li><p><strong>One-line enablement</strong>: <code class="docutils literal notranslate"><span class="pre">LumenConfig(...).enable(model)</span></code> patches an existing model for quantized training without changing model code, the training loop or the checkpoint format.</p></li>
 <li><p><strong>Low-precision training</strong>: FP8 (E4M3, E5M2, hybrid, MXFP8) with delayed, dynamic, per-token and blockwise scaling, and MXFP4 on gfx950.</p></li>
 <li><p><strong>AMD-native kernels and communication</strong>: fused <a class="reference external" href="https://github.com/ROCm/aiter">AITER</a> operators with ASM → CK → Triton fallback, and <a class="reference external" href="https://github.com/ROCm/mori">MORI</a> RDMA collectives with FP8 parameter all-gather.</p></li>
-<li><p><strong>Backend-agnostic</strong>: the same configuration works on Megatron-LM, PyTorch FSDP / FSDP2 and VeOmni.</p></li>
+<li><p><strong>Backend-agnostic</strong>: the same configuration works on Megatron-LM, PyTorch FSDP / FSDP2, DeepSpeed ZeRO and VeOmni.</p></li>
 <li><p><strong>Faster than the reference stack</strong>: 10% faster than TransformerEngine for Qwen3-8B FP8 Megatron pretraining, and an FP8 LoRA SFT recipe 4.9× faster than its baseline with bit-identical validation loss.</p></li>
 <li><p><strong>Reproducible recipes</strong>: one-command launchers for Llama, Qwen3, DeepSeek-V4 and diffusion models, with a 13-row runbook of reference results.</p></li>
 </ul>
@@ -326,12 +326,13 @@
 <section id="news">
 <h2>News<a class="headerlink" href="#news" title="Link to this heading">¶</a></h2>
 <ul class="simple">
+<li><p><strong>[2026/12]</strong> <strong>DeepSpeed ZeRO-1/2/3</strong> backend: ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute, with Llama 2 and Llama 3.1 entry points (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/4041">ROCm/ATOM#4041</a>). See <a class="reference internal" href="advance/distributed.html"><span class="doc">Distributed Training</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> Lumen moved into ATOM as <code class="docutils literal notranslate"><span class="pre">atomrl.lumen</span></code> (<a class="reference external" href="https://github.com/ROCm/ATOM/pull/3355">ROCm/ATOM#3355</a>).</p></li>
 <li><p><strong>[2026/11]</strong> <strong>MXFP4 training</strong> on gfx950: Megatron pretrain and FSDP2 LoRA SFT / full-parameter pretrain for Qwen3-8B, with packed-FP4 all-gather. See <a class="reference internal" href="advance/mxfp4_training.html"><span class="doc">MXFP4 Training</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> <strong>VeOmni DiT/VAE</strong> patches for Qwen-Image and Wan2.1: AITER convolutions, efficient SDPA, fused RMSNorm and a local-shard AdamW. See <a class="reference internal" href="examples/veomni.html"><span class="doc">Diffusion Models on VeOmni</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> <strong>DeepSeek-V4</strong> native Megatron training: a 4-layer GRPO smoke on one node and the 43-layer DeepSeek-V4-Flash model on two nodes (TP4 / PP4 / EP4). See <a class="reference internal" href="examples/dsv4.html"><span class="doc">DeepSeek-V4</span></a>.</p></li>
 <li><p><strong>[2026/11]</strong> A 13-row single-node <a class="reference internal" href="examples/runbook.html"><span class="doc">Runbook</span></a> covering Llama 2, Llama 3.1 and Qwen3 in BF16, FP8 and MXFP4.</p></li>
-<li><p><strong>In review:</strong> DeepSpeed ZeRO-1/2/3, train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See <a class="reference internal" href="about/features.html"><span class="doc">Features and Roadmap</span></a> and the <a class="reference internal" href="roadmap.html"><span class="doc">Roadmap</span></a>.</p></li>
+<li><p><strong>In review:</strong> train/inference-aligned Qwen3 kernels, and Kimi-K3 / K3.1 and GLM-5.3 training kernels. See <a class="reference internal" href="about/features.html"><span class="doc">Features and Roadmap</span></a> and the <a class="reference internal" href="roadmap.html"><span class="doc">Roadmap</span></a>.</p></li>
 </ul>
 </section>
 <section id="releases">

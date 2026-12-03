@@ -317,7 +317,12 @@
 <td><p>Full / grad-op sharding, DP × EP for MoE</p></td>
 <td><p>Hugging Face models, LoRA SFT, Qwen3-30B-A3B</p></td>
 </tr>
-<tr class="row-even"><td><p><strong>VeOmni</strong></p></td>
+<tr class="row-even"><td><p><strong>DeepSpeed ZeRO</strong></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">lumen/models/deepspeed.py</span></code>: patches the model in place before <code class="docutils literal notranslate"><span class="pre">deepspeed.initialize</span></code>, then wires FP8 scaling state into the engine and optimizer; scaling-state checkpoint/resume</p></td>
+<td><p>ZeRO-1/2 with BF16 or Lumen FP8 compute, ZeRO-3 with BF16 compute</p></td>
+<td><p>Hugging Face-style Llama 2 / Llama 3.1 pretraining</p></td>
+</tr>
+<tr class="row-odd"><td><p><strong>VeOmni</strong></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">LumenConfig</span></code> switches plus VeOmni-specific workarounds in the example</p></td>
 <td><p>FSDP2</p></td>
 <td><p>Diffusion models (Qwen-Image, Wan2.1)</p></td>
@@ -326,7 +331,7 @@
 </table>
 </div>
 <p>Megatron training is selected per example by its launcher (for example <code class="docutils literal notranslate"><span class="pre">run_pretrain_qwen3_8b.sh</span></code>), FSDP by <code class="docutils literal notranslate"><span class="pre">run_qwen3_fsdp.sh</span></code> or <code class="docutils literal notranslate"><span class="pre">BACKEND=fsdp</span></code> in the Llama 2 launcher. Quantization flags for Megatron are <code class="docutils literal notranslate"><span class="pre">--linear-fp8</span></code> / <code class="docutils literal notranslate"><span class="pre">--linear-fp4</span></code>, <code class="docutils literal notranslate"><span class="pre">--fp8-format</span></code> and <code class="docutils literal notranslate"><span class="pre">--linear-fp8-scaling</span></code>; the full list is in <a class="reference internal" href="../advance/feature_catalog.html"><span class="doc">Feature Catalog</span></a>.</p>
-<p>DeepSpeed ZeRO support is in review; see <a class="reference internal" href="../roadmap.html"><span class="doc">Roadmap</span></a>.</p>
+<p>DeepSpeed is selected by its own entry points, <code class="docutils literal notranslate"><span class="pre">run_deepspeed_pretrain_llama2_7b.sh</span></code> (<code class="docutils literal notranslate"><span class="pre">ZERO_STAGE=1|2|3</span></code>) and <code class="docutils literal notranslate"><span class="pre">pretrain_llama31_deepspeed.py</span></code>. Unsupported DeepSpeed combinations fail before the model is patched; see <a class="reference internal" href="../advance/distributed.html"><span class="doc">Distributed Training</span></a>.</p>
 <section id="in-rl">
 <h2>In RL<a class="headerlink" href="#in-rl" title="Link to this heading">¶</a></h2>
 <p>AtomRL uses Lumen inside its FSDP2 and Megatron training engines, and VeOmni actors in FlowGRPO. See the <a class="reference external" href="https://rocm.github.io/ATOM/atomrl/about/backends.html">AtomRL backends page</a>.</p>
