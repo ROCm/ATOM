@@ -107,7 +107,9 @@ def _vote(rank, monkeypatch, peers=(NONE,)):
 def test_a_dp_sync_command_is_held_and_a_plain_one_runs_at_once():
     rank = _Rank()
 
-    rank.receive(("get_weight_sync_status", {"request_id": "p"}), ("recapture", _args(1)))
+    rank.receive(
+        ("get_weight_sync_status", {"request_id": "p"}), ("recapture", _args(1))
+    )
 
     assert rank.ran == [("get_weight_sync_status", "p")]
     assert rank.slot() == _id(1)
@@ -143,7 +145,9 @@ def test_a_new_command_takes_the_slot_of_one_its_caller_gave_up():
 # ── the vote ──────────────────────────────────────────────────────────────
 
 
-def test_a_rank_with_no_command_votes_that_it_lacks_one_and_the_group_waits(monkeypatch):
+def test_a_rank_with_no_command_votes_that_it_lacks_one_and_the_group_waits(
+    monkeypatch,
+):
     rank = _Rank()
 
     vote, due = _vote(rank, monkeypatch, peers=(_has(1),))
@@ -176,7 +180,10 @@ def test_a_command_expired_on_one_rank_is_failed_on_every_rank(monkeypatch):
 
     assert not due and rank.slot() is None and rank.ran == []
     ((reply),) = rank.replies()
-    assert reply["request_id"] == _args(1)["request_id"] and "none of them ran it" in reply["error"]
+    assert (
+        reply["request_id"] == _args(1)["request_id"]
+        and "none of them ran it" in reply["error"]
+    )
     assert rank.engine._dp_expired_id == _id(1), "its late copy is dropped"
 
 
@@ -274,5 +281,8 @@ def test_every_rank_runs_each_command_in_the_same_round(monkeypatch):
     assert not any(thread.is_alive() for thread in threads)
 
     assert log[0] == log[1]
-    assert [rid for _, rid in log[0]] == [_args(1)["request_id"], _args(2)["request_id"]]
+    assert [rid for _, rid in log[0]] == [
+        _args(1)["request_id"],
+        _args(2)["request_id"],
+    ]
     assert log[0][0][0] >= 5, "1 waits for rank 1's copy"

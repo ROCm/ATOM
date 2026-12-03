@@ -429,7 +429,9 @@ def test_a_command_the_group_finds_expired_runs_nowhere_and_a_late_copy_is_dropp
         assert e._dp_slot is None
     for e in (engines[0], engines[1], engines[3]):
         ((_, reply),) = list(e.output_queue.queue)
-        assert reply["request_id"] == _rid(1) and "none of them ran it" in reply["error"]
+        assert (
+            reply["request_id"] == _rid(1) and "none of them ran it" in reply["error"]
+        )
     assert engines[2].output_queue.empty(), "the late copy is dropped, not answered"
 
 
