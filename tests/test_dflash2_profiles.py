@@ -40,6 +40,9 @@ def test_all_published_profiles_match_exact_configs(profile_id, proposals):
     assert geometry.target_layer_ids == case["taps"]
     assert geometry.selector_top_k == case["top_k"]
     assert geometry.tap_width == case["hidden_size"] * len(case["taps"])
+    assert profile.attention_bias is case["attention_bias"]
+    assert profile.rms_norm_eps == case["rms_norm_eps"]
+    assert profile.hidden_act == case["hidden_act"]
 
 
 _NEAR_MISS_FIELDS = (
@@ -97,6 +100,12 @@ _NEAR_MISS_FIELDS = (
     ),
     ("window", lambda d, t: setattr(d, "sliding_window", d.sliding_window + 1)),
     ("layer_types", lambda d, t: setattr(d, "layer_types", ["full_attention"])),
+    (
+        "attention_bias",
+        lambda d, t: setattr(d, "attention_bias", not d.attention_bias),
+    ),
+    ("rms_norm_eps", lambda d, t: setattr(d, "rms_norm_eps", d.rms_norm_eps * 10)),
+    ("hidden_act", lambda d, t: setattr(d, "hidden_act", "gelu")),
     ("taps", lambda d, t: d.dflash_config.__setitem__("target_layer_ids", [0])),
     ("mask", lambda d, t: d.dflash_config.__setitem__("mask_token_id", 0)),
     (
@@ -138,3 +147,11 @@ def test_profile_matching_rejects_ambiguity(monkeypatch):
     )
     with pytest.raises(ValueError, match="ambiguous"):
         contract.resolve_dflash2_profile(draft, target)
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_CASES)
+def test_attention_bias_near_miss_is_rejected_before_parameter_layout(profile_id):
+    draft, target = dflash2_profile_configs(profile_id)
+    draft.attention_bias = True
+    with pytest.raises(ValueError, match="attention_bias"):
+        validate_dflash2_admission(draft, target, 7)

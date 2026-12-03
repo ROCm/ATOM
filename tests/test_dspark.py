@@ -505,6 +505,9 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
         sliding_window=2048,
         max_position_embeddings=262144,
         rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
         dflash_config={
             "block_size": 8,
             "target_layer_ids": [5, 19, 33, 47, 61],
