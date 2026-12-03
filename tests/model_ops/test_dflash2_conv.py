@@ -71,7 +71,7 @@ def _reference(
     return output.flatten(1).to(x.dtype)
 
 
-@pytest.mark.parametrize("channels", [32, 5120])
+@pytest.mark.parametrize("channels", [32, 4096, 5120, 6144])
 def test_aiter_adapter_matches_reference_and_preserves_inputs(
     dflash2_conv, gfx950_gpu, channels
 ):

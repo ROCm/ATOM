@@ -53,6 +53,24 @@ def minimax_m31_target_post_layer_hidden(output, block: nn.Module) -> torch.Tens
     return hidden
 
 
+def glm53_target_post_layer_hidden(output, block: nn.Module) -> torch.Tensor:
+    """Delegate GLM-5.3's DeepSeek-style residual materialization to its layer."""
+    extract = getattr(block, "aux_hidden_state", None)
+    if not callable(extract):
+        raise TypeError(
+            "GLM-5.3 DFlash2 target layers must expose "
+            "DeepseekV2DecoderLayer.aux_hidden_state"
+        )
+    hidden = extract(output)
+    if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
+        raise TypeError(
+            "GLM-5.3 DFlash2 target tap must be a rank-2 tensor, got "
+            f"{type(hidden).__name__} with shape "
+            f"{getattr(hidden, 'shape', None)}"
+        )
+    return hidden
+
+
 def glm53_flash_target_post_layer_hidden(output, block: nn.Module) -> torch.Tensor:
     """Contract GLM-5.3-Flash's completed mHC residual to one H4096 stream.
 

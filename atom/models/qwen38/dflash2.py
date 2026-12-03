@@ -37,6 +37,7 @@ from atom.models.qwen38.dflash2_selector import (
 )
 from atom.models.qwen38.dflash2_taps import (
     glm53_flash_target_post_layer_hidden,
+    glm53_target_post_layer_hidden,
     minimax_m31_target_post_layer_hidden,
     qwen38_target_post_layer_hidden,
 )
@@ -51,6 +52,7 @@ _TAP_ADAPTERS = {
     "qwen38_post_layer": qwen38_target_post_layer_hidden,
     "minimax_m31_post_layer": minimax_m31_target_post_layer_hidden,
     "glm53_flash_post_layer": glm53_flash_target_post_layer_hidden,
+    "glm53_post_layer": glm53_target_post_layer_hidden,
 }
 
 
@@ -636,10 +638,17 @@ class DFlash2Model(DSparkDraftModel):
             if self.profile.tap_adapter_id == "minimax_m31_post_layer":
                 if not callable(getattr(layer, "aux_hidden_state", None)):
                     raise TypeError(
-                        f"DFlash2 MiniMax target layer {layer_id} does not expose "
-                        "MiniMaxM3DecoderLayer.aux_hidden_state"
+                        f"DFlash2 {self.profile.profile_id} target layer "
+                        f"{layer_id} does not expose its aux_hidden_state contract"
                     )
                 continue
+            if self.profile.tap_adapter_id == "glm53_post_layer" and not callable(
+                getattr(layer, "aux_hidden_state", None)
+            ):
+                raise TypeError(
+                    f"DFlash2 {self.profile.profile_id} target layer "
+                    f"{layer_id} does not expose its aux_hidden_state contract"
+                )
             layer_index_attr = (
                 "layer_num"
                 if self.profile.tap_adapter_id == "glm53_flash_post_layer"

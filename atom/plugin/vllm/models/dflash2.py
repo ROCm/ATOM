@@ -603,6 +603,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             "qwen38_post_layer",
             "minimax_m31_post_layer",
             "glm53_flash_post_layer",
+            "glm53_post_layer",
         }:
             raise NotImplementedError(
                 f"DFlash2 profile {geometry.profile.profile_id!r} passed exact "

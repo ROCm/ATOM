@@ -465,36 +465,7 @@ def test_shared_admission_rejects_draft_mrope_multimodal_and_mono():
             validate_dflash2_admission(draft, target, 7, **kwargs)
 
 
-@pytest.mark.parametrize("profile_id", ["glm53"])
-def test_plugin_stops_non_qwen_profiles_at_missing_tap_adapter(monkeypatch, profile_id):
-    import atom.plugin.vllm.models.dflash2 as wrapper
-    from tests.dflash2_profile_fixtures import dflash2_profile_configs
-
-    draft, target = dflash2_profile_configs(profile_id)
-    monkeypatch.setattr(
-        wrapper.VllmDFlash2Qwen3ForCausalLM,
-        "__init__",
-        lambda *_args, **_kwargs: pytest.fail("upstream Qwen model was constructed"),
-    )
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=target),
-        speculative_config=SimpleNamespace(
-            num_speculative_tokens=7,
-            draft_model_config=SimpleNamespace(
-                hf_config=draft,
-                multimodal_config=None,
-            ),
-        ),
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-        ),
-    )
-    with pytest.raises(NotImplementedError, match=rf"{profile_id}.*tap adapter"):
-        wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
-
-
-@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash"])
+@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
 def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
     monkeypatch, profile_id
 ):
@@ -583,6 +554,35 @@ def test_plugin_resolves_glm53_flash_taps_to_one_based_target_layers():
         25,
         34,
         43,
+    )
+
+
+def test_plugin_resolves_glm53_dsa_taps_to_one_based_target_layers():
+    from atom.plugin.vllm.model_wrapper import ATOMForCausalLM
+    from tests.dflash2_profile_fixtures import dflash2_profile_configs
+
+    draft, _ = dflash2_profile_configs("glm53")
+    wrapper = ATOMForCausalLM.__new__(ATOMForCausalLM)
+    nn.Module.__init__(wrapper)
+    wrapper.is_dflash2_target = True
+    wrapper.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=draft)
+        )
+    )
+    wrapper.atom_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(eagle3_aux_layer_ids=[])
+    )
+    wrapper.model = SimpleNamespace(
+        get_eagle3_aux_hidden_state_layers=lambda: (2, 39, 75)
+    )
+    assert wrapper._resolve_eagle3_aux_hidden_state_layers() == (
+        6,
+        20,
+        34,
+        48,
+        62,
+        76,
     )
 
 
