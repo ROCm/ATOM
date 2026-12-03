@@ -335,11 +335,12 @@ fn the_shared_tier_is_removed_and_cleared_apart_from_the_device_tier() {
     assert_eq!(render(&batch), "rank -: cleared; host cleared");
 }
 
-/// The host tier is a rank's own host memory: `CPU`, `HOST` or `HOST_PINNED`, and not the
-/// objects of a pool it reads, which an `ownership` or a `REMOTE` locality marks. Its
-/// stores carry their tokens, or none, and then name their blocks by hash alone; the
-/// group, namespace and block size of a store count as on the device tier. Its events go
-/// to `host`, never to the device tier's.
+/// The host tier is a rank's own host memory: `CPU`, `HOST`, `HOST_PINNED` or
+/// `CPU_PINNED`, and not the objects of a store or a pool it reads, which an `ownership` or
+/// a `REMOTE` locality marks. Its stores carry their tokens, or none, and then name their
+/// blocks by hash alone; the group, namespace and block size of a store count as on the
+/// device tier. Its events go to `host`, never to the device tier's; a clear that names
+/// no tier goes to both.
 #[test]
 fn the_host_tier_is_decoded_apart_from_the_device_tier() {
     let stored = |fields: &str| {

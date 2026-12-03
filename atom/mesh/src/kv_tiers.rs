@@ -160,7 +160,8 @@ mod tests {
     }
 
     /// A token the engine will restore from its own host memory counts at the host weight,
-    /// and is on the device before its share group and its store add to it.
+    /// and is on the device, with what its share group's copies bring, before its store
+    /// adds to it.
     #[test]
     fn host_tokens_count_at_the_host_weight() {
         let hit = TieredHit {
