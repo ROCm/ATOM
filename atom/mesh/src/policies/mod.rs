@@ -131,12 +131,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that do not track sessions
     }
 
-    /// Whether the session layer reports the session result (`new`, `rebind`,
-    /// `expired`) as this policy's branch when it places a session.
-    fn reports_session_result(&self) -> bool {
-        false
-    }
-
     /// Get policy name for metrics and debugging
     fn name(&self) -> &'static str;
 
@@ -200,7 +194,7 @@ pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usi
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }
