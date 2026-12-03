@@ -536,6 +536,8 @@ def _select_logical(
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     apply_takes_out = False
+    # Whether apply() hands a strided `x` straight to AITER's fused_moe.
+    takes_views = False
 
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
     need_normalize_e4m3fn_to_e4m3fnuz: bool = False
@@ -1549,6 +1551,15 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
+
+    @property
+    def takes_views(self) -> bool:
+        # Only the direct fused_moe call; Triton and modular kernels read x densely.
+        return (
+            self.fused_experts is None
+            and not self.use_triton
+            and not self.use_triton_ep
+        )
 
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(moe)
@@ -5935,6 +5946,8 @@ class FusedMoE(torch.nn.Module):
             if shared_add is None
             else {"shared_add": shared_add, "shared_ready": shared_ready}
         )
+        if out is not None and not split and self.quant_method.apply_takes_out:
+            shared_kwargs["out"] = out
         output = self.quant_method.apply(
             layer=self,
             x=hidden_states,
@@ -5956,11 +5969,6 @@ class FusedMoE(torch.nn.Module):
                 else None if gathered else pass_scheduled_tokens_gpu(topk_ids.shape[0])
             ),
             **shared_kwargs,
-            **(
-                {"out": out}
-                if out is not None and not split and self.quant_method.apply_takes_out
-                else {}
-            ),
         )
         if split:
             output = tbo_on_comm(pcp_reduce_scatter, output)
@@ -6066,29 +6074,14 @@ class FusedMoE(torch.nn.Module):
         return final_hidden_states
 
     def _prepare_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Keep aligned BF16 row views only for AITER's direct MXFP4 dispatcher.
-
-        AITER validates the selected kernel and copies views on its fallback
-        paths. Other ATOM backends retain their contiguous-input contract, and
-        so does a DP or PCP gather: it sends ``numel()`` contiguous elements.
-        """
-        if hidden_states.is_contiguous():
-            return hidden_states
-        method = self.quant_method
+        """A strided view goes on only to a method that hands it straight to
+        AITER (`takes_views`), which copies what it cannot take, and never to a
+        DP or PCP gather, which sends ``numel()`` contiguous elements."""
         if (
-            get_dp_group().world_size == 1
-            and not self.moe_parallel_config.pcp_merge
-            and type(method) is Mxfp4MoEMethod
-            and method.fused_experts is None
-            and not method.use_triton
-            and not method.use_triton_ep
+            self.quant_method.takes_views
             and self.sp_mega_moe is None
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim == 2
-            and hidden_states.stride(1) == 1
-            and hidden_states.stride(0) >= hidden_states.shape[1]
-            and hidden_states.stride(0) * hidden_states.element_size() % 16 == 0
-            and hidden_states.data_ptr() % 16 == 0
+            and get_dp_group().world_size == 1
+            and not self.moe_parallel_config.pcp_merge
         ):
             return hidden_states
         return hidden_states.contiguous()
@@ -6146,7 +6139,7 @@ class FusedMoE(torch.nn.Module):
             shared_add=shared_add,
             shared_ready=shared_ready,
             placed=placed,
-            **({"out": out} if out is not None and dp_repeat == 1 else {}),
+            out=out if dp_repeat == 1 else None,
         )
 
         if dp_repeat > 1:

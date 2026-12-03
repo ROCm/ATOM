@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Real MoE construction/loading with small CPU tensors and observed consumers."""
 
 from contextlib import nullcontext
@@ -296,3 +298,23 @@ def test_dual_stream_consumer_keeps_reading_merged_storage(make_block, monkeypat
     torch.testing.assert_close(actual, want, rtol=0, atol=0)
     assert len(block.gemms) == 5
     assert all(w is not block.moe.front_proj.merged_weight for w in block.gemms)
+
+
+def test_row_sharded_moe_runs_the_merged_front(make_block):
+    """The TP8 row tail (`row_sharded_moe`, taken when `takes_row_tail`) runs the
+    one merged front GEMM in place of three and gives the same rows."""
+    block = make_block(tp=2)
+    block.load()
+    moe = block.moe
+    x = torch.randint(-2, 3, (8, 16)).bfloat16()
+    rows = SimpleNamespace(scatter=lambda t: t * 2, gather=lambda t: t)
+    prefix = torch.ones(8, 16).bfloat16()
+    block.gemms.clear()
+    merged = moe.row_sharded_moe(x, rows, prefix)
+    merged_gemms = list(block.gemms)
+    assert any(w is moe.front_proj.merged_weight for w in merged_gemms)
+    moe.front_proj.merged_weight = None
+    block.gemms.clear()
+    separate = moe.row_sharded_moe(x, rows, prefix)
+    assert len(block.gemms) == len(merged_gemms) + 2
+    torch.testing.assert_close(merged, separate, rtol=0, atol=0)

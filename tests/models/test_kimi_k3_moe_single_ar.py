@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """One reduction, destinations and input views through production MoE paths."""
 
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ modules = front_tests.modules
 
 class _Method:
     apply_takes_out = False
+    takes_views = False
 
     def __init__(self, config):
         self.calls = []
@@ -228,7 +231,7 @@ def _direct_mxfp4(layer, modules, monkeypatch):
 @pytest.mark.parametrize(
     "layout", ["aligned", "misaligned", "row_stride", "columns", "overlap"]
 )
-def test_only_supported_input_views_reach_direct_mxfp4(
+def test_input_views_reach_direct_mxfp4_unchanged(
     real_experts, modules, monkeypatch, layout
 ):
     seen = _direct_mxfp4(real_experts, modules, monkeypatch)
@@ -245,9 +248,8 @@ def test_only_supported_input_views_reach_direct_mxfp4(
     actual = real_experts(x, logits, out=out)
     torch.testing.assert_close(actual, x + 2, rtol=0, atol=0)
     assert seen[0][1]["output"] is out
-    assert (seen[0][0] is x) == (layout == "aligned")
-    if layout != "aligned":
-        assert seen[0][0].is_contiguous()
+    # AITER's fused_moe decides which views it takes and copies the rest.
+    assert seen[0][0] is x
 
 
 def test_merged_front_view_reaches_production_mxfp4(

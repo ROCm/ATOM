@@ -326,7 +326,10 @@ class KimiMLP(nn.Module):
         x_scale = None
         if isinstance(x, tuple):
             x, x_scale = x
-        return self.act_and_down_proj(self.gate_up_proj(x, x_scale))
+        # act_fn always returns (activation, scale): (fp8, scale) when it fused the
+        # down_proj activation quant, else (bf16, None) so down_proj self-quantizes.
+        act, act_scale = self.act_fn(self.gate_up_proj(x, x_scale))
+        return self.down_proj(act, x_scale=act_scale)
 
     def act_and_down_proj(
         self, gate_up: torch.Tensor, out: torch.Tensor | None = None
@@ -389,6 +392,16 @@ class MergedBF16Linears(nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         y = tgemm.mm(x, self.merged_weight, otype=dtypes.bf16)
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
+
+
+def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """Whether `moe.front_proj` merged its BF16 linears for this input."""
+    front = getattr(moe, "front_proj", None)
+    return (
+        front is not None
+        and front.merged_weight is not None
+        and hidden_states.dtype == torch.bfloat16
+    )
 
 
 class KimiSparseMoeBlock(nn.Module):
@@ -702,11 +715,19 @@ class KimiSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         """Scatter routed/shared partials, normalize and project local rows,
         fold prefix/routed/shared in FP32, then cast once and gather."""
-        router_logits = self.gate(hidden_states)
-        routed_input = self.routed_expert_down_proj(hidden_states)
+        merged = _front_merged(self, hidden_states)
+        if merged:
+            gate_up, router_logits, routed_input = self.front_proj(hidden_states)
+        else:
+            router_logits = self.gate(hidden_states)
+            routed_input = self.routed_expert_down_proj(hidden_states)
         routed_output = self.experts(routed_input, router_logits)
         routed_output = self._apply_routed_norm_and_up_proj(rows.scatter(routed_output))
-        shared_output = rows.scatter(self.shared_experts(hidden_states))
+        shared_output = rows.scatter(
+            self.shared_experts.act_and_down_proj(gate_up)
+            if merged
+            else self.shared_experts(hidden_states)
+        )
         # Match apply_attn_res's order without mutating the caller's prefix.
         output = prefix_rows.to(dtype=torch.float32, copy=True)
         output.add_(routed_output)
@@ -732,11 +753,7 @@ class KimiSparseMoeBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Routed and shared branches, returned unsummed where deferring is
         legal. See `forward` for why the add is worth deferring."""
-        if (
-            self.front_proj is not None
-            and self.front_proj.merged_weight is not None
-            and hidden_states.dtype == torch.bfloat16
-        ):
+        if _front_merged(self, hidden_states):
             gate_up, router_logits, routed_input = self.front_proj(hidden_states)
             if self.tp_size > 1 and self.shared_experts.down_proj.supports_out():
                 return self._one_reduce_split(
@@ -797,15 +814,12 @@ class KimiSparseMoeBlock(nn.Module):
             gate_up, out=partials[latent_numel:].view_as(hidden_states)
         )
         reduced = tensor_model_parallel_all_reduce(partials)
-        return self._finish_latent_tail(
-            reduced[:latent_numel].view_as(routed_input),
+        return (
+            self._apply_routed_norm_and_up_proj(
+                reduced[:latent_numel].view_as(routed_input)
+            ),
             reduced[latent_numel:].view_as(hidden_states),
         )
-
-    def _finish_latent_tail(
-        self, latent: torch.Tensor, shared: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._apply_routed_norm_and_up_proj(latent), shared
 
     def dual_stream_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Summed dual-stream dispatch target, for callers that cannot defer."""
