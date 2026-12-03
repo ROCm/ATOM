@@ -49,7 +49,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from atom.model_ops.moe import FusedMoE, UnquantizedFusedMoEMethod
+from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMethod
 from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
 from atom.models.muse_spark_math import (
@@ -59,6 +59,7 @@ from atom.models.muse_spark_math import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+from atom.models.muse_spark_slots import has_native_slots, muse_native_slots
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
@@ -417,6 +418,24 @@ class MuseSparkMoE(nn.Module):
             self.experts.quant_method = MuseSparkBF16MoEMethod(
                 self.experts.quant_method.moe
             )
+        method = self.experts.quant_method
+        self.use_native_slots = (
+            get_gfx() == "gfx1250"
+            and self.top_k == 8
+            and self.expert_dim == 4096
+            and self.experts.tp_size == 4
+            and not self.experts.use_ep
+            and self.experts.dp_size == 1
+            and isinstance(method, Mxfp4MoEMethod)
+            and method.quant_type.value == QuantType.per_1x32.value
+            and method.intermediate_size == 1024
+            and not method.intermediate_pad
+            and not method.static_input_scales
+            and not self.experts.has_bias
+            and not method.fp8_activations
+            and method.is_guinterleave
+            and has_native_slots()
+        )
         if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
             ex = self.experts
             owned = torch.where(ex.expert_map >= 0)[0].tolist()
@@ -472,8 +491,19 @@ class MuseSparkMoE(nn.Module):
         tokens = x.shape[0]
         scores, ids = self._route(x)
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
-        slots = h.repeat_interleave(self.top_k, dim=0)
-        y = self.experts(slots, ids.reshape(-1, 1).float())
+        if self.use_native_slots:
+            ex = self.experts
+            y = muse_native_slots(
+                h,
+                ids,
+                ex.w13_weight,
+                ex.w2_weight,
+                ex.w13_weight_scale,
+                ex.w2_weight_scale,
+            )
+        else:
+            slots = h.repeat_interleave(self.top_k, dim=0)
+            y = self.experts(slots, ids.reshape(-1, 1).float())
         # A TP-sharded expert returns a partial sum: complete it before the
         # per-slot norm. Under EP each slot is complete on its owning rank and
         # zero elsewhere, so the sum is reduced after the combine instead.
