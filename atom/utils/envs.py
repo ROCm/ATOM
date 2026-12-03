@@ -235,7 +235,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
     # Mooncake and MoRIIO P/D: how long a failed transfer may still land. A
     # decode holds a failed receive's KV pages this long before reporting the
-    # failure; a Mooncake prefill keeps a landing slot whose write failed out
+    # failure, unless every failed producer rank reported it never started
+    # writing (Mooncake); a Mooncake prefill keeps a landing slot whose write failed out
     # of use this long. 0 = release at once.
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
@@ -271,7 +272,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefix this decode rank's prefix cache matched by hash (`allocate`
     # claims it, pinned by refcount) and reads only the pages past it, plus
     # the whole STATE slot (window rings, compressor rings, cursor). Such a
-    # request takes no checkpoint restore (`Sequence.state_from_peer`).
+    # request takes no checkpoint restore (`supplies_state`).
     # Default 0 = every page is read, as before.
     "ATOM_PD_DELTA_STATEFUL_RECEIVE": lambda: _flag_env(
         "ATOM_PD_DELTA_STATEFUL_RECEIVE", "0"

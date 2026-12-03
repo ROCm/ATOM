@@ -42,7 +42,7 @@ class RemotePrefillLookupTest(unittest.TestCase):
             transfer_id_to_request_id={},
             request_id_to_transfer_id={},
             _reqs_need_recv={},
-            may_receive_suffix_and_state=True,
+            keeps_received_prefix=True,
             block_size=4,
             dcp_size=1,
             hash_block_size=4,
@@ -1967,7 +1967,7 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.dcp_size = 1
         sched.hash_block_size = 4
         sched.transfer_mode = "write"
-        sched.may_receive_suffix_and_state = not producer
+        sched.keeps_received_prefix = not producer
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched
@@ -2029,7 +2029,7 @@ class SchedulerSlotTest(unittest.TestCase):
                 self.assertEqual(sched.transfer_mode, mode)
                 self.assertEqual(sched.hash_block_size, 4 * dcp)
                 # False turns the feature off in silence, so it is pinned.
-                self.assertIs(sched.may_receive_suffix_and_state, mode == "write")
+                self.assertIs(sched.keeps_received_prefix, mode == "write")
                 for geometry, alike in (
                     ({"block_size": 4, "dcp_size": dcp}, True),
                     ({"block_size": 8, "dcp_size": dcp}, False),
@@ -2048,11 +2048,6 @@ class SchedulerSlotTest(unittest.TestCase):
                             num_cached_tokens=3 * 4 * dcp,
                             state_slot=3,
                         )
-                        # Asked before allocation; the receive's skip agrees.
-                        asked = sched.may_receive_suffix_and_state
-                        self.assertEqual(
-                            asked and sched.receives_suffix_and_state(seq), keeps
-                        )
                         if mode == "write" and not alike:
                             with self.assertLogs("atom", "WARNING"):
                                 sched.update_state_after_alloc(seq)
@@ -2061,14 +2056,14 @@ class SchedulerSlotTest(unittest.TestCase):
                         kept = seq.kv_transfer_params.get("num_computed_blocks", 0)
                         self.assertEqual(kept, 3 if keeps else 0)
         producer = self.built(dcp=1, mode="write", role="kv_producer")
-        self.assertFalse(producer.may_receive_suffix_and_state)
+        self.assertFalse(producer.keeps_received_prefix)
 
     def test_a_model_moved_as_transfer_regions_receives_every_block(self):
         """DeepSeek-V4 and V4.1 push their KV and state as transfer regions,
         which have no GPU run of a kept prefix: a push of them keeps none."""
         for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
             sched = self.built(dcp=1, mode="write", arch=arch)
-            self.assertFalse(sched.may_receive_suffix_and_state, arch)
+            self.assertFalse(sched.keeps_received_prefix, arch)
             seq = self.seq(
                 kv_transfer_params={
                     "do_remote_prefill": True,
@@ -2109,7 +2104,6 @@ class SchedulerSlotTest(unittest.TestCase):
             "num_cached_tokens": 12,
             "state_slot": 3,
             "has_per_req_cache": True,
-            "state_from_peer": True,
         }
         fields.update(attrs)
         return self.seq(**fields)
@@ -2117,9 +2111,10 @@ class SchedulerSlotTest(unittest.TestCase):
     def test_a_v41_fabric_read_keeps_the_prefix_under_the_flag(self):
         sched = self.built_delta()
         self.assertTrue(sched.delta_stateful_read)
-        self.assertTrue(sched.may_receive_suffix_and_state)
+        self.assertTrue(sched.keeps_received_prefix)
         seq = self.v41_receive()
-        self.assertTrue(sched.receives_suffix_and_state(seq))
+        # The producer writes the state whole: the hit is KV-only.
+        self.assertTrue(sched.supplies_state(seq))
         sched.update_state_after_alloc(seq)
         self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 3)
         # The slots still ride the metadata: the STATE slot is read whole.
@@ -2127,14 +2122,22 @@ class SchedulerSlotTest(unittest.TestCase):
         self.assertEqual(seq.kv_transfer_params["local_slot_index"], 3)
         self.assertEqual(len(meta.reqs_to_recv), 1)
 
-    def test_a_v41_read_admitted_behind_the_gate_keeps_no_prefix(self):
-        """A stateful hit taken with a checkpoint restore queued (no
-        `state_from_peer`) must not skip: the restore would race the state."""
+    def test_a_v41_read_supplies_the_state_whatever_the_paging(self):
+        """Every stateful receive's state comes whole from the producer, so
+        BlockManager restores none of this node's; a producer paging otherwise
+        only costs the kept prefix."""
         sched = self.built_delta()
-        seq = self.v41_receive(state_from_peer=False)
-        with self.assertLogs("atom", "WARNING") as logs:
+        seq = self.v41_receive(
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "transfer_id": 7,
+                "block_size": 8,
+                "dcp_size": 1,
+            }
+        )
+        self.assertTrue(sched.supplies_state(seq))
+        with self.assertLogs("atom", "WARNING"):
             sched.update_state_after_alloc(seq)
-        self.assertIn("without state_from_peer", logs.output[0])
         self.assertEqual(seq.kv_transfer_params["num_computed_blocks"], 0)
 
     def test_the_delta_read_stays_off_outside_its_scope(self):
@@ -2156,13 +2159,13 @@ class SchedulerSlotTest(unittest.TestCase):
             with self.subTest(name):
                 sched = self.built_delta(**overrides)
                 self.assertFalse(sched.delta_stateful_read)
-                self.assertFalse(sched.may_receive_suffix_and_state)
+                self.assertFalse(sched.keeps_received_prefix)
                 seq = self.v41_receive()
                 sched.update_state_after_alloc(seq)
                 self.assertNotIn("num_computed_blocks", seq.kv_transfer_params)
         producer = self.built_delta(role="kv_producer")
         self.assertFalse(producer.delta_stateful_read)
-        self.assertFalse(producer.may_receive_suffix_and_state)
+        self.assertFalse(producer.keeps_received_prefix)
 
     def test_a_producer_without_page_geometry_is_warned_about_once(self):
         sched = self.built_delta()
@@ -2189,7 +2192,7 @@ class SchedulerSlotTest(unittest.TestCase):
                 model_type="kimi_k3",
             )
             self.assertFalse(sched.delta_stateful_read)
-            self.assertTrue(sched.may_receive_suffix_and_state)
+            self.assertTrue(sched.keeps_received_prefix)
 
     def test_the_producer_advertises_its_page_geometry(self):
         sched = self.make(producer=True)

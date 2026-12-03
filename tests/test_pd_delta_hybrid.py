@@ -4,8 +4,9 @@
 """A P/D receive of a hybrid model keeps the prefix the consumer already holds.
 
 The producer pushes the per-request state whole, so the consumer's prefix needs
-no state checkpoint behind it and must not restore one. The scheduler asks the
-load's owner before allocation, once per admission pass.
+no state checkpoint behind it and must not restore one. The BlockManager asks
+the connector (`supplies_state`, through `receives_state_whole`) on every
+`can_allocate`; which blocks the receive then moves is the connector's.
 """
 
 import os
@@ -54,24 +55,26 @@ class Leg:
 
     def __init__(self, matched=True, whole=True, is_offload=False):
         self.matched, self.whole, self.is_offload = matched, whole, is_offload
-        self.may_receive_suffix_and_state = whole
         self.cancels_undispatched_loads = False
 
     def get_num_new_matched_tokens(self, seq):
         return (len(seq.prompt_token_ids), True) if self.matched else (0, False)
 
-    def receives_suffix_and_state(self, seq):
-        return self.whole
+    def supplies_state(self, seq):
+        return (
+            self.matched
+            and self.whole
+            and bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+        )
 
     def cancel_pending_load(self, seq):
         pass
 
 
-def admit(connector, seq):
-    """What the scheduler records from `connector` before `can_allocate`."""
-    sched = types.SimpleNamespace(kv_connector=connector)
-    Scheduler._query_connector_prefill_match(sched, seq, skip=False)
-    return seq.state_from_peer
+def admit(bm, connector, seq):
+    """Hand `bm` the connector its `can_allocate` asks; its answer for `seq`."""
+    bm._kv_connector = connector
+    return bm.receives_state_whole(seq)
 
 
 def composite(*legs):
@@ -85,7 +88,7 @@ def composite(*legs):
 def test_a_receive_keeps_the_prefix_without_a_checkpoint():
     bm = consumer()
     seq = receive(LONGER)
-    assert admit(Leg(), seq)
+    assert admit(bm, Leg(), seq)
     hit = bm.can_allocate(seq)
     # Every full prompt block of the earlier receive.
     assert hit == len(PROMPT) // BLOCK
@@ -102,23 +105,23 @@ def test_a_kept_prefix_demands_no_checkpoint():
     lost, so a receive files no checkpoint demand."""
     bm = consumer(state_checkpoint_interval_tokens=BLOCK)
     seq = receive(LONGER)
-    assert admit(Leg(), seq)
+    assert admit(bm, Leg(), seq)
     assert bm.can_allocate(seq) == len(PROMPT) // BLOCK
     assert seq.checkpoint_demand_pos == 0
     assert bm.demands_recorded == 0
 
 
-def test_a_receive_of_every_block_keeps_the_gate():
+def test_a_receive_that_brings_no_state_keeps_the_gate():
     bm = consumer()
     seq = receive(LONGER)
-    assert not admit(Leg(whole=False), seq)
+    assert not admit(bm, Leg(whole=False), seq)
     assert bm.can_allocate(seq) == 0
 
 
 def test_a_local_prefill_still_needs_a_checkpoint():
     bm = consumer()
     seq = receive(LONGER)
-    assert not admit(Leg(matched=False), seq)
+    assert not admit(bm, Leg(matched=False), seq)
     assert bm.can_allocate(seq) == 0
 
 
@@ -128,29 +131,25 @@ def test_a_held_back_receive_that_prefills_locally_keeps_the_gate():
     bm = consumer()
     seq = receive(LONGER)
     leg = Leg()
-    admit(leg, seq)
+    admit(bm, leg, seq)
     assert bm.can_allocate(seq) == len(PROMPT) // BLOCK
     leg.matched = False
-    admit(leg, seq)
     assert bm.can_allocate(seq) == 0
 
 
-def test_an_offload_win_in_a_composite_keeps_the_gate():
-    """The leg that won the lookup answers; an offload tier never brings the
-    state, whatever the P/D leg beside it could do."""
+def test_an_offload_leg_in_a_composite_brings_no_state():
+    """An offload tier never brings the state; the P/D leg beside it does,
+    for its own receives only."""
     bm = consumer()
     seq = receive(LONGER)
     offload = Leg(whole=False, is_offload=True)
-    assert composite(Leg(), offload).may_receive_suffix_and_state
-    assert not composite(offload).may_receive_suffix_and_state
-    assert not admit(composite(Leg(matched=False), offload), seq)
+    assert not admit(bm, composite(Leg(matched=False), offload), seq)
     assert bm.can_allocate(seq) == 0
-    assert admit(composite(Leg(), offload), seq)
+    assert admit(bm, composite(Leg(), offload), seq)
     assert bm.can_allocate(seq) == len(PROMPT) // BLOCK
-    # No winner, no answer; and a connector that says nothing brings none.
-    assert not composite(Leg()).receives_suffix_and_state(seq)
-    assert not KVConnectorSchedulerBase.may_receive_suffix_and_state
-    assert not KVConnectorSchedulerBase.receives_suffix_and_state(None, seq)
+    assert not composite(offload).supplies_state(seq)
+    # A connector that says nothing brings none.
+    assert not KVConnectorSchedulerBase.supplies_state(None, seq)
 
 
 def moriio_consumer():
@@ -158,26 +157,45 @@ def moriio_consumer():
     return moriio_tests.SchedulerSlotTest.built(dcp=1, mode="write")
 
 
-def test_a_producer_without_page_geometry_claims_no_shared_prefix():
-    """Its receive moves every block, so the consumer must not hand it blocks
-    the index holds: the gate decides, and with no checkpoint it keeps none."""
+def test_a_push_from_a_producer_paging_alike_skips_the_held_prefix():
     bm = consumer()
-    seq = receive(LONGER)
-    assert not admit(moriio_consumer(), seq)
+    seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
+    pusher = moriio_consumer()
+    assert admit(bm, pusher, seq)
     hit = bm.can_allocate(seq)
-    assert hit == 0
+    assert hit == len(PROMPT) // BLOCK
     bm.allocate(seq, hit)
-    assert seq.num_cached_tokens == 0
+    pusher.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == hit
 
 
-def test_a_read_receives_behind_the_gate():
-    """A read moves every block, so the scheduler never asks it, however
-    alike the producer pages."""
+def test_a_producer_without_page_geometry_moves_every_block():
+    """The hit is KV-only (the producer writes the state whole), but with no
+    paging to number a kept prefix by, the receive moves every block."""
     bm = consumer()
-    seq = receive(LONGER, block_size=BLOCK, dcp_size=1)
+    seq = receive(LONGER, transfer_id=7)
+    pusher = moriio_consumer()
+    assert admit(bm, pusher, seq)
+    hit = bm.can_allocate(seq)
+    assert hit == len(PROMPT) // BLOCK
+    bm.allocate(seq, hit)
+    pusher.update_state_after_alloc(seq)
+    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+    assert not bm.paged_state_checkpoints.restore_queued_for(seq.state_slot)
+
+
+def test_an_rdma_read_moves_every_block_and_restores_nothing():
+    """A read outside the V4.1 FABRIC delta moves every block; its state still
+    comes whole from the producer, so nothing local is restored."""
+    bm = consumer()
+    seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
     reader = moriio_tests.SchedulerSlotTest.built(dcp=1, mode="read")
-    assert not admit(reader, seq)
-    assert bm.can_allocate(seq) == 0
+    assert admit(bm, reader, seq)
+    hit = bm.can_allocate(seq)
+    bm.allocate(seq, hit)
+    reader.update_state_after_alloc(seq)
+    assert "num_computed_blocks" not in seq.kv_transfer_params
+    assert not bm.paged_state_checkpoints.restore_queued_for(seq.state_slot)
 
 
 def v41_fabric_reader(flag="1"):
@@ -199,7 +217,7 @@ def test_a_v41_fabric_read_keeps_the_claimed_prefix_and_restores_nothing():
     bm = consumer(state_checkpoint_interval_tokens=BLOCK)
     seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
     reader = v41_fabric_reader()
-    assert admit(reader, seq)
+    assert admit(bm, reader, seq)
     hit = bm.can_allocate(seq)
     assert hit == len(PROMPT) // BLOCK
     bm.allocate(seq, hit)
@@ -218,42 +236,30 @@ def test_a_v41_fabric_read_keeps_the_claimed_prefix_and_restores_nothing():
     # turn, and nothing was ever queued to resume.
     bm.deallocate(seq)
     again = receive(LONGER, block_size=BLOCK, dcp_size=1)
-    assert admit(reader, again)
+    assert admit(bm, reader, again)
     assert bm.can_allocate(again) == hit
 
 
-def test_without_the_flag_a_v41_fabric_read_keeps_the_gate():
+def test_without_the_flag_a_v41_fabric_read_moves_every_page():
     bm = consumer()
     seq = receive(LONGER, block_size=BLOCK, dcp_size=1, transfer_id=7)
     reader = v41_fabric_reader("0")
-    assert not admit(reader, seq)
-    hit = bm.can_allocate(seq)
-    assert hit == 0
-    bm.allocate(seq, hit)
+    assert admit(bm, reader, seq)
+    bm.allocate(seq, bm.can_allocate(seq))
     reader.update_state_after_alloc(seq)
     assert "num_computed_blocks" not in seq.kv_transfer_params
 
 
-def test_a_skipped_pass_asks_nothing():
-    """A pass that skips the lookup (a landed receive's first decode, an
-    offload resume, a detached lookup) neither asks nor moves the answer."""
-    seq = receive(LONGER)
-    leg = Leg()
-    assert admit(leg, seq)
-    asked = []
-    leg.get_num_new_matched_tokens = lambda s: asked.append(s) or (0, False)
-    sched = types.SimpleNamespace(kv_connector=leg)
-    assert not Scheduler._query_connector_prefill_match(sched, seq, skip=True)
-    assert asked == [] and seq.state_from_peer
-
-
 def test_a_preempted_receive_recomputes_behind_the_gate():
     """Preemption is the only way a received request reaches `can_allocate`
-    again, and its recompute resumes nothing a peer pushed."""
+    again; the receive was queued (`do_remote_prefill` cleared), so its
+    recompute resumes nothing a peer pushed."""
     bm = consumer()
     seq = receive(LONGER)
-    assert admit(Leg(), seq)
+    assert admit(bm, Leg(), seq)
     bm.allocate(seq, bm.can_allocate(seq))
+    # What every connector's `update_state_after_alloc` does on queueing it.
+    seq.kv_transfer_params["do_remote_prefill"] = False
     sched = types.SimpleNamespace(
         _is_preemptable=lambda s: True,
         total_preemptions=0,
@@ -265,7 +271,7 @@ def test_a_preempted_receive_recomputes_behind_the_gate():
         pd_admission=None,
     )
     assert Scheduler.preempt(sched, seq)
-    assert not seq.state_from_peer
+    assert not bm.receives_state_whole(seq)
     assert bm.can_allocate(seq) == 0
 
 
@@ -283,7 +289,7 @@ def test_the_producers_hit_is_reported_even_when_it_is_zero():
     ):
         bm = consumer()
         seq = receive(LONGER, **params)
-        admit(Leg(), seq)
+        admit(bm, Leg(), seq)
         bm.allocate(seq, bm.can_allocate(seq))
         assert seq.num_cached_tokens == len(PROMPT)
         Scheduler._finish_prefill_admission(sched, seq)

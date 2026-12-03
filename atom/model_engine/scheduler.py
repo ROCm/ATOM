@@ -3911,7 +3911,8 @@ class Scheduler:
         not turn into a potentially unbounded local prefill. This also applies
         to chunked admission timeouts. The connector reports failure only after
         all expected writers finish and the failed-write safety hold elapses
-        (``ATOM_PD_FAILED_WRITE_HOLD_S``), so the reservation can now be freed.
+        (``ATOM_PD_FAILED_WRITE_HOLD_S``), unless every failed producer rank
+        reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
         """
         seq = next(
@@ -4132,12 +4133,6 @@ class Scheduler:
         if conn is None:
             return False
         ext_tokens, needs_remote_load = conn.get_num_new_matched_tokens(seq)
-        if getattr(conn, "may_receive_suffix_and_state", False):
-            # Before `can_allocate`, every pass: the load's owner says whether
-            # this receive skips the local prefix and brings the state whole.
-            seq.state_from_peer = needs_remote_load and conn.receives_suffix_and_state(
-                seq
-            )
         # Keep the lookup's answer, not just the park flag: `can_allocate` runs
         # next and a hybrid's two legs have to be aimed at one boundary, for
         # which this is the KV leg's ceiling. In tokens, and absolute -- the
@@ -5349,8 +5344,6 @@ class Scheduler:
         seq.num_placeholder_tokens = 0
         seq.spec_token_ids = np.array([], dtype=np.int32)
         seq.is_first_decode = False
-        # The recompute resumes nothing a peer pushed.
-        seq.state_from_peer = False
         if seq.is_partial_prefill:
             seq.is_partial_prefill = False
             self._partial_prefill_count -= 1

@@ -2922,7 +2922,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 getattr(config.hf_config, "model_type", None),
             )
         )
-        self.may_receive_suffix_and_state = self.delta_stateful_read or (
+        # Whether a receive skips the prefix this consumer holds when the
+        # producer pages alike (`update_state_after_alloc`).
+        self.keeps_received_prefix = self.delta_stateful_read or (
             not self.is_producer
             and self.transfer_mode == "write"
             and not _moves_transfer_regions(config.hf_config)
@@ -2964,12 +2966,6 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             and params.get("dcp_size") == self.dcp_size
         )
 
-    def receives_suffix_and_state(self, seq: Sequence) -> bool:
-        """Asked when `may_receive_suffix_and_state`: a push from a producer
-        paging KV alike skips the blocks this consumer holds (`num_computed_blocks`)
-        and takes the state whole."""
-        return self._same_page_geometry(seq.kv_transfer_params or {})
-
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
 
@@ -2985,6 +2981,15 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             return len(seq.prompt_token_ids), True
 
         return 0, False
+
+    def supplies_state(self, seq: Sequence) -> bool:
+        """A receive's producer writes each state slot whole (`_register_state`)."""
+        params = seq.kv_transfer_params or {}
+        return (
+            not self.is_producer
+            and seq.has_per_req_cache
+            and bool(params.get("do_remote_prefill"))
+        )
 
     def build_connector_meta(self) -> ConnectorMetadata:
         """Build a metadata snapshot of pending receive requests.
@@ -3053,28 +3058,13 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 list(seq.block_table),
                 getattr(seq, "state_slot", -1),
             )
-            if self.may_receive_suffix_and_state:
-                # A push skips the prefix this consumer holds when both ends
-                # number blocks alike; otherwise every block moves.
+            if self.keeps_received_prefix:
+                # The receive skips the prefix this consumer holds when both
+                # ends number blocks alike; otherwise every block moves. A
+                # stateful receive's hit is KV-only either way (`supplies_state`,
+                # BlockManager), so no checkpoint restore races the state.
                 keeps_prefix = self._same_page_geometry(params)
-                if (
-                    keeps_prefix
-                    and getattr(seq, "has_per_req_cache", False)
-                    and not getattr(seq, "state_from_peer", False)
-                ):
-                    # Not reached through the scheduler, which sets
-                    # `state_from_peer` from this same geometry test before
-                    # `can_allocate`. Were it reached, the hit was taken behind
-                    # the state gate with a checkpoint restore queued into the
-                    # slot the producer's state lands in, which no prefix skip
-                    # may hide: keep the full receive this request had before.
-                    logger.error(
-                        "req %s: a stateful receive admitted without "
-                        "state_from_peer; receiving every block",
-                        seq.id,
-                    )
-                    keeps_prefix = False
-                elif not keeps_prefix:
+                if not keeps_prefix:
                     geometry = (params.get("block_size"), params.get("dcp_size"))
                     # Once per producer paging: a producer that predates the
                     # advertisement would otherwise log on every receive.

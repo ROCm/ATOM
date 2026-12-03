@@ -337,6 +337,24 @@ def test_the_scheduler_decides_staging_once(slots):
     )
 
 
+@pytest.mark.parametrize(
+    "role, per_req, remote, supplied",
+    [
+        ("kv_consumer", True, True, True),
+        ("kv_consumer", False, True, False),
+        ("kv_consumer", True, False, False),
+        ("kv_producer", True, True, False),
+    ],
+)
+def test_a_consumer_supplies_the_state_of_a_state_receive(
+    role, per_req, remote, supplied
+):
+    seq = types.SimpleNamespace(
+        has_per_req_cache=per_req, kv_transfer_params={"do_remote_prefill": remote}
+    )
+    assert scheduler(role=role).supplies_state(seq) is supplied
+
+
 def test_a_staged_copy_rides_one_metadata_unless_its_send_is_released():
     sched = scheduler()
     for seq_id, src, dst in ((7, 1, 4), (8, 2, 5)):

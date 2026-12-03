@@ -102,6 +102,12 @@ class KVBlockPool(ABC):
     @abstractmethod
     def eviction_stats(self) -> dict[str, int]: ...
 
+    def next_reusable_release(self) -> float | None:
+        """Release time of the cached block a take spends next, or None for a
+        pool that keeps none: PAGE checkpoints then stay behind its cached
+        blocks, as before."""
+        return None
+
     # ------------------------------- index --------------------------------- #
     @abstractmethod
     def lookup(self, h: int) -> int:

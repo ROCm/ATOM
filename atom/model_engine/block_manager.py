@@ -236,6 +236,8 @@ class BlockManager:
         kv_connector: Any = None,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
+        # Asked whether a P/D receive brings a request's state whole.
+        self._kv_connector = kv_connector
         block_size = config.kv_cache_block_size
         num_blocks = config.num_kvcache_blocks
         assert num_blocks > 0
@@ -1086,6 +1088,9 @@ class BlockManager:
         # nothing hands the state back unless the two are fetched together.
         if not seq.has_per_req_cache or self.paged_state_checkpoints is None:
             return self._no_joint("no_paged_checkpoints")
+        # A receive's producer writes the state whole: no boundary needs ours.
+        if self.receives_state_whole(seq):
+            return self._no_joint("state_supplied")
         hbs = self._hash_block_size()
         # Resolved once from config at construction (`state_tier_chunk_tokens`),
         # not off the connector object: the scheduler holds whatever
@@ -1326,20 +1331,27 @@ class BlockManager:
         else:
             block_hashes += walk.hashes
         compressed_hit = len(walk.hashes)
-        # Step 2, the per-request state: neither the SSM recurrent state nor the
-        # V4 compressor ring can be rebuilt from cached blocks -- the cache holds
-        # the compressor's output, the state is its rolling input window -- so a
-        # boundary is only resumable where somebody checkpointed the state
-        # (`_gated_hit`). A P/D receive whose producer pushes the state whole
-        # resumes nothing, so its hash hit stands.
-        if seq.state_from_peer:
-            # Nothing resumes from the prefix: the producer pushes the state.
-            resumable = num_cached_blocks = compressed_hit
-        else:
-            resumable = self._gated_hit(seq, compressed_hit, block_hashes)
-            # A checkpoint far below the compressed hit loses to a bounded
-            # replay, which keeps the whole hit and rebuilds the state at its end.
-            num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
+        # Step 2: SWA only needs the trailing window before the boundary to be
+        # present (SWA is local). Scan right-to-left within the compressed prefix
+        # for the largest boundary whose window is SWA-cached (vLLM
+        # SlidingWindowManager; simple-hybrid one pass). Reduces compressed_hit
+        # → num_cached_blocks so we never reuse a block whose in-window SWA is
+        # gone (#1417), while out-of-window front blocks (SWA-freed) don't block
+        # the hit —
+        # plus step 3, the per-request state: neither the SSM recurrent state nor
+        # the V4 compressor ring can be rebuilt from cached blocks — the cache
+        # holds the compressor's output, the state is its rolling input window —
+        # so a boundary is only resumable where somebody checkpointed the state.
+        # `_gated_hit` settles the two gates jointly; neither can be applied to
+        # the other's answer.
+        resumable = (
+            compressed_hit
+            if self.receives_state_whole(seq)
+            else self._gated_hit(seq, compressed_hit, block_hashes)
+        )
+        # A checkpoint far below the compressed hit loses to a bounded replay,
+        # which keeps the whole hit and rebuilds the state at its end.
+        num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
         # Instrumentation: the pre-gate hit, so EngineStats can separate reuse
         # the gates declined (compressed_hit - num_cached_blocks) from reuse
         # lost to compressed eviction (everything above compressed_hit).
@@ -1615,8 +1627,7 @@ class BlockManager:
         cost, with the walk memoised per seq. The same `_evaluate`, so state
         room, the gates, the replay, checkpoint demand/end, the used hit blocks
         and the fit are re-asked on every call, and the answer is the exact
-        probe's. One exception: before a P/D receive's first lookup sets
-        `seq.state_from_peer`, planning sees the gated hit that admission lifts.
+        probe's.
 
         The walk is reused while nothing it read moved: no `watched` hash was
         evicted or remapped to another block (`_note_index_change`; more than
@@ -1740,15 +1751,21 @@ class BlockManager:
                 return -1
         return h
 
+    def receives_state_whole(self, seq: Sequence) -> bool:
+        """A connector writes `seq`'s per-request state whole (a P/D receive),
+        so the hit here is KV-only and no state of this node's is resumed."""
+        conn = self._kv_connector
+        return conn is not None and conn.supplies_state(seq)
+
     def _state_resume_hash(self, seq: Sequence, joint_hash: int, hit_hash: int) -> int:
         """The hash whose state `seq` resumes from, or -1 for none.
 
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
-        state instead of restoring it, and a P/D producer pushes it whole, so
-        either resumes from none.
+        state instead of restoring it, so it resumes from none, and a P/D
+        receive takes it from its producer.
         """
-        if seq.state_from_peer:
+        if self.receives_state_whole(seq):
             return -1
         if joint_hash != -1:
             return joint_hash
@@ -1904,7 +1921,7 @@ class BlockManager:
         if hit_hash == -1:
             return True
         if self.paged_state_checkpoints is not None:
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
@@ -2213,7 +2230,7 @@ class BlockManager:
             seq.state_fork_src = -1
             if hit_hash == -1:
                 return True  # cold start: nothing claimed, nothing to restore
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
@@ -3870,6 +3887,7 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            self.paged_state_checkpoints.rerank_checkpoints(seq)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the
