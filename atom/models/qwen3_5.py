@@ -1,3 +1,4 @@
+import itertools
 import logging
 from typing import ClassVar
 
@@ -35,6 +36,7 @@ from atom.models.qwen3_next import (
     Qwen3NextModel,
     Qwen3NextSparseMoeBlock,
 )
+from atom.models.qwen38.dflash2_taps import qwen38_target_post_layer_hidden
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
@@ -640,6 +642,69 @@ class Qwen3_5Model(Qwen3NextModel):
             eps=config.rms_norm_eps,
             fused_allreduce=fuse_allreduce_norm,
         )
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        layers = tuple(int(layer) for layer in layers)
+        num_layers = len(self.layers)
+        if any(layer <= 0 or layer > num_layers for layer in layers):
+            raise ValueError(
+                f"Qwen3.5 auxiliary layers must be in [1, {num_layers}], got {layers}"
+            )
+        if any(left >= right for left, right in itertools.pairwise(layers)):
+            raise ValueError(
+                f"Qwen3.5 auxiliary layers must be strictly increasing, got {layers}"
+            )
+        self.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        if self.aux_hidden_state_layers:
+            return self.aux_hidden_state_layers
+        num_layers = len(self.layers)
+        return (2, num_layers // 2, num_layers - 3)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if get_pp_group().is_first_rank:
+            hidden_states = (
+                inputs_embeds
+                if inputs_embeds is not None
+                else self.embed_tokens(input_ids)
+            )
+            residual = None
+        else:
+            assert intermediate_tensors is not None
+            hidden_states = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+
+        aux_hidden_states: list[torch.Tensor] = []
+        aux_layers = self.aux_hidden_state_layers
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            output = layer(positions, hidden_states, residual)
+            hidden_states, residual = output
+            if idx + 1 in aux_layers:
+                aux_hidden_states.append(qwen38_target_post_layer_hidden(output, layer))
+
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "residual": residual}
+            )
+        hidden_states, _ = self.norm(hidden_states, residual)
+        if aux_layers:
+            if len(aux_hidden_states) != len(aux_layers):
+                raise RuntimeError(
+                    "Qwen3.8 DFlash2 captured "
+                    f"{len(aux_hidden_states)} auxiliary states for "
+                    f"{len(aux_layers)} configured layers"
+                )
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
 
 class Qwen3_5ForCausalLMBase(nn.Module):
@@ -678,6 +743,12 @@ class Qwen3_5ForCausalLMBase(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.model.get_eagle3_aux_hidden_state_layers()
 
     def forward(
         self,
