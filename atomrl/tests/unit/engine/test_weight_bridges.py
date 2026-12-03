@@ -303,3 +303,34 @@ def test_every_name_matches_exactly_one_rule(bridge, names):
         name = raw.removeprefix("module.")
         hits = [r.megatron for r in bridge.rules if r.pattern.match(name)]
         assert len(hits) == 1, (name, hits)
+
+
+def _tied(hf: dict) -> dict:
+    """A tie_word_embeddings checkpoint that leaves lm_head out (Qwen3-4B does)."""
+    hf = dict(hf)
+    del hf["lm_head.weight"]
+    return hf
+
+
+@pytest.mark.parametrize("te", [True, False])
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_gpt_load_ties_the_output_layer_when_lm_head_is_absent(te, pp_rank):
+    hf = _tied(_hf(4, moe=False))
+    meg = gpt.hf_to_megatron(hf, DENSE, te=te, pp_rank=pp_rank, pp_size=2)
+    if pp_rank == 1:  # the last stage holds the output layer
+        assert torch.equal(meg["output_layer.weight"], hf["model.embed_tokens.weight"])
+
+
+def test_gpt_moe_load_ties_the_output_layer_when_lm_head_is_absent():
+    hf = _tied(_hf(2, moe=True))
+    meg = gpt.non_expert_hf_to_megatron(hf, MOE)
+    assert torch.equal(meg["output_layer.weight"], hf["model.embed_tokens.weight"])
+
+
+def test_gpt_tied_export_without_an_output_layer_omits_lm_head():
+    """Tied at PP=1, GPTModel allocates no output_layer.weight. The export then
+    sends no lm_head, which is right: vLLM and ATOM both tie it to embed_tokens."""
+    hf = _hf(4, moe=False)
+    meg = gpt.hf_to_megatron(hf, DENSE, te=True)
+    del meg["output_layer.weight"]
+    _assert_same(_tied(hf), list(gpt.megatron_to_hf(meg.items(), DENSE)))
