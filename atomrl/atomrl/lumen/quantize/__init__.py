@@ -770,6 +770,9 @@ def _replace_forward(
     _deferred_wgrad = getattr(module, "_deferred_wgrad", None) if _delay_wgrad else None
     _gaf = getattr(module, "gradient_accumulation_fusion", False)
     _fp8_act_store = getattr(module, "fp8_activation_store", False)
+    _fused_swiglu_quant_enabled = (
+        _os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
+    )
 
     def _get_pre_quant_weight():
         """Return (fp8_data, gemm_scale) if weight is stored in FP8, else None."""
@@ -839,7 +842,7 @@ def _replace_forward(
                     if pre_quantized_input is not None:
                         module._lumen_shared_quant_hits += 1
 
-            if _os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1":
+            if _fused_swiglu_quant_enabled:
                 from atomrl.lumen.models._swiglu_fp8_fuse import (
                     pop_swiglu_fp8_cache,
                 )

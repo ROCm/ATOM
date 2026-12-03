@@ -627,13 +627,17 @@ class LumenConfig:
                 continue
 
             def _make_fused_forward(mlp):
+                fused_quant_requested = (
+                    os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
+                )
+
                 def _fused_forward(hidden_states):
                     mlp._lumen_fused_mlp_calls += 1
                     gate = mlp.gate_proj(hidden_states)
                     up = mlp.up_proj(hidden_states)
                     activated = fused_swiglu_pair(gate, up)
                     cache_enabled = (
-                        os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
+                        fused_quant_requested
                         and getattr(mlp.down_proj, "_quant_enabled", False)
                         and getattr(
                             mlp.down_proj,

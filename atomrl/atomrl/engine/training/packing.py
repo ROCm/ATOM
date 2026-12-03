@@ -50,6 +50,11 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
             segment_count,
         )
         _warned_many_fp32_segments = True
+    elif segment_count >= _FP32_PACKED_SEGMENT_WARNING_THRESHOLD:
+        logger.debug(
+            "FP32 packed attention continues to use per-segment SDPA for %d segments",
+            segment_count,
+        )
 
 
 # Flash-Attention's Triton cross-entropy, the same kernel verl reaches through
