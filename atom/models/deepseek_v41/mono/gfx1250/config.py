@@ -25,6 +25,7 @@ NL, NDR = 40, 3  # target layers, draft stages
 ARCH = "gfx1250"
 WARP = 32  # the kernels' wave32 code (lane masks, DPP row shuffles)
 _PCI = Path("/sys/bus/pci/devices")
+_KFD = Path("/sys/class/kfd/kfd/topology/nodes")
 
 
 def _compute_partition(props, pci_root=_PCI) -> str | None:
@@ -40,6 +41,32 @@ def _compute_partition(props, pci_root=_PCI) -> str | None:
         return None
 
 
+def _asic_revision(props, kfd_root=_KFD) -> int | None:
+    """The GPU's ASIC revision (HSA_CAP_ASIC_REVISION, bits 25..22 of its KFD node's ``capability``: 0 = A0, 1 = B0), or
+    None when the KFD topology does not say (no KFD tree, no node matching the device's PCI domain and location id).
+    """
+    try:
+        loc = (int(props.pci_bus_id) << 8) | (
+            int(props.pci_device_id) << 3
+        )  # location_id = bus << 8 | device << 3 | fn
+        for node in sorted(Path(kfd_root).glob("*")):
+            try:
+                kv = dict(
+                    ln.split()
+                    for ln in (node / "properties").read_text().splitlines()
+                    if len(ln.split()) == 2
+                )
+                if int(kv["location_id"]) == loc and int(kv["domain"]) == int(
+                    props.pci_domain_id
+                ):
+                    return (int(kv["capability"]) >> 22) & 0xF
+            except (OSError, KeyError, ValueError):
+                continue
+    except (AttributeError, OSError, ValueError, TypeError):
+        pass
+    return None
+
+
 def resident_ctas(props) -> int:
     """How many of the step's CTAs the device can hold at once: the launch is ``CTAS`` CTAs in clusters of ``CL``, one
     CTA's dynamic LDS is at least ``RKEEP`` (the residual streams kept between the fronts: ``step.build`` adds the stage
@@ -52,7 +79,7 @@ def resident_ctas(props) -> int:
     return (int(props.multi_processor_count) // _dims.CL) * _dims.CL * per_cu
 
 
-def device_refusal(props=None, pci_root=_PCI) -> str | None:
+def device_refusal(props=None, pci_root=_PCI, kfd_root=_KFD) -> str | None:
     """Why the device this process runs on cannot hold the single-launch step, or None. The step is ``CTAS`` persistent
     CTAs that wait for each other (``device.handoff``, a device-wide counter): a device that cannot keep all of them
     resident makes every handoff run out its poll (``POLL_TICKS``) and the results are wrong, so such a device takes the
@@ -69,6 +96,10 @@ def device_refusal(props=None, pci_root=_PCI) -> str | None:
     # checks below (CU count, resident CTAs) are what refuse an A0, with their numbers, not a bare arch string
     if arch not in (ARCH, ARCH + "-strict"):
         return f"device arch {arch} ({ARCH} only)"
+    # an A0 part (ASIC revision 0) is refused whatever its CU count: the step's B0 code has not been run on one (an A0 that
+    # reports 256 CUs would pass the resource checks below); a KFD tree that does not say leaves it to those checks
+    if _asic_revision(props, kfd_root) == 0:
+        return "device is gfx1250 A0 (ASIC revision 0): single-launch step is built and validated for B0 only"
     # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (measured on
     # g21: HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff) -- a refusal of the environment, not a switch
     mask = os.environ.get("HSA_CU_MASK", "").strip()

@@ -790,3 +790,43 @@ def test_gfx1250_strict_is_refused_by_its_cu_count_not_its_name(tmp_path):
         is None
     )
     assert "arch gfx942" in real_device_refusal(gate_props(arch="gfx942"), root)
+
+
+def gate_kfd(root, capability, bus=1, domain=4):
+    """A KFD topology tree with one node (the GPU at 0004:<bus>:00.0) of this capability word, plus a CPU node."""
+    (root / "0").mkdir(parents=True)
+    (root / "0" / "properties").write_text("cpu_cores_count 64\n")
+    d = root / "2"
+    d.mkdir()
+    (d / "properties").write_text(
+        f"domain {domain}\nlocation_id {bus << 8}\ncapability {capability}\nsimd_count 1024\n"
+    )
+    return root
+
+
+def test_an_a0_by_kfd_capability_is_refused_at_any_cu_count(tmp_path):
+    pci = gate_sysfs(tmp_path / "pci", "SPX")
+    why = real_device_refusal(
+        gate_props(cus=256), pci, gate_kfd(tmp_path / "kfd", 0xF837A2C0)
+    )
+    assert why is not None and "A0" in why and "B0 only" in why
+
+
+def test_a_b0_by_kfd_capability_passes(tmp_path):
+    pci = gate_sysfs(tmp_path / "pci", "SPX")
+    assert (
+        real_device_refusal(gate_props(), pci, gate_kfd(tmp_path / "kfd", 0xF877A2C0))
+        is None
+    )
+
+
+def test_no_readable_kfd_leaves_the_a0_check_out(tmp_path):
+    pci = gate_sysfs(tmp_path / "pci", "SPX")
+    assert real_device_refusal(gate_props(), pci, tmp_path / "no-kfd") is None
+    # a KFD tree whose node is another GPU (other bus): no match, no refusal
+    assert (
+        real_device_refusal(
+            gate_props(), pci, gate_kfd(tmp_path / "kfd", 0xF837A2C0, bus=9)
+        )
+        is None
+    )
