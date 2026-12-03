@@ -500,6 +500,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._mk_packed = None
         # (layer 0's k cache address, what `_build_fused_ctx_kv` built for it)
         self._ctx_kv = None
+        # Set once the stacked GEMM refuses a tuned row (see `write_context_rows`).
+        self._ctx_kv_off = False
 
     def write_context_rows(self, ctx_hidden, positions, slot_mapping) -> None:
         """Every layer's context K/V in one GEMM over the stacked K/V weight rows and
@@ -508,7 +510,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         fused = self._fused_ctx_kv(cache)
         if fused is not None:
             weight, scale, qkv_rows, writer = fused
-            kv = ctx_kv_gemm(ctx_hidden, weight, scale, qkv_rows)
+            try:
+                kv = ctx_kv_gemm(ctx_hidden, weight, scale, qkv_rows)
+            except ValueError as exc:
+                # The stacked N is padded to `CTX_KV_ROW_PAD`; a tuned qkv row whose
+                # tile does not divide it is refused before launch. Speed, not a crash.
+                logger.warning(
+                    f"DSpark context K/V written layer by layer from now on: {exc}"
+                )
+                self._ctx_kv_off = True
+                kv = None
             if kv is not None:
                 writer(kv, positions, slot_mapping, cache)
                 return
@@ -517,7 +528,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     def _fused_ctx_kv(self, cache):
         """`_build_fused_ctx_kv`'s result for the pool ``cache`` is in, built once per
         pool address."""
-        if cache is None:
+        if cache is None or self._ctx_kv_off:
             return None
         key = cache[0].data_ptr()
         if self._ctx_kv is None or self._ctx_kv[0] != key:

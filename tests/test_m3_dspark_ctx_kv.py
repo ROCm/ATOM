@@ -165,7 +165,7 @@ def _shell(dspark, caches):
     model = object.__new__(dspark.MiniMaxM3DSpark)
     torch.nn.Module.__init__(model)
     model.layers = torch.nn.ModuleList(layers)
-    model._ctx_kv = None
+    model._ctx_kv, model._ctx_kv_off = None, False
     return model
 
 
@@ -257,6 +257,36 @@ def test_tp_above_1_writes_layer_by_layer(arena, monkeypatch):
     monkeypatch.setattr(model, "_ctx_kv", None)
     model.write_context_rows(*_inputs(64, 7, "randn", "random"))
     assert model._ctx_kv[1] is None
+
+
+def test_a_tuned_tile_the_stacked_n_refuses_falls_back_layer_by_layer(monkeypatch):
+    """A tuned qkv row whose tile_n does not divide the padded stacked N makes aiter
+    raise ValueError before launch: that write and every later one go layer by layer,
+    rather than crash a P/D producer step. No GPU: the GEMM is the injected failure."""
+    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
+    model = object.__new__(dspark.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(model)
+    cache = (torch.empty(1),)
+    attn = types.SimpleNamespace(_bound_cache=lambda: cache)
+    model.layers = [types.SimpleNamespace(self_attn=attn)]
+    model._ctx_kv, model._ctx_kv_off = None, False
+    builds, gemms, per_layer = [], [], []
+    model._build_fused_ctx_kv = lambda: builds.append(1) or ("w", "s", 9216, None)
+
+    def refuse(*args):
+        gemms.append(args)
+        raise ValueError("N (5376) is not a multiple of tile_n (512)")
+
+    monkeypatch.setattr(dspark, "ctx_kv_gemm", refuse)
+    monkeypatch.setattr(
+        dspark.DSparkDraftModel,
+        "write_context_rows",
+        lambda self, x, pos, slot: per_layer.append((x, pos, slot)),
+    )
+    model.write_context_rows("x0", "p0", "s0")
+    model.write_context_rows("x1", "p1", "s1")
+    assert per_layer == [("x0", "p0", "s0"), ("x1", "p1", "s1")]
+    assert len(builds) == len(gemms) == 1
 
 
 if __name__ == "__main__":

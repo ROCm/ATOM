@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 
 # A multiple of every N tile (16 to 256) the qkv GEMM's tuned rows run.
+# A tile it does not divide (aiter also has 512) makes aiter raise ValueError before
+# launch; `MiniMaxM3DSpark.write_context_rows` then writes layer by layer.
 CTX_KV_ROW_PAD = 768
 
 
