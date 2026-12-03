@@ -61,10 +61,10 @@ def test_head_logprobs_on_bf16_match_the_upcast_then_divide_path_bitwise(
     (old[:, 0] * g_tok + (old[:, 1:] * g_head).sum(-1)).sum().backward()
 
     new_in = logits.clone().requires_grad_(True)
-    tok, hd = _engine()._token_head_logprob_train(
+    tok, hd = _engine()._token_logprob_train(
         new_in,
         targets,
-        head,
+        extra_ids=head,
         chunk_rows=2,
         temperature=temperature,
     )
@@ -88,7 +88,9 @@ def test_token_logprobs_on_bf16_match_fp32_log_softmax(chunk, temperature) -> No
     (ref * g_tok).sum().backward()
 
     new_in = logits.clone().requires_grad_(True)
-    out = _engine(chunk)._token_logprob_train(new_in, targets, temperature=temperature)
+    out, _ = _engine(chunk)._token_logprob_train(
+        new_in, targets, temperature=temperature
+    )
     (out * g_tok).sum().backward()
 
     assert out.dtype == torch.float32

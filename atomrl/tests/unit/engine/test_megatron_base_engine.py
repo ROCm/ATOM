@@ -37,12 +37,31 @@ from atomrl.workers.actor_worker import AtomActorWorker
 
 
 def test_megatron_base_grpo_applies_rollout_importance_weights() -> None:
-    source = inspect.getsource(MegatronBaseEngine._row_policy_loss)
-    grpo_branch = source.split("elif algo_name == AlgorithmName.GRPO.value:", 1)[
-        1
-    ].split("\n        else:", 1)[0]
+    engine = object.__new__(MegatronBaseEngine)
 
-    assert "rollout_is_weights=ris" in grpo_branch
+    def loss(ris):
+        tensors = {
+            "old_log_probs": torch.zeros(1, 2),
+            "response_mask": torch.ones(1, 2),
+            "advantages": torch.ones(1),
+        }
+        if ris is not None:
+            tensors["rollout_is_weights"] = torch.full((1, 2), ris)
+        out, _ = engine._row_policy_loss(
+            tensors,
+            r=0,
+            start=0,
+            token_lp=torch.zeros(1, 2),
+            algo_name="grpo",
+            cfg_fn=lambda name, default: default,
+            bnt=None,
+            dp=1,
+            loss_agg_mode="token-mean",
+            global_batch_size=1,
+        )
+        return float(out)
+
+    assert loss(0.5) == pytest.approx(0.5 * loss(None))
 
 
 def test_megatron_backends_are_registered_for_existing_configs() -> None:
@@ -460,7 +479,7 @@ def test_token_log_prob_train_matches_reference_value_and_gradient() -> None:
 
     engine._vocab_size = None  # set by initialize()
     engine._logprob_chunk_size = 2
-    fused = engine._token_logprob_train(fused_logits, target)
+    fused, _ = engine._token_logprob_train(fused_logits, target)
     reference = (
         torch.log_softmax(reference_logits, dim=-1)
         .gather(-1, target.unsqueeze(-1))

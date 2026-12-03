@@ -33,16 +33,16 @@ from torch import Tensor
 from atomrl.algorithms.loss_functions import agg_loss
 
 if TYPE_CHECKING:
-    from atomrl.core.config import AtomRLConfig
+    from atomrl.core.config import AtomRLConfig, ScoreCenteringConfig
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "NO_SCORE_CENTERING",
+    "ScoreCentering",
     "densify_rollout_topk",
     "make_weight_fn",
-    "score_centering_loss_from_config",
     "score_centering_pg_loss",
-    "score_centering_replaces_loss",
     "score_centering_token_loss",
     "validate_score_centering",
     "validate_topk_rows",
@@ -277,81 +277,133 @@ def score_centering_pg_loss(
     return loss, metrics
 
 
-def score_centering_loss_from_config(
-    sc: dict,
-    *,
-    token_lp: Tensor,
-    head_lp: Tensor | None,
-    q_y: Tensor | None,
-    q_head: Tensor | None,
-    advantages: Tensor,
-    mask: Tensor | None,
-    algo_name: str,
-    loss_agg_mode: str,
-    dp_size: int,
-    batch_num_tokens: int | None,
-    global_batch_size: int | None,
-) -> tuple[Tensor, dict[str, float]]:
-    """Engine-facing entry point shared by the Megatron and FSDP2 loss paths.
+class ScoreCentering:
+    """``algorithm.score_centering`` as every loss path sees it, resolved once per
+    update with :meth:`from_algo_config`.
 
-    For ``base_objective: reinforce`` this is the whole policy loss; for
-    ``ppo_clip_additive`` it is only the correction term, which the caller adds
-    to the algorithm's own clip loss (see :func:`score_centering_replaces_loss`).
-
-    ``sc`` is ``algorithm.score_centering`` as a plain dict (from
-    ``meta["algo_config"]``). Aggregation follows the clip loss each algorithm
-    uses today: GRPO honours ``loss_agg_mode``, DAPO is token-mean.
-
-    Returns ``(loss, stats)`` where ``stats`` holds token *sums*
-    (``sc/<name>_sum``) and the token count ``sc_tok``, so micro-batches, rows
-    and workers can be merged into exact token means on the controller.
+    This is the one seam between score centering and the trainers: the Megatron
+    engines and the FSDP2 actor ask it for a row's head ids and sampler head and
+    hand it their clip loss; disabled, each of those is a no-op, so no caller
+    branches on it.
     """
-    if head_lp is None or q_y is None or q_head is None:
-        raise RuntimeError(
-            "score_centering needs head_log_probs (trainer), rollout_log_probs and "
-            "rollout_topk_logprobs (sampler); got "
-            f"head_log_probs={head_lp is not None}, rollout_log_probs={q_y is not None}, "
-            f"rollout_topk_logprobs={q_head is not None}"
+
+    def __init__(self, cfg: ScoreCenteringConfig | None = None):
+        self.cfg = cfg
+
+    @classmethod
+    def from_algo_config(cls, algo_config: dict | None) -> ScoreCentering:
+        """From ``meta["algo_config"]``, the plain dict the controller ships."""
+        raw = (algo_config or {}).get("score_centering")
+        if not isinstance(raw, dict) or not raw.get("enabled"):
+            return NO_SCORE_CENTERING
+        from atomrl.core.config import ScoreCenteringConfig
+
+        return cls(ScoreCenteringConfig(**raw))
+
+    @property
+    def enabled(self) -> bool:
+        return self.cfg is not None
+
+    @property
+    def chunk_rows(self) -> int | None:
+        """Row chunk of the trainer's selected-log-prob op; ``None``: engine default."""
+        return self.cfg.chunk_rows if self.cfg is not None else None
+
+    def head_ids(self, t: dict, r: int, start: int, n: int, device) -> Tensor | None:
+        """Row ``r``'s sampler head ids ``[n, k]`` at logit positions
+        ``start..start+n-1`` (the controller's ``[B, S-1, k]`` layout)."""
+        if self.cfg is None:
+            return None
+        ids = t.get("rollout_topk_ids")
+        if ids is None:
+            raise RuntimeError(
+                "score_centering is enabled but the batch has no rollout_topk_ids; "
+                "the rollout did not capture the sampler head"
+            )
+        return ids[r, start : start + n].to(device=device, dtype=torch.long)
+
+    def q_head(self, t: dict, r: int, start: int, device) -> Tensor | None:
+        """Row ``r``'s sampler head log-probs ``[1, S-1-start, k]``."""
+        if self.cfg is None:
+            return None
+        q = t.get("rollout_topk_logprobs")
+        if q is None:
+            raise RuntimeError(
+                "score_centering is enabled but the batch has no rollout_topk_logprobs"
+            )
+        return q[r].to(device)[start:].reshape(1, -1, q.shape[-1])
+
+    def policy_loss(
+        self,
+        base_loss: Callable[[], Tensor],
+        *,
+        algo_name: str,
+        token_lp: Tensor,
+        head_lp: Tensor | None,
+        q_y: Tensor | None,
+        q_head: Tensor | None,
+        advantages: Tensor,
+        mask: Tensor | None,
+        loss_agg_mode: str,
+        dp_size: int,
+        batch_num_tokens: int | None,
+        global_batch_size: int | None,
+    ) -> tuple[Tensor, dict[str, float]]:
+        """The policy loss with score centering applied.
+
+        ``base_loss`` is the algorithm's own (clip) loss, built only if needed:
+        disabled, it is the loss; ``base_objective: reinforce`` replaces it;
+        ``ppo_clip_additive`` adds the correction term to it. Aggregation follows
+        the clip loss each algorithm uses: GRPO honours ``loss_agg_mode``, DAPO is
+        token-mean.
+
+        Returns ``(loss, stats)``; ``stats`` holds token *sums* (``sc/<name>_sum``)
+        and the token count ``sc_tok``, so micro-batches, rows and workers merge
+        into exact token means on the controller. Empty when disabled.
+        """
+        cfg = self.cfg
+        if cfg is None:
+            return base_loss(), {}
+        if head_lp is None or q_y is None or q_head is None:
+            raise RuntimeError(
+                "score_centering needs head_log_probs (trainer), rollout_log_probs and "
+                "rollout_topk_logprobs (sampler); got "
+                f"head_log_probs={head_lp is not None}, "
+                f"rollout_log_probs={q_y is not None}, "
+                f"rollout_topk_logprobs={q_head is not None}"
+            )
+        if mask is None:
+            mask = torch.ones_like(token_lp)
+        additive = cfg.base_objective == "ppo_clip_additive"
+        loss, metrics = score_centering_pg_loss(
+            token_lp,
+            head_lp,
+            q_y,
+            q_head,
+            advantages,
+            mask=mask,
+            is_mode=cfg.is_mode,
+            tis_clip=cfg.tis_clip,
+            icepop_low=cfg.icepop_low,
+            icepop_high=cfg.icepop_high,
+            eps=cfg.eps,
+            support_complete=cfg.support_replay,
+            rho_pin_tail=cfg.rho_pin_tail,
+            correction_only=additive,
+            loss_agg_mode=loss_agg_mode if algo_name == "grpo" else "token-mean",
+            dp_size=dp_size,
+            batch_num_tokens=batch_num_tokens,
+            global_batch_size=global_batch_size,
         )
-    if mask is None:
-        mask = torch.ones_like(token_lp)
-    agg_mode = loss_agg_mode if algo_name == "grpo" else "token-mean"
-    loss, metrics = score_centering_pg_loss(
-        token_lp,
-        head_lp,
-        q_y,
-        q_head,
-        advantages,
-        mask=mask,
-        is_mode=str(sc.get("is_mode", "tis")),
-        tis_clip=float(sc.get("tis_clip", 2.0)),
-        icepop_low=float(sc.get("icepop_low", 0.5)),
-        icepop_high=float(sc.get("icepop_high", 5.0)),
-        eps=float(sc.get("eps", 1e-6)),
-        support_complete=bool(sc.get("support_replay", False)),
-        rho_pin_tail=float(sc.get("rho_pin_tail", 0.0)),
-        correction_only=sc.get("base_objective", "reinforce") == "ppo_clip_additive",
-        loss_agg_mode=agg_mode,
-        dp_size=dp_size,
-        batch_num_tokens=batch_num_tokens,
-        global_batch_size=global_batch_size,
-    )
-    tok = float(mask.sum())
-    stats = {f"{k}_sum": float(v) * tok for k, v in metrics.items()}
-    stats["sc_tok"] = tok
-    return loss, stats
+        if additive:
+            loss = base_loss() + loss
+        tok = float(mask.sum())
+        stats = {f"{k}_sum": float(v) * tok for k, v in metrics.items()}
+        stats["sc_tok"] = tok
+        return loss, stats
 
 
-def score_centering_replaces_loss(sc: dict | None) -> bool:
-    """True when score centering *is* the policy loss (``base_objective: reinforce``);
-    False when it is added to the clip loss, or disabled."""
-    return sc is not None and sc.get("base_objective", "reinforce") == "reinforce"
-
-
-def score_centering_enabled(algo_config: dict) -> dict | None:
-    """``algorithm.score_centering`` (plain dict) when enabled, else ``None``."""
-    sc = (algo_config or {}).get("score_centering")
-    return sc if isinstance(sc, dict) and sc.get("enabled") else None
+NO_SCORE_CENTERING = ScoreCentering()
 
 
 # --------------------------------------------------------------------------- #

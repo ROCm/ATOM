@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from atomrl.algorithms.score_centering import score_centering_pg_loss
+from atomrl.algorithms.score_centering import ScoreCentering, score_centering_pg_loss
 from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
 from atomrl.trainer.rl_trainer import RLTrainer
 
@@ -20,9 +20,14 @@ SC = {
     "icepop_low": 0.5,
     "icepop_high": 5.0,
     "eps": 1e-6,
+    "rho_pin_tail": 0.0,
     "chunk_rows": 2,
     "validate_rows": True,
 }
+
+
+def _sc(cfg: dict | None) -> ScoreCentering:
+    return ScoreCentering.from_algo_config({"score_centering": cfg})
 
 
 def _engine(chunk=0):
@@ -74,14 +79,16 @@ def test_token_and_head_logprobs_share_one_normalization() -> None:
     targets = torch.randint(0, 11, (5,))
     head_ids = torch.randint(0, 11, (5, 3))
     e = _engine()
-    tok, head = e._token_head_logprob_train(logits, targets, head_ids, chunk_rows=2)
-    torch.testing.assert_close(tok, e._token_logprob_train(logits, targets))
+    tok, head = e._token_logprob_train(
+        logits, targets, extra_ids=head_ids, chunk_rows=2
+    )
+    torch.testing.assert_close(tok, e._token_logprob_train(logits, targets)[0])
     torch.testing.assert_close(head, torch.log_softmax(logits, -1).gather(-1, head_ids))
 
 
 def test_row_head_ids_slice_matches_logit_positions() -> None:
     t, _ = _batch()
-    ids = MegatronBaseEngine._sc_row_head_ids(t, 0, start=2, n=4, device="cpu")
+    ids = _sc(SC).head_ids(t, 0, start=2, n=4, device="cpu")
     torch.testing.assert_close(ids, t["rollout_topk_ids"][0, 2:6].long())
 
 
@@ -110,6 +117,7 @@ def test_row_policy_loss_uses_score_centering(row) -> None:
         "token-mean",
         None,
         head_lp=head_lp,
+        sc=_sc(SC),
     )
     ref, ref_m = score_centering_pg_loss(
         token_lp,
@@ -125,11 +133,11 @@ def test_row_policy_loss_uses_score_centering(row) -> None:
     )
     torch.testing.assert_close(loss, ref)
     tok = float(t["response_mask"][row].sum())
-    assert stats["sc_tok"] == tok
-    assert stats["sc/sampler_head_mass_sum"] == pytest.approx(
+    assert stats["sc"]["sc_tok"] == tok
+    assert stats["sc"]["sc/sampler_head_mass_sum"] == pytest.approx(
         float(ref_m["sc/sampler_head_mass"]) * tok
     )
-    assert "sc/frac_low_head_mass_sum" in stats
+    assert "sc/frac_low_head_mass_sum" in stats["sc"]
     assert stats["rc_kl_tok"] == tok  # rollout_corr/kl keeps working
 
 
@@ -139,13 +147,13 @@ def test_row_policy_loss_without_score_centering_is_unchanged() -> None:
     token_lp = torch.randn(1, lm, requires_grad=True)
     off = dict(SC, enabled=False)
     a, sa = _engine()._row_policy_loss(
-        t, 1, 0, token_lp, "dapo", _cfg(off), 40, 4, "token-mean", None
+        t, 1, 0, token_lp, "dapo", _cfg(off), 40, 4, "token-mean", None, sc=_sc(off)
     )
     b, _sb = _engine()._row_policy_loss(
         t, 1, 0, token_lp, "dapo", _cfg(None), 40, 4, "token-mean", None
     )
     torch.testing.assert_close(a, b)
-    assert "sc_tok" not in sa
+    assert sa["sc"] == {}
 
 
 def test_row_policy_loss_requires_the_head_when_enabled() -> None:
@@ -165,6 +173,7 @@ def test_row_policy_loss_requires_the_head_when_enabled() -> None:
             "token-mean",
             None,
             head_lp=torch.randn(1, lm, 3),
+            sc=_sc(SC),
         )
 
 
@@ -201,6 +210,7 @@ def test_row_policy_loss_ppo_clip_additive_is_clip_plus_correction() -> None:
         "token-mean",
         None,
         head_lp=head_lp,
+        sc=_sc(add),
     )
     clip, _ = _engine()._row_policy_loss(
         t,
@@ -228,4 +238,4 @@ def test_row_policy_loss_ppo_clip_additive_is_clip_plus_correction() -> None:
         correction_only=True,
     )
     torch.testing.assert_close(total, clip + corr)
-    assert stats["sc_tok"] == float(t["response_mask"][1].sum())
+    assert stats["sc"]["sc_tok"] == float(t["response_mask"][1].sum())

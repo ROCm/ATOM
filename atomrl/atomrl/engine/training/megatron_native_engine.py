@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from atomrl.algorithms.score_centering import ScoreCentering
 from atomrl.core.protocol import DataProto
 
 # Registers the ModelSpec entries on MODEL_REGISTRY. Imported for the
@@ -1782,12 +1783,17 @@ class MegatronNativeEngine(MegatronBaseEngine):
         *,
         training: bool,
         want_entropy: bool,
+        extra_ids: torch.Tensor | None = None,
+        chunk_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute local chunk outputs and reconstruct the full ``L-1`` order.
 
         A logit at global position ``i`` predicts token ``i+1``. This explicitly
         retains the prediction at a chunk boundary even when its target token is
         owned by another CP rank, which is the common shift-by-one failure mode.
+
+        Returns ``(log-probs, entropy | None)``; when training, the second value is
+        instead the log-probs at ``extra_ids`` (see :meth:`_token_logprob_train`).
         """
         from megatron.core import parallel_state as mpu
 
@@ -1795,8 +1801,16 @@ class MegatronNativeEngine(MegatronBaseEngine):
         local = packed_logits[layout["local_start"] : layout["local_end"]]
         if self._cp == 1:
             if training:
-                return self._token_logprob_train(local[:-1], ids[1:]), None
+                return self._token_logprob_train(
+                    local[:-1], ids[1:], extra_ids=extra_ids, chunk_rows=chunk_rows
+                )
             return self._logprob_entropy_nograd(local[:-1], ids[1:], want_entropy)
+        if extra_ids is not None:
+            raise NotImplementedError(
+                "score_centering with context_parallel_size > 1 is not supported yet: "
+                "the sampler-head log-probs would need the same cross-rank "
+                "reconstruction as the token log-probs"
+            )
 
         cp_rank = mpu.get_context_parallel_rank()
         chunk = int(layout["chunk"])
@@ -1828,7 +1842,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             logits_cat = torch.cat(logits_parts, dim=0)
             targets_cat = torch.cat(target_parts, dim=0)
             if training:
-                local_lp = self._token_logprob_train(logits_cat, targets_cat)
+                local_lp, _ = self._token_logprob_train(logits_cat, targets_cat)
                 local_ent = None
             else:
                 local_lp, local_ent = self._logprob_entropy_nograd(
@@ -2039,14 +2053,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         loss_agg_mode = _cfg("loss_agg_mode", "token-mean")
         global_batch_size = meta.get("global_batch_size") or batch.batch_size * dp
-        sc = self._sc_config(_cfg)
-        if sc is not None and self._cp > 1:
-            raise NotImplementedError(
-                "score_centering with context_parallel_size > 1 is not supported yet: "
-                "the sampler-head log-probs would need the same cross-rank "
-                "reconstruction as the token log-probs"
-            )
-        sc_chunk = int(sc.get("chunk_rows", 4096)) if sc else 4096
+        sc = ScoreCentering.from_algo_config(algo_cfg_full)
         t = batch.tensors
         seqs = t["input_ids"]
         am = t.get("attention_mask")
@@ -2091,35 +2098,24 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     "ppo_kl_tok": 0.0,
                     "rc_kl_sum": 0.0,
                     "rc_kl_tok": 0.0,
+                    "sc": {},
                 }
                 for k, (r, start, _L) in enumerate(mb["rows"]):
-                    head_lp = None
-                    if sc is not None:
-                        # CP == 1 (checked above): this row's logits are one
-                        # contiguous slice; position j predicts token j + 1.
-                        lay = layouts[k]
-                        local = logits[lay["local_start"] : lay["local_end"]][:-1]
-                        ids_k = mb["ids_list"][k]
-                        head_ids = self._sc_row_head_ids(
-                            t, r, start, local.shape[0], local.device
-                        )
-                        # No temperature here: `logits` is already divided by it
-                        # above, as for the non-SC branch.
-                        token_lp, head_lp = self._token_head_logprob_train(
-                            local,
-                            ids_k[1:],
-                            head_ids,
-                            chunk_rows=sc_chunk,
-                        )
+                    ids_k = mb["ids_list"][k]
+                    # No temperature here: `logits` is already divided by it above.
+                    token_lp, head_lp = self._cp_row_logprob_entropy(
+                        logits,
+                        ids_k,
+                        layouts[k],
+                        training=True,
+                        want_entropy=False,
+                        extra_ids=sc.head_ids(
+                            t, r, start, ids_k.numel() - 1, logits.device
+                        ),
+                        chunk_rows=sc.chunk_rows,
+                    )
+                    if head_lp is not None:
                         head_lp = head_lp.unsqueeze(0)
-                    else:
-                        token_lp, _ = self._cp_row_logprob_entropy(
-                            logits,
-                            mb["ids_list"][k],
-                            layouts[k],
-                            training=True,
-                            want_entropy=False,
-                        )
                     token_lp = token_lp.view(1, -1)
                     loss, stats = self._row_policy_loss(
                         t,
@@ -2133,11 +2129,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
                         loss_agg_mode,
                         global_batch_size,
                         head_lp=head_lp,
+                        sc=sc,
                     )
                     if loss is None:
                         continue
                     bin_loss = loss if bin_loss is None else bin_loss + loss
-                    _accum_sc(agg, stats)
+                    _accum_sc(agg["sc"], stats["sc"])
                     agg["loss"] += stats["loss"]
                     agg["n"] += 1
                     agg["ppo_kl_sum"] += stats["ppo_kl_sum"]
@@ -2201,7 +2198,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         n_rows = 0
         sc_acc: dict[str, float] = {}
         for agg in losses:
-            _accum_sc(sc_acc, agg)
+            _accum_sc(sc_acc, agg["sc"])
             loss_accum += agg["loss"]
             n_rows += agg["n"]
             ppo_kl_sum += agg["ppo_kl_sum"]

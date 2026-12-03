@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from atomrl.algorithms.score_centering import (
+    ScoreCentering,
     score_centering_pg_loss,
     validate_score_centering,
 )
@@ -27,6 +28,7 @@ SC = {
     "icepop_low": 0.5,
     "icepop_high": 5.0,
     "eps": 1e-6,
+    "rho_pin_tail": 0.0,  # the reference losses below use no pin
     "chunk_rows": 4096,
     "validate_rows": True,
 }
@@ -116,6 +118,8 @@ def _worker(sc):
             "score_centering": sc,
         },
     }
+    # As update_policy resolves it before the micro-batches run.
+    w._sc = ScoreCentering.from_algo_config(w._pol_meta["algo_config"])
     return w
 
 

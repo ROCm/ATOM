@@ -28,6 +28,7 @@ from atomrl.algorithms.loss_functions import (
     reduce_reported_loss,
     sft_loss,
 )
+from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName, TrainingBackend
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
@@ -112,6 +113,9 @@ class AtomActorWorker(BaseWorker):
     Delegates model construction, optimizer, LR scheduling, and offload
     management to the Engine layer (FSDP2 or Megatron).
     """
+
+    # The current update's score centering (update_policy resolves it).
+    _sc: ScoreCentering = NO_SCORE_CENTERING
 
     def __init__(
         self, rank: int, world_size: int, config: dict[str, Any] | None = None
@@ -747,11 +751,10 @@ class AtomActorWorker(BaseWorker):
         # inflating entropy ~7x.
         data["use_packed_forward"] = True
         data["temperature"] = float(batch.meta.get("temperature", 1.0) or 1.0)
-        from atomrl.algorithms.score_centering import score_centering_enabled
-
-        _sc = score_centering_enabled(batch.meta.get("algo_config", {}))
-        if _sc is not None:
-            data["sc_chunk_rows"] = int(_sc.get("chunk_rows", 4096))
+        # Resolved once per update; _policy_loss_fn reads it for every micro.
+        self._sc = ScoreCentering.from_algo_config(batch.meta.get("algo_config", {}))
+        if self._sc.enabled:
+            data["sc_chunk_rows"] = self._sc.chunk_rows
         # Pack micros to the same token budget verl uses for
         # ppo_max_token_len_per_gpu. Falls back to one row per micro only if the
         # budget is unset.
@@ -939,78 +942,61 @@ class AtomActorWorker(BaseWorker):
             if ris.dim() > 1 and ris.shape[-1] != L:
                 ris = ris[..., :L]
 
-        from atomrl.algorithms.score_centering import (
-            score_centering_enabled,
-            score_centering_loss_from_config,
-            score_centering_replaces_loss,
+        def clip_loss():
+            if algo_name == AlgorithmName.DAPO.value:
+                return asymmetric_clip_loss(
+                    token_log_probs,
+                    old_logp,
+                    adv,
+                    float(_cfg("clip_ratio_low", 0.2)),
+                    float(_cfg("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    clip_ratio_c=float(_cfg("clip_ratio_c", 0.0)),
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    rollout_is_weights=ris,
+                )
+            if algo_name == AlgorithmName.GRPO.value:
+                return asymmetric_clip_loss(
+                    token_log_probs,
+                    old_logp,
+                    adv,
+                    float(_cfg("clip_ratio", 0.2)),
+                    float(_cfg("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    loss_agg_mode=loss_agg_mode,
+                    global_batch_size=global_batch_size,
+                    rollout_is_weights=ris,
+                )
+            return policy_gradient_loss(
+                token_log_probs,
+                old_logp,
+                adv,
+                float(_cfg("clip_ratio", 0.2)),
+                mask=mask,
+            )
+
+        # The IS rule inside the score-centering correction is its own; controller
+        # IS weights only ever enter through the clip loss (ppo_clip_additive).
+        head_lp = model_output.get("head_log_probs")
+        q_head = data.get("rollout_topk_logprobs")
+        q_y = data.get("rollout_log_probs")
+        loss, sc_stats = self._sc.policy_loss(
+            clip_loss,
+            algo_name=algo_name,
+            token_lp=token_log_probs,
+            head_lp=head_lp[..., :L, :] if head_lp is not None else None,
+            q_y=q_y.to(dev)[..., :L] if q_y is not None else None,
+            q_head=q_head.to(dev)[..., :L, :] if q_head is not None else None,
+            advantages=adv,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
         )
-
-        sc = score_centering_enabled(algo_cfg_full)
-        sc_stats: dict[str, float] = {}
-
-        def _sc_term():
-            # IS rule inside the correction; controller IS weights only ever
-            # enter through the clip loss (ppo_clip_additive).
-            head_lp = model_output.get("head_log_probs")
-            q_head = data.get("rollout_topk_logprobs")
-            q_y = data.get("rollout_log_probs")
-            return score_centering_loss_from_config(
-                sc,
-                token_lp=token_log_probs,
-                head_lp=head_lp[..., :L, :] if head_lp is not None else None,
-                q_y=q_y.to(dev)[..., :L] if q_y is not None else None,
-                q_head=q_head.to(dev)[..., :L, :] if q_head is not None else None,
-                advantages=adv,
-                mask=mask,
-                algo_name=algo_name,
-                loss_agg_mode=loss_agg_mode,
-                dp_size=dp,
-                batch_num_tokens=bnt,
-                global_batch_size=global_batch_size,
-            )
-
-        if score_centering_replaces_loss(sc):
-            loss, sc_stats = _sc_term()
-        elif algo_name == AlgorithmName.DAPO.value:
-            loss = asymmetric_clip_loss(
-                token_log_probs,
-                old_logp,
-                adv,
-                float(_cfg("clip_ratio_low", 0.2)),
-                float(_cfg("clip_ratio_high", 0.28)),
-                mask=mask,
-                clip_ratio_c=float(_cfg("clip_ratio_c", 0.0)),
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                rollout_is_weights=ris,
-            )
-        elif algo_name == AlgorithmName.GRPO.value:
-            loss = asymmetric_clip_loss(
-                token_log_probs,
-                old_logp,
-                adv,
-                float(_cfg("clip_ratio", 0.2)),
-                float(_cfg("clip_ratio_high", 0.28)),
-                mask=mask,
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                loss_agg_mode=loss_agg_mode,
-                global_batch_size=global_batch_size,
-                rollout_is_weights=ris,
-            )
-        else:
-            loss = policy_gradient_loss(
-                token_log_probs,
-                old_logp,
-                adv,
-                float(_cfg("clip_ratio", 0.2)),
-                mask=mask,
-            )
-
-        if sc is not None and not score_centering_replaces_loss(sc):
-            # base_objective: ppo_clip_additive -- clip loss above + correction.
-            sc_loss, sc_stats = _sc_term()
-            loss = loss + sc_loss
 
         kl_c = float(_cfg("kl_coeff", 0.0))
         ref_logp = data.get("ref_log_probs")

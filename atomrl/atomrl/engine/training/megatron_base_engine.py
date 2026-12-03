@@ -26,10 +26,12 @@ from atomrl.algorithms.loss_functions import (
     policy_gradient_loss,
     reduce_reported_loss,
 )
+from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName
 from atomrl.engine.training.base_engine import BaseEngine
 from atomrl.engine.training.bridges.gpt import GPTDims
+from atomrl.engine.training.packing import selected_log_probs
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -104,11 +106,11 @@ def _gap_dump_dir() -> str | None:
         return None
 
 
-def _accum_sc(acc: dict[str, float], stats: dict[str, float]) -> None:
-    """Sum the score-centering token sums (``sc/*_sum``, ``sc_tok``) of one row."""
-    for key, val in stats.items():
-        if key == "sc_tok" or key.startswith("sc/"):
-            acc[key] = acc.get(key, 0.0) + float(val)
+def _accum_sc(acc: dict[str, float], sc_stats: dict[str, float]) -> None:
+    """Sum one row's score-centering token sums (``sc/*_sum``, ``sc_tok``); a row's
+    ``stats["sc"]``, empty when score centering is off."""
+    for key, val in sc_stats.items():
+        acc[key] = acc.get(key, 0.0) + val
 
 
 def force_gloo_dp_zero_gather(optimizer) -> None:
@@ -454,41 +456,24 @@ class MegatronBaseEngine(BaseEngine):
         logits: torch.Tensor,
         targets: torch.Tensor,
         *,
+        extra_ids: torch.Tensor | None = None,
         temperature: float = 1.0,
-    ) -> torch.Tensor:
-        """Per-token log-prob ``[L]`` (fp32) with grad, of ``softmax(logits / T)``.
+        chunk_rows: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-token log-prob ``[L]`` (fp32) with grad, of ``softmax(logits / T)``,
+        plus the log-probs ``[L, k]`` at ``extra_ids`` (score centering's sampler
+        head) under the same log-sum-exp per row, or ``None`` without them.
 
-        Takes the model's bf16 logits directly: the op upcasts one
-        ``log_probs_chunk_size`` row chunk at a time and saves only the input for
-        backward, so no fp32 ``[L, V]`` copy or softmax is kept.
+        Takes the model's bf16 logits directly: the op upcasts one row chunk at a
+        time (``chunk_rows``, else ``log_probs_chunk_size``) and saves only the input
+        for backward, so no fp32 ``[L, V]`` copy or softmax is kept.
         """
-        from atomrl.engine.training.packing import selected_log_probs
-
-        cs = self._logprob_chunk_size
-        chunk = cs if cs and cs > 0 else max(1, logits.shape[0])
-        return selected_log_probs(
-            logits,
-            targets.view(-1, 1),
-            temperature=temperature,
-            chunk_rows=chunk,
-            vocab_size=self._vocab_size,
-        )[:, 0]
-
-    def _token_head_logprob_train(
-        self,
-        logits: torch.Tensor,
-        targets: torch.Tensor,
-        head_ids: torch.Tensor,
-        *,
-        chunk_rows: int = 4096,
-        temperature: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score centering: log-probs of the sampled token ``[L]`` and of the
-        sampler's head ids ``[L, k]`` under one log-sum-exp per row (so ``p_y``
-        and ``p_H`` are consistent), of ``softmax(logits / temperature)``."""
-        from atomrl.engine.training.packing import selected_log_probs
-
-        ids = torch.cat([targets.view(-1, 1).long(), head_ids.long()], dim=1)
+        if chunk_rows is None:
+            cs = self._logprob_chunk_size
+            chunk_rows = cs if cs and cs > 0 else max(1, logits.shape[0])
+        ids = targets.view(-1, 1)
+        if extra_ids is not None:
+            ids = torch.cat([ids.long(), extra_ids.long()], dim=1)
         out = selected_log_probs(
             logits,
             ids,
@@ -496,25 +481,7 @@ class MegatronBaseEngine(BaseEngine):
             chunk_rows=chunk_rows,
             vocab_size=self._vocab_size,
         )
-        return out[:, 0], out[:, 1:]
-
-    @staticmethod
-    def _sc_row_head_ids(t, r: int, start: int, n: int, device) -> torch.Tensor:
-        """Head ids ``[n, k]`` for row ``r``'s logit positions ``start..start+n-1``
-        (the controller's ``[B, S-1, k]`` layout, same columns as the log-probs)."""
-        ids = t.get("rollout_topk_ids")
-        if ids is None:
-            raise RuntimeError(
-                "score_centering is enabled but the batch has no rollout_topk_ids; "
-                "the rollout did not capture the sampler head"
-            )
-        return ids[r, start : start + n].to(device=device, dtype=torch.long)
-
-    @staticmethod
-    def _sc_config(cfg_fn) -> dict | None:
-        """``algorithm.score_centering`` as a dict when enabled, else ``None``."""
-        sc = cfg_fn("score_centering", None)
-        return sc if isinstance(sc, dict) and sc.get("enabled") else None
+        return out[:, 0], (out[:, 1:] if extra_ids is not None else None)
 
     def _logprob_entropy_nograd(
         self,
@@ -558,14 +525,15 @@ class MegatronBaseEngine(BaseEngine):
         loss_agg_mode,
         global_batch_size,
         head_lp=None,
+        sc: ScoreCentering = NO_SCORE_CENTERING,
     ):
         """DAPO/PG loss + PPO-KL metrics for one sequence, given its (grad-carrying)
         per-token log-prob ``token_lp`` [1, Lm]. Returns ``(loss_tensor|None, stats|None)``.
         Shared by the packed and per-row training paths.
 
-        With ``algorithm.score_centering.enabled`` the loss is REINFORCE + score
-        centering instead; ``head_lp`` [1, Lm, k] are the trainer log-probs at
-        the sampler's head ids (from :meth:`_token_head_logprob_train`)."""
+        ``sc`` applies score centering to that loss (a no-op when disabled);
+        ``head_lp`` [1, Lm, k] are then the trainer log-probs at the sampler's head
+        ids (the ``extra_ids`` of :meth:`_token_logprob_train`)."""
         Lm = token_lp.shape[-1]
         dev = token_lp.device
 
@@ -597,25 +565,15 @@ class MegatronBaseEngine(BaseEngine):
         ref_lp0 = _col("ref_log_probs", shift=False)
         rlp0 = _col("rollout_log_probs", shift=False)
 
-        sc = self._sc_config(cfg_fn)
-        q_head0 = None
-        if sc is not None:
-            q_all = t.get("rollout_topk_logprobs")
-            if q_all is None or head_lp is None or rlp0 is None:
-                raise RuntimeError(
-                    "score_centering needs rollout_log_probs, rollout_topk_logprobs and the "
-                    "trainer head log-probs; got "
-                    f"rollout_log_probs={rlp0 is not None}, "
-                    f"rollout_topk_logprobs={q_all is not None}, head_lp={head_lp is not None}"
-                )
-            q_head0 = q_all[r].to(dev)[start:].reshape(1, -1, q_all.shape[-1])
+        q_head0 = sc.q_head(t, r, start, dev)
 
         cand = [token_lp, old_lp, adv]
         for v in (resp_mask, ris, ref_lp0, rlp0):
             if v is not None:
                 cand.append(v)
-        if sc is not None:
-            cand += [head_lp[..., 0], q_head0[..., 0]]
+        for v in (head_lp, q_head0):
+            if v is not None:
+                cand.append(v[..., 0])
         Le = min(v.shape[-1] for v in cand)
         token_lp = token_lp[..., :Le]
         old_lp = old_lp[..., :Le]
@@ -625,70 +583,56 @@ class MegatronBaseEngine(BaseEngine):
         ref_lp = ref_lp0[..., :Le] if ref_lp0 is not None else None
         rlp = rlp0[..., :Le] if rlp0 is not None else None
 
-        from atomrl.algorithms.score_centering import (
-            score_centering_loss_from_config,
-            score_centering_replaces_loss,
+        def clip_loss():
+            if algo_name == AlgorithmName.DAPO.value:
+                return asymmetric_clip_loss(
+                    token_lp,
+                    old_lp,
+                    adv,
+                    float(cfg_fn("clip_ratio_low", 0.2)),
+                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    rollout_is_weights=ris,
+                )
+            if algo_name == AlgorithmName.GRPO.value:
+                return asymmetric_clip_loss(
+                    token_lp,
+                    old_lp,
+                    adv,
+                    float(cfg_fn("clip_ratio", 0.2)),
+                    float(cfg_fn("clip_ratio_high", 0.28)),
+                    mask=mask,
+                    batch_num_tokens=bnt,
+                    dp_size=dp,
+                    loss_agg_mode=loss_agg_mode,
+                    global_batch_size=global_batch_size,
+                    rollout_is_weights=ris,
+                )
+            return policy_gradient_loss(
+                token_lp,
+                old_lp,
+                adv,
+                float(cfg_fn("clip_ratio", 0.2)),
+                mask=mask,
+            )
+
+        loss, sc_stats = sc.policy_loss(
+            clip_loss,
+            algo_name=algo_name,
+            token_lp=token_lp,
+            head_lp=head_lp[:, :Le] if head_lp is not None else None,
+            q_y=rlp,
+            q_head=q_head0[:, :Le] if q_head0 is not None else None,
+            advantages=adv,
+            mask=mask,
+            loss_agg_mode=loss_agg_mode,
+            dp_size=dp,
+            batch_num_tokens=bnt,
+            global_batch_size=global_batch_size,
         )
-
-        sc_stats: dict[str, float] = {}
-
-        def _sc_term():
-            return score_centering_loss_from_config(
-                sc,
-                token_lp=token_lp,
-                head_lp=head_lp[:, :Le],
-                q_y=rlp,
-                q_head=q_head0[:, :Le],
-                advantages=adv,
-                mask=mask,
-                algo_name=algo_name,
-                loss_agg_mode=loss_agg_mode,
-                dp_size=dp,
-                batch_num_tokens=bnt,
-                global_batch_size=global_batch_size,
-            )
-
-        if score_centering_replaces_loss(sc):
-            loss, sc_stats = _sc_term()
-        elif algo_name == AlgorithmName.DAPO.value:
-            loss = asymmetric_clip_loss(
-                token_lp,
-                old_lp,
-                adv,
-                float(cfg_fn("clip_ratio_low", 0.2)),
-                float(cfg_fn("clip_ratio_high", 0.28)),
-                mask=mask,
-                clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                rollout_is_weights=ris,
-            )
-        elif algo_name == AlgorithmName.GRPO.value:
-            loss = asymmetric_clip_loss(
-                token_lp,
-                old_lp,
-                adv,
-                float(cfg_fn("clip_ratio", 0.2)),
-                float(cfg_fn("clip_ratio_high", 0.28)),
-                mask=mask,
-                batch_num_tokens=bnt,
-                dp_size=dp,
-                loss_agg_mode=loss_agg_mode,
-                global_batch_size=global_batch_size,
-                rollout_is_weights=ris,
-            )
-        else:
-            loss = policy_gradient_loss(
-                token_lp,
-                old_lp,
-                adv,
-                float(cfg_fn("clip_ratio", 0.2)),
-                mask=mask,
-            )
-        if sc is not None and not score_centering_replaces_loss(sc):
-            # base_objective: ppo_clip_additive -- clip loss above + correction.
-            sc_loss, sc_stats = _sc_term()
-            loss = loss + sc_loss
         kl_c = float(cfg_fn("kl_coeff", 0.0))
         if kl_c > 0.0 and ref_lp is not None:
             loss = loss + kl_c * kl_penalty(token_lp, ref_lp, mask=mask)
@@ -699,7 +643,7 @@ class MegatronBaseEngine(BaseEngine):
             "ppo_kl_tok": 0.0,
             "rc_kl_sum": 0.0,
             "rc_kl_tok": 0.0,
-            **sc_stats,
+            "sc": sc_stats,
         }
         if mask is not None:
             with torch.no_grad():
@@ -817,8 +761,7 @@ class MegatronBaseEngine(BaseEngine):
         rc_kl_sum = 0.0
         rc_kl_tok = 0.0
         n_rows = 0
-        sc = self._sc_config(_cfg)
-        sc_chunk = int(sc.get("chunk_rows", 4096)) if sc else 4096
+        sc = ScoreCentering.from_algo_config(algo_cfg_full)
         sc_acc: dict[str, float] = {}
 
         def _accum(stats):
@@ -829,26 +772,20 @@ class MegatronBaseEngine(BaseEngine):
             ppo_kl_tok += stats["ppo_kl_tok"]
             rc_kl_sum += stats["rc_kl_sum"]
             rc_kl_tok += stats["rc_kl_tok"]
-            _accum_sc(sc_acc, stats)
+            _accum_sc(sc_acc, stats["sc"])
 
         def _row_lp(seg_logits, ids_row, r, start):
             """(token_lp [1, L-1], head_lp [1, L-1, k] | None) for one row."""
-            if sc is None:
-                lp = self._token_logprob_train(
-                    seg_logits, ids_row, temperature=temperature
-                )
-                return lp.view(1, -1), None
-            head_ids = self._sc_row_head_ids(
-                t, r, start, seg_logits.shape[0], seg_logits.device
-            )
-            tok, head = self._token_head_logprob_train(
+            tok, head = self._token_logprob_train(
                 seg_logits,
                 ids_row,
-                head_ids,
-                chunk_rows=sc_chunk,
+                extra_ids=sc.head_ids(
+                    t, r, start, seg_logits.shape[0], seg_logits.device
+                ),
                 temperature=temperature,
+                chunk_rows=sc.chunk_rows,
             )
-            return tok.view(1, -1), head.unsqueeze(0)
+            return tok.view(1, -1), (head.unsqueeze(0) if head is not None else None)
 
         # Collect valid (non-empty) rows.
         rows = []
@@ -890,6 +827,7 @@ class MegatronBaseEngine(BaseEngine):
                         loss_agg_mode,
                         global_batch_size,
                         head_lp=head_lp,
+                        sc=sc,
                     )
                     if loss is None:
                         continue
@@ -917,6 +855,7 @@ class MegatronBaseEngine(BaseEngine):
                     loss_agg_mode,
                     global_batch_size,
                     head_lp=head_lp,
+                    sc=sc,
                 )
                 if loss is None:
                     continue
