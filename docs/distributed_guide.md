@@ -109,15 +109,17 @@ The `stateless_init_dp_group()` method (in `ParallelConfig`) calls `stateless_in
 
 ### Synchronized busy loop
 
-The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs three signals into an int64 tensor and performs a single `AllReduce(MAX)`:
+The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs five signals into an int64 tensor and performs a single `AllReduce(MAX)`:
 
 ```python
-# State synced: [has_unfinished, shutdown, held]
+# State synced: [has_unfinished, shutdown, held, hidden, decoding]
 state_tensor = torch.tensor(
     [
-        1 if local_has_unfinished else 0,
-        1 if local_shutdown else 0,
-        1 if local_held else 0,
+        int(local_has_unfinished),
+        int(local_shutdown),
+        int(local_held),
+        int(local_hidden),  # ATOM_DP_IDLE_WHEN_BLOCKED: work the vote left out
+        int(local_decoding),  # Scheduler.has_running_decode()
     ],
     dtype=torch.int64, device="cpu",
 )
@@ -130,12 +132,13 @@ This ensures:
 - **All ranks run a step together**: when any rank has unfinished work, every rank steps, an idle one with a dummy batch. The step's phase and padded shape are agreed per step by `ForwardMode.decide`.
 - **Graceful shutdown**: all ranks must agree before exiting.
 - **One hold holds the group**: a rank paused, offloaded or fenced for a weight sync holds every rank, so their forwards stay paired.
+- **The group's decodes are visible to every rank**: `dp_group_decoding` is set when any rank has a running decode, so a rank that would delay its next forward (the offload load-wait hold, `ATOM_OFFLOAD_LOAD_WAIT_HOLD`) does not add to a peer's ITL.
 
 ### Dummy batch execution
 
 When a DP rank has no real work but other ranks do, it executes dummy batches to participate in collective operations:
 
-- **`_execute_dummy_batch()`** — runs `ModelRunner.dummy_execution`, a batch with no request, through the model, triggering AllReduce and MORI collectives so other ranks are not blocked. `ForwardMode.decide` gives it the group's phase (prefill when any peer prefills) and its width: the group's `running_bs` / `running_tokens` on a decode or a token-graph prefill, one running token on a ragged step (two under TBO, so it splits). Its rows have batch id -1, slot -1 and position 0. It runs everything its peers run, the LM head included (its collective under the DP-sharded head), and samples nothing: `postprocess` cuts the logits to its zero scheduled rows. A pass where no rank has a request runs nothing: the busy loop skips it (every round by default; with `ATOM_DP_SYNC_INTERVAL=N`, up to N-1 dummy rounds still run after a drain, see [DP state sync interval](#dp-state-sync-interval)). A step that reaches the runner with no rank scheduling a request (requests exist but none could be scheduled) runs the same way on every rank, at the smallest captured `running_bs` (one request with none captured).
+- **`_execute_dummy_batch()`** — runs `ModelRunner.dummy_execution`, a batch with no request, through the model, triggering AllReduce and MORI collectives so other ranks are not blocked. `ForwardMode.decide` gives it the group's phase (prefill when any peer prefills) and its width: the group's `running_bs` / `running_tokens` on a decode or a token-graph prefill, one running token on a ragged step (two under TBO, so it splits). Its rows have batch id -1, slot -1 and position 0. It runs everything its peers run, the LM head included (its collective under the DP-sharded head), and samples nothing: `postprocess` cuts the head output (the logits, or the greedy ids under `ATOM_DP_LM_HEAD_MODE=argmax`) to its zero scheduled rows. A pass where no rank has a request runs nothing: the busy loop skips it (every round by default; with `ATOM_DP_SYNC_INTERVAL=N`, up to N-1 dummy rounds still run after a drain, see [DP state sync interval](#dp-state-sync-interval)). A step that reaches the runner with no rank scheduling a request (requests exist but none could be scheduled) runs the same way on every rank, at the smallest captured `running_bs` (one request with none captured).
 - **Yielding a decode** — when prefill token graphs are recorded, a peer prefills and the group's prefill delayer (not a rank-local one) lets it, a decoding rank skips its own decode and runs the dummy too (`Scheduler._schedule`, on `_group_prefill_tick`). Its dummy brings back the tokens its last decode sampled (deferred output), which `_execute_dummy_batch` postprocesses like any step's whenever the rank has running requests. `ForwardMode._pad_to_token_graph` raises every rank to the bucket the step replays, since ranks replaying different buckets hang the group.
 
 ### Device assignment
@@ -205,7 +208,7 @@ The strategy is selected with `--dp-load-balance` (`Config.dp_load_balance`):
 | `round_robin` | none | Load-agnostic rotation (`cursor % n`). |
 | `least_requests` **(default)** | in-flight request count, then prompt-token load | `argmin((num_in_flight_reqs, in_flight_prompt_tokens))` — request count is primary; ties broken by the lighter prompt-token load, then the rotation cursor. |
 | `least_tokens` | combined token load per rank | `argmin(sum_prompt_tokens + ATOM_DP_LB_REQ_EQUIV * num_reqs)`. |
-| `share_cache` | prefill each rank reports it has left, plus this request's own work | `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)`. Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`). |
+| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`) or a pool the ranks share (`umbp_pool`). Default: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`). Opt-in with `--dp-share-cache-lockstep`, for a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). See below. |
 | `prefix_spread` | prompt-prefix location, queued prefill per rank | Keep a request on the rank holding its prefix unless that rank has over `2 x ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and another has under `ATOM_DP_PREFIX_IDLE_TOKENS`; then move it there (it loads the prefix from the offload tier). New prefixes: `least_tokens`. See below. |
 
 `least_requests` (the default) keeps the number of in-flight requests even
@@ -222,9 +225,26 @@ moderate load; with uniform-length requests it degenerates to `least_requests`.
 All strategies break ties with a round-robin cursor.
 
 `share_cache` is for deployments whose offload tier is shared by every DP
-rank (one Mooncake Store, one LMCache MP server). Any rank can then load a
-prefix another rank computed, so a request's prefill work does not depend on
-where it lands and the router balances purely by work:
+rank (one Mooncake Store, one LMCache MP server, or a pool the ranks share
+such as `umbp_pool`). Any rank can then load a prefix another rank computed,
+so a request's prefill work does not depend on where it lands. Two rules
+can place it:
+
+- **Default, every tier and engine**: the backlog rule `SharedWorkPlacement`
+  (below).
+- **Opt-in `--dp-share-cache-lockstep`, loading Mooncake Store, aggregated
+  engine** (a `mooncake_store` connector with `kv_role` `offload` or
+  `kv_both`, alone or inside `multi`, on an engine that is not a P/D prefill
+  or decode engine): the lockstep step time the request adds
+  (`LockstepCostPlacement`, below). Its constants were fitted on
+  DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store (the tier load cost
+  is that model's KV bytes per token); other models are unvalidated. With the
+  flag set, any other tier (`lmcache_mp`, a `umbp_pool` shared pool, a
+  Mooncake Store that only saves beside another loading tier, ...) and P/D
+  engines still use the backlog rule. `share_cache.LOCKSTEP_TIERS` lists the
+  tiers the lockstep rule applies to.
+
+Both rules share the request cost and rank backlog below:
 
 - **Request cost**: the common compressed prefix index in
   `atom/model_engine/dp_routing/prefix_spread.py` retains exact complete-block
@@ -250,6 +270,32 @@ where it lands and the router balances purely by work:
   flight; if the load fails, the credit reverts to the HBM hit. A request not
   yet allocated counts the router's estimate. The CoreManager adds the
   charges of requests sent after the rank's last report.
+- **Lockstep placement** (`LockstepCostPlacement` in
+  `dp_routing/share_cache.py`; `--dp-share-cache-lockstep`, loading Mooncake
+  Store on an aggregated engine only): DP ranks step together, so a step lasts as long as its busiest rank. Each rank
+  is scored in milliseconds of group step time: the rise of the smooth max of
+  the ranks' prefill backlogs when the request's cost there is added, the rise
+  of the smooth max of in-flight requests by one times the decode steps a
+  request lives, and the request's own wait before its prefill -- its tier
+  load plus the prefill already queued on that rank -- spread over the
+  in-flight requests. Both balance terms follow the busiest rank: a placement
+  that does not raise it costs almost nothing, so ranks well below it are not
+  pulled level with each other, and a request stays on the rank holding its
+  prefix in HBM unless that rank is near the busiest or the queue there costs
+  it more than loading the prefix elsewhere. Ties go to the prefix owner,
+  then round-robin. `ATOM_DP_LB_REQ_EQUIV` is not read by this rule; it still
+  weighs in-flight requests in the backlog rule below.
+- **Backlog placement** (`SharedWorkPlacement`): `argmin(rank_backlog +
+  (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)`, ties to
+  the prefix owner, then round-robin. The default. With
+  `--dp-share-cache-lockstep` it is still used for every tier other than a
+  loading Mooncake Store (`lmcache_mp`, `umbp_pool`, ...), whose load
+  bandwidth and HBM-hit behaviour the lockstep constants were not fitted on,
+  and on a prefill or decode engine of a P/D deployment (a `mooncake` / `moriio`
+  connector with `kv_role` `kv_producer` or `kv_consumer`, directly or inside
+  `multi`), even with a Mooncake Store: such an engine does not run both the
+  prefill and the decode of a request, which the lockstep costs assume. An
+  offload tier's own `kv_role` does not make an engine P/D.
 
 With a Mooncake Store, `share_cache` likewise refuses distinct per-NIC
 `mooncake_store.pools` pairs (see the `prefix_spread` section below); aliases
@@ -325,8 +371,8 @@ drained and warns if it is invoked while requests are still charged.
 - `ParallelConfig.data_parallel_rank` (int, default `0`): This rank's DP index.
 - `ParallelConfig.data_parallel_rank_local` (int, default `None`): Local DP rank on this node.
 - `Config.dp_load_balance` (str, default `"least_requests"`): DP routing strategy.
-- CLI: `--data-parallel-size N` or `-dp N`; `--dp-load-balance {round_robin,least_requests,least_tokens,prefix_spread,share_cache}`
-- Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`.
+- CLI: `--data-parallel-size N` or `-dp N`; `--dp-load-balance {round_robin,least_requests,least_tokens,prefix_spread,share_cache}`; `--dp-share-cache-lockstep` (opt-in lockstep rule for `share_cache` on a loading Mooncake Store)
+- Env: `ATOM_DP_LB_REQ_EQUIV` (int, default `512`): token-equivalent cost of one in-flight request for `least_tokens`, for new-session placement under `ATOM_DP_SESSION_AFFINITY`, and for the `share_cache` backlog rule (`SharedWorkPlacement`: tiers other than a loading Mooncake Store, and P/D engines). The `share_cache` lockstep rule (loading Mooncake Store, aggregated engine) does not read it.
 - Env: `ATOM_DP_DISPATCH_DEPTH` (int, default `0`): per-rank in-flight cap for lazy dispatch of an offline batch (`LLMEngine.generate` / `generate_multimodal`). Online API admission is unchanged. While it is positive, that offline routing balances on in-flight request count and ignores `round_robin` and `least_tokens`; init warns when `dp_load_balance` is not `least_requests`. Under `prefix_spread` and `share_cache` the depth is ignored (init warns). A failed send returns the requests to the pending pool. `abort_request` removes a request that has not been sent yet.
 - Env: `ATOM_DP_SESSION_AFFINITY` (bool, default `0`): load-place each new
   session once, then keep all later turns on its cache owner without spill.
@@ -431,7 +477,7 @@ The block configuration adapts to the batch type: prefill uses `block_num=128, w
 | `ATOM_DP_SIZE` | int | `1` | Total number of data parallel replicas |
 | `ATOM_DP_MASTER_IP` | str | `127.0.0.1` | IP address for DP Gloo rendezvous |
 | `ATOM_DP_MASTER_PORT` | int | `29500` | Port for DP Gloo rendezvous |
-| `ATOM_DP_LB_REQ_EQUIV` | int | `512` | Token-equivalent cost of one in-flight request for the `least_tokens` DP load-balance strategy |
+| `ATOM_DP_LB_REQ_EQUIV` | int | `512` | Token-equivalent cost of one in-flight request for the `least_tokens` DP load-balance strategy, new-session placement under `ATOM_DP_SESSION_AFFINITY`, and the `share_cache` backlog rule (the default); not read by the opt-in `share_cache` lockstep rule (`--dp-share-cache-lockstep`) |
 | `ATOM_DP_SESSION_AFFINITY` | bool | `0` | Load-place a new session, then keep later turns on its immutable prefix-cache owner |
 | ~~`ATOM_ENFORCE_EAGER`~~ | | | Removed. Use CLI flag `--enforce-eager` instead. |
 | `ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION` | bool | `False` | Fuse QK-norm + RoPE + cache quant for Qwen3 dense and MoE models |

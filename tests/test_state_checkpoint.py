@@ -80,7 +80,7 @@ def test_mixed_batch_carries_current_state_maintenance():
     operation = checkpoints.store.begin_store(33, src_slot=decode.state_slots[0])
     assert operation is not None
     checkpoints.store.complete_inflight()
-    assert checkpoints.begin_restore(33, dst_slot=decode.state_slots[0])
+    assert checkpoints.begin_restore(33, decode)
 
     batch, _ = sched.schedule()
     assert batch.is_mixed
@@ -1252,7 +1252,7 @@ class TestPagedCopyCheckpoint:
         seed = checkpoints.store.begin_store(33, src_slot=0)
         assert seed is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=2)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=2))
         publisher = stateful_seq(list(range(BLOCK)))
         publisher.state_slot = 1
         checkpoints.checkpoint(publisher, boundary_blocks=1, h=13)
@@ -1403,6 +1403,39 @@ class TestPagedCopyCheckpoint:
         # The checkpoint stays canonical and shareable. Its fragments were not
         # adopted as the request's kernel-visible slot.
         assert bm.paged_state_checkpoints.store.contains(h)
+
+    def test_a_resumed_turns_image_demotes_the_one_it_superseded(self):
+        """BlockManager wiring: `allocate` restores with the request,
+        `deallocate` re-ranks what it stored, and the next restore demotes."""
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        checkpoints = bm.paged_state_checkpoints
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        second = stateful_seq(list(range(48)))
+        bm.allocate(second, bm.can_allocate(second))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.hash_blocks(second, bm.checkpoint_limit(second) - second.num_cached_tokens)
+        h2 = boundary_hash(bm, second)
+        assert h2 != h1
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        assert checkpoints.store.contains(h2)
+        bm.deallocate(second)
+
+        third = stateful_seq(list(range(56)))
+        bm.allocate(third, bm.can_allocate(third))
+
+        assert checkpoints.checkpoints_demoted == 1
+        first_id = checkpoints.store.lookup(h1)
+        assert next(iter(checkpoints.store._lru)) == first_id
 
     def test_deallocate_cancels_a_queued_restore_before_reusing_its_slot(self):
         bm = make_block_manager(
@@ -2201,6 +2234,7 @@ class TestPagedCopyCheckpoint:
         assert second.offload_joint.boundary_tokens == 0
         assert second.offload_joint.hbm_hit_tokens == 0
         assert bm.paged_state_checkpoints.restore_queued_for(second.state_slot)
+        assert id(second) in bm.paged_state_checkpoints._resumed_from
 
     @staticmethod
     def _foreign_chain(bm):
@@ -4267,7 +4301,7 @@ class TestTheCacheCannotStarveLiveKv:
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
         if pin:
-            assert checkpoints.begin_restore(33, dst_slot=1)
+            assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         assert bm.kv.num_free == 0, "the pool is meant to have nothing spare"
         return bm, checkpoints.store
 
@@ -4332,7 +4366,7 @@ class TestTheCacheCannotStarveLiveKv:
         checkpoints = scheduler.block_manager.paged_state_checkpoints
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=1)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         scheduler.block_manager.take_state_maintenance_ops()
         assert not checkpoints.store.has_available_units(1)
         assert (

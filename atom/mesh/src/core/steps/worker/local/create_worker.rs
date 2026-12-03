@@ -153,17 +153,13 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
 }
 
 fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
-    config
-        .worker_type
-        .as_ref()
-        .map(|t| match t.as_str() {
-            "prefill" => WorkerType::Prefill {
-                bootstrap_port: config.bootstrap_port,
-            },
-            "decode" => WorkerType::Decode,
-            _ => WorkerType::Regular,
-        })
-        .unwrap_or(WorkerType::Regular)
+    match config.worker_type.as_deref().map(str::parse) {
+        Some(Ok(WorkerType::Prefill { .. })) => WorkerType::Prefill {
+            bootstrap_port: config.bootstrap_port,
+        },
+        Some(Ok(worker_type)) => worker_type,
+        _ => WorkerType::Regular,
+    }
 }
 
 fn determine_runtime_type(

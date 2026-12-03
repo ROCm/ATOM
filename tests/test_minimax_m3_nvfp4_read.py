@@ -264,21 +264,18 @@ def test_decode_select_and_attend(lens, S, heads, gs):
     ],
 )
 def test_fused_decode_select_matches_unfused(lens, S, heads):
-    """ATOM_M3_FUSED_INDEX_SELECT: the scorer alone feeding ``sparse_pa_nvfp4_decode(index_score=)``
+    """Fused index select: the scorer alone feeding ``sparse_pa_nvfp4_decode(index_score=)``
     (the producer layer) selects the same blocks and attends to the same output as scorer +
     selector, and the ``topk_idx`` it leaves behind is what a skip-index (reuse) layer attends with.
     """
-    try:
-        from aiter.ops.flydsl import (
-            minimax_m3_index_score_work_map,
-            minimax_m3_index_score_work_map_capacity,
-            sparse_pa_nvfp4_decode,
-        )
-        from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_decode import (
-            decode_select_supported,
-        )
-    except ImportError:
-        pytest.skip("this aiter has no fused index selection (optional feature)")
+    from aiter.ops.flydsl import (
+        minimax_m3_index_score_work_map,
+        minimax_m3_index_score_work_map_capacity,
+        sparse_pa_nvfp4_decode,
+    )
+    from aiter.ops.flydsl.kernels.sparse_pa_nvfp4_decode import (
+        decode_select_supported,
+    )
 
     from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers
     from atom.model_ops.minimax_m3.index_topk import (

@@ -621,6 +621,19 @@ class BlockManager:
     def complete_previous_state_batch(self) -> None:
         """Complete state reads and copies issued by the previous batch."""
         self.state.release_pins()
+        self.complete_previous_checkpoint_batch()
+
+    def complete_previous_checkpoint_batch(self) -> None:
+        """Complete the PAGE checkpoint copies and restores the previous batch
+        issued: stores turn READY (and are nominated for the CPU tier), restore
+        pins and scratch slots go back.
+
+        Idempotent, and safe with no pass in between: every op it completes
+        was begun by `take_checkpoint_ops` for a batch that has since been
+        issued. An idle DP pass, which builds no batch, calls this alone.
+        Not `state.release_pins`: that is a per-pass clock (a pin for the next
+        batch survives exactly one call), so only a scheduling pass may tick it.
+        """
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.complete_previous_batch()
 
@@ -804,7 +817,7 @@ class BlockManager:
         """
         if self.dcp_world_size <= 1:
             return (seq_len + self.block_size - 1) // self.block_size
-        from atom.model_ops.dcp_ops import get_dcp_local_seq_lens
+        from atom.distributed.dcp_layout import get_dcp_local_seq_lens
 
         local_len = get_dcp_local_seq_lens(
             np.array([seq_len]),
@@ -1899,7 +1912,7 @@ class BlockManager:
         if hit_hash == -1:
             return True
         if self.paged_state_checkpoints is not None:
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 return True
             return self._request_state_load(seq, hit_hash)
         return self._request_state_load(seq, hit_hash)
@@ -2208,7 +2221,7 @@ class BlockManager:
             seq.state_fork_src = -1
             if hit_hash == -1:
                 return True  # cold start: nothing claimed, nothing to restore
-            if self.paged_state_checkpoints.begin_restore(hit_hash, seq.state_slot):
+            if self.paged_state_checkpoints.begin_restore(hit_hash, seq):
                 # Queued for the next batch, which gathers the image out of its
                 # PAGE units into the committed slot. What the caller holds is
                 # what it asked for.
@@ -3866,6 +3879,7 @@ class BlockManager:
         # go back on the free list, so the intent dies with it.
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
+            self.paged_state_checkpoints.rerank_checkpoints(seq)
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
         # publishing it would file a hash over bytes nobody wrote. Before the

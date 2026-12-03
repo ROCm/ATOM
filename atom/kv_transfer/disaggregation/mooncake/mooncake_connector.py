@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
@@ -11,6 +12,7 @@ KV cache data from producer (prefill) to consumer (decode) nodes.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import logging
 import math
 import os
@@ -20,7 +22,6 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
-from pathlib import Path
 from typing import Any
 
 import msgpack
@@ -42,6 +43,10 @@ from atom.kv_transfer.disaggregation.chunked_prefill import (
     chunked_topology_supported,
 )
 from atom.kv_transfer.disaggregation.gather import GatherLayout, gather_units
+from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+    EarlyAnswerSender,
+    early_answer_address,
+)
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
@@ -59,6 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
+    producer_chunked_transfer,
     send_worker_count,
     staging_slot_count,
 )
@@ -106,8 +112,9 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.models.utils import get_pp_indices
-from atom.utils import envs, get_open_port, make_zmq_path, zmq_socket_ctx
+from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
+from atom.utils.pci_topology import gpu_pci_bdf
 
 logger = logging.getLogger("atom")
 
@@ -156,7 +163,9 @@ KV_CACHE_READY_EVENT_TTL_S = 600.0
 # Requests whose ready event aged out are remembered up to this many, oldest
 # dropped first, so a late transfer still finds that its prefill is complete.
 KV_CACHE_READY_EXPIRED_MAX = 1 << 16
-_IB_SYSFS_ROOT = Path("/sys/class/infiniband")
+# How often the consumer's write-request thread polls the compute-stream events
+# its queued write requests wait for (`_wait_write_fences`).
+WRITE_FENCE_POLL_S = 0.0002
 
 
 class SlotPool:
@@ -247,59 +256,6 @@ def _swa_ring_ids(seq) -> list[int]:
     return [int(slot)] if slot is not None and slot >= 0 else []
 
 
-def _ib_device_exists(device_name: str) -> bool:
-    return (_IB_SYSFS_ROOT / device_name).exists()
-
-
-def _auto_select_ib_device(phys_idx: int) -> str:
-    # Older environments expose paired HCAs as rdmaN. Spur MI350 fabric exposes
-    # them as ionic_N, so try ionic_N only when rdmaN is not present.
-    rdma_device = f"rdma{phys_idx}"
-    if _ib_device_exists(rdma_device):
-        return rdma_device
-    ionic_device = f"ionic_{phys_idx}"
-    if _ib_device_exists(ionic_device):
-        return ionic_device
-    return rdma_device
-
-
-def _parse_ib_devices(configured_devices: str) -> list[str]:
-    """Normalize a comma-separated Mooncake RDMA device filter."""
-    return list(
-        dict.fromkeys(
-            device.strip() for device in configured_devices.split(",") if device.strip()
-        )
-    )
-
-
-def _select_ib_devices(
-    protocol: str,
-    configured_devices: str,
-    phys_idx: int | None,
-    *,
-    enable_alternate_hca: bool = False,
-    hca_count: int = 8,
-) -> list[str]:
-    """Resolve the HCAs on which Mooncake registers this rank's GPU memory."""
-    if protocol.strip().lower() == "tcp":
-        return []
-    if configured_devices:
-        return _parse_ib_devices(configured_devices)
-    if phys_idx is None:
-        raise ValueError("physical GPU index is required for RDMA device selection")
-
-    primary = _auto_select_ib_device(phys_idx)
-    devices = [primary]
-    if enable_alternate_hca:
-        if hca_count <= 0:
-            raise ValueError("ib_hca_count must be a positive integer")
-        for idx in range(hca_count):
-            device = _auto_select_ib_device(idx)
-            if device not in devices and _ib_device_exists(device):
-                devices.append(device)
-    return devices
-
-
 def _discover_active_matched_rails(primary_device: str) -> list[str]:
     """Discover active HCAs in the primary's numbered device-name family."""
     family = re.fullmatch(r"(.*\D)(\d+)", primary_device)
@@ -310,10 +266,10 @@ def _discover_active_matched_rails(primary_device: str) -> list[str]:
         )
     pattern = re.compile(re.escape(family[1]) + r"(\d+)")
     try:
-        devices = list(_IB_SYSFS_ROOT.iterdir())
+        devices = list(mooncake_hca.IB_SYSFS_ROOT.iterdir())
     except OSError as exc:
         raise ValueError(
-            f"Cannot discover RDMA HCAs in {_IB_SYSFS_ROOT}; "
+            f"Cannot discover RDMA HCAs in {mooncake_hca.IB_SYSFS_ROOT}; "
             "set ATOM_MOONCAKE_MATCHED_RAILS to an explicit HCA list"
         ) from exc
 
@@ -359,7 +315,7 @@ def _resolve_matched_rails(
             )
         rails = _discover_active_matched_rails(ib_devices[0])
     else:
-        rails = _parse_ib_devices(value)
+        rails = mooncake_hca.parse_ib_devices(value)
     _validate_matched_rails(protocol, ib_devices, rails)
     return rails
 
@@ -377,36 +333,11 @@ def _validate_matched_rails(
             "disable ib_enable_alternate_hca and use at most one ib_device"
         )
     if ib_devices[0] not in matched_rails or any(
-        not _ib_device_exists(device) for device in matched_rails
+        not mooncake_hca.ib_device_exists(device) for device in matched_rails
     ):
         raise ValueError(
             "Matched rails must name existing local HCAs including the primary HCA"
         )
-
-
-def _select_ib_device(
-    protocol: str, configured_device: str, phys_idx: int | None
-) -> str:
-    """Resolve the Mooncake device filter without enabling RDMA for TCP.
-
-    Mooncake's TCP transport requires an empty device list. Passing a usable
-    HCA alongside ``protocol=tcp`` allows the transfer engine to activate RDMA
-    as an alternate path, which violates the caller's explicit transport
-    choice. RDMA-family transports retain the existing configured/automatic
-    device selection.
-    """
-    return ",".join(_select_ib_devices(protocol, configured_device, phys_idx))
-
-
-def _configure_mooncake_transport(protocol: str) -> None:
-    """Make Mooncake honor ATOM's explicit transport selection.
-
-    Legacy TransferEngine builds auto-discover installed HCAs independently
-    of the device filter. ``MC_FORCE_TCP`` is Mooncake's supported override
-    for preventing that implicit RDMA transport from being installed.
-    """
-    if protocol.strip().lower() == "tcp":
-        os.environ["MC_FORCE_TCP"] = "true"
 
 
 # ZMQ side-channel message types
@@ -489,8 +420,54 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.block_size = config.kv_cache_block_size
         self.dcp_size = config.decode_context_parallel_size
         self.hash_block_size = self.block_size * self.dcp_size
-        self.enable_chunked_transfer = kv_transfer_config.get(
-            "enable_chunked_transfer", False
+        # Early handoff (ATOM_PD_EARLY_HANDOFF) drives the same chunked
+        # machinery from P's own early answer; the router asks for it per
+        # request, only for a D that declared it can receive chunked transfer.
+        early_handoff = bool(self.is_producer and envs.ATOM_PD_EARLY_HANDOFF)
+        self.enable_chunked_transfer = (
+            producer_chunked_transfer(kv_transfer_config)
+            if self.is_producer
+            else kv_transfer_config.get("enable_chunked_transfer", False)
+        )
+        # Early producers allocate before D's write request, subject to the
+        # page/state reservation rule. There is no D-first early-answer mode.
+        self._speculative = early_handoff
+        self._pool_pages = 0
+        if self._speculative:
+            # The engine sizes the pool before it builds the scheduler.
+            self._pool_pages = int(config.num_kvcache_blocks)
+            if self._pool_pages <= 0:
+                raise ValueError(
+                    "ATOM_PD_EARLY_HANDOFF needs a sized KV pool "
+                    f"(num_kvcache_blocks={self._pool_pages})"
+                )
+        # The pool is refined to the allocator's usable pages, and the live
+        # state slots are learned, in `bind_block_manager`, which Scheduler
+        # calls before any admission check.
+        self._state_slots = 0
+        self._state_slots_per_req = 1
+        # Early sources allocated before D's report, str(request id) -> pages.
+        # Keyed like `_awaiting_send`: `send_finished` may name either form.
+        self._spec_pins: dict[str, int] = {}
+        self._pinned_pages = 0
+        # Those of them holding a per-request state slot (`has_per_req_cache`).
+        self._spec_state_pins: set[str] = set()
+        # Early sources allocated before D's report, str(request id) -> the
+        # sequence, so a failed report (the worker retired the transfer: D was
+        # told it failed) stops the prefill instead of computing for nobody.
+        self._early_sources: dict[str, Sequence] = {}
+        # Max-heap of the registered, not yet allocated chunked requests
+        # (`_chunked_waiting`), as (-prompt pages, id); stale entries are
+        # dropped lazily when they reach the top.
+        self._waiting_pages: list[tuple[int, Any]] = []
+        # Early requests whose front end was told to answer the router
+        # (`_answer`); from then on D may reserve pages for them.
+        self._answered: set[ReqId] = set()
+        self._pending_early_answers: dict[ReqId, Sequence] = {}
+        self._early_answer = (
+            EarlyAnswerSender(early_answer_address(self.base_handshake_port))
+            if early_handoff
+            else None
         )
         self._chunked_receiving: dict[ReqId, Sequence] = {}
         self._chunked_admission_timeout_s = float(
@@ -501,6 +478,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         ):
             raise ValueError("chunked_admission_timeout_s must be finite and positive")
         self._chunked_waiting: dict[ReqId, tuple[Sequence, float]] = {}
+        self._waiting_stateful = 0
+        # Shared across unanswered queue entries until resources change.
+        self._unanswered_page_room: int | None = None
+        self._last_early_handoff_stats: dict[str, int] | None = None
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
@@ -662,6 +643,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Those allocations are now dispatched. Cancellation must drain the
         # worker's source claim, never apply preadmission rollback to them.
         self._producer_admission_undo.clear()
+        if self._speculative and logger.isEnabledFor(logging.DEBUG):
+            stats = self.get_early_handoff_stats()
+            if stats != self._last_early_handoff_stats:
+                logger.debug("[P/D early handoff] lifecycle %s", stats)
+                self._last_early_handoff_stats = stats
         return meta
 
     def cancel_preadmission(self, seq: Sequence) -> None:
@@ -669,6 +655,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         undo = self._producer_admission_undo.pop(seq.id, None)
         if undo is None or undo[0] is not seq:
             return
+        if (seq.kv_transfer_params or {}).get("pd_early_handoff"):
+            assert (
+                seq.id not in self._answered
+            ), "A committed early answer must be dispatched, not rolled back"
         _, previous_save, already_claimed, previous_waiting, was_ready = undo
         if previous_save is None:
             self._reqs_need_save.pop(seq.id, None)
@@ -676,8 +666,12 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self._reqs_need_save[seq.id] = previous_save
         if not already_claimed:
             self._awaiting_send.discard(str(seq.id))
+            self._unpin(seq.id)
+            self._forget_early_source(seq.id)
+            if (seq.kv_transfer_params or {}).get("pd_early_handoff"):
+                self._pending_chunked_admissions.pop(seq.id, None)
         if previous_waiting is not None:
-            self._chunked_waiting[seq.id] = previous_waiting
+            self._set_waiting(*previous_waiting)
         if was_ready:
             self._chunked_ready.add(seq.id)
 
@@ -693,9 +687,28 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                     seq.id in self._chunked_ready,
                 ),
             )
-        self._chunked_waiting.pop(seq.id, None)
+        d_reported = seq.id in self._chunked_ready
+        self._pop_waiting(seq.id)
         self._chunked_ready.discard(seq.id)
         params = seq.kv_transfer_params or {}
+        if (
+            self._speculative
+            and params.get("pd_early_handoff")
+            and not d_reported
+            and str(seq.id) not in self._awaiting_send
+        ):
+            # Allocated before D's report: its pages wait on D until D reaches
+            # P or the source is released.
+            self._spec_pins[str(seq.id)] = len(seq.block_table)
+            self._pinned_pages += len(seq.block_table)
+            self._unanswered_page_room = None
+            # Internal source registration may precede prefill (a Store-only
+            # load). D learns nothing until the positive-work answer below.
+            self._pending_chunked_admissions[seq.id] = params["transfer_id"]
+            if seq.has_per_req_cache:
+                self._spec_state_pins.add(str(seq.id))
+            self._early_sources[str(seq.id)] = seq
+            self._pending_early_answers[seq.id] = seq
         if params.get("chunked_transfer") and (
             self.is_producer or params.get("do_remote_prefill")
         ):
@@ -789,8 +802,15 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         params = getattr(seq, "kv_transfer_params", None) or {}
         if self.is_producer and params.get("chunked_transfer"):
             aborted = produced_no_handoff(seq)
-            self._chunked_waiting.pop(seq.id, None)
+            self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
+            self._forget_early_source(seq.id)
+            if params.get("pd_early_handoff"):
+                self._answered.discard(seq.id)
+            if aborted:
+                # Its cancellation is queued below. A finished source keeps
+                # its pin until D reaches P or the worker reports it safe.
+                self._unpin(seq.id)
             params["prefill_aborted"] = aborted
             if not aborted:
                 drafts = getattr(seq, "spec_token_ids", None)
@@ -891,6 +911,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
     def send_finished(self, req_id) -> None:
         self._awaiting_send.discard(str(req_id))
+        self._unpin(req_id)
+        self._forget_early_source(req_id)
 
     def abort_send(self, seq: Sequence) -> None:
         # request_finished queued cancellation; only the aggregated
@@ -912,17 +934,217 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             return True  # Already admitted; e.g. resuming a MultiConnector load.
         if seq.status == SequenceStatus.ABORTED:
             return False
+        if params.get("pd_early_handoff"):
+            assert (
+                seq.id not in self._answered
+            ), "An answered early request must retain its dispatched send claim"
+            # Not answered yet, so D knows nothing of it: nothing is
+            # registered and no admission clock runs.
+            return self._may_allocate_before_d(seq)
         now = time.monotonic()
         if seq.id not in self._chunked_waiting:
-            self._chunked_waiting[seq.id] = (
-                seq,
-                now + self._chunked_admission_timeout_s,
-            )
-            self._pending_chunked_admissions[seq.id] = params["transfer_id"]
+            self._register_waiting(seq, now)
         _, deadline = self._chunked_waiting[seq.id]
         if self._expire_chunked_admission(seq, deadline, now):
             return False
         return seq.id in self._chunked_ready
+
+    def _register_waiting(self, seq: Sequence, now: float) -> None:
+        """Wait for D's write request: start the admission clock and register
+        the transfer with the worker, which reports D's arrival."""
+        self._set_waiting(seq, now + self._chunked_admission_timeout_s)
+        self._pending_chunked_admissions[seq.id] = seq.kv_transfer_params["transfer_id"]
+
+    def _set_waiting(self, seq: Sequence, deadline: float) -> None:
+        previous = self._chunked_waiting.get(seq.id)
+        if previous is not None:
+            self._waiting_stateful -= int(previous[0].has_per_req_cache)
+        self._chunked_waiting[seq.id] = (seq, deadline)
+        self._waiting_stateful += int(seq.has_per_req_cache)
+        self._unanswered_page_room = None
+        self._note_waiting(seq)
+
+    def _pop_waiting(self, req_id: ReqId) -> None:
+        previous = self._chunked_waiting.pop(req_id, None)
+        if previous is not None:
+            self._waiting_stateful -= int(previous[0].has_per_req_cache)
+            self._unanswered_page_room = None
+
+    # ------------------------------------------------- answering at schedule
+    #
+    # P answers the router (NDJSON line 1) for an early request when its
+    # scheduler first schedules the request's prefill, not at DP dispatch: when
+    # it commits positive prefill work (`note_scheduled_tokens`), after source
+    # allocation. A Store-only early load can allocate and register its owned
+    # source internally on a HOLD tick without scheduling prefill, so
+    # allocation alone must not notify D. Until
+    # then D knows nothing of the request, so a request queued behind P's own
+    # work makes D reserve no pages and starts neither P's admission clock
+    # (`chunked_admission_timeout_s`) nor the worker's lookup clock
+    # (PREFILL_LOOKUP_TIMEOUT, which starts at D's write request). The answer
+    # itself travels to the front end over `early_answer` (P/D-owned; the
+    # engine loops and the request outputs carry nothing for it).
+
+    def _answer(self, seq: Sequence) -> None:
+        """Let `seq`'s front end answer the router now. The worker already
+        tracks its allocated source."""
+        transfer_id = seq.kv_transfer_params["transfer_id"]
+        self._answered.add(seq.id)
+        self._pending_early_answers.pop(seq.id, None)
+        if self._early_answer is not None:
+            self._early_answer.send(transfer_id)
+
+    def note_scheduled_tokens(
+        self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
+    ) -> None:
+        """Answer only when the batch commits prefill work, before dispatch.
+
+        Allocation has already charged pins and protected the source, even
+        for an early Store load on a HOLD tick. Empty/zero-work ticks expose
+        no request to D and start no admission or lookup timeout.
+        """
+        pending = self._pending_early_answers
+        if not pending:
+            return
+        for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens):
+            if (
+                pending.get(seq.id) is seq
+                and count > 0
+                and seq.status != SequenceStatus.ABORTED
+            ):
+                self._answer(seq)
+                if not pending:
+                    break
+
+    # ---------------------------------------------- allocation before D's report
+    #
+    # An early request may allocate its source before D reserved its pages,
+    # so P's prefill overlaps the router->D->P hop. Such a source waits on D.
+    # The danger is a cycle: P's pool full of sources waiting on D while D's
+    # pool holds reservations for requests P has no room for.
+    #
+    # Rule: allocate before D only if, afterwards, the pages pinned that way
+    # still leave room in P's pool for the largest other registered chunked
+    # request:  pinned + pages(seq) + max_{r registered, r != seq} pages(r)
+    # <= pool. Why that suffices: D learns of a request only from P's early
+    # answer, after source allocation. Legacy router-chunked requests register
+    # before D arrives; the rule keeps room for those D-first reservations.
+    # Sources D has reserved (and every non-P/D
+    # allocation) finish and free on their own, so P's pool eventually holds
+    # only pins, and the room above admits whatever D reserved. A request the
+    # rule refuses is not answered: it waits for the pins to drain (D reaching
+    # them, or the worker's lookup timeout releasing a finished one), and D
+    # holds nothing for it, so nothing waits on it. Since P answers at
+    # prefill commit, every early request D knows has a dispatched source.
+    # Only the legacy chunked protocol has registered, unallocated requests.
+
+    def _prompt_pages(self, seq: Sequence) -> int:
+        return -(-seq.num_prompt_tokens // (self.block_size * self.dcp_size))
+
+    def _note_waiting(self, seq: Sequence) -> None:
+        if not self._speculative:
+            return
+        heapq.heappush(self._waiting_pages, (-self._prompt_pages(seq), id(seq), seq.id))
+        # Keep the lazy heap bounded by the live set.
+        if len(self._waiting_pages) > 2 * len(self._chunked_waiting) + 64:
+            self._waiting_pages = [
+                (-self._prompt_pages(s), id(s), s.id)
+                for s, _ in self._chunked_waiting.values()
+            ]
+            heapq.heapify(self._waiting_pages)
+
+    def _largest_waiting_pages(self, exclude: Sequence | None = None) -> int:
+        """Prompt pages of the largest registered, unallocated chunked request
+        other than `exclude`."""
+        heap = self._waiting_pages
+        held = []
+        try:
+            while heap:
+                _, identity, req_id = heap[0]
+                waiting = self._chunked_waiting.get(req_id)
+                if waiting is None or id(waiting[0]) != identity:
+                    heapq.heappop(heap)
+                elif exclude is not None and req_id == exclude.id:
+                    held.append(heapq.heappop(heap))
+                else:
+                    return -heap[0][0]
+            return 0
+        finally:
+            for entry in held:
+                heapq.heappush(heap, entry)
+
+    def _unpin(self, req_id) -> None:
+        if self._speculative:
+            pages = self._spec_pins.pop(str(req_id), None)
+            if pages is not None:
+                self._pinned_pages -= pages
+                self._unanswered_page_room = None
+            self._spec_state_pins.discard(str(req_id))
+
+    def _forget_early_source(self, req_id) -> Sequence | None:
+        """Drop and return `req_id`'s early source. Only a speculative
+        connector records them (`update_state_after_alloc`), so one without
+        early handoff carries no early-handoff state."""
+        if not self._speculative:
+            return None
+        source = self._early_sources.pop(str(req_id), None)
+        if source is not None:
+            self._pending_early_answers.pop(source.id, None)
+        return source
+
+    def bind_block_manager(self, block_manager: Any) -> None:
+        """Bound the rule by what the allocator can actually hand out: its
+        usable pages (a checkpoint-enabled pool reserves a null block that
+        `num_kvcache_blocks` still counts) and its live state slots."""
+        if not self._speculative:
+            return
+        self._pool_pages = int(block_manager.kv.num_usable_blocks)
+        self._state_slots = int(block_manager.num_state_slots)
+        self._state_slots_per_req = int(block_manager.state_slots_per_req)
+        self._unanswered_page_room = None
+
+    def _state_room_before_d(self, seq: Sequence) -> bool:
+        """The page rule, for per-request state slots: the slots pinned before
+        D, plus `seq`'s, plus room for another registered stateful request."""
+        other_waits = self._waiting_stateful
+        if seq.id in self._chunked_waiting:
+            other_waits -= int(self._chunked_waiting[seq.id][0].has_per_req_cache)
+        requests = len(self._spec_state_pins) + 1 + int(other_waits > 0)
+        return requests * self._state_slots_per_req <= self._state_slots
+
+    def _may_allocate_before_d(self, seq: Sequence) -> bool:
+        if not self._speculative:
+            return False
+        if seq.has_per_req_cache and not self._state_room_before_d(seq):
+            return False
+        if seq.id not in self._chunked_waiting:
+            # Refused queue entries do not mutate resources. Clean the heap
+            # once per resource change, not once for every waiting request.
+            if self._unanswered_page_room is None:
+                self._unanswered_page_room = (
+                    self._pool_pages
+                    - self._pinned_pages
+                    - self._largest_waiting_pages()
+                )
+            room = self._unanswered_page_room
+        else:
+            room = (
+                self._pool_pages - self._pinned_pages - self._largest_waiting_pages(seq)
+            )
+        return self._prompt_pages(seq) <= room
+
+    def get_early_handoff_stats(self) -> dict[str, int]:
+        """Read-only, O(1) lifecycle counters; also logged on change at DEBUG."""
+        return {
+            "pinned_pages": self._pinned_pages,
+            "pinned_requests": len(self._spec_pins),
+            "state_pins": len(self._spec_state_pins),
+            "early_sources": len(self._early_sources),
+            "registered_waiting": len(self._chunked_waiting),
+            "stateful_waiting": self._waiting_stateful,
+            "answered": len(self._answered),
+            "send_claims": len(self._awaiting_send),
+        }
 
     def _expire_chunked_admission(
         self, seq: Sequence, deadline: float, now: float
@@ -948,6 +1170,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 output.finished_sending.add(completion.operation_id)
                 output.connector_completions.discard(completion)
             elif completion.channel == "pd_admission_ready":
+                # A source allocated before this report no longer waits on D
+                # (or, on failure, was already retired by the worker).
+                self._unpin(completion.operation_id)
+                source = self._forget_early_source(completion.operation_id)
                 pending = self._chunked_waiting.get(completion.operation_id)
                 if pending is not None:
                     seq, _ = pending
@@ -956,6 +1182,24 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                     else:
                         # Retired IDs cannot authorize a new source allocation.
                         seq.status = SequenceStatus.ABORTED
+                elif source is not None and not completion.succeeded:
+                    # Allocated before D, and the worker has since retired the
+                    # transfer (e.g. it expired D's write request as an orphan
+                    # while this rank was stuck in a long step): D was told it
+                    # failed and no reader will come. Stop the prefill the way
+                    # a waiting request is refused above: mark it aborted. An
+                    # allocated source is never preempted, so it is running,
+                    # and `Scheduler.abort_request` marks a running request
+                    # just so; the step's postprocess finishes it as aborted
+                    # (one still waiting on a load is reclaimed by the next
+                    # pass), and its cancellation retires the send claim
+                    # (`pd_source_safe`).
+                    logger.warning(
+                        "P/D early source %s: transfer retired before D "
+                        "reached P; aborting its prefill",
+                        source.id,
+                    )
+                    source.status = SequenceStatus.ABORTED
                 output.connector_completions.discard(completion)
         for req_id, handoff in output.received_handoffs.items():
             seq = self._chunked_receiving.pop(req_id, None)
@@ -1139,39 +1383,24 @@ class MooncakeConnector(KVConnectorBase):
         # Determine which RDMA device this TP rank should use. TCP is
         # intentionally initialized with an empty device filter so Mooncake
         # cannot activate an available HCA as an alternate path.
-        # AMD GPU nodes pair GPU N with NIC N, but the HCA name is cluster
-        # dependent: Spur MI350 exposes ionic_N while older setups used rdmaN.
-        # By default, register only with the local NIC. Alternate-HCA mode
-        # registers a single engine on multiple NICs. On rail-isolated fabrics,
+        # By default, register only with the GPU's PCIe-local NIC. Alternate-HCA
+        # mode registers a single engine on multiple NICs. On rail-isolated fabrics,
         # matched-rail mode instead selects a single-HCA engine per request.
-        _configure_mooncake_transport(self.protocol)
-        configured_ib_device = kv_transfer_config.get(
-            "ib_device", ""
-        ) or os.environ.get("ATOM_MOONCAKE_IB_DEVICE", "")
+        configured_ib_device = (
+            kv_transfer_config.get("ib_device", "") or envs.ATOM_MOONCAKE_IB_DEVICE
+        )
         enable_alternate_hca = bool(
             kv_transfer_config.get("ib_enable_alternate_hca", False)
         )
         hca_count = int(kv_transfer_config.get("ib_hca_count", 8))
-        phys_idx: int | None = None
+        gpu_bdf: str | None = None
         if self.protocol.strip().lower() != "tcp" and not configured_ib_device:
-            visible_idx = torch.cuda.current_device()
-            # ROCR first, for the reason in numa_utils._physical_index: it
-            # filters before HIP, so a ROCR-only mask must not fall through to
-            # the identity mapping.
-            visible_env = (
-                os.environ.get("ROCR_VISIBLE_DEVICES")
-                or os.environ.get("HIP_VISIBLE_DEVICES")
-                or os.environ.get("CUDA_VISIBLE_DEVICES")
-            )
-            if visible_env:
-                visible_list = [d for d in visible_env.split(",") if d != ""]
-                phys_idx = int(visible_list[visible_idx])
-            else:
-                phys_idx = visible_idx
-        ib_devices = _select_ib_devices(
+            # The GPU this rank drives, whatever *_VISIBLE_DEVICES masks it.
+            gpu_bdf = gpu_pci_bdf(torch.cuda.current_device())
+        ib_devices = mooncake_hca.select_ib_devices(
             self.protocol,
             configured_ib_device,
-            phys_idx,
+            gpu_bdf,
             enable_alternate_hca=enable_alternate_hca,
             hca_count=hca_count,
         )
@@ -1188,39 +1417,13 @@ class MooncakeConnector(KVConnectorBase):
             logger.info("Mooncake TCP selected; RDMA device selection is disabled")
         elif not configured_ib_device:
             logger.info(
-                "Auto-selecting RDMA devices %s for physical GPU %d "
-                "(visible_idx=%d, tp_rank=%d)",
+                "Auto-selecting RDMA devices %s for GPU %s (tp_rank=%d)",
                 ib_device,
-                phys_idx,
-                visible_idx,
+                gpu_bdf,
                 self.tp_rank,
             )
 
-        # The device filter independently selects the RDMA data path; the
-        # server name below is also advertised in consumer/notification metadata.
-        self.transfer_engine = TransferEngine()
-        ret = self.transfer_engine.initialize(
-            self.local_ip,
-            "P2PHANDSHAKE",
-            self.protocol,
-            ib_device,
-        )
-        if ret != 0:
-            raise RuntimeError(
-                f"Mooncake TransferEngine.initialize() failed (ret={ret}) "
-                f"on ip={self.local_ip}, protocol={self.protocol}, "
-                f"ib_device={ib_device}"
-            )
-        self.rpc_port = self.transfer_engine.get_rpc_port()
-        self.engine_id = f"{self.local_ip}:{self.rpc_port}"
-        logger.info(
-            "Mooncake TransferEngine initialized: ip=%s, protocol=%s, "
-            "ib_device=%s, rpc_port=%d",
-            self.local_ip,
-            self.protocol,
-            ib_device,
-            self.rpc_port,
-        )
+        self._init_transfer_engine(ib_device)
 
         if matched_rails and self.is_producer:
             # _resolve_matched_rails requires exactly one primary HCA.
@@ -1233,6 +1436,9 @@ class MooncakeConnector(KVConnectorBase):
                 # Every engine uses the reachable control address. Each
                 # engine's device filter independently selects its RDMA rail.
                 local_ip_for_device=lambda _device: self.local_ip,
+                # Same thread setup as the send workers that used to run
+                # this registration (_make_send_executor).
+                thread_initializer=lambda: torch.cuda.set_device(self._cuda_device),
             )
             logger.info(
                 "Mooncake matched rails enabled: primary=%s rails=%s",
@@ -1240,6 +1446,43 @@ class MooncakeConnector(KVConnectorBase):
                 matched_rails,
             )
 
+        self.block_len: int = config.kv_cache_block_size
+        self._kv_staging_reserve = staging_reserve_bytes(config)
+        self._page_staging_enabled = minimax_page_staging(config)
+        self._landing_spec = landing_spec(config)
+
+        # --- Producer: thread pool for RDMA writes ---
+        self._cuda_device = torch.cuda.current_device()
+        self._num_send_workers = (
+            send_worker_count(kv_transfer_config) if self.is_producer else 0
+        )
+        if self.is_producer:
+            self._send_executor = self._make_send_executor()
+        else:
+            # Consumer: write requests queue here and one daemon worker posts
+            # them, in issue order, once the GPU work queued ahead of each
+            # one's fence finished (`_post_queued_write_requests`). A post it fails is
+            # raised on the engine thread at the next `get_finished`, as it was
+            # when sent inline, and is fatal to this consumer.
+            self._write_queue: list[tuple[str, list[bytes]]] = []
+            # (number of write requests of one receive, the compute-stream
+            # event recorded once its destination memory was assigned, or
+            # None), in queue order; see
+            # `_post_queued_write_requests`.
+            self._write_fences: list[tuple[int, torch.cuda.Event | None]] = []
+            self._write_cv = threading.Condition()
+            self._write_closed = False
+            self._write_thread: threading.Thread | None = None
+            self._write_request_error: BaseException | None = None
+            # Producer side channels whose slot layout was checked
+            # (`_verify_producer`).
+            self._verified_producers: set[str] = set()
+
+        self._init_transfer_state()
+
+    def _init_transfer_state(self) -> None:
+        """What registration and the transfers fill in, from defaults that read no
+        config: the P->D send process builds it too."""
         # --- KV cache state (populated in register_kv_caches) ---
         self.kv_caches: dict[str, Any] | None = None
         self.kv_caches_base_addr: list[int] = []
@@ -1253,7 +1496,6 @@ class MooncakeConnector(KVConnectorBase):
         self._unit_plans: dict[tuple, _UnitPlan] = {}
         self._fp4_index_layout: bool = False
         self.kv_cache_shape: tuple[int, ...] | None = None
-        self.block_len: int = config.kv_cache_block_size
         self.num_blocks: int = 0
         self._per_block_bytes: int = 0
 
@@ -1287,11 +1529,8 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_staging: torch.Tensor | None = None
         self._kv_staging_slots = SlotPool()
         self._kv_source_views = {}
-        self._kv_staging_reserve = staging_reserve_bytes(config)
-        self._page_staging_enabled = minimax_page_staging(config)
         self._send_worker_streams = threading.local()
         self._landing: LandingReceiver | None = None
-        self._landing_spec = landing_spec(config)
         self._landing_credits = LandingCredits() if self.is_producer else None
 
         # --- Producer: completed prefill block_ids cache ---
@@ -1312,7 +1551,9 @@ class MooncakeConnector(KVConnectorBase):
         self._completed_prefills_cv = threading.Condition(self._completed_prefills_lock)
         self._chunked_prefills: dict[ReqId, ChunkedPrefill] = {}
         self._chunked_local_ids: dict[ReqId, ReqId] = {}
-        self._retired_chunked_transfers: OrderedDict[ReqId, None] = OrderedDict()
+        # Retired transfer id -> whether `pd_source_safe` was reported for it
+        # (`_retire_chunked_transfer`).
+        self._retired_chunked_transfers: OrderedDict[ReqId, bool] = OrderedDict()
         self._pending_chunked_requests: list[tuple[dict, float]] = []
         self._received_handoffs: dict[ReqId, PrefillHandoff] = {}
         self._pending_handoffs: dict[ReqId, _PendingHandoff] = {}
@@ -1381,33 +1622,6 @@ class MooncakeConnector(KVConnectorBase):
         # --- Transfer ID mapping (worker side) ---
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
 
-        # --- Producer: thread pool for RDMA writes ---
-        self._cuda_device = torch.cuda.current_device()
-        self._num_send_workers = (
-            send_worker_count(kv_transfer_config) if self.is_producer else 0
-        )
-        if self.is_producer:
-            self._send_executor = ThreadPoolExecutor(
-                max_workers=self._num_send_workers,
-                thread_name_prefix="mooncake-send-worker",
-                initializer=torch.cuda.set_device,
-                initargs=(self._cuda_device,),
-            )
-        else:
-            # Consumer: write requests queue here and one daemon worker posts
-            # them, in issue order, once the device has drained
-            # (`_post_queued_write_requests`). A post it fails is raised on the
-            # engine thread at the next `get_finished`, as it was when sent
-            # inline, and is fatal to this consumer.
-            self._write_queue: list[tuple[str, list[bytes]]] = []
-            self._write_cv = threading.Condition()
-            self._write_closed = False
-            self._write_thread: threading.Thread | None = None
-            self._write_request_error: BaseException | None = None
-            # Producer side channels whose slot layout was checked
-            # (`_verify_producer`).
-            self._verified_producers: set[str] = set()
-
         # --- ZMQ for metadata exchange ---
         self.zmq_context = zmq.Context()
 
@@ -1418,6 +1632,42 @@ class MooncakeConnector(KVConnectorBase):
         # --- Msgspec encoder/decoder for bootstrap metadata ---
         self._encoder = msgspec.msgpack.Encoder()
         self._decoder = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
+
+    def _init_transfer_engine(self, ib_device: str) -> None:
+        # The device filter independently selects the RDMA data path; the
+        # server name below is also advertised in consumer/notification metadata.
+        with mooncake_hca.transfer_engine_env(self.protocol):
+            self.transfer_engine = TransferEngine()
+            ret = self.transfer_engine.initialize(
+                self.local_ip,
+                "P2PHANDSHAKE",
+                self.protocol,
+                ib_device,
+            )
+        if ret != 0:
+            raise RuntimeError(
+                f"Mooncake TransferEngine.initialize() failed (ret={ret}) "
+                f"on ip={self.local_ip}, protocol={self.protocol}, "
+                f"ib_device={ib_device}"
+            )
+        self.rpc_port = self.transfer_engine.get_rpc_port()
+        self.engine_id = f"{self.local_ip}:{self.rpc_port}"
+        logger.info(
+            "Mooncake TransferEngine initialized: ip=%s, protocol=%s, "
+            "ib_device=%s, rpc_port=%d",
+            self.local_ip,
+            self.protocol,
+            ib_device,
+            self.rpc_port,
+        )
+
+    def _make_send_executor(self) -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=self._num_send_workers,
+            thread_name_prefix="mooncake-send-worker",
+            initializer=torch.cuda.set_device,
+            initargs=(self._cuda_device,),
+        )
 
     # -----------------------------------------------------------------
     # KVConnectorBase: register_kv_caches
@@ -1602,6 +1852,11 @@ class MooncakeConnector(KVConnectorBase):
         else:
             self._start_layer = 0
 
+        self._register_and_serve(tt)
+
+    def _register_and_serve(self, tt) -> None:
+        """Build this rank's KV staging and landing, register them and its KV with
+        the NIC, then start its side channel."""
         # Chunk all regions for RDMA memory registration
         reg_ptrs: list[int] = []
         reg_sizes: list[int] = []
@@ -1670,33 +1925,16 @@ class MooncakeConnector(KVConnectorBase):
 
         if self._rail_pool is not None:
             self._rail_pool.set_regions(reg_ptrs, reg_sizes)
+            # Register every matched rail now, in parallel, before the producer
+            # serves, so no transfer waits on a rail's memory registration. A
+            # rail that fails stays failed; the primary and other rails serve.
+            self._rail_pool.initialize_rails()
         if self._landing is not None:
             # Registered and warmed up before any producer can learn its
             # address, and before CUDA graph capture.
             self._landing.start()
 
-        # Build metadata for bootstrap exchange
-        if self._has_slot_regions:
-            self._local_metadata = MooncakeAgentMetadata(
-                engine_id=self.engine_id,
-                rpc_port=self.rpc_port,
-                num_blocks=tt.num_blocks,
-                block_len=self.block_len,
-                has_slot_regions=True,
-                block_base_addrs=[b for b, _ in self._block_regions],
-                block_bpb=[bpb for _, bpb in self._block_regions],
-                slot_base_addrs=[b for b, _ in self._slot_regions],
-                slot_bps=[bps for _, bps in self._slot_regions],
-                num_slots=tt.num_slots,
-            )
-        else:
-            self._local_metadata = MooncakeAgentMetadata(
-                engine_id=self.engine_id,
-                rpc_port=self.rpc_port,
-                kv_caches_base_addr=self.kv_caches_base_addr,
-                num_blocks=tt.num_blocks,
-                block_len=self.block_len,
-            )
+        self._local_metadata = self._make_local_metadata(tt.num_slots)
 
         logger.info(
             "Mooncake KV registration complete: role=%s, engine_id=%s, "
@@ -1753,15 +1991,9 @@ class MooncakeConnector(KVConnectorBase):
             if self._page_staging_enabled
             else max(widest, STAGING_SLOT_BYTES // widest * widest)
         )
-        slots = staging_slot_count(
-            self._num_send_workers, slot_bytes, reserve_bytes=self._kv_staging_reserve
+        region = self._alloc_kv_staging(
+            slot_bytes, next(iter(eligible.values())).device
         )
-        self._kv_staging = torch.empty(
-            (slots, slot_bytes),
-            dtype=torch.uint8,
-            device=next(iter(eligible.values())).device,
-        )
-        self._kv_staging_slots = SlotPool(slots)
         self._kv_source_views = eligible
         hint = (
             "Only transfers to TP-sharded decode ranks use it; set "
@@ -1773,17 +2005,51 @@ class MooncakeConnector(KVConnectorBase):
         logger.info(
             "PD KV staging: %d slots x %.1f MiB for %d regions, %d send workers, "
             "held back from the KV cache. %s",
-            slots,
+            len(self._kv_staging),
             slot_bytes / (1 << 20),
             len(eligible),
             self._num_send_workers,
             hint,
         )
+        return region
+
+    def _alloc_kv_staging(self, slot_bytes: int, device) -> KVTransferRegion:
+        """The staging pool: the reserve's ``slot_bytes`` slots for the send workers."""
+        slots = staging_slot_count(
+            self._num_send_workers, slot_bytes, reserve_bytes=self._kv_staging_reserve
+        )
+        self._kv_staging = torch.empty(
+            (slots, slot_bytes), dtype=torch.uint8, device=device
+        )
+        self._kv_staging_slots = SlotPool(slots)
         return KVTransferRegion(
             base_addr=self._kv_staging.data_ptr(),
             total_bytes=slots * slot_bytes,
             unit_bytes=slot_bytes,
             semantic_role="kv.staging",
+        )
+
+    def _make_local_metadata(self, num_slots: int) -> MooncakeAgentMetadata:
+        """What the bootstrap exchange tells this rank's peers about its regions."""
+        if self._has_slot_regions:
+            return MooncakeAgentMetadata(
+                engine_id=self.engine_id,
+                rpc_port=self.rpc_port,
+                num_blocks=self.num_blocks,
+                block_len=self.block_len,
+                has_slot_regions=True,
+                block_base_addrs=[b for b, _ in self._block_regions],
+                block_bpb=[bpb for _, bpb in self._block_regions],
+                slot_base_addrs=[b for b, _ in self._slot_regions],
+                slot_bps=[bps for _, bps in self._slot_regions],
+                num_slots=num_slots,
+            )
+        return MooncakeAgentMetadata(
+            engine_id=self.engine_id,
+            rpc_port=self.rpc_port,
+            kv_caches_base_addr=self.kv_caches_base_addr,
+            num_blocks=self.num_blocks,
+            block_len=self.block_len,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -1898,11 +2164,21 @@ class MooncakeConnector(KVConnectorBase):
         with self._completed_prefills_lock:
             return self._kv_cache_ready_events.get(req_id)
 
+    def _mark_done_sending(self, transfer_id: TransferId) -> None:
+        """Every write of ``transfer_id`` is done; caller holds ``_completion_lock``."""
+        self.done_sending.add(transfer_id)
+
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
         """Forget a prefill no write reads again, with its KV ready event."""
         with self._completed_prefills_lock:
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
+
+    def cache_saved_prefills(self, entries: dict) -> None:
+        """Keep saved prefills' blocks for the write listener to look up."""
+        with self._completed_prefills_cv:
+            self._completed_prefills.update(entries)
+            self._completed_prefills_cv.notify_all()
 
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
@@ -1935,7 +2211,28 @@ class MooncakeConnector(KVConnectorBase):
                 if meta.chunked_transfer:
                     with self._completed_prefills_cv:
                         if meta.transfer_id in self._retired_chunked_transfers:
-                            continue  # Never resurrect an already released source.
+                            # Never resurrect an already released source. No
+                            # reader can acquire a retired transfer, so the
+                            # scheduler's send claim on this allocation is
+                            # moot. Report it safe when nothing has (retired
+                            # as an orphaned write request or a refused
+                            # admission), and for every new allocation (a
+                            # save without a handoff or cancellation: the
+                            # scheduler took a fresh claim), or the finished
+                            # request keeps its blocks and state slot forever.
+                            # A repeat is dropped by the quorum's tombstones.
+                            allocation = (
+                                meta.prefill_handoff is None
+                                and not meta.prefill_aborted
+                            )
+                            if allocation or not (
+                                self._retired_chunked_transfers[meta.transfer_id]
+                            ):
+                                self._retired_chunked_transfers[meta.transfer_id] = True
+                                self._admission_results.add(
+                                    ConnectorCompletion("pd_source_safe", req_id, True)
+                                )
+                            continue
                         state = self._chunked_prefills.get(meta.transfer_id)
                         if meta.prefill_aborted and (
                             (state is not None and state.req_id != req_id)
@@ -1973,13 +2270,15 @@ class MooncakeConnector(KVConnectorBase):
                             )
                         self._completed_prefills_cv.notify_all()
                     continue
-                with self._completed_prefills_cv:
-                    self._completed_prefills[req_id] = {
-                        "block_ids": meta.local_block_ids,
-                        "swa_block_ids": meta.local_swa_block_ids,
-                        "slot_index": meta.local_slot_index,
+                self.cache_saved_prefills(
+                    {
+                        req_id: {
+                            "block_ids": meta.local_block_ids,
+                            "swa_block_ids": meta.local_swa_block_ids,
+                            "slot_index": meta.local_slot_index,
+                        }
                     }
-                    self._completed_prefills_cv.notify_all()
+                )
                 logger.debug(
                     "[PRODUCER] Cached %d prefill blocks (slot=%d) for req %s",
                     len(meta.local_block_ids),
@@ -2233,13 +2532,40 @@ class MooncakeConnector(KVConnectorBase):
             # Per request, not after the loop: the next request may block in
             # `_staging_slots.acquire()` until a transfer already prepared here
             # completes and frees its row, which needs its write request out.
-            self._enqueue_write_requests(write_requests)
+            # This request's destination memory -- its pages and its staging
+            # row -- is all assigned by now, so its fence is recorded here.
+            self._enqueue_write_requests(write_requests, self._record_write_fence())
 
-    def _enqueue_write_requests(self, write_requests: list) -> None:
+    def _record_write_fence(self) -> torch.cuda.Event | None:
+        """One request's fence: an event on the runner thread's current
+        stream, recorded once all of its destination memory (pages and staging
+        row) is assigned; None (``ATOM_PD_WRITE_EVENT_FENCE=0``) falls back to
+        a whole-device synchronize before posting.
+
+        It orders the request's write request after every pending GPU reader
+        and writer of that memory: the forwards launched before this call (a
+        freed owner's last, deferred-output forward may still write its
+        pages), and the ``_scatter_slot`` copy out of a reused staging row,
+        which ``_complete_recv`` enqueued on the device's default stream --
+        the stream the runner launches on -- before it released the row this
+        request's ``acquire()`` returned. Per request, as
+        ``LandingReceiver.begin`` records its landing fence.
+        """
+        if not envs.ATOM_PD_WRITE_EVENT_FENCE:
+            return None
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self._cuda_device))
+        return event
+
+    def _enqueue_write_requests(
+        self, write_requests: list, fence: torch.cuda.Event | None = None
+    ) -> None:
         with self._write_cv:
             if self._write_closed:
                 return
             self._write_queue.extend(write_requests)
+            if write_requests:
+                self._write_fences.append((len(write_requests), fence))
             if self._write_thread is None:
                 # Daemon: a hung device must not keep the process from exiting.
                 self._write_thread = threading.Thread(
@@ -2256,8 +2582,8 @@ class MooncakeConnector(KVConnectorBase):
             pass
 
     def _post_queued_write_requests(self) -> bool:
-        """Post every write request queued so far, once this device has run
-        everything already launched on it. False once closed or failed.
+        """Post every write request queued so far, once each one's fence
+        completed. False once closed or failed.
 
         A slot or block handed to a new request may have just been freed by
         one whose last forward is still running -- with deferred output the
@@ -2265,17 +2591,35 @@ class MooncakeConnector(KVConnectorBase):
         writes it. The producer's RDMA is ordered against no stream here, so
         it could land first and be overwritten.
 
-        One synchronize covers every request queued before it started, so a
-        burst of receives pays about one step of TTFT rather than one step
-        per request ahead of it in the burst.
+        One wait covers every request queued before it started, so a burst of
+        receives pays at most about one step of TTFT rather than one step per
+        request ahead of it in the burst.
+
+        A staging row handed to a new request may likewise still be read by
+        the ``_scatter_slot`` copy of the request that released it.
+
+        The wait is on the per-request events ``start_load_kv`` recorded once
+        each request's pages and staging row were assigned
+        (``_record_write_fence``), polled, so it ends when the GPU work queued
+        ahead of them ends. A whole-device synchronize here -- the fallback,
+        used when any request in the batch came without an event -- returns
+        only once the device is idle, which a busy decode reaches only when it
+        stalls, and while it waits it holds up the runner thread's next kernel
+        launch until the running step drains: that rank's forward returns
+        late, and under DP attention every rank waits for it.
         """
         with self._write_cv:
             self._write_cv.wait_for(lambda: self._write_queue or self._write_closed)
             if self._write_closed:
                 return False
             batch, self._write_queue = self._write_queue, []
+            fences, self._write_fences = self._write_fences, []
         try:
-            torch.cuda.synchronize(self._cuda_device)
+            events = [event for _, event in fences if event is not None]
+            if sum(n for n, event in fences if event is not None) < len(batch):
+                torch.cuda.synchronize(self._cuda_device)
+            elif not self._wait_write_fences(events):
+                return False
             for addr, parts in batch:
                 if addr not in self._verified_producers:
                     self._verify_producer(addr)
@@ -2295,6 +2639,23 @@ class MooncakeConnector(KVConnectorBase):
             self._staging_slots.fail(e)
             return False
         return True
+
+    def _wait_write_fences(self, events: list) -> bool:
+        """Wait until every event in ``events`` completed; False if closed,
+        including by a ``close()`` that lands during the last ``query``, so
+        nothing (not even producer verification) follows teardown.
+
+        Polled with ``query`` rather than a host-blocking synchronize, so this
+        thread never sits inside the HIP runtime while the runner thread
+        launches. All events of one batch were recorded on one stream in queue
+        order, so they complete in order and the poll walks them once.
+        """
+        for event in events:
+            while not event.query():
+                if self._write_closed:
+                    return False
+                time.sleep(WRITE_FENCE_POLL_S)
+        return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
         """Refuse a producer whose state slot is not the size of ours, once,
@@ -2346,6 +2707,7 @@ class MooncakeConnector(KVConnectorBase):
         with self._write_cv:
             self._write_closed = True
             self._write_queue = []
+            self._write_fences = []
             self._write_cv.notify_all()
 
     # -----------------------------------------------------------------
@@ -2394,7 +2756,7 @@ class MooncakeConnector(KVConnectorBase):
                         ConnectorCompletion("pd_source_safe", state.req_id, True)
                     )
                     state.cancel()  # Late holders of the object cannot acquire it.
-                    self._retire_chunked_transfer(transfer_id)
+                    self._retire_chunked_transfer(transfer_id, source_reported=True)
                     del self._chunked_prefills[transfer_id]
                     self._chunked_local_ids.pop(state.req_id, None)
                     self._kv_cache_ready_events.pop(state.req_id, None)
@@ -2604,7 +2966,7 @@ class MooncakeConnector(KVConnectorBase):
                 return
             self._release_count.pop(transfer_id, None)
             self._released_transfers.add(transfer_id)
-            self.done_sending.add(transfer_id)
+            self._mark_done_sending(transfer_id)
         self._drop_completed_prefill(transfer_id)
         logger.debug(
             "[PRODUCER] All %d decode ranks released transfer_id=%s; page freed",
@@ -2831,7 +3193,7 @@ class MooncakeConnector(KVConnectorBase):
                     )
                 else:
                     with self._completion_lock:
-                        self.done_sending.add(transfer_id)
+                        self._mark_done_sending(transfer_id)
                     self._drop_completed_prefill(transfer_id)
                     logger.debug(
                         "[PRODUCER] All %d consumers served for transfer_id=%s",
@@ -2873,9 +3235,16 @@ class MooncakeConnector(KVConnectorBase):
             expected_readers=num_consumers_per_producer_rank,
         )
 
-    def _retire_chunked_transfer(self, transfer_id: TransferId) -> None:
-        """Remember a terminal ID without retaining blocks; caller holds the lock."""
-        self._retired_chunked_transfers[transfer_id] = None
+    def _retire_chunked_transfer(
+        self, transfer_id: TransferId, source_reported: bool = False
+    ) -> None:
+        """Remember a terminal ID without retaining blocks; caller holds the lock.
+
+        The value records whether `pd_source_safe` was reported for it, so a
+        later save of a retired transfer can still release its claim."""
+        self._retired_chunked_transfers[transfer_id] = bool(
+            source_reported or self._retired_chunked_transfers.get(transfer_id)
+        )
         if len(self._retired_chunked_transfers) > CHUNKED_RETIRED_TRANSFER_LIMIT:
             self._retired_chunked_transfers.popitem(last=False)
 
