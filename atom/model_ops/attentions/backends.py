@@ -91,6 +91,7 @@ class AttentionBackend(ABC):
         kv_dtype,
         blocks_per_entry: int = 1,
         flash_layout: bool = False,
+        per_tensor_scale: bool = False,
     ):
         """A pool of `layers` rows at this config's geometry.
 
@@ -100,11 +101,13 @@ class AttentionBackend(ABC):
         walk knows, and the block only the target builder, whose it is and not
         this backend's for the reason in `DraftKvBuilder.kv_pool`.
 
-        `blocks_per_entry` and `flash_layout` are what a draft's
-        `DraftKvPoolSpec.pool_kwargs` adds: an entry spanning that many
-        `target_block_size` blocks, stored in the FLASH order. The defaults are
-        the generic pool, one block per entry in the SHUFFLE order, which is
-        all a draft without a `kv_pool_spec` is built with.
+        `blocks_per_entry`, `flash_layout` and `per_tensor_scale` are what a
+        draft's `DraftKvPoolSpec.pool_kwargs` adds: an entry spanning that many
+        `target_block_size` blocks, stored in the FLASH order or not, at one
+        scale for the whole cache (no per-token scale planes). The defaults are
+        the generic pool, one block per entry in the SHUFFLE order with its
+        scale planes, which is all a draft without a `kv_pool_spec` is built
+        with.
         """
         raise NotImplementedError
 

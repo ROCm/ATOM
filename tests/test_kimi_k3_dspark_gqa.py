@@ -1290,3 +1290,208 @@ def test_block_writes_and_reads_stay_inside_the_allocated_blocks():
     draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, vblock)
     assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
     assert ctx.tolist() == [vblock, 8, 1 + T]
+
+
+# --------------------------------------------------------------------------- #
+# The SHUFFLE pool (ATOM_DSPARK_GQA_SHUFFLED_KV)
+# --------------------------------------------------------------------------- #
+
+
+def _block_read(dba, kv_dtype, shuffled=False, fp8_q=False, device="cpu"):
+    """The c192 draft's read at a toy head count: 2 KV heads, d 64, 128-token
+    entries (DCP 1)."""
+    return dba.DSparkGQABlockAttention(
+        device,
+        max_bs=4,
+        max_model_len=4096,
+        num_kv_heads=2,
+        head_size=64,
+        block_size=128,
+        kv_dtype=kv_dtype,
+        softmax_scale=0.125,
+        shuffled=shuffled,
+        fp8_q=fp8_q,
+    )
+
+
+def test_a_shuffled_block_read_takes_the_pools_kv_views():
+    """Built `shuffled`, the read checks the views a SHUFFLE pool binds
+    (`kv_views`: K [n, h, D/x, E, x], V [n, h, E/x, D, x]) and refuses FLASH
+    ones, whose bytes it would misread."""
+    torch = pytest.importorskip("torch")
+    dba = _fold_mod()
+    from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+
+    fp8 = torch.float8_e4m3fn
+    read = _block_read(dba, fp8, shuffled=True)
+    pool = MhaKvPool(
+        layers=1,
+        block_size=128,
+        num_kv_heads=2,
+        head_dim=64,
+        kv_dtype=fp8,
+        per_tensor_scale=True,
+    )
+    pool.allocate(2, "cpu")
+    k, v = pool.kv_views(0)
+    assert read.cache_shapes() == {"K": tuple(k.shape[1:]), "V": tuple(v.shape[1:])}
+    read.check_cache(k, v)
+    flash = torch.empty(2, 128, 2, 64, dtype=fp8)
+    with pytest.raises(ValueError, match="DSpark block read was built for"):
+        read.check_cache(flash, flash)
+    with pytest.raises(ValueError, match="DSpark block read was built for"):
+        _block_read(dba, fp8).check_cache(k, v)
+
+
+def test_a_shuffled_read_asks_the_gate_for_its_layout_and_fp8_q_casts(monkeypatch):
+    """aiter's gfx950 gate is asked about the cache the read is built for, its
+    SHUFFLE pack included. `fp8_q` casts q over an fp8 pool without asking,
+    and over a bf16 pool there is nothing to cast to."""
+    torch = pytest.importorskip("torch")
+    dba = _fold_mod()
+    seen = []
+
+    def gate(**kwargs):
+        seen.append(kwargs)
+        return False
+
+    monkeypatch.setattr(dba.ua, "gfx950_gluon_supported", gate)
+    fp8 = torch.float8_e4m3fn
+
+    assert not _block_read(dba, fp8, shuffled=True).casts_q
+    assert seen == [
+        {
+            "q_dtype": fp8,
+            "kv_cache_dtype": fp8,
+            "head_size": 64,
+            "block_size": 128,
+            "shuffled_kv_cache": True,
+            "k_width": 16,
+        }
+    ]
+    assert _block_read(dba, fp8, shuffled=True, fp8_q=True).casts_q
+    assert _block_read(dba, fp8, fp8_q=True).casts_q
+    assert not _block_read(dba, torch.bfloat16, fp8_q=True).casts_q
+    assert len(seen) == 1
+
+
+def _bare_gqa_attention(m, num_kv_heads, head_dim, scale):
+    """A `KimiK3DSparkGQAAttention` carrying only what `_write_kv` reads."""
+    from torch import nn
+
+    attn = m.KimiK3DSparkGQAAttention.__new__(m.KimiK3DSparkGQAAttention)
+    nn.Module.__init__(attn)
+    attn.num_kv_heads, attn.head_dim = num_kv_heads, head_dim
+    attn.kv = types.SimpleNamespace(k_scale=scale, v_scale=scale)
+    return attn
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_the_draft_writes_in_the_order_its_pool_binds(monkeypatch, shuffled):
+    """`_write_kv` keys on the bound view: a 5-D one is SHUFFLE, written by
+    `reshape_and_cache(asm_layout=True)`; a 4-D one FLASH. Either way at the
+    pool's one scale, and saturated into fp8 first."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    calls = []
+    monkeypatch.setattr(
+        m.aiter, "reshape_and_cache", lambda *a, **kw: calls.append(("asm", a, kw))
+    )
+    monkeypatch.setattr(
+        m.aiter,
+        "reshape_and_cache_flash",
+        lambda *a, **kw: calls.append(("flash", a, kw)),
+    )
+    fp8 = torch.float8_e4m3fn
+    one = torch.ones(1)
+    attn = _bare_gqa_attention(m, 2, 64, one)
+    shape = (2, 2, 64 // 16, 128, 16) if shuffled else (2, 128, 2, 64)
+    cache = torch.empty(shape, dtype=fp8)
+    k = torch.full((3, 2 * 64), 1e4)  # past fp8_e4m3's 448
+    attn._write_kv(k, k.clone(), torch.arange(3), cache, cache)
+
+    ((kind, args, kw),) = calls
+    assert kind == ("asm" if shuffled else "flash")
+    assert kw == ({"asm_layout": True} if shuffled else {})
+    assert args[0].shape == (3, 2, 64) and args[2] is cache
+    assert args[5] == "fp8" and args[6] is one and args[7] is one
+    assert args[0].abs().max() <= torch.finfo(fp8).max
+
+
+@pytest.mark.parametrize("fp8_q", [False, True])
+def test_a_shuffled_pool_holds_the_flash_bytes_and_reads_the_same_block(fp8_q):
+    """One block's keys written through `_write_kv` into a FLASH and a SHUFFLE
+    pool at the c192 geometry (128-token entries, DCP 1) are the same bytes,
+    permuted: `reshape_and_cache(asm_layout=True)` writes exactly `kv_views`'
+    order. And the folded read over each is the same block attention: over
+    SHUFFLE, gfx1250 takes its 3D Gluon kernel, over FLASH Triton."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    dba = _fold_mod()
+    from aiter import dtypes
+
+    from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    fp8 = dtypes.fp8
+    bs, T, hkv, g, d, E, W = 3, 7, 2, 4, 64, 128, 4
+    entries = bs * W + 4
+    one = torch.ones(1, dtype=torch.float32, device=dev)
+    views = {}
+    for shuffled in (False, True):
+        pool = MhaKvPool(
+            layers=1,
+            block_size=E,
+            num_kv_heads=hkv,
+            head_dim=d,
+            kv_dtype=fp8,
+            flash_layout=not shuffled,
+            per_tensor_scale=True,
+        )
+        pool.allocate(entries, dev)
+        views[shuffled] = pool.kv_views(0) if shuffled else pool.fa_views(0)
+        for cache in views[shuffled]:
+            cache.view(torch.uint8).zero_()
+
+    kv_lens = torch.tensor([3 * E + 5, E - 1, 2 * E], dtype=torch.int32, device=dev)
+    block_tables = (1 + torch.randperm(bs * W)).view(bs, W).to(dev, torch.int32)
+    slots = []
+    for b in range(bs):
+        pos = torch.arange(int(kv_lens[b]), device=dev)
+        slots.append(block_tables[b, pos // E].long() * E + pos % E)
+    slots = torch.cat(slots)
+    k = torch.randn(slots.numel(), hkv * d, device=dev, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    attn = _bare_gqa_attention(m, hkv, d, one)
+    for k_cache, v_cache in views.values():
+        attn._write_kv(k, v, slots, k_cache, v_cache)
+
+    (kf, vf), (ks, vs) = views[False], views[True]
+    x = 16  # fp8 elements a 16 B tile
+    k_perm = kf.view(entries, E, hkv, d // x, x).permute(0, 2, 3, 1, 4)
+    v_perm = vf.view(entries, E // x, x, hkv, d).permute(0, 3, 1, 4, 2)
+    assert torch.equal(ks.view(torch.uint8), k_perm.contiguous().view(torch.uint8))
+    assert torch.equal(vs.view(torch.uint8), v_perm.contiguous().view(torch.uint8))
+
+    q = torch.randn(bs * T, hkv * g, d, device=dev, dtype=torch.bfloat16)
+    for shuffled, (k_cache, v_cache) in views.items():
+        read = dba.DSparkGQABlockAttention(
+            dev,
+            max_bs=8,
+            max_model_len=W * E,
+            num_kv_heads=hkv,
+            head_size=d,
+            block_size=E,
+            kv_dtype=fp8,
+            softmax_scale=d**-0.5,
+            shuffled=shuffled,
+            fp8_q=fp8_q,
+        )
+        # the q the read takes, against the FLASH copy of the keys
+        q_ref = q.to(fp8).to(q.dtype) if read.casts_q else q
+        ref = _reference_block_attn(q_ref, kf, vf, block_tables, kv_lens, d**-0.5, hkv)
+        out = read(q.clone(), k_cache, v_cache, block_tables, kv_lens, one, one)
+        torch.testing.assert_close(out.float(), ref, atol=6e-2, rtol=5e-2)

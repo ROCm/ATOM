@@ -695,3 +695,91 @@ def test_a_declared_scale_other_than_unit_is_refused():
 
     with pytest.raises(ValueError, match="declares a KV scale of 0.5"):
         draft_kv_builder(SimpleNamespace(), None, _Draft())
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_a_declared_order_reaches_the_pool_its_views_and_its_transfer_roles(
+    monkeypatch, shuffled
+):
+    """`DraftKvPoolSpec.shuffled` (the Kimi-K3 GQA draft's
+    ATOM_DSPARK_GQA_SHUFFLED_KV) is one answer, from the spec to the regions.
+
+    The pool takes the order, and no scale planes in either: it is stored at
+    the spec's one scale, so an entry costs the same bytes. A layer binds that
+    order's views, which its reader checks and its writer keys on (FLASH 4-D,
+    SHUFFLE 5-D). The transfer regions name the order: the two move the same
+    bytes, so the role is what a P/D pair's ends compare that tells them apart.
+    """
+    import atom.spec_decode.draft_kv as dk
+    from atom.utils import selector
+
+    fp8 = torch.float8_e4m3fn
+
+    class _Backend:
+        @staticmethod
+        def make_kv_pool(hf, *, world_size, target_block_size, layers, kv_dtype, **kw):
+            return MhaKvPool(
+                layers=layers,
+                block_size=target_block_size,
+                num_kv_heads=16,
+                head_dim=64,
+                kv_dtype=kv_dtype,
+                **kw,
+            )
+
+    class _Draft:
+        kv_pool_spec = DraftKvPoolSpec(shuffled=shuffled)
+
+    monkeypatch.setattr(selector, "get_attn_backend", lambda _family: _Backend)
+    monkeypatch.setattr(selector, "attn_family", lambda _cfg: selector.Family.MHA)
+    # aiter's `d_dtypes`, which this host may not have
+    monkeypatch.setattr(dk, "kv_cache_torch_dtype", lambda _dtype: fp8)
+    runner = _runner(draft_layers=5)
+    runner.world_size = 1
+    runner.device = "cpu"
+    runner.config = SimpleNamespace(
+        kv_cache_block_size=TARGET_BLOCK,
+        decode_context_parallel_size=1,
+        max_model_len=4096,
+        speculative_config=SimpleNamespace(draft_kv_dtype="fp8"),
+    )
+    builder = draft_kv_builder(runner, None, _Draft())
+    pool = builder.kv_pool
+    assert pool.flash_layout is not shuffled
+    assert pool.scale_fields == []
+    # 5 layers x {K, V} x 16 heads x 64 x 128 tokens at 1 B, either order: a
+    # PP8 P's last stage pays the target's 221,184 B a block plus this.
+    assert pool.entry_bytes == 1_310_720
+
+    builder.allocate_kv_cache_tensors(blocks=2, buf=None)
+    layers = [m for m in runner.drafter.model if isinstance(m, _PagedAttention)]
+    for i, m in enumerate(layers):
+        m.layer_num = i
+        builder.build_kv_cache_tensor(m)
+    k, v = layers[0].k_cache, layers[0].v_cache
+    if shuffled:
+        # `ShuffleLayout.kv_views`, x = 16 fp8 elements a tile
+        assert k.shape == (2, 16, 64 // 16, 128, 16)
+        assert v.shape == (2, 16, 128 // 16, 64, 16)
+    else:
+        assert k.shape == v.shape == (2, 128, 16, 64)
+    assert layers[0].k_scale.numel() == 1 and float(layers[0].k_scale) == 1.0
+
+    transfer = builder.get_kv_transfer_tensors()
+    transfer.set_block_count(2)
+    role = "draft.shuffle" if shuffled else "draft"
+    assert [r.semantic_role for r in transfer.block_regions] == [
+        f"{role}.{field}.layer_{row}" for field in "kv" for row in range(5)
+    ]
+    assert {p.unit_spec.namespace for p in transfer.pages} == {"draft"}
+
+
+@pytest.mark.parametrize("dcp", [2, 8])
+def test_a_shuffled_pool_is_refused_under_dcp(dcp):
+    """SHUFFLE is block-granular (`kv_views`), and under DCP an entry is `dcp`
+    blocks, which a table of entry ids addresses only in the FLASH order. The
+    draft asks for `entry_tokens` when it builds its read, so the refusal comes
+    at startup."""
+    config = SimpleNamespace(kv_cache_block_size=128, decode_context_parallel_size=dcp)
+    with pytest.raises(ValueError, match="only the FLASH order reads"):
+        DraftKvPoolSpec(shuffled=True).entry_tokens(config)
