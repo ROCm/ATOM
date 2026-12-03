@@ -78,4 +78,20 @@ def glm53_flash_target_post_layer_hidden(output, block: nn.Module) -> torch.Tens
             f"mHC residual [T,4,H], got {type(output).__name__} with shape "
             f"{getattr(output, 'shape', None)} and hc_mult={hc_mult}"
         )
-    return output.mean(dim=-2)
+    if output.dtype is not torch.bfloat16:
+        raise TypeError(
+            "GLM-5.3-Flash DFlash2 target mHC residual must be bfloat16, "
+            f"got {output.dtype}"
+        )
+    parameter = next(block.parameters(), None)
+    if parameter is not None and output.device != parameter.device:
+        raise TypeError(
+            "GLM-5.3-Flash DFlash2 target mHC residual device must match "
+            f"the decoder layer: got {output.device}, expected {parameter.device}"
+        )
+    hidden = output.mean(dim=-2)
+    if hidden.dtype is not output.dtype or hidden.device != output.device:
+        raise RuntimeError(
+            "GLM-5.3-Flash DFlash2 mHC contraction changed dtype or device"
+        )
+    return hidden
