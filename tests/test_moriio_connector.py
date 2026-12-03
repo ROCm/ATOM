@@ -1315,7 +1315,7 @@ class WritePathTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.check_receive_waits_for_queued_forwards(mode)
 
-    def check_tp_fan_out_is_refused(self, mode, decode_rank):
+    def check_tp_fan_out_is_refused(self, mode, decode_rank, producer_tp=1):
         """A DEP prefill engine is TP1; a TP4 decode rank past 0 would name
         another engine's port, so every rank fails before any handshake, and
         only the rank whose port is its producer's releases the source."""
@@ -1328,7 +1328,7 @@ class WritePathTest(unittest.TestCase):
         conn._request_write = lambda req_id, meta: started.append(req_id)
         conn._start_read = lambda req_id, meta: started.append(req_id)
         meta = self.recv_meta([4], [10])
-        meta.tp_size = 1
+        meta.tp_size = producer_tp
         with self.assertLogs("atom", "ERROR") as logs:
             # `start_load_kv` starts the receives whose forwards are done.
             conn.start_load_kv(
@@ -1337,17 +1337,22 @@ class WritePathTest(unittest.TestCase):
                 )
             )
             conn._start_gated_recvs()
-        self.assertIn("cannot fan a TP1 producer out", logs.output[0])
+        self.assertIn(f"cannot fan a TP{producer_tp} producer out", logs.output[0])
         self.assertEqual(started, [])
         self.assertEqual(conn._failed_before_read, {"r1"})
-        expected = [(1, "10.0.0.1", 7301)] if decode_rank == 0 else []
+        # Producer rank r of DP 0 listens at base + r: only a decode rank below
+        # the producer's TP names its own producer, once.
+        expected = (
+            [(1, "10.0.0.1", 7301 + decode_rank)] if decode_rank < producer_tp else []
+        )
         self.assertEqual(conn.notified, expected)
 
     def test_a_decode_of_larger_tp_than_its_producer_is_refused(self):
         for mode in ("write", "read"):
-            for rank in (0, 3):
-                with self.subTest(mode=mode, rank=rank):
-                    self.check_tp_fan_out_is_refused(mode, rank)
+            for producer_tp in (1, 2):
+                for rank in range(4):
+                    with self.subTest(mode=mode, producer_tp=producer_tp, rank=rank):
+                        self.check_tp_fan_out_is_refused(mode, rank, producer_tp)
 
     def test_equal_or_smaller_decode_tp_still_starts(self):
         import types
@@ -1357,7 +1362,9 @@ class WritePathTest(unittest.TestCase):
                 conn = self.make(producer=False)
                 conn.tp_size, conn.tp_rank = decode_tp, 1
                 started = []
-                conn._request_write = lambda req_id, meta: started.append(req_id)
+                conn._request_write = lambda req_id, meta, started=started: (
+                    started.append(req_id)
+                )
                 conn.start_load_kv(
                     types.SimpleNamespace(
                         reqs_to_recv={"r1": self.recv_meta([4], [10])},
