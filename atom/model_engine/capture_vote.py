@@ -3,26 +3,20 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A vote inside a CUDA graph capture, so that a rank that fails does not strand its peers.
 
-A capture runs the model for real before it records it (the warmup forwards execute the
-model's collectives: TP all-reduce, MoE all-to-all across the DP engines), and every rank
-of every engine must make the same collective calls in the same order. A rank that raises
-in host code between two collectives (a model-code exception, an allocation that fails, an
-op that is not legal under capture, an extension's error) and leaves the capture leaves its
-peers waiting in the next collective, for ever.
+A capture runs the model for real before it records it (the warmup forwards execute its
+collectives: TP all-reduce, MoE all-to-all across the DP engines), and every rank of every
+engine must make the same collective calls in the same order. A rank that raises in host
+code between two collectives and leaves the capture leaves its peers waiting for ever.
 
-So the ranks agree before each step that executes collectives, after the host-side work that precedes it (building and staging the step: where most failures are): ``proceed()`` is one
-all-reduce (MIN) on the world's CPU (gloo) group, "is every rank fine so far?". A rank that
-raises inside ``guard()`` does not leave: it records the failure and brings it to its next
-vote. If any rank failed, every rank stops at that vote, with the collective sequences still
-paired and nothing after it run; the capture then raises on every rank and
-the runners degrade to eager together (`ModelRunner.recapture_graphs`).
-
-Recording a graph executes no collective, so it needs no vote of its own; a failure in it
-is brought to the next one. A rank that never reaches a vote makes the others' vote time out
-(``capture_timeout``): the group is *wedged*, its collectives are broken and only a restart
-recovers it. What no vote can catch is a failure inside a collective kernel itself, or in
-the middle of a forward between its collectives: that rank never votes again, and the
-engine's watchdog (`EngineUtilityHandler._handle_recapture`) says so.
+So the ranks agree before each step that executes collectives, after the host-side work
+that precedes it: ``proceed()`` is one all-reduce (MIN) on the world's CPU group, "is every
+rank fine so far?". A rank that raises inside ``guard()`` does not leave: it records the
+failure and brings it to its next vote. If any rank failed, every rank stops at that vote,
+the collective sequences still paired, and the capture raises on every rank (``finish``).
+A rank that never reaches a vote makes the others' vote time out: the group is *wedged*,
+its collectives are broken and only a restart recovers it. A failure inside a collective
+kernel, or between the collectives of one forward, is caught by no vote: that rank never
+votes again, and the engine's watchdog (`EngineUtilityHandler._handle_recapture`) says so.
 """
 
 from __future__ import annotations

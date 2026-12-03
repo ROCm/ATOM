@@ -4472,13 +4472,10 @@ class ModelRunner:
         return self.enforce_eager or self.graphs_failed is not None
 
     def _check_can_recapture(self) -> None:
-        """Raise why this rank cannot record its graphs again, before anything is dropped
-        (the first vote of `recapture_graphs`): a rank that fails in the middle of a
-        capture leaves its peers waiting in a collective that nothing releases, so what can
-        be known beforehand is: the device answers, the model, the buffers a capture stages
-        and the attention builder are there, there are sizes to capture, and the last
-        capture's pool fits in what is free once the old one is returned (with a quarter
-        to spare)."""
+        """Raise why this rank cannot record its graphs again, before anything is dropped:
+        the device answers, the model, the buffers a capture stages and the attention
+        builder are there, there are sizes to capture, and the last capture's pool fits in
+        what is free once the old one is returned (with a quarter to spare)."""
         free = torch.cuda.mem_get_info()[0]  # raises when the device does not answer
         needed = self._graph_pool_bytes * 5 // 4
         if self.model is None:
@@ -4499,22 +4496,16 @@ class ModelRunner:
             )
 
     def recapture_graphs(self, capture_timeout: float) -> dict:
-        """Drop the CUDA graphs and record them again over the weights and the KV pool
-        this runner holds, and say how it went; the engine's ``recapture`` command
-        (`EngineUtilityHandler._handle_recapture`), with nothing running.
-
-        What a graph replays is read again when it is recorded, so this is how a change of
-        what the forward calls reaches the graphs, and the retry of a capture that failed
-        (``graphs_failed``: the runner serves eagerly until one succeeds). The pool is not
-        moved; the capture may zero it (`reset_cache_after_capture`). A runner started
-        eager (``enforce_eager``) has no graphs.
+        """Drop the CUDA graphs and record them again over the weights and the KV pool this
+        runner holds, with nothing running (the engine's ``recapture`` command,
+        `EngineUtilityHandler._handle_recapture`); say how it went, never raise.
 
         One `CaptureVote` over all ranks of all engines runs through it: its first vote is
-        "can every rank capture?" (``status`` ``"refused"``, nothing dropped), the votes
-        inside the capture keep the ranks paired, and the last is the verdict: when any
-        rank failed, every rank has failed and drops its graphs (``"failed"``, the runner
-        serves eagerly, ``graphs_failed`` says why). A vote that a peer does not answer
-        within *capture_timeout* is ``"wedged"``. Nothing is raised.
+        "can every rank capture?" (``"refused"``, nothing dropped), the votes inside the
+        capture keep the ranks paired, and the last is the verdict: when any rank failed,
+        every rank drops its graphs (``"failed"``: it serves eagerly, ``graphs_failed``
+        says why, and the next call records them again). A vote that a peer does not
+        answer within *capture_timeout* is ``"wedged"``.
         """
         started = time.perf_counter()
         if self.enforce_eager:
