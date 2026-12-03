@@ -12,6 +12,7 @@ and split-K decode with a separate merge step.
 
 import functools
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import aiter
 import torch
@@ -29,6 +30,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
 # cache is allocated with physical page size 16 (the ASM kernel page), and each
@@ -107,6 +109,30 @@ class MiniMaxM3SparseMetadata:
     index_scorer: IndexScoreBuffers | None = None
     """The FP4 (MXFP4 or NVFP4) index scorer's record for this step; None for any other
     index cache and on an empty batch (the scorer then refuses)."""
+    qkv_chain: bool = False
+    """This step's chain-eligible sparse layers may run the QKV front chain
+    (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
+    that is not a drafter's warmup pass, False on prefill."""
+
+
+def qkv_chain_step() -> bool:
+    """This forward may take the QKV chain: its sparse metadata's per-step flag
+    (`MiniMaxM3SparseMetadata.qkv_chain`, decode) and no token graph recording or
+    replaying (a replay re-runs the captured quantizer but not the hand-off to the
+    attention, an eager region). Set after the metadata is built, so read here."""
+    fctx = get_forward_context()
+    md = getattr(fctx.attn_metadata, "sparse_attention_metadata", None)
+    return md is not None and md.qkv_chain and fctx.tr_graph is None
+
+
+class QkvChainCodes(NamedTuple):
+    """What a sparse layer's qkv front hands its attention impl when it takes the
+    QKV chain: the quantized activation and the qkv weight the chain's GEMM reads."""
+
+    codes: torch.Tensor  # [m, K] e4m3, row-major
+    scales: torch.Tensor  # [m, K / 32] e8m0
+    weight: torch.Tensor  # the (16, 16)-preshuffled qkv weight
+    weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
 
 
 def make_sparse_prefill_metadata(
@@ -181,6 +207,7 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    qkv_chain: bool = True,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -189,7 +216,9 @@ def make_sparse_decode_metadata(
     (``num_idx_heads``, this rank's, times the world). ``seq_lens`` and
     ``block_table`` must be the requests whose rows the scorer, selector and attention
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
-    that batch.
+    that batch. ``qkv_chain`` is the step's QKV chain decision
+    (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
+    passes False.
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -227,6 +256,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
+        qkv_chain=qkv_chain,
     )
 
 
