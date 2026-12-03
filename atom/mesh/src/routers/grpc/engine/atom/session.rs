@@ -286,7 +286,15 @@ impl Session {
         routes.next_ticket += 1;
         routes.unsent_bytes += bytes;
         let prompt = Some(prompt);
-        routes.unsent.insert(ticket, Unsent { prompt, bytes });
+        let queued = Instant::now();
+        routes.unsent.insert(
+            ticket,
+            Unsent {
+                prompt,
+                bytes,
+                queued,
+            },
+        );
         routes.open.insert(seq_id, route);
         Ok(SessionStream {
             seq_id,
@@ -508,6 +516,7 @@ impl Default for Routes {
 struct Unsent {
     prompt: Option<Vec<u32>>,
     bytes: usize,
+    queued: Instant,
 }
 
 /// Where a request's outputs go, and what its Complete reports.
@@ -680,7 +689,14 @@ impl Routes {
             Command::Queued(spec, ticket) => {
                 let unsent = self.unsent.remove(&ticket)?;
                 self.unsent_bytes -= unsent.bytes;
-                Some(Command::Submit(spec, unsent.prompt?))
+                let prompt = unsent.prompt?;
+                tracing::info!(
+                    isl = prompt.len(),
+                    wait_ms = unsent.queued.elapsed().as_secs_f64() * 1e3,
+                    epoch_ms = super::pair::hop_epoch_ms(),
+                    "HOP writer_took"
+                );
+                Some(Command::Submit(spec, prompt))
             }
             command => Some(command),
         };

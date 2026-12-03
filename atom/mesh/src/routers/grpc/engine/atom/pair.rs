@@ -358,6 +358,8 @@ impl AtomPairs {
         }
         // P answers its handoff: at once when it took the early handoff asked of it,
         // else with its Complete, when the prefill has ended.
+        let hop_isl = decode_request.prompt_token_ids.len();
+        let mut hop_done = None;
         let (kv, prefill_end) =
             match start_prefill(calls, prefill, &prefill_client, prefill_request).await? {
                 PrefillAnswer::Early(kv, rest) => {
@@ -366,6 +368,8 @@ impl AtomPairs {
                 PrefillAnswer::Done(complete) => {
                     // P has completed; D's stream must not keep P loaded.
                     drop(prefill_load);
+                    hop_done = Some(Instant::now());
+                    tracing::info!(isl = hop_isl, epoch_ms = hop_epoch_ms(), "HOP prefill_done");
                     (complete.kv_transfer_params_json, None)
                 }
             };
@@ -377,6 +381,10 @@ impl AtomPairs {
         decode_request.kv_transfer_params_json = Some(kv.to_string());
         let Some(mut prefill_end) = prefill_end else {
             let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
+            if let Some(done) = hop_done {
+                let ms = done.elapsed().as_secs_f64() * 1e3;
+                tracing::info!(isl = hop_isl, ms, "HOP decode_opened");
+            }
             return Ok(Opened::after_prefill(stream));
         };
         // D receives while P still prefills. P failing first ends the pair with P's
@@ -717,6 +725,14 @@ async fn open_decode(
         EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
         e => e,
     })
+}
+
+/// Evaluation timing (HOP lines): wall clock in ms, to join with the engines' logs.
+pub(super) fn hop_epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {
