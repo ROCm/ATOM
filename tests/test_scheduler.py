@@ -12,6 +12,9 @@ from unittest import mock
 import numpy as np
 import pytest
 from conftest import MockConfig
+from test_prefill_delayer import BLOCKED as _BLOCKED
+from test_prefill_delayer import UNREACHABLE as _UNREACHABLE
+from test_prefill_delayer import _add_rank, make_delayer
 from test_state_checkpoint import ckpt_config, make_scheduler, stateful_seq
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
@@ -493,6 +496,90 @@ class TestSyncPrefillSeqCap:
             sched.add(seq_factory([10 * i + j for j in range(4)]))
         batch, _ = sched.schedule()
         assert batch.total_seqs_num_prefill == 4
+
+    def test_dp1_never_caps_even_if_the_delayer_reports_an_align(self, seq_factory):
+        # The scheduler gate matches the delayer's: sync mode is dp_size > 1 only.
+        sched = _sync_cap_sched()
+        delayer = _SyncDelayer(last_fire_aligned=True)
+        delayer.dp_size = 1
+        sched.set_prefill_delayer(delayer)
+        for i in range(4):
+            sched.add(seq_factory([10 * i + j for j in range(4)]))
+        batch, _ = sched.schedule()
+        assert batch.total_seqs_num_prefill == 4
+
+
+class _ReducedDelayer:
+    """A real PrefillDelayer whose cross-DP reduce adds fixed sibling ranks
+    (`_add_rank`), so the scheduler's cap reads the release the real gate
+    chose for that group layout."""
+
+    def __init__(self, delayer, siblings):
+        self._delayer = delayer
+        self._reduce = _add_rank(siblings)
+
+    def __getattr__(self, name):
+        return getattr(self._delayer, name)
+
+    def should_allow_prefill(self, **kwargs):
+        with mock.patch("torch.distributed.all_reduce", self._reduce):
+            return self._delayer.should_allow_prefill(**kwargs)
+
+
+class TestSyncPrefillReleases:
+    """The one-sequence cap on the real delayer's release kinds, through
+    `schedule()`: a full align caps the wave, a quorum or a TTFT escape does
+    not (valar-cop/ZhangLirong on #2600)."""
+
+    @staticmethod
+    def _add_four(sched, seq_factory):
+        for i in range(4):
+            sched.add(seq_factory([10 * i + j for j in range(4)]))
+
+    @staticmethod
+    def _prefills_this_tick(sched):
+        out = sched.schedule()
+        return 0 if out is None else out[0].total_seqs_num_prefill
+
+    @staticmethod
+    def _sched_with(*, dp_size, siblings, ttft_max_ticks=1000):
+        sched = _sync_cap_sched()
+        delayer = make_delayer(
+            dp_size=dp_size,
+            sync_prefill=True,
+            ttft_max_ticks=ttft_max_ticks,
+            stall_ticks=1000,
+        )
+        sched.set_prefill_delayer(_ReducedDelayer(delayer, siblings))
+        return sched
+
+    def test_full_align_caps_at_one_prefill(self, seq_factory):
+        # 1 local + 3 siblings prefillable at dp_size 4: a full align.
+        sched = self._sched_with(dp_size=4, siblings={0: 3, 2: 64})
+        self._add_four(sched, seq_factory)
+        assert self._prefills_this_tick(sched) == 1
+
+    def test_blocked_sibling_aligns_at_dp2_and_caps(self, seq_factory):
+        # dp_size 2: one prefillable + one blocked rank is a full align (the
+        # blocked rank keeps its peer company), so the wave is capped.
+        sched = self._sched_with(dp_size=2, siblings={_BLOCKED: 1, 2: 64})
+        self._add_four(sched, seq_factory)
+        assert self._prefills_this_tick(sched) == 1
+
+    def test_quorum_release_keeps_the_token_budget(self, seq_factory):
+        # 1 local + 2 prefillable + 1 unreachable at dp_size 4: the quorum
+        # releases without the one-sequence cap.
+        sched = self._sched_with(dp_size=4, siblings={0: 2, _UNREACHABLE: 1, 2: 64})
+        self._add_four(sched, seq_factory)
+        assert self._prefills_this_tick(sched) == 4
+
+    def test_ttft_escape_keeps_the_token_budget(self, seq_factory):
+        # A reachable straggler is held one tick, then the TTFT bound releases
+        # the unaligned wave with the full token budget.
+        sched = self._sched_with(dp_size=4, siblings={2: 64}, ttft_max_ticks=1)
+        self._add_four(sched, seq_factory)
+        assert self._prefills_this_tick(sched) == 0
+        assert self._prefills_this_tick(sched) == 4
 
 
 # ── add / extend / query ───────────────────────────────────────────────────

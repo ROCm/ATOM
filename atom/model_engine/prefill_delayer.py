@@ -1133,8 +1133,8 @@ class PrefillDelayer:
             self._decode_interval_remaining = self.prefill_decode_interval
 
         # First call fires unconditionally (one-time warmup seed), except in
-        # sync mode: that seed is exactly a one-rank prefill, which drops the
-        # group's CUDA graphs on the first tick that has work.
+        # sync mode: that seed is a wave of one rank, the ragged release sync
+        # mode exists to avoid, so the first tick with work waits for alignment.
         if self._first:
             self._first = False
             self._reset()
