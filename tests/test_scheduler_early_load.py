@@ -1300,6 +1300,7 @@ def test_a_fire_prefills_while_early_loads_stay_in_flight(monkeypatch, seq_facto
     sched.schedule()  # HOLD: all three park, and none ever reports
     assert _parked_ids(loading) == [seq.id for seq in loading]
     sched.kv_connector.match = (0, False)  # the requests from here on: no tier hit
+    sched.kv_connector._do_load = False  # and no partial prefill parks for one
     delayer.allow = True
     for _ in range(3):
         fresh = seq_factory(list(range(16)))
